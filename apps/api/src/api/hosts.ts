@@ -451,6 +451,9 @@ const HeartbeatBody = z.object({
     // Baked with the guest page cache kept (template.snapshot keepPageCache).
     // seedBaker.ts pageCacheRebakeStep re-bakes a browser snapshot without it.
     pageCacheKept: z.boolean().optional(),
+    // Captured from a guest booted with spec_rstack_overflow=microcode (host-agent guest_srso.go,
+    // hostCommandPolicy.ts withGuestSrso); every restore of it inherits that SRSO mode.
+    guestSrso: z.literal('microcode').optional(),
   })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
   // panel. Categories list is fixed by the host-agent (templates /

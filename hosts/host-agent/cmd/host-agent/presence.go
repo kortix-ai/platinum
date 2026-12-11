@@ -184,6 +184,9 @@ type snapshotTemplateEntry struct {
 	Name string `json:"name"`
 	// PageCacheKept: baked with the guest page cache kept (pageCacheKeptFile).
 	PageCacheKept bool `json:"pageCacheKept,omitempty"`
+	// GuestSRSO: "microcode" when captured from a guest booted with
+	// spec_rstack_overflow=microcode (guestSRSOMarkFile, guest_srso.go).
+	GuestSRSO string `json:"guestSrso,omitempty"`
 }
 
 func scanSnapshotTemplates() []snapshotTemplateEntry {
@@ -211,7 +214,11 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 			continue
 		}
 		_, kerr := os.Stat(filepath.Join(dir, e.Name(), pageCacheKeptFile))
-		out = append(out, snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil})
+		entry := snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil}
+		if _, serr := os.Stat(filepath.Join(dir, e.Name(), guestSRSOMarkFile)); serr == nil {
+			entry.GuestSRSO = "microcode"
+		}
+		out = append(out, entry)
 	}
 	return out
 }

@@ -1,100 +1,173 @@
 package main
 
-// The guest kernel's SRSO mitigation (PT_GUEST_SRSO_MICROCODE, off by default).
+// The guest kernel's SRSO mode, chosen per boot by the control plane.
 //
 // On SRSO-affected AMD CPUs (Zen 3 and Zen 4; measured on the Zen 4c EPYC
 // 8434P and 8534P of the EU general hosts) the guest kernel defends itself
-// against SRSO ("Inception", CVE-2023-20569) with Safe RET: every return in the
-// guest kernel goes through a thunk, and kernel entries untrain the return
+// against SRSO ("Inception", CVE-2023-20569) with Safe RET: every return in
+// the guest kernel goes through a thunk, and kernel entries untrain the return
 // predictor. Each syscall, page fault and context switch pays it, and a
 // sandbox's work is made of those: a shell spawning `head` and `sync`, a
 // page-cache write, a fork.
 //
 // Measured 2026-12-11, read only on Prod and in bench-lab sandboxes:
 //   - EU guest (node-7, EPYC 8534P): a 512 B read+write pair 882 ns, 1M pairs;
-//     the same on a us-east guest on a Ryzen 9950X3D (Zen 5, not affected,
-//     no thunk) 132 ns. A pure Python loop is 2.15x slower on the EPYC, so
-//     the clock and core explain 284 ns of the 882.
+//     a us-east guest on a Ryzen 9950X3D (Zen 5, not affected, no thunk)
+//     132 ns. A pure Python loop is 2.15x slower on the EPYC, so the clock and
+//     core explain 284 ns of the 882.
 //   - The same Ubuntu 6.8.0-88-generic kernel booted nested under QEMU/KVM on
 //     an EPYC 8434P (2 vCPU; not Cloud Hypervisor), 2 rounds each: getppid
 //     340 -> 86 ns, read+write pair 880 -> 298 ns (the 284 above), fork+exit
 //     163 -> 79-112 us, 256 MiB of 8 KiB writes to tmpfs 164-214 -> 84-98 ms,
 //     and the rootfs bench's `head -c 64K > f && sync` loop 2.87 -> 2.14-2.29
-//     ms per file with spec_rstack_overflow=microcode. On a 9950X3D the bench's
-//     small-file op is 1.09 ms; on an EU host 4.83 ms, of which ~1.5 ms is the
-//     flush and the rest process spawns.
+//     ms per file with spec_rstack_overflow=microcode.
 //
-// With the flag, a cold boot's command line carries
-// spec_rstack_overflow=microcode: the guest keeps the IBPB-extending
-// microcode (an IBPB the kernel issues, on a context switch that asks for
-// one, also flushes return predictions) and drops Safe RET. The guest reports
-// "Vulnerable: Microcode, no safe RET". Only when this host itself runs a
-// "Mitigation: ..." SRSO state, which in Linux 6.8 means it is affected AND
-// has that microcode: without it the token would leave the guest with no SRSO
-// defence at all ("Vulnerable: No microcode"), and KVM's IBPB between VMs
-// would not flush return predictions either. A host that is not affected, or
-// runs without the microcode, gets no token (logged once).
+// The control plane decides (apps/api hostCommandPolicy.ts withGuestSrso): an
+// org's guestSrsoMicrocode override or flags.guest_srso_microcode, never for a
+// browser (Chromium runs as an unprivileged guest user in front of root-only
+// secrets, so a browser's guest keeps Safe RET). It sends `guestSrso:
+// "microcode"` on the command that brings a VM up; noteSandboxGuestSRSO keeps
+// that for the sandbox, and a command without it forgets it. When that VM
+// cold-boots, startVMAt adds spec_rstack_overflow=microcode to its command
+// line: the guest keeps the IBPB-extending microcode (an IBPB the kernel
+// issues also flushes return predictions) and drops Safe RET; it reports
+// "Vulnerable: Microcode, no safe RET".
 //
-// What that gives up, and why it is a product choice, off by default: an
-// unprivileged process in a guest could, in principle, read all of that
-// guest's memory through the kernel's direct map. Where the sandbox's user is
-// root (exec runs as root) that guards nothing the tenant does not own. But
-// Platinum's own browser image relies on the guest's user/root boundary:
-// Chromium runs as the unprivileged `kernel` user, and the per-browser captcha
-// token and the restricted-CDP filter are root-owned, out of its reach. With
-// the flag, a Chromium compromise plus SRSO could reach them. Org secrets are
-// not in the guest (secretlease.go). Unchanged: the host kernel keeps its own
-// SRSO mitigation (it runs rootless builds and must defend against them), and
-// KVM still issues an IBPB when a CPU switches between VMs, so guests stay
-// isolated from each other and from the host.
+// Only on a host whose own SRSO state is a mitigation ("Mitigation: ...",
+// which in Linux 6.8 means affected AND the microcode present) or "Not
+// affected" (the token is then a no-op). A host that reports "Vulnerable..."
+// (no microcode, or its own mitigation off) adds nothing: without the
+// microcode the token would leave the guest with no SRSO defence at all
+// ("Vulnerable: No microcode"). The host's own mitigation is never touched:
+// guests stay isolated from the host and, through KVM's IBPB between VMs,
+// from each other.
 //
-// Not per host in effect: a kernel picks its mitigation once, at boot, and a
-// snapshot keeps that choice. Templates are chunked to S3 and restored on
-// every host, and stopped sandboxes resume from their snapshots, so a template
-// baked on a flagged host (a tenant's included) carries the mode to unflagged
-// hosts, and a guest booted here and resumed on a host without the microcode
-// keeps it. The same already holds the other way: a guest booted on a CPU the
-// kernel does not consider affected (Zen 5, Intel) and restored on a Zen 3/4
-// host runs without Safe RET today. A guest's own /proc/cmdline records the
-// token (giga guest.srso_follows_cmdline reads it), and that is the way to
-// find the templates and stopped sandboxes to re-bake or cold-boot on undo.
-// Turn it on for every host of a region, then re-bake, or not at all.
-//
-// Only cold boots read it, like every token on the command line. An
-// operator's PT_GUEST_CMDLINE_EXTRA comes later on the line, so a
-// spec_rstack_overflow= there still wins. Unset, empty or anything but "1" is
-// off: the guest's command line is byte for byte what it was. Rollback: unset
-// it and restart the agent; guests booted with it keep it until their next
-// cold boot, templates baked with it until they are re-baked.
+// Only cold boots read it, like every token on the command line: a restore
+// keeps the kernel its snapshot booted with. A template captured from a guest
+// booted with it says so (snapshotTemplate: the snapshot's own config.json
+// command line, a guest-srso-microcode mark and meta.json guestSrso, the
+// command's result and the heartbeat's snapshotTemplates entry), and every
+// restore of it inherits the mode. The guest's /proc/cmdline shows it too
+// (giga guest.srso_follows_cmdline).
 
 import (
+	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
 
-const envGuestSRSOMicrocode = "PT_GUEST_SRSO_MICROCODE"
+const guestSRSOToken = "spec_rstack_overflow=microcode"
+
+// guestSRSOMarkFile marks a snapshot template captured from a guest booted
+// with guestSRSOToken (scanSnapshotTemplates reports it).
+const guestSRSOMarkFile = "guest-srso-microcode"
 
 // hostSRSOStatePath is this host's own SRSO state (a test seam).
 var hostSRSOStatePath = "/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow"
 
-var guestSRSORefusedOnce sync.Once
+var (
+	guestSRSOMu     sync.Mutex
+	guestSRSOWanted = map[string]bool{} // sandbox id -> the control plane asked for microcode
+	guestSRSOLogged sync.Map            // host states already logged as refusing
+)
 
-// guestSRSOArg is " spec_rstack_overflow=microcode" with the flag on and a
-// host whose own SRSO state is a mitigation (affected, microcode present);
-// else "".
-func guestSRSOArg() string {
-	if strings.TrimSpace(os.Getenv(envGuestSRSOMicrocode)) != "1" {
-		return ""
+// noteSandboxGuestSRSO records (or forgets) the SRSO mode a lifecycle command
+// carries, before the command runs. fallbackID is the command's sandbox_id,
+// used when the payload names none.
+func noteSandboxGuestSRSO(op, fallbackID string, payload json.RawMessage) {
+	var p struct {
+		SandboxID string `json:"sandboxId"`
+		GuestSRSO string `json:"guestSrso"`
 	}
+	_ = json.Unmarshal(payload, &p)
+	id := p.SandboxID
+	if id == "" {
+		id = fallbackID
+	}
+	if id == "" {
+		return
+	}
+	guestSRSOMu.Lock()
+	defer guestSRSOMu.Unlock()
+	if p.GuestSRSO == "microcode" {
+		guestSRSOWanted[id] = true
+		return
+	}
+	delete(guestSRSOWanted, id)
+}
+
+// forgetSandboxGuestSRSO drops a sandbox's mode (delete, archive).
+func forgetSandboxGuestSRSO(id string) {
+	guestSRSOMu.Lock()
+	delete(guestSRSOWanted, id)
+	guestSRSOMu.Unlock()
+}
+
+// hostAllowsGuestSRSO: this host has the microcode (or is not affected).
+func hostAllowsGuestSRSO() (bool, string) {
 	b, err := os.ReadFile(hostSRSOStatePath)
 	state := strings.TrimSpace(string(b))
-	if err != nil || !strings.HasPrefix(state, "Mitigation:") {
-		guestSRSORefusedOnce.Do(func() {
-			log.Printf("[host-agent] %s=1 ignored: this host's SRSO state is %q (%v); guests keep their kernel's default", envGuestSRSOMicrocode, state, err)
-		})
+	if err != nil {
+		return false, "unreadable: " + err.Error()
+	}
+	return strings.HasPrefix(state, "Mitigation:") || state == "Not affected", state
+}
+
+// guestSRSOArgFor is " spec_rstack_overflow=microcode" for a cold boot of a
+// sandbox the control plane asked it for, on a host that allows it; else "".
+func guestSRSOArgFor(sandboxID string) string {
+	guestSRSOMu.Lock()
+	wanted := guestSRSOWanted[sandboxID]
+	guestSRSOMu.Unlock()
+	if !wanted {
 		return ""
 	}
-	return " spec_rstack_overflow=microcode"
+	ok, state := hostAllowsGuestSRSO()
+	if !ok {
+		if _, seen := guestSRSOLogged.LoadOrStore(state, true); !seen {
+			log.Printf("[host-agent] guest SRSO microcode asked, not added: this host's SRSO state is %q (guests keep their kernel's default)", state)
+		}
+		return ""
+	}
+	log.Printf("[host-agent] %s: cold boot with %s (host SRSO state %q)", sandboxID, guestSRSOToken, state)
+	return " " + guestSRSOToken
+}
+
+// snapshotBootedSRSO reports whether a CH snapshot's VM booted with the token:
+// its config.json's payload.cmdline, the command line CH restores it with.
+func snapshotBootedSRSO(snapDir string) bool {
+	b, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		Payload struct {
+			Cmdline string `json:"cmdline"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return false
+	}
+	// The last one is the kernel's: an operator's PT_GUEST_CMDLINE_EXTRA comes later.
+	return lastSRSOToken(cfg.Payload.Cmdline) == guestSRSOToken
+}
+
+// lastSRSOToken is the last spec_rstack_overflow= on a command line (the one
+// the kernel acts on), or "".
+func lastSRSOToken(cmdline string) string {
+	last := ""
+	for _, f := range strings.Fields(cmdline) {
+		if strings.HasPrefix(f, "spec_rstack_overflow=") {
+			last = f
+		}
+	}
+	return last
+}
+
+// markGuestSRSO writes the mark before meta.json makes the snapshot visible.
+func markGuestSRSO(snapDir string) error {
+	return os.WriteFile(filepath.Join(snapDir, guestSRSOMarkFile), []byte(guestSRSOToken+"\n"), 0o644)
 }

@@ -666,6 +666,19 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 //
 // Global templates only: the browser templates are global, and an org's template
 // that is merely named like one keeps the default.
+/**
+ * Who decides a template capture's guest SRSO mode (hostCommandPolicy.ts withGuestSrso, EnqueueArgs.guestSrsoOwner):
+ * the template's org (null: a platform template, which follows flags.guest_srso_microcode alone), and whether the
+ * template is a browser's by any of its names (ALL_BROWSER_TEMPLATE_PREFIXES, an org's template named like one
+ * included). A browser template is captured with Safe RET whatever its owner asks.
+ */
+export function guestSrsoOwnerFor(names: Array<string | null | undefined>, templateOrgId: string | null | undefined): { orgId: string | null; browser: boolean } {
+  return {
+    orgId: templateOrgId ?? null,
+    browser: names.some((n) => typeof n === 'string' && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => n.startsWith(p))),
+  };
+}
+
 export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
   return !cfg.ownerOrgId
     && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
@@ -987,6 +1000,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // headroom in it (host-agent live_resize.go refuses to capture one).
         liveResize: false,
       },
+      // The capture's owner decides its guest's SRSO mode (hostCommandPolicy.ts withGuestSrso): the
+      // template's org, or the global flag for a platform template; a browser template never.
+      guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template], tpl.orgId),
     }, tx);
   });
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
@@ -1184,9 +1200,15 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // With the page-cache mark the host's result reports (keptPageCache), as its
   // scan will: an entry recorded without it would read as a snapshot baked with
   // the cache dropped (pageCacheRebakeStep). Replaces an entry of the same name.
-  const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
+  // And with the SRSO mode its guest booted with (guestSrso, the host's result and its scan), which every
+  // restore of it inherits.
+  const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept, result->>'guestSrso' AS srso FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
     .catch(() => []) as any[];
-  const entry = snapRes?.kept === 'true' ? { name: cfg.snapshotName, pageCacheKept: true } : { name: cfg.snapshotName };
+  const entry = {
+    name: cfg.snapshotName,
+    ...(snapRes?.kept === 'true' ? { pageCacheKept: true } : {}),
+    ...(snapRes?.srso === 'microcode' ? { guestSrso: 'microcode' } : {}),
+  };
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = jsonb_set(

@@ -42,6 +42,12 @@ class SRSOFollowsCmdline(unittest.TestCase):
     def test_microcode_mode_without_a_token_fails(self):
         self.assertIn("did not ask", s.verdict(s.parse(FLAGGED.split("\n", 1)[1])))
 
+    def test_host_refusal_is_told_apart(self):
+        self.assertTrue(s.host_refuses(s.parse("state=Vulnerable: Safe RET, no microcode\n")))
+        self.assertTrue(s.host_refuses(s.parse("state=Vulnerable\n")))
+        self.assertFalse(s.host_refuses(s.parse(EU)))
+        self.assertFalse(s.host_refuses(s.parse(ZEN5)))
+
     def test_no_state_fails(self):
         self.assertIn("no spec_rstack_overflow", s.verdict(s.parse("pair_ns=1\n")))
 

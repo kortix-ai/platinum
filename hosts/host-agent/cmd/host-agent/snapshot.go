@@ -752,6 +752,9 @@ type snapshotMeta struct {
 	// FsFrozen: the guest's root filesystem was frozen across the capture, so
 	// every clone restores frozen and restoreCloneFrom thaws it (thawFS).
 	FsFrozen bool `json:"fsFrozen,omitempty"`
+	// GuestSRSO: "microcode" when the captured guest booted with
+	// spec_rstack_overflow=microcode (guest_srso.go); every restore inherits it.
+	GuestSRSO string `json:"guestSrso,omitempty"`
 }
 
 // templateCaptureQuiesce freezes a template builder's root filesystem for its
@@ -895,6 +898,16 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 		}
 	}
 
+	// The guest's SRSO mode, read off the snapshot's own command line, marked
+	// before meta.json too (guest_srso.go).
+	guestSRSO := ""
+	if snapshotBootedSRSO(snapDir) {
+		guestSRSO = "microcode"
+		if werr := markGuestSRSO(snapDir); werr != nil {
+			log.Printf("[host-agent] snapshot-template %s: guest SRSO mark not written (%v); meta.json still says it", templateName, werr)
+		}
+	}
+
 	// Write meta so future restores know the snapshot's guest IP/MAC.
 	meta := snapshotMeta{
 		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
@@ -902,6 +915,7 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 		BuiltAt:  time.Now().UTC().Format(time.RFC3339),
 		FsFrozen: fsFrozen,
 	}
+	meta.GuestSRSO = guestSRSO
 	mb, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
 	// Before the source's address goes back to the pool: every fork of this
@@ -944,7 +958,7 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 	}
 	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB memData=%dMB keepPageCache=%v guestIp=%s)",
 		templateName, totalMs, snapMs, size/1024/1024, memData/1024/1024, keepPageCache, meta.GuestIP)
-	return map[string]any{
+	res := map[string]any{
 		"path":          snapDir,
 		"guestIp":       meta.GuestIP,
 		"guestMac":      meta.GuestMac,
@@ -953,7 +967,11 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 		"keptPageCache": keepPageCache,
 		"snapMs":        snapMs,
 		"totalMs":       totalMs,
-	}, nil
+	}
+	if guestSRSO != "" {
+		res["guestSrso"] = guestSRSO
+	}
+	return res, nil
 }
 
 // restoreClone restores a fresh sandbox from a snapshot-template.

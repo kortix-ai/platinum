@@ -2875,9 +2875,13 @@ func handle(ctx context.Context, c hostCommand) {
 	// builds gets them (vm_disklimits.go). A command without them forgets any.
 	if vmLifecycleOps[c.Op] {
 		noteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)
+		// And the guest SRSO mode the control plane chose for its cold boot
+		// (guest_srso.go), or none.
+		noteSandboxGuestSRSO(c.Op, sbxLabel, c.Payload)
 	}
 	if c.Op == "sandbox.delete" || c.Op == "sandbox.archive" || c.Op == "sandbox.delete_dir" {
 		defer forgetSandboxDiskLimits(sbxLabel)
+		defer forgetSandboxGuestSRSO(sbxLabel)
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
@@ -6170,6 +6174,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Guest IPv6 (guestip6.go): empty when the host has none or the sandbox has
 	// a restrictive egress policy.
 	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
+	// The guest kernel's SRSO mode, when the control plane asked for this
+	// sandbox's boot and this host has the microcode (guest_srso.go).
+	netCmdline += guestSRSOArgFor(sandboxID)
 
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// or over vsock for a volume root (bootenv.go), NOT via kernel cmdline —
@@ -8064,7 +8071,7 @@ func guestCmdlineExtra() string {
 // startVM for why each token is there.
 func guestKernelCmdline(netCmdline string, lim vmRateLimits) string {
 	return "console=ttyS0 " + guestQuietArg() + "root=/dev/vda rw " + guestPanicArg() +
-		" clocksource=kvm-clock" + guestAsyncPFArg() + guestSRSOArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
+		" clocksource=kvm-clock" + guestAsyncPFArg() + guestInitcallBlacklist + " init=/sbin/pt-init " + netCmdline +
 		guestSysctlArgs(lim) + guestCmdlineExtra()
 }
 
