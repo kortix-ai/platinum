@@ -1779,6 +1779,7 @@ async function initializeSteps(
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });
+    const tPre = Date.now();
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
     // longer ready): the regular template, with the env a create without live images sends.
@@ -1971,14 +1972,18 @@ async function initializeSteps(
         .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
       if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
     }
-    // Where a create's time goes, in order: sbx= the sandbox create (admission, placement and, when it
-    // waits, the host's restore), row= the browser row and its created event, ready= the box running
-    // and Chromium answering or its proxy listening (with the proxy step), extras= restriction,
-    // recording, console, ad hosts, rest= solver, prepare, signer, CAPTCHA agent, start URL and the
-    // ready mark. A no-pool create on a busy host (2026-12-11) took 1,085 ms at p50 against a 346 ms
-    // host restore, and nothing said where the other ~740 ms went.
+    // Where a create's steps spend their time, in order: pre= the reads before the sandbox create
+    // (egress country, live template, profile exit, floor fill), sbx= the sandbox create (admission,
+    // placement and, when it waits, the host's restore; a second create when the live image is gone),
+    // row= the browser row and its created event, ready= the box running and Chromium answering or its
+    // proxy listening, with expose, the restriction write, the proxy step and extensions (which restart
+    // Chromium), extras= the restriction proof, recording, console, ad hosts, rest= solver, prepare,
+    // signer, CAPTCHA agent, start URL, the clock restart, the ready mark and billing. Not in total=:
+    // createBrowser's work before these steps and the read and CDP URL after them. A no-pool create
+    // on a busy host (2026-12-11) took 1,085 ms at p50 against a 346 ms host restore, and nothing said
+    // where the other ~740 ms went.
     const tEnd = Date.now();
-    console.log(`[browser-timing] ${id} ${sandboxId} total=${tEnd - t0} sbx=${tSbx - t0} row=${tRow - tSbx} ready=${tReady - tRow} extras=${tExtras - tReady} rest=${tEnd - tExtras} restored=${restored} early=${answerEarly} pool=${!!input.pool}`);
+    console.log(`[browser-timing] ${id} ${sandboxId} total=${tEnd - t0} pre=${tPre - t0} sbx=${tSbx - tPre} row=${tRow - tSbx} ready=${tReady - tRow} extras=${tExtras - tReady} rest=${tEnd - tExtras} restored=${restored} early=${answerEarly} pool=${!!input.pool}`);
   })();
   steps.catch(() => {});   // past the deadline nobody awaits it; its failures are handled in it or guarded
   try {
