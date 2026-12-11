@@ -1,14 +1,15 @@
 // A cold create's hand-out (browsers/service.ts initializeSteps, handOutInOneTrip): once its guest steps are done,
 // a create that took no warm-pool browser marks the browser ready, starts its billing from that mark, records
 // browser.ready, and reads back its row and its sandbox's exposure (the first CDP URL) in ONE database round trip,
-// one transaction, where it used to take six sequential ones (seven with a maximum run time, whose clock restart
-// rides in the same trip). Against a REAL Postgres with every reply held back 10 ms (test/roundTrips.ts):
+// one transaction, where it used to take six sequential ones (a maximum run time's clock restart stays its own
+// statement just before it: seven become two). Against a REAL Postgres with every reply held back 10 ms
+// (test/roundTrips.ts):
 //   - the round trips from the ready mark to the answer;
 //   - that the trip leaves exactly what the step-by-step hand-out leaves (the row, its billing from the mark, its
 //     events, its clock, the answer and its CDP token): the transaction made to fail (db/pipeline.ts mocked) takes
 //     the step-by-step path, which is the hand-out as it was before;
 //   - the races: a browser deleted before its hand-out, one deleted while the hand-out waits on its row, and one
-//     failed meanwhile, each answered and cleaned up as the step-by-step hand-out does;
+//     failed meanwhile, each answered and cleaned up as the step-by-step hand-out does, from the trip's own reads;
 //   - a warm-pool fill, which reads back its pooled row and mints no URL.
 // The sandbox layer is faked at internalRequest, the guest at execInvm, as in api/browsers.int.test.ts.
 //
@@ -131,15 +132,16 @@ async function counted(org: string, input: Record<string, unknown>, n = 5) {
   return { total, handOut, stmts, ms: Math.round(ms[Math.floor(n / 2)]!) };
 }
 
-const CASES: Array<{ name: string; via: 'restore' | 'cold-boot'; input: Record<string, unknown>; before: number }> = [
-  { name: 'restored', via: 'restore', input: { name: 'cold' }, before: 6 },
-  { name: 'cold-booted (waits for Chromium)', via: 'cold-boot', input: { name: 'cold' }, before: 6 },
-  { name: 'with a maximum run time (its clock restarted)', via: 'restore', input: { name: 'cold', max_duration_minutes: 30 }, before: 7 },
+const CASES: Array<{ name: string; via: 'restore' | 'cold-boot'; input: Record<string, unknown>; before: number; after: number }> = [
+  { name: 'restored', via: 'restore', input: { name: 'cold' }, before: 6, after: 1 },
+  { name: 'cold-booted (waits for Chromium)', via: 'cold-boot', input: { name: 'cold' }, before: 6, after: 1 },
+  // The clock's restart is its own statement before the trip (service.ts initializeSteps): never in the trip's locks.
+  { name: 'with a maximum run time (its clock restarted)', via: 'restore', input: { name: 'cold', max_duration_minutes: 30 }, before: 7, after: 2 },
 ];
 
 describe('the cold hand-out in one round trip, 10 ms a reply', () => {
   for (const c of CASES) {
-    dbTest(`${c.name}: one round trip from its first hand-out statement to the answer (step by step: ${c.before})`, async () => {
+    dbTest(`${c.name}: ${c.after} round trip(s) from its first hand-out statement to the answer (step by step: ${c.before})`, async () => {
       const org = await newOrg();
       via = c.via;
       // Warm what a busy control plane has warm (the event prune's first run, statement preparation).
@@ -152,8 +154,8 @@ describe('the cold hand-out in one round trip, 10 ms a reply', () => {
       console.log(`[cold-hand-out] ${c.name}: step by step ${out.stepwise!.handOut} round trips in the hand-out (${out.stepwise!.total} in all, median create ${out.stepwise!.ms} ms), `
         + `one trip ${out.oneTrip!.handOut} (${out.oneTrip!.total} in all, median create ${out.oneTrip!.ms} ms)\n  stepwise:\n    ${out.stepwise!.stmts.join('\n    ')}\n  one trip:\n    ${out.oneTrip!.stmts.join('\n    ')}`);
       expect(out.stepwise!.handOut).toBe(c.before);
-      expect(out.oneTrip!.handOut).toBe(1);
-      expect(out.oneTrip!.total).toBe(out.stepwise!.total - (c.before - 1));
+      expect(out.oneTrip!.handOut).toBe(c.after);
+      expect(out.oneTrip!.total).toBe(out.stepwise!.total - (c.before - c.after));
     }, 60_000);
   }
 });
@@ -195,10 +197,21 @@ async function attempt(org: string, input: Record<string, unknown>): Promise<{ s
  *  beside the rest of the create (`done` resolves once the create has answered). */
 type During = (sandboxId: string, done: Promise<unknown>) => Promise<{ rest: Promise<void> } | void>;
 
+/** A read of a browser's whole row (db.select().from(browsers)): cleanIfDeleted's, which the trip's own read replaces. */
+const ROW_READ = /^select "id", "org_id", "sandbox_id", "name", /;
+
+/** `fn`'s statements that read a browser's whole row (ROW_READ), its own and the test's alike. */
+async function rowReadsOf<R>(fn: () => Promise<R>): Promise<{ result: R; rowReads: number }> {
+  const r = await roundTrips(fn, 0);
+  return { result: r.result, rowReads: r.stmts.filter((x) => ROW_READ.test(x.sql)).length };
+}
+
 /** The same create twice, its hand-out step by step then in one trip, `during` run at its last guest step: both
- *  states, and how many hand-out transactions the one-trip create sent. */
+ *  states, how many hand-out transactions the one-trip create sent, and how many whole-row reads of its browser each
+ *  made (the one-trip create one fewer: it judged a deletion from its own trip's read, as `rowReads` proves). */
 async function bothWays(org: string, input: Record<string, unknown>, during?: During) {
   const seen: Array<Awaited<ReturnType<typeof stateOf>>> = [];
+  const rowReads: number[] = [];
   let sent = 0;
   for (const fail of [true, false]) {
     failTrip = fail;
@@ -207,13 +220,21 @@ async function bothWays(org: string, input: Record<string, unknown>, during?: Du
     let resolveDone!: (x: unknown) => void;
     const done = new Promise((r) => { resolveDone = r; });
     if (during) atLastGuestStep = async (sid) => { staged = (await during(sid, done))?.rest ?? null; };
-    const answer = await attempt(org, input);
+    const { result: answer, rowReads: n } = await rowReadsOf(() => attempt(org, input));
     resolveDone(answer);
     if (staged) await staged;
     if (!fail) sent = trips - before;
+    rowReads.push(n);
     seen.push(await stateOf(lastSandbox, answer));
   }
-  return { stepwise: seen[0]!, oneTrip: seen[1]!, sent };
+  return { stepwise: seen[0]!, oneTrip: seen[1]!, sent, rowReads: { stepwise: rowReads[0]!, oneTrip: rowReads[1]! } };
+}
+
+/** The one-trip create sent one hand-out transaction and judged the browser from what it read there. */
+function usedTheTrip(r: Awaited<ReturnType<typeof bothWays>>) {
+  expect(r.sent).toBe(1);
+  expect(r.rowReads.stepwise).toBeGreaterThan(0);
+  expect(r.rowReads.oneTrip).toBe(r.rowReads.stepwise - 1);
 }
 
 describe('the one trip leaves what the step-by-step hand-out leaves', () => {
@@ -222,7 +243,7 @@ describe('the one trip leaves what the step-by-step hand-out leaves', () => {
       const org = await newOrg();
       via = c.via;
       const r = await bothWays(org, { ...c.input, metadata: { k: 'v' }, idle_timeout_minutes: 7 });
-      expect(r.sent).toBe(1);
+      usedTheTrip(r);
       expect(r.oneTrip).toEqual(r.stepwise);
       // And what that is: handed out and running, billed from its ready mark, created then ready.
       expect(r.oneTrip.answer).toMatchObject({ status: 201, browserStatus: 'running' });
@@ -244,6 +265,7 @@ describe('a cold hand-out that loses a race, as the step-by-step hand-out loses 
   dbTest('a browser deleted before its hand-out (a DELETE that found no sandbox to remove): 404, its sandbox deleted, unbilled, no browser.ready', async () => {
     const org = await newOrg();
     const r = await bothWays(org, { name: 'deleted' }, async (sid) => { await pg`UPDATE browsers SET deleted_at = now() WHERE id = ${await browserOf(sid)}`; });
+    usedTheTrip(r);
     expect(r.oneTrip).toEqual(r.stepwise);
     expect(r.oneTrip.answer).toEqual({ status: 404, error: 'not_found' });
     expect(r.oneTrip.row).toMatchObject({ ...NOT_HANDED_OUT, deleted: true, failed: false });
@@ -260,13 +282,15 @@ describe('a cold hand-out that loses a race, as the step-by-step hand-out loses 
       const id = await browserOf(sid);
       const other = await pg.reserve();
       await other`BEGIN`;
+      const [{ pid: holder }] = await other`SELECT pg_backend_pid() AS pid`;
       await other`SELECT 1 FROM browsers WHERE id = ${id} FOR UPDATE`;
       return { rest: (async () => {
         try {
           let waited = false;
           const until = Date.now() + 10_000;
           while (!waited && Date.now() < until) {
-            const [{ n }] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE 'update "browsers" set "ready_at"%'`;
+            const [{ n }] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity
+                                      WHERE ${holder}::int = ANY(pg_blocking_pids(pid)) AND query ILIKE 'update "browsers" set "ready_at"%'`;
             waited = n > 0;
             if (!waited) await new Promise((res) => setTimeout(res, 10));
           }
@@ -280,6 +304,7 @@ describe('a cold hand-out that loses a race, as the step-by-step hand-out loses 
         await done;
       })() };
     });
+    usedTheTrip(r);
     expect(r.oneTrip).toEqual(r.stepwise);
     expect(r.oneTrip.answer).toEqual({ status: 404, error: 'not_found' });
     expect(r.oneTrip.row).toMatchObject({ ...NOT_HANDED_OUT, deleted: true, failed: false });
@@ -293,6 +318,7 @@ describe('a cold hand-out that loses a race, as the step-by-step hand-out loses 
     const r = await bothWays(org, { name: 'failed' }, async (sid) => {
       await pg`UPDATE browsers SET failed_at = now(), last_error = 'the browser never answered (test)' WHERE id = ${await browserOf(sid)}`;
     });
+    usedTheTrip(r);
     expect(r.oneTrip).toEqual(r.stepwise);
     expect(r.oneTrip.answer).toEqual({ status: 500, error: 'browser_init_failed' });
     expect(r.oneTrip.row).toMatchObject({ ...NOT_HANDED_OUT, failed: true, deleted: true, last_error: 'the browser never answered (test)' });
@@ -310,9 +336,13 @@ describe('a warm-pool fill\'s cold hand-out', () => {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [org]: { browserWarmPool: true } });
     try {
       const seen: any[] = [];
+      const rowReads: number[] = [];
       for (const fail of [true, false]) {
         failTrip = fail;
-        const id = await fillPoolBrowser(org, { kind: 'headless', country: null });
+        const before = trips;
+        const { result: id, rowReads: n } = await rowReadsOf(() => fillPoolBrowser(org, { kind: 'headless', country: null }));
+        rowReads.push(n);
+        if (!fail) expect(trips - before).toBe(1);
         const [b] = await pg`SELECT pool_key IS NOT NULL AS pooled, ready_at IS NOT NULL AS ready, chromium_answered_at IS NOT NULL AS answered,
                                     deleted_at IS NULL AS live, sandbox_id FROM browsers WHERE id = ${id}`;
         const [w] = await pg`SELECT w.held, w.billed_through = b.ready_at AS billed_from_ready FROM sandbox_billing_watermark w JOIN browsers b ON b.sandbox_id = w.sandbox_id WHERE b.id = ${id}`;
@@ -321,6 +351,8 @@ describe('a warm-pool fill\'s cold hand-out', () => {
         const { sandbox_id: _sid, ...row } = b!;
         seen.push({ row, billing: w, pool: s!.pool, events: e!.n });
       }
+      // The one-trip fill judged its pooled row from the trip's own read.
+      expect(rowReads[1]).toBe(rowReads[0]! - 1);
       expect(seen[1]).toEqual(seen[0]);
       expect(seen[1]).toEqual({ row: { pooled: true, ready: true, answered: true, live: true }, billing: { held: null, billed_from_ready: true }, pool: true, events: 0 });
     } finally {

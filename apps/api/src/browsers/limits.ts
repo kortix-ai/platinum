@@ -128,14 +128,11 @@ export function expiredSql(p: '' | 's.'): SQL {
 
 /** started_ms := now, on a sandbox that carries a policy: the browser became ready (service.ts initialize). */
 export async function restartClock(sandboxId: string): Promise<void> {
-  await db.execute(restartClockSql(sandboxId));
-}
-
-/** restartClock as a statement, for a caller that sends it in its own transaction (service.ts handOutInOneTrip). */
-export const restartClockSql = (sandboxId: string): SQL => sql`
+  await db.execute(sql`
     UPDATE sandboxes SET metadata = jsonb_set(metadata, ${`{${LIFETIME_KEY},started_ms}`}::text[],
                                               to_jsonb(floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint))
-     WHERE id = ${sandboxId} AND jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object'`;
+     WHERE id = ${sandboxId} AND jsonb_typeof(metadata -> ${LIFETIME_KEY}) = 'object'`);
+}
 
 // ── org default idle timeout ────────────────────────────────────────────────
 

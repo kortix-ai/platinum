@@ -29,7 +29,7 @@ import { mintToken, SIGN_PATH, webBotAuthConfigured } from './webBotAuth';
 import { scopeAllows } from '../scopes';
 import { browserAgentCompatEnabled } from '../config';
 import { AGENT_COMPAT_ENV } from './image';
-import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, restartClockSql, type OnExpire } from './limits';
+import { LIFETIME_COLS, idleTimeoutFor, lifetimeCreateBody, lifetimeInputError, lifetimeView, restartClock, type OnExpire } from './limits';
 import { browserUsage, usageWanted } from './usage';
 import { egressCountryForRegion, landingRegionFor, normalizeToPublicRegion, publicRegionForDatacenter, resolveRegionToDatacenters } from '../regions';
 import { GENERAL_POOL } from '../hostPools';
@@ -1963,8 +1963,10 @@ async function initializeSteps(
     // Last, so the start tab's first request goes out as every later one will: through the proxy,
     // signed, with the profile's cookies, through a restricted browser's filter.
     if (input.start_url) await openStart(auth, id, sandboxId, input.start_url);
-    // A maximum run time counts from here, not from the create call (limits.ts CLOCK).
-    const clock = input.max_duration_minutes !== undefined;
+    // A maximum run time counts from here, not from the create call (limits.ts CLOCK). Its own statement,
+    // before the hand-out's transaction and never in it: that transaction would then hold this sandbox's row
+    // beside the billing watermark's (handOutInOneTrip).
+    if (input.max_duration_minutes !== undefined) await restartClock(sandboxId);
 
     // Answered before the exit check: ready (readyAt) once finishAfterAnswer has released the hold.
     // Every create but a restored one has seen Chromium answer by now (chromiumAnsweredAt); a
@@ -1973,21 +1975,22 @@ async function initializeSteps(
     // takes only an answered fill, so none is claimed while this create can still fail or pause it.
     const answered = !(restored || input.pool);
     if (!answerEarly) {
-      const now = new Date();
-      // In one round trip (handOutInOneTrip): the clock, the ready mark, billing from it, browser.ready, and the
-      // reads the hand-out below makes (the row, and the exposure its first URL is minted from), in one
-      // transaction: one round trip where the steps one by one take six (seven with the clock), 5-6 fewer, ~48-57 ms
-      // at Prod us-east's ~9.5 ms a round trip (2026-12-11). Its transaction failed, so nothing of it was kept: the
-      // same steps one by one, as before.
-      const inOne = await handOutInOneTrip(auth, id, sandboxId, now, { clock, answered, pooled: !!input.pool });
+      // In one round trip (handOutInOneTrip): the ready mark, billing from it, browser.ready, and the reads the
+      // hand-out below makes (the row, and the exposure its first URL is minted from), in one transaction, where
+      // the steps one by one took six: ~48 ms fewer at Prod us-east's ~9.5 ms a round trip (2026-12-11). An org
+      // with direct routing still reads its direct URL's host after it (mintCdp), as before.
+      const inOne = await handOutInOneTrip(auth, id, sandboxId, new Date(), { answered, pooled: !!input.pool });
       handOut.reads = inOne ? handedOutReads(inOne.reads) : null;
       if (!inOne) {
-        if (clock) await restartClock(sandboxId);
+        // Its transaction failed, so nothing of it was kept: the same steps one by one, as before. Only a browser
+        // not marked ready yet, which on this path is every one but one whose transaction committed and whose
+        // answer was lost: that one's billing and browser.ready went out with it, and are not sent twice.
+        const now = new Date();
         const readied = await db.update(browsers).set({ readyAt: now, updatedAt: now, ...(answered ? { chromiumAnsweredAt: now } : {}) })
-          .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id });
+          .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt), isNull(browsers.readyAt))).returning({ id: browsers.id });
         if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
       }
-    } else if (clock) await restartClock(sandboxId);
+    }
     // Where a create's steps spend their time, in order: pre= the reads before the sandbox create
     // (egress country, live template, profile exit, floor fill), sbx= the sandbox create (admission,
     // placement and, when it waits, the host's restore; a second create when the live image is gone),
@@ -2118,46 +2121,47 @@ type HandOutOpts = {
   created?: boolean;
   /** Chromium marked answered at the ready mark: a cold create that waited for it (initializeSteps). */
   answered?: boolean;
-  /** The maximum run time's clock restarted first (limits.ts restartClock): a cold create with one. */
-  clock?: boolean;
   /** A warm-pool fill's own hand-out: its pooled row read back (load `pooled`), and no exposure (no URL is minted). */
   pooled?: boolean;
 };
 
 /**
- * A browser handed out in one round trip, in one transaction: the clock's restart when it has a maximum run time
- * (`clock`), browser.created when a claim left it for now (`created`), its ready mark (with Chromium answered, for
- * `answered`), its billing started from that mark (billingHold.ts startBillingSql), browser.ready, its row and its
- * exposure read back (loadQuery and exposureQuery, in that order: `reads`), and COMMIT. Billing and browser.ready
- * only when the mark landed (the browser not deleted or failed meanwhile), as the separate steps do. The events go
- * to the org's webhooks once it has committed. Null when the transaction failed, so nothing of it was kept: the
- * caller then takes the steps one by one, as before (a COMMIT that landed but whose answer was lost would have its
- * events recorded twice). Used by flags.browser_fast_claim's claims that applied a viewport or CAPTCHA solving
- * first (claimFromPool), and by every cold create that is handed out when its steps end (initializeSteps).
+ * A browser handed out in one round trip, in one transaction: browser.created when a claim left it for now
+ * (`created`), its ready mark (with Chromium answered, for `answered`), its billing started from that mark
+ * (billingHold.ts startBillingSql), browser.ready, its row and its exposure read back (loadQuery and exposureQuery,
+ * in that order: `reads`), and COMMIT. Billing and browser.ready only when the mark landed (the browser not deleted
+ * or failed meanwhile), as the separate steps do. The events go to the org's webhooks once it has committed. Null
+ * when the transaction failed, so nothing of it was kept: the caller then takes the steps one by one, as before (a
+ * COMMIT that landed but whose answer was lost would have its events recorded twice, unless the caller's ready mark
+ * is guarded as initializeSteps' is). It locks the browser's row, then its billing watermark, and no other row:
+ * never the sandbox's, which a sandbox DELETE's billing preparation waits for while it holds that watermark
+ * (api/sandboxes.ts), across two connections no deadlock check sees. Used by flags.browser_fast_claim's claims that
+ * applied a viewport or CAPTCHA solving first (claimFromPool), and by every cold create that is handed out when its
+ * steps end (initializeSteps).
  */
 async function handOutInOneTrip(auth: AuthCtx, id: string, sandboxId: string, now: Date, opts: HandOutOpts = {}): Promise<{ ready: boolean; reads: unknown[] } | null> {
   const marked = sql`EXISTS (SELECT 1 FROM ${browsers} r WHERE r.id = ${id} AND r.ready_at IS NOT NULL AND r.deleted_at IS NULL AND r.failed_at IS NULL)`;
-  const first = [
-    ...(opts.clock ? [restartClockSql(sandboxId)] : []),
-    ...(opts.created ? [browserEventInsert(id, 'browser.created', 'starting')] : []),
-  ];
+  // Where each statement's answer is, in the order sent.
+  const at = { created: -1, mark: -1, ready: -1, reads: -1 };
   let answers: unknown[];
   try {
-    answers = await pipelinedTransaction(db, (tx) => tx.send([
-      ...first,
-      tx.update(browsers).set({ readyAt: now, updatedAt: now, ...(opts.answered ? { chromiumAnsweredAt: now } : {}) })
-        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id }),
-      startBillingSql(sandboxId, now, marked),
-      browserEventInsert(id, 'browser.ready', 'running', undefined, marked),
-      loadQuery(tx as never, auth, id, !!opts.pooled), ...(opts.pooled ? [] : [exposureQuery(tx as never, sandboxId)]),
-    ], { commit: true }));
+    answers = await pipelinedTransaction(db, (tx) => {
+      const q: Array<Parameters<typeof tx.send>[0][number]> = [];
+      if (opts.created) at.created = q.push(browserEventInsert(id, 'browser.created', 'starting')) - 1;
+      at.mark = q.push(tx.update(browsers).set({ readyAt: now, updatedAt: now, ...(opts.answered ? { chromiumAnsweredAt: now } : {}) })
+        .where(and(eq(browsers.id, id), isNull(browsers.deletedAt), isNull(browsers.failedAt))).returning({ id: browsers.id })) - 1;
+      q.push(startBillingSql(sandboxId, now, marked));
+      at.ready = q.push(browserEventInsert(id, 'browser.ready', 'running', undefined, marked)) - 1;
+      at.reads = q.push(loadQuery(tx as never, auth, id, !!opts.pooled)) - 1;
+      if (!opts.pooled) q.push(exposureQuery(tx as never, sandboxId));
+      return tx.send(q, { commit: true });
+    });
   } catch (e) {
     console.warn(`[browsers] ${id}: its hand-out in one transaction failed (${(e as Error).message}); handed out step by step`);
     return null;
   }
-  const k = first.length;
-  announceBrowserEvents([...(opts.created ? answers[k - 1] as RawBrowserEvent[] : []), ...answers[k + 2] as RawBrowserEvent[]]);
-  return { ready: (answers[k] as unknown[]).length > 0, reads: answers.slice(k + 3) };
+  announceBrowserEvents([...(at.created >= 0 ? answers[at.created] as RawBrowserEvent[] : []), ...answers[at.ready] as RawBrowserEvent[]]);
+  return { ready: (answers[at.mark] as unknown[]).length > 0, reads: answers.slice(at.reads) };
 }
 
 /** A cold create's hand-out reads (handOutInOneTrip `reads`): its row as load reads it, and its exposure. Null when the
