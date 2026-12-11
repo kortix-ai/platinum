@@ -70,12 +70,12 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/api/sandboxes.delete-settle-after-answer.int.test.ts: the watermark row locked from another connection; ON answers with tombstone, command, audit and pool freed while the settlement is held, then settles once to deleted_at; OFF still waits",
+   "id": "apps/api/src/api/sandboxes.delete-settle-after-answer.int.test.ts: watermark row locked from another connection; ON answers with tombstone, command, audit and pool freed while the settlement is held, then settles once to deleted_at; OFF, and ON with the after-answer bound full, still wait",
    "kind": "integration",
    "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32770/platinum_test bun test ./src/api/sandboxes.delete-settle-after-answer.int.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "route and pipeline.ts reverted to main (config kept so the test loads): 'setting ON' fails with 'DELETE did not answer while its settlement was held' after 3 s; the OFF and repeat tests pass"
+   "without_change": "route and pipeline.ts reverted to main (config kept so the test loads): 'setting ON' fails with 'DELETE did not answer while its settlement was held' after 3 s; with the bound check removed, the bound-full case fails with 'DELETE answered before its settlement with no room after the answer'"
   },
   {
    "id": "apps/api/src/db/commitTailEach.int.test.ts: answerAtCommit resolves at the acknowledged COMMIT, each tail reply as it lands, the checkout stays the tail's until it drains; a failing tail statement and a body that does not commit",
@@ -86,7 +86,7 @@
    "without_change": "main's pipeline.ts has no setCommitTailEach and no answerAtCommit: every case throws (tx.setCommitTailEach is not a function), 6 of 6 fail"
   },
   {
-   "id": "apps/api/src/deleteSettleAfterAnswer.test.ts: flag off by default, per-org override both ways, patch allow-list, shutdown drain bounded",
+   "id": "apps/api/src/deleteSettleAfterAnswer.test.ts: flag off by default, per-org override both ways, patch allow-list, bound of half the request pool, shutdown drain bounded",
    "kind": "unit",
    "command": "cd apps/api && bun test ./src/deleteSettleAfterAnswer.test.ts",
    "result": "pass",
