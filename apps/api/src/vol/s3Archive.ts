@@ -125,6 +125,10 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
       parts.push(bytes);
     }
     if (key && !op && method === 'PUT') await checkUpload(n, headers.get('content-type'));
+    // Time spent receiving the body and checking limits cannot count
+    // towards retention. The bucket policy must enforce the same floor
+    // at storage commit, including transit time.
+    if (!admin && !read && Date.parse(headers.get('x-amz-object-lock-retain-until-date')!) - Date.now() < b.minRetentionSeconds * 1000) throw denied();
     const data = Buffer.concat(parts);
     headers.set('x-amz-content-sha256', createHash('sha256').update(data).digest('hex'));
     const origin = b.testEndpoint ?? `https://s3.${b.region}.amazonaws.com`;
