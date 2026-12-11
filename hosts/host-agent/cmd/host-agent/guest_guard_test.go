@@ -85,6 +85,58 @@ func TestGuestWritebackScriptOnlyLowers(t *testing.T) {
 	}
 }
 
+// The dirty limits are held to the guest's RAM too: 15 % and 5 % of
+// MemTotal. A 512 MB guest's were 1 GiB and 128 MiB (sized to an unlimited
+// disk), more than its RAM, and a 170 MB upload's join ran it out of memory
+// with ~90 MB dirty or under writeback (Dev 2026-12-11). A 64 GB guest keeps
+// the disk's. An org's own disk rate (scriptFrom) is held the same way.
+func TestGuestWritebackHeldToTheRAM(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name     string
+		memK     int64
+		from     bool
+		hard, bg string
+	}{
+		{"a 512 MB guest", 470180, false, "72219648", "24073216"},
+		{"a 64 GB guest", 66700008, false, "1000000000", "125000000"},
+		{"a 512 MB guest at an org's rate", 470180, true, "72219648", "24073216"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\nMemFree:  1 kB\n", c.memK))
+			writeFile(t, root, "proc/sys/vm/dirty_bytes", "1000000000")
+			writeFile(t, root, "proc/sys/vm/dirty_background_bytes", "125000000")
+			writeFile(t, root, "proc/sys/vm/dirty_expire_centisecs", "500")
+			writeFile(t, root, "proc/sys/vm/dirty_writeback_centisecs", "100")
+			w := guestWritebackFor(vmRateLimits{}) // no disk limit: 1 GB and 125 MB
+			s := w.script()
+			if c.from {
+				s = guestWritebackFor(vmRateLimits{DiskMBps: 5000}).scriptFrom(w)
+			}
+			run := func() string {
+				out, err := exec.Command("sh", "-c", "R="+root+"\n"+s).CombinedOutput()
+				if err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+				return string(out)
+			}
+			run()
+			if got := readFile(t, root, "proc/sys/vm/dirty_bytes"); got != c.hard {
+				t.Errorf("dirty_bytes %s, want %s", got, c.hard)
+			}
+			if got := readFile(t, root, "proc/sys/vm/dirty_background_bytes"); got != c.bg {
+				t.Errorf("dirty_background_bytes %s, want %s", got, c.bg)
+			}
+			if out := run(); out != "" {
+				t.Errorf("steady state said %q", out)
+			}
+		})
+	}
+}
+
 // diskSim is what a fake guest's disks do each second.
 type diskSim struct {
 	busyMs       int              // io_ticks per second, uncapped
@@ -319,39 +371,58 @@ func TestPtGuardStopsADiskHogUnderItsCap(t *testing.T) {
 	}
 }
 
-// pt-control's memory.min follows what the group uses (plus 64 MiB),
-// between the floor and the smaller of 1 GiB and 1/16 of RAM, and its swap is
-// off: the control path's pages are never reclaimed under memory pressure.
-func TestPtGuardControlMemoryFollowsUse(t *testing.T) {
+// quietRoot is a fake guest with no pressure and its cgroups made, RAM memK.
+func quietRoot(t *testing.T, memK int64) string {
+	t.Helper()
+	root := t.TempDir()
+	cg := "sys/fs/cgroup/"
+	writeFile(t, root, cg+"cgroup.subtree_control", "")
+	writeFile(t, root, cg+"cgroup.procs", "1\n")
+	writeFile(t, root, "proc/1/comm", "pt-init\n")
+	writeFile(t, root, "proc/uptime", "123.45 1.0\n")
+	writeFile(t, root, "proc/pressure/io", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+	writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", memK))
+	writeFile(t, root, "run/pt/.keep", "")
+	for _, g := range []string{"pt-control", "pt-work"} {
+		writeFile(t, root, cg+g+"/cgroup.procs", "")
+	}
+	return root
+}
+
+// pt-control's memory.min follows what its processes hold resident
+// themselves (plus 64 MiB), never the page cache charged to the group (its
+// memory.current), between the floor (the smaller of 256 MiB and 1/8 of
+// RAM) and the smaller of 1 GiB and 1/16 of RAM; and its swap is off. On a
+// 512 MB Dev guest a fixed 256 MiB floor, and following memory.current, held
+// a 170 MB upload's page cache out of reclaim until the kernel killed the
+// agent mid-exec (2026-12-11).
+func TestPtGuardControlMemoryFollowsItsProcesses(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh")
 	}
 	for _, c := range []struct {
-		name          string
-		current, memK int64
-		want          string
+		name         string
+		own, current int64 // resident bytes of pt-control's processes; its memory.current
+		memK         int64
+		want         string
 	}{
-		{"use plus headroom", 500 << 20, 66700008, "591396864"},
-		{"capped at 1 GiB", 2 << 30, 66700008, "1073741824"},
-		{"capped at a sixteenth of a small guest", 500 << 20, 4194304, "268435456"},
-		{"never under the floor", 10 << 20, 66700008, "268435456"},
+		{"its processes plus headroom", 500 << 20, 2 << 30, 66700008, "591396864"},
+		{"page cache charged to the group is not protected", 10 << 20, 2 << 30, 66700008, "268435456"},
+		{"capped at 1 GiB", 2 << 30, 2 << 30, 66700008, "1073741824"},
+		{"capped at a sixteenth of a 4 GiB guest", 500 << 20, 500 << 20, 4194304, "268435456"},
+		{"an eighth of a 512 MB guest", 121 << 20, 300 << 20, 470180, "60183040"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			root := t.TempDir()
+			root := quietRoot(t, c.memK)
 			cg := "sys/fs/cgroup/"
-			writeFile(t, root, cg+"cgroup.subtree_control", "")
-			writeFile(t, root, cg+"cgroup.procs", "1\n")
-			writeFile(t, root, "proc/1/comm", "pt-init\n")
-			writeFile(t, root, "proc/uptime", "123.45 1.0\n")
-			writeFile(t, root, "proc/pressure/io", "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
-			writeFile(t, root, "proc/meminfo", fmt.Sprintf("MemTotal:       %d kB\n", c.memK))
-			writeFile(t, root, "run/pt/.keep", "")
-			for _, g := range []string{"pt-control", "pt-work"} {
-				writeFile(t, root, cg+g+"/cgroup.procs", "")
-			}
 			writeFile(t, root, cg+"pt-control/memory.current", fmt.Sprintf("%d\n", c.current))
-			cmd := exec.Command("sh", "pt-guard.sh")
-			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1")
+			// The guard puts itself in pt-control, and a fake cgroup.procs
+			// keeps the last pid written: the guard's own process stands for
+			// the control path, its statm faked before it starts (exec keeps
+			// the pid).
+			cmd := exec.Command("sh", "-c", `mkdir -p "$PT_GUARD_ROOT/proc/$$" && echo pt-guard > "$PT_GUARD_ROOT/proc/$$/comm" &&
+echo "300000 $PAGES 100 1 0 1000 0" > "$PT_GUARD_ROOT/proc/$$/statm" && exec sh pt-guard.sh`)
+			cmd.Env = append(os.Environ(), "PT_GUARD_ROOT="+root, "PT_GUARD_ONCE=1", fmt.Sprintf("PAGES=%d", c.own/4096))
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("guard: %v\n%s", err, out)
 			}
@@ -362,6 +433,37 @@ func TestPtGuardControlMemoryFollowsUse(t *testing.T) {
 				t.Errorf("memory.swap.max %q, want 0", got)
 			}
 		})
+	}
+}
+
+// A control process an exec started is in pt-work, where a current agent
+// starts every exec: the guard moves it to pt-control, and pt-ka (the host
+// starts it through an exec; it never forks) to oom_score_adj -900, below
+// every command and above the agent (-999, set by the agent itself). The
+// work stays, and nothing else's oom_score_adj is touched.
+func TestPtGuardTakesItsControlProcessesOutOfTheWork(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := quietRoot(t, 470180)
+	cg := "sys/fs/cgroup/"
+	writeFile(t, root, cg+"pt-work/cgroup.procs", "77\n78\n")
+	writeFile(t, root, "proc/77/comm", "pt-ka\n")
+	writeFile(t, root, "proc/77/oom_score_adj", "0\n")
+	writeFile(t, root, "proc/78/comm", "node\n")
+	writeFile(t, root, "proc/78/oom_score_adj", "0\n")
+	runGuard(t, root, "PT_GUARD_ONCE=1")
+	if got := readFile(t, root, cg+"pt-control/cgroup.procs"); got != "77" {
+		t.Errorf("pt-control holds %q, want pt-ka (77)", got)
+	}
+	if got := readFile(t, root, "proc/77/oom_score_adj"); got != "-900" {
+		t.Errorf("pt-ka's oom_score_adj %q, want -900", got)
+	}
+	if got := readFile(t, root, "proc/78/oom_score_adj"); got != "0" {
+		t.Errorf("the work's oom_score_adj %q, want 0", got)
+	}
+	if got := readFile(t, root, cg+"pt-work/cgroup.procs"); got != "77\n78" {
+		t.Errorf("pt-work was rewritten: %q", got)
 	}
 }
 

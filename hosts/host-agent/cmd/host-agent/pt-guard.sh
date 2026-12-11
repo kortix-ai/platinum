@@ -8,9 +8,15 @@
 #   isolation  cgroup v2 pt-control (the in-guest agent, the network
 #              keepalive, the terminal holder, this guard) and pt-work
 #              (everything else). Every second, anything else found in
-#              pt-control or the root group moves to pt-work: exec children of
-#              the agent start in its group. pt-control gets cpu.weight 1000
-#              (pt-work 100) and memory.min, so its pages and CPU survive.
+#              pt-control or the root group moves to pt-work: an older agent's
+#              exec children start in its group (a current one starts them in
+#              pt-work). Every 10 s a control process found in pt-work (one an
+#              exec started, as the host starts pt-ka) moves to pt-control.
+#              pt-control gets cpu.weight 1000 (pt-work 100) and memory.min
+#              (see follow_min), so its pages and CPU survive.
+#   oom        pt-ka runs at oom_score_adj -900 (it never forks): the kernel's
+#              OOM killer takes every process at 0 first, then pt-ka, then the
+#              agent, which runs at -999 itself (invm-agent control.go).
 #   stall      the guest is stalled on its disk when io "full" pressure
 #              (PSI: every task stalled on I/O) is high AND one of its own
 #              virtio disks had I/O in flight for at least BUSY_ON % (50) of
@@ -145,8 +151,8 @@
 # PT_GUARD_PSI_CEIL PT_GUARD_CEIL_SECS PT_GUARD_HOLD_SECS
 # PT_GUARD_BUSY_ON (% of an interval a virtio disk had I/O in flight)
 # PT_GUARD_WRITER_MIN_BPS (the least write rate that makes a process a writer)
-# PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes)
-# PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM).
+# PT_GUARD_CONTROL_MIN (memory.min floor of pt-control, bytes; default the smaller of 256 MiB and 1/8 of RAM)
+# PT_GUARD_CONTROL_MAX (its ceiling; default the smaller of 1 GiB and 1/16 of RAM, never under the floor).
 # PT_GUARD_CACHE_FLOOR (bytes kept out of pt-work's memory.high; default 1/10 of RAM, 1-8 GiB; see ceiling)
 # PT_GUARD_MEM_ON PT_GUARD_MEM_ON_SECS PT_GUARD_MEM_OFF PT_GUARD_MEM_OFF_SECS
 # PT_GUARD_MEM_FREEZE_SECS PT_GUARD_MEM_KILL_SECS (0 turns the kill off)
@@ -175,7 +181,7 @@ CEIL_SECS=${PT_GUARD_CEIL_SECS:-30}
 HOLD_SECS=${PT_GUARD_HOLD_SECS:-300}
 BUSY_ON=${PT_GUARD_BUSY_ON:-50}
 WRITER_MIN_BPS=${PT_GUARD_WRITER_MIN_BPS:-1000000}
-CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-268435456}
+CONTROL_MIN=${PT_GUARD_CONTROL_MIN:-}
 CONTROL_MAX=${PT_GUARD_CONTROL_MAX:-}
 CACHE_FLOOR=${PT_GUARD_CACHE_FLOOR:-}
 MEM_ON=${PT_GUARD_MEM_ON:-20}
@@ -245,6 +251,15 @@ setup() {
 	done
 	echo 1000 > "$CG/pt-control/cpu.weight" 2>/dev/null
 	echo 100 > "$CG/pt-work/cpu.weight" 2>/dev/null
+	# The floor is the smaller of 256 MiB and an eighth of RAM: a fixed
+	# 256 MiB was 56 % of a 512 MB guest's 459 MiB, and with ~122 MiB of it
+	# the agents' own locked pages, the rest held page cache out of reclaim
+	# (see follow_min).
+	t=$(mem_total)
+	if [ -z "$CONTROL_MIN" ]; then
+		CONTROL_MIN=268435456
+		[ "$t" -gt 0 ] && [ $((t / 8)) -lt "$CONTROL_MIN" ] && CONTROL_MIN=$((t / 8))
+	fi
 	echo "$CONTROL_MIN" > "$CG/pt-control/memory.min" 2>/dev/null
 	# Never swapped (where the guest has swap at all): the control path's
 	# pages stay in RAM.
@@ -252,23 +267,32 @@ setup() {
 	echo $$ > "$CG/pt-control/cgroup.procs" 2>/dev/null
 	if [ -z "$CONTROL_MAX" ]; then
 		CONTROL_MAX=1073741824
-		[ -r "$R/proc/meminfo" ] && while read -r k v _; do
-			[ "$k" = MemTotal: ] && [ $((v * 1024 / 16)) -lt "$CONTROL_MAX" ] && CONTROL_MAX=$((v * 1024 / 16))
-		done < "$R/proc/meminfo"
+		[ "$t" -gt 0 ] && [ $((t / 16)) -lt "$CONTROL_MAX" ] && CONTROL_MAX=$((t / 16))
 		[ "$CONTROL_MAX" -lt "$CONTROL_MIN" ] && CONTROL_MAX=$CONTROL_MIN
 	fi
 	return 0
 }
 
-# follow_min: pt-control's memory.min follows what the group uses, plus
+# follow_min: pt-control's memory.min follows what its processes hold
+# resident themselves (statm: their binaries, libraries and heaps), plus
 # 64 MiB, between CONTROL_MIN and CONTROL_MAX. A fixed floor left the agent's
 # and ptxp's file pages (their binaries) past it reclaimable under memory
 # pressure (main2 2026-11-05: 458 MB used against 256 MB protected), and a
-# page read back from a stalled disk stalls the exec it serves.
+# page read back from a stalled disk stalls the exec it serves. Not the
+# group's memory.current: that also counts the page cache charged there, what
+# the agent's write_file wrote and what an older agent's exec children wrote.
+# Protected, a 170 MB upload and its join on a 512 MB guest could not be
+# reclaimed, ~90 MB of it dirty, and the kernel killed the agent mid-exec
+# (Dev 2026-12-11).
 follow_min() {
-	cur=
-	read -r cur 2>/dev/null < "$CG/pt-control/memory.current" || return 0
-	want=$((cur + 67108864))
+	[ -r "$CG/pt-control/cgroup.procs" ] || return 0
+	own=0
+	while read -r p; do
+		r=0
+		read -r _ r _ 2>/dev/null < "$R/proc/$p/statm" || r=0
+		own=$((own + ${r:-0} * 4096))
+	done < "$CG/pt-control/cgroup.procs"
+	want=$((own + 67108864))
 	[ "$want" -lt "$CONTROL_MIN" ] && want=$CONTROL_MIN
 	[ "$want" -gt "$CONTROL_MAX" ] && want=$CONTROL_MAX
 	have=
@@ -277,6 +301,28 @@ follow_min() {
 	d=$((want - ${have:-0}))
 	[ "$d" -lt 0 ] && d=$((-d))
 	[ "$d" -gt 16777216 ] && echo "$want" > "$CG/pt-control/memory.min" 2>/dev/null
+	return 0
+}
+
+# control_from_work: a control process in pt-work moves to pt-control. A
+# current agent starts every exec there from its first instruction, so what an
+# exec starts for the control path (the host starts pt-ka through one) stays
+# there unless moved. Then pt-ka goes to oom_score_adj -900 (see oom): it
+# never forks, so nothing inherits it.
+control_from_work() {
+	[ -r "$CG/pt-work/cgroup.procs" ] && while read -r p; do
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || [ -n "$c" ] || continue
+		control_comm "$c" && echo "$p" > "$CG/pt-control/cgroup.procs" 2>/dev/null
+	done < "$CG/pt-work/cgroup.procs"
+	[ -r "$CG/pt-control/cgroup.procs" ] && while read -r p; do
+		c=
+		read -r c 2>/dev/null < "$R/proc/$p/comm" || [ -n "$c" ] || continue
+		[ "$c" = pt-ka ] || continue
+		a=
+		read -r a 2>/dev/null < "$R/proc/$p/oom_score_adj"
+		[ "$a" = -900 ] || echo -900 > "$R/proc/$p/oom_score_adj" 2>/dev/null
+	done < "$CG/pt-control/cgroup.procs"
 	return 0
 }
 
@@ -863,7 +909,7 @@ TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
 	move_from "$CG/pt-control"
-	[ $((tick % 10)) = 0 ] && { guest_kind; follow_min; work_high; }
+	[ $((tick % 10)) = 0 ] && { guest_kind; control_from_work; follow_min; work_high; }
 	tick=$((tick + 1))
 	# Memory first: a box short of memory also looks stalled on its disk (the
 	# evicted binaries are read back), and the cure is memory, not slower

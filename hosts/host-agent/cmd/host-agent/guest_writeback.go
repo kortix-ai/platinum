@@ -21,6 +21,15 @@ package main
 // sync or a freeze always has at most about two seconds of the disk to write
 // back. Dirty data is written back after 5 s instead of 30, so what the guest
 // wrote reaches the host's device, and its RPO, within seconds.
+//
+// They are also held to the guest's RAM: the hard limit to 15 % of MemTotal,
+// the background one to 5 % (guestDirtyHardRAMPct, guestDirtyBgRAMPct), read
+// in the guest by the script (a live resize changes it). Sized to the disk
+// alone, a 512 MB guest's hard limit was 1 GiB, more than its RAM, so no
+// writer was ever throttled: a 170 MB upload's join left ~90 MB dirty or under
+// writeback when the guest ran out of memory and the kernel killed the agent
+// mid-exec (Dev 2026-12-11). Kept from boot by the baseline exec, which runs
+// right after it: the command line (cmdline) stays sized to the disk.
 
 import (
 	"fmt"
@@ -38,7 +47,29 @@ const (
 	guestDirtyExpireCs = 500
 	// How often the flusher wakes (centiseconds): 1 s, not 5.
 	guestDirtyWritebackCs = 100
+	// The most of the guest's RAM (MemTotal) each limit may be, in percent.
+	guestDirtyHardRAMPct = 15
+	guestDirtyBgRAMPct   = 5
 )
+
+// guestDirtyRAMCap is the script's prologue: mt, the guest's MemTotal in
+// bytes (0 unknown), and ramcap, which lowers want (and base, when set) to a
+// dirty key's share of it. Read in the shell like guestZram's, never in awk.
+var guestDirtyRAMCap = fmt.Sprintf(`mt=0
+[ -r "$R/proc/meminfo" ] && while read -r k v _; do [ "$k" = MemTotal: ] && { mt=$((v * 1024)); break; }; done < "$R/proc/meminfo"
+ramcap() {
+  cap=
+  [ "$mt" -gt 0 ] || return 0
+  case $k in
+  dirty_bytes) cap=$((mt * %d / 100)) ;;
+  dirty_background_bytes) cap=$((mt * %d / 100)) ;;
+  *) return 0 ;;
+  esac
+  [ "$want" -gt "$cap" ] && want=$cap
+  [ -n "${base:-}" ] && [ "$base" -gt "$cap" ] && base=$cap
+  return 0
+}
+`, guestDirtyHardRAMPct, guestDirtyBgRAMPct)
 
 // guestWriteback is the guest's writeback limits for a disk of lim's rate.
 type guestWriteback struct {
@@ -74,13 +105,14 @@ func guestWritebackFor(lim vmRateLimits) guestWriteback {
 // it is script exactly. Otherwise a key still at the host's value (what a
 // boot or capture on this host set) is also raised to w's: an org given a
 // faster disk than the host's is not held to the host's dirty limits after a
-// restore. Lowering is as in script.
+// restore. Lowering is as in script, and both values are held to the RAM.
 func (w guestWriteback) scriptFrom(host guestWriteback) string {
 	if w == host {
 		return w.script()
 	}
-	return fmt.Sprintf(`for kv in dirty_bytes=%d=%d dirty_background_bytes=%d=%d dirty_expire_centisecs=%d=%d dirty_writeback_centisecs=%d=%d; do
+	return guestDirtyRAMCap + fmt.Sprintf(`for kv in dirty_bytes=%d=%d dirty_background_bytes=%d=%d dirty_expire_centisecs=%d=%d dirty_writeback_centisecs=%d=%d; do
   k=${kv%%%%=*} rest=${kv#*=} want=${rest%%%%=*} base=${rest#*=}
+  ramcap
   have=$(cat "$R/proc/sys/vm/$k" 2>/dev/null) || continue
   [ -n "$have" ] || continue
   if [ "$have" = 0 ] || [ "$have" -gt "$want" ] 2>/dev/null || { [ "$have" = "$base" ] && [ "$want" -gt "$have" ] 2>/dev/null; }; then
@@ -102,11 +134,14 @@ func (w guestWriteback) cmdline() string {
 // resumed from memory never boots again, and one booted before this kept the
 // defaults. Each key is only ever lowered (an image that sets a tighter one
 // keeps it), a ratio-based limit (its *_bytes key 0) counts as unbounded, and
-// it prints one line per change, nothing in the steady state. Paths are under
+// it prints one line per change, nothing in the steady state. The two dirty
+// limits are held to their share of the guest's RAM (guestDirtyRAMCap); a
+// guest resized up keeps the lower value until its next boot. Paths are under
 // $R so a test can run it on a fake root.
 func (w guestWriteback) script() string {
-	return fmt.Sprintf(`for kv in dirty_bytes=%d dirty_background_bytes=%d dirty_expire_centisecs=%d dirty_writeback_centisecs=%d; do
-  k=${kv%%=*} want=${kv#*=}
+	return guestDirtyRAMCap + fmt.Sprintf(`for kv in dirty_bytes=%d dirty_background_bytes=%d dirty_expire_centisecs=%d dirty_writeback_centisecs=%d; do
+  k=${kv%%=*} want=${kv#*=} base=
+  ramcap
   # cat, not read: dash reads a byte at a time, and a /proc/sys file answers
   # any read past offset 0 with end of file (3000 read as "3").
   have=$(cat "$R/proc/sys/vm/$k" 2>/dev/null) || continue
