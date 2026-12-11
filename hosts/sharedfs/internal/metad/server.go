@@ -97,6 +97,7 @@ func DefaultConfig() Config {
 }
 
 type Server struct {
+	orgw   orgWrites // per-org write budget (orgfair.go)
 	cfg    Config
 	kv     KV
 	chunks *ChunkStore
@@ -159,6 +160,8 @@ func New(cfg Config, kv KV) (*Server, error) {
 	s.trash.s, s.trash.kick = s, make(chan struct{}, 1)
 	s.stats.ops = map[string]*opStats{}
 	s.live.init()
+	s.orgw.srv = s
+	go s.orgw.logLoop(s.quit)
 	if cfg.S3Endpoint != "" {
 		c, err := NewS3(cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket, cfg.S3Prefix, cfg.S3Access, cfg.S3Secret)
 		if err != nil {
@@ -500,7 +503,7 @@ func (s *Server) Stats() map[string]any {
 		"groups": s.stats.groups.Load(), "group_batches": s.stats.groupBatches.Load(), "group_halvings": groupHalvings.Load(),
 		"shared_groups": sharedGroups.Load(), "shared_group_ops": sharedGroupOps.Load(),
 		"hot_groups": hotGroups.Load(), "hot_ops": hotOps.Load(), "hot_shed": hotShed.Load(), "hot_fallback": hotFallback.Load(), "hot_fastfail": hotFastFail.Load(), "hot_parked": hotParked.Load(),
-		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "gc": s.gcStats.out(),
+		"chunks": cs.Stats(), "put_admit": putAdmit.stats(), "fresh_full": freshFull.Load(), "fresh_bytes": freshTotal.Load(), "s3_put_slots_busy": len(s3PutSlot), "txn": txStats.out(), "live": s.live.out(), "org_writes": s.orgw.out(), "gc": s.gcStats.out(),
 		"access":    s.stats.access.out(),
 		"ops_total": s.stats.opsTotal.Load(), "eio": s.stats.eio.Load(),
 		"store_refused": s.stats.storeRefused.Load(),

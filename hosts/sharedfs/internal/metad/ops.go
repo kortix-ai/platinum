@@ -322,12 +322,16 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 		var le *leasedErr
 		h := ShedHook.Load()
 		shed := h != nil && (*h)(round)
-		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
+		var shedResp *wire2.Resp
+		if shed || !v.admitShared(cid, ep, req, &shedResp, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
 			if kvRetries > 0 {
 				// an earlier attempt failed in the store and may have
 				// committed: "shed, nothing done" would be a lie; the client
 				// re-sends the same id and the idempotency record answers
 				return &wire2.Resp{Errno: wire2.EUNKNOWN, Detail: "metad overloaded after a store error: outcome unknown, re-send"}, attempts
+			}
+			if shedResp != nil {
+				return shedResp, attempts
 			}
 			return &wire2.Resp{Errno: wire2.EBUSY, Detail: "metad overloaded: shared op shed, retry", RetryMs: 200}, attempts
 		}

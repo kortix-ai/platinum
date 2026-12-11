@@ -736,6 +736,25 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"org": org})
 	}))
+	// an org's write budget (orgfair.go): ops/s and burst; ops=0 clears it
+	mux.HandleFunc("PUT /org/{org}/write-ops", loop(func(w http.ResponseWriter, r *http.Request) {
+		org := r.PathValue("org")
+		ops, e1 := strconv.ParseInt(r.URL.Query().Get("ops"), 10, 64)
+		burst, e2 := int64(0), error(nil)
+		if b := r.URL.Query().Get("burst"); b != "" {
+			burst, e2 = strconv.ParseInt(b, 10, 64)
+		}
+		if !validOrg(org) || e1 != nil || e2 != nil || ops < 0 || burst < 0 {
+			http.Error(w, "bad org, ops or burst", 400)
+			return
+		}
+		if err := s.SetOrgWriteOps(org, ops, burst); err != nil {
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]int64{"ops": ops, "burst": burst})
+	}))
 	// every chunk a volume can still read (retain.go Reach), one sha256 hex
 	// per line: what the block sweep keeps of the volume's org store
 	// (apps/api/src/vol/sweep.ts). An error ends the body without the last

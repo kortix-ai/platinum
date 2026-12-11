@@ -849,6 +849,8 @@ func (v *Volume) batch(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 			return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "op " + op.Op + " not allowed in a batch"}, FailAt: i}, 0
 		}
 	}
+	// the org's write budget (orgfair.go): a batch over it waits, never fails
+	v.admitBatch(len(r.Ops))
 	bytes := 0
 	for i := range r.Ops {
 		bytes += len(r.Ops[i].Data) + 200 + len(r.Ops[i].Name) + len(r.Ops[i].Name2)

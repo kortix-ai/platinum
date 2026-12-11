@@ -200,6 +200,8 @@ const TIER_NUMERIC_FIELDS = new Set([
   'maxRunners',
   // Volumes v1 tier bundle (volLimits below).
   'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  // Shared volumes: the org's write ops per second at each metadata service (sfsOrgWriteOps).
+  'sfsWriteOpsPerSec',
   // Runners: the longest one job of the org may run, in minutes (runnerJobLimitMs).
   'runnerMaxJobMinutes',
   // API runner VMs (POST /v1/sandboxes {runner}): live ones at once, vCPUs per VM,
@@ -321,6 +323,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
   'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
   'volAsyncIndex', 'volRpo',
@@ -4317,6 +4320,19 @@ export function volLimits(orgId: string): VolLimits {
   try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
   const tierName = typeof o?.tier === 'string' ? o.tier : 'free';
   return resolveVolLimits(tierName, o && typeof o === 'object' ? o : {});
+}
+
+/**
+ * The write ops per second one org may send to each shared-volume metadata
+ * service (metad orgfair.go): limits.org_overrides[org].sfsWriteOpsPerSec, a
+ * whole number; 0 = the service's own default (SFS_ORG_WRITE_OPS). Sent with
+ * every metering pass, so clearing the override restores the default there.
+ */
+export function sfsOrgWriteOps(orgId: string): number {
+  let o: any;
+  try { o = resolveOrgEntry(orgId); } catch { o = undefined; }
+  const v = o?.sfsWriteOpsPerSec;
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : 0;
 }
 
 /** volLimits plus what produced it: the tier, the tier's limits alone, and the org's own override fields. */
