@@ -441,6 +441,70 @@ describe('fail closed, resume', () => {
     expect(keys(got)).toEqual(keys(base));
   });
 
+  describe('a retained old version naming a missing map segment', () => {
+    // vol000 (live): roots c0, c1, c2, the head c2; every commit a day old.
+    const setup = (missingIn: number[]) => {
+      const base = world(5, 6, 10);
+      const v = base.vols[0]!;
+      v.headCommitId = 'c2';
+      const seg = sha('gone-seg');
+      // The missing segment names blocks nothing else names, old enough to reclaim.
+      const only = [sha('only-1'), sha('only-2')];
+      for (const b of only) base.store.set(okey('blocks', b), { size: 7, mtimeMs: NOW - 100 * H });
+      base.store.set(okey('maps', seg), { size: 7, mtimeMs: NOW - 100 * H });
+      for (const i of missingIn) v.roots[i]!.segments.push(seg);
+      const got = clone(base);
+      const io = fakeIO(got, { p: null });
+      io.roots = async (x: SweepVolume) => (x as Vol).roots.map((r, i) => ({ imageKey: r.key, indexKey: r.key, ...(x.id === v.id ? { commitId: `c${i}`, createdAtMs: NOW - 24 * H } : {}) })) as SweepRoot[];
+      // No read finds it (the store keeps the segment's object, but its bytes are gone everywhere a read looks).
+      const readMap = io.readMap.bind(io);
+      io.readMap = async (s: string) => (s === seg ? null : readMap(s));
+      return { base, got, io, v, seg, only };
+    };
+    const opts = { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4, parallel: 1 };
+
+    test('fences only itself: the org is swept, the root\'s other blocks are kept, the outcome names it', async () => {
+      const { base, got, io, v, seg, only } = setup([1]);
+      const out = await sweepSharded(io, opts);
+      expect(out.complete).toBe(true);
+      expect(out.brokenRoots).toEqual([{ volumeId: v.id, commitId: 'c1', segment: seg }]);
+      expect(out.quarantined).toBeGreaterThan(0);
+      // Everything any readable root reaches is still where it was: c1's own
+      // pages and other segments included, and the missing segment's sha.
+      for (const r of base.vols.filter((x) => !x.deleted).flatMap((x) => x.roots)) {
+        for (const s of [...r.pages, ...r.segments, ...r.segments.flatMap((g) => (g === seg ? [] : base.maps.get(g) ?? []))]) {
+          for (const kind of KINDS) if (base.store.has(okey(kind, s))) expect(got.store.has(okey(kind, s))).toBe(true);
+        }
+      }
+      // What only the missing segment named is reclaimed like any garbage.
+      for (const b of only) expect(got.store.has(okey('blocks', b))).toBe(false);
+    });
+
+    test('the head naming it still aborts the org, nothing deleted', async () => {
+      const { base, got, io, v, seg } = setup([2]);
+      const run = sweepSharded(io, opts);
+      await expect(run).rejects.toThrow(`volume ${v.id} root c2: maps/${seg} is referenced but missing`);
+      expect(keys(got)).toEqual(keys(base));
+    });
+
+    test('a segment fenced by an old version and named by the head too aborts, whichever reads it first', async () => {
+      for (const order of [[1, 2], [2, 1]]) {
+        const { base, got, io, v } = setup([1, 2]);
+        const roots = io.roots.bind(io);
+        io.roots = async (x: SweepVolume) => { const rs = await roots(x); return x.id === v.id ? [rs[0]!, ...order.map((i) => rs[i]!)] : rs; };
+        await expect(sweepSharded(io, opts)).rejects.toThrow('is referenced but missing');
+        expect(keys(got)).toEqual(keys(base));
+      }
+    });
+
+    test('a volume whose head is not known aborts as before', async () => {
+      const { base, got, io, v } = setup([1]);
+      v.headCommitId = undefined;
+      await expect(sweepSharded(io, opts)).rejects.toThrow('is referenced but missing');
+      expect(keys(got)).toEqual(keys(base));
+    });
+  });
+
   test('a progress save that fails does not stop the saves after it', async () => {
     const base = world(9, 12, 20);
     const got = clone(base);

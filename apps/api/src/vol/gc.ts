@@ -40,7 +40,7 @@ import { mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
 import { optionalMountStats } from './optionalMounts';
 import { BOOT_TRACE_FILE, deleteVolume, emptyImage, ensureEmptyImage, LIVE_MOUNT_STATES, recordSweep } from './service';
-import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
+import { eachLimit, sweepSharded, SweepAbort, REACH_PART_BYTES, trashAction, type Census, type DryRunCandidates, type HeadDedup, type BrokenRoot, type SweepIO, type SweepListed, type SweepProgress, type SweepRoot } from './sweep';
 import { platformSweepIO } from './platformSweep';
 import { flushPendingMeta, heldMetaShas, loadMetaBody, readWithMetaFallback, verifyHeldMeta, META_UNFLUSHED_SWEEP_BLOCK_MS } from './meta';
 import { healStalePending, pendingBlockShas, reapLostPendingBlocks, reconcileFastAck } from './fastack';
@@ -1173,7 +1173,7 @@ function sweepDb(): typeof db {
   return sweepClient;
 }
 
-type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
+type OrgSweepResult = { org: string; ran: boolean; reason?: string; kept?: string; live: number; listed: number; quarantined: number; skippedRelive: number; trashDeleted: number; trashRestored: number; deletedMissing?: number; brokenRoots?: BrokenRoot[]; resumed?: boolean; paused?: boolean; infra?: boolean; billPending?: number; walk?: SweepWalkStats };
 /** What one call's walk and recipe resolve read. */
 type SweepWalkStats = { rootReads: number; mapReads: number; reachHits: number; recipeReads: number; recipeListed: number; wholeBlocks: number; cblkRecords: number; resolveMs: number; peakReachBytes: number };
 
@@ -1448,6 +1448,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
             id: v.id, ageKey: `${v.createdAt.toISOString()}|${v.id}`, deleted: !!v.deletedAt, chunked: chunked || preconverted.has(v.id),
             logicalBytes: Number(v.logicalBytes ?? 0),
             head: measured ? { commitId: v.headCommitId!, logicalBytes: Number(v.logicalBytes), fork: !!v.forkedFromVolumeId } : undefined,
+            // Lets a broken old version fence itself (sweep.ts walkRoots); never the head.
+            headCommitId: !v.deletedAt && v.headCommitId ? v.headCommitId : undefined,
           };
         });
         if (page.length < VOLUME_PAGE) return;
@@ -1672,6 +1674,15 @@ export async function sweepOrg(org: string, opts: { dryRun?: boolean; now?: numb
     if (out.deletedMissing) {
       res.deletedMissing = out.deletedMissing;
       console.warn(`[vol-gc] sweep ${org}: ${out.deletedMissing} object(s) of recently deleted volumes are already gone; skipped`);
+    }
+    if (out.brokenRoots?.length) {
+      // Old versions (never a head) that name a map segment no store holds:
+      // fenced, so the org's sweep went on. That version cannot be read back
+      // whole; the volume's head and every other version are unaffected.
+      res.brokenRoots = out.brokenRoots;
+      const list = out.brokenRoots.slice(0, 10).map((b) => `${b.volumeId} commit ${b.commitId} maps/${b.segment}`).join('; ');
+      console.warn(`[vol-gc] sweep ${org}: ${out.brokenRoots.length} retained old version(s) name a missing map segment, fenced (the rest of what they reach is kept): ${list}`);
+      captureMessage('volume block sweep fenced a broken old version', 'warning', { alertKey: 'vol_sweep_broken_root', org, count: out.brokenRoots.length, broken: out.brokenRoots.slice(0, 10) });
     }
     if (!out.complete) {
       res.paused = true;
@@ -2030,7 +2041,8 @@ async function blockSweepRun(opts: BlockSweepOpts): Promise<OrgSweepResult[]> {
         // Stopped for a deploy or a pause: not the org's fault, and its finished shards are saved.
         if (halted() && !r.ran) { lost = true; lostWhy = haltReason(); break; }
         console.log(`[vol-gc] sweep ${org}: ${r.paused ? 'sliced, resumes next round' : r.reason ? 'stopped' : 'finished'}${r.resumed ? ' (resumed)' : ''}: `
-          + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`);
+          + `live ${r.live}, listed ${r.listed}, quarantined ${r.quarantined}, trash deleted ${r.trashDeleted}, restored ${r.trashRestored}`
+          + `${r.brokenRoots?.length ? `, broken old versions fenced ${r.brokenRoots.length}` : ''}`);
         if (r.paused) { next.push(org); continue; }
         const tries = infraTries.get(org) ?? 0;
         if (r.infra && tries < waits.length) {
