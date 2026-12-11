@@ -185,6 +185,35 @@ pub fn long_run_message(name: &str, up_secs: u64, today_usd: Option<f64>) -> Str
     )
 }
 
+/// The box key at `path` made this user's again when it is there but cannot
+/// be read: the files API writes the home as root (0600), so a key renewed
+/// or repaired through it is root's until box setup hands it back, and
+/// until then `keep_awake` cannot tell Platinum the box is in use (main2,
+/// 2026-11-26: stopped three times in a day with its sessions busy). A box
+/// lets dev sudo; true when the key reads now.
+fn reclaim_key(path: &Path) -> bool {
+    match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+        _ => return false,
+    }
+    // SAFETY: getuid and getgid cannot fail.
+    let owner = unsafe { format!("{}:{}", libc::getuid(), libc::getgid()) };
+    let config = path.with_file_name("config.toml");
+    let mut files = vec![path.as_os_str()];
+    if config.exists() {
+        files.push(config.as_os_str());
+    }
+    let ok = std::process::Command::new("sudo")
+        .args(["-n", "chown", &owner])
+        .args(&files)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    ok && std::fs::File::open(path).is_ok()
+}
+
 /// Seconds since this box booted (`/proc/uptime`): how long it has run.
 fn uptime_secs() -> Option<u64> {
     std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse::<f64>().ok().map(|s| s as u64)
@@ -220,8 +249,18 @@ pub async fn keep_awake() {
         }
         if ctx.is_none() {
             ctx = Ctx::from_env(&Default::default()).ok();
+            if ctx.is_none() && reclaim_key(&ptxp_api::config::credentials_path()) {
+                ctx = Ctx::from_env(&Default::default()).ok();
+            }
         }
-        let Some(c) = ctx.as_ref() else { continue };
+        let Some(c) = ctx.as_ref() else {
+            // In use, and Platinum is not told: its idle timer stops the box
+            // under its user. Said in the verdict, for `ptxp doctor`.
+            if v.busy {
+                let _ = std::fs::write(hold_dir.join(AWAKE_FILE), format!("{} busy {} (not told: this box has no readable key)\n", ptxp_term::hold::activity::now(), v.why));
+            }
+            continue;
+        };
         if me.is_none() {
             me = boxes::find(c, Some(&agent_context::box_name())).await.ok().flatten();
         }
@@ -259,6 +298,17 @@ pub async fn watch(ctx: Option<Ctx>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Only a key that is there and unreadable is reclaimed: a readable one
+    /// and a missing one are left alone (no sudo, no chown).
+    #[test]
+    fn reclaim_key_leaves_a_readable_or_missing_key_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("credentials");
+        assert!(!super::reclaim_key(&p), "no key: nothing to reclaim");
+        std::fs::write(&p, "default = pt_live_x\n").unwrap();
+        assert!(!super::reclaim_key(&p), "a readable key is not touched");
+    }
+
     #[tokio::test]
     async fn without_a_key_only_the_sessions() {
         let f = super::fleet(None, "main").await;
