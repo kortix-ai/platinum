@@ -44,6 +44,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
+import { deleteTailAuditFirst, settleAfterAnswer } from '../deleteSettlement';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { inlineCreateMayRestore } from '../inlineRestore';
@@ -113,7 +114,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -14232,6 +14233,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve replay protection without holding DELETE's connection. The SQL
     // tail resolves enforcement's org scope at settlement, on its own checkout.
     const terminalOptions = auth.orgId && !isCrossOrgActor(auth) ? await deleteTailOptions() : null;
+    // flags.delete_settle_after_answer (per org): answer once the tombstone, its command and its audit
+    // row are durable, and let the accumulator settlement behind the COMMIT finish after the answer
+    // (deleteSettlement.ts). Only the one-batch settlement path; every other delete is as before. The
+    // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
+    // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
+    const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -14271,10 +14278,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // A backend retry cancels its earlier speculative owner before replacing it.
         if (billingPreparation) void billingPreparation.cancel();
         billingPreparation = !terminal && auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
-        if (terminal && auditTail) {
-          const replies = tx.setCommitTail(auditTail.token, [
-            ...terminal.queries, auditTail.query,
-          ]);
+        if (terminal && auditTail && settleLater) ({ settled: terminalDone, audit: terminalAudit } = deleteTailAuditFirst(tx, auditTail, terminal));
+        else if (terminal && auditTail) {
+          const replies = tx.setCommitTail(auditTail.token, [...terminal.queries, auditTail.query]);
           terminalDone = replies.then(r => terminal.finish(r.slice(0, terminal.queries.length)));
           // Audit is independently autocommitted AFTER the financial COMMIT,
           // including after a failed financial transaction's ROLLBACK.
@@ -14290,7 +14296,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      });
+      }, { answerAtCommit: settleLater });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -14339,48 +14345,60 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
       // transaction rolls back whole) and the reconciler's close-out sweep bills
       // the residual on a later cycle — so it is logged, not swallowed, and the
-      // delete itself still succeeds.
-      try {
-        // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
-        // org. The sampler and the reconciler's close-out both skip them, so the
-        // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
-        // against our own internal org. Nobody real is billed either way; this just
-        // keeps the internal ledger free of noise. The watermark is still CLOSED, so
-        // no later cycle can pick the sandbox up.
-        const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
-          || sbx.orgId === BUILDER_ORG_ID;
-        const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
-          ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
-        // Unsupported generation/missing watermark/failed tail retries through
-        // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
-        const settledInTail = terminalDone ? await terminalDone : false;
-        const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
-          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-          // A non-running box with no stopped_at has no honest interval end; bill
-          // nothing rather than inventing now() (that was the original over-bill).
-          // A pool VM gets the same treatment: close the meter, bill nothing.
-          endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
-          computeUntil: isPoolVm ? false : wasCompute,
-          terminal: true,
-          ...(wasArchived && !isPoolVm ? { fromArchived: {
-            since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
-          shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
-        });
-        // A deferral does not stamp finalized_at either, so the watermark is left
-        // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
-        // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
-        // and counted, because a silent one reads exactly like "nothing owed".
-        if (flush.deferred) {
-          noteDeferredSettlement(id, 'delete');
-        } else if (flush.billed) {
-          console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
-                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      // delete itself still succeeds. With delete_settle_after_answer the same work,
+      // read the same way, runs after the answer instead (deleteSettlement.ts).
+      const settle = async (): Promise<void> => {
+        try {
+          // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+          // org. The sampler and the reconciler's close-out both skip them, so the
+          // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+          // against our own internal org. Nobody real is billed either way; this just
+          // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+          // no later cycle can pick the sandbox up.
+          const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+            || sbx.orgId === BUILDER_ORG_ID;
+          const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
+            ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
+          // Unsupported generation/missing watermark/failed tail retries through
+          // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
+          const settledInTail = terminalDone ? await terminalDone : false;
+          const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
+            spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+            // A non-running box with no stopped_at has no honest interval end; bill
+            // nothing rather than inventing now() (that was the original over-bill).
+            // A pool VM gets the same treatment: close the meter, bill nothing.
+            endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+            computeUntil: isPoolVm ? false : wasCompute,
+            terminal: true,
+            ...(wasArchived && !isPoolVm ? { fromArchived: {
+              since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
+            shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
+          });
+          // A deferral does not stamp finalized_at either, so the watermark is left
+          // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+          // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+          // and counted, because a silent one reads exactly like "nothing owed".
+          if (flush.deferred) {
+            noteDeferredSettlement(id, 'delete');
+          } else if (flush.billed) {
+            console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                        `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+          }
+        } catch (e: any) {
+          console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
         }
-      } catch (e: any) {
-        console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+      };
+      if (settleLater && terminalDone) {
+        // Durable before the answer: the tombstone with its command (one COMMIT) and the audit
+        // row (first behind that COMMIT). The settlement queued behind them finishes after the
+        // answer; its interval ends at deleted_at whenever it runs.
+        await audited;
+        settleAfterAnswer(settle());
+      } else {
+        await settle();
+        await audited;
       }
-      await audited;
       // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
       // its retirement tells the org nothing, as its create did not.
       const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;

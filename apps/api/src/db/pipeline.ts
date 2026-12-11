@@ -76,6 +76,11 @@ export type PipelinedTx = {
    * No transaction work is permitted after registration. The result cannot
    * reject an acknowledged COMMIT; the caller judges/falls back after success. */
   setCommitTail(token: string, queries: ReadonlyArray<SQL | Builder>): Promise<PromiseSettledResult<any>[]>;
+  /** setCommitTail, answered statement by statement: `[i]` settles (never rejects) once statement i
+   * of `queries` has answered, instead of once all of them have. The tail still runs whole and in
+   * order on the owned checkout; a caller may act on an early statement's answer while the later ones
+   * are still running there. Like setCommitTail, nothing settles if the COMMIT batch is never sent. */
+  setCommitTailEach(token: string, queries: ReadonlyArray<SQL | Builder>): Promise<PromiseSettledResult<any>>[];
 };
 
 const COMMIT = orm.sql`COMMIT`;
@@ -136,16 +141,47 @@ export function refusalDetail(e: unknown): string | null {
  *
  * `run` may be run again on a read-only backend (readOnlyRetry.ts): it must be
  * safe to.
+ *
+ * A commit tail (setCommitTail, setCommitTailEach) keeps the checkout until the
+ * tail has drained, and so, by default, does this promise. With
+ * `answerAtCommit` it resolves as soon as `run` has returned after its own
+ * COMMIT was acknowledged, while the tail goes on draining on the checkout it
+ * still owns: what the caller still needs from the tail it reads from the tail's
+ * own replies. A body whose COMMIT was not acknowledged (or that sent none)
+ * resolves or rejects exactly as without the option.
  */
-export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>): Promise<T> {
+export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, opts: { answerAtCommit?: boolean } = {}): Promise<T> {
+  if (!opts.answerAtCommit) return pipelinedTransactionWhole(db, run);
+  let answer!: (v: T) => void;
+  const atCommit = new Promise<T>((r) => { answer = r; });
+  const whole = pipelinedTransactionWhole(db, run, answer);
+  // Once answered at COMMIT, the drain's own outcome changes nothing for the caller (the
+  // transaction ended with an acknowledged COMMIT, which the patched `begin` never rejects).
+  whole.catch(() => {});
+  return Promise.race([atCommit, whole]);
+}
+
+function pipelinedTransactionWhole<T>(db: any, run: (tx: PipelinedTx) => Promise<T>, answerAtCommit?: (v: T) => void): Promise<T> {
   return db.transaction(async (tx: PipelinedTx) => {
     // Once COMMIT has gone out, anything sent on this connection would run
     // outside the transaction (autocommit): refuse it instead.
     let ended = false;
-    let tail: { token: string; queries: ReadonlyArray<SQL | Builder>; resolve: (r: PromiseSettledResult<any>[]) => void } | undefined;
+    // The body's own COMMIT answered COMMIT (send with `commit`).
+    let committed = false;
+    let tail: {
+      token: string; queries: ReadonlyArray<SQL | Builder>; resolve: (r: PromiseSettledResult<any>[]) => void;
+      each?: Array<(r: PromiseSettledResult<any>) => void>;
+    } | undefined;
     tx.setCommitTail = (token, queries) => {
       if (ended || tail || !token || !queries.length) throw new Error('invalid terminal tail registration');
       return new Promise(resolve => { tail = { token, queries, resolve }; });
+    };
+    tx.setCommitTailEach = (token, queries) => {
+      if (ended || tail || !token || !queries.length) throw new Error('invalid terminal tail registration');
+      const each: Array<(r: PromiseSettledResult<any>) => void> = [];
+      const replies = queries.map(() => new Promise<PromiseSettledResult<any>>(r => { each.push(r); }));
+      tail = { token, queries, resolve: () => {}, each };
+      return replies;
     };
     tx.send = async (queries, opts = {}) => {
       if (ended) throw new Error('statement sent after the transaction committed');
@@ -162,12 +198,21 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
         });
         // Tail builders need the same drizzle mapping as ordinary inOrder reads.
         // A mapper failure is a tail failure, never a failed acknowledged COMMIT.
-        done.then((results: PromiseSettledResult<any>[]) => Promise.allSettled(results.map((r, i) =>
-          Promise.resolve().then(() => {
-            if (r.status === 'rejected') throw r.reason;
-            return built[i]?.map ? built[i]!.map!(r.value) : r.value;
-          }),
-        ))).then(tail.resolve);
+        const mapped = (r: PromiseSettledResult<any>, i: number) => Promise.resolve().then(() => {
+          if (r.status === 'rejected') throw r.reason;
+          return built[i]?.map ? built[i]!.map!(r.value) : r.value;
+        });
+        const each = tail.each;
+        if (each) {
+          // Statement by statement (setCommitTailEach): each answer as it arrives.
+          built!.forEach(({ query }, i) => {
+            void Promise.allSettled([query])
+              .then(([r]) => Promise.allSettled([mapped(r!, i)]))
+              .then(([s]) => each[i]!(s!));
+          });
+        } else {
+          done.then((results: PromiseSettledResult<any>[]) => Promise.allSettled(results.map(mapped))).then(tail.resolve);
+        }
         promises.push(commit);
       } else {
         promises = inOrder(tx, [...queries, ...(opts.commit ? [COMMIT] : [])]);
@@ -182,9 +227,12 @@ export function pipelinedTransaction<T>(db: any, run: (tx: PipelinedTx) => Promi
       if (firstFailed >= 0) throw (settled[firstFailed] as PromiseRejectedResult).reason;
       const rows = settled.map((s) => (s as PromiseFulfilledResult<any>).value);
       if (opts.commit && rows[rows.length - 1]?.command !== 'COMMIT') throw new Error('the transaction did not commit');
+      if (opts.commit) committed = true;
       return opts.commit ? rows.slice(0, tail ? -2 : -1) : rows;
     };
-    return run(tx);
+    const result = await run(tx);
+    if (committed) answerAtCommit?.(result);
+    return result;
   });
 }
 
