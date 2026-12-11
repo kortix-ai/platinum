@@ -159,7 +159,8 @@ const createSessionZ = z.object({
  * view=messages, each changed message) as the journal brings it, checked once
  * a second. Text deltas are the live worker's alone.
  */
-function journalStream(s: SessionRow, after: number, messages: boolean, signal: AbortSignal): Response {
+function journalStream(s: SessionRow, after: number, messages: boolean, signal: AbortSignal,
+  goLive: (after: number) => Promise<Response | null>): Response {
   const enc = new TextEncoder();
   let stopped = false;
   const body = new ReadableStream<Uint8Array>({
@@ -170,14 +171,29 @@ function journalStream(s: SessionRow, after: number, messages: boolean, signal: 
       let sent = after;
       let quiet = 0;
       const until = Date.now() + JOURNAL_STREAM_MAX_MS;
-      // Ends when a stopped session wakes (the client reconnects with its last
-      // id and gets the live stream), or after JOURNAL_STREAM_MAX_MS. A session
-      // already `ready` whose sandbox could not be confirmed is followed here
-      // until the cap instead: its journal keeps coming.
-      const startedReady = (await sessionStatus(s.id)) === 'ready';
+      // Once the session's sandbox is up (it woke, or was still starting when
+      // the stream opened) the same response goes on with the worker's live
+      // stream from the last event sent, so nothing is missed or repeated.
+      // Ends when the session is deleted, or after JOURNAL_STREAM_MAX_MS.
       while (!stopped) {
         const status = await sessionStatus(s.id);
-        if ((!startedReady && status === 'ready') || status === 'deleted' || Date.now() > until) { try { ctrl.close(); } catch { /* closed */ } break; }
+        if (status === 'deleted' || status === null || Date.now() > until) { try { ctrl.close(); } catch { /* closed */ } break; }
+        if (status === 'ready') {
+          const live = await goLive(sent).catch(() => null);
+          if (live?.ok && live.body) {
+            const reader = live.body.getReader();
+            signal.addEventListener('abort', () => { void reader.cancel().catch(() => {}); }, { once: true });
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done || stopped) break;
+                ctrl.enqueue(value);
+              }
+            } catch { /* the worker went away: the client reconnects with its last id */ }
+            try { ctrl.close(); } catch { /* closed */ }
+            break;
+          }
+        }
         if (messages) {
           for (const m of await messagesChangedSince(s, sent)) {
             write(`id: ${m.rev}\nevent: message\ndata: ${JSON.stringify(m)}\n\n`);
@@ -359,9 +375,17 @@ export const sessionsRoute = new Hono<Env>()
     if (c.req.query('view') === 'messages') q.set('view', 'messages');
     // A stopped session is not woken to be watched: its journaled history is
     // replayed and followed from the database until it wakes.
-    const s = await getSession(c.get('auth'), c.req.param('id'));
-    if (!(await sandboxUp(c.get('auth'), s))) {
-      return journalStream(s, Number(after) || 0, c.req.query('view') === 'messages', c.req.raw.signal);
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const s = await getSession(auth, id);
+    if (!(await sandboxUp(auth, s))) {
+      return journalStream(s, Number(after) || 0, c.req.query('view') === 'messages', c.req.raw.signal, async (from) => {
+        const now = await getSession(auth, id);
+        if (!(await sandboxUp(auth, now))) return null;
+        const lq = new URLSearchParams(q);
+        lq.set('after', String(from));
+        return workerFetch(auth, id, `/v1/events/stream?${lq}`, { signal: c.req.raw.signal, stream: true });
+      });
     }
     return relay(await workerFetch(c.get('auth'), c.req.param('id'), `/v1/events/stream?${q}`, { signal: c.req.raw.signal, stream: true }));
   }))

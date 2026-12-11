@@ -478,6 +478,8 @@ describe('Platinum Agents, end to end', () => {
     await say(ses, 'again');
     await streamUntil(ses, last, idleWith('end_turn'));
     expect((await pg`SELECT status FROM agent_sessions WHERE id = ${ses}`)[0].status).toBe('ready');
+    const caught = await lastSeq(ses);
+    for (const end = Date.now() + 10_000; (await pg`SELECT journal_seq FROM agent_sessions WHERE id = ${ses}`)[0].journal_seq !== caught && Date.now() < end;) await Bun.sleep(100);
     local.crashWorker(ses);
     expect((await call('GET', `/v1/sessions/${ses}/messages`)).status).toBe(200);
     expect((await pg`SELECT status FROM agent_sessions WHERE id = ${ses}`)[0].status).toBe('stopped');
@@ -485,6 +487,19 @@ describe('Platinum Agents, end to end', () => {
     const logs = (await call('GET', `/v1/sessions/${ses}/logs`)).body.lifecycle as any[];
     expect(logs.at(-1)).toMatchObject({ op: 'stopped', by: 'platform' });
     await stillStopped();
+
+    // A stream opened while the session is stopped (served from the journal)
+    // goes on with the live worker when a message wakes it: the client sees
+    // the woken turn on the same connection, without reconnecting.
+    const from = await lastSeq(ses);
+    expect(from).toBe(caught);
+    const watching = streamUntil(ses, from, idleWith('end_turn'));
+    await Bun.sleep(500);
+    expect((await say(ses, 'woken')).status).toBe(200);
+    const woken = await watching;
+    expect(woken.find((e) => e.type === 'user.message')?.content[0].text).toBe('woken');
+    expect(woken.every((e, i) => i === 0 || e.seq > woken[i - 1].seq)).toBe(true);
+    expect((await call('POST', `/v1/sessions/${ses}/stop`)).body.worker_status).toBe('stopped');
 
     expect((await call('DELETE', `/v1/sessions/${ses}`)).status).toBe(204);
     expect((await pg`SELECT count(*)::int AS n FROM agent_session_events WHERE session_id = ${ses}`)[0].n).toBe(0);

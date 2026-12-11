@@ -473,7 +473,7 @@ export async function sandboxUp(auth: AuthCtx, s: SessionRow): Promise<boolean> 
   if (s.status !== 'ready' || !s.workerUrl) return false;
   const state = await provisioner().isRunning(auth, sessionRef(s)).catch(() => 'unknown' as const);
   // The platform did not say: not up for a read that must not wake it, and not recorded either.
-  if (state === 'unknown') return false;
+  if (state === 'unknown') { console.warn(`[agents] ${JSON.stringify({ session: s.id, sandbox_id: s.sandboxId, op: 'sandbox_state_unknown' })}`); return false; }
   const running = state === 'running';
   if (!running) {
     const [moved] = await dbGlobal.update(agentSessions).set({ status: 'stopped', updatedAt: new Date() })
