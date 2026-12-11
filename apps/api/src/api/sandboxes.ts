@@ -44,6 +44,7 @@ import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
+import { deleteTailAuditFirst, settleAfterAnswer, settleAfterAnswerRoom } from '../deleteSettlement';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
 import { inlineCreateMayRestore } from '../inlineRestore';
@@ -79,6 +80,7 @@ import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
+import { spoolWhileWriting, wantsStreamedPut } from '../filePutStream';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
@@ -113,7 +115,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -223,7 +225,7 @@ import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
-import { createPhaseClock } from '../createPhaseClock';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
@@ -2916,7 +2918,10 @@ async function restoreSnapshotAsNewSandbox(
   // snapshot inside its transaction, and may place on the snapshot's host).
   // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
   // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
-  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null } = {},
+  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null;
+    // The caller's [restore-timing] clock (POST /from-snapshot): marks `reserve`, `insert` (the template read and
+    // the insert transaction) and `audit` (the clone's audit row, written while the host boots).
+    timing?: PhaseClock } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
   // A `sandbox:<id>` key's clone is born a child of its scope root, as its
@@ -2931,6 +2936,7 @@ async function restoreSnapshotAsNewSandbox(
     diskGb: sbx.diskGb,
     newPlacement: true,
   });
+  opts.timing?.mark('reserve');
   if (!ok) return { ok: false, res: c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503) };
   const ahead = opts.ahead || null;
   const [tpl2] = await (ahead ? ahead.template! : copySourceTemplateRow(sbx.templateId));
@@ -2966,6 +2972,10 @@ async function restoreSnapshotAsNewSandbox(
   });
   const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
     kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath });
+  // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
+  // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
+  // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
+  if (completePipelinedCloneEnabled(sbx.orgId)) noteBoot(newId, sbx.orgId);
   try {
     // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
     // onto the source's own host only.
@@ -3002,8 +3012,10 @@ async function restoreSnapshotAsNewSandbox(
     if (error instanceof SnapshotGoneError) return { ok: false, res: err(c, 404, 'snapshot_not_found', 'snapshot not found') };
     return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
   }
+  opts.timing?.mark('insert');
   wakeHost(hostId);
   await audit(auth, 'sandbox.clone', newId, c);
+  opts.timing?.mark('audit');
   // Clone and fork used to write NO billing anchor: no sandbox.create row and
   // no watermark, so the sampler fell back to created_at for them and the
   // "emitCreate always writes a row" comment in billing.ts was false for two
@@ -4755,31 +4767,53 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   }
   const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
+  const writeOpts = { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) };
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
-  try {
-    // Receive the whole body into a bounded disk spool first. Only a complete,
-    // length-checked spool reaches write_file: the guest truncates its
-    // destination before copying, so replaying an interrupted client body
-    // would corrupt an existing file.
-    spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-    const whole = spool;
+  // A host-agent restart (every host roll) refuses new connections and cuts
+  // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
+  // uploads in the second the fast host's agent restarted; lane: 25 of 853).
+  // The write is sent again from the complete spool, so the guest's file
+  // ends whole either way: a cut write is replaced by the full one. Only
+  // while the host heartbeats, within the restart budget.
+  const writeWhole = async (whole: FileUploadSpool): Promise<WriteFileAck | undefined> => {
     let ack: WriteFileAck | undefined;
-    // A host-agent restart (every host roll) refuses new connections and cuts
-    // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
-    // uploads in the second the fast host's agent restarted; lane: 25 of 853).
-    // The write is sent again from the complete spool, so the guest's file
-    // ends whole either way: a cut write is replaced by the full one. Only
-    // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, writeOpts);
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
+    return ack;
+  };
+  try {
+    let ack: WriteFileAck | undefined;
+    let streamed = false;
+    if (wantsStreamedPut(c.req.query('stream'), atomic, declaredLen)) {
+      // A scratch file the caller removes on failure (filePutStream.ts): the
+      // guest writes from the spool as it grows, alongside the upload.
+      const out = await spoolWhileWriting({
+        body: c.req.raw.body, size: declaredLen, signal, orgId: c.get('auth')?.orgId,
+        write: (source, sig) => writeFileStream(sbx.id, path, source, declaredLen, mode, 120000, sig, {}, writeOpts),
+        rewrite: writeWhole,
+      });
+      spool = out.spool;
+      ack = out.ack;
+      streamed = !out.rewritten;
+    } else {
+      // Receive the whole body into a bounded disk spool first. Only a complete,
+      // length-checked spool reaches write_file: the guest truncates its
+      // destination before copying, so replaying an interrupted client body
+      // would corrupt an existing file.
+      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      ack = await writeWhole(spool);
+    }
     const fileMode = await writtenFileMode(sbx.id, path, ack);
-    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
+    return c.json({
+      ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }),
+      ...(atomic ? { atomic: true } : {}), ...(streamed ? { streamed: true } : {}),
+    });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not
@@ -9789,6 +9823,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // ── file ops (streaming via invm-agent) ──
   // GET   /v1/sandboxes/:id/files?path=/etc/hostname        → download file
   // PUT   /v1/sandboxes/:id/files?path=/tmp/x.txt           → upload file (raw body)
+  //       ...&stream=true: the guest writes while the body arrives (scratch files; filePutStream.ts)
   // GET   /v1/sandboxes/:id/files/stat?path=/etc/hostname   → JSON stat
   // GET   /v1/sandboxes/:id/files/list?path=/tmp            → JSON dir listing
   // DELETE /v1/sandboxes/:id/files?path=/tmp/x&recurse=true → delete
@@ -12587,10 +12622,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // budget, the org's pool. ?wait_for_state=running waits like a create.
   .post('/from-snapshot', async (c) => {
     const auth = c.get('auth');
+    // One [restore-timing] line per create from a snapshot that reaches its host; see createPhaseClock.ts. The
+    // host's own part (its clone, the cold boot of the snapshot's disk, the guest's answer) is `audit` + `wait`,
+    // less the completion's commit (the audit row is written while the host boots); the rest is this control
+    // plane's.
+    const timing = createPhaseClock();
+    const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
     const parsed = z.object({ snapshot_id: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return err(c, 400, 'bad_request', 'snapshot_id is required');
     const snapId = parsed.data.snapshot_id;
     const found = await loadOrgSnapshot(auth, snapId);
+    timing.mark('snap');
     if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
     const { snap, sbx } = found;
     // The checks below read independent rows: sent together, one round trip instead of five before the restore
@@ -12609,6 +12651,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       import('../vol/rootVolume').then((m) => m.isRootSandbox(sbx.id)),
       hostId ? db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : Promise.resolve([]),
     ]);
+    timing.mark('reads');
     // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
     // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
     // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
@@ -12627,6 +12670,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // After the credit gate, as before: a refused create spends no spawn token.
     const throttled = await spawnThrottled(c, auth);
+    timing.mark('throttle');
     if (throttled) return throttled;
     if (pv) return c.json(poolExceededBody(pv), 429);
     if (rootVol) {
@@ -12642,9 +12686,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
     // and a sandbox booted from it carries none of the source's mounts.
-    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) } });
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) }, timing });
     if (!made.ok) return made.res;
     const state = await maybeWait(c, made.id, 'resuming');
+    timing.mark('wait');
+    console.log(`[restore-timing] ${made.id} org=${sbx.orgId} host=${hostId} snapshot=${snapId} state=${state} mw=${middlewareMs} ${timing.line()}`);
     return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
   })
 
@@ -14232,6 +14278,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve replay protection without holding DELETE's connection. The SQL
     // tail resolves enforcement's org scope at settlement, on its own checkout.
     const terminalOptions = auth.orgId && !isCrossOrgActor(auth) ? await deleteTailOptions() : null;
+    // flags.delete_settle_after_answer (per org): answer once the tombstone, its command and its audit
+    // row are durable, and let the accumulator settlement behind the COMMIT finish after the answer
+    // (deleteSettlement.ts). Only the one-batch settlement path; every other delete is as before. The
+    // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
+    // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
+    const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -14271,10 +14323,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // A backend retry cancels its earlier speculative owner before replacing it.
         if (billingPreparation) void billingPreparation.cancel();
         billingPreparation = !terminal && auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
-        if (terminal && auditTail) {
-          const replies = tx.setCommitTail(auditTail.token, [
-            ...terminal.queries, auditTail.query,
-          ]);
+        if (terminal && auditTail && settleLater) ({ settled: terminalDone, audit: terminalAudit } = deleteTailAuditFirst(tx, auditTail, terminal));
+        else if (terminal && auditTail) {
+          const replies = tx.setCommitTail(auditTail.token, [...terminal.queries, auditTail.query]);
           terminalDone = replies.then(r => terminal.finish(r.slice(0, terminal.queries.length)));
           // Audit is independently autocommitted AFTER the financial COMMIT,
           // including after a failed financial transaction's ROLLBACK.
@@ -14290,7 +14341,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      });
+      }, { answerAtCommit: settleLater });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -14339,48 +14390,61 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
       // transaction rolls back whole) and the reconciler's close-out sweep bills
       // the residual on a later cycle — so it is logged, not swallowed, and the
-      // delete itself still succeeds.
-      try {
-        // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
-        // org. The sampler and the reconciler's close-out both skip them, so the
-        // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
-        // against our own internal org. Nobody real is billed either way; this just
-        // keeps the internal ledger free of noise. The watermark is still CLOSED, so
-        // no later cycle can pick the sandbox up.
-        const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
-          || sbx.orgId === BUILDER_ORG_ID;
-        const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
-          ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
-        // Unsupported generation/missing watermark/failed tail retries through
-        // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
-        const settledInTail = terminalDone ? await terminalDone : false;
-        const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
-          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-          // A non-running box with no stopped_at has no honest interval end; bill
-          // nothing rather than inventing now() (that was the original over-bill).
-          // A pool VM gets the same treatment: close the meter, bill nothing.
-          endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
-          computeUntil: isPoolVm ? false : wasCompute,
-          terminal: true,
-          ...(wasArchived && !isPoolVm ? { fromArchived: {
-            since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
-          shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
-        });
-        // A deferral does not stamp finalized_at either, so the watermark is left
-        // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
-        // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
-        // and counted, because a silent one reads exactly like "nothing owed".
-        if (flush.deferred) {
-          noteDeferredSettlement(id, 'delete');
-        } else if (flush.billed) {
-          console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
-                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      // delete itself still succeeds. With delete_settle_after_answer the same work,
+      // read the same way, runs after the answer instead (deleteSettlement.ts).
+      const settle = async (): Promise<void> => {
+        try {
+          // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+          // org. The sampler and the reconciler's close-out both skip them, so the
+          // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+          // against our own internal org. Nobody real is billed either way; this just
+          // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+          // no later cycle can pick the sandbox up.
+          const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+            || sbx.orgId === BUILDER_ORG_ID;
+          const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
+            ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
+          // Unsupported generation/missing watermark/failed tail retries through
+          // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
+          const settledInTail = terminalDone ? await terminalDone : false;
+          const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
+            spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+            // A non-running box with no stopped_at has no honest interval end; bill
+            // nothing rather than inventing now() (that was the original over-bill).
+            // A pool VM gets the same treatment: close the meter, bill nothing.
+            endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+            computeUntil: isPoolVm ? false : wasCompute,
+            terminal: true,
+            ...(wasArchived && !isPoolVm ? { fromArchived: {
+              since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
+            shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
+          });
+          // A deferral does not stamp finalized_at either, so the watermark is left
+          // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+          // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+          // and counted, because a silent one reads exactly like "nothing owed".
+          if (flush.deferred) {
+            noteDeferredSettlement(id, 'delete');
+          } else if (flush.billed) {
+            console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                        `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+          }
+        } catch (e: any) {
+          console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
         }
-      } catch (e: any) {
-        console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+      };
+      if (settleLater && terminalDone && settleAfterAnswerRoom()) {
+        // Durable before the answer: the tombstone with its command (one COMMIT) and the audit
+        // row (first behind that COMMIT). The settlement queued behind them finishes after the
+        // answer; its interval ends at deleted_at whenever it runs. Tracked (and so counted
+        // against the bound) before the await, so concurrent DELETEs cannot overshoot it.
+        settleAfterAnswer(settle());
+        await audited;
+      } else {
+        await settle();
+        await audited;
       }
-      await audited;
       // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
       // its retirement tells the org nothing, as its create did not.
       const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;

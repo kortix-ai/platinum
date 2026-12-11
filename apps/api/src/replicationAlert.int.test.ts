@@ -3,7 +3,7 @@ import type postgres from 'postgres';
 import { url } from './db/client';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import {
-  REPLICATION_STATE_KEY, globalReplicationCheck, loadReplicationState, publisherQuery, subscriberQuery,
+  REPLICATION_STATE_KEY, globalReplicationCheck, loadReplicationState, publisherQuery, publisherSettingsQuery, subscriberQuery,
   type SubscriptionRow,
 } from './replicationAlert';
 
@@ -34,6 +34,23 @@ dbTest('both catalogue queries run as written', async () => {
   expect(Array.isArray(await subscriberQuery(pg!))).toBe(true);
   const slots = await publisherQuery(pg!);
   expect(Array.isArray(slots)).toBe(true);
+  // CI runs Postgres 16 (no failover column, no sync_replication_slots); the home database runs 18.
+  const s = await publisherSettingsQuery(pg!);
+  expect(s.hot_standby_feedback === 'on' || s.hot_standby_feedback === 'off').toBe(true);
+  const major = Number((await pg!`SHOW server_version_num`)[0].server_version_num) / 10000 | 0;
+  expect(s.sync_replication_slots === null).toBe(major < 17);
+});
+
+dbTest('the failover column reads on any Postgres: a real slot answers true/false on 17+, null on 16', async () => {
+  const name = `pt_failover_probe_${process.pid}`;
+  const level = (await pg!`SHOW wal_level`)[0].wal_level;
+  if (level !== 'logical') return; // CI's database: wal_level replica, no logical slot can exist
+  await pg!`SELECT pg_create_logical_replication_slot(${name}, 'pgoutput')`;
+  try {
+    const row = (await publisherQuery(pg!)).find((r) => r.slot_name === name)!;
+    const major = Number((await pg!`SHOW server_version_num`)[0].server_version_num) / 10000 | 0;
+    expect(row.failover).toBe(major >= 17 ? false : null);
+  } finally { await pg!`SELECT pg_drop_replication_slot(${name})`; }
 });
 
 dbTest('a missing slot on a reachable home database: warns at 4 min, pages at 10, state persists between ticks', async () => {

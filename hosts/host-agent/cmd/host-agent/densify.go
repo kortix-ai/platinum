@@ -78,8 +78,18 @@ var (
 	// priority and evict the warmed memory images (warmSnapshotPageCache) the
 	// next forks fault from. GNU dd reads holes as zeros (the copy is dense) and
 	// drops O_DIRECT for a final block shorter than bs.
+	//
+	// The destination is allocated whole first (densifyPreallocate), and dd writes
+	// into it without truncating: a bare O_DIRECT dd allocates one bs-sized extent
+	// per write, and with other writers on the host those interleave. The lane's
+	// gate (2026-12-11) found a densified browser rootfs of ~8.6 GiB in 540
+	// extents, one per 16 MiB block, where one allocation takes the longest runs
+	// the free space has.
 	densifyCopy = func(src, dst string) ([]byte, error) {
-		return lowPrioBuildCommand("dd", "if="+src, "of="+dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=fsync", "status=none").CombinedOutput()
+		if err := densifyPreallocate(src, dst); err != nil {
+			return nil, err
+		}
+		return lowPrioBuildCommand(append([]string{"dd"}, densifyDDArgs(src, dst)...)...).CombinedOutput()
 	}
 	// densifySnapshot reflinks the rootfs to a private file for the copy to read,
 	// a seam for tests.
@@ -101,6 +111,35 @@ var (
 	// capture that lands mid-copy. nil in production.
 	densifyBeforeSwap func()
 )
+
+// densifyDDArgs is the dense copy's dd command line: notrunc keeps the allocation
+// densifyPreallocate made, fsync makes it durable before the swap.
+func densifyDDArgs(src, dst string) []string {
+	return []string{"if=" + src, "of=" + dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=notrunc,fsync", "status=none"}
+}
+
+// densifyPreallocate creates dst (empty) and allocates src's whole size for it
+// in one fallocate, so the dense copy lands in as few extents as the data root's
+// free space allows. A filesystem without fallocate leaves dst as dd would have
+// made it (the copy still works, only in more extents).
+func densifyPreallocate(src, dst string) error {
+	st, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st.Size() == 0 {
+		return nil
+	}
+	if err := syscall.Fallocate(int(f.Fd()), 0, 0, st.Size()); err != nil && err != syscall.EOPNOTSUPP {
+		return fmt.Errorf("preallocating %d bytes for %s: %w", st.Size(), filepath.Base(dst), err)
+	}
+	return nil
+}
 
 // densifyTemplateRootfsAsync densifies a capture's rootfs in the background.
 func densifyTemplateRootfsAsync(templateName, snapDir string) {
@@ -142,6 +181,14 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 		return false, nil
 	}
 	dir := filepath.Dir(path)
+	// Leftovers of a crashed run first: a preallocated copy holds the rootfs's
+	// whole size, and the floor below must not count it (nor skip forever on it).
+	tmp := filepath.Join(dir, densifyTmpName)
+	_ = os.Remove(tmp)
+	defer os.Remove(tmp)
+	snap := filepath.Join(dir, densifySrcName)
+	_ = os.Remove(snap)
+	defer os.Remove(snap)
 	free, total, err := densifyStatfs(dir)
 	if err != nil {
 		return false, fmt.Errorf("densify: statfs %s: %w", dir, err)
@@ -156,13 +203,6 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	// The original's times, read before the copy reads the file and may bump them.
 	atime := time.Unix(0, st.Atim.Nano())
 	mtime := orig.ModTime()
-
-	tmp := filepath.Join(dir, densifyTmpName)
-	_ = os.Remove(tmp) // a copy a crash left behind
-	defer os.Remove(tmp)
-	snap := filepath.Join(dir, densifySrcName)
-	_ = os.Remove(snap)
-	defer os.Remove(snap)
 
 	start := time.Now()
 	if err := heavyOpBackground(func() error {

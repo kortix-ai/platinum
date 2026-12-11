@@ -118,9 +118,16 @@ pub enum Mode {
 /// The script for `mode`. `allow`: remove only these (a plan's items);
 /// None: everything that passes its checks.
 pub fn script(mode: Mode, p: &Policy, work: &str, allow: Option<&[String]>) -> String {
+    script_with(mode, p, work, allow, None)
+}
+
+/// [`script`] reading the checkouts from `checkouts` (workscan.rs's list).
+pub fn script_with(mode: Mode, p: &Policy, work: &str, allow: Option<&[String]>, checkouts: Option<&Path>) -> String {
     let q = exec::sh_quote;
     format!(
-        "MODE={mode}\nWORK={work}\nAGE_MIN={age}\nAGE_OTHER_MIN={other}\nCACHES={caches}\nDOCKER_ALL={docker}\nSTORES={stores}\"  ${{XDG_DATA_HOME:-$HOME/.local/share}}/pnpm/store\"\nALLOW={allow}\nALLOW_ALL={all}\n{SCRIPT}",
+        "MODE={mode}\nWORK={work}\nAGE_MIN={age}\nAGE_OTHER_MIN={other}\nCACHES={caches}\nDOCKER_ALL={docker}\nSTORES={stores}\"  ${{XDG_DATA_HOME:-$HOME/.local/share}}/pnpm/store\"\nALLOW={allow}\nALLOW_ALL={all}\nCHECKOUTS={list}\n{pace}\n{SCRIPT}",
+        list = q(&checkouts.map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()),
+        pace = crate::workscan::PACE_SH,
         mode = if mode == Mode::Plan { "plan" } else { "apply" },
         work = q(work),
         age = p.age_min,
@@ -306,7 +313,8 @@ pub struct Paths {
 
 impl Default for Paths {
     fn default() -> Paths {
-        Paths { record: ptxp_link::cleanup::FILE.into(), lock: Path::new(ptxp_link::agent_context::DIR).join("clean.lock") }
+        // One scan of /work at a time: placement's lock (workscan.rs).
+        Paths { record: ptxp_link::cleanup::FILE.into(), lock: crate::workscan::LOCK.into() }
     }
 }
 
@@ -362,17 +370,12 @@ pub fn run_script(script: &str, how: &Run) -> anyhow::Result<Report> {
 /// One pass now: the lock (None when another pass holds it), the script,
 /// the record (`paths.record`) and, with `metrics`, one `box.clean` event.
 pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> anyhow::Result<Option<(Report, Record)>> {
-    if let Some(d) = paths.lock.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&paths.lock)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
+    let Some(lock) = crate::workscan::try_lock(&paths.lock)? else { return Ok(None) };
     let t0 = Instant::now();
-    let r = run_script(&script(Mode::Apply, &why.policy(), work, None), how);
+    // The checkouts, listed beside the lock (on the box /run/pt; a test's own folder).
+    let list = paths.lock.with_file_name("checkouts.tsv");
+    let list = crate::workscan::write_list(Path::new(work), &list).ok().map(|_| list);
+    let r = run_script(&script_with(Mode::Apply, &why.policy(), work, None, list.as_deref()), how);
     // What the git safety net kept, after its 30 days (gitnet.rs, recover.rs).
     let rec_root = std::env::var_os("PTXP_RECOVER_DIR").map(PathBuf::from).unwrap_or_else(|| Path::new(work).join(".recovered"));
     let pruned = crate::recover::prune(&rec_root, crate::gitnet::KEEP_DAYS, ptxp_metrics::time::now_ms(), Path::new("git"));
@@ -399,24 +402,40 @@ pub fn pass(why: Why, paths: &Paths, work: &str, metrics: bool, how: &Run) -> an
     Ok(Some((r?, rec)))
 }
 
+/// After a pass that could not run at all (no record was written, so
+/// [`decide`] would ask again on the next tick), the agent waits this long.
+const FAILED_WAIT: u64 = 10 * 60;
+
 /// The agent's loop: a pass whenever [`decide`] says one is due.
 pub async fn keep_clean() {
     let started = ptxp_api::root_disk::now_secs();
     let paths = Paths::default();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut failed_at = 0u64;
     loop {
         tick.tick().await;
+        let now = ptxp_api::root_disk::now_secs();
+        if failed_at > 0 && now.saturating_sub(failed_at) < FAILED_WAIT {
+            continue;
+        }
         let rec = Record::read(&paths.record).unwrap_or_default();
         let used = used_pct(Path::new(spec::WORK));
-        let Some(why) = decide(ptxp_api::root_disk::now_secs(), &rec, used, idle(), started) else { continue };
+        let Some(why) = decide(now, &rec, used, idle(), started) else { continue };
         let p = paths.clone();
         let r = tokio::time::timeout(PASS_MAX + Duration::from_secs(60), tokio::task::spawn_blocking(move || pass(why, &p, spec::WORK, true, &Run::box_shell()))).await;
+        failed_at = 0;
         let msg = match r {
             Ok(Ok(Ok(Some((rep, _))))) => summary(&rep),
             Ok(Ok(Ok(None))) => "another pass is running".into(),
-            Ok(Ok(Err(e))) => format!("failed: {e:#}"),
-            Ok(Err(e)) => format!("failed: {e}"),
+            Ok(Ok(Err(e))) => {
+                failed_at = now;
+                format!("failed: {e:#} (next try in {} min)", FAILED_WAIT / 60)
+            }
+            Ok(Err(e)) => {
+                failed_at = now;
+                format!("failed: {e} (next try in {} min)", FAILED_WAIT / 60)
+            }
             Err(_) => "did not finish within the hour".into(),
         };
         eprintln!("cleanup ({}, disk {}% used): {msg}", why.as_str(), used.unwrap_or(0));
@@ -454,8 +473,12 @@ pub async fn run(g: &crate::cli::Global, a: crate::cli::CleanupArgs) -> anyhow::
     }
     let why = if a.disk { Why::Disk } else { Why::Asked };
     if a.dry_run {
-        let s = script(Mode::Plan, &why.policy(), spec::WORK, Some(&[]));
-        let rep = tokio::task::spawn_blocking(move || run_script(&s, &Run::box_shell())).await??;
+        let rep = tokio::task::spawn_blocking(move || -> anyhow::Result<Report> {
+            let _lock = crate::placement::wait_for_lock()?;
+            let list = crate::workscan::write_list(Path::new(spec::WORK), Path::new(crate::workscan::LIST)).ok().map(|_| PathBuf::from(crate::workscan::LIST));
+            run_script(&script_with(Mode::Plan, &why.policy(), spec::WORK, Some(&[]), list.as_deref()), &Run::box_shell())
+        })
+        .await??;
         if g.output == Output::Json {
             json(&json!({ "dry_run": true, "plan": rep }))?;
         } else {
@@ -468,9 +491,14 @@ pub async fn run(g: &crate::cli::Global, a: crate::cli::CleanupArgs) -> anyhow::
         }
         return Ok(0);
     }
-    let r = tokio::task::spawn_blocking(move || pass(why, &Paths::default(), spec::WORK, true, &Run::box_shell())).await??;
+    let r = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Report, Record)>> {
+        // Wait for a running scan, then take the lock for the pass.
+        drop(crate::placement::wait_for_lock()?);
+        pass(why, &Paths::default(), spec::WORK, true, &Run::box_shell())
+    })
+    .await??;
     let Some((rep, _)) = r else {
-        return Err(CliError::new("a cleanup is already running on this box").into());
+        return Err(CliError::new("a scan of /work started meanwhile; try again in a minute").into());
     };
     if g.output == Output::Json {
         json(&json!({ "done": rep, "summary": summary(&rep) }))?;
@@ -542,7 +570,7 @@ mod tests {
         const { assert!(CLEAN_AT_PCT < URGENT_PCT && URGENT_PCT < AUTOGROW_AT_PCT) };
         // The control plane's number, read from its source: a change there must change this.
         let ts = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../apps/api/src/diskGrow.ts")).unwrap();
-        assert!(ts.contains(&format!("export const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
+        assert!(ts.lines().any(|l| l.trim_start().trim_start_matches("export ") == format!("const AUTOGROW_AT_PCT = {AUTOGROW_AT_PCT};")), "apps/api/src/diskGrow.ts AUTOGROW_AT_PCT moved");
     }
 
     #[test]
@@ -738,7 +766,9 @@ mod tests {
     /// The script on the fixture, with every hook: never this computer's
     /// sudo, Docker, package managers or home.
     fn run_in(fx: &Fx, mode: Mode, p: &Policy, allow: Option<&[String]>, extra: &[(&str, String)]) -> Report {
-        let mut s = script(mode, p, fx.work.to_str().unwrap(), allow);
+        let list = fx.root.join("checkouts.tsv");
+        crate::workscan::write_list(&fx.work, &list).unwrap();
+        let mut s = script_with(mode, p, fx.work.to_str().unwrap(), allow, Some(&list));
         // The fixture's stores instead of the box's.
         let stores = s.lines().find(|l| l.starts_with("STORES=")).unwrap().to_string();
         s = s.replacen(&stores, &format!("STORES={}", exec::sh_quote(&format!("{} {}/.cache/pnpm-store", fx.root.join("opt-store").display(), fx.work.display()))), 1);

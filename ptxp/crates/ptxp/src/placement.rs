@@ -85,16 +85,31 @@ pub fn parse(stdout: &str) -> Vec<Line> {
         .collect()
 }
 
+/// Folders moved off /work per scan: more while /work is filling (a move
+/// frees the saved disk; each is a copy to the scratch disk).
+pub fn max_migrate(work_used_pct: Option<u32>) -> u32 {
+    match work_used_pct.unwrap_or(0) {
+        p if p >= 95 => 8,
+        p if p >= 85 => 4,
+        _ => 2,
+    }
+}
+
 /// The script with its header. `only`: scan only the worktree(s) under it.
-pub fn script(mode: Mode, only: Option<&str>, migrate: bool) -> String {
+/// `checkouts`: the list [`crate::workscan::write_list`] wrote.
+pub fn script(mode: Mode, only: Option<&str>, migrate: bool, checkouts: Option<&Path>, max_migrate: u32) -> String {
     let q = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     format!(
-        "MODE={} WORK={} SCR={} PT_USER=dev ONLY={} MIGRATE={}\n{}",
+        "MODE={} WORK={} SCR={} PT_USER=dev ONLY={} MIGRATE={} CHECKOUTS={} MAX_MIGRATE={}\n{}\n{}\n{}",
         mode.as_str(),
         spec::WORK,
         spec::SCRATCH,
         q(only.unwrap_or("")),
         u8::from(migrate),
+        q(&checkouts.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+        max_migrate,
+        crate::workscan::PACE_SH,
+        crate::workscan::REBUILDABLE_SH,
         SCRIPT
     )
 }
@@ -115,9 +130,36 @@ pub fn enabled_with(marker: bool, rules: &str, existing: bool) -> bool {
 }
 
 /// Run the script here (root through `sudo -n` for the dev user), at the
-/// lowest priority for a scan, bounded in time.
+/// lowest priority for a scan, bounded in time. Scans and plans read the
+/// checkouts from a list found without walking /work (workscan.rs); the
+/// caller holds [`crate::workscan::LOCK`] for a full scan.
 pub fn run(mode: Mode, only: Option<&str>) -> anyhow::Result<Vec<Line>> {
-    let s = script(mode, only, true);
+    let list = (mode != Mode::Ensure).then(|| checkout_list(only)).flatten();
+    let max = max_migrate(crate::workscan::used_pct(Path::new(spec::WORK)));
+    let s = script(mode, only, true, list.as_deref(), max);
+    let r = run_script(mode, s);
+    if let Some(l) = list.filter(|_| only.is_some()) {
+        let _ = std::fs::remove_file(l);
+    }
+    r
+}
+
+/// The checkout list for a run: every checkout (the shared file), or for
+/// `only` the repository of that one checkout (a file of its own: a scan
+/// may be reading the shared one).
+fn checkout_list(only: Option<&str>) -> Option<PathBuf> {
+    let work = Path::new(spec::WORK);
+    match only {
+        None => crate::workscan::write_list(work, Path::new(crate::workscan::LIST)).ok().map(|_| PathBuf::from(crate::workscan::LIST)),
+        Some(o) => {
+            let list = crate::workscan::checkouts_of(Path::new(o));
+            let p = Path::new(ptxp_link::agent_context::DIR).join(format!("checkouts.{}.tsv", std::process::id()));
+            std::fs::write(&p, crate::workscan::render(&list)).ok().map(|_| p)
+        }
+    }
+}
+
+fn run_script(mode: Mode, s: String) -> anyhow::Result<Vec<Line>> {
     let root = unsafe { libc::geteuid() } == 0;
     let has = |b: &str| ["/usr/bin", "/bin", "/usr/local/bin"].iter().any(|d| Path::new(d).join(b).exists());
     let mut argv: Vec<String> = Vec::new();
@@ -155,6 +197,17 @@ pub fn ensure_now() {
     let _ = run(Mode::Ensure, None);
 }
 
+/// The scan lock for a command a person runs: waits (saying so) for a
+/// running placement scan or cleanup pass, up to an hour.
+pub fn wait_for_lock() -> anyhow::Result<crate::workscan::Held> {
+    let p = Path::new(crate::workscan::LOCK);
+    if let Some(l) = crate::workscan::try_lock(p)? {
+        return Ok(l);
+    }
+    ptxp_ui::note("waiting for the running scan of /work (placement or cleanup; one at a time)");
+    crate::workscan::lock_within(p, Duration::from_secs(3600))?.ok_or_else(|| CliError::new("a scan of /work has run for over an hour; try again later").into())
+}
+
 /// One line for the box context and status: what the last scan did.
 pub fn summary(lines: &[Line]) -> Option<String> {
     let n = |a: &str| lines.iter().filter(|l| l.action == a).count();
@@ -176,7 +229,7 @@ pub fn summary(lines: &[Line]) -> Option<String> {
         parts.push(format!("freed {freed} of removed worktrees"));
     }
     if pending > 0 {
-        parts.push(format!("{pending} waiting (a build or install is running)"));
+        parts.push(format!("{pending} waiting for a later scan"));
     }
     Some(parts.join(", "))
 }
@@ -196,17 +249,33 @@ pub async fn keep_placed() {
         if !Path::new(spec::SCRATCH).is_dir() || !enabled() {
             continue;
         }
+        // One scan of /work at a time: the cleanup's pass holds it now.
+        let lock = match crate::workscan::try_lock(Path::new(crate::workscan::LOCK)) {
+            Ok(Some(l)) => l,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("placement: the scan lock: {e}");
+                continue;
+            }
+        };
+        let t0 = std::time::Instant::now();
         let r = tokio::time::timeout(Duration::from_secs(3700), tokio::task::spawn_blocking(|| run(Mode::Scan, None))).await;
+        drop(lock);
+        let took = t0.elapsed();
         match r {
             Ok(Ok(Ok(lines))) => {
                 if !busy_scan(&lines) {
                     wait = SCAN_IDLE;
                 }
                 let text: String = lines.iter().map(|l| format!("{}\t{}\t{}\n", l.action, l.path, l.detail)).collect();
-                let _ = std::fs::create_dir_all("/run/pt");
-                let _ = std::fs::write(LAST, &text);
-                if let Some(s) = summary(&lines) {
-                    eprintln!("placement: {s}");
+                if std::fs::write(LAST, &text).is_err() && ptxp_link::agent_context::ensure_dir() {
+                    let _ = std::fs::write(LAST, &text);
+                }
+                match summary(&lines) {
+                    Some(s) => eprintln!("placement: {s} (scan {:.1} s)", took.as_secs_f64()),
+                    // A quiet scan that still took long is worth a line: something walks.
+                    None if took >= Duration::from_secs(30) => eprintln!("placement: nothing to do (scan {:.1} s)", took.as_secs_f64()),
+                    None => {}
                 }
             }
             Ok(Ok(Err(e))) => eprintln!("placement: {e:#}"),
@@ -338,7 +407,11 @@ pub async fn rule_cmd(g: &crate::cli::Global, kind: &str, path: Option<String>) 
     if kind == "keep" {
         unplace(&p)?;
     }
-    let lines = tokio::task::spawn_blocking(|| run(Mode::Scan, None)).await??;
+    let lines = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<Line>> {
+        let _lock = wait_for_lock()?;
+        run(Mode::Scan, None)
+    })
+    .await??;
     if g.output == Output::Json {
         json(&serde_json::json!({ "rule": kind, "path": p, "added": added, "scan": lines }))?;
     } else {
@@ -382,7 +455,11 @@ pub async fn show(g: &crate::cli::Global, plan: bool) -> anyhow::Result<i32> {
         return Ok(0);
     }
     let lines = if plan {
-        tokio::task::spawn_blocking(|| run(Mode::Plan, None)).await??
+        tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<Line>> {
+            let _lock = wait_for_lock()?;
+            run(Mode::Plan, None)
+        })
+        .await??
     } else {
         std::fs::read_to_string(LAST).unwrap_or_default().lines().filter_map(|l| {
             let mut f = l.splitn(3, '\t');
@@ -419,8 +496,42 @@ mod tests {
         let l = parse("noise\nplace\tmoved\t/work/a/node_modules\tnode_modules, 10 KB\nplace\tplaced\t/work/a/.next\tnext\nplace\tpending\t/work/b/node_modules\ta build\n");
         assert_eq!(l.len(), 3);
         assert_eq!(l[0], Line { action: "moved".into(), path: "/work/a/node_modules".into(), detail: "node_modules, 10 KB".into() });
-        assert_eq!(summary(&l).unwrap(), "moved 1 rebuildable folder off the saved disk, 1 on the scratch disk, 1 waiting (a build or install is running)");
+        assert_eq!(summary(&l).unwrap(), "moved 1 rebuildable folder off the saved disk, 1 on the scratch disk, 1 waiting for a later scan");
         assert_eq!(summary(&parse("place\tkeep\t/work/x\tnot ignored\n")), None);
+    }
+
+    #[test]
+    fn the_script_parses_and_moves_more_while_work_fills() {
+        for m in [Mode::Ensure, Mode::Scan, Mode::Plan] {
+            let s = script(m, Some("/work/it's"), true, Some(Path::new("/run/pt/checkouts.tsv")), 2);
+            let o = std::process::Command::new("bash").arg("-n").arg("-c").arg(&s).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+        assert_eq!((max_migrate(None), max_migrate(Some(84)), max_migrate(Some(85)), max_migrate(Some(97))), (2, 2, 4, 8));
+    }
+
+    /// A build or install holds back moves in its own checkout only.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_build_holds_back_only_its_own_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".pt")).unwrap();
+        let procs = d.path().join("procs");
+        let f = SCRIPT.find("busy() {").unwrap();
+        let body = &SCRIPT[f..SCRIPT.find("\n# ── the deps filesystem").unwrap()];
+        let busy = |list: &str, root: &str| {
+            std::fs::write(&procs, list).unwrap();
+            let _ = std::fs::remove_file(d.path().join(".pt").join("busy.x"));
+            let sh = format!("SCR={}; {}\nbusy {root}", d.path().display(), body.replace("busy.$$", "busy.x"));
+            std::process::Command::new("bash").arg("-c").arg(sh).env("PTXP_PLACE_PROCS", &procs).status().unwrap().success()
+        };
+        let list = "/work/app-a/web\tpnpm install \n/home/dev\tcargo build --manifest-path /work/app-b/Cargo.toml\n/work/app-c\tnext dev \n/work/app-d\tvim notes \n";
+        assert!(busy(list, "/work/app-a"), "an install with its cwd in it");
+        assert!(busy(list, "/work/app-b"), "a build naming it on its command line");
+        assert!(!busy(list, "/work/app-c"), "a dev server is no build");
+        assert!(!busy(list, "/work/app-d") && !busy(list, "/work/app"), "nothing runs in it (and app is not app-a)");
+        assert!(busy(list, ""), "anywhere: yes");
+        assert!(!busy("/work/x\tvim y \n", ""), "nothing anywhere");
     }
 
     #[test]
@@ -495,9 +606,14 @@ mod tests {
         let scr = d.path().join("scratch");
         std::fs::create_dir_all(&scr).unwrap();
         std::fs::write(&mi, format!("1 0 0:1 / {} rw - ext4 x rw\n", scr.display())).unwrap();
-        let s = SCRIPT;
+        let s = &format!("{}\n{}\n{SCRIPT}", crate::workscan::PACE_SH, crate::workscan::REBUILDABLE_SH);
+        // The checkouts as the agent lists them (git's registry, no walk).
+        let list = d.path().join("checkouts.tsv");
+        crate::workscan::write_list(&work, &list).unwrap();
+        assert!(std::fs::read_to_string(&list).unwrap().contains(&format!("main\t{}/.git\t{}\t", r.display(), r.display())));
         let o = std::process::Command::new("bash")
             .args(["-c", s])
+            .env("CHECKOUTS", &list)
             .env("MODE", "plan")
             .env("WORK", &work)
             .env("SCR", &scr)

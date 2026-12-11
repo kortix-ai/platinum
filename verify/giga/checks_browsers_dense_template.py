@@ -11,7 +11,7 @@ With the operator credential and host access: the flag is switched on for the ch
 fresh browser names its template in the host-agent journal ("<sbx> template-hot <template>"), and that template
 is recaptured on the same host (POST /internal/admin/templates/<id>/capture?host=<host>). The new capture must
 carry the page-cache-kept mark and the densify-wanted marker, its rootfs must become fully allocated in at most
-MAX_EXTENTS extents, and the host must not log the densify as skipped after the flag went on. A host read that
+at most one extent per MIN_MEAN_EXTENT bytes (extent_limit), and the host must not log the densify as skipped after the flag went on. A host read that
 answers nothing fails.
 """
 import re
@@ -25,7 +25,17 @@ from checks_browsers import _create_running, _operator_key, browsers_on, failure
 FLAG = "flags.browser_template_densify"
 CAPTURE_WAIT_S = 900   # boot, capture condition and snapshot of a browser builder
 DENSE_WAIT_S = 1800    # one 10 GiB O_DIRECT copy at idle I/O priority, behind any copy already queued
-MAX_EXTENTS = 64       # dense copies here are 1-13 extents; the sparse captures they replace ~2,300
+# A fork's reflink walks every extent (~50 us each). A dense copy is held to one extent per MIN_MEAN_EXTENT bytes on
+# average, never fewer than MIN_EXTENT_LIMIT allowed: what the data root's free space can give it (Dev XFS host 2026-12-11,
+# 1 GiB with a writer beside it: 21 extents preallocated, 71-84 without). The sparse captures it replaces: ~2,300.
+MIN_EXTENT_LIMIT = 64
+MIN_MEAN_EXTENT = 32 << 20
+
+
+def extent_limit(apparent):
+    """The most extents a dense copy of `apparent` bytes may have."""
+    return max(MIN_EXTENT_LIMIT, apparent // MIN_MEAN_EXTENT)
+
 # The host's id: HOST_ID_FILE's default, the id file prod hosts carry, or HOST_ID in host.env.
 HOST_ID = ("cat /var/lib/platinum/host-id 2>/dev/null || cat /etc/platinum/host-id 2>/dev/null || "
            "sed -n 's/^HOST_ID=//p' /etc/platinum/host.env 2>/dev/null | head -1")
@@ -83,7 +93,7 @@ def _state(hk, name):
 @check("browsers.dense_template_clone", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_dense_template_clone(ctx):
     """With flags.browser_template_densify on, a browser template recaptured on a host is densified there: fully
-    allocated, at most MAX_EXTENTS extents, never logged as skipped. Needs the operator credential and host access."""
+    allocated, at most one extent per MIN_MEAN_EXTENT bytes (extent_limit), never logged as skipped. Needs the operator credential and host access."""
     key = _operator_key(ctx)
     if not key:
         raise Skip(f"no operator credential (meta.admin_key_file) to switch {FLAG} on for the check")
@@ -125,8 +135,11 @@ def browsers_dense_template_clone(ctx):
                     ctx.note(f"{name}: {cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated, {cur['extents']} extents")
                 return cur if cur and cur["allocated"] >= cur["apparent"] else None
             end = g.until(dense, DENSE_WAIT_S, 15, f"{name}'s rootfs dense on {host_id}")
-            if end["extents"] > MAX_EXTENTS:
-                raise Fail(f"{name}: dense but {end['extents']} extents (at most {MAX_EXTENTS}): a fork's reflink still walks them")
+            limit = extent_limit(end["apparent"])
+            if end["extents"] > limit:
+                raise Fail(f"{name}: dense but {end['extents']} extents in {end['apparent'] >> 20} MiB (at most {limit}, one per "
+                           f"{MIN_MEAN_EXTENT >> 20} MiB): a fork's reflink still walks them, unless the data root's free space is that "
+                           f"fragmented (xfs_db -r -c 'freesp -s' on the host tells)")
     except BaseException:
         try:
             _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")

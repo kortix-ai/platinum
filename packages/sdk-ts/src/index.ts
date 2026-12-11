@@ -3445,12 +3445,14 @@ export class Sandbox {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/restore-from-backup`, {});
   }
 
-  /** One PUT of the whole body (files.write's single-request path). */
-  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
+  /** One PUT of the whole body (files.write's single-request path). `stream`
+   *  asks the API to write the bytes into the sandbox as they arrive (a part:
+   *  a scratch file removed on failure; an API without it ignores it). */
+  private async putFileOnce(path: string, body: FileBody, opts?: { atomic?: boolean; stream?: boolean; timeoutMs?: number; signal?: AbortSignal }): Promise<void> {
     const route = `/v1/sandboxes/${this.id}/files${opts?.atomic ? '/atomic' : ''}`;
     try {
       await this.client.request('PUT', route, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+        { query: { path, stream: opts?.stream ? 'true' : undefined }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
     } catch (e) {
       // The route itself is missing → an older control plane. A genuinely
       // missing sandbox is also a 404, but it carries `sandbox_not_found` and
@@ -3499,8 +3501,11 @@ export class Sandbox {
         const i = next++;
         const start = i * partBytes;
         try {
+          // A part is a scratch file removed on any failure, so the API may write
+          // it into the sandbox while it uploads instead of after (stream=true):
+          // the part costs its upload's time, not the upload plus the copy.
           await this.putFileOnce(parts[i], fileBodySlice(body, start, Math.min(size, start + partBytes)),
-            { timeoutMs: opts?.timeoutMs, signal: opts?.signal });
+            { stream: true, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
         } catch (e) {
           if (stop) return;
           stop = true;

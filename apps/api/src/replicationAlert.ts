@@ -33,7 +33,13 @@ type Severity = 'critical' | 'warning';
 export interface ReplicationAlert { key: string; severity: Severity; message: string; count: number }
 
 export interface SubscriptionRow { name: string; enabled: boolean; slot: string | null }
-export interface SlotRow { slot_name: string; active: boolean; confirmed_lsn?: string | null; lag_bytes?: string | number | null }
+export interface SlotRow {
+  slot_name: string; active: boolean; confirmed_lsn?: string | null; lag_bytes?: string | number | null;
+  /** Postgres 17+: the slot is synced to the standbys and survives a failover. null = the column does not exist (16). */
+  failover?: boolean | null;
+}
+/** The home database's slot-sync parameters; null = not a setting on this Postgres (16). */
+export interface PublisherSettings { sync_replication_slots: string | null; hot_standby_feedback: string | null }
 
 /** What one region remembers between ticks. Times are epoch ms. */
 export interface ReplicationState {
@@ -70,6 +76,50 @@ export function replicationDownReason(subs: SubscriptionRow[] | null, slots: Slo
   if (!slot) return `slot ${s.slot} does not exist on the home database, so ${s.name}'s apply worker fails at every start`;
   if (!slot.active) return `slot ${s.slot} on the home database has no consumer: ${s.name}'s apply worker is not attached`;
   return null;
+}
+
+// 2026-12-10 the resize was a failover: PlanetScale started a new primary and the
+// logical slot stayed behind on the old one, because it was not a failover slot.
+// PlanetScale keeps a logical slot through a switchover or failover only when the
+// slot has failover = true AND the cluster parameters sync_replication_slots and
+// hot_standby_feedback are on (planetscale.com/docs/postgres/integrations/logical-cdc).
+// The parameters are cluster-wide, so the primary's values stand for the standbys'.
+// The slot was marked failover = true on 2026-12-11; the parameters are a console
+// step. A recreated slot or a changed parameter quietly undoes it, so say so.
+export const FAILOVER_UNPROTECTED_KEY = 'global_replication_failover_unprotected';
+
+/** Pure. Why this region's slot would not survive a failover or resize of the home
+ *  database, or [] when it would (or when it cannot be told: the down check covers
+ *  a missing slot, and Postgres 16 has neither the column nor the settings). */
+export function failoverGaps(subs: SubscriptionRow[] | null, slots: SlotRow[] | null, settings: PublisherSettings | null): string[] {
+  if (!subs || subs.length !== 1 || !slots) return [];
+  const slot = slots.find((p) => p.slot_name === subs[0].slot);
+  if (!slot) return [];
+  // Postgres 16 has no failover slots at all (no column, no setting): nothing to fix, so nothing to say.
+  // A home whose settings read failed still reports a slot that says failover = false.
+  if (slot.failover == null && settings?.sync_replication_slots == null) return [];
+  const gaps: string[] = [];
+  if (slot.failover === false) gaps.push(`slot ${slot.slot_name} has failover = false`);
+  for (const name of ['sync_replication_slots', 'hot_standby_feedback'] as const) {
+    const v = settings?.[name];
+    if (v != null && v !== 'on') gaps.push(`${name} = ${v}`);
+  }
+  return gaps;
+}
+
+/** Pure. The warning for failoverGaps(), or none. */
+export function failoverAlerts(gaps: string[], sub: string | null): ReplicationAlert[] {
+  if (gaps.length === 0) return [];
+  const s = sub ?? '<subscription>';
+  return [{
+    key: FAILOVER_UNPROTECTED_KEY, severity: 'warning', count: 1,
+    message: `this region's replication slot would not survive a failover or resize of the home database: ${gaps.join('; ')}. `
+      + 'The 2026-12-10 resize dropped it and global tables stopped reaching this region for 19 h. '
+      + `Slot: on this region's database as the subscription owner, ALTER SUBSCRIPTION ${s} DISABLE; `
+      + `ALTER SUBSCRIPTION ${s} SET (failover = true); ALTER SUBSCRIPTION ${s} ENABLE. `
+      + 'Parameters: PlanetScale console, home cluster, Parameters: sync_replication_slots = on, hot_standby_feedback = on '
+      + '(docs/multi-region-db.md, "Surviving a failover").',
+  }];
 }
 
 function lagBytes(slot: SlotRow | undefined): number | null {
@@ -130,11 +180,21 @@ export const subscriberQuery = (sql: postgres.Sql) => sql<SubscriptionRow[]>`
    WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
      AND 'pt_global' = ANY(subpublications)`;
 
+// failover through to_jsonb: the column exists from Postgres 17 (home: 18; CI: 16).
 export const publisherQuery = (sql: postgres.Sql) => sql<SlotRow[]>`
-  SELECT slot_name, active, confirmed_flush_lsn::text AS confirmed_lsn,
-         pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint AS lag_bytes
-    FROM pg_replication_slots
-   WHERE slot_type = 'logical' AND database = current_database()`;
+  SELECT s.slot_name, s.active, s.confirmed_flush_lsn::text AS confirmed_lsn,
+         pg_wal_lsn_diff(pg_current_wal_lsn(), s.confirmed_flush_lsn)::bigint AS lag_bytes,
+         (to_jsonb(s) ->> 'failover')::boolean AS failover
+    FROM pg_replication_slots s
+   WHERE s.slot_type = 'logical' AND s.database = current_database()`;
+
+// missing_ok: sync_replication_slots exists from Postgres 17.
+export const publisherSettingsQuery = async (sql: postgres.Sql): Promise<PublisherSettings> => {
+  const [r] = await sql<PublisherSettings[]>`
+    SELECT current_setting('sync_replication_slots', true) AS sync_replication_slots,
+           current_setting('hot_standby_feedback', true) AS hot_standby_feedback`;
+  return r;
+};
 
 async function within<T>(p: () => Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -190,18 +250,22 @@ export async function globalReplicationCheck(sql: postgres.Sql, deps: Replicatio
     const subs = await within(() => (deps.readSubscriptions ?? subscriberQuery)(sql), timeoutMs);
     if (subs === null) return [];
     let slots: SlotRow[] | null = null;
+    let settings: PublisherSettings | null = null;
     try {
       g = (deps.openGlobal ?? ((u) => postgres(u, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 2,
         connection: { application_name: 'platinum-alert-cron-global' } as any })))(globalUrl);
       const gg = g;
       slots = await within(() => publisherQuery(gg), timeoutMs);
-    } catch { slots = null; }
+      if (slots) settings = await within(() => publisherSettingsQuery(gg), timeoutMs);
+    } catch { slots = slots ?? null; }
     const prev = await loadReplicationState(sql);
     if (prev === null) return [];
     const t = replicationTick(prev, [...subs], slots ? [...slots] : null, (deps.now ?? Date.now)());
     await saveReplicationState(sql, t.state);
     if (t.reason) console.log(`[alert-cron] global replication down for ${Math.round(t.downForMs / 1000)} s: ${t.reason}`);
-    return t.alerts;
+    const gaps = failoverGaps(subs, slots, settings);
+    if (gaps.length) console.log(`[alert-cron] global replication slot not failover-safe: ${gaps.join('; ')}`);
+    return [...t.alerts, ...failoverAlerts(gaps, subs.length === 1 ? subs[0].name : null)];
   } catch (e) {
     console.error('[alert-cron] global replication check failed:', (e as Error)?.message ?? e);
     return [];

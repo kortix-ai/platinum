@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  REPLICATION_DOWN_CRIT_MS, REPLICATION_DOWN_WARN_MS, emptyReplicationState, globalReplicationCheck,
-  replicationDownReason, replicationTick, type ReplicationState, type SlotRow, type SubscriptionRow,
+  FAILOVER_UNPROTECTED_KEY, REPLICATION_DOWN_CRIT_MS, REPLICATION_DOWN_WARN_MS, emptyReplicationState, failoverAlerts,
+  failoverGaps, globalReplicationCheck, replicationDownReason, replicationTick, type ReplicationState, type SlotRow,
+  type SubscriptionRow,
 } from './replicationAlert';
 import { decideDeliveries } from '../scripts/alert-cron';
 
@@ -92,6 +93,49 @@ describe('replicationTick', () => {
   });
 });
 
+// 2026-12-11 on the home database (Postgres 18): the slot pt_us_east with failover = false,
+// sync_replication_slots and hot_standby_feedback off. Any of the three loses the slot at
+// the next PlanetScale failover or resize, which is what happened on 2026-12-10.
+describe('failoverGaps', () => {
+  const safe = { ...slot(true, '0/1', 0), failover: true };
+  const on = { sync_replication_slots: 'on', hot_standby_feedback: 'on' };
+  test('the 2026-12-11 home database: all three gaps, named', () => {
+    expect(failoverGaps([usEast], [{ ...safe, failover: false }], { sync_replication_slots: 'off', hot_standby_feedback: 'off' }))
+      .toEqual(['slot pt_us_east has failover = false', 'sync_replication_slots = off', 'hot_standby_feedback = off']);
+  });
+  test('a failover slot on a cluster that syncs it is safe', () => {
+    expect(failoverGaps([usEast], [safe], on)).toEqual([]);
+  });
+  test('the slot marked failover but the parameters off is still not safe', () => {
+    expect(failoverGaps([usEast], [safe], { ...on, sync_replication_slots: 'off' })).toEqual(['sync_replication_slots = off']);
+  });
+  test('Postgres 16 (no failover column, no sync_replication_slots) is not reported, whatever hot_standby_feedback says', () => {
+    expect(failoverGaps([usEast], [slot(true, '0/1', 0)], { sync_replication_slots: null, hot_standby_feedback: 'off' })).toEqual([]);
+    expect(failoverGaps([usEast], [{ ...slot(true, '0/1', 0), failover: null }], null)).toEqual([]);
+  });
+  test('a 17+ home whose settings read failed still reports a slot that is not a failover slot', () => {
+    expect(failoverGaps([usEast], [{ ...safe, failover: false }], null)).toEqual(['slot pt_us_east has failover = false']);
+  });
+  test('a missing slot, an unread home database or no single subscription is left to the down check', () => {
+    expect(failoverGaps([usEast], [], on)).toEqual([]);
+    expect(failoverGaps([usEast], null, null)).toEqual([]);
+    expect(failoverGaps([], [{ ...safe, failover: false }], on)).toEqual([]);
+    expect(failoverGaps(null, [{ ...safe, failover: false }], on)).toEqual([]);
+  });
+  test('only our subscription\'s slot counts', () => {
+    expect(failoverGaps([usEast], [safe, { ...safe, slot_name: 'someone_else', failover: false }], on)).toEqual([]);
+  });
+  test('the warning names the gaps and the exact fix for this subscription; none when safe', () => {
+    const [a] = failoverAlerts(['slot pt_us_east has failover = false'], 'pt_us_east');
+    expect(a.key).toBe(FAILOVER_UNPROTECTED_KEY);
+    expect(a.severity).toBe('warning');
+    expect(a.message).toContain('slot pt_us_east has failover = false');
+    expect(a.message).toContain('ALTER SUBSCRIPTION pt_us_east SET (failover = true)');
+    expect(a.message).toContain('sync_replication_slots = on, hot_standby_feedback = on');
+    expect(failoverAlerts([], 'pt_us_east')).toEqual([]);
+  });
+});
+
 describe('through the re-notify gate', () => {
   test('one warning and one page per outage, a new outage pages again inside the hour', () => {
     let state = emptyReplicationState();
@@ -124,6 +168,30 @@ describe('globalReplicationCheck', () => {
       expect(alerts).toEqual([]);
     } finally { console.error = err; }
     expect(calls).toBe(1); // the read; no save followed
+  });
+
+  test('a healthy stream on an unprotected slot warns once per tick, and the down alert stays quiet', async () => {
+    const state: Record<string, unknown> = {};
+    const sql = Object.assign(async (strings: TemplateStringsArray, ...v: unknown[]) => {
+      const q = strings.join('?');
+      if (q.includes('SELECT value FROM region_state')) return state.v ? [{ value: state.v }] : [];
+      if (q.includes('INSERT INTO region_state')) { state.v = v[1]; return []; }
+      throw new Error(`unexpected: ${q}`);
+    }, { json: (x: unknown) => x }) as any;
+    const g = Object.assign(async (strings: TemplateStringsArray) => {
+      const q = strings.join('?');
+      if (q.includes('FROM pg_replication_slots')) return [{ ...slot(true, '0/1', 0), failover: false }];
+      if (q.includes('current_setting')) return [{ sync_replication_slots: 'off', hot_standby_feedback: 'on' }];
+      throw new Error(`unexpected: ${q}`);
+    }, { end: async () => {} }) as any;
+    const log = console.log;
+    console.log = () => {};
+    try {
+      const alerts = await globalReplicationCheck(sql, { globalUrl: 'postgres://home/x', ownUrl: 'postgres://here/y',
+        readSubscriptions: async () => [usEast], openGlobal: () => g, now: () => 0 });
+      expect(alerts.map((a) => `${a.key}:${a.severity}`)).toEqual([`${FAILOVER_UNPROTECTED_KEY}:warning`]);
+      expect(alerts[0].message).toContain('slot pt_us_east has failover = false; sync_replication_slots = off');
+    } finally { console.log = log; }
   });
 
   test('the home region and single-region lanes are not checked', async () => {

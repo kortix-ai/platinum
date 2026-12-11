@@ -106,6 +106,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
 import { startSandboxWarmPool } from './sandboxPool';
 import { startBrowserTemplateCopies } from './browsers/regionCopies';
@@ -210,6 +211,7 @@ import { fleetModulesBundle, resolveFleetGuestKernel } from './guestKernelVersio
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
 import { InternalReqStats, quietInternalRequest } from './internalReqStats';
+import { REQ_ERR_KEY, reqErrLine, type ReqErr } from './reqErrLog';
 
 type Variables = { auth: AuthCtx };
 
@@ -293,6 +295,9 @@ app.use('*', async (c: any, next: any) => {
       const method = scrub(String(c.req.method)).slice(0, 12);
       if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
       else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      // A failed mutation's error code on its own line, from the body ensureErrorCode already parsed (reqErrLog.ts).
+      const errLine = reqErrLine(method, path, c.res?.status ?? 0, who, c.get(REQ_ERR_KEY) as ReqErr | undefined);
+      if (errLine) console.log(errLine);
     }
   }
 });
@@ -4709,6 +4714,13 @@ async function gracefulShutdown(signal: string) {
   try {
     const left = await drainBrowserFinishes(Math.max(0, deadline - Date.now()));
     if (left) console.warn(`[control-plane] ${left} browser exit check(s) still running at exit`);
+  } catch {}
+  // A sandbox DELETE answered before its billing settlement (flags.delete_settle_after_answer)
+  // finishes it after its response: wait for those too, within the same deadline and before the
+  // pools close. One cut off leaves its interval to the reconciler's close-out, as a failed one does.
+  try {
+    const left = await drainDeleteSettlements(Math.max(0, deadline - Date.now()));
+    if (left) console.warn(`[control-plane] ${left} delete settlement(s) still running at exit`);
   } catch {}
   // Bounded (it never throws, and gives up 1 s after it started): a dead
   // database leaves the row to go stale, as after a crash.

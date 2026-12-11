@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -54,6 +55,10 @@ func useTestDensifySeams(t *testing.T, free uint64) {
 	t.Helper()
 	oc, os_, ob, osn := densifyCopy, densifyStatfs, densifyBeforeSwap, densifySnapshot
 	densifyCopy = func(src, dst string) ([]byte, error) {
+		// As production: the destination is preallocated (0600) before the copy writes it.
+		if err := densifyPreallocate(src, dst); err != nil {
+			return nil, err
+		}
 		return exec.Command("cp", "--sparse=never", "--reflink=never", "--", src, dst).CombinedOutput()
 	}
 	densifyStatfs = func(string) (uint64, uint64, error) { return free, 100 << 30, nil }
@@ -372,5 +377,65 @@ func TestDensifyCopiesFromAPrivateReflink(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(path); !bytes.Equal(got, want) {
 		t.Fatal("the densified rootfs's bytes differ")
+	}
+}
+
+// The dense copy's destination is allocated whole before dd writes into it (and dd keeps that allocation), so it lands
+// in as few extents as free space allows: a bare O_DIRECT dd allocated one extent per 16 MiB block (lane gate
+// 2026-12-11: 540 extents for a ~8.6 GiB browser rootfs).
+func TestDensifyPreallocatesTheWholeCopy(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src.ext4"), filepath.Join(dir, "dst.ext4")
+	const size = 48 << 20
+	f, err := os.Create(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil { // sparse: no blocks at all
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := densifyPreallocate(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(dst, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Size != size {
+		t.Fatalf("preallocated size %d, want %d", st.Size, size)
+	}
+	if got := st.Blocks * 512; got < size {
+		t.Skipf("this filesystem allocated %d of %d bytes (no fallocate here)", got, size)
+	}
+	// dd must write into that allocation, not truncate it.
+	args := strings.Join(densifyDDArgs(src, dst), " ")
+	if !strings.Contains(args, "conv=notrunc,fsync") || !strings.Contains(args, "of="+dst) {
+		t.Fatalf("the dense copy's dd would truncate its preallocated destination: dd %s", args)
+	}
+}
+
+// A copy a crash left behind holds the rootfs's whole size once preallocated: it is removed before the free-space floor
+// is read, so it can never make every later densify skip for lack of space.
+func TestDensifyRemovesALeftoverCopyBeforeTheFloor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	writeSparseRootfs(t, path, 64<<20)
+	left := filepath.Join(dir, densifyTmpName)
+	if err := os.WriteFile(left, []byte("crashed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	useTestDensifySeams(t, 100<<30)
+	seen := false
+	densifyStatfs = func(string) (uint64, uint64, error) {
+		_, err := os.Stat(left)
+		seen = os.IsNotExist(err)
+		return 100 << 30, 100 << 30, nil
+	}
+	if _, err := densifyTemplateRootfs("t", path); err != nil {
+		t.Fatal(err)
+	}
+	if !seen {
+		t.Fatal("the leftover copy was still there when the free-space floor was read")
 	}
 }

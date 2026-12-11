@@ -72,9 +72,11 @@ const answer = (o: object) => ({ ok: true, exit_code: (o as any).ok ? 0 : 1, std
 const realInvm = await import('../invmAgent');
 // Taken before mock.module, which rebinds the module's exports (realInvm's included) to the mock's.
 const realMaxWrite = realInvm.maxWriteFilePayloadBytes;
-/** The transport's single write the guest steps see (null: the real one; the load lane runs 128 MiB). */
+/** The transport's single write the guest steps see (null: 16 MiB - 4 KiB; the load lane runs 128 MiB). */
 let writeMax: number | null = null;
-const oneWrite = () => writeMax ?? realMaxWrite();
+// An upload "over one transport write" must stay under the 100 MiB upload cap, so these tests take a 16 MiB write
+// unless one sets writeMax; the real default (realMaxWrite) is 128 MiB, as in Production, since #4466.
+const oneWrite = () => writeMax ?? Math.min(realMaxWrite(), 16 * 2 ** 20 - 4096);
 mock.module('../invmAgent', () => ({
   ...realInvm,
   maxWriteFilePayloadBytes: oneWrite,
