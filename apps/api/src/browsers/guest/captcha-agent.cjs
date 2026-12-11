@@ -976,13 +976,20 @@ const CARRY_MS = 8000;
 /** A reCAPTCHA v2 widget takes its token in the response field its script draws with it: a token put in before that
  *  field exists goes nowhere (a solve answered 260 ms after the detection on Google's demo page, Dev 2026-12-07, and a
  *  carried one the moment the next page's markup showed the widget). While the page loads reCAPTCHA's script and its
- *  field is not drawn yet, such a token is kept (CARRY_MS) until the field is there, looked for every READY_STEP_MS for
- *  READY_WAIT_MS at a time; a widget no script will draw takes it at once (its callback, as before). Turnstile's field is
- *  made when missing (injectTurnstile). */
+ *  field is not drawn yet, such a token waits until the field is there, looked for every READY_STEP_MS: with the carry it
+ *  is kept (CARRY_MS), looked for READY_WAIT_MS at a time; without it, it waits on its own document (READY_HOLD_MS). A
+ *  widget no script will draw takes it at once (its callback, as before). Turnstile's field is made when missing
+ *  (injectTurnstile). */
 const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')
   || !document.querySelector('script[src*="/recaptcha/api.js"], script[src*="/recaptcha/enterprise.js"]')` };
 const READY_WAIT_MS = 2000;
 const READY_STEP_MS = 200;
+/** Without the carry, how long such a token waits for its field on the document it was asked for (fieldOrTimeout). Written
+ *  at once it went nowhere and the widget was done for that document: on Google's demo page (Prod us-east, 2026-12-10/11)
+ *  every solve answered in under 0.9 s (5 of 50) left the field empty to the client's 120 s deadline, every slower one
+ *  (1.4 to 80 s) filled it. The client, polling every 1.5 s, first saw the widget's frame 1.5 to 8.4 s after its navigation
+ *  began, so 20 s holds the slowest twice over; the token lives 2 minutes. */
+const READY_HOLD_MS = 20_000;
 /** How long the agent waits for one answer about a solve. The control plane answers a new solve within the solver's
  *  createTask (at most 15 s, captchaSolver.ts), its hold (25 s, captcha.ts HOLD_MS) and one ask that started inside the
  *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent could give up on a solve the
@@ -1184,8 +1191,10 @@ class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
     recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false,
     click = false, slide = false, carry = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
-    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
+    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random, readyHoldMs = READY_HOLD_MS }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+    // Without the carry, how long a token that answered before its widget's field waits for it (fieldOrTimeout).
+    this.readyHoldMs = Math.max(0, Number(readyHoldMs) || 0);
     // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
     // the control plane's answer (an exit switched, or why not); reportRecoverResult(body) after the
     // page loaded again, so the control plane remembers the route that passed (or did not).
@@ -2355,8 +2364,8 @@ class Agent {
     try {
       ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
       gone = !!(ans && ans.solution) && ((!!ck && !!(this.targets.get(sessionId) || {}).leaving) || !await sameDocument(this.c, sessionId, cap));
-      // The same document, but its widget has not drawn the field the token goes in yet (READY).
-      early = !gone && !!ck && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
+      // The same document, but its widget has not drawn the field the token goes in yet (READY), with the carry on or off.
+      early = !gone && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
       if ((gone || early) && ck) this.keep(ck, cap, ans, view, t0);
     } finally {
       if (ck) { const n = (this.inflight.get(ck) || 1) - 1; if (n > 0) this.inflight.set(ck, n); else this.inflight.delete(ck); }
@@ -2377,6 +2386,16 @@ class Agent {
         if (m === 'advise') this.advise(view, t0);
       }
       return r;
+    }
+    // Without the carry, a token that answered before its widget drew its field waits for that field on this document
+    // (fieldOrTimeout); a document that went away meanwhile drops it, as below.
+    if (early && !ck) {
+      const w0 = Date.now();
+      const field = await this.fieldOrTimeout(sessionId, cap);
+      gone = !field;
+      early = false;
+      this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: the token waited ${Date.now() - w0} ms for its widget's field (${field === 'drawn' ? 'drawn'
+        : field === 'held' ? 'not drawn within the hold: put in as before' : 'the page went on'})`);
     }
     // A solve takes seconds: the page may have moved on meanwhile. A token is put only into the
     // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host, once
@@ -2414,6 +2433,19 @@ class Agent {
       ...(opts.manual && cap.type === 'recaptcha_v3' ? { token: ans.solution.token } : {}) };
     this.report({ event: 'captcha.injected', ...r });
     return r;
+  }
+
+  /** Without the carry: a token that answered before its widget drew its response field (READY) waits for that field on
+   *  the document it was asked for, looked for every READY_STEP_MS, at most readyHoldMs. 'drawn' once the field is there,
+   *  'held' once the hold ran out on that document (the token then goes in as it did before: its callback, for a widget
+   *  no script draws); '' when the document went away meanwhile. */
+  async fieldOrTimeout(sessionId, cap) {
+    for (const end = Date.now() + this.readyHoldMs; ;) {
+      if (this.stopped || !await sameDocument(this.c, sessionId, cap)) return '';
+      if (await takesToken(this.c, sessionId, cap)) return 'drawn';
+      if (Date.now() >= end) return 'held';
+      await sleep(READY_STEP_MS);
+    }
   }
 
   /** Keeps a solve whose document went away (CARRY_TYPES) for the same widget on the tab's next document of its host,
@@ -2754,7 +2786,7 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, CF_BARE_TEXT, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, SOLVE_CALL_MS, carryKey, frameNow,
+  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, READY_HOLD_MS, SOLVE_CALL_MS, carryKey, frameNow,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
   SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
   PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };
