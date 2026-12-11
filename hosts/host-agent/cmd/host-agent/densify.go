@@ -26,7 +26,8 @@ package main
 //     capture, capped at densifyMaxExtra, and skipped when the data root would
 //     fall under densifyMinFreeFrac free.
 //   - One sequential write of the apparent size, at idle I/O priority under the
-//     background heavy-op gate, one densify at a time per host.
+//     background heavy-op gate, one densify at a time per host, with O_DIRECT so
+//     it never fills the page cache (densifyCopy).
 //
 // The swap is the only step that touches the live path, and it takes the same
 // per-template lock a capture holds (snapTemplateLock "tplsnap:<name>"). It
@@ -45,7 +46,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -57,8 +57,10 @@ const (
 	// (reaper.go), and writing that much on every host for one template is
 	// not a trade this makes blindly.
 	densifyMaxApparent = 16 << 30
-	// The most new disk one densify may take: the holes it fills.
-	densifyMaxExtra = 8 << 30
+	// The most new disk one densify may take: the holes it fills. A browser
+	// template's disk is 10 GiB with about 2.2 GiB written, 7.8 GiB of holes, so
+	// 8 GiB skipped any browser capture with less than 2 GiB written.
+	densifyMaxExtra = 12 << 30
 	// The data root keeps at least this fraction free after the dense copy.
 	densifyMinFreeFrac = 0.20
 )
@@ -69,8 +71,13 @@ var (
 	densifyMu sync.Mutex
 	// The copy, a seam for tests: a dense, non-reflinked byte copy at idle
 	// I/O priority (lowPrioBuildCommand: nice 10, ionice -c 3, pt-builds.slice).
+	// O_DIRECT both ways: ionice -c 3 does not reach page-cache writeback, so a
+	// buffered copy of a 10 GiB image would push GiBs of dirty pages at normal
+	// priority and evict the warmed memory images (warmSnapshotPageCache) the
+	// next forks fault from. GNU dd reads holes as zeros (the copy is dense) and
+	// drops O_DIRECT for a final block shorter than bs.
 	densifyCopy = func(src, dst string) ([]byte, error) {
-		return lowPrioBuildCommand("cp", "--sparse=never", "--reflink=never", "--", src, dst).CombinedOutput()
+		return lowPrioBuildCommand("dd", "if="+src, "of="+dst, "bs=16M", "iflag=direct", "oflag=direct", "conv=fsync", "status=none").CombinedOutput()
 	}
 	// densifyStatfs reports the data root's free and total bytes, a seam for tests.
 	densifyStatfs = func(dir string) (free, total uint64, err error) {
@@ -129,9 +136,11 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("densify: statfs %s: %w", dir, err)
 	}
-	if float64(free)-float64(extra) < densifyMinFreeFrac*float64(total) {
+	// The whole copy counts against the floor, not just the holes: clones still
+	// share the old extents, so they are not freed by the swap.
+	if float64(free)-float64(apparent) < densifyMinFreeFrac*float64(total) {
 		log.Printf("[host-agent] densify %s skipped: %d MiB more would leave the data root under %.0f%% free (%d of %d MiB free)",
-			templateName, extra>>20, densifyMinFreeFrac*100, free>>20, total>>20)
+			templateName, apparent>>20, densifyMinFreeFrac*100, free>>20, total>>20)
 		return false, nil
 	}
 	// The original's times, read before the copy reads the file and may bump them.
@@ -216,42 +225,10 @@ func densifyWanted(snapDir string) bool {
 	return err == nil
 }
 
-// browserTemplateDensifyOn reports whether a platform browser template's
-// capture is densified whatever its org's flag says. Browser templates are
-// platform templates (no org), so the control plane's templateDensify, per org
-// or the platform's flags.template_densify, never reached them. Yet every
-// browser create of every org restores from one, and their rootfs is the
-// fragmented kind densify exists for. Prod 2026-12-11: a headless template of
-// 2,338 extents took 144 ms per reflink (a dense one 4 ms), and during a burst
-// on one us-east host the restores' clone= reached p95 1,727 ms, because the
-// kernel runs the reflinks of one source one at a time.
-//
-// A capture made with the guest page cache kept (pageCacheKeptFile) is exactly
-// such a template: the control plane keeps it only for platform browser
-// templates (seedBaker keepsPageCache). The caps and the free-space floor of
-// densifyTemplateRootfs still apply. PT_BROWSER_TEMPLATE_DENSIFY=off turns it off.
-func browserTemplateDensifyOn() bool {
-	return strings.TrimSpace(os.Getenv("PT_BROWSER_TEMPLATE_DENSIFY")) != "off"
-}
-
-// densifyDue reports whether the boot sweep densifies this capture: it asked
-// (densifyWantedMarker), or it is a platform browser template
-// (browserTemplateDensifyOn).
-func densifyDue(snapDir string) bool {
-	if densifyWanted(snapDir) {
-		return true
-	}
-	if !browserTemplateDensifyOn() {
-		return false
-	}
-	_, err := os.Stat(filepath.Join(snapDir, pageCacheKeptFile))
-	return err == nil
-}
-
 // densifyAllTemplateRootfs densifies, one at a time, every capture on the host
-// that is due (densifyDue): a copy a restart cut short is finished, a browser
-// template captured before browserTemplateDensifyOn existed is densified, and
-// one already dense is left alone. Run once at boot after the page-cache warm.
+// that asked for it (densifyWantedMarker): a copy a restart cut short is
+// finished; one already dense is left alone. Run once at boot after the
+// page-cache warm.
 func densifyAllTemplateRootfs() {
 	root := filepath.Join(dataRoot, "snapshot-templates")
 	dirs, err := os.ReadDir(root)
@@ -259,7 +236,7 @@ func densifyAllTemplateRootfs() {
 		return
 	}
 	for _, d := range dirs {
-		if !d.IsDir() || !densifyDue(filepath.Join(root, d.Name())) {
+		if !d.IsDir() || !densifyWanted(filepath.Join(root, d.Name())) {
 			continue
 		}
 		if _, err := densifyTemplateRootfs(d.Name(), filepath.Join(root, d.Name(), "rootfs-template.ext4")); err != nil {
