@@ -369,6 +369,7 @@ func (a *API) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/volumes/{vol}/mkdir", a.auth(a.hMkdir, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/move", a.auth(a.hMove, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/symlink", a.auth(a.hSymlink, true))
+	mux.HandleFunc("DELETE /v1/volumes/{vol}/file-if", a.auth(a.hRemove, true))
 	mux.HandleFunc("DELETE /v1/volumes/{vol}/file", a.auth(a.hRemove, true))
 	mux.HandleFunc("POST /v1/volumes/{vol}/attr", a.auth(a.hSetattr, true))
 	mux.HandleFunc("GET /v1/volumes/{vol}/usage", a.auth(a.hUsage, false))
@@ -769,7 +770,12 @@ func (a *API) hRemove(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	if err := a.remove(r.PathValue("vol"), parts, qBool(r, "recursive")); err != nil {
+	expected := r.URL.Query().Get("expected")
+	if r.URL.Path == "/v1/volumes/"+r.PathValue("vol")+"/file-if" && expected == "" {
+		fail(w, aerr(400, "bad_request", "missing file version"))
+		return
+	}
+	if err := a.remove(r.PathValue("vol"), parts, qBool(r, "recursive"), expected); err != nil {
 		fail(w, err)
 		return
 	}

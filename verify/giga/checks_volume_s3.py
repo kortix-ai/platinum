@@ -76,6 +76,10 @@ def s3_roundtrip(ctx):
             if code != 200 or not h.get("etag"):
                 raise Fail(f"PutObject -> {code}")
             etag = h["etag"]
+            historical = b"<Delete><Object><Key>docs/a.bin</Key><VersionId>past</VersionId></Object></Delete>"
+            code, _, _ = s3("POST", f"/{v}?delete", historical)
+            if code != 400:
+                bad.append(f"historical DeleteObjects on an unversioned bucket -> {code}")
             for k in ("docs/a-2/x", "docs/a/b", "docs/z"):
                 if s3("PUT", f"/{v}/{k}", k.encode())[0] != 200:
                     bad.append(f"PutObject {k} failed")

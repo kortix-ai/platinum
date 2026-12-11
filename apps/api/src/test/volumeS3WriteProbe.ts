@@ -42,8 +42,8 @@ const dispatch = async (req: Request): Promise<Response> => {
     got.add(put[1]!);
     return new Response(null, { status: 204 });
   }
-  if (req.method === 'POST' && p === '/files/upload/up1/commit') { committed = true; return new Response(null, { status: 204 }); }
-  if (req.method === 'GET' && p === '/files/stat') return Response.json({ type: 'file', size: all.byteLength, version: 'v-new' });
+  if (req.method === 'POST' && p === '/files/upload/up1/commit') { committed = true; return Response.json({ commit_id: 'mine' }); }
+  if (req.method === 'GET' && p === '/files/stat') return Response.json({ type: 'file', size: all.byteLength, version: new URL(req.url).searchParams.get('at') === 'mine' ? 'v-new' : 'other-writer' });
   return new Response(`unexpected ${req.method} ${p}`, { status: 500 });
 };
 

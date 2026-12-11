@@ -45,7 +45,7 @@ import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -1629,19 +1629,23 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const vol = await loadVolume(c);
     const path = normalizeVolPath(c.req.query('path'));
+    const expected = c.req.header('x-pt-if-version');
+    if (expected !== undefined && (!expected || boolQ(c.req.query('recursive')))) return err(c, 400, 'bad_request', 'expected a file version');
     if (!path) return err(c, 400, 'bad_request', 'the volume root cannot be removed');
     const said = attributionFromQuery((k) => c.req.query(k));
     if (isSharedfs(vol)) {
       assertNoSharedAttribution(said);
       const recursive = boolQ(c.req.query('recursive'));
-      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive);
+      const r = await sfsFiles.remove(vol.id, `/${path}`, recursive, { expected });
       // a folder's removal counts the folder: what was in it is not known here
       await versionSharedfsWrite(vol.id, r.stamp, { changed: 0, deleted: 1, truncated: recursive });
       await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, stamp: r.stamp } });
       return c.json({ outcome: 'removed', commit_id: r.stamp, stamp: r.stamp, path: `/${path}` });
     }
     assertNotLostFound(path);
-    const r = await withVolumeWriteSlot(vol.id, () => mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
+    const r = await withVolumeWriteSlot(vol.id, () => expected
+      ? removeIfVersion(vol, authorOf(auth, said), path, expected)
+      : mutateFiles(vol, authorOf(auth, said), [{ op: 'remove', path, recursive: boolQ(c.req.query('recursive')) }]));
     await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { path: `/${path}`, commit_id: r.commit_id } });
     return c.json(withoutExtra(r));
   }));
@@ -1676,6 +1680,7 @@ async function sharedfsPut(c: any, vol: VolumeRecord, path: string): Promise<Res
   const ifMatch = c.req.header('if-match')?.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
   // '*' is any existing file: the file API checks it (and a version) in the
   // rename that installs the write, so a missing file is never created.
+  if (c.req.header('if-match') !== undefined && (!ifMatch || ifMatch === 'absent')) return err(c, 412, 'precondition_failed', 'invalid file version');
   const cond = ifMatch ? ifMatch : overwrite ? undefined : 'absent';
   // Without a declared length the body is buffered, bounded by the block cap.
   const body: ReadableStream<Uint8Array> | Uint8Array = len === undefined

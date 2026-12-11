@@ -300,7 +300,7 @@ function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
 
-const OBJECT_LOCK_HEADERS = ['x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
+const OBJECT_LOCK_HEADERS = ['x-amz-bucket-object-lock-enabled', 'x-amz-bypass-governance-retention', 'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
 
 const SUBRESOURCES_SERVED = new Set([
   'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner', 'marker',
@@ -422,11 +422,18 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
       if (!SUBRESOURCES_SERVED.has(k) && !(sig.presigned && k.startsWith('x-amz-meta-'))) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
     }
     const q = url.searchParams;
-    versionOk(q.get('versionId'));
+    for (const id of q.getAll('versionId')) versionOk(id);
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume, volumeRead };
     if (grant) await withinGrant(ctx, grant);
+    noObjectLock(ctx);
+    if (req.method === 'PUT' || req.method === 'POST') {
+      const match = req.headers.get('if-match');
+      const none = req.headers.get('if-none-match');
+      if (match !== null && (match === '"absent"' || !/^(?:\*|"[^",*]+")$/.test(match))) throw new S3Err(400, 'InvalidRequest', 'expected If-Match: * or one quoted ETag');
+      if (none !== null && (none !== '*' || match !== null)) throw new S3Err(400, 'InvalidRequest', 'expected If-None-Match: * alone');
+    }
     // One S3 call is one write against the org's S3 object write budget
     // (writeLimit.ts orgS3WriteDecision; never the mutation budget a sandbox
     // create draws from), however many files-API requests it takes (those are
@@ -717,13 +724,12 @@ function route(ctx: Ctx): Promise<Response> {
   if (m === 'GET' || m === 'HEAD') return q.has('uploadId') ? listParts(ctx) : getObject(ctx, m === 'HEAD');
   if (m === 'PUT') {
     if (q.has('uploadId') || q.has('partNumber')) return uploadPart(ctx);
-    noObjectLock(ctx);
     if (req.headers.has('x-amz-copy-source')) return copyObject(ctx);
     return putObject(ctx);
   }
   if (m === 'DELETE') return q.has('uploadId') ? abortUpload(ctx) : deleteObject(ctx);
   if (m === 'POST') {
-    if (q.has('uploads')) { noObjectLock(ctx); return createMultipart(ctx); }
+    if (q.has('uploads')) return createMultipart(ctx);
     if (q.has('uploadId')) return completeMultipart(ctx);
   }
   throw new S3Err(405, 'MethodNotAllowed', `${m} is not served on an object`);
@@ -1307,6 +1313,12 @@ async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
+  // This small parser accepts only the SDK subset. Validate the entire
+  // document before dispatch so a historical delete cannot target a live file.
+  if (xml.includes('<!')) throw new S3Err(400, 'MalformedXML', 'unsupported XML construct');
+  if (/<(?:[^<>\s:]+:)?VersionId\b/.test(xml.replaceAll('<VersionId>null</VersionId>', ''))) {
+    throw new S3Err(400, 'InvalidArgument', 'Invalid version id specified');
+  }
   const quiet = /<Quiet>\s*true\s*<\/Quiet>/i.test(xml);
   const keys: string[] = [];
   for (const m of xml.matchAll(/<Object>([\s\S]*?)<\/Object>/g)) {
@@ -1438,11 +1450,26 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
   // The sources' openers, taken once: the whole file reopened always reads
   // them, never a segment list that now holds `whole` itself (that reopened
   // itself without end and held the event loop).
+  const match = c.req.headers.get('if-match');
+  const none = c.req.headers.get('if-none-match');
+  const overwrite = none === null;
   const sources = segments.map((sg) => sg.open);
   const whole = () => concat(sources);
   if (isSharedfs(vol) || size <= SINGLE_PUT_MAX_BYTES) {
-    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
+    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: String(overwrite) }, { headers: { ...(match !== null ? { 'if-match': match } : {}), 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
     return String(b.version ?? b.commit_id);
+  }
+  let base: string | undefined;
+  if (match !== null) {
+    const st = await statObject(c, path);
+    if (!st.at || !match.split(',').some(v => ['*', quoted(st.version)].includes(v.trim()))) {
+      throw new S3Err(412, 'PreconditionFailed', 'the destination changed');
+    }
+    base = st.at;
+  }
+  if (!overwrite) {
+    base = (await statObject(c, '/')).at;
+    if (!base) throw new S3Err(409, 'ConditionalRequestConflict', 'no base for create-only upload');
   }
   let send = segments;
   if (!blocks) {
@@ -1456,19 +1483,18 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
   // the new plan asks only for the rest.
   for (let attempt = 1; ; attempt++) {
     try {
-      await sendPlan(c, path, size, send, all);
-      break;
+      return await sendPlan(c, path, size, send, all, overwrite, base);
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
       console.warn(`[volume-s3] upload plan for ${logSafe(c.bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
-  return (await statObject(c, path)).version;
+
 }
 
 /** writeToVolume on a stand-in files API (`dispatch`), for tests. */
 export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const c = { dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
+  const c = { req: new Request('http://localhost'), dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
   return writeToVolume(c, vol, path, segments, blocks);
 }
 
@@ -1493,8 +1519,8 @@ async function putBlock(c: Ctx, id: string, sha: string, b: Uint8Array): Promise
 }
 
 /** Plan the file, send the blocks the store lacks (segments read side by side), commit. */
-async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[]): Promise<void> {
-  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks: all }] } });
+async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[], overwrite: boolean, base?: string): Promise<string> {
+  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite, base_id: base, files: [{ path, size, blocks: all }] } });
   const missing = new Set<string>(plan.missing ?? []);
   const id = encodeURIComponent(String(plan.upload_id));
   const putSlots = slots(BLOCK_PUTS_IN_FLIGHT);
@@ -1536,11 +1562,15 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: readonly S
     const settled = await Promise.allSettled(work);
     const failed = settled.find((r) => r.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
-    const res = await api(c, 'POST', `/files/upload/${id}/commit`);
+    const res = await api(c, 'POST', `/files/upload/${id}/commit`, {}, { json: { base_id: base } });
     if (!res.ok) {
       const e = await fromApi(res);
       throw res.status === 404 || res.status === 410 ? new PlanLost(e) : e;
     }
+    const { commit_id } = await res.json() as { commit_id: string };
+    if (!commit_id) throw new S3Err(500, 'InternalError', 'missing upload commit');
+    const st = await apiJson(c, 'GET', '/files/stat', { path, at: commit_id });
+    return String(st.version ?? commit_id);
   } catch (e) {
     await api(c, 'DELETE', `/files/upload/${id}`).catch(() => {});
     throw e;
@@ -1586,7 +1616,7 @@ function copySource(ctx: Ctx): { bucket: string; key: string } {
   let raw = ctx.req.headers.get('x-amz-copy-source') ?? '';
   const qi = raw.indexOf('?');
   if (qi >= 0) {
-    versionOk(new URLSearchParams(raw.slice(qi + 1)).get('versionId'));
+    for (const id of new URLSearchParams(raw.slice(qi + 1)).getAll('versionId')) versionOk(id);
     raw = raw.slice(0, qi);
   }
   let s: string;
@@ -1663,7 +1693,7 @@ async function copyObject(ctx: Ctx): Promise<Response> {
   };
   const sameVolume = src.bucket.toLowerCase() === ctx.bucket.toLowerCase();
   // Refused before the answer starts: a too-large or over-slot copy is a plain error, not one inside a 200.
-  if (!sameVolume) return slowXml(ctx, streamed().then(answer));
+  if (!sameVolume || ctx.req.headers.has('if-match') || ctx.req.headers.has('if-none-match')) return slowXml(ctx, streamed().then(answer));
   const work = (async () => {
     let version: string;
     if (from.path === dst.path) {
@@ -1672,8 +1702,12 @@ async function copyObject(ctx: Ctx): Promise<Response> {
       // The volume's own copy (a block volume shares the blocks); a shared
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
-      if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await streamed();
+      if (res.ok) {
+        const { commit_id } = await res.json() as { commit_id: string };
+        if (!commit_id) throw new S3Err(500, 'InternalError', 'missing copy commit');
+        const st = await apiJson(ctx, 'GET', '/files/stat', { path: dst.path, at: commit_id });
+        version = String(st.version ?? commit_id);
+      } else if (res.status === 422) version = await streamed();
       else throw await fromApi(res);
     }
     return answer(version);
@@ -2036,7 +2070,10 @@ async function expireRule(ctx: Ctx, volumeId: string, prefix: string, cutoff: Da
       if (budget.drawn % DELETE_KEYS_PER_TOKEN === 0 && !(await lifecycleWriteToken(ctx, deadline, out))) return;
       budget.drawn++;
       try {
-        await deleteOne(ctx, row.path.slice(1));
+        const res = await api(ctx, 'DELETE', '/files', { path: row.path }, { headers: { 'x-pt-if-version': row.version } });
+        if (res.status === 412 || res.status === 409) { out.kept++; continue; }
+        if (!res.ok) throw await fromApi(res);
+        await forgetIfVersion(volumeId, row.path, row.version).catch(() => {});
         out.deleted++;
         budget.left--;
       } catch {

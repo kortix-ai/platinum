@@ -61,7 +61,7 @@ export interface SfsFiles {
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** chmod and/or set the mtime (unix ms) of an existing entry; its bytes and fp stay. */
   setattr(vol: string, path: string, attrs: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  remove(vol: string, path: string, recursive: boolean, o?: CallOpts): Promise<{ stamp: string | null }>;
+  remove(vol: string, path: string, recursive: boolean, o?: CallOpts & { expected?: string }): Promise<{ stamp: string | null }>;
 }
 
 export const STAMP_RE = /^[0-9a-f]{20}$/;
@@ -350,7 +350,7 @@ export const sfsFiles: SfsFiles = {
   setattr(vol, path, a) {
     return json(call('POST', vol, 'attr', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
   },
-  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
+  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, o.expected ? 'file-if' : 'file', { path, recursive, expected: o.expected }, { signal: o.signal })); },
 };
 
 /**

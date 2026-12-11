@@ -859,6 +859,9 @@ func (c *txc) unlink() (*wire2.Resp, error) {
 	if in == nil {
 		return nil, fail(wire2.EIO, "dangling dentry")
 	}
+	if r.IfDest != "" && fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+		return nil, fail(wire2.ESTALE, "file changed before unlink")
+	}
 	c.vclear(kD, r.Parent, r.Name)
 	ev := &wire2.Event{Kind: wire2.EvUnlink, Parent: r.Parent, Name: r.Name, Ino: ino}
 	resp := &wire2.Resp{}

@@ -368,6 +368,15 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   // Not yet 30 days old: nothing goes.
   await sweepS3Lifecycle((req) => app.fetch(req));
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(200);
+  // Replace after the sweep selected its victim, before the unlink.
+  await call(o.s3, 'PUT', `/${b}/tmp/race`, { body: 'old' });
+  await sweepS3Lifecycle(async req => {
+    if (req.method === 'DELETE' && new URL(req.url).searchParams.get('path') === '/tmp/race') {
+      await o.writeFile(b, '/tmp/race', 'new');
+    }
+    return app.fetch(req);
+  }, Date.now() + 31 * 86_400_000);
+  expect(await (await call(o.s3, 'GET', `/${b}/tmp/race`)).text()).toBe('new');
   // 31 days later.
   await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(404);
@@ -624,3 +633,18 @@ dbTest('a DeleteObjects keeps the record of a key written again after its delete
   await forgetDeleted(vol!.id, [{ path: '/gone', deletedAt }, { path: '/again', deletedAt }]);
   expect((await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path`).map((r) => r.path)).toEqual(['/again']);
 }, 60_000);
+
+dbTest('a historical bulk delete and a conditional multipart completion cannot replace a live object', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3keep-${process.pid}`);
+  const path = `/${b}/live`;
+  await call(o.s3, 'PUT', path, { body: 'keep' });
+  const init = await call(o.s3, 'POST', path + '?uploads');
+  const id = /<UploadId>([^<]+)</.exec(await init.text())![1]!;
+  const part = await call(o.s3, 'PUT', path + '?partNumber=1&uploadId=' + id, { body: 'replace' });
+  const body = `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${part.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>`;
+  const done = await call(o.s3, 'POST', path + '?uploadId=' + id, { body, headers: { 'if-none-match': '*' } });
+  const del = await call(o.s3, 'POST', '/' + b + '?delete', { body: '<Delete><Object><Key>live</Key><VersionId>old</VersionId></Object></Delete>' });
+  expect([done.status, del.status, await (await call(o.s3, 'GET', path)).text()]).toEqual([412, 400, 'keep']);
+});
