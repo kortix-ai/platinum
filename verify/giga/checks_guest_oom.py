@@ -1,7 +1,7 @@
 """A large file written in parts and joined in the guest never costs a default (512 MB) sandbox its agent.
 
 Dev 2026-12-11: files.write of a 170 MB body (parts of up to 16 MiB, then the SDK's in-guest `cat` join) ran a
-512 MB guest out of memory in 7 of 60 tries. The kernel's OOM killer took the in-VM agent (oom_score_adj 0,
+512 MB guest out of memory in 9 of 100 tries. The kernel's OOM killer took the in-VM agent (oom_score_adj 0,
 ~80 MB locked, ranked first), the exec answering the join lost its reply (500 exec_transport, "vsock read
 header: EOF") and pt-init started a new agent. The page cache of the parts (written by the agent) and of the
 join (its `cat`, still in the agent's cgroup) sat under pt-control's 256 MiB memory.min, and the dirty limit
@@ -11,7 +11,7 @@ The check does what the SDK does, JOINS times: four parts in flight to PUT /file
 SDK's atomic join (cat the parts into a temp file, sync, rename). Every join answers exit 0 with the whole
 file, no exec ever answers exec_transport, the guest records no OOM kill, and the agent's pid is the same at
 the end as at the start. What the host agent sets in every guest is asserted too, since a join fails only
-about 1 time in 9 without it: pt-control's memory.min at most 1/8 of RAM and vm.dirty_bytes at most 15 %.
+9 times in 100 without it: pt-control's memory.min at most 1/8 of RAM and vm.dirty_bytes at most 15 %.
 What the in-VM agent sets (its oom_score_adj -999, an exec's child in pt-work) is recorded, not asserted:
 a sandbox restored from a template captured before it runs the older agent until the template is recaptured.
 """
