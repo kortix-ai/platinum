@@ -26,7 +26,8 @@ def _operator_key(ctx):
     p = (ctx.t.meta or {}).get("admin_key_file")
     if not p or not os.path.exists(os.path.expanduser(p)):
         return None
-    return open(os.path.expanduser(p)).read().strip() or None
+    with open(os.path.expanduser(p)) as f:
+        return f.read().strip() or None
 
 
 def _org_override(ctx, key, org, body):
@@ -64,28 +65,29 @@ def _restore_and_prove(ctx, snap, marker, n):
     return nid
 
 
-@check("snapshot.from_snapshot_running", "snapshot", kind="correctness", cost="heavy")
+@check("snapshot.from_snapshot_running", "snapshot", kind="correctness", cost="heavy", needs=("fleet",))
 def from_snapshot_running(ctx):
     """POST /v1/sandboxes/from-snapshot?wait_for_state=running answers 201 running; the sandbox reads
     running on the next GET and its first exec reads the file written before the snapshot; twice from one
     snapshot. With the operator key, on the one-trip running report (completePipelined + Clone)."""
     key = _operator_key(ctx)
     org = None
-    old = {}
-    if key:
-        code, me, _ = ctx.req("GET", "/v1/me")
-        org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
-        if not org:
-            raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
-        before = _org_override(ctx, key, org, {"set": {f: True for f in FIELDS}}).get("old") or {}
-        old = {f: before.get(f) for f in FIELDS}
-        ctx.metric("one_trip_clone", True)
-    else:
-        ctx.metric("one_trip_clone", "org default (no operator key)")
+    old = None          # the org's entries before the PATCH; None until a PATCH may have applied
+    snap = None
     failed = None
     try:
         if key:
+            code, me, _ = ctx.req("GET", "/v1/me")
+            org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+            if not org:
+                raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+            old = {}    # a PATCH whose answer is lost may still have applied: put back as unset
+            before = _org_override(ctx, key, org, {"set": {f: True for f in FIELDS}}).get("old") or {}
+            old = {f: before.get(f) for f in FIELDS}
+            ctx.metric("one_trip_clone", True)
             request_pause(ctx, CONFIG_SETTLE_S)
+        else:
+            ctx.metric("one_trip_clone", "org default (no operator key)")
         sid, _ = ctx.create()
         marker = f"restore-{ctx.run_id}-{int(time.time())}"
         ctx.exec(sid, f"echo {marker} > /root/restore-check.txt && sync")
@@ -100,11 +102,19 @@ def from_snapshot_running(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/snapshots/{snap}")
         if code != 200:
             raise Fail(f"DELETE /v1/sandboxes/snapshots/{snap} -> {code}: {str(b)[:160]}")
+        snap = None
     except BaseException as e:
         failed = e
         raise
     finally:
-        if key and org:
+        # A snapshot a failure left: removed here, not left to its sandbox's teardown (a durable one, which
+        # another check may turn on for this org meanwhile, would outlive its sandbox and keep billing).
+        if snap:
+            try:
+                ctx.req("DELETE", f"/v1/sandboxes/snapshots/{snap}")
+            except BaseException as e:
+                ctx.metric("snapshot_cleanup_failed", str(e)[:200])
+        if key and org and old is not None:
             try:
                 keep = {f: v for f, v in old.items() if isinstance(v, bool)}
                 drop = [f for f in FIELDS if f not in keep]

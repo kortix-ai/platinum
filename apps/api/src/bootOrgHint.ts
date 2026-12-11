@@ -26,7 +26,8 @@ export const BOOT_ORG_TTL_MS = 30 * 60_000;
 export const BOOT_ORG_MAX = 100_000;
 export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone']);
 
-type Hint = { orgId: string; commandId: string | null; at: number };
+// op: the noted command's op, once its command is known (a clone's report is also gated on the clone setting).
+type Hint = { orgId: string; commandId: string | null; at: number; op?: string };
 const hints = new Map<string, Hint>();
 
 function put(sandboxId: string, h: Hint): void {
@@ -50,18 +51,23 @@ export function noteBootCommand(sandboxId: string | null | undefined, op: string
   if (!sandboxId || !BOOT_HINT_OPS.has(op)) return;
   const h = hints.get(sandboxId);
   if (!h || now - h.at > BOOT_ORG_TTL_MS) return;
-  put(sandboxId, { orgId: h.orgId, commandId, at: now });
+  put(sandboxId, { orgId: h.orgId, commandId, at: now, op });
 }
 
-/** The completion of `commandId`: the boot's org when this is the noted boot's command, and the entry is
- *  removed (it is tried once). Undefined, and the entry left, for any other command. */
-export function takeBoot(sandboxId: string, commandId: string, now = Date.now()): string | undefined {
+/** The completion of `commandId`: the boot's org and its command's op when this is the noted boot's command,
+ *  and the entry is removed (it is tried once). Undefined, and the entry left, for any other command. */
+export function takeBootHint(sandboxId: string, commandId: string, now = Date.now()): { orgId: string; op?: string } | undefined {
   const h = hints.get(sandboxId);
   if (!h) return undefined;
   if (now - h.at > BOOT_ORG_TTL_MS) { hints.delete(sandboxId); return undefined; }
   if (h.commandId !== commandId) return undefined;
   hints.delete(sandboxId);
-  return h.orgId;
+  return { orgId: h.orgId, op: h.op };
+}
+
+/** takeBootHint's org alone. */
+export function takeBoot(sandboxId: string, commandId: string, now = Date.now()): string | undefined {
+  return takeBootHint(sandboxId, commandId, now)?.orgId;
 }
 
 /** Test seams. */

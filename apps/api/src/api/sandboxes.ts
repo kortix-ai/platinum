@@ -2919,7 +2919,8 @@ async function restoreSnapshotAsNewSandbox(
   // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
   // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
   opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null;
-    // The caller's [restore-timing] clock (POST /from-snapshot): marks `reserve` and `insert`.
+    // The caller's [restore-timing] clock (POST /from-snapshot): marks `reserve`, `insert` (the template read and
+    // the insert transaction) and `audit` (the clone's audit row, written while the host boots).
     timing?: PhaseClock } = {},
 ): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
   const newId = `sbx_${ulid()}`;
@@ -3014,6 +3015,7 @@ async function restoreSnapshotAsNewSandbox(
   opts.timing?.mark('insert');
   wakeHost(hostId);
   await audit(auth, 'sandbox.clone', newId, c);
+  opts.timing?.mark('audit');
   // Clone and fork used to write NO billing anchor: no sandbox.create row and
   // no watermark, so the sampler fell back to created_at for them and the
   // "emitCreate always writes a row" comment in billing.ts was false for two
@@ -12621,8 +12623,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   .post('/from-snapshot', async (c) => {
     const auth = c.get('auth');
     // One [restore-timing] line per create from a snapshot that reaches its host; see createPhaseClock.ts. The
-    // host's own part (its clone, the cold boot of the snapshot's disk, the guest's answer) is `wait`, less the
-    // completion's commit; the rest is this control plane's.
+    // host's own part (its clone, the cold boot of the snapshot's disk, the guest's answer) is `audit` + `wait`,
+    // less the completion's commit (the audit row is written while the host boots); the rest is this control
+    // plane's.
     const timing = createPhaseClock();
     const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
     const parsed = z.object({ snapshot_id: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));

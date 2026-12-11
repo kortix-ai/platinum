@@ -8,7 +8,7 @@
 // Run: cd apps/api && bun test ./src/completePipelinedFlag.test.ts
 import { afterEach, expect, test } from 'bun:test';
 import { __setConfigValueForTest, completePipelinedCloneEnabled, completePipelinedEnabled, completePipelinedOrgs, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
-import { BOOT_ORG_MAX, BOOT_ORG_TTL_MS, noteBoot, noteBootCommand, takeBoot, __bootHintCount, __peekBoot, __resetBootOrgHints } from './bootOrgHint';
+import { BOOT_ORG_MAX, BOOT_ORG_TTL_MS, noteBoot, noteBootCommand, takeBoot, takeBootHint, __bootHintCount, __peekBoot, __resetBootOrgHints } from './bootOrgHint';
 
 afterEach(() => {
   __setConfigValueForTest(K.COMPLETE_PIPELINED, undefined);
@@ -54,8 +54,10 @@ test('a command notes its id only onto a boot a route noted, and only for the fo
   // A clone or create from a snapshot (POST /:id/clone, POST /from-snapshot): a cold boot of the snapshot's disk.
   noteBoot('sbx_b', 'org_a');
   noteBootCommand('sbx_b', 'sandbox.clone', 'cmd_clone');
-  expect(__peekBoot('sbx_b')).toMatchObject({ orgId: 'org_a', commandId: 'cmd_clone' });
-  expect(takeBoot('sbx_b', 'cmd_clone')).toBe('org_a');
+  expect(__peekBoot('sbx_b')).toMatchObject({ orgId: 'org_a', commandId: 'cmd_clone', op: 'sandbox.clone' });
+  // The completion learns the op, so it can ask for the clone setting at that moment (api/hosts.ts oneTripWanted).
+  expect(takeBootHint('sbx_b', 'cmd_clone')).toEqual({ orgId: 'org_a', op: 'sandbox.clone' });
+  expect(takeBoot('sbx_b', 'cmd_clone')).toBeUndefined();
 });
 
 test('the clone report: off by default, and only for an org that has the one-trip report itself', () => {

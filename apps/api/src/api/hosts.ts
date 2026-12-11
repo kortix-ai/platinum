@@ -71,8 +71,8 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedOrgs } from '../config';
-import { takeBoot } from '../bootOrgHint';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { takeBootHint } from '../bootOrgHint';
 import type { ExecRoutePrime } from './sandboxes';
 import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 import { guestKernelCompatible, normalizeGuestKernel } from '../guestKernel';
@@ -975,8 +975,11 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
 function oneTripWanted(sandboxId: string, commandId: string): boolean {
-  const org = takeBoot(sandboxId, commandId);
-  return org !== undefined && completePipelinedEnabled(org);
+  const hint = takeBootHint(sandboxId, commandId);
+  if (!hint || !completePipelinedEnabled(hint.orgId)) return false;
+  // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
+  // stops the clones already in flight too (hosts.complete_pipelined_clone).
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId);
 }
 
 /** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
