@@ -1784,6 +1784,7 @@ async function initializeSteps(
       // Not billed until the browser is handed out (billingHold.ts): a create that fails costs nothing.
       browserBillingHeld: true,
     });
+    const tPre = Date.now();
     let res = await createOn(live ?? template, withEnvSum({ ...baseEnv, ...(live?.env ?? {}) }));
     // The live template went between the lookup and the create (the keeper retired it, or it is no
     // longer ready): the regular template, with the env a create without live images sends.
@@ -1792,6 +1793,7 @@ async function initializeSteps(
       res = await createOn(template, withEnvSum(baseEnv));
     }
     sandboxId = res.body?.id ?? res.body?.sandbox_id ?? null;
+    const tSbx = Date.now();
     // An error can come after the sandbox was made (the sandbox route lost its database connection
     // once the create had committed, and answered 503 with no id): its tag still finds it. It is then
     // this create's sandbox, failed and cleaned up below like any other; never a browser row deleted
@@ -1832,6 +1834,7 @@ async function initializeSteps(
       await recordBrowserEvent(id, 'browser.created', 'starting');
     }
     if (res.status >= 400 || !sandboxId) throw new Error(`sandbox create answered ${res.status}: ${res.body?.error ?? 'no sandbox id'}`);
+    const tRow = Date.now();
     // Create exposes the port itself when its 60 s hold saw the box running, and
     // says so in `exposed`. Only a create whose hold ran out needs the call here.
     const exposed = res.status === 201 && Array.isArray(res.body?.exposed)
@@ -1900,6 +1903,7 @@ async function initializeSteps(
         if (input.extensions?.length) await setUpExtensions(auth, id, sid, input.extensions, quickProxy ? launchFlags(null, 'managed', saver) : [], restricted);
       }, gone);
     }
+    const tReady = Date.now();
     // Proven before a profile's cookies go in: a client of the proxy cannot read them.
     if (restricted) await restrictCdp(auth, id, sid, 'prove');
     // Recording from before anything is loaded: a create that asked for it fails rather than hand
@@ -1916,6 +1920,7 @@ async function initializeSteps(
       await failAndClean(auth, id, BLOCK_ADS_FAILED);
       throw new BrowserError(500, 'browser_block_ads_failed', BLOCK_ADS_FAILED);
     }
+    const tExtras = Date.now();
     // The solver goes in beside the steps below (two guest calls), and is proven before the browser
     // is handed out. Settled to its error, so a step below that fails first leaves nothing unhandled.
     const solver = input.solve_captchas ? installSolver(sid).then(() => null, (e: Error) => e) : null;
@@ -1983,6 +1988,19 @@ async function initializeSteps(
         if (readied.length) { await billFromHandOut(id, sandboxId, now); await recordBrowserEvent(id, 'browser.ready', 'running'); }
       }
     } else if (clock) await restartClock(sandboxId);
+    // Where a create's steps spend their time, in order: pre= the reads before the sandbox create
+    // (egress country, live template, profile exit, floor fill), sbx= the sandbox create (admission,
+    // placement and, when it waits, the host's restore; a second create when the live image is gone),
+    // row= the browser row and its created event, ready= the box running and Chromium answering or its
+    // proxy listening, with expose, the restriction write, the proxy step and extensions (which restart
+    // Chromium), extras= the restriction proof, recording, console, ad hosts, rest= solver, prepare,
+    // signer, CAPTCHA agent, start URL, the clock restart, the ready mark and billing, and with them (in
+    // one round trip, handOutInOneTrip) the row and exposure reads the answer is made from. Not in total=:
+    // createBrowser's work before these steps, and the CDP URL after them (and the reads, for a hand-out
+    // step by step or an early answer). A no-pool create on a busy host (2026-12-11) took 1,085 ms at
+    // p50 against a 346 ms host restore, and nothing said where the other ~740 ms went.
+    const tEnd = Date.now();
+    console.log(`[browser-timing] ${id} ${sandboxId} total=${tEnd - t0} pre=${tPre - t0} sbx=${tSbx - tPre} row=${tRow - tSbx} ready=${tReady - tRow} extras=${tExtras - tReady} rest=${tEnd - tExtras} restored=${restored} early=${answerEarly} pool=${!!input.pool}`);
   })();
   steps.catch(() => {});   // past the deadline nobody awaits it; its failures are handled in it or guarded
   try {

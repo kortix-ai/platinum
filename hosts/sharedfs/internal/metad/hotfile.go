@@ -393,7 +393,7 @@ func (v *Volume) hotRunner(ino uint64, hq *hotQ) {
 			testHotGroup("admit")
 		}
 		l := &v.srv.live
-		if !l.shared.acquire(sharedMaxWait) {
+		if !l.shared.acquire(v.tenant(), sharedMaxWait) {
 			l.shed.Add(1)
 			for _, o := range ops {
 				o.resp = &wire2.Resp{Errno: wire2.EBUSY, Detail: "metad overloaded: shared op shed, retry", RetryMs: 100}
@@ -413,7 +413,7 @@ func (v *Volume) hotRunner(ino uint64, hq *hotQ) {
 		us := time.Since(t0).Microseconds()
 		o := hotRoundUs.Load()
 		hotRoundUs.Store(o + (us-o)/8)
-		l.shared.release()
+		l.shared.release(v.tenant())
 		for _, o := range ops {
 			close(o.done)
 		}

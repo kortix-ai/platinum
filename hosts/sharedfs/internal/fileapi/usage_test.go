@@ -120,3 +120,49 @@ func TestQuotaBeforeFirstMount(t *testing.T) {
 		t.Fatalf("write past the quota set at create: %d %s", x.status, x.body)
 	}
 }
+
+// The metering pass carries each org's write budget (limits.org_overrides
+// sfsWriteOpsPerSec): metad applies it to the org, and 0 restores the default.
+func TestUsageBatchSetsOrgWriteBudget(t *testing.T) {
+	r := newRig(t)
+	post := func(body string) {
+		req, _ := http.NewRequest("POST", r.srv.URL+"/v1/usage", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != 200 || bytes.Contains(b, []byte(`"org:`)) {
+			t.Fatalf("batch: %d %s", res.StatusCode, b)
+		}
+	}
+	budget := func() map[string]any {
+		res, err := http.Get("http://" + r.http + "/stats")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var st struct {
+			OrgWrites []map[string]any `json:"org_writes"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range st.OrgWrites {
+			if o["org"] == "org_1" {
+				return o
+			}
+		}
+		return nil
+	}
+	post(`{"volumes":[{"id":"w1","org":"org_1","org_write_ops":7},{"id":"w2","org":"org_1","org_write_ops":7}]}`)
+	if b := budget(); b == nil || b["ops_per_s_limit"].(float64) != 7 || b["override"] != true {
+		t.Fatalf("org_1's budget after the batch: %v", b)
+	}
+	post(`{"volumes":[{"id":"w1","org":"org_1","org_write_ops":0}]}`)
+	if b := budget(); b == nil || b["ops_per_s_limit"].(float64) == 7 || b["override"] != false {
+		t.Fatalf("org_1's budget after clearing it: %v", b)
+	}
+}
