@@ -565,7 +565,9 @@ export async function updateSession(auth: AuthCtx, id: string, patch: { agent_ve
   if (recycle) await provisioner().stopWorker(auth, sessionRef(s));
   if (recycle) set.status = 'stopped';
   const from = s.agentVersion;
-  [s] = await dbGlobal.update(agentSessions).set(set).where(eq(agentSessions.id, id)).returning();
+  const [moved] = await dbGlobal.update(agentSessions).set(set).where(and(eq(agentSessions.id, id), ne(agentSessions.status, 'deleting'))).returning();
+  if (!moved) throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
+  s = moved;
   if (set.agentVersion !== undefined) await note(id, 'version_moved', { from, to: set.agentVersion, by, sandbox_stopped: recycle });
   if (patch.version_policy) await note(id, 'version_policy', { policy: patch.version_policy });
   return s;
@@ -597,7 +599,9 @@ export async function restartSession(auth: AuthCtx, id: string, opts: { agent_ve
   if (s.status === 'provisioning') throw new AgentsError(409, 'session_provisioning', 'the session is still starting');
   if (!s.stateVolumeId || !s.workspaceVolumeId) throw new AgentsError(409, 'session_failed', `the session never got its volumes: ${s.error ?? 'unknown error'}; delete it and start another`);
   if (s.status === 'ready') await provisioner().stopWorker(auth, sessionRef(s));
-  const [stopped] = await dbGlobal.update(agentSessions).set({ status: 'stopped', error: null, updatedAt: new Date() }).where(eq(agentSessions.id, id)).returning();
+  const [stopped] = await dbGlobal.update(agentSessions).set({ status: 'stopped', error: null, updatedAt: new Date() })
+    .where(and(eq(agentSessions.id, id), ne(agentSessions.status, 'deleting'))).returning();
+  if (!stopped) throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
   try { await wake(auth, stopped); }
   catch (e) { if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, e.message); throw e; }
   await note(id, 'restarted', { agent_version: s.agentVersion, ms: since(t0) });
