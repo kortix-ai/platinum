@@ -345,8 +345,8 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 // fork's post-restore wait (restoreCloneFrom). The default vsockRetryPause
 // (20 ms) is for callers whose guest already answered; on a readiness wait it
 // adds up to 20 ms, 10 on average, between the agent answering and the host
-// noticing. A connect refused with a full listen backlog backs off on its own
-// (vsockBackoff), whatever this is.
+// noticing. A connect refused with a full listen backlog still backs off on
+// vsockBackoff's schedule, whatever this pause is.
 const guestReadyDialPause = 5 * time.Millisecond
 
 // guestReadyRetryPause is waitForGuestReady's pause between dial+ping attempts.
