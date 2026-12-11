@@ -134,7 +134,7 @@ templates never reached the region, so us-east creates that needed them got
 503.
 
 alert-cron now checks both ends on every regional tick
-(`apps/api/src/replicationAlert.ts`, alert key `global_replication_down`):
+(`apps/api/src/replicationAlert.ts`, alert key `global_replication_down`; see also "Surviving a failover" below):
 
 - the regional database has exactly one enabled `pt_global` subscription;
 - its slot exists in the home database's `pg_replication_slots` and is active;
@@ -150,18 +150,52 @@ the cron. Each outage is a new episode with a higher alert count, so a second
 outage pages again even inside the re-notify hour. The home region and
 single-region lanes have no subscriber, so they are not checked.
 
+What users saw on 2026-12-10: every Kortix Dev sandbox create in us-east
+answered 404 from 16:00 until the repair at 10:2x the next day (about 110
+creates), because the Kortix template made after 15:05 never reached the
+region. Kortix showed its catch-all "The sandbox provider could not start this
+session". Look for `[req] POST /v1/sandboxes 404` per hour on the regional
+control plane, not only 401s.
+
 When it fires:
 
 1. On the regional database, read `SELECT s.subname, s.subenabled, s.subslotname, w.pid, w.received_lsn FROM pg_subscription s LEFT JOIN pg_stat_subscription w ON w.subid = s.oid`.
-2. On the home database, read `SELECT slot_name, active FROM pg_replication_slots`.
-3. If the slot is missing, recreate it as the publication's replication role:
-   `SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput')`. The
-   subscriber reconnects by itself.
-4. A recreated slot streams only changes made from then on, so copy the gap.
-   Either re-add the subscription with `copy_data` on emptied global tables, or
-   upsert the rows changed since the outage began (`api_keys`,
-   `token_revocations`, `auth_invalidations`, `org_suspensions`, `templates`,
-   `app_config`, `bauth_*`).
+2. On the home database, read `SELECT slot_name, active, failover FROM pg_replication_slots`.
+3. If the slot exists but does not advance, it is an apply error: read the
+   regional Postgres log. Do not rebuild.
+4. If the slot is missing, rebuild with
+   `infra/scripts/global-replication-repair.sh` on the regional control plane
+   as root. Without `--yes` it only runs the preflight; `--yes` repairs. It
+   detaches the subscription, creates the slot (a failover slot) with an
+   exported snapshot, and reloads every published table at that snapshot, each
+   in one regional transaction, so readers keep the old rows until it commits.
+   Then it recreates the subscription on the new slot with `copy_data = false`
+   and `failover = true`. A recreated slot alone streams only new changes, which
+   is why it reloads instead. On 2026-12-11 it took 438 s for 4.66 GB with no
+   read outage. `infra/scripts/global-replication-repair.selftest.sh` runs it
+   end to end against a throwaway Postgres 18.
+
+### Surviving a failover
+
+A resize or upgrade of the home database is a failover: PlanetScale starts a
+new primary. A logical slot survives it only when all three hold
+([PlanetScale, logical replication](https://planetscale.com/docs/postgres/integrations/logical-cdc)):
+
+- the slot has `failover = true` (Postgres 17+). `pt_us_east` was set that way
+  on 2026-12-11 with `ALTER SUBSCRIPTION pt_us_east DISABLE; ALTER SUBSCRIPTION pt_us_east SET (failover = true); ALTER SUBSCRIPTION pt_us_east ENABLE`
+  as the subscription's owner (`PT_MIGRATE_DATABASE_URL`). Replication paused
+  for about one second;
+- the home cluster's parameter `sync_replication_slots` is `on`, so the
+  standbys keep a synced copy of the slot;
+- the home cluster's parameter `hot_standby_feedback` is `on`.
+
+The two parameters are set in the PlanetScale console (home cluster,
+Parameters). No credential on our machines can change them. Each regional
+alert-cron tick checks all three, and the warning
+`global_replication_failover_unprotected` names whichever is missing. On
+Postgres 16 there is neither the column nor the setting, so nothing is
+reported there. After the parameters change, confirm that a standby holds the
+slot with `synced = true`.
 
 The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
 
