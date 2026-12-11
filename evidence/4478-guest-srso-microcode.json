@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "guest-srso-microcode",
  "pr": 4478,
- "commit": "0c82f45bcbceec1367fa045b052e59c799409781",
- "claim": "With PT_GUEST_SRSO_MICROCODE=1 a Zen 4c guest boots without SRSO Safe RET: a 512 B read+write pair 880 -> 298 ns, getppid 340 -> 86 ns (nested A/B).",
+ "commit": "82518d0cdb35fce3841258f4c47e1b9419ce0ab0",
+ "claim": "An org opted in boots plain sandboxes without SRSO Safe RET on Zen 4c (never browsers): a 512 B read+write pair 880 -> 298 ns, getppid 340 -> 86 ns.",
  "metrics": [
   {
    "name": "Guest 512 B read+write pair, 6.8.0-88 nested on EPYC 8434P, Safe RET vs spec_rstack_overflow=microcode",
@@ -70,44 +70,59 @@
    "n_before": 100,
    "where": "prod",
    "source": "sbx_01M9KEQCQ4994N5AVSG4NJ28QQ 2026-12-11 21:05 UTC: for i in $(seq 1 100); do f=f$i && head -c 65536 /dev/zero > $f && ((command -v fsync ... && fsync $f) || sync); done = 4.830 ms/op (207 ops/s); without spawns (python os.sync after a new 64 KiB file) 1.50 ms; /bin/true spawn 0.649 ms; us-east 9950X3D guest 1.085 ms/op"
+  },
+  {
+   "name": "Prod hosts whose own SRSO state is a mitigation with the microcode, SMT off, IBPB always-on",
+   "unit": "hosts",
+   "before": 7,
+   "n_before": 7,
+   "where": "prod",
+   "source": "read only, 2026-12-11 21:5x UTC, /sys/devices/system/cpu/vulnerabilities/{spec_rstack_overflow,spectre_v2}, /sys/devices/system/cpu/smt/control and /proc/cpuinfo microcode on node-1, node-4, node-2-replacement, node-5, node-6 (EPYC 8434P), node-7 (EPYC 8534P), pt-us-east-1 (EPYC 7452): all Mitigation: Safe RET, smt off, IBPB: always-on"
   }
  ],
  "tests": [
   {
-   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOMicrocodeOnAddsTheKernelParameter",
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOAskedNeedsTheMicrocode",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -run TestGuestSRSO",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -race -run 'TestGuestSRSO|TestSnapshotTemplateRecordsTheGuestSRSOMode'",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With guestKernelCmdline not calling guestSRSOArg it failed: PT_GUEST_SRSO_MICROCODE=\"1\": want spec_rstack_overflow=microcode once, before init=: \"console=ttyS0 quiet loglevel=1 root=/dev/vda rw panic=-1 clocksource=kvm-clock no-kvmapf initcall_blacklist=jent_mod_init,hid_bpf_init init=/sbin/pt-init ...\""
+   "without_change": "With hostAllowsGuestSRSO answering true for every host state it failed: host \"Vulnerable: Safe RET, no microcode\": the token must not be added, got \" spec_rstack_overflow=microcode\""
   },
   {
-   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOMicrocodeNeedsAMitigatedHost",
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOIsWiredIntoDispatchAndTheColdBoot",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -race -run TestGuestSRSO",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -race -run TestGuestSRSOIsWiredIntoDispatchAndTheColdBoot",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With guestSRSOArg not reading the host's own SRSO state it failed: host SRSO state \"Vulnerable: Safe RET, no microcode\": the token must not be added: \"... no-kvmapf spec_rstack_overflow=microcode initcall_blacklist=...\""
+   "without_change": "With startVMAt not appending guestSRSOArgFor(sandboxID) to netCmdline it failed: startVMAt must append guestSRSOArgFor(sandboxID) to netCmdline before building the command line"
   },
   {
-   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOMicrocodeOffByDefault",
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestGuestSRSOFollowsTheLatestCommand",
    "kind": "unit",
-   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -run TestGuestSRSO",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -race -run TestGuestSRSOFollowsTheLatestCommand",
    "result": "pass",
    "fails_without_change": false
   },
   {
-   "id": "infra/test/host-install-hardening-carry.test.sh",
-   "kind": "shell",
-   "command": "cd infra && bash test/host-install-hardening-carry.test.sh",
+   "id": "hosts/host-agent/cmd/host-agent/guest_srso_test.go::TestSnapshotTemplateRecordsTheGuestSRSOMode",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent -count=1 -race -run TestSnapshotTemplateRecordsTheGuestSRSOMode",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/hostCommandPolicy.guestSrso.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostCommandPolicy.guestSrso.test.ts (6 tests)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With PT_GUEST_SRSO_MICROCODE left out of host-install.sh's carry list it failed 22 passed, 1 failed: PT_GUEST_SRSO_MICROCODE lost: HOST<<>>"
+   "without_change": "With withGuestSrso not excluding metadata.browser_id it failed: (fail) never a browser: a browser sandbox keeps Safe RET whatever its org or the flag says; without the builder guard: (fail) a template capture follows its owner, and a browser template never gets it"
   },
   {
    "id": "verify/giga/test_guest_srso.py",
    "kind": "unit",
-   "command": "cd verify/giga && python3 -m unittest test_guest_srso -v (9 tests: the verdict refuses a microcode token whose guest reports Vulnerable: No microcode, Vulnerable or Safe RET)",
+   "command": "cd verify/giga && python3 -m unittest test_guest_srso -v (10 tests)",
    "result": "pass",
    "fails_without_change": false
   },
@@ -124,27 +139,28 @@
    "kind": "live-dev",
    "commit": "0c82f45bcbceec1367fa045b052e59c799409781",
    "result": "pass",
-   "detail": "guest.srso_follows_cmdline passed on Dev (main's hosts, flag off). Dev hosts are Intel (Not affected), where every branch of the verdict passes, so this proves the guest script and the API path, not the flag. The same script on a Prod EU bench-lab guest printed Mitigation: Safe RET, AMD EPYC 8534P, 885 ns, and the verdict passed it.",
-   "source": "giga run 20261211T212820-66281b; sbx_01M9KFYHGFSFKRVBSZ5EXGZVB3 (deleted after)"
+   "detail": "guest.srso_follows_cmdline passed on Dev (main's hosts, nothing asked). Dev hosts are Intel (Not affected), so this proves the guest script and the API path; the override path needs this head's control plane and hosts, which only the PR lane runs before merge.",
+   "source": "giga run 20261211T212820-66281b"
   }
  ],
  "not_measured": [
   {
-   "what": "the rootfs and fs-io benchmarks on a Prod EU host with the flag on",
-   "why": "Prod is read-only for this work; the flag needs this merge, a host roll, the flag in host.env and the templates re-baked; the nested A/B above is the Zen 4c measurement"
+   "what": "dynamic test guest.srso_org_override (the org override off then on, a cold boot with and without the token, a browser keeping Safe RET)",
+   "why": "It needs this head's control plane and hosts, and Dev runs main: it reaches Dev only by merging, and the PR lane is off since 2026-12-06. It is registered, so the release gate runs it on the Zen 4c lane; the Dev run after merge is added in a follow-up commit"
   },
   {
-   "what": "dynamic test guest.srso_follows_cmdline with the flag on",
-   "why": "Dev hosts are Intel (not affected, the token is ignored) and no lane host has the flag; once a Zen 3/4 lane or Prod host has PT_GUEST_SRSO_MICROCODE=1 the check asserts the microcode state there and its syscall_pair_ns is the after number"
+   "what": "rootfs and fs-io on Prod EU with bench-lab's override on",
+   "why": "Prod is read-only for this work and nothing is enabled by this PR; after the release bench-lab's override is set, its EU template recaptured and both measured before any global flag"
   },
   {
    "what": "the pre-prod gate run on this head",
-   "why": "The lane runs it after ready-for-test; with the flag off everywhere the guest command line is byte for byte unchanged"
+   "why": "The lane runs it after ready-for-test; with every override and the flag off, no command carries guestSrso and every guest command line is unchanged"
   }
  ],
- "rollback": "Unset PT_GUEST_SRSO_MICROCODE and restart the host agent. Booted guests, resumed snapshots and templates baked on a flagged host keep the token until cold-booted or re-baked; find them by spec_rstack_overflow in the guest /proc/cmdline.",
+ "rollback": "Unset the org's guestSrsoMicrocode (or flags.guest_srso_microcode): no new command carries it. Guests and templates already booted with it keep it until cold-booted or recaptured; find them by the snapshot entry's guestSrso.",
  "links": [
   "hosts/host-agent/cmd/host-agent/guest_srso.go",
+  "apps/api/src/hostCommandPolicy.ts",
   "verify/giga/checks_guest_srso.py"
  ]
 }
