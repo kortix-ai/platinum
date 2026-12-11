@@ -904,6 +904,9 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 	}
 	mb, _ := json.Marshal(meta)
 	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
+	// Before the source's address goes back to the pool: every fork of this
+	// capture wakes up holding it (template_ip_claims.go).
+	refreshTemplateIPClaims()
 
 	// Source no longer needed — kill it so its IP/TAP get released.
 	stopVM(sandboxID)

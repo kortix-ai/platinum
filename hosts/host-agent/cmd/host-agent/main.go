@@ -7490,6 +7490,8 @@ func recoverRunningVMs() {
 	// downgrades a stateful resume to a cold restore-from-backup and the user
 	// loses their guest RAM (2026-08-07).
 	reserveIPsFromStoppedSnaps()
+	// And the addresses baked into this host's snapshot templates.
+	refreshTemplateIPClaims()
 
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
