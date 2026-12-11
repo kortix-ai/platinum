@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
+import { K, browserTemplateDensifyEnabled, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, browserSpec } from "./browsers/image";
 
@@ -675,7 +675,9 @@ export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | nu
  * The template.snapshot payload for a builder of this config. `keepPageCache`
  * (above) and `densify` are each sent only when on: `densify` when the
  * template's org, or for a platform template the platform, has templateDensify
- * (templateDensifyEnabled, host-agent densify.go), like restore_clone's fastNet,
+ * (templateDensifyEnabled, host-agent densify.go), or when it is a platform
+ * browser template and flags.browser_template_densify is on
+ * (browserTemplateDensifyEnabled), like restore_clone's fastNet,
  * so every other capture's payload is byte-for-byte what it was.
  */
 export function templateSnapshotPayload(
@@ -686,7 +688,7 @@ export function templateSnapshotPayload(
     sandboxId: builderId,
     templateName: cfg.snapshotName,
     ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
-    ...(templateDensifyEnabled(cfg.ownerOrgId) ? { densify: true as const } : {}),
+    ...(templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled()) ? { densify: true as const } : {}),
   };
 }
 
