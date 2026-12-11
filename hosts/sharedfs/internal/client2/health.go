@@ -11,7 +11,6 @@ package client2
 
 import (
 	"errors"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -49,10 +48,17 @@ func reqErrno(err error) syscall.Errno {
 	return syscall.EIO
 }
 
+// health judges metad by what metad did, not by what this process got
+// round to: a client whose CPU is saturated (its own upload's putWidth
+// PUTs) runs this loop, the ping and the reader late, by seconds under
+// load. So silence counts from the last data the kernel took from metad
+// (a reply that sits unread in the socket is an answer), and metad is
+// only dead once a ping sent after it was last heard from went unanswered
+// for its whole window (deadAfter - pingAfter), however late it went out.
 func (k *conn) health(stop chan struct{}) {
 	t := time.NewTicker(250 * time.Millisecond)
 	defer t.Stop()
-	var pinging atomic.Bool
+	var asked time.Time // the last ping went out
 	for {
 		select {
 		case <-stop:
@@ -60,7 +66,7 @@ func (k *conn) health(stop chan struct{}) {
 		case <-t.C:
 		}
 		k.wmu.Lock()
-		up, gen, since, idx := k.up, k.gen, k.upSince, k.curIdx
+		up, gen, since, idx, nc := k.up, k.gen, k.upSince, k.curIdx, k.nc
 		k.wmu.Unlock()
 		if !up {
 			continue
@@ -69,9 +75,14 @@ func (k *conn) health(stop chan struct{}) {
 		if since.After(last) {
 			last = since
 		}
-		idle := time.Since(last)
 		pingAfter, deadAfter := k.silence()
-		if idle >= deadAfter {
+		if time.Since(last) >= pingAfter {
+			if at, ok := lastDataRecv(nc); ok && at.After(last) {
+				last = at
+			}
+		}
+		idle := time.Since(last)
+		if idle >= deadAfter && asked.After(last) && time.Since(asked) >= deadAfter-pingAfter {
 			k.c.stats.deadConns.Add(1)
 			why := errors.New("metad silent for " + idle.Round(time.Millisecond).String() + " (no reply to pings)")
 			// hung or cut off, not refusing: its chunk HTTP is too (same
@@ -81,12 +92,12 @@ func (k *conn) health(stop chan struct{}) {
 			k.broken(gen, why)
 			continue
 		}
-		if idle >= pingAfter && pinging.CompareAndSwap(false, true) {
+		// one ping per silence: a new one once metad was heard from after
+		// the last (at most deadAfter/pingAfter in flight)
+		if idle >= pingAfter && !asked.After(last) {
+			asked = time.Now()
 			k.c.stats.pings.Add(1)
-			go func() {
-				defer pinging.Store(false)
-				k.doLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OPing}}, time.Now().Add(deadAfter))
-			}()
+			go k.doLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OPing}}, asked.Add(deadAfter))
 		}
 	}
 }
