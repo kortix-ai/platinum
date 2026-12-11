@@ -436,7 +436,7 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
 }
 
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, platformAdmin, view = 'organization' }: OrganizationTabProps) {
-  // One page: General, Usage, Plan, Members, Danger zone. The `view` prop is vestigial (Members lost its own
+  // One page: General, Usage, Plan, Members, Compliance, Danger zone. The `view` prop is vestigial (Members lost its own
   // nav item); deep-links to #members render the same page.
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
   // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
@@ -859,7 +859,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       {activeOrg && isOwnerOrAdmin && (
         <SettingsGroup id="compliance" label="Compliance">
           <SettingsRow title="Data processing addendum (DPA)"
-            description={DPA_SIGN_URL ? 'Optional. Sign it online, then download your signed copy.' : `Optional. Email ${LEGAL_EMAIL} for a signed DPA.`}>
+            description={DPA_SIGN_URL ? 'Optional. Sign it online, then download your signed copy.' : `Optional. Email ${LEGAL_EMAIL} to request the DPA.`}>
             {DPA_SIGN_URL
               ? <Button variant="secondary" size="sm" {...({ render: <a href={DPA_SIGN_URL} target="_blank" rel="noopener noreferrer" /> } as object)}
                   aria-label="Sign the DPA (opens in a new tab)">

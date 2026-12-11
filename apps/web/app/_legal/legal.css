@@ -15,7 +15,7 @@
 .pt-legal .lg-meta a:hover { color: var(--pt-100); }
 .pt-legal .lg-intro { margin: 22px 0 0; font-size: 16px; line-height: 1.7; color: var(--pt-300); text-wrap: pretty; }
 
-/* the other legal page, one click away */
+/* the other legal pages, one click away */
 .pt-legal .lg-switch { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 28px; }
 .pt-legal .lg-switch a {
   display: inline-flex; align-items: center; height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap;
@@ -54,7 +54,8 @@
 @media (max-width: 640px) {
   .pt-legal .lg-table { overflow: visible; }
   .pt-legal .lg-table table { min-width: 0; table-layout: auto; }
-  .pt-legal .lg-table thead { display: none; }
+  /* Hidden from sight, not from screen readers: the column headers still name each cell. */
+  .pt-legal .lg-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .pt-legal .lg-table :is(tbody, tr, th, td) { display: block; width: auto; }
   .pt-legal .lg-table tr { padding: 12px 14px; border-top: 1px solid var(--pl-line); }
   .pt-legal .lg-table tr:first-child { border-top: 0; }

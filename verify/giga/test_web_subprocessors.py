@@ -9,7 +9,7 @@ FOOTER = '<footer class="pt-site-foot"><ul><li><a href="/privacy">Privacy policy
 ROWS = "".join(f'<tr role="row"><th role="rowheader" scope="row">Vendor {i}</th><td>p</td><td>l</td></tr>' for i in range(12))
 # The legal head prints legal@kortix.com on every legal page, as the server does.
 HEAD = '<p class="lg-meta"><span>Questions: <a href="mailto:legal@kortix.com">legal@kortix.com</a></span></p>'
-DPA_EMAIL = '<p class="lg-dpa">To sign our Data Processing Addendum, email <a href="mailto:legal@kortix.com">legal@kortix.com</a>.</p>'
+DPA_EMAIL = '<p class="lg-dpa">To request our Data Processing Addendum, email <a href="mailto:legal@kortix.com">legal@kortix.com</a>.</p>'
 DPA_LINK = ('<p class="lg-dpa">Owners and admins can <a href="https://prod-documenso-a2cb4d59aae6d935.apps.kortix.com/d/AbC_1-2" '
             'target="_blank">sign the Data Processing Addendum</a> online.</p>')
 PAGE = (f"{HEAD}<main><h2>{c.GROUPS[0]}</h2><table>{ROWS}</table><h2>{c.GROUPS[1]}</h2>{DPA_EMAIL}</main>" + FOOTER)

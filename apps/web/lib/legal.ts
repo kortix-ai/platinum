@@ -13,10 +13,14 @@
 // days>". The same day, email every customer who signed the DPA (DPA Section 4: 30 days' notice; the signers are the
 // completed documents of the DPA template in Documenso, each copied to legal@kortix.com; procedure in the company
 // repo's sales/legal/platinum-dpa/README.md), and send the vendor no customer data before that date. Removing a
-// vendor needs no notice. test/subprocessors.test.ts freezes the first list: every later row needs `addedOn`.
+// vendor needs no notice. `addedOn` is written before the release, so set it to the planned promotion day and move
+// it if the promotion slips. test/subprocessors.test.ts freezes the first list by name and location: a new vendor, or
+// an existing one in a new country, needs `addedOn`.
 //
-// The residential proxy and captcha providers are never named in this repo or on the site (owner, 2026-12-11): their
-// rows say so and name them to a customer on request.
+// The residential proxy and captcha providers are never named on the site, in docs or in apps/web (owner,
+// 2026-12-11; the API's own adapters do name them). Their rows say so and name them to a customer on request. A new
+// vendor behind one of those rows is a new subprocessor all the same: give the row a new `addedOn` and send the
+// notice, though nothing on the page changes name.
 
 export const LEGAL_EMAIL = 'legal@kortix.com';
 
@@ -56,10 +60,12 @@ export const SUBPROCESSORS_OPTIONAL: readonly Subprocessor[] = [
   { name: 'OVHcloud', purpose: 'Servers for the US region', location: 'United States' },
   { name: 'Wasabi', purpose: 'Object storage for the US region', location: 'United States' },
   { name: 'OVHcloud', purpose: 'Servers for the high-frequency EU pool, for organizations Kortix assigns to it', location: 'France' },
+  // 45.81.254.124 in the Production HOSTS variable (Redfox Cloud, UAB, Vilnius). Delete the row when it leaves HOSTS.
+  { name: 'Redfox Cloud', purpose: 'Servers for the high-frequency EU pool, for organizations Kortix assigns to it', location: 'Lithuania' },
   // Unnamed on purpose (header). The proxy carries sandbox and browser web traffic: network.residential_proxy on a
   // sandbox (docs/residential-proxy.md), the managed proxy on a browser, and browser auto mode (docs/browsers-auto.md).
-  { name: 'Residential proxy provider', purpose: 'Residential proxy for sandbox and browser web traffic, when you turn on the residential proxy or use browser auto mode. We name it to you on request.', location: 'Worldwide (proxy network)' },
-  { name: 'CAPTCHA-solving provider', purpose: 'Solving CAPTCHAs in browsers, for organizations Kortix turns it on for. We name it to you on request.', location: 'On request' },
+  { name: 'Residential proxy provider', purpose: 'Residential proxy for sandbox and browser web traffic, when you turn on the residential proxy or use browser auto mode. We name it to you on request.', location: 'United Arab Emirates (company); proxy network worldwide' },
+  { name: 'CAPTCHA-solving provider', purpose: 'Solving CAPTCHAs in browsers, for organizations Kortix turns it on for. We name it to you on request.', location: 'Not published by the provider' },
   { name: 'Morph', purpose: 'Model inference, when you use Platinum Inference', location: 'United States' },
   { name: 'OpenCode Zen (Anomaly Innovations)', purpose: 'Model inference, when you use Platinum Inference', location: 'United States' },
   { name: 'Google', purpose: 'Model inference (Gemini) and speech, when you use Platinum Inference', location: 'United States' },

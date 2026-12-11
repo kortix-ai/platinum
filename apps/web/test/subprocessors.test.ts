@@ -1,6 +1,6 @@
-// /subprocessors and the DPA row (lib/legal.ts). The list is a legal statement: the signed DPA's Schedule C register
-// (kortix-ai/company sales/legal/platinum-dpa) names the same vendors, and a vendor added here starts processing only
-// 30 days later.
+// /subprocessors and the DPA row (lib/legal.ts). The list is a legal statement: the Platinum DPA's Schedule C register
+// (kortix-ai/company sales/legal/platinum-dpa, a draft until its open items close) is built from the same facts, and a
+// vendor added here starts processing only 30 days later.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -29,12 +29,17 @@ test('every row names the vendor, its purpose and where it processes, once', () 
   assert.match(SUBPROCESSORS_UPDATED, /^\d{4}-\d{2}-\d{2}$/);
 });
 
-// The list as first published (2026-12-11). Any other row is a new subprocessor: it needs the day it went live, which
-// starts the 30-day notice, and SUBPROCESSORS_UPDATED moves with it.
+// The list as first published (2026-12-11), by name and location. Any other row (a new vendor, or a listed one in a
+// new country) is a new subprocessor: it needs the day it goes live, which starts the 30-day notice, and
+// SUBPROCESSORS_UPDATED moves with it. A purpose rewording is not a new subprocessor.
 const FIRST_LIST = new Set([
-  'Scaleway', 'PlanetScale', 'Cloudflare', 'Vercel', 'Better Stack', 'Resend', 'Mailtrap', 'Stripe', 'Hivelocity',
-  'OVHcloud', 'Wasabi', 'Residential proxy provider', 'CAPTCHA-solving provider', 'Morph',
-  'OpenCode Zen (Anomaly Innovations)', 'Google', 'Inworld',
+  'Scaleway|Netherlands', 'PlanetScale|Germany; United States (a copy of account records, and records of the US region)',
+  'Cloudflare|Global edge network', 'Vercel|Global edge network; United States', 'Better Stack|Germany',
+  'Resend|United States', 'Mailtrap|United States', 'Stripe|United States; European Union', 'Hivelocity|United States',
+  'OVHcloud|United States', 'Wasabi|United States', 'OVHcloud|France', 'Redfox Cloud|Lithuania',
+  'Residential proxy provider|United Arab Emirates (company); proxy network worldwide',
+  'CAPTCHA-solving provider|Not published by the provider', 'Morph|United States',
+  'OpenCode Zen (Anomaly Innovations)|United States', 'Google|United States', 'Inworld|United States',
 ]);
 const realDay = (d: string) => {
   const t = new Date(`${d}T00:00:00Z`);
@@ -44,13 +49,29 @@ const realDay = (d: string) => {
 test('a vendor added after the first list carries a real addedOn, and the updated date covers it', () => {
   assert.ok(realDay(SUBPROCESSORS_UPDATED), SUBPROCESSORS_UPDATED);
   for (const row of ALL) {
-    if (!FIRST_LIST.has(row.name)) assert.ok(row.addedOn, `${row.name} is new: it needs addedOn (the day it went live)`);
+    if (!FIRST_LIST.has(`${row.name}|${row.location}`)) assert.ok(row.addedOn, `${row.name} (${row.location}) is new: it needs addedOn (the day it goes live)`);
     if (row.addedOn) {
       assert.ok(realDay(row.addedOn), `${row.name}: addedOn ${row.addedOn} is not a real day`);
       assert.ok(row.addedOn <= SUBPROCESSORS_UPDATED, `${row.name}: SUBPROCESSORS_UPDATED is older than its addedOn`);
     }
   }
   assert.ok(!realDay('2026-02-30'));
+});
+
+test('page.tsx renders what the giga check web.subprocessors matches', () => {
+  // The check's strings live in Python; a rename in page.tsx alone would pass here and fail every PR's lane.
+  const check = src('../../verify/giga/checks_web_subprocessors.py');
+  const page = src('app/subprocessors/page.tsx');
+  const groups = check.match(/^GROUPS = \((.*)\)$/m)?.[1].match(/"([^"]+)"/g)?.map((g) => g.slice(1, -1)) ?? [];
+  assert.equal(groups.length, 2, 'GROUPS parsed from the check');
+  for (const g of groups) assert.ok(page.includes(`title="${g}"`), `page.tsx renders the group "${g}"`);
+  for (const name of ['DPA_EMAIL_SENTENCE', 'DPA_LINK_SENTENCE']) {
+    const sentence = check.match(new RegExp(`^${name} = "([^"]+)"$`, 'm'))?.[1];
+    assert.ok(sentence && page.includes(sentence), `page.tsx carries ${name}: ${sentence}`);
+  }
+  assert.ok(page.includes('className="lg-dpa"'));
+  assert.match(check, /<th\\b\[\^>\]\*\\bscope="row"/, 'the row regex tolerates attributes before scope');
+  assert.ok(page.includes('scope="row"'));
 });
 
 test('vendors that get no Production traffic are not listed', () => {

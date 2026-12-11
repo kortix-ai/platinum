@@ -5,7 +5,7 @@ The list is a legal statement: the Platinum DPA's signed register names the same
 visitor gets:
 
 1. GET /subprocessors answers 200 with both groups, at least MIN_ROWS vendor rows, and the DPA sentence: the
-   signing link to Kortix's Documenso, or "To sign our Data Processing Addendum, email legal@kortix.com". (Every legal
+   signing link to Kortix's Documenso, or "To request our Data Processing Addendum, email legal@kortix.com". (Every legal
    page prints legal@kortix.com in its head, so the address alone proves nothing.)
 2. The site footer on that page links /subprocessors.
 3. The served /dashboard scripts carry the DPA row ("Data processing addendum (DPA)" survives minification).
@@ -28,7 +28,11 @@ GROUPS = ("Core infrastructure and services", "Used only for some organizations 
 DPA_ROW = "Data processing addendum (DPA)"
 _ROW = re.compile(r'<th\b[^>]*\bscope="row"[^>]*>([^<]+)</th>')
 _FOOTER = re.compile(r'<footer class="pt-site-foot".*?</footer>', re.S)
-_DPA = re.compile(r'<p class="lg-dpa">(?:To sign our Data Processing Addendum, email <a href="mailto:legal@kortix\.com">'
+# apps/web/test/subprocessors.test.ts asserts page.tsx carries GROUPS, the lg-dpa class and both sentences, so a
+# rename there fails a web unit test instead of every PR's lane.
+DPA_EMAIL_SENTENCE = "To request our Data Processing Addendum, email"
+DPA_LINK_SENTENCE = "Owners and admins can"
+_DPA = re.compile(r'<p class="lg-dpa">(?:To request our Data Processing Addendum, email <a href="mailto:legal@kortix\.com">'
                   r'|Owners and admins can <a href="https://prod-documenso-[0-9a-f]+\.apps\.kortix\.com/d/[\w-]+")')
 
 

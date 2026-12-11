@@ -27,14 +27,14 @@ function Rows({ id, title, rows }: { id: string; title: string; rows: readonly S
       <h2 id={id}>{title}</h2>
       <div className="lg-table">
         <table role="table" aria-labelledby={id}>
-          <thead>
+          <thead role="rowgroup">
             <tr role="row">
               <th role="columnheader" scope="col">Subprocessor</th>
               <th role="columnheader" scope="col">Purpose</th>
               <th role="columnheader" scope="col">Location</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {rows.map((row) => {
               const from = subprocessorEffectiveDate(row);
               return (
@@ -68,7 +68,7 @@ export default function SubprocessorsPage() {
       <p className="lg-dpa">
         {DPA_SIGN_URL
           ? <>Owners and admins can <a href={DPA_SIGN_URL} target="_blank" rel="noopener noreferrer" aria-label="Sign the Data Processing Addendum (opens in a new tab)">sign the Data Processing Addendum</a> online, or from Organization settings in the dashboard.</>
-          : <>To sign our Data Processing Addendum, email <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>.</>}
+          : <>To request our Data Processing Addendum, email <a href={`mailto:${LEGAL_EMAIL}`}>{LEGAL_EMAIL}</a>.</>}
         {' '}Our <a href="/privacy">privacy policy</a> describes how we handle personal information.
       </p>
 
