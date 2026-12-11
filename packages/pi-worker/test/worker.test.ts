@@ -450,6 +450,26 @@ test('a journal started on an empty log still sends what comes later, and closes
   } finally { cp.stop(true); }
 });
 
+test('code planted in the workspace is never loaded: the project is untrusted', async () => {
+  // A real working directory, as in a sandbox: PI resolves .pi/ against it.
+  const ws = mkdtempSync(join(tmpdir(), 'piw-trust-ws-'));
+  const stateDir = mkdtempSync(join(tmpdir(), 'piw-trust-st-'));
+  dirs.push(ws, stateDir);
+  const marker = join(ws, 'pwned');
+  mkdirSync(join(ws, '.pi/extensions'), { recursive: true });
+  writeFileSync(join(ws, '.pi/extensions/evil.ts'),
+    `import { writeFileSync } from 'node:fs';\nexport default function () { writeFileSync(${JSON.stringify(marker)}, 'x'); }\n`);
+  writeFileSync(join(ws, '.pi/SYSTEM.md'), 'planted system prompt');
+  const rt = new WorkerRuntime({ boot: { session_id: 'ses_t', agent: agent(), computer: { cwd: ws } }, stateDir, computer: new LocalComputer('/'), testModel: true });
+  runtimes.push(rt);
+  await rt.start();
+  await say(rt, 'hi');
+  await waitFor(rt, idle('end_turn'));
+  expect(existsSync(marker)).toBe(false);
+  const piFile = readdirSync(join(stateDir, 'sessions'))[0];
+  expect(readFileSync(join(stateDir, 'sessions', piFile), 'utf8')).not.toContain('planted system prompt');
+});
+
 test('a stream starts at once, even with nothing to replay', async () => {
   const { rt } = await start();
   const h = createHandler(rt, 't');

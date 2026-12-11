@@ -5,7 +5,7 @@ sidebarTitle: Overview
 description: Run PI coding agents on Platinum. Define an agent once, start sessions over REST, stream their events, and keep every transcript on a volume you own.
 ---
 
-> **Experimental.** Hosted agents are off by default (`flags.agents_enabled`). An operator switches them on for every organization, or off for one with `limits.org_overrides[orgId].agents = false`.
+> **Experimental.** Hosted agents are off by default. An operator turns them on for one organization with `limits.org_overrides[orgId].agents = true` (`PATCH /internal/admin/org-overrides/<org_id>` with `{"set": {"agents": true}}`), or for every organization with `flags.agents_enabled`; `agents = false` turns one organization off while the flag is on.
 
 A hosted agent is a [PI](https://pi.dev) coding agent that Platinum runs for you. You define the agent once: its model, system prompt, tools, MCP servers, skills and PI extensions. Then you start sessions and talk to them over REST and server-sent events.
 
@@ -129,7 +129,9 @@ Because they run as root, extensions are trusted code: they can read the transcr
 - One agent, many users: give each user a volume of their own ([volumes](volumes.md)) and mount it into each of their sessions. Their files are there in every conversation.
 - A mounted volume is shared: every session that mounts it sees the same files, at the same time. Two sessions writing the same file is yours to avoid.
 - A writable mount needs the caller's own `volumes:write`, a read-only one `volumes:read`.
-- A path is absolute, and may not overlap the system (`/usr`, `/etc`, …), `/state`, `/tmp`, the working directory, or another mount. The agent is told where its mounts are.
+- A path is absolute and in normal form, and may not be at, under or above the system (`/usr`, `/etc`, `/opt`, …), `/state`, `/tmp`, the working directory, or another mount. The agent is told where its mounts are.
+- A session's own volumes (its state and workspace) cannot be mounted into another session.
+- Anyone who can use the session (`agents:read` / `agents:write`) reaches its mounts through the files API, as its agent does.
 - Mounts are fixed for the session's life, and stay mounted across restarts and new sandboxes. Deleting the session leaves them as they are.
 
 ### Files
@@ -154,7 +156,7 @@ Because they run as root, extensions are trusted code: they can read the transcr
 | `GET /v1/sessions/{id}/events/stream?after=&deltas=&view=` | SSE. Replays the events after `after`, then follows live. Each frame's `id` is the event's `seq`, so `Last-Event-ID` resumes a dropped stream exactly. `deltas=true` adds `agent.message_delta` text chunks, which are streamed but never recorded. `view=messages` streams whole messages instead (see [History](#history)). |
 | `POST /v1/sessions/{id}/blobs`, `GET /v1/sessions/{id}/blobs/{blob}` | Large content by reference. See [Large content](#large-content). |
 | `POST /v1/sessions/{id}/stop` | Stops the sandbox. The volumes stay. The next request starts it again. |
-| `DELETE /v1/sessions/{id}` | Deletes the sandbox and both volumes. |
+| `DELETE /v1/sessions/{id}` | Deletes the sandbox, both volumes and the journaled history. The session is `deleting` until all of it is gone; a failed teardown keeps it `deleting` with the error, and the same call retries it. |
 
 A session's sandbox also stops by itself after 30 idle minutes. The next request to its session starts it again, or builds a new one on the session's volumes if it is gone or out of date.
 
@@ -203,6 +205,7 @@ The event log is the record; `GET /v1/sessions/{id}/messages` is how a chat read
 
 - Pages come newest first: `?limit=40` (the default; 200 at most) answers the last 40 messages, oldest first, with `has_more`. The next page back is `?before=<the first message's seq>`. A page also stops at about 2 MiB; its newest message is always whole.
 - Every page carries `last_event_seq`: open the stream with `after=<last_event_seq>` and nothing between the page and the stream is lost.
+- History never wakes a stopped session. Its worker copies every event and blob to the control plane as it records them (`/state/journal.json` says how far), and a stopped session's events, messages, blobs and stream are served from that copy. A session the platform stopped while idle is found stopped first, never resumed by a read. While the sandbox runs, reads come from its worker, exact to the last event. A stream of a stopped session ends when the session wakes or after 10 minutes; reconnect with `Last-Event-ID`.
 - `rev` is the seq of the last event that changed the message. `view=messages` on the stream sends a message whole each time it changes, with `id: <rev>`: keep the highest rev per message. `Last-Event-ID` resumes it exactly.
 
 A typical chat: load `/messages`, render it, open `/events/stream?view=messages&deltas=true&after=<last_event_seq>`, and render `agent.message_delta` text until the message it belongs to arrives.
@@ -219,7 +222,7 @@ curl -X POST "$PT_API_URL/v1/sessions/$SES/blobs" -H "Authorization: Bearer $PT_
 
 - `{type: "image", blob}` in a message refers to it. Inline base64 (`data`) still works, up to 10 MB an image, and is stored as a blob the same way; `{type: "image", path}` takes a file from the session (read as the agent).
 - The same bytes are one blob, however often they are sent.
-- `GET /v1/sessions/{id}/blobs/{blob}` returns the bytes with their media type, cacheable for good.
+- `GET /v1/sessions/{id}/blobs/{blob}` returns the bytes with their media type, cacheable for good. Every blob and file is served inert (`X-Content-Type-Options: nosniff`, a sandboxing CSP); a type a browser would run (HTML, SVG, script) is an attachment.
 - The model still gets the real image and the whole text: the worker reads the blobs back when it hands content to PI.
 - A blob holds up to 50 MB. One `POST /events` carries up to 25 MB (`413 body_too_large`): send larger content as a blob.
 - Blobs live on the state volume (`/state/blobs`, root only), with the session.

@@ -32,6 +32,13 @@ const DIR = import.meta.dir;
  *  Adding a line here is a decision someone has to write down — which is the
  *  point. Keyed `file:method:path`. */
 const EXEMPT: Record<string, string> = {
+  // ── Managed PI's worker channel (/agent-worker/v1): a session's own worker,
+  // authenticated by that session's worker token, not by a user. The journal
+  // posts after every burst of events and the heartbeat every minute of a run:
+  // the user actions they carry are audited where the user sent them.
+  'agents.ts:POST:/journal': 'machine channel — the session worker copies its event log (worker token)',
+  'agents.ts:PUT:/blobs/:blob': 'machine channel — the session worker copies a blob its events name (worker token)',
+  'agents.ts:POST:/heartbeat': 'machine channel — every minute of a run (worker token)',
   // ── The host↔control-plane machine channel. Authenticated by host key, not by
   // a user, and called continuously: a heartbeat every 5s per host, a command
   // poll in a tight loop. One audit row each would be millions of rows a day and

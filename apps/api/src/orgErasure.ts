@@ -382,6 +382,15 @@ export const GLOBAL_KINDS: Kind[] = [
   { kind: 'org_profile', count: (o) => sql`(SELECT count(*) FROM bauth_organization
       WHERE id = ${o} AND (logo IS NOT NULL OR ${tenantMetadataSql(sql`metadata`)}))` },
   { kind: 'templates', count: byOrg('templates') },
+  // Managed PI: a session's journaled history and blob index go through its
+  // session (neither has an org_id), then the sessions, versions and agents.
+  { kind: 'agent_session_events', count: (o) => sql`(SELECT count(*) FROM agent_session_events
+      WHERE session_id IN (SELECT id FROM agent_sessions WHERE org_id = ${o}))` },
+  { kind: 'agent_session_blobs', count: (o) => sql`(SELECT count(*) FROM agent_session_blobs
+      WHERE session_id IN (SELECT id FROM agent_sessions WHERE org_id = ${o}))` },
+  { kind: 'agent_sessions', count: byOrg('agent_sessions') },
+  { kind: 'agent_versions', count: byOrg('agent_versions') },
+  { kind: 'agents', count: byOrg('agents') },
 ];
 
 async function countKinds(handle: { execute: (q: SQL) => Promise<any> }, kinds: Kind[], orgId: string): Promise<Record<string, number>> {
@@ -983,6 +992,24 @@ async function eraseGlobal(ctx: Ctx): Promise<void> {
   // A sealed profile's tombstone keeps its browsers sealed; once they are gone it guards nothing.
   const [b] = await db.execute(sql`SELECT count(*)::int AS n FROM browsers WHERE org_id = ${ctx.orgId}`);
   if (!Number(b?.n) && !profiles.length) await deleteRows(g, ctx, 'sealed_profile_tombstones');
+
+  // Managed PI: the blob objects under agent-blobs/<org>/ first, then the rows
+  // (events and blob index through their sessions; versions cascade with agents
+  // but are counted on their own). The sessions' sandboxes and volumes are the
+  // org's ordinary ones, erased with the rest of its sandboxes and volumes.
+  const own = ctx.store?.own ?? null;
+  if (own && safeIdForPrefix(ctx.orgId)) {
+    const prefix = joinPrefix(own.prefix, `agent-blobs/${ctx.orgId}/`);
+    if (!await deletePrefix(ctx, 'agent_blob_objects', own.bucket, prefix)) return;   // more next pass
+  }
+  for (const t of ['agent_session_events', 'agent_session_blobs']) {
+    const r = await g.execute(sql`DELETE FROM ${sql.raw(t)} WHERE ctid IN (
+      SELECT ctid FROM ${sql.raw(t)} WHERE session_id IN (SELECT id FROM agent_sessions WHERE org_id = ${ctx.orgId}) LIMIT ${ROW_BATCH})
+      RETURNING 1`) as any[];
+    bump(ctx.erased, t, r.length);
+    if (r.length >= ROW_BATCH) return;   // more next pass
+  }
+  for (const t of ['agent_sessions', 'agent_versions', 'agents']) await deleteRows(g, ctx, t);
 
   await deleteRows(g, ctx, 'bauth_invitation', 'organization_id', 'invitations');
   // Sessions first: they are found through the members.

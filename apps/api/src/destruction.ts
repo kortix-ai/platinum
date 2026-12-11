@@ -205,6 +205,20 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  // Managed PI (agents/): a session's own sandboxes. The volumes (state and
+  // workspace) are the session; its sandbox holds nothing they do not.
+  'agents-sandbox-delete': {
+    file: 'agents/provisioner.ts', sites: 1, safety: 'user-requested',
+    why: 'PlatinumProvisioner.deleteSandbox, through DELETE /v1/sandboxes/:id in-process as the session\'s caller: '
+       + 'DELETE /v1/sessions/:id (the owner deletes the session), or a sandbox replaced on the same volumes '
+       + '(gone, broken, would not start, or out of date while stopped: ensureWorker), or a sandbox a failed create '
+       + 'just made. The session\'s state and workspace live on its volumes, so no replaced sandbox holds data.',
+  },
+  'agents-session-delete': {
+    file: 'agents/service.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/sessions/:id: the owner deletes the session row (deleted_at), then its sandbox, volumes and '
+       + 'journaled history.',
+  },
   'api-runner-finish': {
     file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
     why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '

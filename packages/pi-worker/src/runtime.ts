@@ -156,10 +156,14 @@ export class WorkerRuntime {
     }
     writeFileSync(bootFile, JSON.stringify(now));
 
+    // The workspace is not trusted: PI runs as root, and the agent (or a repo
+    // it clones) writes the workspace. A trusted project would load
+    // <cwd>/.pi/extensions, .pi/SYSTEM.md and .agents/skills from it, as root.
+    // Only what the agent version names is loaded.
     const settingsManager = SettingsManager.inMemory({
       packages: this.agent.extensions,
       retry: { enabled: true, maxRetries: 3 },
-    } as any);
+    } as any, { projectTrusted: false });
     if (this.agent.extensions.length) {
       // Installs once into the state volume; a later boot finds them there.
       const pm = new DefaultPackageManager({ cwd: this.cwd, agentDir, settingsManager });

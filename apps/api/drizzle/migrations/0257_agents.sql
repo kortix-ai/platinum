@@ -29,6 +29,7 @@ CREATE TABLE "agent_sessions" (
 	"error" text,
 	"sandbox_id" text,
 	"image_key" text,
+	"wake_lease_until" timestamp with time zone,
 	"state_volume_id" text,
 	"workspace_volume_id" text,
 	"journal_seq" integer DEFAULT 0 NOT NULL,

@@ -8,7 +8,24 @@
 
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { posix } from 'node:path';
 import { floatingImageRefusal } from '../imageTag';
+
+/**
+ * Paths a session's working directory and mounts may not be at, under or
+ * above: the system, the worker, its state. A path is taken only as written
+ * in normal form (no `.`, `..` or doubled `/`).
+ */
+export const RESERVED_SESSION_PATHS = ['/bin', '/boot', '/dev', '/etc', '/home/agent/.pi', '/lib', '/lib64', '/opt', '/proc', '/root', '/run', '/sbin', '/state', '/sys', '/tmp', '/usr', '/var'];
+const under = (p: string, root: string) => p === root || p.startsWith(`${root}/`);
+
+/** Why an absolute session path is refused (system, worker, state), or null when it is fine. */
+export function sessionPathRefusal(p: string): string | null {
+  if (!p.startsWith('/') || p === '/') return 'an absolute path other than /';
+  if (posix.normalize(p) !== p || p.endsWith('/')) return 'in normal form (no ., .. or doubled /, no trailing /)';
+  const hit = RESERVED_SESSION_PATHS.find((r) => under(p, r) || under(r, p));
+  return hit ? `not at, under or above ${hit}` : null;
+}
 
 export const BUILTIN_TOOLS = ['bash', 'read', 'write', 'edit', 'ls', 'grep', 'glob', 'web_fetch'] as const;
 const permissionPolicy = z.enum(['always_allow', 'always_ask']);
@@ -91,7 +108,10 @@ export const definitionZ = z.object({
     ram_mb: z.number().int().min(1024).max(32768).optional(),
     disk_gb: z.number().int().min(5).max(100).optional(),
     // The tools' working directory, owned by the unprivileged user they run as.
-    cwd: z.string().regex(/^\/[^\0'"\\$`]*$/).max(512).refine((p) => !p.split('/').includes('..') && !p.startsWith('/state'), 'not under /state, and no .. segments').default('/workspace'),
+    cwd: z.string().regex(/^\/[^\0'"\\$`]*$/).max(512).superRefine((p, ctx) => {
+      const bad = sessionPathRefusal(p);
+      if (bad) ctx.addIssue({ code: 'custom', message: `cwd must be ${bad}` });
+    }).default('/workspace'),
   }).strict().prefault({}),
   metadata: z.record(z.string().max(64), z.string().max(512)).refine((m) => Object.keys(m).length <= 16, 'at most 16 metadata keys').default({}),
 }).strict();

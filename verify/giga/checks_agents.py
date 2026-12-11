@@ -18,7 +18,7 @@ import uuid
 
 from core import Fail, Skip, check
 
-FLAGS = ("flags.agents_enabled", "agents.test_model_enabled")
+TEST_MODEL_FLAG = "agents.test_model_enabled"
 FLAG_OPEN_S = 90          # the config refresh is ~20 s on every control-plane instance
 FIRST_TURN_S = 900        # the first session on a target builds the worker image
 
@@ -38,28 +38,47 @@ def _set(ctx, key, flag, value):
     return b.get("old")
 
 
+def _grant(ctx, key, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {code}: {str(b)[:160]}")
+    return (b.get("old") or {}) if isinstance(b.get("old"), dict) else {}
+
+
 @contextlib.contextmanager
 def agents_on(ctx):
-    """Agents and the test model on for the check, and back to how they were after. Serial: global flags."""
+    """Agents on for this check's org only (a per-org grant, not the global flag), and the test
+    model on; both back to how they were after. Serial: the test model switch is global."""
     key = _operator_key(ctx)
-    olds = {}
+    org = None
+    old_grant = None
+    old_test_model = None
     if key:
-        for flag in FLAGS:
-            old = _set(ctx, key, flag, True)
-            if old is not True:
-                olds[flag] = bool(old) if isinstance(old, bool) else False
+        code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+        org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
+        if not org:
+            raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+        old_grant = _grant(ctx, key, org, {"set": {"agents": True}}).get("agents")
+        old = _set(ctx, key, TEST_MODEL_FLAG, True)
+        old_test_model = bool(old) if isinstance(old, bool) else False
     elif ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
         raise Skip("agents are off on this target and it gives no operator credential (meta.admin_key_file)")
     try:
         end = time.monotonic() + FLAG_OPEN_S
         while ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
             if time.monotonic() > end:
-                raise Fail(f"flags.agents_enabled is on but /v1/agents still answers 404 after {FLAG_OPEN_S} s")
+                raise Fail(f"this org's agents grant is on but /v1/agents still answers 404 after {FLAG_OPEN_S} s")
             time.sleep(2)
         yield
     finally:
-        for flag, old in olds.items():
-            _set(ctx, key, flag, old)
+        if key and org:
+            if old_test_model is not True:
+                _set(ctx, key, TEST_MODEL_FLAG, old_test_model)
+            if isinstance(old_grant, bool):
+                _grant(ctx, key, org, {"set": {"agents": old_grant}})
+            else:
+                _grant(ctx, key, org, {"unset": ["agents"]})
 
 
 def _stream_until(ctx, sid, after, want, timeout):

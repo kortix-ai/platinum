@@ -164,7 +164,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -2381,7 +2381,8 @@ app.route('/v1/sessions', sessionsRoute);
 // What a session's worker calls (agents/service.ts), authenticated by the
 // session's own worker token, not a user credential, so it sits outside /v1/*.
 // The flag gate runs first; the route checks the token and the org's switch.
-app.use('/agent-worker/*', (c: any, next: any) => cfgBool(K.AGENTS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// The worker channel exists while Managed PI is on for anyone; each request is then held to its session's org (agentsEnabled).
+app.use('/agent-worker/*', (c: any, next: any) => agentsOnAnywhere() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/agent-worker/*', jsonBodyCap(() => 40 * 1024 * 1024));
 app.route('/agent-worker/v1', agentWorkerRoute);
 // Platinum Browsers: 404 before any handler when off for the caller (browsersGate).

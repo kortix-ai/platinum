@@ -235,6 +235,16 @@ describe('Platinum Agents, end to end', () => {
     expect((await call('GET', `/v1/sessions/${sessionId}`)).body.worker_status).toBe('ready');
   }, 60_000);
 
+  dbTest('two requests that wake a stopped session at once bring up one sandbox, not two', async () => {
+    expect((await call('POST', `/v1/sessions/${sessionId}/stop`)).status).toBe(200);
+    const before = (await call('GET', `/v1/sessions/${sessionId}/logs?tail=500`)).body.lifecycle.length;
+    const [a, b] = await Promise.all([say(sessionId, 'one'), say(sessionId, 'two')]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    const after = (await call('GET', `/v1/sessions/${sessionId}/logs?tail=500`)).body.lifecycle.slice(before);
+    const ups = after.filter((e: any) => e.op === 'sandbox_built' || e.op === 'woke');
+    expect(ups).toHaveLength(1);
+  }, 60_000);
+
   dbTest('the worker API answers only its own session token', async () => {
     const [row] = await pg`SELECT worker_token_enc FROM agent_sessions WHERE id = ${sessionId}`;
     const token = decrypt(row.worker_token_enc);
@@ -437,7 +447,10 @@ describe('Platinum Agents, end to end', () => {
     expect(Buffer.from(await img.arrayBuffer())).toEqual(PNG);
     await stillStopped();
 
-    // The stream of a stopped session: from the journal, not the sandbox.
+    // Served from the journal's copy, a stored blob carries the guard too.
+    expect(img.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(img.headers.get('content-security-policy')).toContain('sandbox');
+        // The stream of a stopped session: from the journal, not the sandbox.
     for (const view of ['', '&view=messages']) {
       const ac = new AbortController();
       const res = await fetch(`${base}/v1/sessions/${ses}/events/stream?after=0${view}`, { signal: ac.signal });
@@ -448,6 +461,27 @@ describe('Platinum Agents, end to end', () => {
       ac.abort();
       expect(buf).toContain('echo: kept');
     }
+    await stillStopped();
+
+    // A blob of a type a browser would run is never served as itself: an
+    // inert attachment, wherever it is read from.
+    const html = await (await fetch(`${base}/v1/sessions/${ses}/blobs`, { method: 'POST', headers: { 'content-type': 'text/html' }, body: '<script>alert(1)</script>' })).json() as any;
+    const served = await fetch(`${base}/v1/sessions/${ses}/blobs/${html.blob}`);
+    expect(served.headers.get('content-disposition')).toBe('attachment');
+    expect(served.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(served.headers.get('content-security-policy')).toContain('sandbox');
+
+    // Stopped by the platform behind the control plane's back (auto-stop): a
+    // read finds it stopped, records it, and still does not wake it.
+    await say(ses, 'again');
+    await streamUntil(ses, last, idleWith('end_turn'));
+    expect((await pg`SELECT status FROM agent_sessions WHERE id = ${ses}`)[0].status).toBe('ready');
+    local.crashWorker(ses);
+    expect((await call('GET', `/v1/sessions/${ses}/messages`)).status).toBe(200);
+    expect((await pg`SELECT status FROM agent_sessions WHERE id = ${ses}`)[0].status).toBe('stopped');
+    expect((await call('GET', `/v1/sessions/${ses}`)).body.worker_status).toBe('stopped');
+    const logs = (await call('GET', `/v1/sessions/${ses}/logs`)).body.lifecycle as any[];
+    expect(logs.at(-1)).toMatchObject({ op: 'stopped', by: 'platform' });
     await stillStopped();
 
     expect((await call('DELETE', `/v1/sessions/${ses}`)).status).toBe(204);
@@ -505,6 +539,16 @@ describe('Platinum Agents, end to end', () => {
     }
     const two = await call('POST', '/v1/sessions', { agent: agentId, mounts: [{ volume: 'v', path: '/mnt/a' }, { volume: 'w', path: '/mnt/a/b' }] });
     expect(two.status).toBe(400);
+    for (const path of ['/./state', '//state', '/mnt/a/', '/opt/pi-worker']) {
+      const r = await call('POST', '/v1/sessions', { agent: agentId, mounts: [{ volume: 'v', path }] });
+      expect(`${path} ${r.status}`).toBe(`${path} 400`);
+    }
+    const own = await call('POST', '/v1/sessions', { agent: agentId, mounts: [{ volume: `agent-state-${sessionId.toLowerCase()}`, path: '/mnt/x' }] });
+    expect(own.body.code).toBe('session_volume');
+    for (const cwd of ['/', '/usr/local/sbin', '/opt/pi-worker', '/etc', '/./workspace']) {
+      const r = await call('POST', '/v1/agents', { name: 'x', model: { provider: 'platinum-test', id: 'scripted' }, sandbox: { cwd } });
+      expect(`${cwd} ${r.status}`).toBe(`${cwd} 400`);
+    }
     const { createSession } = await import('./service');
     const scoped: any = { orgId, apiKeyId: 'key_x', role: 'org', scopes: ['agents:write'] };
     await expect(createSession(scoped, { agent: agentId, mounts: [{ volume: 'v', path: '/mnt/a' }] })).rejects.toMatchObject({ status: 403, code: 'insufficient_scope' });
@@ -535,11 +579,19 @@ describe('Platinum Agents, end to end', () => {
     expect(refused.body.code).toBe('owner_admin_only');
   });
 
-  dbTest('with the flag off, every route is gone', async () => {
+  dbTest('with the flag off, every route is gone, unless the org has a grant; a grant of false turns one org off', async () => {
     __setConfigValueForTest('flags.agents_enabled', false);
     try {
       expect((await call('GET', '/v1/agents')).status).toBe(404);
       expect((await call('POST', '/v1/sessions', { agent: agentId })).status).toBe(404);
-    } finally { __setConfigValueForTest('flags.agents_enabled', true); }
+      __setConfigValueForTest('limits.org_overrides', { [orgId]: { agents: true } });
+      expect((await call('GET', '/v1/agents')).status).toBe(200);
+      __setConfigValueForTest('flags.agents_enabled', true);
+      __setConfigValueForTest('limits.org_overrides', { [orgId]: { agents: false } });
+      expect((await call('GET', '/v1/agents')).status).toBe(404);
+    } finally {
+      __setConfigValueForTest('limits.org_overrides', undefined);
+      __setConfigValueForTest('flags.agents_enabled', true);
+    }
   });
 });

@@ -14,7 +14,7 @@ import { orgScope } from '../api/_helpers';
 import { canManageSecrets } from '../api/secrets';
 import { scopeAllows } from '../scopes';
 import { deleteHistory } from './history';
-import { applyUpdate, configHash, definitionZ, toWorkerAgent, type AgentDefinition, type updateZ } from './config';
+import { applyUpdate, configHash, definitionZ, sessionPathRefusal, toWorkerAgent, type AgentDefinition, type updateZ } from './config';
 import { LocalProvisioner, PlatinumProvisioner, ProvisionError, type CreateWorkerInput, type Provisioner, type SandboxSpec, type SessionRef, type WorkerEndpoint } from './provisioner';
 import { agents, agentSessions, agentVersions } from './schema';
 import type { z } from 'zod';
@@ -205,17 +205,15 @@ export function sessionView(s: SessionRow, live?: { status: string; pending_even
 const newToken = () => `ptw_${randomBytes(32).toString('base64url')}`;
 export const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
 
-/** Where a session may mount a volume: not over the system, the worker, its state or its own workspace. */
-const RESERVED_MOUNT_ROOTS = ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/opt/pi-worker', '/proc', '/run', '/sbin', '/state', '/sys', '/tmp', '/usr', '/var'];
 const under = (p: string, root: string) => p === root || p.startsWith(`${root}/`);
 
+/** Where a session may mount a volume: not over the system, the worker, its state or its own workspace. */
 export function checkMountPaths(mounts: { path: string }[], cwd: string) {
   const seen: string[] = [];
   for (const m of mounts) {
-    const p = m.path.replace(/\/+$/, '');
-    if (!p.startsWith('/') || p === '' || p.split('/').includes('..')) throw new AgentsError(400, 'invalid_request', `mount path ${m.path}: an absolute path without ..`);
-    const hit = RESERVED_MOUNT_ROOTS.find((r) => under(p, r) || under(r, p));
-    if (hit) throw new AgentsError(400, 'invalid_request', `mount path ${m.path} overlaps ${hit}, which the session needs`);
+    const p = m.path;
+    const bad = sessionPathRefusal(p);
+    if (bad) throw new AgentsError(400, 'invalid_request', `mount path ${m.path} must be ${bad}`);
     if (under(p, cwd) || under(cwd, p)) throw new AgentsError(400, 'invalid_request', `mount path ${m.path} overlaps the working directory ${cwd} (the session's own files)`);
     const clash = seen.find((q) => under(p, q) || under(q, p));
     if (clash) throw new AgentsError(400, 'invalid_request', `mount paths ${clash} and ${m.path} overlap`);
@@ -344,6 +342,7 @@ async function readySession(auth: AuthCtx, id: string, waitMs = 120_000): Promis
     const s = await getSession(auth, id);
     if (s.status === 'ready' || s.status === 'stopped') return s;
     if (s.status === 'failed') throw new AgentsError(409, 'session_failed', `the session failed to start: ${s.error ?? 'unknown error'}`);
+    if (s.status === 'deleting') throw new AgentsError(409, 'session_deleting', 'the session is being deleted');
     if (Date.now() > deadline) throw new AgentsError(409, 'session_provisioning', 'the session is still starting; retry shortly', { retry_after: 5 });
     await Bun.sleep(500);
   }
@@ -357,7 +356,34 @@ function tokenOf(s: SessionRow) { return decrypt(s.workerTokenEnc); }
  * that both build a sandbox (on one control plane or two) keep the one whose
  * conditional write lands first; the other is deleted.
  */
+/** How long a wake may hold its lease: past an image build and a sandbox start. */
+const WAKE_LEASE_MS = 20 * 60_000;
+
 async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
+  // One wake at a time: two would each build a sandbox on the same volumes.
+  for (;;) {
+    const [took] = await db.update(agentSessions).set({ wakeLeaseUntil: new Date(Date.now() + WAKE_LEASE_MS) })
+      .where(and(eq(agentSessions.id, s.id), isNull(agentSessions.deletedAt),
+        sql`(${agentSessions.wakeLeaseUntil} IS NULL OR ${agentSessions.wakeLeaseUntil} < now())`))
+      .returning();
+    if (took) break;
+    // Another wake has it: use what it brings up.
+    await Bun.sleep(1000);
+    const cur = await getSession(auth, s.id);
+    if (cur.status === 'ready' && cur.workerUrl && !cur.wakeLeaseUntil) {
+      return { url: cur.workerUrl, previewToken: cur.workerPreviewTokenEnc ? decrypt(cur.workerPreviewTokenEnc) : undefined };
+    }
+    s = cur;
+  }
+  try {
+    const [fresh] = await db.select().from(agentSessions).where(eq(agentSessions.id, s.id)).limit(1);
+    return await wakeHeld(auth, fresh ?? s);
+  } finally {
+    await db.update(agentSessions).set({ wakeLeaseUntil: null }).where(eq(agentSessions.id, s.id)).catch(() => {});
+  }
+}
+
+async function wakeHeld(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
   const p = provisioner();
   const input = await workerInput(s, tokenOf(s));
   const t0 = Date.now();
@@ -374,7 +400,7 @@ async function wake(auth: AuthCtx, s: SessionRow): Promise<WorkerEndpoint> {
   }).where(and(eq(agentSessions.id, s.id), s.sandboxId ? eq(agentSessions.sandboxId, s.sandboxId) : isNull(agentSessions.sandboxId),
     isNull(agentSessions.deletedAt))).returning();
   if (won) return up.endpoint;
-  // Another wake replaced it first, or the session was deleted meanwhile.
+  // The session was deleted meanwhile (or changed under the lease's guard).
   if (up.sandboxId !== s.sandboxId) await p.destroy(auth, { ...sessionRef(s), sandboxId: up.sandboxId, stateVolumeId: null, workspaceVolumeId: null }).catch(() => {});
   const cur = await getSession(auth, s.id);
   if (!cur.workerUrl) throw new AgentsError(409, 'session_busy', 'the session is being changed; retry shortly', { retry_after: 2 });
@@ -430,12 +456,31 @@ function notFromWorker(res: Response): boolean {
 }
 
 /**
- * A read from the session's worker when it is up, and only then: never wakes
- * it. Null when the sandbox is stopped or does not answer; the caller then
- * reads the journaled copy (history.ts).
+ * Whether the session's sandbox is up right now. Its row says `ready` until
+ * someone stops it, but the platform also stops an idle sandbox by itself
+ * (auto_stop_minutes), and a request to its preview URL would resume it. So
+ * a read that must not wake it asks the platform first, which never wakes it;
+ * a sandbox found stopped is recorded as such.
  */
-export async function workerRead(s: SessionRow, path: string): Promise<Response | null> {
-  if (s.status !== 'ready' || !s.workerUrl) return null;
+export async function sandboxUp(auth: AuthCtx, s: SessionRow): Promise<boolean> {
+  if (s.status !== 'ready' || !s.workerUrl) return false;
+  const running = await provisioner().isRunning(auth, sessionRef(s)).catch(() => false);
+  if (!running) {
+    const [moved] = await db.update(agentSessions).set({ status: 'stopped', updatedAt: new Date() })
+      .where(and(eq(agentSessions.id, s.id), eq(agentSessions.status, 'ready'), s.sandboxId ? eq(agentSessions.sandboxId, s.sandboxId) : isNull(agentSessions.sandboxId)))
+      .returning({ id: agentSessions.id });
+    if (moved) await note(s.id, 'stopped', { sandbox_id: s.sandboxId, by: 'platform' });
+  }
+  return running;
+}
+
+/**
+ * A read from the session's worker when its sandbox is up, and only then:
+ * never wakes it. Null when the sandbox is stopped or does not answer; the
+ * caller then reads the journaled copy (history.ts).
+ */
+export async function workerRead(auth: AuthCtx, s: SessionRow, path: string): Promise<Response | null> {
+  if (!(await sandboxUp(auth, s))) return null;
   try {
     const res = await fetch(`${s.workerUrl}${path}`, {
       headers: { authorization: `Bearer ${tokenOf(s)}`, ...(s.workerPreviewTokenEnc ? { 'x-pt-token': decrypt(s.workerPreviewTokenEnc) } : {}) },
@@ -446,8 +491,14 @@ export async function workerRead(s: SessionRow, path: string): Promise<Response 
   } catch { return null; }
 }
 
+/** A session's lifecycle status as the control plane last recorded it. */
+export async function sessionStatus(id: string): Promise<string | null> {
+  const [r] = await db.select({ status: agentSessions.status }).from(agentSessions).where(eq(agentSessions.id, id)).limit(1);
+  return r?.status ?? null;
+}
+
 export async function liveState(auth: AuthCtx, s: SessionRow) {
-  if (s.status !== 'ready' || !s.workerUrl) return null;
+  if (!(await sandboxUp(auth, s))) return null;
   try {
     const res = await fetch(`${s.workerUrl}/v1/state`, {
       headers: { authorization: `Bearer ${tokenOf(s)}`, ...(s.workerPreviewTokenEnc ? { 'x-pt-token': decrypt(s.workerPreviewTokenEnc) } : {}) },
@@ -550,7 +601,7 @@ export async function restartSession(auth: AuthCtx, id: string, opts: { agent_ve
 export async function sessionLogs(auth: AuthCtx, id: string, tail: number) {
   const s = await getSession(auth, id);
   let worker: { source: 'worker' | 'sandbox' | 'none'; lines: unknown[] } = { source: 'none', lines: [] };
-  if (s.status === 'ready' && s.workerUrl) {
+  if (await sandboxUp(auth, s)) {
     try {
       const res = await fetch(`${s.workerUrl}/v1/logs?tail=${tail}`, {
         headers: { authorization: `Bearer ${tokenOf(s)}`, ...(s.workerPreviewTokenEnc ? { 'x-pt-token': decrypt(s.workerPreviewTokenEnc) } : {}) },
@@ -590,13 +641,27 @@ export async function followLatest(auth: AuthCtx, id: string) {
   }
 }
 
+/**
+ * Deletes a session: its sandbox, its volumes and its journaled history, then
+ * the row. The row goes last, so a teardown that fails (a volume still busy, a
+ * platform error) leaves the session listed as `deleting` with the error, and
+ * a repeated DELETE retries it; nothing it held is left without a row.
+ */
 export async function deleteSession(auth: AuthCtx, id: string) {
   const s = await getSession(auth, id);
+  await db.update(agentSessions).set({ status: 'deleting', updatedAt: new Date() }).where(eq(agentSessions.id, id));
+  try {
+    await provisioner().destroy(auth, sessionRef(s));
+  } catch (e: any) {
+    await db.update(agentSessions).set({ error: `delete: ${errText(e)}`.slice(0, 2000), updatedAt: new Date() }).where(eq(agentSessions.id, id));
+    await note(id, 'delete_failed', { error: errText(e), code: e?.code });
+    if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, `the session is not deleted yet: ${e.message}; retry the delete`);
+    throw e;
+  }
+  await deleteHistory(id);
+  // DESTROY(agents-session-delete)
   await db.update(agentSessions).set({ status: 'deleted', deletedAt: new Date(), updatedAt: new Date() }).where(eq(agentSessions.id, id));
   await note(id, 'deleted', { sandbox_id: s.sandboxId, kept_mounts: (s.mounts ?? []).map((m) => m.volume) });
-  await deleteHistory(id);
-  try { await provisioner().destroy(auth, sessionRef(s)); }
-  catch (e) { if (e instanceof ProvisionError) throw new AgentsError(e.status, e.code, `the session is deleted, but ${e.message}`); throw e; }
 }
 
 // ── the worker's side (/agent-worker/v1) ───────────────────────────────────

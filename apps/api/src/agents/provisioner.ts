@@ -102,6 +102,8 @@ export interface Provisioner {
   ensureWorker(auth: AuthCtx, s: SessionRef, input: CreateWorkerInput): Promise<WorkerUp>;
   /** Stops the session's sandbox; the volumes stay. */
   stopWorker(auth: AuthCtx, s: SessionRef): Promise<void>;
+  /** Whether the session's sandbox is running now. Never wakes it: a stopped sandbox answers false. */
+  isRunning(auth: AuthCtx, s: SessionRef): Promise<boolean>;
   /** The sandbox's own log (the worker's stdout), for when the worker cannot answer. Never wakes it. */
   sandboxLog(auth: AuthCtx, s: SessionRef, tail: number): Promise<string[] | null>;
   /** Deletes the session's sandbox and both volumes. Missing parts are fine. */
@@ -218,6 +220,17 @@ export async function waitForHealth(endpoint: WorkerEndpoint, timeoutMs = WORKER
 
 /** Refusals that are the caller's own (spend, scope, rate): never worked around. */
 const CALLERS_REFUSAL = [402, 403, 429];
+/**
+ * A session's own volumes are its alone: its transcript (agent-state-*) and its
+ * workspace (agent-workspace-*) are never mounted into another session, where
+ * that session's agent could read or change them.
+ */
+function refuseSessionVolume(ref: string, name: string) {
+  if (/^agent-(state|workspace)-/.test(name)) {
+    throw new ProvisionError(`${ref} is a session's own volume and cannot be mounted into another session`, 400, 'session_volume');
+  }
+}
+
 /** The platform's answers for a sandbox that is gone or will never run again. */
 const DEAD_STATES = ['error', 'failed', 'deleted', 'deleting', 'destroyed'];
 /** A create that names a volume an old sandbox is still letting go of. */
@@ -238,6 +251,7 @@ export class PlatinumProvisioner implements Provisioner {
     const r = await this.api.volumes(auth, 'GET', `/${encodeURIComponent(ref)}`);
     if (r.status === 404) throw new ProvisionError(`no volume ${ref} in this organization`, 404, 'volume_not_found');
     if (r.status !== 200 || !r.body?.id) fail(`read volume ${ref}`, r);
+    refuseSessionVolume(ref, String(r.body.name ?? ''));
     return r.body.id as string;
   }
 
@@ -384,8 +398,15 @@ export class PlatinumProvisioner implements Provisioner {
   }
 
   private async deleteSandbox(auth: AuthCtx, id: string) {
+    // DESTROY(agents-sandbox-delete)
     const r = await this.api.sandboxes(auth, 'DELETE', `/${id}`);
     if (r.status >= 400 && r.status !== 404) fail(`delete sandbox ${id}`, r);
+  }
+
+  async isRunning(auth: AuthCtx, s: SessionRef): Promise<boolean> {
+    if (!s.sandboxId) return false;
+    const r = await this.api.sandboxes(auth, 'GET', `/${s.sandboxId}`);
+    return r.status === 200 && r.body?.state === 'running';
   }
 
   async sandboxLog(auth: AuthCtx, s: SessionRef, tail: number): Promise<string[] | null> {
@@ -445,6 +466,7 @@ export class LocalProvisioner implements Provisioner {
 
   async checkVolume(_auth: AuthCtx, ref: string): Promise<string> {
     if (!/^[\w.-]{1,128}$/.test(ref)) throw new ProvisionError(`no volume ${ref}`, 404, 'volume_not_found');
+    refuseSessionVolume(ref, ref);
     mkdirSync(this.volumeDir(ref), { recursive: true });
     return ref;
   }
@@ -493,6 +515,8 @@ export class LocalProvisioner implements Provisioner {
   }
 
   async sandboxLog(): Promise<string[] | null> { return null; }
+
+  async isRunning(_auth: AuthCtx, s: SessionRef): Promise<boolean> { return this.procs.has(s.id); }
 
   async stopWorker(_auth: AuthCtx, s: SessionRef) {
     const p = this.procs.get(s.id);

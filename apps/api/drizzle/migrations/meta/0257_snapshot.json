@@ -1,5 +1,5 @@
 {
-  "id": "274c625f-b659-423d-84ca-094916e5491b",
+  "id": "49901091-7a51-4b0f-a865-ab6f9aad4630",
   "prevId": "4171de85-1fa9-46a3-8b11-39bbf5d9a1ca",
   "version": "7",
   "dialect": "postgresql",
@@ -556,6 +556,12 @@
         "image_key": {
           "name": "image_key",
           "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wake_lease_until": {
+          "name": "wake_lease_until",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },

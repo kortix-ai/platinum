@@ -71,6 +71,9 @@ export const agentSessions = pgTable('agent_sessions', {
   // it is lost or its image is out of date (image_key, sessionImageKey).
   sandboxId: text('sandbox_id'),
   imageKey: text('image_key'),
+  // One wake at a time builds or starts the session's sandbox: the one that
+  // takes this lease. Others wait for it and use what it brought up.
+  wakeLeaseUntil: timestamp('wake_lease_until', { withTimezone: true }),
   stateVolumeId: text('state_volume_id'),
   workspaceVolumeId: text('workspace_volume_id'),
   // Volumes of the organization the session mounts besides its own, fixed at

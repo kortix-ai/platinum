@@ -65,6 +65,12 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // API key. Global beside the api_keys the exchange mints, through dbGlobal
   // (oidc/service.ts).
   'oidc_trusts',
+  // Managed PI (agents/schema.ts): agent definitions and their versions, the
+  // sessions, and each session's journaled history and blob index. Global:
+  // agent_sessions and agent_versions reference agents, and a session is read
+  // by its org from any region. The sandboxes and volumes they name are
+  // ordinary regional rows, referenced by id.
+  'agents', 'agent_versions', 'agent_sessions', 'agent_session_events', 'agent_session_blobs',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',

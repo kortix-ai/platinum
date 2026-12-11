@@ -14,6 +14,7 @@
 import { Hono } from 'hono';
 import { z, ZodError } from 'zod';
 import { audit } from '../audit';
+import { guardObjectHeaders } from './volumeS3';
 import { touchActivity } from '../sandboxProxy';
 import type { AuthCtx } from '../auth';
 import { agentsEnabled } from '../config';
@@ -22,7 +23,7 @@ import { BlobMismatch, JOURNAL_MAX_EVENTS, ingestJournal, messagesChangedSince, 
 import { ProvisionError } from '../agents/provisioner';
 import {
   agentView, AgentsError, archiveAgent, createAgent, createSession, deleteSession, getAgent, getSession,
-  followLatest, listAgents, sessionLogs, workerRead, listSessions, listVersions, liveState, provisioner, provisionSession, restartSession, sessionForToken,
+  followLatest, listAgents, sandboxUp, sessionStatus, sessionLogs, workerRead, listSessions, listVersions, liveState, provisioner, provisionSession, restartSession, sessionForToken,
   sessionView, stopSession, updateAgent, updateSession, versionView, workerBoot, workerFetch,
   type SessionRow,
 } from '../agents/service';
@@ -43,6 +44,13 @@ const handle = (fn: (c: any) => Promise<Response>) => async (c: any) => {
   if (!agentsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   try { return await fn(c); } catch (e) { return fail(c, e); }
 };
+
+/** A version number from the path or query: a positive integer, else a 400. Absent: undefined. */
+function versionParam(v: string | undefined): number | undefined {
+  if (v === undefined || v === '') return undefined;
+  if (!/^[1-9]\d{0,8}$/.test(v)) throw new AgentsError(400, 'invalid_request', `version must be a positive integer, not ${JSON.stringify(v).slice(0, 40)}`);
+  return Number(v);
+}
 
 async function body(c: any): Promise<unknown> {
   try { return await c.req.json(); } catch { throw new AgentsError(400, 'invalid_request', 'body must be JSON'); }
@@ -65,8 +73,7 @@ export const agentsRoute = new Hono<Env>()
     return c.json(await listAgents(c.get('auth'), { ...listQuery(c), includeArchived: c.req.query('include_archived') === 'true' }));
   }))
   .get('/:id', handle(async (c) => {
-    const v = c.req.query('version');
-    const { agent, version } = await getAgent(c.get('auth'), c.req.param('id'), v ? Number(v) : undefined);
+    const { agent, version } = await getAgent(c.get('auth'), c.req.param('id'), versionParam(c.req.query('version')));
     return c.json(agentView(agent, version));
   }))
   // POST, as the Managed Agents API does: an update may or may not mint a version.
@@ -83,7 +90,7 @@ export const agentsRoute = new Hono<Env>()
   }))
   .get('/:id/versions', handle(async (c) => c.json({ data: await listVersions(c.get('auth'), c.req.param('id')) })))
   .get('/:id/versions/:v', handle(async (c) => {
-    const { version } = await getAgent(c.get('auth'), c.req.param('id'), Number(c.req.param('v')));
+    const { version } = await getAgent(c.get('auth'), c.req.param('id'), versionParam(c.req.param('v'))!);
     return c.json(versionView(version));
   }));
 
@@ -102,6 +109,22 @@ const contentZ = z.array(z.union([
 const EVENTS_BODY_MAX = 25 * 1024 * 1024;
 const BLOB_BODY_MAX = 50 * 1024 * 1024;
 const JOURNAL_BODY_MAX = 8 * 1024 * 1024;
+const FILE_BODY_MAX = 100 * 1024 * 1024;
+
+/**
+ * Refuses a body by its declared size without buffering it. The body is read
+ * to its end and dropped first: the server answers only once a request's body
+ * is in, and a refusal sent before would leave the client waiting.
+ */
+async function declaredSize(c: any, max: number, code: string) {
+  const n = Number(c.req.header('content-length') ?? 0);
+  if (n <= max) return;
+  const reader = (c.req.raw.body as ReadableStream<Uint8Array> | null)?.getReader();
+  if (reader) for (;;) { const { done } = await reader.read(); if (done) break; }
+  throw new AgentsError(413, code, `this request carries at most ${max} bytes; it says ${n}`);
+}
+/** How long one stream of a stopped session stays open before the client reconnects. */
+const JOURNAL_STREAM_MAX_MS = 10 * 60_000;
 
 // Validated here as well as in the worker, so a malformed event never wakes a worker.
 const userEventZ = z.discriminatedUnion('type', [
@@ -146,7 +169,11 @@ function journalStream(s: SessionRow, after: number, messages: boolean, signal: 
       signal.addEventListener('abort', () => { stopped = true; try { ctrl.close(); } catch { /* closed */ } }, { once: true });
       let sent = after;
       let quiet = 0;
+      const until = Date.now() + JOURNAL_STREAM_MAX_MS;
       while (!stopped) {
+        // Woken meanwhile, or open long enough: end it; the client reconnects
+        // with its last id and gets the live stream (or a fresh one of these).
+        if ((await sessionStatus(s.id)) === 'ready' || Date.now() > until) { try { ctrl.close(); } catch { /* closed */ } break; }
         if (messages) {
           for (const m of await messagesChangedSince(s, sent)) {
             write(`id: ${m.rev}\nevent: message\ndata: ${JSON.stringify(m)}\n\n`);
@@ -180,7 +207,14 @@ function filesQuery(c: any): string {
 function relay(res: Response): Response {
   const headers = new Headers();
   for (const h of ['content-type', 'cache-control', 'content-length', 'x-file-modified-at']) { const v = res.headers.get(h); if (v) headers.set(h, v); }
-  if (headers.get('content-type')?.includes('text/event-stream')) headers.set('x-accel-buffering', 'no');
+  const type = headers.get('content-type') ?? '';
+  if (type.includes('text/event-stream')) headers.set('x-accel-buffering', 'no');
+  // Bytes the agent or a client chose (blobs, files): never run in the API's
+  // origin. Not script-capable types are served inert, the rest as attachments.
+  if (!type.includes('json') && !type.includes('text/event-stream')) {
+    const guarded = guardObjectHeaders({ 'content-type': type || 'application/octet-stream' });
+    for (const [k, v] of Object.entries(guarded)) headers.set(k, v);
+  }
   return new Response(res.body, { status: res.status, headers });
 }
 
@@ -242,7 +276,7 @@ export const sessionsRoute = new Hono<Env>()
     return c.json(sessionView(row, await liveState(auth, row)));
   }))
   .post('/:id/events', handle(async (c) => {
-    // Read, then measured: the server holds the request until its body is in anyway.
+    await declaredSize(c, EVENTS_BODY_MAX, 'body_too_large');
     const raw = await c.req.text();
     if (raw.length > EVENTS_BODY_MAX) {
       throw new AgentsError(413, 'body_too_large', `an events request carries at most ${EVENTS_BODY_MAX} bytes; upload large content with POST /v1/sessions/:id/blobs and send its blob id`);
@@ -250,6 +284,7 @@ export const sessionsRoute = new Hono<Env>()
     let json: unknown;
     try { json = JSON.parse(raw); } catch { throw new AgentsError(400, 'invalid_request', 'body must be JSON'); }
     const parsed = eventsBodyZ.parse(json);
+    await audit(c, 'agent_session.events', { resourceType: 'agent_session', resourceId: c.req.param('id'), metadata: { types: parsed.events.map((e) => e.type) } });
     if (parsed.events.some((e) => e.type === 'user.message')) await followLatest(c.get('auth'), c.req.param('id'));
     const res = await workerFetch(c.get('auth'), c.req.param('id'), '/v1/events', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(parsed),
@@ -262,7 +297,7 @@ export const sessionsRoute = new Hono<Env>()
     const s = await getSession(c.get('auth'), c.req.param('id'));
     const q = new URLSearchParams();
     for (const k of ['after', 'before', 'limit', 'order', 'types']) { const v = c.req.query(k); if (v) q.set(k, v); }
-    const live = await workerRead(s, `/v1/events?${q}`);
+    const live = await workerRead(c.get('auth'), s, `/v1/events?${q}`);
     if (live) return relay(live);
     const n = (k: string) => { const v = Number(c.req.query(k)); return Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined; };
     return c.json(await readEvents(s, {
@@ -275,7 +310,7 @@ export const sessionsRoute = new Hono<Env>()
     const s = await getSession(c.get('auth'), c.req.param('id'));
     const q = new URLSearchParams();
     for (const k of ['before', 'limit']) { const v = c.req.query(k); if (v) q.set(k, v); }
-    const live = await workerRead(s, `/v1/messages?${q}`);
+    const live = await workerRead(c.get('auth'), s, `/v1/messages?${q}`);
     if (live) return relay(live);
     const before = Number(c.req.query('before')) || undefined;
     const limit = Math.min(Math.max(Number(c.req.query('limit')) || MESSAGES_PAGE, 1), MESSAGES_PAGE_MAX);
@@ -283,8 +318,10 @@ export const sessionsRoute = new Hono<Env>()
   }))
   // Large content by reference: upload the bytes (the body; its content-type is kept), get {blob, mime_type, size}.
   .post('/:id/blobs', handle(async (c) => {
+    await declaredSize(c, BLOB_BODY_MAX, 'blob_too_large');
     const bytes = await c.req.arrayBuffer();
     if (bytes.byteLength > BLOB_BODY_MAX) throw new AgentsError(413, 'blob_too_large', `a blob holds at most ${BLOB_BODY_MAX} bytes`);
+    await audit(c, 'agent_session.blob_upload', { resourceType: 'agent_session', resourceId: c.req.param('id'), metadata: { bytes: bytes.byteLength } });
     return relay(await workerFetch(c.get('auth'), c.req.param('id'), '/v1/blobs', {
       method: 'POST', body: bytes, headers: { 'content-type': c.req.header('content-type') || 'application/octet-stream' },
     }));
@@ -297,9 +334,11 @@ export const sessionsRoute = new Hono<Env>()
     const s = await getSession(c.get('auth'), c.req.param('id'));
     const stored = await readBlob(s, blob);
     if (stored) {
-      return new Response(stored.bytes as any, { headers: { 'content-type': stored.mime_type, 'content-length': String(stored.bytes.byteLength), 'cache-control': 'private, max-age=31536000, immutable' } });
+      return new Response(stored.bytes as any, {
+        headers: guardObjectHeaders({ 'content-type': stored.mime_type, 'content-length': String(stored.bytes.byteLength), 'cache-control': 'private, max-age=31536000, immutable' }),
+      });
     }
-    const live = await workerRead(s, `/v1/blobs/${encodeURIComponent(blob)}`);
+    const live = await workerRead(c.get('auth'), s, `/v1/blobs/${encodeURIComponent(blob)}`);
     if (live) return relay(live);
     throw new AgentsError(404, 'blob_not_found', 'no such blob in this session');
   }))
@@ -314,7 +353,7 @@ export const sessionsRoute = new Hono<Env>()
     // A stopped session is not woken to be watched: its journaled history is
     // replayed and followed from the database until it wakes.
     const s = await getSession(c.get('auth'), c.req.param('id'));
-    if (s.status !== 'ready') {
+    if (!(await sandboxUp(c.get('auth'), s))) {
       return journalStream(s, Number(after) || 0, c.req.query('view') === 'messages', c.req.raw.signal);
     }
     return relay(await workerFetch(c.get('auth'), c.req.param('id'), `/v1/events/stream?${q}`, { signal: c.req.raw.signal, stream: true }));
@@ -322,8 +361,11 @@ export const sessionsRoute = new Hono<Env>()
   // The session's files: its working directory and its mounts (pi-worker files.ts).
   .get('/:id/files', handle(async (c) => relay(await workerFetch(c.get('auth'), c.req.param('id'), `/v1/files?${filesQuery(c)}`))))
   .put('/:id/files', handle(async (c) => {
+    await declaredSize(c, FILE_BODY_MAX, 'file_too_large');
+    const bytes = await c.req.arrayBuffer();
+    if (bytes.byteLength > FILE_BODY_MAX) throw new AgentsError(413, 'file_too_large', `a file holds at most ${FILE_BODY_MAX} bytes here`);
     const res = await workerFetch(c.get('auth'), c.req.param('id'), `/v1/files?${filesQuery(c)}`, {
-      method: 'PUT', body: await c.req.arrayBuffer(), headers: { 'content-type': 'application/octet-stream' },
+      method: 'PUT', body: bytes, headers: { 'content-type': 'application/octet-stream' },
     });
     if (res.ok) await audit(c, 'agent_session.file_write', { resourceType: 'agent_session', resourceId: c.req.param('id'), metadata: { path: c.req.query('path') ?? '' } });
     return relay(res);
@@ -367,6 +409,7 @@ export const agentWorkerRoute = new Hono<WorkerEnv>()
   // that is busy with no client attached (sandboxProxy.ts touchActivity).
   // The worker's journal: its events (journal.ts), then the blobs they name that we lack.
   .post('/journal', async (c) => {
+    if (Number(c.req.header('content-length') ?? 0) > JOURNAL_BODY_MAX) return c.json({ error: `a journal batch is at most ${JOURNAL_BODY_MAX} bytes`, code: 'body_too_large' }, 413);
     const raw = await c.req.text();
     if (raw.length > JOURNAL_BODY_MAX) return c.json({ error: `a journal batch is at most ${JOURNAL_BODY_MAX} bytes`, code: 'body_too_large' }, 413);
     let body: any;
@@ -379,6 +422,7 @@ export const agentWorkerRoute = new Hono<WorkerEnv>()
   .put('/blobs/:blob', async (c) => {
     const blob = c.req.param('blob');
     if (!/^sha256:[0-9a-f]{64}$/.test(blob)) return c.json({ error: 'a blob id is sha256:<64 hex>', code: 'invalid_request' }, 400);
+    if (Number(c.req.header('content-length') ?? 0) > BLOB_BODY_MAX) return c.json({ error: `a blob holds at most ${BLOB_BODY_MAX} bytes`, code: 'blob_too_large' }, 413);
     const bytes = new Uint8Array(await c.req.arrayBuffer());
     if (bytes.byteLength > BLOB_BODY_MAX) return c.json({ error: `a blob holds at most ${BLOB_BODY_MAX} bytes`, code: 'blob_too_large' }, 413);
     try { await storeJournalBlob(c.get('session'), blob, bytes, c.req.header('content-type') || 'application/octet-stream'); }
