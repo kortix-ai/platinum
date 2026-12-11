@@ -1,12 +1,14 @@
 // Platinum's data processing addendum (DPA) and its public subprocessor list.
 //
 // The DPA is the Kortix DPA (version 2026-09-14): Kortix AI Corp is the contracting party for Platinum too
-// (app/terms). Its Schedule C, the signed register, is built from the same facts as this list in the company repo,
-// kortix-ai/company sales/legal/platinum-dpa (README there: how to publish a new version). Change both together.
+// (app/terms). Its Schedule C register is built from the same facts as this list in the company repo,
+// kortix-ai/company sales/legal/platinum-dpa (README there: how to publish a new version). It is a draft until its
+// open items close. Change both together.
 //
-// A customer signs on Kortix's own Documenso through the template's public direct link: the Compliance row in the
-// dashboard's Organization settings and /subprocessors link to it. Kortix signed the template once, so nobody
-// countersigns, and the product keeps no signing state. While DPA_SIGN_URL is null, both offer LEGAL_EMAIL instead.
+// Once published, a customer will sign on Kortix's own Documenso through the template's public direct link: the
+// Compliance row in the dashboard's Organization settings and /subprocessors will link to it. Kortix will have signed
+// the template once, so nobody countersigns, and the product keeps no signing state. While DPA_SIGN_URL is null, both
+// offer LEGAL_EMAIL instead, to request the DPA.
 //
 // A new subprocessor: add its row with `addedOn` = the day the row is LIVE on platinum.dev (the prod promotion that
 // carries it, not the merge to main), and move SUBPROCESSORS_UPDATED to that day. The page shows "From <addedOn + 30
@@ -18,7 +20,8 @@
 // an existing one in a new country, needs `addedOn`.
 //
 // The residential proxy and captcha providers are never named on the site, in docs or in apps/web (owner,
-// 2026-12-11; the API's own adapters do name them). Their rows say so and name them to a customer on request. A new
+// 2026-12-11; the API's proxy adapter names the proxy provider, and the captcha provider is named nowhere in the repo).
+// Their rows say so and name them to a customer on request. A new
 // vendor behind one of those rows is a new subprocessor all the same: give the row a new `addedOn` and send the
 // notice, though nothing on the page changes name.
 

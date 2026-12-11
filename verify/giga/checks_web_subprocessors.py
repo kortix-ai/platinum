@@ -1,7 +1,8 @@
 """The public subprocessor list (apps/web/app/subprocessors/page.tsx, data in apps/web/lib/legal.ts) and the DPA row in
 Organization settings (apps/web/app/dashboard/OrganizationTab.tsx, group "Compliance").
 
-The list is a legal statement: the Platinum DPA's signed register names the same vendors. The check reads what a
+The list is a legal statement: the Platinum DPA's Schedule C register (a draft until its open items close) is
+built from the same facts. The check reads what a
 visitor gets:
 
 1. GET /subprocessors answers 200 with both groups, at least MIN_ROWS vendor rows, and the DPA sentence: the
@@ -32,8 +33,8 @@ _FOOTER = re.compile(r'<footer class="pt-site-foot".*?</footer>', re.S)
 # rename there fails a web unit test instead of every PR's lane.
 DPA_EMAIL_SENTENCE = "To request our Data Processing Addendum, email"
 DPA_LINK_SENTENCE = "Owners and admins can"
-_DPA = re.compile(r'<p class="lg-dpa">(?:To request our Data Processing Addendum, email <a href="mailto:legal@kortix\.com">'
-                  r'|Owners and admins can <a href="https://prod-documenso-[0-9a-f]+\.apps\.kortix\.com/d/[\w-]+")')
+_DPA = re.compile(r'<p class="lg-dpa">(?:' + re.escape(DPA_EMAIL_SENTENCE) + r' <a href="mailto:legal@kortix\.com">|'
+                  + re.escape(DPA_LINK_SENTENCE) + r' <a href="https://prod-documenso-[0-9a-f]+\.apps\.kortix\.com/d/[\w-]+")')
 
 
 def page_problems(html: str) -> tuple[list[str], int]:

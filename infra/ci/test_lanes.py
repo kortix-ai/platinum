@@ -58,9 +58,11 @@ SUITES = {
             # mastra reads only packages/ (sdk-ts and its own).
             "sdk": {"jobs": ["sdk", "mcp", "cli", "mastra", "ci-gitlab", "ci-buildkite"],
                     "include": ["packages/", "apps/api/openapi.codegen.json", "ptxp/", "skills/", "docs/", "verify/"]},
-            # apps/web imports nothing outside itself; its tests read ptxp/ and docs/.
+            # apps/web imports nothing outside itself; its tests read ptxp/, docs/ and the giga check
+            # web.subprocessors (test/subprocessors.test.ts pins page.tsx to its strings).
             "web": {"jobs": ["web-unit"],
-                    "include": ["apps/web/", "packages/", "ptxp/", "docs/", "scripts/"]},
+                    "include": ["apps/web/", "packages/", "ptxp/", "docs/", "scripts/",
+                                "verify/giga/checks_web_subprocessors.py"]},
             # infra/test reads the deploy workflows, apps/, hosts/, verify/, tests/ and .githooks.
             "infra": {"jobs": ["infra-sh"], "include": ALL,
                       "exclude": INERT + ["clients/", "skills/", "ptxp/"]},
