@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "managed-pi",
+  "pr": 4475,
+  "commit": "839b5d387525b4592664c928f56afe27f5df63e5",
+  "claim": "Managed PI, off by default: versioned PI agents in disposable per-session sandboxes; a stopped session's history reads in 10 ms instead of waiting 3.7 s for a wake.",
+  "metrics": [
+    {
+      "name": "time to read a stopped session's history (37 messages)",
+      "unit": "ms",
+      "before": 3703,
+      "after": 10,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "dev",
+      "source": "bun test src/agents/agents.live.test.ts (this branch's control plane, sandboxes on https://api-dev.platinum.dev). after: GET /v1/sessions/:id/messages on the stopped session, from the journal, sandbox left stopped: '[live] stopped session read: 37 messages, last event 106, in 10ms'. before: a worker-served read must wake the sandbox first; that session's wake in the same run: lifecycle (GET /v1/sessions/:id/logs) 'stopped \u2192 woke 3703ms'"
+    },
+    {
+      "name": "session sandbox RAM with no size in the agent (default)",
+      "unit": "MB",
+      "after": 4096,
+      "n_after": 1,
+      "where": "dev",
+      "source": "bun test src/agents/agents.live.test.ts --timeout 1800000 in apps/api: this branch's control plane on a dev box, PlatinumProvisioner against https://api-dev.platinum.dev with an operator key, a model secret for the inference gateway (PT_AGENTS_LIVE_MODEL=deepseek-v4.1-flash) and a public share for the worker callback: '[live] session sandbox: 2 vCPU, 4096 MB, 10 GB' from GET /v1/sandboxes/:id"
+    },
+    {
+      "name": "worker log errors across the run's three worker boots",
+      "unit": "error lines",
+      "after": 0,
+      "n_after": 264,
+      "where": "dev",
+      "source": "bun test src/agents/agents.live.test.ts --timeout 1800000 in apps/api: this branch's control plane on a dev box, PlatinumProvisioner against https://api-dev.platinum.dev with an operator key, a model secret for the inference gateway (PT_AGENTS_LIVE_MODEL=deepseek-v4.1-flash) and a public share for the worker callback: GET /v1/sessions/:id/logs, '[live] worker boots: v1, v2, v2; 264 lines, 0 errors'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_agents.py::agents.session_roundtrip",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target local-branch --check agents.session_roundtrip; target: this branch's control plane (bun 1.4.2, scratch Postgres) on a dev box, agents provisioned on Platinum Dev, worker callback via a public share. PASS 11.9 s, run 20261211T215713-3d655c; its org grant removed after (GET /v1/agents 404)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/pi-worker/test/worker.test.ts::code planted in the workspace is never loaded: the project is untrusted",
+      "kind": "unit",
+      "command": "cd packages/pi-worker && bun test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without SettingsManager projectTrusted: false, the .pi/extensions file planted in the session's cwd ran: the marker file it writes existed (expected it not to)"
+    },
+    {
+      "id": "packages/pi-worker/test/worker.test.ts::a journal started on an empty log still sends what comes later, and closes at once",
+      "kind": "unit",
+      "command": "cd packages/pi-worker && bun test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the earlier Journal.flush (running cleared in finally before it was assigned) the test never finished: a microtask loop at 100% CPU starved the timers until the runner's timeout killed it"
+    },
+    {
+      "id": "apps/api/src/agents/agents.int.test.ts::history without the sandbox: the journal copies every event and blob; a stopped session is read, paged and streamed without waking",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/agents/agents.int.test.ts (DATABASE_URL: a test Postgres migrated with bun run db:migrate)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with src/api/agents.ts of the previous commit (a3173c5da) the stream opened on a stopped session ended when a message woke it: 'stream ended without the event; saw ' (19 pass, 1 fail); the same failure Dev showed at that commit"
+    },
+    {
+      "id": "apps/api agents, guards and schema suites",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/agents src/schemaDrift.test.ts src/openapi src/scopes.test.ts src/destructivePaths.guard.test.ts src/api/audit-coverage.test.ts src/db/ownership.test.ts src/db/ownership.lint.test.ts src/orgErasure.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "839b5d387525b4592664c928f56afe27f5df63e5",
+      "result": "pass",
+      "detail": "17 of 17 on Dev at 2 vCPU / 4 GB: sandbox and volumes per session; /state refused to the agent user; worker API 403 from inside the box; stopped-session history in 10 ms without a wake; wake 3.7 s; a new-image version rebuilt on the same volumes in 14.2 s; restart 7.6 s; a sandbox deleted at the platform rebuilt in 4.2 s; a real model used bash in the box; own image, files, read-only mount, blobs, streams, logs with 0 errors",
+      "source": "bun test src/agents/agents.live.test.ts --timeout 1800000 in apps/api: this branch's control plane on a dev box, PlatinumProvisioner against https://api-dev.platinum.dev with an operator key, a model secret for the inference gateway (PT_AGENTS_LIVE_MODEL=deepseek-v4.1-flash) and a public share for the worker callback"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from this machine; the release's own giga run on the load lane covers it at promotion"
+    },
+    {
+      "what": "production usage",
+      "why": "off by default and no organization has the grant; no production reads or writes were made"
+    },
+    {
+      "what": "agents.session_roundtrip on Dev itself",
+      "why": "Dev runs main; the check runs there after the merge, with the per-org grant it sets for its own org"
+    }
+  ],
+  "rollback": "Unset the org grant (PATCH /internal/admin/org-overrides/ORG_ID with {\"unset\":[\"agents\"]}) and keep flags.agents_enabled off: every agents route answers 404 again. Then revert the PR on main; migration 0257_agents only adds five tables.",
+  "links": [
+    "docs/hosted-agents.md",
+    "apps/api/src/agents/agents.live.test.ts",
+    "verify/giga/checks_agents.py"
+  ]
+}
