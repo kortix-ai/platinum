@@ -8,10 +8,11 @@
 // and the ordinary path runs, behind a row lock the ordinary path's duplicate
 // answer never takes). So a boot an org with the setting sends is noted here:
 //
-//   - the create and start routes note the sandbox's org (noteBoot), only for an
-//     org with the setting, before or as they send the boot;
+//   - the create, start, clone and from-snapshot routes note the sandbox's org
+//     (noteBoot), only for an org with the setting, before or as they send the boot;
 //   - the command the boot sends notes its id on that entry (noteBootCommand,
-//     hostCommandPolicy.ts), only for sandbox.create, restore_clone and start;
+//     hostCommandPolicy.ts), only for sandbox.create, restore_clone, start and
+//     clone (a clone or create from a disk snapshot: a cold boot of its disk);
 //   - the completion of THAT command takes the entry (takeBoot): only it may try
 //     the one-trip path, and only once. A duplicate or late completion, another
 //     op's report, a boot this control plane did not send: no entry, not tried.
@@ -23,9 +24,10 @@
 
 export const BOOT_ORG_TTL_MS = 30 * 60_000;
 export const BOOT_ORG_MAX = 100_000;
-export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start']);
+export const BOOT_HINT_OPS = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.start', 'sandbox.clone']);
 
-type Hint = { orgId: string; commandId: string | null; at: number };
+// op: the noted command's op, once its command is known (a clone's report is also gated on the clone setting).
+type Hint = { orgId: string; commandId: string | null; at: number; op?: string };
 const hints = new Map<string, Hint>();
 
 function put(sandboxId: string, h: Hint): void {
@@ -49,18 +51,23 @@ export function noteBootCommand(sandboxId: string | null | undefined, op: string
   if (!sandboxId || !BOOT_HINT_OPS.has(op)) return;
   const h = hints.get(sandboxId);
   if (!h || now - h.at > BOOT_ORG_TTL_MS) return;
-  put(sandboxId, { orgId: h.orgId, commandId, at: now });
+  put(sandboxId, { orgId: h.orgId, commandId, at: now, op });
 }
 
-/** The completion of `commandId`: the boot's org when this is the noted boot's command, and the entry is
- *  removed (it is tried once). Undefined, and the entry left, for any other command. */
-export function takeBoot(sandboxId: string, commandId: string, now = Date.now()): string | undefined {
+/** The completion of `commandId`: the boot's org and its command's op when this is the noted boot's command,
+ *  and the entry is removed (it is tried once). Undefined, and the entry left, for any other command. */
+export function takeBootHint(sandboxId: string, commandId: string, now = Date.now()): { orgId: string; op?: string } | undefined {
   const h = hints.get(sandboxId);
   if (!h) return undefined;
   if (now - h.at > BOOT_ORG_TTL_MS) { hints.delete(sandboxId); return undefined; }
   if (h.commandId !== commandId) return undefined;
   hints.delete(sandboxId);
-  return h.orgId;
+  return { orgId: h.orgId, op: h.op };
+}
+
+/** takeBootHint's org alone. */
+export function takeBoot(sandboxId: string, commandId: string, now = Date.now()): string | undefined {
+  return takeBootHint(sandboxId, commandId, now)?.orgId;
 }
 
 /** Test seams. */

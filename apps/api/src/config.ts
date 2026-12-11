@@ -287,7 +287,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'inference', 'volumes', 'vo
 // inlineStateful: one org's inline-image templates (POST /v1/sandboxes with `image`) capture a warm memory image (inlineStatefulEnabled).
 // completePipelined: a host's running report of one org's create, restore or start commits in one round trip (completePipelinedEnabled).
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer']);
+// completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -389,6 +390,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'completePipelined',
   // One org's sandbox DELETE answers before its billing settlement finishes: flags.delete_settle_after_answer, deleteSettleAfterAnswerEnabled().
   'deleteSettleAfterAnswer',
+  // The same for one org's clone or create from a snapshot: hosts.complete_pipelined_clone, completePipelinedCloneEnabled().
+  'completePipelinedClone',
   // One org's warm forks that are not browsers stop with their memory: flags.sandbox_fork_stop_keeps_memory, stopKeepsForkMemoryOrgs().
   'stopKeepsForkMemory',
   // Runners: one org's job time limit, and fork pull requests on its public repositories.
@@ -1740,6 +1743,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'create.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.create / restore_clone whose env JSON is at least this many bytes carries a reference instead of the env; the host command poll reads it from the sandbox row the spawn transaction inserted (hostCommandEnv.ts). One tenant\'s creates wrote 117-204 KB of env into the command (writes 168-223 ms p50, prod 2026-11-03). 0 = always copy the env (the old path).' },
   'hosts.poll_claim_deadline_ms': { type: 'number', default: 2000, min: 0, max: 30_000, category: 'limits', description: 'A host\'s command poll answers within this many ms of starting its first claim (hostCommandClaim.ts claimHostCommandsWithin; the host gives an answer 3 s to start): a claim with no answer by then (its database connection gone silent) is answered empty at once, so the host polls again on another connection; what the late claim took is made due again when it lands (releaseLateClaim: still in progress, picked_at moved past the 3 s redelivery line) and the host woken. The next poll of that host claims without a deadline, so a slow database never starves it. Prod 2026-12-09, 100 creates at once: one host\'s claim stalled 3.4 s on a dead connection after its poll had already timed out, and its commands reached it 12.5 s after their creates committed. Normal claims: p50 27 ms, p90 50 ms. 0 = wait for the claim however long it takes (the old path).' },
   'hosts.complete_pipelined': { type: 'boolean', default: false, category: 'limits', description: 'PERF: a host\'s completion of a sandbox.create, sandbox.restore_clone or sandbox.start that reports the sandbox running (POST /internal/hosts/:id/commands/complete) commits in ONE database round trip instead of four (five for a start) (api/hosts.ts completeRunningInOneTrip): the command\'s finalize, the sandbox row\'s lock, its running transition (guarded on that finalize having landed, on the host still owning the row, on the row being live and in a state that may become running, and for a start on it being the sandbox\'s newest start) and COMMIT go out as one pipelined batch, with the host.* audit row behind the COMMIT. Anything else, or any guard that does not hold, rolls the batch back and takes the ordinary path unchanged: a duplicate or late completion, a failure, any other op or state, a mounted create, carried mount reports. The drive-sync scan after a running report runs only when the sandbox has live mounts. OFF (default) = every completion exactly as before. Per org: limits.org_overrides[org].completePipelined (true/false) wins over this for that org. Only the completion of the very command a create or start sent by this control plane for an org with the setting tries it, once (bootOrgHint.ts): any other report, a duplicate or a late completion never does, and the statement checks the row\'s org again.' },
+  'hosts.complete_pipelined_clone': { type: 'boolean', default: false, category: 'limits', description: 'PERF: hosts.complete_pipelined for a sandbox.clone too: the host\'s running report of a clone or a create from a snapshot (POST /v1/sandboxes/:id/clone, POST /v1/sandboxes/from-snapshot: a cold boot of the snapshot\'s disk, api/sandboxes.ts restoreSnapshotAsNewSandbox) commits in ONE database round trip instead of four, with the same statement, guards and fallback as a create\'s (api/hosts.ts completeRunningInOneTrip). The answer of a waited from-snapshot is woken by that commit, so it comes ~3 round trips sooner (prod: ~14 ms each). Needs hosts.complete_pipelined (or its org override) as well: the statement checks that one on the row. A memory fork\'s clone is never tried. OFF (default) = every clone completion exactly as before. Per org: limits.org_overrides[org].completePipelinedClone (true/false) wins over this for that org.' },
   'hosts.env_value_hash_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: the host command poll reads a by-reference env with every string value at or over this many bytes as its sha256, and fills those values from the control plane\'s own cache of values it has read before (hostCommandEnv.ts). One tenant\'s 117-204 KB env took 59-90 ms to come back over new PlanetScale sockets on every start and create (prod 2026-11-08) while its big values repeat. 0 = read the whole env every time (the old path).' },
   'start.env_by_ref_min_bytes': { type: 'number', default: 16384, min: 0, max: 10_000_000, category: 'limits', description: 'PERF: a sandbox.start whose env JSON is at least this many bytes carries a reference instead of the env, and the host command poll reads the env from the sandbox row at delivery (hostCommandEnv.ts). Writing ~166 KB of env into every start command cost 121 ms p50 of the start (prod 2026-11-03); reading it back costs one round trip. 0 = always copy the env into the command (the old path).' },
   'create.collapse_spawn_tx': { type: 'boolean', default: false, category: 'limits', description: 'PERF: collapse the spawn transaction\'s round trips. Reuses the already-read host row for the snapshot-presence check, and on the plain create path (no secret bindings, no mounts, no idempotency key) pipelines the sandbox INSERT, billing watermark and host command on the transaction\'s connection. OFF (default) = the sequential path, current behaviour.' },
@@ -2327,6 +2331,7 @@ export const K = {
   ENV_VALUE_HASH_MIN_BYTES: 'hosts.env_value_hash_min_bytes',
   POLL_CLAIM_DEADLINE_MS: 'hosts.poll_claim_deadline_ms',
   COMPLETE_PIPELINED: 'hosts.complete_pipelined',
+  COMPLETE_PIPELINED_CLONE: 'hosts.complete_pipelined_clone',
   CREATE_ENV_BY_REF_MIN_BYTES: 'create.env_by_ref_min_bytes',
 } as const;
 
@@ -4068,6 +4073,22 @@ export function deleteSettleAfterAnswerEnabled(orgId: string | null | undefined)
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.DELETE_SETTLE_AFTER_ANSWER); } catch { return false; }
+}
+
+/**
+ * Does a host's running report of this org's clone or create from a snapshot commit in one round trip
+ * (hosts.complete_pipelined_clone, api/sandboxes.ts restoreSnapshotAsNewSandbox)? Only with
+ * completePipelinedEnabled as well (the one-trip statement checks that one on the row). The org's own
+ * `completePipelinedClone` override (true/false), else the flag (default off). Never throws.
+ */
+export function completePipelinedCloneEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId || !completePipelinedEnabled(orgId)) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { completePipelinedClone?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.completePipelinedClone; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.COMPLETE_PIPELINED_CLONE); } catch { return false; }
 }
 
 /**
