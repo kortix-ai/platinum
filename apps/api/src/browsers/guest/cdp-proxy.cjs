@@ -269,6 +269,27 @@
 // 504. So no client reaches a browser whose exit is unchecked, or one about to be deleted.
 
 'use strict';
+// Prestart (image.ts PROXY_PRESTART, flags.browser_proxy_prestart). A browser template's builder can
+// start this proxy before its capture hold: node boots and compiles this file, then the read below
+// blocks, before any env is read or any random value drawn, and the memory image is taken there. A
+// create restored from the image has its hold write the create's whole PT_BROWSER_ lines to
+// PT_PROXY_RELEASE_ENV and open the FIFO: this read returns, the lines are put in the env, and the
+// rest of this file runs as on a cold start. A cold start of node in the restored guest, beside
+// Chromium's own start on the same vCPUs, is what a create waited ~350 ms for (us-east 2026-12-11).
+// Nothing above this block may read the env or draw a random value: whatever ran before the image
+// was taken is the same in every browser made from it.
+if (process.env.PT_PROXY_PRESTART_FIFO) {
+  const fs0 = require('fs');
+  try { fs0.readFileSync(process.env.PT_PROXY_PRESTART_FIFO); } catch { /* the hold went away: start with what the env has */ }
+  try {
+    for (const l of fs0.readFileSync(process.env.PT_PROXY_RELEASE_ENV || '', 'utf8').split('\n')) {
+      const i = l.indexOf('=');
+      if (i > 0 && l.startsWith('PT_BROWSER_')) process.env[l.slice(0, i)] = l.slice(i + 1);
+    }
+  } catch (e) { console.error(`[cdp-proxy] prestart: the create's env could not be read (${e.message}); starting with what the env has`); }
+  delete process.env.PT_PROXY_PRESTART_FIFO;
+  delete process.env.PT_PROXY_RELEASE_ENV;
+}
 const http = require('http'), net = require('net'), path = require('path'), fs = require('fs');
 
 const PORT = Number(process.env.PT_PROXY_PORT || 3000);
@@ -1491,7 +1512,14 @@ const HIDDEN = /^(page|iframe|worker|shared_worker|service_worker)$/;
  */
 const CLIENT_NAMES = /UtilityScript|pptr:|__puppeteer_evaluation_script__|__playwright_evaluation_script__/;
 const RUNS_CODE = /"method"\s*:\s*"(?:Runtime\.(?:evaluate|callFunctionOn|compileScript)|Page\.addScriptToEvaluateOnNewDocument)"/;
-const CLASS_NAME = 'U' + require('crypto').randomBytes(5).toString('hex');
+// From the kernel's pool, which the host reseeds on every restore (clone hygiene), not node's: a
+// proxy started before the template's image was taken (prestart) carries the same generator state
+// in every browser made from the image.
+const CLASS_NAME = 'U' + (() => {
+  const b = Buffer.alloc(5), fd = fs.openSync('/dev/urandom', 'r');
+  try { fs.readSync(fd, b, 0, 5, null); } finally { fs.closeSync(fd); }
+  return b.toString('hex');
+})();
 const camoWave4 = () => process.env.PT_BROWSER_CAMO === '4';
 /** The message with the client's names out (CLIENT_NAMES), or null when it has none. `method`: the command's,
  *  when headMethod found it (a command that runs no code is then not read), or null. */
