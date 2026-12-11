@@ -190,6 +190,25 @@ export async function billedOrgOf(ids: string[]): Promise<Map<string, string | n
   return orgOf;
 }
 
+/** Record one orphaned backup object, or move its last_seen_at. True when this call is the first sighting.
+ *  The object's LastModified is bound as an ISO string: drizzle's sql`` passes a JS Date through untyped, and the
+ *  driver then refuses it ("The \"string\" argument must be of type string ... Received an instance of Date"),
+ *  which failed every scan that found an orphan with a LastModified (Dev, 2026-12-11). */
+export async function recordOrphanBackup(
+  o: { key: string; sandboxId: string; sizeBytes: number; modifiedAt: Date | null },
+  bucket: string | null, orgId: string | null,
+): Promise<boolean> {
+  const res = await db.execute(sql`
+    INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
+    VALUES (${o.key}, ${o.sandboxId}, ${bucket}, ${o.sizeBytes},
+            ${orgId}, ${o.modifiedAt ? o.modifiedAt.toISOString() : null}::timestamptz)
+    ON CONFLICT (s3_key) DO UPDATE
+       SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
+           org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
+    RETURNING (xmax = 0) AS inserted`) as any[];
+  return !!res[0]?.inserted;
+}
+
 /**
  * List the bucket, diff against the DB, and record what has no row. Idempotent:
  * re-seeing an orphan only moves last_seen_at, so the retention clock is set by
@@ -218,15 +237,7 @@ export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: n
 
   let firstSeen = 0;
   for (const o of orphans) {
-    const res = await db.execute(sql`
-      INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
-      VALUES (${o.key}, ${o.sandboxId}, ${cfg.bucket}, ${o.sizeBytes},
-              ${orgOf.get(o.sandboxId) ?? null}, ${o.modifiedAt ?? null})
-      ON CONFLICT (s3_key) DO UPDATE
-         SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
-             org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
-      RETURNING (xmax = 0) AS inserted`) as any[];
-    if (res[0]?.inserted) firstSeen++;
+    if (await recordOrphanBackup(o, cfg.bucket, orgOf.get(o.sandboxId) ?? null)) firstSeen++;
   }
   const bytes = orphans.reduce((a, o) => a + o.sizeBytes, 0);
   console.log(`[orphan-backups] scan: ${objects.length} objects, ${orphans.length} with no sandboxes row (${bytes} bytes), ${firstSeen} newly recorded`);
