@@ -10,6 +10,10 @@ with one quiet action to Billing. The row has two halves, and this check reads b
    pool (vCPU, RAM, disk) and `next.missing` is a list of strings. An org with automatic upgrades off, a hand-set
    plan or the top rung gets no row, and the check says so instead of inventing one.
 
+The halves are independent. A key that cannot read /v1/billing/tier (403: owner/admin only) skips only half 2,
+with a note; half 1 still runs, so a rollback of the web change fails the check on any target key. Neither half
+needs an org on automatic tiers.
+
 Origins as in checks_web_cm: the target's public web, or this checkout's web app served locally on a target with
 no public web (the lane). Read-only, safe on prod.
 """
@@ -64,9 +68,22 @@ def tier_contract_problems(s) -> tuple[list[str], bool]:
 @check("web.usage_next_limit", "web", kind="correctness", cost="light")
 def web_usage_next_limit(ctx):
     """/dashboard ships the Usage group's next-limit row, and /v1/billing/tier answers the shape it reads."""
+    _assert_tier_contract(ctx)
+    origin = web.web_origin(ctx.t.api)
+    if not origin:
+        with web._local_origin(ctx.note) as local:
+            ctx.note("dashboard served by this checkout: local next start (no public web on this target)")
+            return _assert_bundle(ctx, local)
+    return _assert_bundle(ctx, origin)
+
+
+def _assert_tier_contract(ctx):
+    """Half 2. A 403 (the key is not an owner/admin; the row is owner/admin only too) skips this half only."""
     code, body, _ = ctx.req("GET", "/v1/billing/tier")
     if code == 403:
-        raise Skip("the target key cannot read /v1/billing/tier (owner/admin only); the row is owner/admin only too")
+        ctx.note("API contract half skipped: the target key cannot read /v1/billing/tier (owner/admin only, like the "
+                 "row); the /dashboard bundle half still runs")
+        return
     if code != 200:
         raise Fail(f"GET /v1/billing/tier -> {code}, wanted 200")
     problems, row_expected = tier_contract_problems(body)
@@ -75,13 +92,6 @@ def web_usage_next_limit(ctx):
         raise Fail(f"/v1/billing/tier does not carry what the next-limit row reads: {problems[:3]}")
     if not row_expected:
         ctx.note(f"this org gets no row (enabled={body.get('enabled')}, managed={body.get('managed')}, next={body.get('next')!r})")
-
-    origin = web.web_origin(ctx.t.api)
-    if not origin:
-        with web._local_origin(ctx.note) as local:
-            ctx.note("dashboard served by this checkout: local next start (no public web on this target)")
-            return _assert_bundle(ctx, local)
-    return _assert_bundle(ctx, origin)
 
 
 def _assert_bundle(ctx, origin: str):

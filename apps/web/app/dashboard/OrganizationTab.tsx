@@ -755,8 +755,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               used={gb(quota?.pool?.ramMb.used ?? 0)}
               cap={quota?.pool?.ramMb.cap != null ? gb(quota.pool.ramMb.cap) : null} />
             <MeterRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
-            {/* Owners and admins: the next pool and what is still missing for it. Nothing for members. */}
-            {canViewPlan && <NextLimitRow status={tier.status} />}
+            {/* Owners and admins: the next pool and what is still missing for it. Nothing for members.
+                The email requirement is the owner's own, so only an owner gets the Verify email action. */}
+            {canViewPlan && <NextLimitRow status={tier.status} viewerIsOwner={isOwner} />}
             {quota && (
               <>
                 <SettingsRow title="Sandboxes">

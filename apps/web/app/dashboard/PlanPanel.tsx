@@ -100,10 +100,6 @@ const fmtGiB = (mb: unknown): string | null => {
   const v = Number(mb);
   return Number.isFinite(v) ? (v / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 }) : null;
 };
-const fmtUsd = (n: unknown): string => {
-  const v = Number(n);
-  return '$' + (Number.isFinite(v) ? v : 0).toFixed(2);
-};
 
 // A rung's `requires` is booleans + cents, not prose. The server phrases the
 // missing requirements for the NEXT rung only (next.missing); every other rung
@@ -178,7 +174,15 @@ export type NextLimit = {
   action: { label: string; hash: 'billing' } | null;
 };
 
-export function nextLimit(s: TierStatus | null | undefined): NextLimit | null {
+// The server's wording for the email requirement (apps/api/src/tierUpgrade.ts
+// missingFor). It means the org OWNER's email (signals.emailVerified), so only
+// an owner can act on it.
+const VERIFY_EMAIL = 'Verify your email';
+
+// viewerIsOwner: whether the person looking is an owner of the org. Absent
+// means owner. An admin who is not the owner has nothing to verify on Billing,
+// so they get no Verify email action and the item names who acts on it.
+export function nextLimit(s: TierStatus | null | undefined, { viewerIsOwner = true }: { viewerIsOwner?: boolean } = {}): NextLimit | null {
   if (!s || !s.enabled || !s.managed || !s.next || !Array.isArray(s.ladder)) return null;
   const rung = s.ladder.find((r) => r.tier === s.next!.tier);
   const l = rung?.limits;
@@ -192,17 +196,20 @@ export function nextLimit(s: TierStatus | null | undefined): NextLimit | null {
   // (never "8,000 / GB storage").
   const item = (...words: string[]) => words.join(' ');
   const pool = [item(cpu, 'vCPU'), item(Math.round(ramMb / 1024).toLocaleString(), 'GB', 'memory'), item(disk, 'GB', 'storage')].join(', ');
-  const missing = (Array.isArray(s.next.missing) ? s.next.missing : []).filter((m) => typeof m === 'string' && m.trim() !== '');
+  const missing = (Array.isArray(s.next.missing) ? s.next.missing : [])
+    .filter((m) => typeof m === 'string' && m.trim() !== '')
+    .map((m) => (!viewerIsOwner && m === VERIFY_EMAIL ? 'The owner verifies their email' : m));
 
   // The action follows the structured requirement, not the server's wording.
-  // Credits, cards and the verify-email prompt all live on the Billing tab.
+  // Credits, cards and the verify-email prompt all live on the Billing tab; the
+  // verify-email prompt there is the viewer's own email, so only an owner gets it.
   const req = rung!.requires ?? {};
   const sig = s.signals;
   const cents = Number(req.cashPaidCents) || 0;
   const paidCents = sig ? Math.round((req.window === 'rolling30d' ? sig.cashRolling30dUsd : sig.cashPaidUsd) * 100) : 0;
   const needsPay = cents > 0 && paidCents < cents;
   const needsCard = !!req.savedCard && !sig?.hasCard;
-  const needsEmail = !!req.emailVerified && !sig?.emailVerified;
+  const needsEmail = !!req.emailVerified && !sig?.emailVerified && viewerIsOwner;
   const action = needsPay ? { label: 'Add credits', hash: 'billing' as const }
     : needsCard ? { label: 'Add card', hash: 'billing' as const }
     : needsEmail ? { label: 'Verify email', hash: 'billing' as const }
@@ -210,8 +217,8 @@ export function nextLimit(s: TierStatus | null | undefined): NextLimit | null {
   return { pool, missing, action };
 }
 
-export function NextLimitRow({ status }: { status: TierStatus | null }) {
-  const n = nextLimit(status);
+export function NextLimitRow({ status, viewerIsOwner = true }: { status: TierStatus | null; viewerIsOwner?: boolean }) {
+  const n = nextLimit(status, { viewerIsOwner });
   if (!n) return null;
   return (
     <SettingsRow title={`Next limit: ${n.pool}`}
@@ -261,7 +268,9 @@ export function PlanPanel({ api, canManage, authedAt, tier }: PlanPanelProps) {
     </SettingsGroup>
   );
 
-  const { enabled, managed, currentTier, limits, ladder, next, signals } = status;
+  // What is missing for the next rung is the Usage group's next-limit row
+  // (NextLimitRow), on the same page; the Tiers group lists the rungs only.
+  const { enabled, managed, currentTier, limits, ladder } = status;
   const showProgress = enabled && managed && Array.isArray(ladder);
   const rungs: TierRung[] = Array.isArray(ladder) ? [...ladder].sort((a, b) => Number(a.rank) - Number(b.rank)) : [];
   const perBox = bundleLine(limits, 'box');
@@ -294,18 +303,6 @@ export function PlanPanel({ api, canManage, authedAt, tier }: PlanPanelProps) {
               </SettingsRow>
             );
           })}
-          <SettingsRow title={next ? `Next: ${tierLabel(next.tier)}` : 'Highest tier'}
-            description={next
-              ? (next.missing.length ? `Still needed: ${next.missing.join(', ')}` : 'You qualify. It applies on the next sync.')
-              : 'You are on the highest tier.'}>
-            {signals && (
-              <span className="dx-srow-value">
-                {[signals.emailVerified ? 'Email verified' : 'Email not verified',
-                  signals.hasCard ? 'card on file' : 'no card',
-                  `${fmtUsd(signals.cashPaidUsd)} paid`].join(', ')}
-              </span>
-            )}
-          </SettingsRow>
         </SettingsGroup>
       )}
     </>

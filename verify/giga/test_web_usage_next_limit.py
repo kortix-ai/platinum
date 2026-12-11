@@ -26,6 +26,35 @@ def run_bundle(js_by_path):
     return {m.args[0]: m.args[1] for m in ctx.metric.call_args_list}
 
 
+def run_check(tier_code, tier_body, js_by_path):
+    """The whole check against a stubbed target: GET /v1/billing/tier answers (tier_code, tier_body) and the
+    public web serves /dashboard with js_by_path. Returns the ctx and the URLs fetched from the web."""
+    ctx = Mock()
+    ctx.t.api = "https://api.platinum.dev"
+    ctx.req.return_value = (tier_code, tier_body, 1.0)
+    fetched = []
+
+    def fetch(url):
+        fetched.append(url)
+        if url.endswith("/dashboard"):
+            return 200, {}, PAGE, 1.0
+        path = url.split("/chunks/")[-1]
+        return (200, {}, js_by_path[path], 1.0) if path in js_by_path else (404, {}, "", 1.0)
+
+    with patch.object(c.web, "_fetch", side_effect=fetch), patch.object(c.web, "_behind_sso", return_value=False), \
+            patch.object(c.web, "web_origin", return_value="https://www.platinum.dev"):
+        c.web_usage_next_limit(ctx)
+    return ctx, fetched
+
+
+def metrics_of(ctx):
+    return {m.args[0]: m.args[1] for m in ctx.metric.call_args_list}
+
+
+def notes_of(ctx):
+    return [m.args[0] for m in ctx.note.call_args_list]
+
+
 def lim(cpu, ram_mb, disk_gb):
     return {"poolCpu": cpu, "poolRamMb": ram_mb, "poolDiskGb": disk_gb, "maxCpu": 8, "maxRamMb": 16384,
             "maxDiskGb": 50, "inflight": 25, "templates": 50}
@@ -96,6 +125,39 @@ class Markers(unittest.TestCase):
     def test_a_script_that_does_not_load_fails(self):
         with self.assertRaisesRegex(Fail, "do not load"):
             run_bundle({"a.js": ROW_JS})
+
+
+class WholeCheck(unittest.TestCase):
+    """The two halves are independent: a key that cannot read the tier still has the bundle checked."""
+
+    def test_a_403_skips_only_the_api_half_and_the_bundle_half_still_runs(self):
+        ctx, fetched = run_check(403, {"error": "forbidden"}, {"a.js": "x=1", "b.js": ROW_JS})
+        self.assertIn("https://www.platinum.dev/dashboard", fetched)
+        self.assertEqual(metrics_of(ctx)["usage_next_limit_markers"], 1)
+        self.assertNotIn("usage_next_limit_row_expected", metrics_of(ctx))
+        self.assertTrue(any("API contract half skipped" in n for n in notes_of(ctx)), notes_of(ctx))
+
+    def test_a_403_with_a_rolled_back_bundle_fails_instead_of_skipping(self):
+        with self.assertRaisesRegex(Fail, r"carries \['Next limit: '\]"):
+            run_check(403, {"error": "forbidden"}, {"a.js": "x=1", "b.js": "y=2"})
+
+    def test_an_owner_key_checks_both_halves(self):
+        ctx, fetched = run_check(200, copy.deepcopy(ON_T1), {"a.js": ROW_JS, "b.js": "y=2"})
+        self.assertEqual(metrics_of(ctx)["usage_next_limit_row_expected"], 1)
+        self.assertEqual(metrics_of(ctx)["usage_next_limit_markers"], 1)
+        self.assertIn("https://www.platinum.dev/dashboard", fetched)
+
+    def test_an_org_with_no_next_step_still_has_its_bundle_checked(self):
+        # Automatic upgrades off or a hand-set plan (the trimmed shape): no org needs automatic tiers on.
+        trimmed = {"enabled": False, "managed": False, "currentTier": "custom", "limits": {}}
+        ctx, _ = run_check(200, trimmed, {"a.js": ROW_JS, "b.js": "y=2"})
+        self.assertEqual(metrics_of(ctx)["usage_next_limit_row_expected"], 0)
+        self.assertEqual(metrics_of(ctx)["usage_next_limit_markers"], 1)
+
+    def test_any_other_tier_error_still_fails_before_the_bundle(self):
+        for code in (401, 500):
+            with self.assertRaisesRegex(Fail, rf"-> {code}, wanted 200"):
+                run_check(code, {}, {"a.js": ROW_JS, "b.js": "y=2"})
 
 
 if __name__ == "__main__":

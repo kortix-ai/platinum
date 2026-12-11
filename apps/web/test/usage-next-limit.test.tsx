@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { NextLimitRow, loadTierStatus, nextLimit, type TierStatus } from '../app/dashboard/PlanPanel';
+import { NextLimitRow, PlanPanel, loadTierStatus, nextLimit, type TierStatus } from '../app/dashboard/PlanPanel';
 
 const here = import.meta.dirname;
 
@@ -69,6 +69,83 @@ test('the action follows the structured requirement: email only → Verify email
   assert.match(html, /You qualify\. It applies on the next sync\./);
 });
 
+// signals.emailVerified is the org OWNER's email, and Billing's verify prompt is the viewer's own. An admin who is not
+// the owner cannot act on it, so they get no Verify email action, and the item says who acts on it.
+const ownerUnverified = (cashPaidUsd: number, missing: string[]): TierStatus => ({
+  ...onT1(),
+  signals: { emailVerified: false, hasCard: false, cashPaidUsd, cashRolling30dUsd: cashPaidUsd },
+  next: { tier: 't2', missing },
+});
+
+test('an admin who is not the owner: no Verify email action, and the email item names the owner', () => {
+  const s = ownerUnverified(30, ['Verify your email']);
+  const n = nextLimit(s, { viewerIsOwner: false });
+  assert.equal(n?.action, null);
+  assert.deepEqual(n?.missing, ['The owner verifies their email']);
+  const html = renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner={false} />);
+  assert.doesNotMatch(html, /<button/);
+  assert.doesNotMatch(html, /Verify/);
+  assert.match(html, /The owner verifies their email\./);
+  assert.match(html, /Next limit: 64 vCPU/);   // the row itself still shows
+});
+
+test('an admin who is not the owner still gets Add credits when pay is missing; other items are untouched', () => {
+  const s = ownerUnverified(10, ['Verify your email', 'Pay $15.00 more']);
+  const n = nextLimit(s, { viewerIsOwner: false });
+  assert.deepEqual(n?.action, { label: 'Add credits', hash: 'billing' });
+  assert.deepEqual(n?.missing, ['The owner verifies their email', 'Pay $15.00 more']);
+  const html = renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner={false} />);
+  assert.equal((html.match(/<button/g) ?? []).length, 1);
+  assert.match(html, />Add credits</);
+  assert.match(html, /The owner verifies their email\. Pay \$15\.00 more\./);
+  // Only the exact server string is reworded: anything else passes through as the server sent it.
+  const other = ownerUnverified(10, ['Verify your email address', 'Pay $15.00 more (last 30 days)']);
+  assert.deepEqual(nextLimit(other, { viewerIsOwner: false })?.missing, ['Verify your email address', 'Pay $15.00 more (last 30 days)']);
+});
+
+test('without the option, and for the owner, nothing changes: Verify email and the server wording', () => {
+  const s = ownerUnverified(30, ['Verify your email']);
+  const byDefault = nextLimit(s);
+  assert.deepEqual(byDefault?.action, { label: 'Verify email', hash: 'billing' });
+  assert.deepEqual(byDefault?.missing, ['Verify your email']);
+  assert.deepEqual(nextLimit(s, {}), byDefault);
+  assert.deepEqual(nextLimit(s, { viewerIsOwner: true }), byDefault);
+  const html = renderToStaticMarkup(<NextLimitRow status={s} />);
+  assert.equal(html, renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner />));
+  assert.match(html, />Verify email</);
+  assert.match(html, /Verify your email\./);
+  assert.doesNotMatch(html, /The owner verifies/);
+});
+
+// The Plan panel's Tiers group lists the rungs and nothing else: the next step is the Usage row's job, on the same
+// page, and no rung asks for a saved card any more.
+test('the Tiers group lists the rungs only: no Next row, no status line', () => {
+  const api = { get: async () => { throw new Error('the panel was handed its load and must not fetch'); } } as never;
+  const render = (status: TierStatus) =>
+    renderToStaticMarkup(<PlanPanel api={api} canManage tier={{ status, err: '', retry: () => {} }} />);
+  const tiersGroup = (html: string) => {
+    const at = html.indexOf('id="sg-tiers"');
+    assert.ok(at > 0, 'the Tiers group renders');
+    return html.slice(at);
+  };
+
+  for (const [why, status] of [
+    ['below the next rung', onT1()],
+    ['owner unverified', ownerUnverified(10, ['Verify your email', 'Pay $15.00 more'])],
+    ['the top rung', { ...onT1(), currentTier: 't3', next: null }],
+  ] as Array<[string, TierStatus]>) {
+    const tiers = tiersGroup(render(status));
+    assert.doesNotMatch(tiers, /Next: |Still needed|Highest tier|highest tier/, why);
+    assert.doesNotMatch(tiers, /Email verified|Email not verified|card on file|no card|\$\d+\.\d\d paid/, why);
+    assert.doesNotMatch(tiers, /Verify your email|Pay \$15\.00 more|You qualify/, why);
+    // Every rung is still listed, in rank order, with what unlocks it, and nothing comes after the last one.
+    const rungs = [...tiers.matchAll(/Tier (\d)/g)].map((m) => m[1]);
+    assert.deepEqual(rungs, ['0', '1', '2', '3'], why);
+    assert.equal((tiers.match(/Unlocks at /g) ?? []).length, 4, why);
+    assert.equal((tiers.match(/class="dx-srow"/g) ?? []).length, 4, `${why}: one row per rung, nothing after`);
+  }
+});
+
 test('renders nothing when there is nothing true to say', () => {
   const cases: Array<[string, TierStatus | null]> = [
     ['still loading or the request failed', null],
@@ -97,7 +174,9 @@ test('a member never fires GET /v1/billing/tier; an owner or admin fires it once
 test('the Organization page loads the plan once and shows the row under the pool meters, owners and admins only', () => {
   const src = readFileSync(resolve(here, '../app/dashboard/OrganizationTab.tsx'), 'utf8');
   assert.match(src, /const tier = useTierStatus\(api, canViewPlan, authedAt\)/);
-  assert.match(src, /\{canViewPlan && <NextLimitRow status=\{tier\.status\} \/>\}/);
+  assert.match(src, /\{canViewPlan && <NextLimitRow status=\{tier\.status\} viewerIsOwner=\{isOwner\} \/>\}/);
+  // The owner bit is the viewer's org membership role, nothing looser (an admin or a platform admin is not the owner).
+  assert.match(src, /const isOwner = myRole === 'owner';/);
   assert.match(src, /<PlanPanel api=\{api\} canManage=\{canViewPlan\} authedAt=\{authedAt\} tier=\{tier\} \/>/);
   // Inside the Usage group, after Storage and before Sandboxes.
   const usage = src.slice(src.indexOf('<SettingsGroup id="usage"'), src.indexOf('</SettingsGroup>', src.indexOf('<SettingsGroup id="usage"')));
