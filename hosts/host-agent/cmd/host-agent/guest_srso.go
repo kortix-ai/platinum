@@ -43,7 +43,12 @@ package main
 // from each other.
 //
 // Only cold boots read it, like every token on the command line: a restore
-// keeps the kernel its snapshot booted with. A template captured from a guest
+// keeps the kernel its snapshot booted with. So an org's override reaches its
+// cold boots and its own templates' captures; a restore of a platform template
+// gets whatever that template was captured with (the global flag at its
+// capture), and turning the option off re-captures nothing. A host restoring
+// a capture taken with the token runs it whatever its own state (every Prod
+// host has the microcode, 2026-12-11). A template captured from a guest
 // booted with it says so (snapshotTemplate: the snapshot's own config.json
 // command line, a guest-srso-microcode mark and meta.json guestSrso, the
 // command's result and the heartbeat's snapshotTemplates entry), and every

@@ -2440,6 +2440,7 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // host-agent restarts and sandbox deletes.
 func reapStaleVM(sandboxID string) {
 	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
+	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {

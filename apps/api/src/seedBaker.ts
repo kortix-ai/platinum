@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
@@ -26,6 +26,7 @@ import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 import { creditGateBlockReason, type GateBlockReason } from "./billingGate";
 import { warmBrowserTemplates } from "./browsers/currentTemplates";
+import { LIVE_TEMPLATE_PREFIX } from "./browsers/liveTemplate";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -666,17 +667,39 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 //
 // Global templates only: the browser templates are global, and an org's template
 // that is merely named like one keeps the default.
+/** Every name prefix that marks a template as a browser's for its guest SRSO mode: the kinds' and sizes'
+ *  (ALL_BROWSER_TEMPLATE_PREFIXES) and the live templates' (liveTemplate.ts LIVE_TEMPLATE_PREFIX). */
+export const SRSO_BROWSER_PREFIXES: readonly string[] = [...ALL_BROWSER_TEMPLATE_PREFIXES, LIVE_TEMPLATE_PREFIX];
+
 /**
  * Who decides a template capture's guest SRSO mode (hostCommandPolicy.ts withGuestSrso, EnqueueArgs.guestSrsoOwner):
  * the template's org (null: a platform template, which follows flags.guest_srso_microcode alone), and whether the
- * template is a browser's by any of its names (ALL_BROWSER_TEMPLATE_PREFIXES, an org's template named like one
- * included). A browser template is captured with Safe RET whatever its owner asks.
+ * template is a browser's by any of `names`: its own, and every template it was derived from (captureLineage;
+ * a live browser template is derived from the headless one). Any name with a browser prefix
+ * (SRSO_BROWSER_PREFIXES), an org's template named like one included, makes it a browser's: captured with Safe
+ * RET whatever its owner asks.
  */
 export function guestSrsoOwnerFor(names: Array<string | null | undefined>, templateOrgId: string | null | undefined): { orgId: string | null; browser: boolean } {
   return {
     orgId: templateOrgId ?? null,
-    browser: names.some((n) => typeof n === 'string' && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => n.startsWith(p))),
+    browser: names.some((n) => typeof n === 'string' && SRSO_BROWSER_PREFIXES.some((p) => n.startsWith(p))),
   };
+}
+
+/** The names of the templates `tpl` was derived from (build_spec.derived_from, POST /v1/templates/:id/derive),
+ *  nearest first, at most `max` hops. A read that fails ends the walk and is reported as a browser ancestor
+ *  (`browser-lineage-unread`), so a capture whose lineage cannot be read never gets the microcode mode. */
+export async function captureLineage(tpl: { buildSpec?: unknown }, read: (id: string) => Promise<{ name: string; buildSpec?: unknown } | undefined>, max = 5): Promise<string[]> {
+  const out: string[] = [];
+  let spec = tpl.buildSpec as { derived_from?: unknown } | null | undefined;
+  for (let i = 0; i < max && typeof spec?.derived_from === 'string'; i++) {
+    let parent: { name: string; buildSpec?: unknown } | undefined;
+    try { parent = await read(spec.derived_from); } catch { return [...out, `${SRSO_BROWSER_PREFIXES[0]}lineage-unread`]; }
+    if (!parent) break;
+    out.push(parent.name);
+    spec = parent.buildSpec as { derived_from?: unknown } | null | undefined;
+  }
+  return out;
 }
 
 export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
@@ -952,6 +975,14 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
+  // The templates this one was derived from, for its guest SRSO mode: a template derived from a browser
+  // template (a live one, from the headless template) is a browser's (guestSrsoOwnerFor).
+  // Read only when the owner asks at all: off (the default), a capture reads nothing more.
+  const lineage = guestSrsoMicrocodeEnabled(tpl.orgId) ? await captureLineage(tpl, async (id) => {
+    const [p] = await db.select({ name: templates.name, buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, id)).limit(1);
+    return p;
+  }) : [];
+
   const builderId = `sbx_${ulid()}`;
   inflightBuilders.add(builderId);
   let aliveBeat: ReturnType<typeof setInterval> | undefined;
@@ -1002,7 +1033,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       },
       // The capture's owner decides its guest's SRSO mode (hostCommandPolicy.ts withGuestSrso): the
       // template's org, or the global flag for a platform template; a browser template never.
-      guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template], tpl.orgId),
+      guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId),
     }, tx);
   });
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so

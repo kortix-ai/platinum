@@ -13,7 +13,9 @@ SRSO state, its CPU and one syscall pair's cost; the state must follow the comma
 
 guest.srso_org_override (heavy, the operator key): with the check's org's override off, then on, a cold
 boot (skipWarmPool) of a plain sandbox carries the token only when on; with it on, a browser's guest
-does not; the org's old value is put back.
+does not; the org's old value is put back. The browser leg is a regression guard on what a user sees: a
+browser restores from a platform template, whose mode the org override never sets, so the exclusion
+itself is proven by the control plane's unit tests (hostCommandPolicy.guestSrso.test.ts).
 """
 import os
 import re
@@ -166,4 +168,9 @@ def guest_srso_org_override(ctx):
         with ctx.cleanup_phase():
             for s in list(ctx.sandboxes):
                 ctx.delete(s)
-            patch({"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]})
+            # Put the org back even when a delete failed; a failed put-back is noted, not raised over the
+            # check's own verdict.
+            try:
+                patch({"set": {FIELD: old}} if isinstance(old, bool) else {"unset": [FIELD]})
+            except Fail as e:
+                ctx.note(f"the org's {FIELD} was not put back ({e}); set it by hand")

@@ -3,7 +3,7 @@
  "feature": "guest-srso-microcode",
  "pr": 4478,
  "commit": "82518d0cdb35fce3841258f4c47e1b9419ce0ab0",
- "claim": "An org opted in boots plain sandboxes without SRSO Safe RET on Zen 4c (never browsers): a 512 B read+write pair 880 -> 298 ns, getppid 340 -> 86 ns.",
+ "claim": "An org's override drops guest SRSO Safe RET on its cold boots and own template captures, never browsers: on Zen 4c a 512 B read+write pair 880 -> 298 ns, getppid 340 -> 86 ns.",
  "metrics": [
   {
    "name": "Guest 512 B read+write pair, 6.8.0-88 nested on EPYC 8434P, Safe RET vs spec_rstack_overflow=microcode",
@@ -114,10 +114,10 @@
   {
    "id": "apps/api/src/hostCommandPolicy.guestSrso.test.ts",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/hostCommandPolicy.guestSrso.test.ts (6 tests)",
+   "command": "cd apps/api && bun test src/hostCommandPolicy.guestSrso.test.ts (8 tests)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With withGuestSrso not excluding metadata.browser_id it failed: (fail) never a browser: a browser sandbox keeps Safe RET whatever its org or the flag says; without the builder guard: (fail) a template capture follows its owner, and a browser template never gets it"
+   "without_change": "With withGuestSrso not excluding metadata.browser_id it failed: (fail) never a browser: a browser sandbox keeps Safe RET whatever its org or the flag says; without the builder guard: (fail) a template capture follows its owner, and a browser template never gets it; without the live prefix (review blocker): (fail) live browser templates and every template derived from a browser one are browsers"
   },
   {
    "id": "verify/giga/test_guest_srso.py",
@@ -157,7 +157,7 @@
    "why": "The lane runs it after ready-for-test; with every override and the flag off, no command carries guestSrso and every guest command line is unchanged"
   }
  ],
- "rollback": "Unset the org's guestSrsoMicrocode (or flags.guest_srso_microcode): no new command carries it. Guests and templates already booted with it keep it until cold-booted or recaptured; find them by the snapshot entry's guestSrso.",
+ "rollback": "Unset the org's guestSrsoMicrocode (or the flag): no new boot or capture asks. Captures taken with it keep it until re-captured (snapshotTemplates[].guestSrso names them); guests until a cold boot.",
  "links": [
   "hosts/host-agent/cmd/host-agent/guest_srso.go",
   "apps/api/src/hostCommandPolicy.ts",

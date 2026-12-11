@@ -8,7 +8,9 @@ import { test, expect, mock, afterEach } from 'bun:test';
 mock.module('./db/client', () => ({ db: {}, sql: {}, url: '' }));
 const { enqueueHostCommand } = await import('./hostCommandPolicy');
 const { __setConfigValueForTest, guestSrsoMicrocodeEnabled } = await import('./config');
-const { guestSrsoOwnerFor } = await import('./seedBaker');
+const { guestSrsoOwnerFor, captureLineage, SRSO_BROWSER_PREFIXES } = await import('./seedBaker');
+const { LIVE_TEMPLATE_PREFIX } = await import('./browsers/liveTemplate');
+const { readFileSync } = await import('node:fs');
 const { ALL_BROWSER_TEMPLATE_PREFIXES } = await import('./browsers/image');
 
 function fakeTx() {
@@ -102,4 +104,33 @@ test('a command whose sandbox row was not read, or whose org is unknown, sends n
   await enqueueHostCommand({ ...cmd('sandbox.create', {}), replayKnown: undefined }, tx);
   expect(inserted[0].payload.guestSrso).toBeUndefined();
   expect((await sent(cmd('sandbox.create', {}))).guestSrso).toBeUndefined();
+});
+
+test('live browser templates and every template derived from a browser one are browsers', async () => {
+  expect(SRSO_BROWSER_PREFIXES).toContain(LIVE_TEMPLATE_PREFIX);
+  expect(guestSrsoOwnerFor(['live-browser-us-en-managed-r3-202612112200'], null).browser).toBe(true);
+  // A derived template's lineage (build_spec.derived_from), nearest first.
+  const rows: Record<string, { name: string; buildSpec?: unknown }> = {
+    tpl_head: { name: 'browser-3d8e0ae1-45a3b009' },
+    tpl_mid: { name: 'my-derived', buildSpec: { derived_from: 'tpl_head' } },
+  };
+  const read = async (id: string) => rows[id];
+  const lineage = await captureLineage({ buildSpec: { derived_from: 'tpl_mid' } }, read);
+  expect(lineage).toEqual(['my-derived', 'browser-3d8e0ae1-45a3b009']);
+  expect(guestSrsoOwnerFor(['org-snapshot-of-a-browser', ...lineage], 'org_on').browser).toBe(true);
+  expect(await captureLineage({ buildSpec: null }, read)).toEqual([]);
+  // A lineage that cannot be read counts as a browser's: never the microcode mode on a guess.
+  const failed = await captureLineage({ buildSpec: { derived_from: 'tpl_x' } }, async () => { throw new Error('reset'); });
+  expect(guestSrsoOwnerFor(['plain', ...failed], 'org_on').browser).toBe(true);
+  // A plain derived lineage stays plain.
+  const plain = await captureLineage({ buildSpec: { derived_from: 'tpl_p' } }, async () => ({ name: 'node22' }));
+  expect(guestSrsoOwnerFor(['plain', ...plain], 'org_on').browser).toBe(false);
+});
+
+test('the baker hands its capture owner, lineage included, to the builder create', () => {
+  const src = readFileSync(new URL('./seedBaker.ts', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('async function buildSnapshotTemplate('), src.indexOf('async function maintainOnce('));
+  expect(body).toContain('guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId),');
+  expect(body.indexOf('const lineage = ')).toBeGreaterThan(0);
+  expect(body.indexOf('const lineage = ')).toBeLessThan(body.indexOf('guestSrsoOwner:'));
 });
