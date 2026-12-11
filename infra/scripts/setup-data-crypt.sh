@@ -302,12 +302,18 @@ ConditionPathIsMountPoint=$DATA_DIR
 Wants=$(unit_name "$DATA_DIR")
 After=$(unit_name "$DATA_DIR")
 Before=local-fs.target
+# Down before the data mount at shutdown, so the volume unmounts and closes cleanly.
+Conflicts=umount.target
+Before=umount.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 EOF
     for pair in "$@"; do
       printf "ExecStart=/bin/sh -c 'mountpoint -q %s || mount --bind %s %s'\n" "${pair%%=*}" "${pair#*=}" "${pair%%=*}"
+    done
+    for pair in "$@"; do
+      printf 'ExecStop=-/bin/umount -l %s\n' "${pair%%=*}"
     done
     printf '[Install]\nWantedBy=local-fs.target\n'
   } > "$tmp"

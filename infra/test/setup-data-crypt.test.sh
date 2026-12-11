@@ -215,6 +215,7 @@ export FINDMNT_OUT=/dev/mapper/ptdata STATUS_OUT="/dev/mapper/ptdata is active a
 bash "$crypt" bind-os-dirs 2>"$d/err" || fail "bind-os-dirs exited nonzero: $(cat "$d/err")"
 u="$d/sd/platinum-data-os-binds.service"
 expect "/var/tmp: bound from the volume by the oneshot service" 'grep -qxF "ExecStart=/bin/sh -c '"'"'mountpoint -q /var/tmp || mount --bind $d/data/os/var-tmp /var/tmp'"'"'" "$u" && grep -qx "Type=oneshot" "$u" && grep -qx "WantedBy=local-fs.target" "$u"'
+expect "at shutdown the binds come down before the data mount" 'grep -qx "Conflicts=umount.target" "$u" && grep -qx "Before=umount.target" "$u" && grep -qx "ExecStop=-/bin/umount -l /var/tmp" "$u"'
 expect "the service is skipped, not failed, on a locked volume, and before local-fs" 'grep -qx "ConditionPathIsMountPoint=$d/data" "$u" && grep -q "^After=.*\.mount$" "$u" && grep -qx "Before=local-fs.target" "$u" && ! grep -q "^Requires=" "$u"'
 expect "no tmp.mount/var-tmp.mount files and no fstab lines (either would hard-require the data mount)" '[ ! -e "$d/sd/tmp.mount" ] && [ ! -e "$d/sd/var-tmp.mount" ] && ! grep -qE " /(var/)?tmp " "$FSTAB"'
 expect "the journal bound from the volume, hard" 'grep -qx "$d/data/os/journal /var/log/journal none bind,nofail,x-systemd.requires-mounts-for=$d/data 0 0" "$FSTAB"'
