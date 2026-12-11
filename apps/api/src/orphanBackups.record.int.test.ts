@@ -1,6 +1,7 @@
 // recordOrphanBackup: the scan's one write. Until 2026-12-11 it bound the object's LastModified (a JS Date) straight
-// into drizzle's sql``; the driver refused it ("The "string" argument must be of type string ... Received an
-// instance of Date"), so every scan that found an orphan failed after the text[] fix (#4460) let it get that far.
+// into drizzle's sql``; drizzle's driver turns off postgres.js's timestamp serializer, so the Date reached the wire
+// unencoded ("The "string" argument must be of type string ... Received an instance of Date") and every scan that
+// found an orphan failed once the text[] fix (#4460) let it get that far.
 import { afterAll, describe, expect } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { recordOrphanBackup } from './orphanBackups';

@@ -191,9 +191,10 @@ export async function billedOrgOf(ids: string[]): Promise<Map<string, string | n
 }
 
 /** Record one orphaned backup object, or move its last_seen_at. True when this call is the first sighting.
- *  The object's LastModified is bound as an ISO string: drizzle's sql`` passes a JS Date through untyped, and the
- *  driver then refuses it ("The \"string\" argument must be of type string ... Received an instance of Date"),
- *  which failed every scan that found an orphan with a LastModified (Dev, 2026-12-11). */
+ *  The object's LastModified is bound as an ISO string: drizzle's postgres-js driver replaces the client's
+ *  timestamp serializers with a pass-through (drizzle-orm postgres-js/driver.js), so a JS Date reaches the wire
+ *  unencoded and postgres.js refuses it ("The \"string\" argument must be of type string ... Received an instance
+ *  of Date"), with or without a ::timestamptz cast. That failed every scan that found an orphan (Dev, 2026-12-11). */
 export async function recordOrphanBackup(
   o: { key: string; sandboxId: string; sizeBytes: number; modifiedAt: Date | null },
   bucket: string | null, orgId: string | null,
