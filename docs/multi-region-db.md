@@ -122,6 +122,41 @@ Development identity, creates two disposable high-port PostgreSQL clusters,
 installs a five-minute stop timer and removes both clusters on exit. It does not
 use the serving application's database.
 
+### Replication is down
+
+Nothing scrapes `/metrics`, so the gauges above page nobody by themselves. On
+2026-12-10 the home primary restarted at 15:05:55 (a resize) and came back
+without the logical slot `pt_us_east`. `platinum_global_replication_healthy`
+read 0 from then on, and nobody was paged for 12 hours. Meanwhile us-east's
+apply worker restarted every few seconds, and each start stamped fresh
+`last_msg_receipt_time` and `latest_end_time` values. Release 3's browser
+templates never reached the region, so us-east creates that needed them got
+503.
+
+alert-cron now checks both ends on every regional tick
+(`apps/api/src/replicationAlert.ts`, alert key `global_replication_down`):
+
+- the regional database has exactly one enabled `pt_global` subscription;
+- its slot exists in the home database's `pg_replication_slots` and is active.
+
+Two bad ticks in a row (about 4 minutes) send a warning, and five (about 10
+minutes) page. The streak is stored in `region_state`
+(`alert.replication_down_streak`). The home region and single-region lanes have
+no subscriber, so they are not checked.
+
+When it fires:
+
+1. On the regional database, read `SELECT s.subname, s.subenabled, s.subslotname, w.pid, w.received_lsn FROM pg_subscription s LEFT JOIN pg_stat_subscription w ON w.subid = s.oid`.
+2. On the home database, read `SELECT slot_name, active FROM pg_replication_slots`.
+3. If the slot is missing, recreate it as the publication's replication role:
+   `SELECT pg_create_logical_replication_slot('<slot>', 'pgoutput')`. The
+   subscriber reconnects by itself.
+4. A recreated slot streams only changes made from then on, so copy the gap.
+   Either re-add the subscription with `copy_data` on emptied global tables, or
+   upsert the rows changed since the outage began (`api_keys`,
+   `token_revocations`, `auth_invalidations`, `org_suspensions`, `templates`,
+   `app_config`, `bauth_*`).
+
 The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
 
 ## Scale
