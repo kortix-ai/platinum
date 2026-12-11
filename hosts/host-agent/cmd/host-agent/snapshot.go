@@ -913,8 +913,9 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 	go warmOneSnapshot(snapDir)
 	// One extent instead of the sparse image's thousand, so a burst of restores
 	// does not queue on the source inode inside XFS (densify.go).
-	if densify {
-		// Only when the control plane asks (the template's org has templateDensify).
+	if densify || (keepPageCache && browserTemplateDensifyOn()) {
+		// When the control plane asks (the template's org has templateDensify), and
+		// for every platform browser template (browserTemplateDensifyOn).
 		// The marker lets the boot sweep finish a copy a restart cut short.
 		if err := markDensifyWanted(snapDir); err != nil {
 			log.Printf("[host-agent] densify %s: marker: %v (restores keep the sparse rootfs)", templateName, err)

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -227,5 +229,67 @@ func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("%s: bytes changed (err %v)", path, err)
 		}
+	}
+}
+
+// A platform browser template (a capture made with the guest page cache kept)
+// is densified at boot though it never asked: browser templates have no org, so
+// templateDensify never reached them. PT_BROWSER_TEMPLATE_DENSIFY=off leaves it.
+func TestDensifyBootSweepDensifiesPlatformBrowserTemplates(t *testing.T) {
+	for _, off := range []bool{false, true} {
+		t.Run(fmt.Sprintf("off=%v", off), func(t *testing.T) {
+			useTestDensifySeams(t, 50<<30)
+			if off {
+				t.Setenv("PT_BROWSER_TEMPLATE_DENSIFY", "off")
+			} else {
+				t.Setenv("PT_BROWSER_TEMPLATE_DENSIFY", "")
+			}
+			old := dataRoot
+			dataRoot = t.TempDir()
+			t.Cleanup(func() { dataRoot = old })
+			root := filepath.Join(dataRoot, "snapshot-templates")
+			browser, plain := filepath.Join(root, "tpl-browser"), filepath.Join(root, "tpl-plain")
+			for _, d := range []string{browser, plain} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const size = 64 << 20
+			wantBrowser := writeSparseRootfs(t, filepath.Join(browser, "rootfs-template.ext4"), size)
+			writeSparseRootfs(t, filepath.Join(plain, "rootfs-template.ext4"), size)
+			_, browserAllocBefore := densifyAllocated(t, filepath.Join(browser, "rootfs-template.ext4"))
+			_, plainAllocBefore := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4"))
+			if browserAllocBefore >= size {
+				t.Skip("this filesystem does not keep holes")
+			}
+			if err := os.WriteFile(filepath.Join(browser, pageCacheKeptFile), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			densifyAllTemplateRootfs()
+
+			_, alloc := densifyAllocated(t, filepath.Join(browser, "rootfs-template.ext4"))
+			if off && alloc != browserAllocBefore {
+				t.Fatalf("with PT_BROWSER_TEMPLATE_DENSIFY=off the browser template was rewritten: allocated %d, was %d", alloc, browserAllocBefore)
+			}
+			if !off && alloc < size {
+				t.Fatalf("the platform browser template was not densified: %d of %d bytes allocated", alloc, size)
+			}
+			if got, err := os.ReadFile(filepath.Join(browser, "rootfs-template.ext4")); err != nil || !bytes.Equal(got, wantBrowser) {
+				t.Fatalf("browser template bytes changed (err %v)", err)
+			}
+			if _, alloc := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4")); alloc != plainAllocBefore {
+				t.Fatalf("an org capture that did not ask was rewritten: allocated %d, was %d", alloc, plainAllocBefore)
+			}
+		})
+	}
+}
+
+// A capture made with the guest page cache kept (a platform browser template)
+// is densified right after it is built, not only at the next boot.
+func TestSnapshotTemplateDensifiesAKeptCacheBrowserTemplate(t *testing.T) {
+	fn := funcBody(t, readSource(t, "snapshot.go"), "func snapshotTemplate(")
+	if !strings.Contains(fn, "if densify || (keepPageCache && browserTemplateDensifyOn()) {") {
+		t.Fatal("snapshotTemplate densifies only when the control plane sends densify; a platform browser template (keepPageCache) never gets it")
 	}
 }

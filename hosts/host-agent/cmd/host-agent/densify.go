@@ -45,6 +45,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -215,10 +216,42 @@ func densifyWanted(snapDir string) bool {
 	return err == nil
 }
 
+// browserTemplateDensifyOn reports whether a platform browser template's
+// capture is densified whatever its org's flag says. Browser templates are
+// platform templates (no org), so the control plane's templateDensify, per org
+// or the platform's flags.template_densify, never reached them. Yet every
+// browser create of every org restores from one, and their rootfs is the
+// fragmented kind densify exists for. Prod 2026-12-11: a headless template of
+// 2,338 extents took 144 ms per reflink (a dense one 4 ms), and during a burst
+// on one us-east host the restores' clone= reached p95 1,727 ms, because the
+// kernel runs the reflinks of one source one at a time.
+//
+// A capture made with the guest page cache kept (pageCacheKeptFile) is exactly
+// such a template: the control plane keeps it only for platform browser
+// templates (seedBaker keepsPageCache). The caps and the free-space floor of
+// densifyTemplateRootfs still apply. PT_BROWSER_TEMPLATE_DENSIFY=off turns it off.
+func browserTemplateDensifyOn() bool {
+	return strings.TrimSpace(os.Getenv("PT_BROWSER_TEMPLATE_DENSIFY")) != "off"
+}
+
+// densifyDue reports whether the boot sweep densifies this capture: it asked
+// (densifyWantedMarker), or it is a platform browser template
+// (browserTemplateDensifyOn).
+func densifyDue(snapDir string) bool {
+	if densifyWanted(snapDir) {
+		return true
+	}
+	if !browserTemplateDensifyOn() {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(snapDir, pageCacheKeptFile))
+	return err == nil
+}
+
 // densifyAllTemplateRootfs densifies, one at a time, every capture on the host
-// that asked for it (densifyWantedMarker): a copy a restart cut short is
-// finished; one already dense is left alone. Run once at boot after the
-// page-cache warm.
+// that is due (densifyDue): a copy a restart cut short is finished, a browser
+// template captured before browserTemplateDensifyOn existed is densified, and
+// one already dense is left alone. Run once at boot after the page-cache warm.
 func densifyAllTemplateRootfs() {
 	root := filepath.Join(dataRoot, "snapshot-templates")
 	dirs, err := os.ReadDir(root)
@@ -226,7 +259,7 @@ func densifyAllTemplateRootfs() {
 		return
 	}
 	for _, d := range dirs {
-		if !d.IsDir() || !densifyWanted(filepath.Join(root, d.Name())) {
+		if !d.IsDir() || !densifyDue(filepath.Join(root, d.Name())) {
 			continue
 		}
 		if _, err := densifyTemplateRootfs(d.Name(), filepath.Join(root, d.Name(), "rootfs-template.ext4")); err != nil {
