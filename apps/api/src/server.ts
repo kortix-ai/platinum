@@ -195,6 +195,7 @@ import {
   prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { edgeLegMetricLines } from './edgeTls';
 import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
@@ -2893,6 +2894,8 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_request_meter_legacy_edge_responses_total Unmarked or invalid edge replies skipped during compatibility rollout.`,
     `# TYPE platinum_request_meter_legacy_edge_responses_total counter`,
     `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
+    // The CP's leg to each host edge: in clear or TLS, and TLS failures (edgeTls.ts, flags.edge_tls).
+    ...edgeLegMetricLines(),
     // ── shadow usage export ───────────────────────────────────────────────
     // Every series here is a fleet total or a fixed-value label. Organization,
     // user, sandbox, period and event id never appear: a per-tenant label set
