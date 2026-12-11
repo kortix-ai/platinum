@@ -93,6 +93,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
@@ -163,7 +164,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -2367,6 +2368,22 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
+// the caller (globally, or limits.org_overrides[org].agents = false): both
+// namespaces 404 before any agents handler, service or query runs.
+const agentsGate = (c: any, next: any) => { const a = c.get('auth') as AuthCtx; return agentsEnabled(a.orgId, a.role === 'admin') ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404); };
+app.use('/v1/agents', agentsGate);
+app.use('/v1/agents/*', agentsGate);
+app.route('/v1/agents', agentsRoute);
+app.use('/v1/sessions', agentsGate);
+app.use('/v1/sessions/*', agentsGate);
+app.route('/v1/sessions', sessionsRoute);
+// What a session's worker calls (agents/service.ts), authenticated by the
+// session's own worker token, not a user credential, so it sits outside /v1/*.
+// The flag gate runs first; the route checks the token and the org's switch.
+app.use('/agent-worker/*', (c: any, next: any) => cfgBool(K.AGENTS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/agent-worker/*', jsonBodyCap(() => 40 * 1024 * 1024));
+app.route('/agent-worker/v1', agentWorkerRoute);
 // Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);

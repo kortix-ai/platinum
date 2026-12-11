@@ -53,6 +53,9 @@ export const SCOPE_RESOURCES = [
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
   { key: 'inference', label: 'Inference', blurb: 'Run model inference.',          actions: ['read', 'write'],        presetable: true },
   { key: 'browsers',  label: 'Browsers',  blurb: 'Headless browsers over CDP.',   actions: ['read', 'write'],        presetable: true },
+  // Platinum Agents (/v1/agents and /v1/sessions, api/agents.ts). Not a
+  // one-click preset while the feature is experimental and flag-gated.
+  { key: 'agents',    label: 'Agents',    blurb: 'Hosted PI agents and their sessions.', actions: ['read', 'write'], presetable: false },
   // Volume caches (/v1/caches, volcache/service.ts). `read` lists entries and
   // restores one (POST /v1/caches/restore is graded read below; the restore's
   // new volume also needs volumes:write, checked in the handler). `write`
@@ -186,6 +189,8 @@ const VOLUME_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 export function pathToResource(path: string): ResourceKey | null {
   const m = /^\/v1\/([a-z]+)(?:\/|$)/.exec(path);
   const seg = m?.[1];
+  // A session belongs to the agents resource: /v1/sessions is its other half.
+  if (seg === 'sessions') return 'agents';
   return seg && RESOURCE_KEYS.has(seg) ? (seg as ResourceKey) : null;
 }
 

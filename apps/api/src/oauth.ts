@@ -43,7 +43,10 @@ const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] a
 // `caches` too: an entry decides what every later sandbox of the org starts
 // from, and the surface is granted per organization while it is experimental,
 // so it is reachable only from a deliberately minted API key or a session.
-export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference', 'caches'] as const;
+// `agents` too while Platinum Agents is experimental and flag-gated: a session
+// runs a model on the org's credits and binds the org's model secret to its
+// worker, so it is reachable only from a deliberately minted API key or a session.
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference', 'caches', 'agents'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [
   '*',
