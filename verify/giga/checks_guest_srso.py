@@ -8,8 +8,12 @@ agent adds that token to a cold boot's command line when the host has PT_GUEST_S
 reads, in the guest, its command line's spec_rstack_overflow= (if any), what the kernel reports in
 /sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow, and the CPU, and it times 200,000
 read+write pairs of 512 B. It asserts the contract both ways: a guest whose command line asks for the
-microcode mitigation is not on Safe RET, and a guest that did not ask is never on the microcode-only
-mitigation. The syscall cost is reported, not judged: it is the number the flag moves.
+microcode mitigation runs it, or is not affected, or still runs another mitigation, never Safe RET's
+thunk and never no defence at all ("Vulnerable: No microcode"); a guest that did not ask is never on the
+microcode-only mitigation. The syscall cost is reported, not judged: it is the number the flag moves.
+It reads the guest kernel's own state, usually a template restore's: it proves what a guest booted with
+the token runs, not that this target's hosts add it (the host agent's unit tests do; with the flag off
+everywhere the check exercises the no-token side).
 """
 import re
 
@@ -49,8 +53,12 @@ def verdict(d):
     state = d["state"]
     if not state:
         return "the guest reports no spec_rstack_overflow state"
-    if d["token"] == "microcode" and "Safe RET" in state:
-        return f"the command line asks for spec_rstack_overflow=microcode but the guest reports {state!r}"
+    if d["token"] == "microcode":
+        ok = state in ("Vulnerable: Microcode, no safe RET", "Not affected") or (
+            state.startswith("Mitigation:") and "safe ret" not in state.lower())
+        if not ok:
+            return f"the command line asks for spec_rstack_overflow=microcode but the guest reports {state!r}"
+        return None
     if d["token"] in ("", "safe-ret") and state.startswith("Vulnerable: Microcode"):
         return f"the guest runs without Safe RET ({state!r}) although its command line did not ask for it"
     return None

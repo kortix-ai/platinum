@@ -29,16 +29,30 @@ class SRSOFollowsCmdline(unittest.TestCase):
     def test_a_token_that_did_not_take_fails(self):
         self.assertIn("asks for", s.verdict(s.parse("token=spec_rstack_overflow=microcode\n" + EU)))
 
+    def test_a_token_without_microcode_fails(self):
+        # Linux 6.8: microcode requested on a CPU without the IBPB-extending microcode = no SRSO defence.
+        for state in ("Vulnerable: No microcode", "Vulnerable", "Vulnerable: Safe RET, no microcode"):
+            out = FLAGGED.replace("Vulnerable: Microcode, no safe RET", state)
+            self.assertIn("asks for", s.verdict(s.parse(out)), state)
+
+    def test_a_token_on_a_cpu_with_another_mitigation_passes(self):
+        out = FLAGGED.replace("Vulnerable: Microcode, no safe RET", "Mitigation: IBPB")
+        self.assertIsNone(s.verdict(s.parse(out)))
+
     def test_microcode_mode_without_a_token_fails(self):
         self.assertIn("did not ask", s.verdict(s.parse(FLAGGED.split("\n", 1)[1])))
 
     def test_no_state_fails(self):
         self.assertIn("no spec_rstack_overflow", s.verdict(s.parse("pair_ns=1\n")))
 
-    def test_the_guest_script_runs_under_sh(self):
-        # The script's shape: every key it prints is one the parser reads.
-        for k in ("token=", "state=", "cpu=", "pair_ns="):
-            self.assertIn(k, s.GUEST_SRSO)
+    def test_the_guest_script_prints_what_the_parser_reads(self):
+        # Run under sh here (this machine's own /proc and /sys): every line it prints parses.
+        import subprocess
+        out = subprocess.run(["sh", "-c", s.GUEST_SRSO.replace("count=200000", "count=1000")],
+                             capture_output=True, text=True, check=True).stdout
+        d = s.parse(out)
+        self.assertTrue(d["cpu"])
+        self.assertIsInstance(d["pair_ns"], int)
 
 
 if __name__ == "__main__":
