@@ -61,7 +61,7 @@
     {
       "id": "apps/web related suites and typecheck",
       "kind": "unit",
-      "command": "cd apps/web && bun test test/subprocessors.test.ts test/marketing-pages.test.ts test/blog.test.ts test/seo-metadata.test.ts test/usage-next-limit.test.tsx: 43 pass, 0 fail; bun run typecheck: exit 0; infra/ci test_lanes_test: OK",
+      "command": "cd apps/web && bun test test/subprocessors.test.ts test/marketing-pages.test.ts test/blog.test.ts test/seo-metadata.test.ts test/usage-next-limit.test.tsx: 43 pass, 0 fail; bun run typecheck: exit 0",
       "result": "pass",
       "fails_without_change": false
     },
