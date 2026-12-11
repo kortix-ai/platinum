@@ -1240,7 +1240,10 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		pre = prelaunchRestoreCH(sandboxID, cpu, ramMb, chLog)
 	}
 	if pre != nil {
-		defer pre.abort() // a no-op after the release
+		// A no-op after the release. In its own goroutine: an abort waits for the
+		// gate to settle (its admission, or systemd-run's retries), and an early
+		// failure must reach the control plane's cold-boot fallback at once.
+		defer func() { go pre.abort() }()
 	}
 	// A warm restore cannot modify the mounted rootfs offline, but it can mint
 	// the host-only key before CH starts and overlap the public trust import
@@ -1384,13 +1387,18 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	tLaunch := time.Now()
 	// The release hands the jail to CH's user (its files all exist now) and the
 	// gate CH's command line: from the write on, the gate is CH, same pid, same scope.
+	// A gate that refused the arguments, or died while it waited, never ran CH:
+	// the classic launch takes over.
 	var cmd *exec.Cmd
 	launchedVia := "classic"
 	if pre != nil {
 		cmd, err = pre.release(args)
 		launchedVia = pre.via
+		if errors.Is(err, errPrelaunchGone) {
+			log.Printf("[host-agent] restore_clone %s: %v; launching classic", sandboxID, err)
+		}
 	}
-	if pre == nil || errors.Is(err, errPrelaunchArgs) {
+	if pre == nil || errors.Is(err, errPrelaunchArgs) || errors.Is(err, errPrelaunchGone) {
 		launchedVia = "classic"
 		cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)
 	}

@@ -119,6 +119,47 @@ func TestRestorePrelaunchOffByDefaultKeepsTheClassicLaunch(t *testing.T) {
 	}
 }
 
+// Under PT_CH_UID_PER_VM a restore keeps the classic launch: a gate allocated
+// its uid at the jail would outlive the allocator's launch grace behind a slow
+// reflink, and its reconcile kills a uid's non-CH processes after that.
+func TestRestorePrelaunchStaysOffWithAUidPerVM(t *testing.T) {
+	s := withRestoreSeams(t, "1")
+	t.Setenv(chUIDPerVMEnv, "1")
+	newPerVMHarness(t) // a working allocator: the uid would be handed out if this launch asked
+	if p := prelaunchRestoreCH("sbx_restorepervm", 2, 2048, restoreChLog(t)); p != nil {
+		p.abort()
+		t.Fatal("PT_CH_UID_PER_VM=1: the restore must launch classic, its uid allocated at the spawn")
+	}
+	if a, _, n := s.snapshot(); len(a) != 0 || n != 0 {
+		t.Fatalf("a scope was asked for (native %v, systemd-run %d)", a, n)
+	}
+}
+
+// A gate that died while the restore cloned (killed, OOM) never read its
+// go-ahead: release says so (errPrelaunchGone), and restoreCloneFrom launches
+// classic instead of failing the restore.
+func TestRestorePrelaunchDeadGateLetsTheClassicLaunchTakeOver(t *testing.T) {
+	withRestoreSeams(t, "1")
+	log := restoreChLog(t)
+	p := prelaunchRestoreCH("sbx_restoredead", 1, 1024, log)
+	if p == nil {
+		t.Fatal("no prelaunch with the flag on")
+	}
+	<-p.ready
+	if p.err != nil {
+		t.Fatalf("prelaunch: %v", p.err)
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGKILL)
+	_, _ = p.cmd.Process.Wait()
+	_, err := p.release([]string{"-c", "echo ran"})
+	if !errors.Is(err, errPrelaunchGone) {
+		t.Fatalf("release onto a dead gate = %v, want errPrelaunchGone (CH never ran: the classic launch may take over)", err)
+	}
+	if b, _ := os.ReadFile(log.Name()); strings.Contains(string(b), "ran") {
+		t.Fatal("a dead gate ran the command")
+	}
+}
+
 // Flag on: the gate is admitted into its pt-vm-<sandbox>-* scope through the
 // agent's own PID 1 connection, then waits there, running nothing, until the
 // go-ahead; the go-ahead runs CH's command as the admitted pid, so CH is in the
@@ -185,7 +226,7 @@ func TestRestorePrelaunchAbortBeforeTheGoAheadEndsTheGate(t *testing.T) {
 	if a, _, _ := s.snapshot(); len(a) != 1 || a[0] != pid {
 		t.Fatalf("admitted %v, gate %d", a, pid)
 	}
-	p.abort() // restoreCloneFrom's `defer pre.abort()` on a failure before the release
+	p.abort() // restoreCloneFrom's deferred abort on a failure before the release
 	deadline := time.Now().Add(5 * time.Second)
 	for gateAlive(pid) {
 		if time.Now().After(deadline) {
@@ -261,7 +302,7 @@ func TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn(t *testing.T
 		return i
 	}
 	jail, flag, pre, abort := at("os.MkdirAll(jailDir, chPerVMPrivateDirPerm())"), at("if restorePrelaunchEnabled() {"),
-		at("pre = prelaunchRestoreCH(sandboxID, cpu, ramMb, chLog)"), at("defer pre.abort()")
+		at("pre = prelaunchRestoreCH(sandboxID, cpu, ramMb, chLog)"), at("defer func() { go pre.abort() }()")
 	clone, tap, cfg, hot := at("cloneForkRootfs(img.rootfs, cloneRootfs)"), at("setupTAPDetached(tapName, newMac)"),
 		at("patchSnapshotConfig(cfgBytes,"), at("templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)")
 	rel, classic := at("cmd, err = pre.release(args)"), at("cmd, err = startCH(sandboxID, cpu, ramMb, args, chLog)")
@@ -269,8 +310,8 @@ func TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn(t *testing.T
 		t.Fatalf("order: jail %d, flag %d, prelaunch %d, abort %d, clone %d, tap %d, config %d, hot %d, release %d, classic %d",
 			jail, flag, pre, abort, clone, tap, cfg, hot, rel, classic)
 	}
-	if !strings.Contains(fn, "if pre == nil || errors.Is(err, errPrelaunchArgs) {") {
-		t.Fatal("startCH must take over when there is no prelaunch (flag off) or the gate refused the arguments")
+	if !strings.Contains(fn, "if pre == nil || errors.Is(err, errPrelaunchArgs) || errors.Is(err, errPrelaunchGone) {") {
+		t.Fatal("startCH must take over when there is no prelaunch (flag off), the gate refused the arguments or it died waiting")
 	}
 	if !strings.Contains(fn, " scope=%s (oldIp=") {
 		t.Fatal("the TOTAL line must say how CH got its scope (classic, native or systemd-run)")

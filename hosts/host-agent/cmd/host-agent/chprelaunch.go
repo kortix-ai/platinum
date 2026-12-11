@@ -34,6 +34,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 )
 
 // chGateScript reads one line from fd 3 and runs it; EOF, or a read error, is an
@@ -100,8 +101,14 @@ func prelaunchCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File
 // nil (the classic launch) unless PT_RESTORE_PRELAUNCH=1. A restore's arguments
 // are built later, at the release; they name no devices, so the privilege drop
 // is the one a create without GPUs gets. The gate is admitted natively.
+//
+// Not under PT_CH_UID_PER_VM: the uid would be allocated when the jail is made,
+// and the allocator's reconcile takes a uid whose process is not CH after its
+// launch grace (chUIDLaunchGrace) for a leak and kills it. A restore's gate can
+// wait that long behind a queued or slow reflink, so it keeps the classic launch,
+// whose uid is allocated at the spawn.
 func prelaunchRestoreCH(sandboxID string, cpu, ramMb int, chLog *os.File) *chPrelaunch {
-	if !restorePrelaunchEnabled() {
+	if !restorePrelaunchEnabled() || chPerVMEnabled() {
 		return nil
 	}
 	return prelaunchCHVia(sandboxID, cpu, ramMb, nil, chLog, "RESTORE", true)
@@ -186,6 +193,11 @@ func (p *chPrelaunch) start(build func() *exec.Cmd, chLog *os.File) {
 // held a newline or NUL. The gate is ended; launch the classic way (startCH).
 var errPrelaunchArgs = errors.New("CH arguments cannot travel through the gate")
 
+// errPrelaunchGone: the gate died while it waited (it never read its go-ahead),
+// so CH never ran and a classic launch may take over. A restore's gate waits
+// through the whole clone and warm, so restoreCloneFrom does take over.
+var errPrelaunchGone = errors.New("the gate was gone before its go-ahead")
+
 // release hands the jail to CH's user, then the gate its command line: from the
 // write on, the process is CH. An error means CH never ran: the gate is aborted
 // and the caller's start-failure cleanup applies, exactly as for startCH.
@@ -211,6 +223,11 @@ func (p *chPrelaunch) release(args []string) (*exec.Cmd, error) {
 		prepJailForCH(p.sandboxID, args)
 	}
 	_, err := p.w.WriteString(chExecLine(p.bin, args) + "\n")
+	if errors.Is(err, syscall.EPIPE) {
+		// The pipe has no reader: the gate was gone before its go-ahead and read
+		// nothing, so CH never ran.
+		err = fmt.Errorf("%w: %w", errPrelaunchGone, err)
+	}
 	if cerr := p.w.Close(); err == nil {
 		err = cerr
 	}

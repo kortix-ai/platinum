@@ -10,10 +10,12 @@ spawn only releases it (hosts/host-agent chprelaunch.go).
 
 N fresh browsers at once (console_events: no warm-pool bucket serves them, so each is a template restore). Every one
 must answer running. With host access, each restore's `restoreClone TOTAL` line is read from its host's journal. On a
-host whose agent runs with the flag, every restore must say scope=native or scope=systemd-run (its gate was released,
-not a classic launch), and launch= (the spawn: what the release still waited for) must be at most LAUNCH_P50_MAX_MS at
-p50 and LAUNCH_P95_MAX_MS at p95. A classic launch is one systemd-run and its scope job, ~17 ms on an idle host, 37 ms
-p50 / 54 ms p95 in a 40-browser burst on Dev. A host without the flag reports its classic launch= as the baseline.
+host whose agent runs with the flag in effect (PT_RESTORE_PRELAUNCH=1, and neither PT_CH_PRELAUNCH=0 nor
+PT_CH_UID_PER_VM=1, which keep the classic launch), every restore must say scope=native or scope=systemd-run (its gate
+was released, not a classic launch), and launch= (the spawn: what the release still waited for) must be at most
+LAUNCH_P50_MAX_MS at p50 and LAUNCH_P95_MAX_MS at p95 (nearest rank: of 12, one outlier is the max, not the p95). A
+classic launch is one systemd-run and its scope job, ~17 ms on an idle host, 37 ms p50 / 54 ms p95 in a 40-browser
+burst on Dev. A host without the flag reports its classic launch= as the baseline.
 
 The flag is a host.env knob read when the agent starts, so the check reads it and does not switch it: an agent restart
 during the gate would fail the other checks' commands in flight.
@@ -26,12 +28,13 @@ import gutil as g
 from core import Fail, Skip, check
 from checks_browsers import _create_running, browsers_on, failure_metric
 
-N = 8
+N = 12
 LAUNCH_P50_MAX_MS = 10
 LAUNCH_P95_MAX_MS = 40
-# "on" or "off": the flag as the running agent read it from host.env, then the agent's restore TOTAL lines.
-HOST_READ = ("pid=$(systemctl show -p MainPID --value platinum-host-agent); "
-             "if tr '\\0' '\\n' < /proc/$pid/environ | grep -qx 'PT_RESTORE_PRELAUNCH=1'; then echo on; else echo off; fi; "
+# "on" or "off": the flag in effect as the running agent read host.env, then the agent's restore TOTAL lines.
+HOST_READ = ("pid=$(systemctl show -p MainPID --value platinum-host-agent); env=$(tr '\\0' '\\n' < /proc/$pid/environ); "
+             "if echo \"$env\" | grep -qx 'PT_RESTORE_PRELAUNCH=1' && ! echo \"$env\" | grep -qx 'PT_CH_PRELAUNCH=0' "
+             "&& ! echo \"$env\" | grep -qx 'PT_CH_UID_PER_VM=1'; then echo on; else echo off; fi; "
              "journalctl -u platinum-host-agent --since '-20min' --no-pager -o cat | grep -F 'restoreClone TOTAL=' || true")
 SID = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=")
 LAUNCH = re.compile(r" launch=(\d+)ms")
@@ -84,11 +87,13 @@ def browsers_restore_launch_burst(ctx):
     PT_RESTORE_PRELAUNCH=1 every restore was released from its prelaunched gate and its launch= is at most
     10 ms p50 / 40 ms p95; a host without it reports its classic launch= as the baseline."""
     with browsers_on(ctx), failure_metric(ctx):
-        made, errs = [None] * N, []
+        made, errs, skips = [None] * N, [], []
 
         def one(i):
             try:
                 made[i] = _create_running(ctx, {"console_events": True})
+            except Skip as e:  # the browser template is still being built on this target
+                skips.append(str(e))
             except Exception as e:  # noqa: BLE001 - reported below as the check's failure
                 errs.append(f"browser {i}: {e}")
 
@@ -98,6 +103,8 @@ def browsers_restore_launch_burst(ctx):
         for t in ts:
             t.join()
         try:
+            if skips and not errs:
+                raise Skip(skips[0])
             if errs:
                 raise Fail(f"{len(errs)} of {N} browsers of the burst did not come up running: " + "; ".join(errs[:3]))
             hosts = g.target_hosts(ctx)
