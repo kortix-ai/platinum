@@ -113,6 +113,8 @@ const ALLOWED: Route[] = [
   'GET /internal/hosts/:hostId/direct-fleet',
   // Its direct listener's certificate: a CSR for the host's own wildcard (directCert.ts).
   'POST /internal/hosts/:hostId/direct-cert',
+  // Its control-plane TLS listener's self-signed certificate, pinned for its own previews (edgeTls.ts).
+  'POST /internal/hosts/:hostId/edge-tls',
   // The host's runner cache (apps/runner-cache): which runner VM is at a guest
   // address on this host. Pinned to the caller's own id by hostSelfGuard.
   'POST /internal/hosts/:hostId/runner-cache/binding',

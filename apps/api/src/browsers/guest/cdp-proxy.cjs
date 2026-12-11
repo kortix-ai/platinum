@@ -411,6 +411,13 @@ const KEEP_RETRY_MAX_MS = 1000;
  *  start-page focus and 6. In the env the capture hold exports before this proxy starts. */
 const HUMAN = process.env.PT_BROWSER_HUMAN === '1';
 const log = (...a) => console.log('[pt-cdp-proxy]', ...a);
+// The proxy's own start, once, when its injector session first attaches ([cdp-proxy] timing): boot is node's
+// start to here (booting and compiling this file), listen is here to the port taking clients (a create
+// returns once it does), injector is here to Chromium answering and the session attached (a client is
+// held until then). With the control plane's [browser-timing] ready= (browsers/service.ts) it splits a
+// create's connect into the proxy's start and Chromium's.
+const T0 = performance.now();
+const startTiming = { listen: null, logged: false };
 
 /** A live image (above). The run directory is root's: the supervisor writes the release there. */
 const LIVE = !!process.env.PT_BROWSER_LIVE_CLASS;
@@ -1290,6 +1297,11 @@ function startInjector() {
         return { platform: f.platform, n };
       };
       log(`injector attached (${v.product})`);
+      // Not a live image's proxy: it ran from its builder on, so its numbers would be the builder's.
+      if (!startTiming.logged && !LIVE) {
+        startTiming.logged = true;
+        console.log(`[cdp-proxy] timing boot=${Math.round(T0)}ms listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
+      }
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
@@ -2179,6 +2191,6 @@ srv.on('upgrade', async (q, c, head) => {
     hide(b, u, undefined, guarded);
   });
 });
-srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0');
+srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0', () => { startTiming.listen = Math.round(performance.now() - T0); });
 startInjector();
 startKeeper();

@@ -197,6 +197,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // admin analytics rollups (adminRollups.ts), built by each region's leader from its own tables
   'admin_usage_hourly', 'admin_inference_hourly', 'admin_inference_upstream_hourly', 'admin_op_latency_daily',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
+  // where the erasure of an archived org stands in this region (orgErasure.ts):
+  // each region erases its own rows and objects and keeps its own evidence row
+  'org_erasures',
   // one row per named-model inference request, written by the serving region
   'inference_requests',
   // coordination among this region's control planes

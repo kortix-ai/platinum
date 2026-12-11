@@ -1828,6 +1828,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
     const body = RegisterBody.parse(await c.req.json());
+    // The certificate the CP pins for this host's previews is written only by POST /:id/edge-tls,
+    // which validates it and dials it (edgeTls.ts): no registration body (installing or final)
+    // sets or replaces it.
+    if (body.metadata && typeof body.metadata === 'object') delete (body.metadata as Record<string, unknown>).edgeTls;
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
@@ -6850,6 +6854,38 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const { requestDirectCert } = await import('../directCert');
     const r = await requestDirectCert(hostId, await c.req.json().catch(() => null));
+    return c.json(r.body, r.status as any);
+  })
+  // THE HOST EDGE'S CONTROL-PLANE TLS CERTIFICATE (apps/edge/src/cpTls.ts, apps/api/src/edgeTls.ts):
+  // the edge publishes the self-signed certificate of its EDGE_CP_TLS_PORT listener, made with a
+  // key that never leaves the host; the CP dials it back on the host's public address and only then
+  // pins exactly it for this host's previews (flags.edge_tls). {withdraw: true} removes it (the
+  // listener is off or failed). Per-host key only: the shared admin token names no host, and a host
+  // can only ever set its own row.
+  //
+  // MUST be listed in hostConfinement.ts ALLOWED.
+  .post('/:id/edge-tls', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    let hostId = c.req.param('id');
+    if (hostId === 'self') {
+      if (!auth.hostId) return c.json({ error: '`self` needs a per-host key' }, 400);
+      hostId = auth.hostId;
+    } else { const guard = hostSelfGuard(c, hostId); if (guard) return guard; }
+    // The edge publishes at start and every 6 h.
+    if (!rateAllow(`edge-tls:${hostId}`, envFloat('PT_EDGE_TLS_RATE_PER_S', 0.05), envInt('PT_EDGE_TLS_BURST', 5))) {
+      await brakeShed('ratelimit');
+      c.header('Retry-After', String(spreadRetryAfterSeconds(60)));
+      return c.json({ error: 'rate limited', code: 'rate_limited' }, 429);
+    }
+    const { recordEdgeTls } = await import('../edgeTls');
+    const { edgeListenPort } = await import('../edgePort');
+    const r = await recordEdgeTls(hostId, await c.req.json().catch(() => null), edgeListenPort());
+    // A trust change for this host's previews, like a sealing key: recorded before the answer.
+    // The key's hash prefix only, never the certificate. A refused publish changes nothing (logged).
+    if (r.audit) {
+      await audit(c, r.audit.action, { resourceType: 'host', resourceId: hostId, sync: true, metadata: r.audit.metadata });
+    }
     return c.json(r.body, r.status as any);
   })
   .post('/:id/direct-sync', async (c) => {

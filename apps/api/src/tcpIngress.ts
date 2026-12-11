@@ -18,7 +18,8 @@ import { sql } from './db/client';
 import { PT_REGION } from './cpRegion';
 import { publicRegionForDatacenter } from './regions';
 import { resolveSandboxTcpUpstream, sandboxProxyWsBudget } from './sandboxProxy';
-import { prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import { EdgeTlsUnverified, prepareGuestWebSocket, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
+import { noteEdgeTlsFailure } from './edgeTls';
 import type { WsBudget } from '../../edge/src/wsBudget';
 import { reserveRequest } from './requestMeter';
 import { previewTokenSecret } from './hmac';
@@ -171,12 +172,20 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     try {
       const url = new URL(u.url);
       leg = await prepareGuestWebSocket(
-        { hostname: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 80), pathAndQs: (url.pathname || '/') + url.search, headers, host: headers.host },
+        // wss:// is the edge's pinned TLS port (edgeTls.ts): `u.tls` names its certificate and name.
+        { hostname: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || (url.protocol === 'wss:' ? 443 : 80)), pathAndQs: (url.pathname || '/') + url.search, headers, host: headers.host,
+          ...(u.tls ? { tls: u.tls } : {}) },
         { maxMessageBytes: EDGE_MAX_MESSAGE_BYTES, pendingBufferBytes: MAX_QUEUED },
         { budget: deps.budget ?? sandboxProxyWsBudget, sandboxKey: c.binding.sbxId, log: (l) => log(l.replace('[edge-ws]', `[tcp-ingress] :${c.binding.publicPort}`)) },
       );
     } catch (e: any) {
       meter?.release();
+      if (u.tls) {
+        let where = '?', port = 0;
+        try { const x = new URL(u.url); where = x.hostname; port = Number(x.port || 443); } catch {}
+        if (e instanceof EdgeTlsUnverified) noteEdgeTlsFailure(where, port, 'unverified', e.code);
+        else if (e?.status === undefined) noteEdgeTlsFailure(where, port, 'failed', String(e?.message ?? e));
+      }
       return close(c, `edge unavailable: ${e?.message ?? e}`);
     }
     if (c.socket.data.closed) { meter?.release(); try { leg.close(1000, 'client closed'); } catch {} return; }

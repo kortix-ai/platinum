@@ -1114,6 +1114,11 @@ const clearLegacyHolders = (ids: SQL): SQL[] => [
   sql`DELETE FROM juicefs_git_workspaces WHERE id IN ${LEGACY_W(ids)}`,
 ];
 
+/** The same two statements, for the org erasure's sandbox purge (orgErasure.ts):
+ *  one definition of what holds a sandbox row, not a second copy. */
+export const legacyHeldSql = legacyHeld;
+export const clearLegacyHoldersSql = clearLegacyHolders;
+
 const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
 const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
 
@@ -2448,6 +2453,9 @@ async function cycle(): Promise<void> {
       // The row goes; the S3 objects deliberately do NOT get reaped here (unlike
       // the 30-day tombstone sweep above), so these keys stay restorable by hand.
       // Bounded by the same 30 d / 200 rows, which is what makes that affordable.
+      // Kept 30 more days, not forever, while storage.org_erasure is on: the
+      // deletion ledger drives orgErasure.ts rowlessSandboxSweep and the
+      // backup becomes an orphan backup (orphanBackups.ts).
       console.warn(`[reconciler] DROPPING RETAINED failed-start row ${r.id} (org=${r.org_id}): bound reached `
         + `(${FAILED_START_KEEP_DAYS}d / ${FAILED_START_KEEP_MAX} rows). S3 objects KEPT — backup=${r.backup_s3_key ?? '-'} archive=${r.archive_s3_key ?? '-'} snap=${r.snap_refs_rootfs_key ?? '-'}`);
     }
