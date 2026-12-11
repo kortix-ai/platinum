@@ -9,6 +9,9 @@
 //              leader deletes what has expired (volumeS3.ts sweepS3Lifecycle).
 //   upload     limits on every object written through S3: its largest size,
 //              and the Content-Types it may have.
+//   public_read true: anyone may GET or HEAD an object by URL, unsigned, at
+//              /<volume id>/<key> (volumeS3.ts anonymousRead). Never a listing,
+//              never a write. Absent: every request is signed.
 //
 // Set as JSON (PUT /v1/volumes/:v/s3-config) or as S3 XML (PutBucketCors,
 // PutBucketLifecycleConfiguration). Both go through parseS3Config: one
@@ -19,7 +22,7 @@
 export type CorsRule = { id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number };
 export type LifecycleRule = { id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number };
 export type UploadLimits = { max_object_bytes?: number; content_types?: string[] };
-export type S3Config = { cors?: CorsRule[]; lifecycle?: LifecycleRule[]; upload?: UploadLimits };
+export type S3Config = { cors?: CorsRule[]; lifecycle?: LifecycleRule[]; upload?: UploadLimits; public_read?: true };
 
 /** A configuration that cannot be stored, and why. */
 export class S3ConfigError extends Error {
@@ -119,8 +122,8 @@ function uploadLimits(u: unknown): UploadLimits {
 /** A stored configuration from a JSON body; null (or {}) for none. Throws S3ConfigError. */
 export function parseS3Config(v: unknown): S3Config | null {
   if (v === null || v === undefined) return null;
-  if (!isObj(v)) throw bad('the S3 configuration is an object: {cors, lifecycle, upload}');
-  only(v, ['cors', 'lifecycle', 'upload'], 's3 config');
+  if (!isObj(v)) throw bad('the S3 configuration is an object: {cors, lifecycle, upload, public_read}');
+  only(v, ['cors', 'lifecycle', 'upload', 'public_read'], 's3 config');
   const out: S3Config = {};
   if (v.cors !== undefined && v.cors !== null) {
     if (!Array.isArray(v.cors) || v.cors.length > CORS_RULES_MAX) throw bad(`cors is a list of at most ${CORS_RULES_MAX} rules`);
@@ -133,6 +136,10 @@ export function parseS3Config(v: unknown): S3Config | null {
   if (v.upload !== undefined && v.upload !== null) {
     const u = uploadLimits(v.upload);
     if (Object.keys(u).length) out.upload = u;
+  }
+  if (v.public_read !== undefined && v.public_read !== null) {
+    if (typeof v.public_read !== 'boolean') throw bad('public_read must be true or false');
+    if (v.public_read) out.public_read = true;
   }
   return Object.keys(out).length ? out : null;
 }

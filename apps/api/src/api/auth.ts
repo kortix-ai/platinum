@@ -31,6 +31,7 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
+import { resolveVolumeScopes } from '../volumeScope';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
@@ -1350,7 +1351,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);
     }
     let scopes: string[];
-    try { scopes = normalizeScopes(body.scopes); }
+    try { scopes = await resolveVolumeScopes(auth.orgId, normalizeScopes(body.scopes)); }
     catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
     if (scopes.length > API_KEY_SCOPES_MAX) {
       return c.json({ error: `at most ${API_KEY_SCOPES_MAX} scopes per key`, code: 'bad_scope' }, 400);

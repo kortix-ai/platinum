@@ -136,17 +136,20 @@ Platinum never deletes data because a balance ran out. A stopped sandbox keeps i
 
 ## Sandbox limits
 
-Your organization's tier caps the size of one sandbox and how many templates it keeps. A create past a cap is refused with the cap it hit.
+Your organization's tier caps the size of one sandbox, the pool its running sandboxes share, and how many templates it keeps. A create past a cap is refused with the cap it hit.
 
-| Tier | Per sandbox | Templates |
-|---|---|---|
-| free | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
-| t1 | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
-| t2 | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
-| t3 | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
-| t4 | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+Tiers rise automatically as the organization pays. No request is needed and no card has to be saved. "Paid" counts payments for credit since October 30, 2026, net of refunds; promotional credit does not count.
 
-The tier also sets a pool: the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. Read your tier, caps, and current use:
+| Tier | Reached with | Pool | Per sandbox | Templates |
+|---|---|---|---|---|
+| free | A new organization | 4 vCPU, 8 GiB RAM, 40 GB disk | 2 vCPU, 2 GiB RAM, 10 GB disk | 10 |
+| t1 | Verified email and $5 paid | 10 vCPU, 10 GiB RAM, 100 GB disk | 4 vCPU, 4 GiB RAM, 20 GB disk | 20 |
+| t2 | Verified email and $25 paid | 64 vCPU, 128 GiB RAM, 1,000 GB disk | 8 vCPU, 16 GiB RAM, 50 GB disk | 50 |
+| t3 | Verified email and $100 paid | 128 vCPU, 256 GiB RAM, 2,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 200 |
+| t4 | Verified email and $500 paid | 256 vCPU, 512 GiB RAM, 4,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+| t5 | Verified email and $2,000 paid in the last 30 days | 512 vCPU, 1 TiB RAM, 8,000 GB disk | 16 vCPU, 32 GiB RAM, 100 GB disk | 500 |
+
+The pool is the total vCPU, RAM, and disk that the organization's running sandboxes may hold. A stopped or archived sandbox frees its share. A refund that takes the amount paid below a threshold lowers the tier again. Read your tier, caps, and current use:
 
 ```ts
 const quota = await client.request("GET", "/v1/auth/orgs/quota");
