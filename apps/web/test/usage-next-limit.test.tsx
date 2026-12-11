@@ -34,7 +34,7 @@ const onT1 = (): TierStatus => ({
 });
 
 test('an org below the next rung sees its pool, the amount still missing, and one Add credits action', () => {
-  const html = renderToStaticMarkup(<NextLimitRow status={onT1()} />);
+  const html = renderToStaticMarkup(<NextLimitRow status={onT1()} viewerIsOwner />);
   assert.match(html, /Next limit: 64\u00a0vCPU, 128\u00a0GB\u00a0memory, 1,000\u00a0GB\u00a0storage/);
   // Each item is held together, so a narrow screen wraps only at the commas.
   assert.equal(nextLimit(onT1())?.pool, '64\u00a0vCPU, 128\u00a0GB\u00a0memory, 1,000\u00a0GB\u00a0storage');
@@ -45,7 +45,7 @@ test('an org below the next rung sees its pool, the amount still missing, and on
 });
 
 test('only the next step: no tier keys, no higher rung, no current-tier numbers', () => {
-  const html = renderToStaticMarkup(<NextLimitRow status={onT1()} />);
+  const html = renderToStaticMarkup(<NextLimitRow status={onT1()} viewerIsOwner />);
   assert.doesNotMatch(html, /\bt[0-9]\b/);
   assert.doesNotMatch(html, /Tier \d/);
   assert.doesNotMatch(html, /128 vCPU|256 GB|\$100/);  // the rung after next
@@ -58,12 +58,12 @@ test('the action follows the structured requirement: email only → Verify email
   unverified.next = { tier: 't2', missing: ['Verify your email'] };
   const a = nextLimit(unverified);
   assert.deepEqual(a?.action, { label: 'Verify email', hash: 'billing' });
-  assert.match(renderToStaticMarkup(<NextLimitRow status={unverified} />), /Verify your email\./);
+  assert.match(renderToStaticMarkup(<NextLimitRow status={unverified} viewerIsOwner />), /Verify your email\./);
 
   const qualifies = onT1();
   qualifies.signals = { emailVerified: true, hasCard: false, cashPaidUsd: 25, cashRolling30dUsd: 25 };
   qualifies.next = { tier: 't2', missing: [] };
-  const html = renderToStaticMarkup(<NextLimitRow status={qualifies} />);
+  const html = renderToStaticMarkup(<NextLimitRow status={qualifies} viewerIsOwner />);
   assert.equal(nextLimit(qualifies)?.action, null);
   assert.doesNotMatch(html, /<button/);
   assert.match(html, /You qualify\. It applies on the next sync\./);
@@ -81,11 +81,11 @@ test('an admin who is not the owner: no Verify email action, and the email item 
   const s = ownerUnverified(30, ['Verify your email']);
   const n = nextLimit(s, { viewerIsOwner: false });
   assert.equal(n?.action, null);
-  assert.deepEqual(n?.missing, ['The owner verifies their email']);
+  assert.deepEqual(n?.missing, ['The owner needs to verify their email']);
   const html = renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner={false} />);
   assert.doesNotMatch(html, /<button/);
   assert.doesNotMatch(html, /Verify/);
-  assert.match(html, /The owner verifies their email\./);
+  assert.match(html, /The owner needs to verify their email\./);
   assert.match(html, /Next limit: 64 vCPU/);   // the row itself still shows
 });
 
@@ -93,28 +93,34 @@ test('an admin who is not the owner still gets Add credits when pay is missing; 
   const s = ownerUnverified(10, ['Verify your email', 'Pay $15.00 more']);
   const n = nextLimit(s, { viewerIsOwner: false });
   assert.deepEqual(n?.action, { label: 'Add credits', hash: 'billing' });
-  assert.deepEqual(n?.missing, ['The owner verifies their email', 'Pay $15.00 more']);
+  assert.deepEqual(n?.missing, ['The owner needs to verify their email', 'Pay $15.00 more']);
   const html = renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner={false} />);
   assert.equal((html.match(/<button/g) ?? []).length, 1);
   assert.match(html, />Add credits</);
-  assert.match(html, /The owner verifies their email\. Pay \$15\.00 more\./);
+  assert.match(html, /The owner needs to verify their email\. Pay \$15\.00 more\./);
   // Only the exact server string is reworded: anything else passes through as the server sent it.
   const other = ownerUnverified(10, ['Verify your email address', 'Pay $15.00 more (last 30 days)']);
   assert.deepEqual(nextLimit(other, { viewerIsOwner: false })?.missing, ['Verify your email address', 'Pay $15.00 more (last 30 days)']);
 });
 
-test('without the option, and for the owner, nothing changes: Verify email and the server wording', () => {
+test('for the owner, and for nextLimit() without the option, nothing changes: Verify email and the server wording', () => {
   const s = ownerUnverified(30, ['Verify your email']);
   const byDefault = nextLimit(s);
   assert.deepEqual(byDefault?.action, { label: 'Verify email', hash: 'billing' });
   assert.deepEqual(byDefault?.missing, ['Verify your email']);
   assert.deepEqual(nextLimit(s, {}), byDefault);
   assert.deepEqual(nextLimit(s, { viewerIsOwner: true }), byDefault);
-  const html = renderToStaticMarkup(<NextLimitRow status={s} />);
-  assert.equal(html, renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner />));
+  const html = renderToStaticMarkup(<NextLimitRow status={s} viewerIsOwner />);
   assert.match(html, />Verify email</);
   assert.match(html, /Verify your email\./);
-  assert.doesNotMatch(html, /The owner verifies/);
+  assert.doesNotMatch(html, /The owner needs to verify/);
+});
+
+test('the row requires the owner flag: a caller that leaves it out does not compile', () => {
+  // `bun run typecheck` fails if viewerIsOwner ever becomes optional again (the directive would be unused).
+  // @ts-expect-error viewerIsOwner is required
+  const forgot = <NextLimitRow status={null} />;
+  assert.equal(renderToStaticMarkup(forgot), '');
 });
 
 // The Plan panel's Tiers group lists the rungs and nothing else: the next step is the Usage row's job, on the same
@@ -157,7 +163,8 @@ test('renders nothing when there is nothing true to say', () => {
   ];
   for (const [why, status] of cases) {
     assert.equal(nextLimit(status), null, why);
-    assert.equal(renderToStaticMarkup(<NextLimitRow status={status} />), '', why);
+    assert.equal(renderToStaticMarkup(<NextLimitRow status={status} viewerIsOwner />), '', why);
+    assert.equal(renderToStaticMarkup(<NextLimitRow status={status} viewerIsOwner={false} />), '', why);
   }
 });
 
@@ -176,6 +183,7 @@ test('the Organization page loads the plan once and shows the row under the pool
   assert.match(src, /const tier = useTierStatus\(api, canViewPlan, authedAt\)/);
   assert.match(src, /\{canViewPlan && <NextLimitRow status=\{tier\.status\} viewerIsOwner=\{isOwner\} \/>\}/);
   // The owner bit is the viewer's org membership role, nothing looser (an admin or a platform admin is not the owner).
+  assert.match(src, /const myRole = me\?\.orgRole \?\? activeOrg\?\.role \?\? 'member';/);
   assert.match(src, /const isOwner = myRole === 'owner';/);
   assert.match(src, /<PlanPanel api=\{api\} canManage=\{canViewPlan\} authedAt=\{authedAt\} tier=\{tier\} \/>/);
   // Inside the Usage group, after Storage and before Sandboxes.

@@ -198,7 +198,7 @@ export function nextLimit(s: TierStatus | null | undefined, { viewerIsOwner = tr
   const pool = [item(cpu, 'vCPU'), item(Math.round(ramMb / 1024).toLocaleString(), 'GB', 'memory'), item(disk, 'GB', 'storage')].join(', ');
   const missing = (Array.isArray(s.next.missing) ? s.next.missing : [])
     .filter((m) => typeof m === 'string' && m.trim() !== '')
-    .map((m) => (!viewerIsOwner && m === VERIFY_EMAIL ? 'The owner verifies their email' : m));
+    .map((m) => (!viewerIsOwner && m === VERIFY_EMAIL ? 'The owner needs to verify their email' : m));
 
   // The action follows the structured requirement, not the server's wording.
   // Credits, cards and the verify-email prompt all live on the Billing tab; the
@@ -217,7 +217,9 @@ export function nextLimit(s: TierStatus | null | undefined, { viewerIsOwner = tr
   return { pool, missing, action };
 }
 
-export function NextLimitRow({ status, viewerIsOwner = true }: { status: TierStatus | null; viewerIsOwner?: boolean }) {
+// viewerIsOwner is required: every caller says whose page this is, so none can
+// show an admin the owner's Verify email action by forgetting it.
+export function NextLimitRow({ status, viewerIsOwner }: { status: TierStatus | null; viewerIsOwner: boolean }) {
   const n = nextLimit(status, { viewerIsOwner });
   if (!n) return null;
   return (
