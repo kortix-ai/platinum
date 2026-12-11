@@ -1004,8 +1004,9 @@ export interface EnqueueArgs {
   phase?: (name: string, ms: number) => void;
   // The owner of a template capture's builder (seedBaker.ts): its template's org (null for a platform
   // template) and whether the template is a browser's. withGuestSrso decides from it; a builder without it
-  // gets no guestSrso.
-  guestSrsoOwner?: { orgId: string | null; browser: boolean };
+  // gets no guestSrso. `ask`, when set, is the owner's answer the caller already took (seedBaker.ts decides
+  // once, before it reads the lineage); unset, withGuestSrso asks for orgId.
+  guestSrsoOwner?: { orgId: string | null; browser: boolean; ask?: boolean };
 }
 
 /**
@@ -1524,7 +1525,8 @@ export function withGuestSrso(args: EnqueueArgs, payload: unknown, replay: { org
   try {
     let ask: boolean;
     if (args.guestSrsoOwner) {
-      ask = !args.guestSrsoOwner.browser && guestSrsoMicrocodeEnabled(args.guestSrsoOwner.orgId);
+      const owner = args.guestSrsoOwner;
+      ask = !owner.browser && (owner.ask ?? guestSrsoMicrocodeEnabled(owner.orgId));
     } else {
       if (!replay.rowRead) return unchanged;
       const meta = replay.metadata as { browser_id?: unknown; snapshotBuilder?: unknown } | null | undefined;

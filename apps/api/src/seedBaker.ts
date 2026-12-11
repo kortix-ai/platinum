@@ -695,7 +695,8 @@ export async function captureLineage(tpl: { buildSpec?: unknown }, read: (id: st
   for (let i = 0; i < max && typeof spec?.derived_from === 'string'; i++) {
     let parent: { name: string; buildSpec?: unknown } | undefined;
     try { parent = await read(spec.derived_from); } catch { return [...out, `${SRSO_BROWSER_PREFIXES[0]}lineage-unread`]; }
-    if (!parent) break;
+    // A parent that is gone is a lineage that cannot be read either.
+    if (!parent) return [...out, `${SRSO_BROWSER_PREFIXES[0]}lineage-unread`];
     out.push(parent.name);
     spec = parent.buildSpec as { derived_from?: unknown } | null | undefined;
   }
@@ -977,8 +978,11 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
 
   // The templates this one was derived from, for its guest SRSO mode: a template derived from a browser
   // template (a live one, from the headless template) is a browser's (guestSrsoOwnerFor).
-  // Read only when the owner asks at all: off (the default), a capture reads nothing more.
-  const lineage = guestSrsoMicrocodeEnabled(tpl.orgId) ? await captureLineage(tpl, async (id) => {
+  // Decided once, here (EnqueueArgs.guestSrsoOwner.ask): the enqueue does not read the flag again, so a flag
+  // that flips in between never captures a template whose lineage was not read. Off (the default), a capture
+  // reads nothing more.
+  const srsoAsk = guestSrsoMicrocodeEnabled(tpl.orgId);
+  const lineage = srsoAsk ? await captureLineage(tpl, async (id) => {
     const [p] = await db.select({ name: templates.name, buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, id)).limit(1);
     return p;
   }) : [];
@@ -1033,7 +1037,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       },
       // The capture's owner decides its guest's SRSO mode (hostCommandPolicy.ts withGuestSrso): the
       // template's org, or the global flag for a platform template; a browser template never.
-      guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId),
+      guestSrsoOwner: { ...guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId), ask: srsoAsk },
     }, tx);
   });
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so

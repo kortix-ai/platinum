@@ -77,7 +77,7 @@ test('never a browser: a browser sandbox keeps Safe RET whatever its org or the 
 
 test('a template capture follows its owner, and a browser template never gets it', async () => {
   __setConfigValueForTest('limits.org_overrides', { org_on: { guestSrsoMicrocode: true } });
-  const builder = (owner?: { orgId: string | null; browser: boolean }) =>
+  const builder = (owner?: { orgId: string | null; browser: boolean; ask?: boolean }) =>
     ({ ...cmd('sandbox.create', { cpu: 8 }), replayKnown: { ...known({ pool: true, snapshotBuilder: true, snapshotName: 'stateful-tpl_x' }), orgId: 'org_pool_warm_internal' }, ...(owner ? { guestSrsoOwner: owner } : {}) });
   // An org template captured with the org's override carries it.
   expect((await sent(builder(guestSrsoOwnerFor(['my-node22'], 'org_on')))).guestSrso).toBe('microcode');
@@ -94,6 +94,9 @@ test('a template capture follows its owner, and a browser template never gets it
   }
   expect(guestSrsoOwnerFor(['browser-3d8e0ae1-45a3b009'], null).browser).toBe(true);
   expect((await sent(builder(guestSrsoOwnerFor(['browser-mine'], 'org_on')))).guestSrso).toBeUndefined();
+  // The baker's own answer wins over a flag that flipped after it read the lineage: asked no, nothing.
+  expect((await sent(builder({ orgId: null, browser: false, ask: false }))).guestSrso).toBeUndefined();
+  expect((await sent(builder({ orgId: null, browser: true, ask: true }))).guestSrso).toBeUndefined();
   // A builder whose owner the baker did not name gets nothing, flag or not.
   expect((await sent(builder())).guestSrso).toBeUndefined();
 });
@@ -122,6 +125,9 @@ test('live browser templates and every template derived from a browser one are b
   // A lineage that cannot be read counts as a browser's: never the microcode mode on a guess.
   const failed = await captureLineage({ buildSpec: { derived_from: 'tpl_x' } }, async () => { throw new Error('reset'); });
   expect(guestSrsoOwnerFor(['plain', ...failed], 'org_on').browser).toBe(true);
+  // A parent that is gone counts the same.
+  const gone = await captureLineage({ buildSpec: { derived_from: 'tpl_gone' } }, async () => undefined);
+  expect(guestSrsoOwnerFor(['plain', ...gone], 'org_on').browser).toBe(true);
   // A plain derived lineage stays plain.
   const plain = await captureLineage({ buildSpec: { derived_from: 'tpl_p' } }, async () => ({ name: 'node22' }));
   expect(guestSrsoOwnerFor(['plain', ...plain], 'org_on').browser).toBe(false);
@@ -130,7 +136,7 @@ test('live browser templates and every template derived from a browser one are b
 test('the baker hands its capture owner, lineage included, to the builder create', () => {
   const src = readFileSync(new URL('./seedBaker.ts', import.meta.url), 'utf8');
   const body = src.slice(src.indexOf('async function buildSnapshotTemplate('), src.indexOf('async function maintainOnce('));
-  expect(body).toContain('guestSrsoOwner: guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId),');
+  expect(body).toContain('guestSrsoOwner: { ...guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId), ask: srsoAsk },');
   expect(body.indexOf('const lineage = ')).toBeGreaterThan(0);
   expect(body.indexOf('const lineage = ')).toBeLessThan(body.indexOf('guestSrsoOwner:'));
 });
