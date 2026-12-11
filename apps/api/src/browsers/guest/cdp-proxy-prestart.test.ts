@@ -69,7 +69,9 @@ function kernelRandomWith(byte: number) {
     closeSync: () => {},
   };
   // As in node 22: getRandomValues on the module is a getter that forwards to the WebCrypto object.
-  const web: any = {}, crypto: any = { webcrypto: web }, g: any = { Math: {}, crypto: web };
+  const real = require('node:crypto');
+  const web: any = {}, g: any = { Math: {}, crypto: web };
+  const crypto: any = { webcrypto: web, createECDH: real.createECDH, createPrivateKey: real.createPrivateKey, createPublicKey: real.createPublicKey, generateKeyPairSync: real.generateKeyPairSync };
   Object.defineProperty(crypto, 'getRandomValues', { get: () => (v: Uint8Array) => web.getRandomValues(v), configurable: false });
   install(fs, crypto, g);
   return { crypto, g, opened, reads: () => reads };
@@ -88,6 +90,11 @@ test('after its release every random value the proxy draws comes from the kernel
   expect((await new Promise<Buffer>((r) => k.crypto.randomBytes(3, (_e: unknown, x: Buffer) => r(x)))).toString('hex')).toBe('ffffff');
   expect(k.crypto.randomBytes(5000).length).toBe(5000); // a large draw is read directly
   expect(new Set(k.opened)).toEqual(new Set(['/dev/urandom']));
+  // The proof certificate's EC key: its secret is the pool's bytes, not OpenSSL's draw.
+  const one = kernelRandomWith(1);
+  const { privateKey, publicKey } = one.crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  expect(privateKey.export({ format: 'jwk' }).d).toBe(Buffer.alloc(32, 1).toString('base64url'));
+  expect(publicKey.asymmetricKeyType).toBe('ec');
   const z = kernelRandomWith(0);
   expect(z.g.Math.random()).toBe(0);
   expect(z.crypto.randomInt(5, 9)).toBe(5);
@@ -107,11 +114,15 @@ test('the release replaces the random sources before anything reads the create\'
 });
 
 test('no module the proxy loads draws from OpenSSL where kernelRandom cannot replace it', () => {
+  // The one key the guest modules generate is the proof's EC P-256 key, which kernelRandom makes itself.
   for (const f of ['cdp-proxy.cjs', 'cdp-filter.cjs', 'captcha-solver.cjs', 'origin-guard.cjs', 'screen.cjs', 'stealth.cjs']) {
-    const src = readFileSync(join(import.meta.dir, f), 'utf8');
+    const src = readFileSync(join(import.meta.dir, f), 'utf8')
+      .replace("crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })", 'KERNEL_RANDOM_EC_KEY')
+      .replace(/\/\/ kernelRandom:begin[\s\S]*\/\/ kernelRandom:end/, '');
     const hit = src.match(/generateKeyPair(Sync)?\(|generateKey(Sync)?\(|\.generateKeys\(|createDiffieHellman|generatePrime/);
     expect({ f, hit: hit?.[0] ?? null }).toEqual({ f, hit: null });
   }
+  expect(readFileSync(join(import.meta.dir, 'cdp-filter.cjs'), 'utf8')).toContain("crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })");
 });
 
 test('nothing above the prestart block reads the env or draws a random value', () => {

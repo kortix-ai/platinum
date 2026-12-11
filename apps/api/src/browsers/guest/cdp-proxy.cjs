@@ -306,7 +306,7 @@ if (process.env.PT_PROXY_PRESTART_FIFO) {
  *  restore (clone hygiene). Node's own generators were seeded before the image was taken, so their
  *  state is the same in every browser made from it, and a restore is not a fork (same pid): V8's
  *  Math.random state, and OpenSSL's DRBG behind node's crypto, would hand every clone the same
- *  values (the captcha solver's pointer paths, stealth.cjs's MARK, cdp-filter's proof certificate).
+ *  values (the captcha solver's pointer paths, stealth.cjs's MARK, cdp-filter's proof certificate key).
  *  So every JS-level random source of this process is replaced here, at the release, before its
  *  first draw. What stays the image's: OpenSSL's draws inside a TLS handshake (only the policy
  *  proof's TLS server on 127.0.0.1, which serves a fixed page to this guest's own Chromium), V8's
@@ -350,6 +350,19 @@ function kernelRandom(fs0, crypto, g) {
   };
   crypto.randomUUID = uuid;
   if (crypto.webcrypto) crypto.webcrypto.randomUUID = uuid;
+  // The one key generated in this process, the policy proof's (cdp-filter.cjs selfSignedCert): an EC
+  // P-256 key, whose secret OpenSSL would draw inside the call. Made here from the pool instead; a value
+  // outside the curve's order is drawn again. Any other key type has no caller here (a test holds the
+  // guest modules to this one) and goes to OpenSSL.
+  const generateKeyPairSync = crypto.generateKeyPairSync;
+  crypto.generateKeyPairSync = (type, opts) => {
+    if (type !== 'ec' || !opts || !['prime256v1', 'P-256'].includes(opts.namedCurve) || opts.publicKeyEncoding || opts.privateKeyEncoding) return generateKeyPairSync(type, opts);
+    const ecdh = crypto.createECDH('prime256v1');
+    for (;;) { try { ecdh.setPrivateKey(bytes(32)); break; } catch { /* not a valid P-256 scalar */ } }
+    const pub = ecdh.getPublicKey(), b64 = (x) => Buffer.from(x).toString('base64url');
+    const privateKey = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: b64(ecdh.getPrivateKey()), x: b64(pub.subarray(1, 33)), y: b64(pub.subarray(33)) } });
+    return { privateKey, publicKey: crypto.createPublicKey(privateKey) };
+  };
   crypto.randomInt = (min, max, cb) => {
     if (typeof max !== 'number') { cb = max; max = min; min = 0; }
     const range = max - min, lim = 281474976710656 - (281474976710656 % range);

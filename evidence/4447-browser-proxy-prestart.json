@@ -50,7 +50,7 @@
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::a prestarted proxy listens only once its hold releases it",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 19 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail) it listened before the release"
@@ -58,15 +58,15 @@
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::after its release every random value the proxy draws comes from the kernel pool",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 19 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail) no kernelRandom in the proxy: Math.random, randomBytes, randomUUID and getRandomValues stay node's generators"
+      "without_change": "cdp-proxy.cjs from gh/main, branch tests, 2026-12-11 14:52 UTC: (fail) no kernelRandom in the proxy: Math.random, randomBytes, randomUUID, getRandomValues and the proof's EC key stay node's and OpenSSL's generators"
     },
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::the release replaces the random sources before anything reads the create's env",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 19 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail)"
@@ -74,15 +74,14 @@
     {
       "id": "apps/api/src/browsers/guest/cdp-proxy-prestart.test.ts::no module the proxy loads draws from OpenSSL where kernelRandom cannot replace it",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 19 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
       "result": "pass",
-      "fails_without_change": true,
-      "without_change": "cdp-proxy.cjs and cdp-filter.cjs from gh/main, branch tests, each test alone, 2026-12-11 14:52 UTC: (fail) cdp-filter.cjs generateKeyPairSync: the policy proof's key from OpenSSL's generator"
+      "fails_without_change": false
     },
     {
       "id": "apps/api/src/browsers/proxyPrestart.test.ts::headless: a builder whose proxy never parks takes its image without the prestart",
       "kind": "unit",
-      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts: 19 pass, 0 fail",
+      "command": "cd apps/api && bun test ./src/browsers/guest/cdp-proxy-prestart.test.ts ./src/browsers/proxyPrestart.test.ts ./src/browserProxyPrestartEnv.test.ts ./src/browsers/restrictedCdp.test.ts ./src/browsers/image.test.ts: 102 pass, 0 fail",
       "result": "pass",
       "fails_without_change": false
     }
@@ -108,6 +107,7 @@
     "apps/api/src/browsers/guest/cdp-proxy.cjs",
     "apps/api/src/seedBaker.ts",
     "apps/api/src/config.ts",
-    "verify/giga/checks_browsers_proxy_prestart.py"
+    "verify/giga/checks_browsers_proxy_prestart.py",
+    "apps/api/src/browsers/restrictedCdp.test.ts"
   ]
 }
