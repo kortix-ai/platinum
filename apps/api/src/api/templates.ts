@@ -2012,7 +2012,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [updated] = await dbGlobal.select().from(templates).where(eq(templates.id, id)).limit(1);
     await audit(c, 'template.update', { resourceType: 'template', resourceId: id,
       metadata: { fields: Object.keys(set) } });
-    return c.json(updated ? publicTemplate(auth, updated) : updated);
+    // The public region, as list and get answer it: the row stores the datacenter (fr-par).
+    return c.json(updated ? publicTemplate(auth, { ...updated, region: publicRegionForDatacenter(updated.region) }) : updated);
   })
 
   // POST /v1/templates/:id/cancel  — CANCEL an in-flight build (2026-07-22).
