@@ -170,10 +170,14 @@ function journalStream(s: SessionRow, after: number, messages: boolean, signal: 
       let sent = after;
       let quiet = 0;
       const until = Date.now() + JOURNAL_STREAM_MAX_MS;
+      // Ends when a stopped session wakes (the client reconnects with its last
+      // id and gets the live stream), or after JOURNAL_STREAM_MAX_MS. A session
+      // already `ready` whose sandbox could not be confirmed is followed here
+      // until the cap instead: its journal keeps coming.
+      const startedReady = (await sessionStatus(s.id)) === 'ready';
       while (!stopped) {
-        // Woken meanwhile, or open long enough: end it; the client reconnects
-        // with its last id and gets the live stream (or a fresh one of these).
-        if ((await sessionStatus(s.id)) === 'ready' || Date.now() > until) { try { ctrl.close(); } catch { /* closed */ } break; }
+        const status = await sessionStatus(s.id);
+        if ((!startedReady && status === 'ready') || status === 'deleted' || Date.now() > until) { try { ctrl.close(); } catch { /* closed */ } break; }
         if (messages) {
           for (const m of await messagesChangedSince(s, sent)) {
             write(`id: ${m.rev}\nevent: message\ndata: ${JSON.stringify(m)}\n\n`);

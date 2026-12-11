@@ -233,8 +233,12 @@ function refuseSessionVolume(ref: string, name: string) {
 
 /** The platform's answers for a sandbox that is gone or will never run again. */
 const DEAD_STATES = ['error', 'failed', 'deleted', 'deleting', 'destroyed'];
-/** A create that names a volume an old sandbox is still letting go of. */
-const VOLUME_HELD = ['exclusive_volume_busy', 'exclusive_volume_flushing', 'volume_busy', 'volume_in_use'];
+/**
+ * A create that names a volume an old sandbox is still letting go of: busy,
+ * its last writes still being saved (volume_flushing), unsaved, in use. The
+ * platform says to retry shortly.
+ */
+const volumeHeld = (code: unknown) => typeof code === 'string' && /^(exclusive_|root_)?volume_(busy|flushing|unsaved|in_use)$/.test(code);
 
 export class PlatinumProvisioner implements Provisioner {
   readonly kind = 'platinum' as const;
@@ -369,7 +373,7 @@ export class PlatinumProvisioner implements Provisioner {
         idempotencyKey = `agent-create-${crypto.randomUUID()}`;
       } else if (buildPending(created) && Date.now() < buildUntil) {
         await Bun.sleep(Math.min(Math.max(Number(created.body?.retry_after) || 10, 2), 30) * 1000);
-      } else if (created.status === 409 && VOLUME_HELD.includes(created.body?.code) && Date.now() < heldUntil) {
+      } else if (created.status === 409 && volumeHeld(created.body?.code) && Date.now() < heldUntil) {
         await Bun.sleep(2000);
       } else break;
       created = await create();
