@@ -6881,6 +6881,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { recordEdgeTls } = await import('../edgeTls');
     const { edgeListenPort } = await import('../edgePort');
     const r = await recordEdgeTls(hostId, await c.req.json().catch(() => null), edgeListenPort());
+    // A trust change for this host's previews, like a sealing key: recorded before the answer.
+    // The key's hash prefix only, never the certificate. A refused publish changes nothing (logged).
+    if (r.audit) {
+      await audit(c, r.audit.action, { resourceType: 'host', resourceId: hostId, sync: true, metadata: r.audit.metadata });
+    }
     return c.json(r.body, r.status as any);
   })
   .post('/:id/direct-sync', async (c) => {

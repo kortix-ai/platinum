@@ -62,6 +62,10 @@ const leg = async () => { forgetPreviewRoute(sbx); return resolveSandboxTcpUpstr
 dbTest('pinned once this CP completed a handshake on the host\'s address; read back by the route as the pin', async () => {
   const r = await recordEdgeTls(host, { cert: served.certPem, port: first.port! }, 80);
   expect(r.status).toBe(200);
+  // What the route audits: the key's hash prefix and the port, never the certificate.
+  expect(r.audit).toEqual({ action: 'host.edge_tls.pinned', metadata: {
+    spki: served.spki.slice(0, 16), port: first.port, not_after: r.body.not_after, changed: true, prev_spki: null } });
+  expect(JSON.stringify(r.audit)).not.toContain('BEGIN CERTIFICATE');
   const md = await pinOf();
   expect(md.edgeOk).toBe(true);
   expect(md.cordoned).toBe(false);
@@ -110,7 +114,8 @@ dbTest('a peer that accepts TCP and never answers the handshake: refused within 
 
 dbTest('a withdrawal removes the pin and nothing else; under require the host then gets no leg', async () => {
   const w = await recordEdgeTls(host, { withdraw: true }, 80);
-  expect(w).toEqual({ status: 200, body: { ok: true, withdrawn: true } });
+  expect(w).toEqual({ status: 200, body: { ok: true, withdrawn: true },
+    audit: { action: 'host.edge_tls.withdrawn', metadata: { withdrawn: true, prev_spki: renewed.spki.slice(0, 16) } } });
   const md = await pinOf();
   expect(md.edgeTls).toBeUndefined();
   expect(md.edgeOk).toBe(true);

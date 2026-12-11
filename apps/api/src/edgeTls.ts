@@ -196,12 +196,20 @@ export const verifyEdgeTlsReachable: EdgeTlsReach = (address, port, tls) => new 
  *   withdraw  {withdraw: true}: the edge's listener is off or could not start. The pin goes, loudly:
  *             under prefer the host's legs are in clear (counted), under require they are refused.
  */
-export async function recordEdgeTls(hostId: string, body: unknown, plainPort: number, deps: { reach?: EdgeTlsReach } = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+/** What the route audits for a call that changed (or re-asserted) the pin: never the PEM, only the key's hash prefix. */
+export type EdgeTlsAudit = { action: 'host.edge_tls.pinned' | 'host.edge_tls.withdrawn'; metadata: Record<string, unknown> };
+
+export async function recordEdgeTls(hostId: string, body: unknown, plainPort: number, deps: { reach?: EdgeTlsReach } = {}): Promise<{ status: number; body: Record<string, unknown>; audit?: EdgeTlsAudit }> {
   if (body && typeof body === 'object' && (body as { withdraw?: unknown }).withdraw === true) {
     const gone = rowsOf(await db.execute(sql`
-      UPDATE hosts SET metadata = metadata - 'edgeTls' WHERE id = ${hostId} AND metadata ? 'edgeTls' RETURNING id`));
+      WITH prev AS (SELECT metadata->'edgeTls'->>'spki' AS spki FROM hosts WHERE id = ${hostId})
+      UPDATE hosts SET metadata = metadata - 'edgeTls' WHERE id = ${hostId} AND metadata ? 'edgeTls'
+      RETURNING (SELECT spki FROM prev) AS prev_spki`));
     if (gone.length) console.warn(`[edge-tls] ${hostId}: its edge WITHDREW its certificate (listener off or not started): legs to it are in clear under flags.edge_tls=prefer, refused under require`);
-    return { status: 200, body: { ok: true, withdrawn: gone.length > 0 } };
+    return {
+      status: 200, body: { ok: true, withdrawn: gone.length > 0 },
+      audit: { action: 'host.edge_tls.withdrawn', metadata: { withdrawn: gone.length > 0, prev_spki: (gone[0]?.prev_spki ?? '').slice(0, 16) || null } },
+    };
   }
   const v = validateEdgeTlsCert(body, plainPort);
   if (!v.ok) {
@@ -229,5 +237,12 @@ export async function recordEdgeTls(hostId: string, body: unknown, plainPort: nu
   if (prev.prev_spki !== v.record.spki || Number(prev.prev_port) !== v.record.port) {
     console.log(`[edge-tls] ${hostId}: pinned certificate ${prev.prev_spki ? `${prev.prev_spki.slice(0, 16)} -> ` : ''}${v.record.spki.slice(0, 16)} on port ${v.record.port} (until ${v.record.notAfter})`);
   }
-  return { status: 200, body: { ok: true, port: v.record.port, spki: v.record.spki, not_after: v.record.notAfter } };
+  const changed = prev.prev_spki !== v.record.spki || Number(prev.prev_port) !== v.record.port;
+  return {
+    status: 200, body: { ok: true, port: v.record.port, spki: v.record.spki, not_after: v.record.notAfter },
+    audit: { action: 'host.edge_tls.pinned', metadata: {
+      spki: v.record.spki.slice(0, 16), port: v.record.port, not_after: v.record.notAfter, changed,
+      prev_spki: prev.prev_spki ? prev.prev_spki.slice(0, 16) : null,
+    } },
+  };
 }
