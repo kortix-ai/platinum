@@ -769,8 +769,18 @@ export async function recoverVolumeMoves() {
 async function withRecovery(volumeId: string, lease: MoveLease, run: () => Promise<D2sOutcome>): Promise<D2sOutcome> {
   try {
     await reconcileMove(volumeId, lease);
-    try { return await run(); }
-    finally { await reconcileMove(volumeId, lease); }
+    let outcome: D2sOutcome | undefined;
+    try { outcome = await run(); }
+    finally {
+      try { await reconcileMove(volumeId, lease); }
+      catch (e: any) {
+        // A failed move and a pending recovery are both actionable. Keep
+        // the original failing step, and never report success until reconciled.
+        if (outcome?.result !== 'failed') throw e;
+        outcome.detail = [outcome.detail, `recovery pending: ${e.message}`].filter(Boolean).join('; ');
+      }
+    }
+    return outcome;
   } catch (e: any) {
     return { volumeId, result: 'failed', step: 'recovery', detail: e.message };
   } finally { await lease.release(); }
