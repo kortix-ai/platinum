@@ -1154,6 +1154,13 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
   let final: string;
   let copied: string | null;
   try {
+    // Serialize with submitCommit before draining. Otherwise an API write
+    // can enqueue a side commit after settle without changing the head.
+    // Recovery removes the fence even if this worker dies before the flip.
+    await db.transaction(async (tx: any) => {
+      await tx.execute(sql`SELECT id FROM volumes WHERE id = ${volumeId} FOR NO KEY UPDATE`);
+      await journalMove(tx, volumeId, lease);
+    });
     if (hooks.beforeFinal) await hooks.beforeFinal();
     if (!(await settle(volumeId))) return putBack('busy', 'settle', 'the final commits did not land in time');
     final = await drive.head();
@@ -1518,7 +1525,7 @@ function blockSides(vol: VolumeRecord): BlockSides {
  * does not fit the org's largest block volume.
  */
 async function blockClass(vol: VolumeRecord): Promise<{ gib: number; bytes: number; files: number } | { tooLarge: string }> {
-  const m = await sfsMeter(vol.id, 10_000);
+  const m = await retrying(() => sfsMeter(vol.id, 10_000));
   const { volNewGiB, volMaxGiB } = volLimits(vol.orgId);
   const gib = classFor(Number(m.bytes), Number(m.files), volNewGiB, volMaxGiB);
   if (gib === null) return { tooLarge: `it holds ${m.bytes} bytes in ${m.files} entries, more than a ${volMaxGiB} GiB block volume of this organization takes` };

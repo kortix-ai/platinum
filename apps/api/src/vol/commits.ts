@@ -9,7 +9,7 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pipelinedTransaction } from '../db/pipeline';
-import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
+import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeMoveRecovery } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { K, retiredNumber } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
@@ -887,6 +887,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // goes along on the chance it is needed; a sole writer's commit ignores it.
     const authorize = argsIn.authorize;
     const wantGiven = !!args.mountId;
+    // Only the conversion engine writes the hidden block tree while shared.
+    // Attribution from the request cannot select this internal author.
+    const apiWrite = args.headKind === 'api' && !(args.authorKind === 'system' && args.authorId === 'drive-to-shared');
     const one = (r: any[] | undefined) => r?.[0] ?? null;
     // BEGIN goes ahead of this batch (tx.send), so it is the transaction's
     // first round trip as well as its reads'.
@@ -898,12 +901,18 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       ...(args.baseCommitId ? [tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1)] : []),
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, args.volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1),
+      // A separate statement after the volume lock sees a fence that
+      // committed while the lock waited, under READ COMMITTED.
+      ...(apiWrite ? [tx.select({ frozen: volumeMoveRecovery.frozen }).from(volumeMoveRecovery)
+        .where(eq(volumeMoveRecovery.volumeId, args.volumeId)).limit(1)] : []),
       ...(wantGiven ? [givenRowQuery(tx, args.volumeId, args.mountId!)] : []),
     ]);
     const authRows = authorize ? sent.shift()! : null;
     const [lockedP, priorP, rootP] = sent.splice(0, 3);
     const baseP = args.baseCommitId ? sent.shift()! : [];
-    const [busyP, givenP] = sent;
+    const busyP = sent.shift();
+    const fenced = apiWrite && one(sent.shift())?.frozen;
+    const givenP = sent.shift();
     const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? Promise.resolve(one(givenP)) : undefined;
     const auth = authRows;
     const vol = one(lockedP) as VolumeRecord | null, prior = one(priorP) as CommitRecord | null;
@@ -950,6 +959,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id, record: prior };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    if (apiWrite && (vol.fsType !== 'block' || fenced)) {
+      throw new VolConflict(503, 'volume_converting', 'the volume is changing storage type; retry the write', { retryable: true, retry_after: 1 });
+    }
     if (!ended) checkRootWriter(root, vol, args);
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the

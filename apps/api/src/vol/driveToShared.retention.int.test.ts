@@ -144,3 +144,20 @@ dbTest('a PATCH that names a setting on a volume a move flipped after the PATCH 
   // null stays accepted.
   expect((await updateVolume(stale!, { retention: null })).retentionChanged).toBe(false);
 }, 60_000);
+
+dbTest('an API write prepared on block cannot publish during the final pass or after the switch', async () => {
+  const { submitCommit } = await import('./commits');
+  const { newCommitId } = await import('./paths');
+  const volumeId = await drive(null);
+  const commitId = newCommitId();
+  const submit = () => submitCommit({
+    volumeId, commitId, baseCommitId: null, authorKind: 'api_key', headKind: 'api',
+    imageSha: '1'.repeat(64), indexSha: '2'.repeat(64), sizeBytes: GIB, logicalBytes: 0, fileCount: 0,
+  });
+  await pg`INSERT INTO volume_move_recovery(volume_id, slots, frozen) VALUES (${volumeId}, '[]', true)`;
+  await expect(submit()).rejects.toMatchObject({ status: 503, code: 'volume_converting' });
+  await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${volumeId}`;
+  await pg`DELETE FROM volume_move_recovery WHERE volume_id = ${volumeId}`;
+  await expect(submit()).rejects.toMatchObject({ status: 503, code: 'volume_converting' });
+  expect(await pg`SELECT id FROM volume_commits WHERE id = ${commitId}`).toHaveLength(0);
+});
