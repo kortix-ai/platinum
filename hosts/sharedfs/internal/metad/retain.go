@@ -491,79 +491,141 @@ func Reach(kv KV, prefix, vol string, seen map[string]bool, fn func(sha string))
 			fn(s)
 		}
 	}
-	lbKey := func(h clist.Hash) []byte { return cat(pack(prefix+"-lb"), h[:]) }
-	visit := func(tx Tx, in *wire2.Inode) error {
-		st.Inodes++
-		if in == nil || in.Type != "f" || in.NChunks == 0 {
-			return nil
-		}
-		if c1Only(in) {
-			emit(in.C1)
-			return nil
-		}
-		if in.LR != "" {
-			root, err := clist.Parse(in.LR)
-			if err != nil {
-				return err
-			}
-			get := func(h clist.Hash) ([]byte, error) {
-				b := must(tx.SnapGet(lbKey(h)))
-				if b == nil {
-					return nil, fmt.Errorf("list block %s missing", h)
-				}
-				return b, nil
-			}
-			return clist.Walk(get, root, in.NChunks, lbSeen, func(h clist.Hash, b []byte) {
-				st.ListBlocks++
-				if tag, ents, err := clist.Decode(h, b); err == nil && tag == 1 {
-					for _, e := range ents {
-						emit(clist.Name(e))
-					}
-				}
-			})
-		}
-		cp := k.chunkPrefix(in.Ino, in.Ver)
-		b, e := prefixRange(cp)
-		for _, kv := range mustRange(tx.GetRange(b, e, 0)) {
-			emit(hex.EncodeToString(kv.Value))
-		}
-		return nil
-	}
-	// ("i", ino), ("ih", ino)|stamp, ("hist", ino, ver): pages of inode rows
+	// A KV.Read callback can run again. Publish names and advance the scan
+	// only after it succeeds; even a discarded attempt must not mark a
+	// list block seen, increment a counter or invoke the caller.
 	for _, tag := range []string{"i", "ih", "hist"} {
-		pre := cat(k.p, pack(tag))
-		b, e := prefixRange(pre)
+		b, e := prefixRange(cat(k.p, pack(tag)))
 		for {
-			var last []byte
-			n := 0
-			_, err := kv.Read(func(tx Tx) (any, error) {
-				kvs := mustRange(tx.GetRange(b, e, 2000))
-				n = len(kvs)
-				for _, p := range kvs {
-					last = p.Key
-					if isTomb(p.Value) {
-						continue
-					}
-					in, err := decInode(p.Value)
-					if err != nil {
-						return nil, fmt.Errorf("%s row %x: %v", tag, p.Key, err)
-					}
-					if err := visit(tx, in); err != nil {
-						return nil, err
-					}
-				}
-				return nil, nil
+			r, err := kv.Read(func(tx Tx) (any, error) {
+				return tx.GetRange(b, e, sweepPage).Get()
 			})
 			if err != nil {
+				return st, fmt.Errorf("%s page: %w", tag, err)
+			}
+			rows := r.([]KVPair)
+			var roots []clist.Hash
+			for _, p := range rows {
+				if isTomb(p.Value) {
+					continue
+				}
+				in, err := decInode(p.Value)
+				if err != nil {
+					return st, fmt.Errorf("%s row %x: %w", tag, p.Key, err)
+				}
+				st.Inodes++
+				if in == nil || in.Type != "f" || in.NChunks == 0 {
+					continue
+				}
+				switch {
+				case c1Only(in):
+					emit(in.C1)
+				case in.LR != "":
+					root, err := clist.Parse(in.LR)
+					if err != nil {
+						return st, err
+					}
+					roots = append(roots, root)
+				default:
+					if err := reachLegacyChunks(kv, p, k.chunkPrefix(in.Ino, in.Ver), emit); err != nil {
+						return st, err
+					}
+				}
+			}
+			if err := reachLists(kv, prefix, roots, lbSeen, &st, emit); err != nil {
 				return st, err
 			}
-			if n < 2000 {
+			if len(rows) < sweepPage {
 				break
 			}
-			b = cat(last, []byte{0x00})
+			b = cat(rows[len(rows)-1].Key, []byte{0})
 		}
 	}
 	return st, nil
+}
+
+// Before list trees, a version named per-index rows, not immutable blocks.
+// Check the exact referring inode in the same snapshot as each range. If it
+// changed or disappeared, fail rather than silently return a smaller keep set.
+func reachLegacyChunks(kv KV, inode KVPair, cp []byte, emit func(string)) error {
+	b, e := prefixRange(cp)
+	for {
+		r, err := kv.Read(func(tx Tx) (any, error) {
+			anchor := tx.SnapGet(inode.Key)
+			rows := tx.GetRange(b, e, sweepPage)
+			if !bytes.Equal(must(anchor), inode.Value) {
+				return nil, fmt.Errorf("reach: inode %x changed during legacy chunk scan", inode.Key)
+			}
+			return rows.Get()
+		})
+		if err != nil {
+			return err
+		}
+		rows := r.([]KVPair)
+		for _, p := range rows {
+			emit(hex.EncodeToString(p.Value))
+		}
+		if len(rows) < sweepPage {
+			return nil
+		}
+		b = cat(rows[len(rows)-1].Key, []byte{0})
+	}
+}
+
+// As in the blob sweep, list blocks are immutable and their hash is checked
+// at each step. Read a bounded batch of them per snapshot, not the whole
+// tree in the inode transaction. Issue all futures before waiting on any.
+func reachLists(kv KV, prefix string, roots []clist.Hash, seen map[clist.Hash]bool, st *ReachStats, emit func(string)) error {
+	const batchSize = 128 // at most 4 MiB of full blocks plus their tags
+	lbp := pack(prefix + "-lb")
+	var pending []clist.Hash
+	queue := func(h clist.Hash) {
+		if !seen[h] {
+			seen[h] = true
+			pending = append(pending, h)
+		}
+	}
+	for _, h := range roots {
+		queue(h)
+	}
+	for len(pending) > 0 {
+		n := min(batchSize, len(pending))
+		batch := pending[:n]
+		pending = pending[n:]
+		r, err := kv.Read(func(tx Tx) (any, error) {
+			fs := make([]Future, len(batch))
+			for i, h := range batch {
+				fs[i] = tx.SnapGet(cat(lbp, h[:]))
+			}
+			out := make([][]byte, len(batch))
+			for i, f := range fs {
+				out[i] = must(f)
+			}
+			return out, nil
+		})
+		if err != nil {
+			return fmt.Errorf("reach list block batch: %w", err)
+		}
+		for i, block := range r.([][]byte) {
+			h := batch[i]
+			if block == nil {
+				return fmt.Errorf("list block %s missing", h)
+			}
+			tag, entries, err := clist.Decode(h, block)
+			if err != nil {
+				return err
+			}
+			st.ListBlocks++
+			for _, e := range entries {
+				if tag == 1 {
+					emit(clist.Name(e))
+				} else {
+					queue(e)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // Volumes lists the volumes registered under prefix: every volume created
@@ -574,28 +636,12 @@ func Volumes(kv KV, prefix string) ([]string, error) {
 	var out []string
 	reg := vidCounterKey(prefix)
 	b, e := prefixRange(reg)
-	for {
-		var last []byte
-		n := 0
-		_, err := kv.Read(func(tx Tx) (any, error) {
-			kvs := mustRange(tx.GetRange(b, e, 2000))
-			n = len(kvs)
-			for _, p := range kvs {
-				last = p.Key
-				if s, _, err := decodeStr(p.Key[len(reg):]); err == nil {
-					out = append(out, s)
-				}
-			}
-			return nil, nil
-		})
-		if err != nil {
-			return out, err
+	err := scanRange(kv, b, e, func(p KVPair) {
+		if s, _, err := decodeStr(p.Key[len(reg):]); err == nil {
+			out = append(out, s)
 		}
-		if n < 2000 {
-			return out, nil
-		}
-		b = cat(last, []byte{0x00})
-	}
+	})
+	return out, err
 }
 
 // ReachAll is a chunk collector's keep set: fn is called once for every
