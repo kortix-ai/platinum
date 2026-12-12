@@ -185,3 +185,18 @@ func TestDispatchTagReuse(t *testing.T) {
 		q.done = q.done[:0]
 	}
 }
+
+// Sequence zero bypasses late-answer filtering, so it must never be issued
+// for a dispatched tag, even when the counter wraps.
+func TestDispatchSequenceWrap(t *testing.T) {
+	q := &queue{pending: make([]uint64, 1), seq: ^uint64(0)}
+	seq := q.take(0)
+	if seq == 0 {
+		t.Fatal("issued untracked sequence zero")
+	}
+	q.failPending()
+	q.complete(0, 1, seq)
+	if len(q.done) != 1 || q.done[0].res != -int32(syscall.EIO) {
+		t.Fatalf("late answer accepted: %v", q.done)
+	}
+}
