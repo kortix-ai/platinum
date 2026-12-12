@@ -81,6 +81,9 @@ func (c *Client) createEntryWith(kind string, parent uint64, name string, mode, 
 		return nil, false, false, errno
 	}
 	req := wire2.Req{Op: kind, Parent: parent, Name: name, Mode: mode & 0o7777, NewIno: ino, Uid: uid, Gid: gid, Excl: excl, Target: target}
+	if req.Mode == 0 && (kind == wire2.OCreate || kind == wire2.OMkdir) {
+		req.Set |= wire2.SetMode
+	}
 	if kind == wire2.OMknod {
 		req.Mode, req.Flags = mode, rdev // file type bits travel in Mode
 	}

@@ -1033,6 +1033,7 @@ func (l *lease) coalesce(req wire2.Req) (int, wire2.Req, bool) {
 	}
 	if req.Set&wire2.SetMode != 0 {
 		cr.Mode = req.Mode
+		cr.Set |= wire2.SetMode
 	}
 	if req.Set&wire2.SetUid != 0 {
 		cr.Uid = req.Uid

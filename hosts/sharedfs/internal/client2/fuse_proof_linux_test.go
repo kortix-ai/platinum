@@ -420,3 +420,40 @@ func TestFUSELeasedNegThenCreateEEXIST(t *testing.T) {
 		})
 	}
 }
+
+// Both the kernel view and a second mount must distinguish 000 from an
+// omitted create mode, including a chmod folded into a leased create.
+func TestFUSEZeroPermissions(t *testing.T) {
+	m, _ := fuseClients(t, 2, nil)
+	if err := os.Mkdir(filepath.Join(m[0], "private"), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"created", "changed"} {
+		mode := os.FileMode(0)
+		if name == "changed" {
+			mode = 0600
+		}
+		p := filepath.Join(m[0], name)
+		if err := os.WriteFile(p, []byte("private"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if name == "changed" {
+			if err := os.Chmod(p, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, root := range m {
+		for _, name := range []string{"private", "created", "changed"} {
+			p := filepath.Join(root, name)
+			waitStat(t, p)
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0 {
+				t.Errorf("%s: got %o, want 000", p, fi.Mode().Perm())
+			}
+		}
+	}
+}
