@@ -163,11 +163,12 @@ test('an aborted command ends with everything it started', async () => {
   dirs.push(dir);
   const ac = new AbortController();
   const t0 = Date.now();
-  const run = new LocalComputer(dir).exec('sleep 30 & sleep 30; echo late', '/', 60_000, ac.signal);
+  const run = new LocalComputer(dir).exec('sleep 30.4127 & sleep 30.4127; echo late', '/', 60_000, ac.signal);
   setTimeout(() => ac.abort(), 300);
   const r = await run;
   expect(Date.now() - t0).toBeLessThan(3000);
   expect(r.output).not.toContain('late');
+  expect(Bun.spawnSync(['pgrep', '-f', 'sleep 30.4127']).stdout.toString().trim()).toBe('');
 });
 
 test('a disabled tool is not offered, and no computer means no computer tools', async () => {
