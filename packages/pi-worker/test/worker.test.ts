@@ -147,6 +147,30 @@ test('an interrupt stops a run at once', async () => {
   expect(rt.status).toBe('idle');
 });
 
+test('an interrupt stops a run while a bash command is still running', async () => {
+  const { rt } = await start();
+  await say(rt, '/bash sleep 30; echo late');
+  await waitFor(rt, (e) => e.type === 'agent.tool_use');
+  await Bun.sleep(300);
+  const t0 = Date.now();
+  await rt.handle([{ type: 'user.interrupt' }]);
+  await waitFor(rt, idle('interrupted'));
+  expect(Date.now() - t0).toBeLessThan(3000);
+});
+
+test('an aborted command ends with everything it started', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'piw-abort-'));
+  dirs.push(dir);
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const run = new LocalComputer(dir).exec('sleep 30.4127 & sleep 30.4127; echo late', '/', 60_000, ac.signal);
+  setTimeout(() => ac.abort(), 300);
+  const r = await run;
+  expect(Date.now() - t0).toBeLessThan(3000);
+  expect(r.output).not.toContain('late');
+  expect(Bun.spawnSync(['pgrep', '-f', 'sleep 30.4127']).stdout.toString().trim()).toBe('');
+});
+
 test('a disabled tool is not offered, and no computer means no computer tools', async () => {
   const { rt } = await start(agent([{ type: 'agent_toolset', configs: [{ name: 'bash', enabled: false }] }]));
   expect((rt as any).session.getActiveToolNames()).not.toContain('bash');
