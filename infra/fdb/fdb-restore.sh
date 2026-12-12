@@ -147,7 +147,9 @@ fdb_log "restore done"
 if [ "$CATCH_UP" = 1 ]; then
   out=$("$FDBRESTORE" start "${dry[@]}" 2>&1) || fdb_die "could not resolve the next restore point"
   next=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9][0-9]*\).*/\1/p' | tail -1)
-  [ -n "$next" ] && [ "$next" -gt "$V" ] || fdb_die "the backup did not advance beyond $V"
+  if [ -z "$next" ] || ! [ "$next" -gt "$V" ]; then
+    fdb_die "the backup did not advance beyond $V"
+  fi
   target=${PT_FDB_RESTORE_NOW:-$(date +%s)}
   [ "$(fdb_sha256 "$DEST")" = "$dest_id" ] || fdb_die "destination cluster file changed during restore"
   # FDB applies mutations strictly newer than the per-key begin version.
