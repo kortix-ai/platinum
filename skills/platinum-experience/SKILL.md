@@ -107,7 +107,8 @@ machine's latest: push or bundle the base first (below), or use `--from
 $PT_BOX`.
 
 Compute is stateless: everything that matters is on volumes, so a machine
-that sleeps or is deleted loses nothing but what only its own disk held. With
+that sleeps or is deleted loses nothing but what only its own disk held. The
+primary stays on; extras sleep after 30 idle min. With
 `ptxp autopilot on` (on the user's local computer) idle extra machines are
 stopped after `idle_stop_minutes` (never the primary, never a machine with a
 terminal attached or an agent running), and `ptxp autopilot status` shows each

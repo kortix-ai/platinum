@@ -662,6 +662,8 @@ func (s *Session) start() {
 
 func (s *Session) rawFS() fuse.RawFileSystem {
 	return &rawFS{s: s, RawFileSystem: fs.NewNodeFS(s.root, &fs.Options{
+		// Mode 000 is explicit. The bridge otherwise replaces it with 0644/0755.
+		NullPermissions: true,
 		// Timeouts are set per reply (files 0, directories DirAttrTimeout),
 		// so the bridge's global defaults stay nil: it only fills in a
 		// timeout a reply left at zero, which is exactly the file case.

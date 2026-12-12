@@ -466,6 +466,23 @@ def _files(ctx, v):
     raise_bad(bad)
 
 
+@check("volume.deep.shared_zero_mode", "volume", kind="correctness", cost="light", needs=("fleet",))
+def shared_zero_mode(ctx):
+    """An explicit 000 mode survives a shared write and stat."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("zeromode", type="sharedfs")
+            code, _, _ = put(ctx, v, "/private", b"private", mode="000")
+            if code != 201:
+                raise Fail(f"shared PUT returned {code}")
+            code, entry, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path=/private")
+            if code != 200 or (entry or {}).get("mode") != 0:
+                raise Fail(f"shared stat returned {code}, mode {(entry or {}).get('mode')!r}")
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.listing_carries_mode_owner", "volume", needs=("fleet",))
 def listing_mode_owner(ctx):
     """A recursive listing carries each entry's permission bits and owner, so a mount from outside

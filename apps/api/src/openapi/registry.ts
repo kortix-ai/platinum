@@ -2812,6 +2812,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
       max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
+      auto_stop_minutes: { type: 'integer', minimum: 0, maximum: 43200, description: 'The idle timer: a running sandbox with no activity for this many minutes is stopped. 0 = never stopped for idleness (a spend cap or ttl_seconds still stops it). Audited as sandbox.lifecycle_timers.update.' },
       ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged.' },
     },
   },

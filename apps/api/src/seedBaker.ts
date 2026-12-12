@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, templateCompactEnabled, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
@@ -727,17 +727,22 @@ export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?:
  * (templateDensifyEnabled, host-agent densify.go), or when it is a platform
  * browser template and flags.browser_template_densify is on
  * (browserTemplateDensifyEnabled), like restore_clone's fastNet,
- * so every other capture's payload is byte-for-byte what it was.
+ * so every other capture's payload is byte-for-byte what it was. `compact`
+ * (holes kept, never dense: host-agent compact-wanted) is sent only when
+ * densify is not and templateCompactEnabled is on; densify wins, and an agent
+ * older than compact ignores the field.
  */
 export function templateSnapshotPayload(
   cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
   builderId: string,
-): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true } {
+): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true; compact?: true } {
+  const densify = templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled());
   return {
     sandboxId: builderId,
     templateName: cfg.snapshotName,
     ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
-    ...(templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled()) ? { densify: true as const } : {}),
+    ...(densify ? { densify: true as const } : {}),
+    ...(!densify && templateCompactEnabled(cfg.ownerOrgId) ? { compact: true as const } : {}),
   };
 }
 

@@ -8965,6 +8965,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   //                again). 409 if another active sandbox in the org uses it.
   //   auto_resume  whether an inbound preview request may wake the sandbox
   //                while it is stopped or archived.
+  //   auto_stop_minutes  the idle timer (0..AUTO_STOP_MAX_MINUTES, as the
+  //                create takes it): idle this long, the reconciler stops it;
+  //                0 = never stopped for idleness (spend caps still stop it).
+  //                The one lifecycle timer a running sandbox's owner needs to
+  //                change in place (a PTXP primary machine is kept on by its
+  //                client); archive and delete timers stay create-only here.
   // A field that is absent is left alone, whatever else the body carries: only
   // an explicit `"name": null` (or "") clears the name. A body naming neither
   // field used to clear it too, so `{"metadata": …}` (a field PATCH does not
@@ -8996,6 +9002,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       maxCostMicros = v === null ? null : usdToMicros(v);
     }
+    // auto_stop_minutes: the create's rule (an integer 0..AUTO_STOP_MAX_MINUTES; 0 = off).
+    let autoStopMinutes: number | undefined;
+    if ('auto_stop_minutes' in body) {
+      const v = body.auto_stop_minutes;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > AUTO_STOP_MAX_MINUTES) {
+        return c.json({ error: 'invalid body', code: 'invalid_auto_stop', detail: `auto_stop_minutes must be an integer from 0 (never) to ${AUTO_STOP_MAX_MINUTES}` }, 400);
+      }
+      autoStopMinutes = v;
+    }
     // ttl_seconds: a new hard lifetime counted from now (sandboxTtl.ts expiresAtSql), 60..86400.
     let ttlSeconds: number | undefined;
     if ('ttl_seconds' in body) {
@@ -9015,10 +9030,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
+    const autoStopChanges = autoStopMinutes !== undefined && autoStopMinutes !== sbx.autoStopMinutes;
     // A new lifetime always writes: it is counted from now, so it differs every time.
     const ttlChanges = ttlSeconds !== undefined;
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges && !maxCostChanges && !ttlChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if (!nameChanges && !autoResumeChanges && !maxCostChanges && !autoStopChanges && !ttlChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -9028,10 +9044,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       )).limit(1);
       if (dupe) return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
     }
-    const patch: { name?: string | null; autoResume?: boolean; maxCostMicros?: number | null } = {};
+    const patch: { name?: string | null; autoResume?: boolean; maxCostMicros?: number | null; autoStopMinutes?: number } = {};
     if (nameChanges) patch.name = newName;
     if (autoResumeChanges) patch.autoResume = autoResume;
     if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
+    if (autoStopChanges) patch.autoStopMinutes = autoStopMinutes;
     if (maxCostChanges && maxCostMicros != null) noteOrgCap(sbx.orgId);
     // ONE statement for every field, the lifetime included: a refused rename
     // (409 above or the unique-index backstop below) changes nothing at all.
@@ -9059,6 +9076,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
     if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
+    // The action the compat planes' setLifecycleTimers writes, so one audit query finds both.
+    if (autoStopChanges) fireForget('audit', audit(auth, 'sandbox.lifecycle_timers.update', id, c, { autoStopMinutes, from: sbx.autoStopMinutes }));
     if ('expiresAt' in lifetime) fireForget('audit', audit(auth, 'sandbox.ttl.update', id, c, { ttl_seconds: ttlSeconds, expires_at: lifetime.expiresAt.toISOString() }));
     return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
