@@ -257,12 +257,14 @@ COMPACT_SIZE_MB = 17 << 10
 DENSE_CAP = 16 << 30
 COMPACT_EXTENT_BYTES = 32 << 20  # host-agent densifyCompactExtentBytes
 COMPACT_WAIT_S = 1800  # one densify at a time per host: it may queue behind a browser's 10 GiB dense copy
-# "<apparent> <512-byte blocks> <extents, one per FIEMAP extent> <data runs> <data bytes>", or "missing". filefrag's
-# own count merges extents that touch on disk, so -v's lines are counted; the runs are SEEK_DATA/SEEK_HOLE's.
+# "<apparent> <512-byte blocks> <extents, one per FIEMAP extent> <data runs> <data bytes> <wanted|unwanted>", or
+# "missing". filefrag's own count merges extents that touch on disk, so -v's lines are counted; the runs are
+# SEEK_DATA/SEEK_HOLE's; wanted is the densify-wanted marker beside the rootfs.
 ROOTFS_STATE = ('[ -f "$f" ] || { echo missing; exit 0; }; '
                 'echo $(stat -c "%s %b" "$f") $(filefrag -v "$f" | grep -cE "^ *[0-9]+:") '
                 '$(xfs_io -r -c "seek -a -r 0" "$f" | awk -v sz="$(stat -c %s "$f")" '
-                '\'$1=="DATA"{d=$2;n++} $1=="HOLE"&&d!=""{t+=$2-d;d=""} END{if(d!="")t+=sz-d; print n+0, t+0}\')')
+                '\'$1=="DATA"{d=$2;n++} $1=="HOLE"&&d!=""{t+=$2-d;d=""} END{if(d!="")t+=sz-d; print n+0, t+0}\') '
+                '$([ -f "$(dirname "$f")/densify-wanted" ] && echo wanted || echo unwanted)')
 
 
 def _compact_state(hk, snap):
@@ -270,11 +272,11 @@ def _compact_state(hk, snap):
     out = _on(hk, f"f=/var/platinum/data/snapshot-templates/{snap}/rootfs-template.ext4; " + ROOTFS_STATE).split()
     if out == ["missing"]:
         return None
-    if len(out) != 5:
+    if len(out) != 6:
         raise Fail(f"{snap}: unexpected rootfs state {' '.join(out)[:120]!r}")
-    apparent, blocks, extents, runs, data = map(int, out)
+    apparent, blocks, extents, runs, data = map(int, out[:5])
     return {"apparent": apparent, "allocated": blocks * 512, "extents": extents, "runs": runs, "data": data,
-            "limit": runs + data // COMPACT_EXTENT_BYTES + 1}
+            "limit": runs + data // COMPACT_EXTENT_BYTES + 1, "wanted": out[5] == "wanted"}
 
 
 # serial: it sets an org override, as template.stateful_burst_restore does.
@@ -320,12 +322,15 @@ def stateful_compact_rootfs(ctx):
             if cur["apparent"] <= DENSE_CAP:
                 raise Fail(f"{snap} is {cur['apparent'] >> 20} MiB apparent, not over the {DENSE_CAP >> 30} GiB dense cap: "
                            "this check would prove nothing")
+            if not cur["wanted"]:
+                raise Fail(f"{snap} was captured without the densify-wanted marker: templateDensify did not reach the capture")
             ctx.note(f"{snap}: {cur['extents']} extents, {cur['runs']} data runs, {cur['data'] >> 20} MiB of data, "
                      f"{cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated")
             return cur if cur["extents"] <= cur["limit"] else None
         end = g.until(compact, COMPACT_WAIT_S, 15, f"{snap}'s rootfs compact on {hk[0]}")
         if end["allocated"] >= end["apparent"]:
-            raise Fail(f"{snap}: {end['allocated'] >> 20} of {end['apparent'] >> 20} MiB allocated: the holes were filled")
+            raise Fail(f"{snap}: {end['allocated'] >> 20} of {end['apparent'] >> 20} MiB allocated: no holes left (a dense "
+                       "build, or the copy filled them)")
         perf = _on(hk, "journalctl -u platinum-host-agent --since '-2h' --no-pager -o cat | "
                        f"grep -F 'densify {snap} mode=compact' || true")
         m = re.search(r"extents=(-?\d+)->(-?\d+) copy=(\d+)ms", perf)
