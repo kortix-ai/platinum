@@ -24,11 +24,15 @@ SOLVE_PATH = "/mcp?permissions=read,exec,write,solve"
 # The token Cloudflare's test sitekeys hand back: it must never reach the agent.
 DUMMY_TOKEN = "XXXX.DUMMY.TOKEN.XXXX"
 
+# Both MCP tools return the page title. A script load event alone does not prove a widget rendered.
+_SCRIPT_STATES = {"giga captcha": "pending", "giga captcha loaded": "loaded", "giga captcha error": "error"}
+
 # Runs in the browser's guest as root: serves the test page on 127.0.0.1, says when it listens.
 _PAGE_SERVER = r"""
 const http = require('http'), fs = require('fs');
 const page = '<!doctype html><html><head><title>giga captcha</title>'
-  + '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>'
+  + `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer
+       onload="document.title='giga captcha loaded'" onerror="document.title='giga captcha error'"></script></head>`
   + '<body style="margin:0;padding:40px"><h1>giga captcha</h1>'
   + '<form><div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"></div></form></body></html>';
 http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); })
@@ -98,7 +102,8 @@ def _detect_turnstile(m, bid, within_s=30):
         if ts:
             return d, ts[0]
         if clock() > end:
-            raise Fail(f"no Turnstile widget detected within {within_s} s: {str(d)[:300]}")
+            state = _SCRIPT_STATES.get(d.get("title"), "unknown")
+            raise Fail(f"no Turnstile widget detected within {within_s} s (fixture script={state})")
         time.sleep(1)
 
 
@@ -114,8 +119,9 @@ def _solve(ctx):
                       "i=0; until [ -f /tmp/giga-captcha.ready ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done; "
                       "[ -f /tmp/giga-captcha.ready ] || { tail -c 300 /tmp/giga-captcha.log; exit 1; }", timeout_ms=30000)
         nav = _ok("browser_navigate", m.call("browser_navigate", {"browser_id": bid, "url": f"http://localhost:{PORT}/"}))
-        if nav.get("title") != "giga captcha":
-            raise Fail(f"browser_navigate -> {nav}")
+        if nav.get("title") not in _SCRIPT_STATES:
+            raise Fail("browser_navigate did not reach the CAPTCHA test page")
+        ctx.metric("mcp_captcha_navigation", {"loaded": nav.get("loaded"), "script": _SCRIPT_STATES[nav["title"]]})
         t0 = clock()
         d, w = _detect_turnstile(m, bid)
         ctx.time("mcp_captcha_detect_first_seen", (clock() - t0) * 1000)
