@@ -119,9 +119,10 @@ export async function createBox(ctx: Ctx, name: string, size: Partial<typeof BOX
     // No env vars: a root-volume box with env fails to boot on hosts before
     // fix/root-volume-boot-env ("inject boot environment … not a regular file").
     // The box's name reaches its shells through /etc/pt-experience/box instead.
-    // A dev box sleeps when you leave it (stop = a final commit of its root
-    // volume) and is never archived or deleted for it.
-    auto_stop_minutes: 60,
+    // A dev box is the user's primary machine: it never sleeps by itself and
+    // runs until `ptxp stop` (founder, 2026-12-12; ptxp/CONTEXT.md "Idle").
+    // It is never archived or deleted for it either.
+    auto_stop_minutes: 0,
     auto_archive_days: 0,
     auto_delete_days: 0,
   };

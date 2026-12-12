@@ -115,4 +115,4 @@ The count starts at the stop, not at the archive. A fork or clone keeps all thre
 | `auto_archive_days` | 0 to 365, lowered to your organization's retention limit (7 by default, at most 30) |
 | `auto_delete_days` | 0 to 365 |
 
-The timers are set at create.
+The timers are set at create. `auto_stop_minutes` can also change on an existing sandbox: send `{"auto_stop_minutes": 0}` (or another value in range) to `PATCH /v1/sandboxes/:id`.

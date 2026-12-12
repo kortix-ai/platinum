@@ -29,9 +29,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Activity this recent keeps the box awake. With the idle timer (60 min
-/// for the primary, 30 for another box) a box with nothing going on sleeps
-/// at most WINDOW + timer + one 4-minute tick after the last real activity.
+/// Activity this recent keeps the box awake. With the idle timer (30 min
+/// for an extra box; the primary has none and runs until `ptxp stop`) a box
+/// with nothing going on sleeps at most WINDOW + timer + one 4-minute tick
+/// after the last real activity.
 pub const WINDOW_SECS: u64 = 25 * 60;
 /// No input in any session for this long: the box may stop, busy or not.
 pub const BACKSTOP_SECS: u64 = 8 * 3600;
