@@ -8,9 +8,9 @@
 // State: volume_convert_runs, one row per volume (the latest run). A run's
 // process bumps heartbeat_at while it works; a 'running' row whose heartbeat
 // is older than STALE_S lost its process (a restart, a crash) and reads as
-// interrupted. Nothing is lost by that: the move is a reconcile, so the volume
-// is still what it was (or, when the flip had committed, what it was asked to
-// become) and a new POST resumes where it stopped. One run per volume: the row is claimed
+// interrupted. The recovery worker reconciles journaled mounts against the
+// committed volume type. A flip alone cannot prove that all guests remounted.
+// One run per volume: the row is claimed
 // with an upsert that only replaces a finished or stale run, and the engine's
 // move lease (leader_lease, drive-to-shared:<id>) still keeps an admin batch
 // and a user run of the same volume apart.
@@ -120,9 +120,12 @@ function view(r: Row, fsType: string): ConvertRun {
   let state = r.state as ConvertRun['state'];
   let { result, step, detail } = r;
   if (state === 'running' && r.stale) {
-    // The process died after the flip committed: the volume is what it was asked to become.
-    if (fsType === FS_OF[to]) { state = 'done'; result = 'converted'; step = null; detail = `the volume is ${to}; the run that moved it stopped before it reported`; }
-    else { state = 'interrupted'; detail = `the control plane running the move stopped; the volume is still ${from}. POST again to resume`; }
+    // The flip can commit before the last guest acknowledges its new mount.
+    state = 'interrupted';
+    result = null;
+    detail = fsType === FS_OF[to]
+      ? `the volume is ${to}, but the move stopped before confirming all mounts`
+      : `the control plane running the move stopped; the volume is still ${from}. POST again to resume`;
   }
   return {
     id: r.id, volume_id: r.volume_id, to, state, result, step, detail,

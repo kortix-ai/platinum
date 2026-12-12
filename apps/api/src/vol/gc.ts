@@ -2317,6 +2317,7 @@ async function reapAll(): Promise<void> {
   await step('root-volumes', async () => (await import('./rootVolume')).reapRootVolumes());
   await step('root-seeds', async () => (await import('./rootVolume')).reapRootSeeds());
   await step('stuck-mount-commands', settleStuckMountCommands);
+  await step('volume-move-recovery', async () => (await import('./driveToShared')).recoverVolumeMoves());
   await step('merge-fifo', reapMergeJobs);
   // Redactions whose command ended without the hook, and the bucket work of applied ones (vol/redact.ts).
   await step('redactions', async () => { await (await import('./redact')).resumeRedactions(); });

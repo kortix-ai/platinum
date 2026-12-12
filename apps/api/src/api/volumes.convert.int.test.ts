@@ -172,9 +172,9 @@ dbTest('a run alive elsewhere refuses a second POST; one whose process died read
 
   await pg`UPDATE volume_convert_runs SET heartbeat_at = now() - interval '10 minutes' WHERE volume_id = ${v.id}`;
   expect((await state(v.name)).body).toMatchObject({ id: 'vcr_alive', state: 'interrupted', type: 'block' });
-  // The flip had committed before the process died: done, converted.
+  // The type flip alone says nothing about guest remounts.
   await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${v.id}`;
-  expect((await state(v.name)).body).toMatchObject({ state: 'done', result: 'converted', type: 'sharedfs' });
+  expect((await state(v.name)).body).toMatchObject({ state: 'interrupted', result: null, type: 'sharedfs' });
   await pg`UPDATE volumes SET fs_type = 'block' WHERE id = ${v.id}`;
 
   const again = await convert(v.name, { to: 'shared' });
@@ -287,7 +287,7 @@ dbTest('to block: dry run on a converted volume answers eligible and starts noth
   expect((await state(v.name)).body).toMatchObject({ state: 'none', type: 'sharedfs' });
 });
 
-dbTest('to block: 202 running, the outcome recorded; a stale run reads interrupted, or done once the flip committed', async () => {
+dbTest('to block: 202 running, the outcome recorded; a stale run reads interrupted, even after the flip committed', async () => {
   await serveShared();
   const v = await converted();
   const r = await convert(v.name, { to: 'block' });
@@ -311,5 +311,49 @@ dbTest('to block: 202 running, the outcome recorded; a stale run reads interrupt
   expect((await state(v.name)).body).toMatchObject({ to: 'block', state: 'interrupted', type: 'sharedfs' });
   expect((await state(v.name)).body.detail).toContain('still shared');
   await pg`UPDATE volumes SET fs_type = 'block' WHERE id = ${v.id}`;
-  expect((await state(v.name)).body).toMatchObject({ to: 'block', state: 'done', result: 'converted', type: 'block' });
+  expect((await state(v.name)).body).toMatchObject({ to: 'block', state: 'interrupted', result: null, type: 'block' });
 }, 90_000);
+
+dbTest('a crash after detach restores the shared mount once the move lease expires', async () => {
+  await serveShared();
+  const { makeSandbox, makeTemplate } = await import('../test/factories');
+  const { recoverVolumeMoves, claimMoveLease } = await import('../vol/driveToShared');
+  const templateId = await makeTemplate(pg);
+  const sandboxId = await makeSandbox(pg, { orgId: org, templateId, hostId: host });
+  const v = await volume({ fsType: 'sharedfs', head: null });
+  const slot = { sandboxId, hostId: host, mountPath: '/recover', subPath: '', readOnly: true, required: true };
+  const lease = await claimMoveLease(v.id);
+  try {
+    await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${v.id}, ${pg.json([slot])}, false)`;
+    await recoverVolumeMoves();
+    expect(await pg`SELECT id FROM volume_mounts WHERE volume_id = ${v.id}`).toHaveLength(0);
+    await lease!.release();
+    const recovery = recoverVolumeMoves();
+    // Model the host acknowledging the command after the mount row commits.
+    for (let i = 0; i < 100; i++) {
+      const [m] = await pg`UPDATE volume_mounts SET state = 'mounted' WHERE volume_id = ${v.id} RETURNING command_id`;
+      if (m) {
+        await pg`UPDATE host_commands SET status = 'done' WHERE id = ${m.command_id}`;
+        break;
+      }
+      await Bun.sleep(20);
+    }
+    await recovery;
+    await recoverVolumeMoves();
+    expect([...(await pg`SELECT mount_path, read_only, state FROM volume_mounts WHERE volume_id = ${v.id}`)])
+      .toEqual([{ mount_path: '/recover', read_only: true, state: 'mounted' }]);
+    expect(await pg`SELECT volume_id FROM volume_move_recovery WHERE volume_id = ${v.id}`).toHaveLength(0);
+    // If the sandbox stopped in the gap, restore an unended mount for boot.
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sandboxId}`;
+    await pg`UPDATE volume_mounts SET unmounted_at = now(), state = 'unmounted' WHERE volume_id = ${v.id}`;
+    await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${v.id}, ${pg.json([slot])}, false)`;
+    await recoverVolumeMoves();
+    expect((await pg`SELECT state FROM volume_mounts WHERE volume_id = ${v.id} AND unmounted_at IS NULL`)[0]?.state).toBe('parked');
+  } finally {
+    await lease?.release();
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${sandboxId}`;
+    await pg`DELETE FROM volume_mounts WHERE volume_id = ${v.id}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${sandboxId}`;
+    await pg`DELETE FROM templates WHERE id = ${templateId}`;
+  }
+}, 15_000);

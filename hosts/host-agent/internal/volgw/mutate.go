@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"syscall"
 	"time"
 
@@ -199,6 +200,10 @@ func (s *session) target(src, dst string, into bool) (string, error) {
 
 // MutateOp is one entry of a POST mutate batch.
 type MutateOp struct {
+	// Conversion restores these after uploading children. Never grant set-id bits.
+	Mode      uint32 `json:"mode,omitempty"`
+	Mtime     int64  `json:"mtime,omitempty"`
+	Target    string `json:"target,omitempty"`
 	Op        string `json:"op"` // copy | move | remove | mkdirs
 	Src       string `json:"src,omitempty"`
 	Dst       string `json:"dst,omitempty"`
@@ -248,6 +253,14 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 			if err == nil && c.path == "" {
 				err = errors.New("the root cannot be removed")
 			}
+		case "restore_attrs", "restore_symlink":
+			c.path, err = volimg.CleanPath(op.Path)
+			if c.path == "" || op.Mode != uploadMode(op.Mode) || op.Mtime < 0 || op.Mtime > 9223372036854 {
+				return nil, badRequest("invalid conversion path, mode or mtime")
+			}
+			if op.Op == "restore_symlink" && (op.Target == "" || strings.IndexByte(op.Target, 0) >= 0) {
+				return nil, badRequest("invalid symlink target")
+			}
 		case "mkdirs":
 			c.path, err = volimg.CleanPath(op.Path)
 		default:
@@ -282,6 +295,8 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 			err = s.remove(op.path, op.Recursive)
 		case "mkdirs":
 			err = s.mkdirs(op.path)
+		case "restore_attrs", "restore_symlink":
+			err = s.restoreEntry(op.path, op.MutateOp)
 		}
 		if err != nil {
 			return nil, err
@@ -292,6 +307,44 @@ func (g *Gateway) Mutate(ctx context.Context, r MutateReq) (*CommitOut, error) {
 		return nil, fsErr(err, "")
 	}
 	return &out, nil
+}
+
+// restoreEntry is internal to volume conversion. Replacing a link must
+// never follow its target or remove an unrelated entry.
+func (s *session) restoreEntry(path string, op MutateOp) error {
+	e, err := s.fs.Stat(path)
+	if op.Op == "restore_symlink" {
+		if err == nil {
+			if e.Type != volimg.TypeSymlink {
+				return badRequest("expected symlink at " + path)
+			}
+			if err = s.fs.Remove(path, false); err != nil {
+				return fsErr(err, path)
+			}
+		} else if !errors.Is(err, syscall.ENOENT) {
+			return fsErr(err, path)
+		}
+		a := s.attrs(0o777)
+		a.MtimeNs = op.Mtime * 1_000_000
+		if _, err = s.fs.Symlink(path, op.Target, a); err != nil {
+			return fsErr(err, path)
+		}
+		s.parents[volimg.ParentOf(path)] = true
+	} else {
+		if err != nil {
+			return fsErr(err, path)
+		}
+		if e.Type != volimg.TypeDir && (e.Type != volimg.TypeFile || e.Nlink > 1) {
+			return badRequest("expected a directory or unlinked regular file at " + path)
+		}
+		a := volimg.AttrsOf(e)
+		a.Mode, a.MtimeNs, a.CtimeNs = op.Mode, op.Mtime*1_000_000, s.nowNs
+		if _, err = s.fs.SetAttr(path, a, false, nil); err != nil {
+			return fsErr(err, path)
+		}
+	}
+	s.touch(path, s.vid())
+	return nil
 }
 
 func (s *session) remove(p string, recursive bool) error {

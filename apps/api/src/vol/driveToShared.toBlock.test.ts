@@ -18,7 +18,10 @@ type SFile = { path: string; type: 'file' | 'dir' | 'symlink'; body?: Uint8Array
 /** A shared side holding `tree` and a block side that keeps what is written to it, by commit. */
 function fakes(tree: SFile[], block: VolEntry[] = []) {
   let ino = 100;
-  const shared = new Map(tree.map((e) => [e.path, { ...e, ino: e.ino ?? ino++, fp: e.fp ?? `${ino}.1` }]));
+  const shared = new Map(tree.map((e) => {
+    const id = e.ino ?? ino++;
+    return [e.path, { ...e, ino: id, fp: e.fp ?? `${id}.1` }] as const;
+  }));
   const writes: WriteItem[][] = [];
   const ops: any[][] = [];
   const reads: Array<{ path: string; off?: number }> = [];
@@ -70,33 +73,60 @@ function fakes(tree: SFile[], block: VolEntry[] = []) {
 const never = () => false;
 
 describe('blockPass', () => {
-  test('a new block history gets every file with its blocks, mode and mtime; links and hard links are counted, not carried', async () => {
+  test('a new block history gets every file with its blocks, mode and mtime; links and attributes are restored after children', async () => {
     const big = bytes(9 * MIB + 5, 1); // past the held size: its blocks are read again by range
     const f = fakes([
-      { path: 'a', type: 'dir' },
+      { path: 'a', type: 'dir', mode: 0o40700 },
       { path: 'a/run.sh', type: 'file', body: bytes(3 * MIB + 1, 2), mode: 0o100755, mtime: 1_700_000_000_123 },
       { path: 'big.bin', type: 'file', body: big },
-      { path: 'empty', type: 'file', body: new Uint8Array(0) },
-      { path: 'h1', type: 'file', body: bytes(10, 3), ino: 7 },
-      { path: 'h2', type: 'file', body: bytes(10, 3), ino: 7 },
+      { path: 'empty', type: 'file', body: new Uint8Array(0), mode: 0o100000 },
       { path: 'a/link', type: 'symlink', target: 'run.sh' },
-      { path: '.sfs-trash-x', type: 'dir' },
     ]);
     const s = await blockPass('vol_x', f.sides, f.head(), 'a'.repeat(20), never, 4);
-    expect(f.ops).toEqual([[{ op: 'mkdirs', path: 'a' }]]);
+    expect(f.ops).toEqual([[{ op: 'mkdirs', path: 'a' }], [
+      { op: 'restore_symlink', path: 'a/link', target: 'run.sh', mtime: 1000 },
+      { op: 'restore_attrs', path: 'empty', mode: 0, mtime: 1000 },
+      { op: 'restore_attrs', path: 'a', mode: 0o700, mtime: 1000 },
+    ]]);
     expect(f.writes).toHaveLength(1);
     const items = new Map(f.writes[0]!.map((i) => [i.path, i]));
-    expect([...items.keys()].sort()).toEqual(['a/run.sh', 'big.bin', 'empty', 'h1', 'h2']);
+    expect([...items.keys()].sort()).toEqual(['a/run.sh', 'big.bin', 'empty']);
     const run = items.get('a/run.sh')!;
     expect([run.size, run.mode, run.mtime, run.blocks!.length]).toEqual([3 * MIB + 1, 0o755, 1_700_000_000_123, 4]);
     expect(run.blocks![0]).toBe(sha(f.shared.get('a/run.sh')!.body!.subarray(0, MIB)));
     expect(items.get('empty')!.blocks).toEqual([]);
     expect(items.get('big.bin')!.blocks).toHaveLength(10);
     expect(f.reads.filter((r) => r.path === 'big.bin' && r.off !== undefined)).toHaveLength(10);
-    expect(s.unlinked).toEqual(['a/link']);
-    expect(s.hardlinked).toBe(2);
+    expect(s.links).toBe(1);
+    expect(items.get('empty')!.mode).toBe(0);
     expect(s.head).toBe(f.head());
-    expect(s.fps.size).toBe(5);
+    expect(s.fps.size).toBe(3);
+  });
+
+  test('replaces a changed symlink and removes stale links before restoring the parent', async () => {
+    const f = fakes([
+      { path: 'a', type: 'dir' },
+      { path: 'a/link', type: 'symlink', target: '../new' },
+    ], [
+      { path: 'a', type: 'dir', size: 0, mtime: 1000, mode: 0o755 },
+      { path: 'a/link', type: 'symlink', target: '../old', size: 6, mtime: 1000 },
+      { path: 'a/stale', type: 'symlink', target: 'old', size: 3, mtime: 1000 },
+    ]);
+    await blockPass('vol_x', f.sides, f.head(), undefined, never, 2);
+    expect(f.ops).toEqual([[{ op: 'remove', path: 'a/stale', recursive: true }], [
+      { op: 'restore_symlink', path: 'a/link', target: '../new', mtime: 1000 },
+      { op: 'restore_attrs', path: 'a', mode: 0o755, mtime: 1000 },
+    ]]);
+  });
+
+  test('a hard link introduced on the last pass refuses the move before any writes', async () => {
+    const f = fakes([
+      { path: 'h1', type: 'file', body: bytes(10, 3), ino: 7, fp: '7.2' },
+      { path: 'h2', type: 'file', body: bytes(10, 3), ino: 7, fp: '7.2' },
+    ]);
+    await expect(blockPass('vol_x', f.sides, f.head(), undefined, never, 2)).rejects.toThrow('hard-linked');
+    expect(f.writes).toHaveLength(0);
+    expect(f.ops).toHaveLength(0);
   });
 
   test('a later pass writes only what changed since the last one read it, and removes what the shared side removed', async () => {
@@ -118,6 +148,28 @@ describe('blockPass', () => {
     // Nothing changed: a third pass writes nothing.
     const third = await blockPass('vol_x', f.sides, second.head, undefined, (p, fp) => second.fps.get(p) !== fp, 4);
     expect([third.files, third.removed, f.writes.length]).toEqual([0, 0, 2]);
+  });
+
+  test('first pass replaces a same-size, old-mtime file by pinned names and fetches only the missing block', async () => {
+    const body = new Uint8Array(9 * MIB + 3).fill(7);
+    body[4 * MIB] = 33;
+    const f = fakes([{ path: 'old', type: 'file', body, mtime: 10 }],
+      [{ path: 'old', type: 'file', size: body.length, mode: 0o100644, mtime: 10 }]);
+    const at = 'a'.repeat(20);
+    const entry = (await f.sides.files.list('vol_x', { path: '/' })).entries[0]!;
+    const blocks = Array.from({ length: 10 }, (_, k) => sha(body.subarray(k * MIB, (k + 1) * MIB)));
+    f.sides.manifest = async (_, path, stamp) => {
+      expect([path, stamp]).toEqual(['/old', at]);
+      return { entry, blocks, block_size: MIB };
+    };
+    f.sides.block.write = async (_, items) => {
+      expect(items[0]!.blocks).toEqual(blocks);
+      expect(sha(await items[0]!.block!(4))).toBe(blocks[4]!);
+      return { commitId: 'vc_changed' };
+    };
+    const pass = await blockPass('vol_x', f.sides, f.head(), at, null, 4);
+    expect(pass.head).toBe('vc_changed');
+    expect(f.reads).toEqual([{ path: 'old', off: 4 * MIB }]);
   });
 
   test('many files go in batches of at most 500, each on the head the last one made', async () => {

@@ -186,6 +186,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'volume_s3_objects',
   // A volume's latest conversion between block and shared asked through the API.
   'volume_convert_runs',
+  'volume_move_recovery',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger

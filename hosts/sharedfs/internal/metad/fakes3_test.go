@@ -20,16 +20,20 @@ import (
 // with Last-Modified, server-side copy, DELETE and ListObjectsV2, with
 // injectable 503s. Keys are the URL path (/bucket/key).
 type fakeS3 struct {
-	mu      sync.Mutex
-	objs    map[string][]byte
-	mtime   map[string]time.Time
-	fail    atomic.Int32 // fail the next N requests with 503
-	down    atomic.Bool  // fail everything
-	puts    atomic.Int32
-	p412    atomic.Int32
-	authBad atomic.Int32
-	reject  atomic.Bool  // answer every PUT with a non-transient 400
-	hang    atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
+	mu    sync.Mutex
+	objs  map[string][]byte
+	mtime map[string]time.Time
+	fail  atomic.Int32 // fail the next N requests with 503
+	down  atomic.Bool  // fail everything
+	puts  atomic.Int32
+	// packGets, packGetBytes: GETs of pack objects (piece reads) and their bytes
+	packGets     atomic.Int32
+	packGetBytes atomic.Int64
+	putBytes     atomic.Int64 // bytes of every object PUT (copies excluded)
+	p412         atomic.Int32
+	authBad      atomic.Int32
+	reject       atomic.Bool  // answer every PUT with a non-transient 400
+	hang         atomic.Int32 // hold the next N requests without answering (the store's 30 s stalls)
 	// beforeDelete, when set, runs (unlocked) before a DELETE is applied
 	beforeDelete func(key string)
 	now          time.Time // mtime of new objects (zero: the real clock)
@@ -125,6 +129,7 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 			f.objs[key] = b
 			f.mtime[key] = f.clock()
 			f.puts.Add(1)
+			f.putBytes.Add(int64(len(b)))
 		case http.MethodDelete:
 			delete(f.objs, key)
 			delete(f.mtime, key)
@@ -162,6 +167,10 @@ func newFakeS3(t *testing.T) (*fakeS3, string) {
 					b = b[a:min(e+1, len(b))]
 				}
 				w.WriteHeader(206)
+			}
+			if strings.Contains(key, "/packs/") {
+				f.packGets.Add(1)
+				f.packGetBytes.Add(int64(len(b)))
 			}
 			w.Write(b)
 		}
