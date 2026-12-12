@@ -158,15 +158,14 @@ func TestLateAnswerOfAFailedTagIsDropped(t *testing.T) {
 	}
 }
 
-// Dispatch two waves of flushes through the worker handoff. All sequence
+// Dispatch two waves of flushes through the same queue. All sequence
 // slots must be reusable, and each tag must receive exactly one completion.
-func TestWorkerTagReuse(t *testing.T) {
+func TestDispatchTagReuse(t *testing.T) {
 	const depth = 32
 	d := testDevice(nil)
 	defer d.cancel()
 	d.h = func(r *Request) int32 { return int32(r.Tag + 1) }
-	q := &queue{dev: d, depth: depth, pending: make([]uint64, depth), descs: make([]byte, depth*descSize), workCh: make(chan workItem), stopCh: make(chan struct{})}
-	defer close(q.stopCh)
+	q := &queue{dev: d, depth: depth, pending: make([]uint64, depth), descs: make([]byte, depth*descSize)}
 	for wave := 0; wave < 100; wave++ {
 		for tag := 0; tag < depth; tag++ {
 			q.descs[tag*descSize] = OpFlush

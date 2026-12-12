@@ -722,13 +722,6 @@ type completion struct {
 	res int32
 }
 
-type workItem struct {
-	req Request
-	seq uint64
-}
-
-const workerIdleTimeout = 30 * time.Second
-
 type queue struct {
 	dev   *Device
 	id    int
@@ -752,9 +745,6 @@ type queue struct {
 	// and a handler's late answer to a tag already failed is dropped.
 	pending []uint64
 	seq     uint64
-
-	workCh chan workItem
-	stopCh chan struct{}
 }
 
 const efdTag = ^uint64(0)
@@ -796,15 +786,12 @@ func (q *queue) run(ready chan<- error) {
 	q.done = make([]completion, 0, q.depth)
 	q.drainBuf = make([]completion, 0, q.depth)
 	q.pending = make([]uint64, q.depth)
-	q.workCh = make(chan workItem)
-	q.stopCh = make(chan struct{})
 	defer func() {
 		// Workers still running write into bufs and signal efd. Fence them
 		// off before either goes away.
 		q.mu.Lock()
 		q.closed = true
 		q.mu.Unlock()
-		close(q.stopCh)
 		q.inflight.Wait()
 		syscall.Close(q.efd)
 		syscall.Munmap(q.bufs)
@@ -966,54 +953,23 @@ func (q *queue) failPending() int {
 	return n
 }
 
-func (q *queue) runItem(item workItem) {
-	defer q.inflight.Done()
-	q.complete(item.req.Tag, q.dev.h(&item.req), item.seq)
-}
-
-func (q *queue) worker(first workItem) {
-	q.runItem(first)
-	timer := time.NewTimer(workerIdleTimeout)
-	defer timer.Stop()
-	for {
-		select {
-		case item := <-q.workCh:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			q.runItem(item)
-			timer.Reset(workerIdleTimeout)
-		case <-q.stopCh:
-			return
-		case <-timer.C:
-			return
-		}
-	}
-}
-
 func (q *queue) dispatch(tag int) {
 	d := q.descs[tag*descSize:]
 	opFlags := *(*uint32)(unsafe.Pointer(&d[0]))
 	nr := *(*uint32)(unsafe.Pointer(&d[4]))
 	start := *(*uint64)(unsafe.Pointer(&d[8]))
-	item := workItem{
-		req: Request{Ctx: q.dev.ctx, Op: uint8(opFlags & 0xff), Flags: opFlags >> 8, Off: int64(start) << 9, Len: int(nr) << 9, Queue: q.id, Tag: tag},
-	}
-	if item.req.Op == OpRead || item.req.Op == OpWrite {
-		if item.req.Len > q.maxIO {
+	r := &Request{Ctx: q.dev.ctx, Op: uint8(opFlags & 0xff), Flags: opFlags >> 8, Off: int64(start) << 9, Len: int(nr) << 9, Queue: q.id, Tag: tag}
+	if r.Op == OpRead || r.Op == OpWrite {
+		if r.Len > q.maxIO {
 			q.complete(tag, -int32(syscall.EIO), 0)
 			return
 		}
-		item.req.Buf = q.buf(tag)[:item.req.Len]
+		r.Buf = q.buf(tag)[:r.Len]
 	}
-	item.seq = q.take(tag)
+	seq := q.take(tag)
 	q.inflight.Add(1)
-	select {
-	case q.workCh <- item:
-	default:
-		go q.worker(item)
-	}
+	go func() {
+		defer q.inflight.Done()
+		q.complete(tag, q.dev.h(r), seq)
+	}()
 }

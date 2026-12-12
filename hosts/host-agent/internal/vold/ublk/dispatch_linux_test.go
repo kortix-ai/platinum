@@ -2,7 +2,7 @@ package ublk
 
 import "testing"
 
-// Exercise the same tag repeatedly, including the worker handoff, without
+// Exercise the same tag repeatedly, including the handler handoff, without
 // kernel scheduling or device setup dominating the dispatch cost.
 func BenchmarkDispatchFlush(b *testing.B) {
 	d := testDevice(nil)
@@ -10,9 +10,6 @@ func BenchmarkDispatchFlush(b *testing.B) {
 	d.h = func(*Request) int32 { return 0 }
 	q := &queue{dev: d, depth: 1, descs: make([]byte, descSize)}
 	q.pending = make([]uint64, 1)
-	q.workCh = make(chan workItem)
-	q.stopCh = make(chan struct{})
-	defer close(q.stopCh)
 	q.descs[0] = OpFlush
 	b.ReportAllocs()
 	b.ResetTimer()
