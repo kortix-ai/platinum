@@ -6,7 +6,7 @@ import { normalizeScopes } from './scopes';
 import { HOSTED_API_URL, publicApiUrl, selfHostedApiOrigin } from './publicUrl';
 import { isSandboxPreviewHost } from './auth/sandboxOrigins';
 
-export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
+const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_access'] as const;
 
 // Scopeable resources deliberately NOT grantable over OAuth.
 //
@@ -40,7 +40,13 @@ export const OAUTH_IDENTITY_SCOPES = ['openid', 'profile', 'email', 'offline_acc
 // registered OAuth client should not be able to ASK for a scope that spends an
 // org's credits on model inference behind nothing but a consent screen. It is
 // reachable only from a deliberately minted API key.
-export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference'] as const;
+// `caches` too: an entry decides what every later sandbox of the org starts
+// from, and the surface is granted per organization while it is experimental,
+// so it is reachable only from a deliberately minted API key or a session.
+// `agents` too while Platinum Agents is experimental and flag-gated: a session
+// runs a model on the org's credits and binds the org's model secret to its
+// worker, so it is reachable only from a deliberately minted API key or a session.
+export const OAUTH_EXCLUDED_SCOPE_RESOURCES = ['secrets', 'inference', 'caches', 'agents'] as const;
 
 export const OAUTH_RESOURCE_SCOPES = [
   '*',
@@ -48,6 +54,7 @@ export const OAUTH_RESOURCE_SCOPES = [
   'templates:read', 'templates:write',
   'volumes:read', 'volumes:write',
   'apps:read', 'apps:write',
+  'browsers:read', 'browsers:write',
 ] as const;
 export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_IDENTITY_SCOPES, ...OAUTH_RESOURCE_SCOPES] as const;
 
@@ -102,7 +109,7 @@ export function platinumScopesFromOAuth(scope: string): string[] {
   return resource.length ? normalizeScopes(resource) : [];
 }
 
-export function escapeHtml(value: unknown): string {
+function escapeHtml(value: unknown): string {
   return String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -139,7 +146,7 @@ ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
 // shown here is where the code really lands (a query edited after signing fails
 // the signature check on POST). Hosts are shown as WHATWG URL serialises them,
 // lowercased and with IDNs in punycode, so a look-alike domain stays visible.
-export function describeOAuthRedirect(
+function describeOAuthRedirect(
   uri: string | null | undefined, env: NodeJS.ProcessEnv = process.env,
 ): { host: string; note: string; uri: string } | null {
   if (!uri) return null;

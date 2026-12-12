@@ -1,0 +1,11 @@
+[Unit]
+Description=Platinum FoundationDB backup expiry (infra/fdb/fdb-backup.sh expire)
+After=foundationdb.service
+OnFailure=platinum-fdb-backup-expire-alert.service
+
+[Service]
+Type=oneshot
+# The bucket and its keys come from /etc/platinum/fdb-backup.env (root, 0600),
+# which the script reads itself.
+ExecStart=/bin/bash /opt/platinum/infra/fdb/fdb-backup.sh expire
+TimeoutStartSec=3h

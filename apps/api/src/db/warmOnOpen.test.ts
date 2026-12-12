@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { applyWarmCap, armWarm, warmCapFor, warmOptsFor, WARM_DEFAULT, WARM_MAX } from './warmOnOpen';
+import { applyWarmCap, armWarm, isLifecycleRequest, pinWarm, warmCapFor, warmOptsFor, warmPadFor, warmPinned, WARM_DEFAULT, WARM_MAX, WARM_PAD_DEFAULT, WARM_PAD_MAX, WARM_PAD_SUGGESTED } from './warmOnOpen';
 
 test('PT_DB_WARM_ON_OPEN: unset is the default, 0 or junk is off, a number caps it', () => {
   expect(warmCapFor(undefined)).toBe(WARM_DEFAULT);
@@ -18,6 +18,23 @@ test('an unprepared pool (PgBouncer, PT_DB_PREPARE=0) never warms', () => {
   const on = warmOptsFor('cp', true, undefined);
   expect(on.warm_statements).toBe(WARM_DEFAULT);
   expect(typeof on.onwarm).toBe('function');
+});
+
+test('PT_DB_WARM_PAD_BYTES: unset is OFF until measured, 0 or junk is off, a number sizes it up to 1 MiB', () => {
+  expect(warmPadFor(undefined)).toBe(WARM_PAD_DEFAULT);
+  expect(WARM_PAD_DEFAULT).toBe(0);
+  expect(warmPadFor(String(WARM_PAD_SUGGESTED))).toBe(192 * 1024);
+  expect(warmPadFor('')).toBe(WARM_PAD_DEFAULT);
+  expect(warmPadFor('0')).toBe(0);
+  expect(warmPadFor('off')).toBe(0);
+  expect(warmPadFor('-1')).toBe(0);
+  expect(warmPadFor('65536')).toBe(65536);
+  expect(warmPadFor('99999999')).toBe(WARM_PAD_MAX);
+  // A warming pool carries it; one that does not warm sends no primer either (it rides the warm-up).
+  expect(warmOptsFor('cp', true, undefined, undefined).warm_pad_bytes).toBe(0);
+  expect(warmOptsFor('cp', true, undefined, '196608').warm_pad_bytes).toBe(196608);
+  expect(warmOptsFor('cp', true, undefined, '0').warm_pad_bytes).toBe(0);
+  expect(warmOptsFor('cp', true, '0', undefined)).toEqual({});
 });
 
 test('an armed pool starts cold; the live cap opens it up to its env ceiling and closes it again', () => {
@@ -49,7 +66,7 @@ import { seedWarm, seedWarmFromSnapshot, warmEntries, warmSnapshotPath, writeWar
 const HALF = 300_000;
 /** A client shaped like postgres() with warm options (index.js), min_score at 1/min. */
 function fakeClient(max = 64, track = 8 * 64) {
-  return { options: { warm: { max, track, half_life_ms: HALF, min_score: 5 / Math.LN2, max_score: 30 * 5 / Math.LN2, seen: new Map<string, any>() } } };
+  return { options: { warm: { max, track, half_life_ms: HALF, rank_half_life_ms: 24 * HALF, min_score: 5 / Math.LN2, max_score: 30 * 5 / Math.LN2, seen: new Map<string, any>() } } };
 }
 const entry = (text: string, score: number, types = [25], tx = false) =>
   ({ signature: types.join(',') + text, string: text, types, score, tx });
@@ -86,6 +103,54 @@ test('scores decay by the snapshot\'s age; one decayed below the warm threshold 
   // Two half-lives: 8x -> 2x stays (above 1/min), 3x -> 0.75x does not.
   expect([...c.options.warm.seen.values()].map((e) => [e.string, Math.round(e.n / min * 100) / 100]))
     .toEqual([['select a from t where id = $1', 2]]);
+});
+
+test('a statement\'s long-run rank survives a swap; a snapshot from before it existed starts from its score', () => {
+  const c = fakeClient();
+  const min = c.options.warm.min_score;
+  const old = entry('select a from t where id = $1', min * 8);
+  const ranked = { ...entry('select b from t where id = $1', min * 8), rank: min * 100 };
+  seedWarm(c, [old, ranked], 0);
+  const by = (sql: string) => [...c.options.warm.seen.values()].find((e: any) => e.string === sql) as any;
+  expect(by(old.string).rank).toBe(old.score);
+  expect(by(ranked.string).rank).toBe(ranked.rank);
+  const written = warmEntries(c).find((e) => e.string === ranked.string)!;
+  expect(written.rank).toBeGreaterThan(written.score);
+});
+
+test('the requests a caller is blocked on are the sandbox create, start, stop and their aliases', () => {
+  for (const p of ['/v1/sandboxes', '/v1/sandboxes/sbx_1/start', '/v1/sandboxes/sbx_1/stop', '/v1/sandboxes/sbx_1/resume',
+    '/v1/sandboxes/sbx_1/pause', '/v1/sandboxes/sbx_1/restart']) expect(isLifecycleRequest('POST', p)).toBe(true);
+  expect(isLifecycleRequest('GET', '/v1/sandboxes')).toBe(false);
+  expect(isLifecycleRequest('POST', '/v1/sandboxes/sbx_1/exec')).toBe(false);
+  expect(isLifecycleRequest('POST', '/v1/volumes')).toBe(false);
+});
+
+test('pinWarm marks what runs inside it, across awaits, and nothing outside', async () => {
+  expect(warmPinned()).toBe(false);
+  const seen = await pinWarm(async () => { await Bun.sleep(1); return warmPinned(); });
+  expect(seen).toBe(true);
+  expect(warmPinned()).toBe(false);
+});
+
+test('a pin survives a swap', () => {
+  const c = fakeClient();
+  const pinned = { ...entry('select p from t where id = $1', c.options.warm.min_score * 8), pin: true };
+  seedWarm(c, [pinned], 0);
+  expect(warmEntries(c).find((e) => e.string === pinned.string)!.pin).toBe(true);
+});
+
+test('a pinned statement under the rate floor stays in the snapshot and the seed on its rank; an unpinned one does not', () => {
+  const c = fakeClient();
+  const warm = c.options.warm as { pin_min_rank?: number };
+  warm.pin_min_rank = 0.5;
+  const rare = c.options.warm.min_score / 4;   // about one use in the last minutes
+  const pinned = { ...entry('insert into m (id) values ($1)', rare, [25], true), rank: 3, pin: true };
+  const plain = { ...entry('select q from t where id = $1', rare), rank: 3 };
+  expect(seedWarm(c, [pinned, plain], 0)).toBe(1);
+  expect(warmEntries(c).map((e) => e.string)).toEqual([pinned.string]);
+  delete warm.pin_min_rank;                       // an old driver build: the rate floor alone, as before
+  expect(warmEntries(c)).toEqual([]);
 });
 
 test('a statement the new process already ran keeps its own count', () => {

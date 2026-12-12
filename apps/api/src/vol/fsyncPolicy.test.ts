@@ -2,6 +2,9 @@
 // mounts run fsync-class, and what their host is sent. No Postgres:
 // loadConfig() is fed in-memory app_config rows.
 import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let cfgRows: Array<{ key: string; value: unknown }> = [];
 mock.module('../db/client', () => {
@@ -12,9 +15,9 @@ mock.module('../db/client', () => {
 const mountsMod = await import('./mounts');
 const { fsyncMount, volMountPayload, withReplay } = mountsMod;
 const { VOL_V_FSYNC } = await import('./meta');
-const { loadConfig, K } = await import('../config');
+const { loadConfig } = await import('../config');
 
-beforeAll(async () => { cfgRows = [{ key: K.VOLUMES_ENABLED, value: true }, { key: K.VOL_V1_ENABLED, value: true }]; await loadConfig(); });
+beforeAll(async () => { cfgRows = []; await loadConfig(); });
 afterAll(async () => { cfgRows = []; await loadConfig(); });
 
 const row = (o: Record<string, unknown>) => ({

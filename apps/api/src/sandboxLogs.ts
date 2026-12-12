@@ -20,7 +20,7 @@
 // else. runtimeGate.test.ts pins /:id/logs as ungated for every runtime.
 import { DEFAULT_RUNTIME } from './runtimes';
 
-export interface LogSource {
+interface LogSource {
   path: string;
   description: string;
 }
@@ -37,8 +37,11 @@ export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
       description: 'celld node 0 — the runtime hosting the Worker: isolate lifecycle, node lease, websockets, evictions',
     },
     // The boot supervisor: `exec >>"$LOG" 2>&1` at the top of celld-boot.sh.
-    // Appended, never truncated, so it is also the history of every node
-    // restart with its rc and backoff — the file that explained the 95 minutes.
+    // Appended, so it is also the history of every node restart with its rc
+    // and backoff — the file that explained the 95 minutes. Like celld-0.log it
+    // is capped (CELLD_LOG_MAX_MB, 64 MiB): past it the last 64 MiB move to
+    // <name>.1 and the file starts again, because a Worker's console.log
+    // reaches celld-0.log and could otherwise fill the cell's disk.
     boot: {
       path: '/var/log/celld-boot.log',
       description: 'celld-boot supervisor — eth0 bring-up, node starts, EXITED/restart lines',
@@ -66,7 +69,7 @@ export function logSourcesFor(runtime: string | null | undefined): string[] {
   return Object.keys(LOG_SOURCES[runtime || DEFAULT_RUNTIME] ?? {});
 }
 
-export type ResolvedLogSource =
+type ResolvedLogSource =
   | { ok: true; runtime: string; source: string; path: string; sources: string[] }
   | { ok: false; runtime: string; reason: 'unsupported_runtime' | 'unknown_source'; sources: string[] };
 

@@ -12,6 +12,9 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeTemplate } from './test/factories';
 import { newCommitId, newVolumeId } from './vol/paths';
+import { objectStorageForFile } from './test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 let forkResult: { id: string } | null = null;
 const actualRootVolume = { ...(await import('./vol/rootVolume')) };
@@ -67,8 +70,7 @@ beforeAll(async () => {
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
   TPL = await makeTemplate(pg);
-  await setConfig(K.VOLUMES_ENABLED, true, 'int-test');
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true } }, 'int-test');
   await loadConfig();
 });
 
@@ -76,7 +78,6 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   try {
     await resetConfig(K.ORG_OVERRIDES, 'int-test');
-    await resetConfig(K.VOLUMES_ENABLED, 'int-test');
     const sbx = (await pg`SELECT id FROM sandboxes WHERE org_id = ${ORG}`).map((r: any) => r.id);
     for (const v of vols) {
       await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
@@ -108,7 +109,7 @@ dbTest('scratch_gb is refused while the flag is off and without root_volume, and
   const before = Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n);
   const off = await create({ root_volume: { volume: (await rootVolume()).name }, scratch_gb: 20 });
   expect(off.status, JSON.stringify(off.body)).toBe(404);
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, scratchDisk: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, scratchDisk: true } }, 'int-test');
   await loadConfig();
   const noRoot = await create({ scratch_gb: 20 });
   expect(noRoot.status, JSON.stringify(noRoot.body)).toBe(400);
@@ -117,7 +118,7 @@ dbTest('scratch_gb is refused while the flag is off and without root_volume, and
 });
 
 dbTest('a create with scratch_gb records the disk on its host and its sandbox.create carries it; a fork copies it from the source', async () => {
-  await setConfig(K.ORG_OVERRIDES, { [ORG]: { volV1: true, rootVolume: true, scratchDisk: true } }, 'int-test');
+  await setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, scratchDisk: true } }, 'int-test');
   await loadConfig();
   auth = keyAuth();
   const r = await create({ root_volume: { volume: (await rootVolume()).name }, scratch_gb: 64 });

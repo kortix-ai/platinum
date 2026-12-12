@@ -66,7 +66,7 @@ export function wantsAllRegions(c: Context): boolean {
  * the confusion this aggregator exists to end.
  */
 export async function fanOut(c: Context, pickRows: (body: any) => unknown[], regions = siblingRegions(),
-  options: { query?: Record<string, string>; timeoutMs?: number } = {}): Promise<RegionReply[]> {
+  options: { query?: Record<string, string>; timeoutMs?: number; path?: string } = {}): Promise<RegionReply[]> {
   if (regions.length === 0) return [];
   const auth = c.req.header('authorization');
   const cookie = c.req.header('cookie');
@@ -74,7 +74,8 @@ export async function fanOut(c: Context, pickRows: (body: any) => unknown[], reg
 
   return Promise.all(regions.map(async (region): Promise<RegionReply> => {
     const origin = apiOriginForRegion(region);
-    const target = new URL(url.pathname + url.search, origin);
+    // `path`: ask the sibling another route than this request's (its query is not carried).
+    const target = new URL(options.path ?? url.pathname + url.search, origin);
     target.searchParams.delete('regions');                   // the target answers for itself
     for (const [key, value] of Object.entries(options.query ?? {})) target.searchParams.set(key, value);
     const ctl = new AbortController();
@@ -155,7 +156,7 @@ export function sandboxListPeers(c: Context): string[] {
   return siblingRegions().filter(r => orgMayUseRegion(auth?.orgId, r));
 }
 
-export type RegionalPageReply = RegionReply & { total?: number };
+type RegionalPageReply = RegionReply & { total?: number };
 /** A global offset applies AFTER the merge, never separately to each region.
  * Collect each sorted prefix in bounded pages under one peer deadline. Counts
  * come from the remote query's total, not the number of rows in its first page.
@@ -192,7 +193,7 @@ export async function regionalSandboxPages(c: Context, regions: string[], prefix
 // a few seconds rather than paid per request. Only a SUCCESSFUL answer is
 // cached: one caller presenting a credential the sibling rejects must not blank
 // the picker for everyone else until the entry expires.
-export const SIBLING_REGIONS_TTL_MS = 10_000;
+const SIBLING_REGIONS_TTL_MS = 10_000;
 // A sibling that keeps refusing (a credential it does not accept, a region that
 // is down) would otherwise be re-dialled on EVERY request, because only a good
 // answer was being cached — measured at ~0.5 s per call on us-east while EU

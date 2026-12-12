@@ -110,6 +110,15 @@ read/write path only.
   claim is "never provisioned into the guest", NOT "the sandbox can never read
   it": an allowlisted host that echoes the value back discloses it, so the
   allowlist is the boundary and response scrubbing is a tripwire.
+- **Placeholder-mode secrets put a placeholder in the guest's env**
+  (`mode: "placeholder"`): the guest holds `pt_secret_…`, never the value, and
+  the proxy swaps it only inside the secret's own `headers` (Basic auth
+  decoded and re-encoded), toward its exact `allow` hosts, over HTTPS. There is
+  no URL, query or body substitution. The placeholder lands in snapshots and
+  anything the sandbox writes; it resolves only on the egress of the sandbox it
+  was issued to. A fork gets no binding, and a process restored from its
+  parent's memory keeps a placeholder that resolves nothing there. Attaching to
+  a running sandbox reaches new processes only, the same as `PATCH /:id/env`.
 
 ### What's *not* enforced
 
@@ -117,8 +126,12 @@ read/write path only.
 - **Separate Postgres roles per org**: one bad `WHERE` clause = leak.
 - **mTLS control plane ↔ host agent**: shared `ADMIN_TOKEN` today. Fine on
   single-box; required for a multi-host fleet.
-- **SNI-aware egress**: nftables egress filter is CIDR + port. CDN allowlists
-  ("`*.cloudfront.net`") aren't expressible.
+- **Name-aware egress beyond HTTP(S)**: a domain allow-list
+  (`allow_out: ["api.example.com", "*.cloudfront.net"]`) is enforced by name
+  only on ports 80 and 443, where the host's transparent egress proxy reads the
+  TLS SNI or the HTTP `Host` header ([networking](networking.md)). Every other
+  port and protocol is filtered by destination address (nftables CIDR rules),
+  so a hostname cannot allow, for example, SSH to `git.example.com`.
 - **Audit immutability**: `audit_events` is an ordinary Postgres table; admin
   can DELETE rows.
 - **Admin panel network isolation**: same `:3000` as the API by default. The

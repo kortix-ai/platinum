@@ -64,8 +64,12 @@ RESULTS = []
 #        'answers' = it must keep answering throughout)
 GUEST = {
     "guest_hang": ("sleep 1; pkill -STOP -x invm-agent", 20000, "heal"),
-    "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "heal"),
-    "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "heal"),
+    # pt-init respawns a killed agent: the box must keep answering (prod
+    # 2026-11-04 on .122: worst gap 11.9 s, no restart).
+    "agent_dead": ("sleep 1; pkill -KILL -x invm-agent", 20000, "answers"),
+    # The guest's freeze watchdog thaws a freeze nobody ends: the box must keep
+    # answering (prod 2026-11-04 on .122: worst gap 12.8 s, no restart).
+    "fs_frozen": ("fsfreeze -f /work && fsfreeze -f /", 20000, "answers"),
     "kernel_panic": ("echo 1 > /proc/sys/kernel/sysrq; sleep 1; echo c > /proc/sysrq-trigger", 20000, "heal"),
     "write_storm": ("end=$(($(date +%s)+240)); mkdir -p /work/.storm; "
                     "while [ $(date +%s) -lt $end ]; do for i in $(seq 1 2000); do head -c 4096 /dev/urandom > /work/.storm/f$i; "
@@ -164,6 +168,8 @@ def main():
     ap.add_argument("--host-cases", default="")
     ap.add_argument("--env", default="Development", choices=["Development", "Staging"])
     ap.add_argument("--seconds", default="60")
+    ap.add_argument("--pin-host", default="", help="host id to run the box on (an operator's restart there, ?host=; needs --admin-key-env)")
+    ap.add_argument("--admin-key-env", default="", help="environment variable holding an operator key (never argv)")
     ap.add_argument("--host-ip", default="", help="the public IP of the box's host, for host cases (the workflow refuses a host without the box's jail)")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--out", default="")
@@ -193,6 +199,24 @@ def main():
         record("create", ok=bool(sid), sid=sid, took_s=took)
         if not sid:
             return 1
+        if a.pin_host:
+            # A canary: the box moves to the host under test. ?host= is an
+            # operator primitive (sandboxes.ts startRootVolumeSandbox).
+            akey = os.environ.get(a.admin_key_env, "") if a.admin_key_env else ""
+            if not akey:
+                record("pin", ok=False, why="--pin-host needs --admin-key-env")
+                return 1
+            admin = Lane(a.api, akey, a.bin, lane.home_volume)
+            st, _ = lane.http("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {}, timeout=300)
+            st2, v = admin.http("POST", f"/v1/sandboxes/{sid}/start?host={a.pin_host}&wait_for_state=running", {}, timeout=600)
+            t0 = time.time()
+            while time.time() - t0 < 300 and get(lane, sid).get("state") != "running":
+                time.sleep(5)
+            on = (get(admin, sid).get("hostId") or get(admin, sid).get("host_id"))
+            ok = get(lane, sid).get("state") == "running" and on == a.pin_host and answers(lane, sid, 15000)
+            record("pin", ok=ok, stop=st, start=st2, host=on)
+            if not ok:
+                return 1
         plan = [(c, "guest") for c in a.cases.split(",") if c] + [(c, "host") for c in a.host_cases.split(",") if c]
         for case, side in plan:
             # Each case starts from a box that answers.

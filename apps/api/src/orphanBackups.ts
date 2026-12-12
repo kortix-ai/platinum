@@ -40,7 +40,7 @@ import { orphanBackups } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { s3Cfg, makeClient } from './s3';
 
-export type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
+type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
 
 /** `prod/backups/sbx_01ABC.tar.zst` → `sbx_01ABC`. Null for anything else. */
 export function sandboxIdFromBackupKey(key: string): string | null {
@@ -48,7 +48,7 @@ export function sandboxIdFromBackupKey(key: string): string | null {
   return m ? m[1] : null;
 }
 
-export type Classified = {
+type Classified = {
   orphans: (BackupObject & { sandboxId: string })[];
   /** objects a live row claims, by id or by explicit backup_s3_key. */
   claimed: number;
@@ -101,7 +101,7 @@ export function classifyBackupObjects(
  */
 export const ORPHAN_RETENTION_DAYS = 30;
 
-export type ManifestRow = {
+type ManifestRow = {
   s3Key: string; sandboxId: string; sizeBytes: number; orgId: string | null;
   firstSeenAt: Date; adoptedAt: Date | null; reapedAt: Date | null;
 };
@@ -169,6 +169,47 @@ export function backupPrefixesFor(cfg: { prefix: string }, reportedKeys: Iterabl
   return [...out];
 }
 
+/** One text[] bind parameter, every element quoted and escaped: the encoding of scheduler.ts pgTextArray, kept
+ *  local so this module does not import the scheduler. A JS array spliced straight into drizzle's sql`` becomes
+ *  one parameter per element in parentheses, `($1, $2)`: with two or more ids a row ("cannot cast type record to
+ *  text[]"), with one a bare string ("malformed array literal"). Every scan that found an orphan failed. */
+const textArrayLiteral = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
+/** The one org each sandbox id was billed to, or null when it was billed to several (never guessed). Ids with
+ *  no billing row are absent from the map. */
+export async function billedOrgOf(ids: string[]): Promise<Map<string, string | null>> {
+  const orgOf = new Map<string, string | null>();
+  if (!ids.length) return orgOf;
+  const owners = await db.execute(sql`
+    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
+      FROM billing_events WHERE sandbox_id = ANY(${textArrayLiteral(ids)}::text[]) GROUP BY sandbox_id`) as any[];
+  for (const r of owners) {
+    const orgs = (r.orgs ?? []) as string[];
+    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
+  }
+  return orgOf;
+}
+
+/** Record one orphaned backup object, or move its last_seen_at. True when this call is the first sighting.
+ *  The object's LastModified is bound as an ISO string: drizzle's postgres-js driver replaces the client's
+ *  timestamp serializers with a pass-through (drizzle-orm postgres-js/driver.js), so a JS Date reaches the wire
+ *  unencoded and postgres.js refuses it ("The \"string\" argument must be of type string ... Received an instance
+ *  of Date"), with or without a ::timestamptz cast. That failed every scan that found an orphan (Dev, 2026-12-11). */
+export async function recordOrphanBackup(
+  o: { key: string; sandboxId: string; sizeBytes: number; modifiedAt: Date | null },
+  bucket: string | null, orgId: string | null,
+): Promise<boolean> {
+  const res = await db.execute(sql`
+    INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
+    VALUES (${o.key}, ${o.sandboxId}, ${bucket}, ${o.sizeBytes},
+            ${orgId}, ${o.modifiedAt ? o.modifiedAt.toISOString() : null}::timestamptz)
+    ON CONFLICT (s3_key) DO UPDATE
+       SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
+           org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
+    RETURNING (xmax = 0) AS inserted`) as any[];
+  return !!res[0]?.inserted;
+}
+
 /**
  * List the bucket, diff against the DB, and record what has no row. Idempotent:
  * re-seeing an orphan only moves last_seen_at, so the retention clock is set by
@@ -193,27 +234,11 @@ export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: n
   // deletion ledger on both ids where both exist, and no sandbox_id anywhere in
   // the table is billed to more than one org. An id that IS ambiguous stays
   // NULL here and is refused by adopt rather than guessed.
-  const ids = orphans.map(o => o.sandboxId);
-  const owners = await db.execute(sql`
-    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
-      FROM billing_events WHERE sandbox_id = ANY(${ids}::text[]) GROUP BY sandbox_id`) as any[];
-  const orgOf = new Map<string, string | null>();
-  for (const r of owners) {
-    const orgs = (r.orgs ?? []) as string[];
-    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
-  }
+  const orgOf = await billedOrgOf(orphans.map(o => o.sandboxId));
 
   let firstSeen = 0;
   for (const o of orphans) {
-    const res = await db.execute(sql`
-      INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
-      VALUES (${o.key}, ${o.sandboxId}, ${cfg.bucket}, ${o.sizeBytes},
-              ${orgOf.get(o.sandboxId) ?? null}, ${o.modifiedAt ?? null})
-      ON CONFLICT (s3_key) DO UPDATE
-         SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
-             org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
-      RETURNING (xmax = 0) AS inserted`) as any[];
-    if (res[0]?.inserted) firstSeen++;
+    if (await recordOrphanBackup(o, cfg.bucket, orgOf.get(o.sandboxId) ?? null)) firstSeen++;
   }
   const bytes = orphans.reduce((a, o) => a + o.sizeBytes, 0);
   console.log(`[orphan-backups] scan: ${objects.length} objects, ${orphans.length} with no sandboxes row (${bytes} bytes), ${firstSeen} newly recorded`);
@@ -235,23 +260,49 @@ export async function listOrphanBackups(): Promise<any[]> {
   return rows.map(r => ({ ...r, size_bytes: Number(r.size_bytes), reapable: reapable.has(r.s3_key) }));
 }
 
+
+/** orphaned -> reaped, only while nothing owns the object. True when this call moved it. */
+async function claimForReap(tx: { execute: (q: any) => Promise<any> }, s3Key: string, sandboxId: string): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    UPDATE ${orphanBackups} SET reaped_at = NOW()
+     WHERE s3_key = ${s3Key} AND reaped_at IS NULL AND adopted_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM sandboxes WHERE id = ${sandboxId} OR backup_s3_key = ${s3Key})
+     RETURNING s3_key`) as any[];
+  return rows.length > 0;
+}
+
+/** orphaned -> adopted. True when this call moved it. */
+async function claimForAdopt(tx: { execute: (q: any) => Promise<any> }, s3Key: string): Promise<boolean> {
+  const rows = await tx.execute(sql`
+    UPDATE ${orphanBackups} SET adopted_at = NOW()
+     WHERE s3_key = ${s3Key} AND reaped_at IS NULL AND adopted_at IS NULL
+     RETURNING s3_key`) as any[];
+  return rows.length > 0;
+}
+
 /**
  * Delete orphan objects. dryRun defaults TRUE at every caller.
  *
  * NOT wired into the reconciler, and deliberately so: "the system cannot
  * silently destroy them" is the requirement, and a background loop deleting
  * customer backups is the definition of silent. An operator invokes this, sees
- * the plan, and runs it again with dryRun:false.
+ * the plan, and runs it again with dryRun:false. The one schedule is the
+ * operator's own decision: storage.org_erasure = on runs the scan and this reap
+ * daily (orgErasure.ts orphanBackupSweep, audited as system.orphan_backups_swept),
+ * because a backup no row owns has no other expiry and the DPA promises one.
  *
  * Each key is re-checked against the DB in the same breath as its delete. The
  * manifest can be minutes stale, and in that window an adopt (or a restore that
  * re-created the row) may have given the object an owner.
  */
-export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number }): Promise<{
+export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number }, deps: {
+  /** Test seam: the object store. Defaults to the configured S3 bucket. */
+  client?: { delete(key: string): Promise<unknown> };
+} = {}): Promise<{
   deleted: number; bytes: number; skipped: number; failed: number; candidates: number;
 }> {
   const cfg = s3Cfg();
-  if (!cfg) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
+  if (!cfg && !deps.client) throw new Error('S3 is not configured (PT_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY)');
   const limit = Math.max(1, Math.min(1000, opts.limit ?? 100));
   const rows = await db.execute(sql`
     SELECT s3_key, sandbox_id, size_bytes, first_seen_at, adopted_at, reaped_at
@@ -262,20 +313,30 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
     firstSeenAt: new Date(r.first_seen_at), adoptedAt: null, reapedAt: null,
   })), Date.now());
 
-  const client = makeClient(cfg);
+  const client = deps.client ?? makeClient(cfg!);
   let deleted = 0, bytes = 0, skipped = 0, failed = 0;
   for (const cand of candidates) {
-    const claim = await db.execute(sql`
-      SELECT 1 FROM sandboxes WHERE id = ${cand.sandboxId} OR backup_s3_key = ${cand.s3Key} LIMIT 1`) as any[];
-    if (claim.length) { skipped++; continue; }
-    if (opts.dryRun) { deleted++; bytes += cand.sizeBytes; continue; }
+    if (opts.dryRun) {
+      const claim = await db.execute(sql`
+        SELECT 1 FROM sandboxes WHERE id = ${cand.sandboxId} OR backup_s3_key = ${cand.s3Key} LIMIT 1`) as any[];
+      if (claim.length) { skipped++; continue; }
+      deleted++; bytes += cand.sizeBytes; continue;
+    }
+    // Claim BEFORE the delete: the claim re-checks ownership (a row naming the
+    // object, or an adopt) in the same statement that takes the row, so an
+    // adopt cannot slip in between the check and the delete.
+    if (!await claimForReap(db, cand.s3Key, cand.sandboxId)) { skipped++; continue; }
     try {
       await client.delete(cand.s3Key);
-      await db.execute(sql`UPDATE ${orphanBackups} SET reaped_at = NOW() WHERE s3_key = ${cand.s3Key}`);
       deleted++; bytes += cand.sizeBytes;
     } catch (e: any) {
       failed++;
       console.warn(`[orphan-backups] reap ${cand.s3Key}: ${e?.message ?? e}`);
+      // The object is still there: give the row back so it can be adopted or
+      // reaped again. Failing that, the row reads reaped over a live object,
+      // which leaks bytes but never loses them.
+      await db.execute(sql`UPDATE ${orphanBackups} SET reaped_at = NULL
+                            WHERE s3_key = ${cand.s3Key} AND adopted_at IS NULL`).catch(() => {});
     }
   }
   console.log(`[orphan-backups] reap${opts.dryRun ? ' DRY-RUN' : ''}: ${candidates.length} past ${ORPHAN_RETENTION_DAYS}d retention, ` +
@@ -283,7 +344,7 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
   return { deleted, bytes, skipped, failed, candidates: candidates.length };
 }
 
-export type AdoptResult =
+type AdoptResult =
   | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; s3Key: string }
   | { ok: false; status: number; code: string; error: string };
 
@@ -364,14 +425,24 @@ export async function adoptOrphanBackup(args: {
 
   // region/host are left NULL: nothing proves them either, and both are inputs
   // the restore path re-derives (it re-schedules onto a fresh host by design).
-  await db.execute(sql`
-    INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
-                           backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
-                           deleted_at, error_message)
-    VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
-            'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
-            NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
-  await db.execute(sql`UPDATE ${orphanBackups} SET adopted_at = NOW() WHERE s3_key = ${row.s3_key}`);
+  // The claim and the insert commit together: a reap that claimed the row
+  // first (it may be deleting the object right now) makes this a refusal, and
+  // once this claim lands no reap can take the row.
+  const adopted = await db.transaction(async (tx) => {
+    if (!await claimForAdopt(tx, row.s3_key)) return false;
+    await tx.execute(sql`
+      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
+                             backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
+                             deleted_at, error_message)
+      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
+              'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
+              NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
+    return true;
+  });
+  if (!adopted) {
+    return { ok: false, status: 409, code: 'orphan_claimed',
+      error: `${row.s3_key} was reaped or adopted while this adopt ran — scan again before retrying` };
+  }
   console.log(`[orphan-backups] adopted ${sandboxId} for ${orgId} from ${row.s3_key}`);
   return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, s3Key: row.s3_key };
 }

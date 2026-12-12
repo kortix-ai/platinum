@@ -39,6 +39,58 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
   return await db.execute(claimHostCommandsSql(hostId, max)) as any[];
 }
 
+/**
+ * The poll's FIRST claim, answered within `deadlineMs` (hosts.poll_claim_deadline_ms) or as nothing.
+ *
+ * WHY. A statement sent on a database connection that went silent waits for TCP to give up on it, and a claim is a
+ * write, so no read hedge re-sends it (db/readOnlyRetry.ts). The host's poll gives the control plane 3 s to start
+ * its answer (host-agent pollHeaderTimeout). Prod 2026-12-09, 100 creates at once: one host's claim had no answer
+ * for 3.4 s, its poll had already timed out on the host, so what the claim took was answered to no one, and that
+ * host's commands reached it up to 12.5 s after their creates committed (the other hosts: p50 61 ms).
+ *
+ * A late claim is answered empty (the route answers at once, no long-poll wait, so the host polls again within
+ * its loop's pause, on another connection). If the late claim then lands with rows, `onLate` gets them: the route
+ * makes them due again (releaseLateClaim) and wakes the host. If it fails, `onLate` gets null (whatever it may
+ * have taken is due 3 s after it was picked). An empty one calls nothing. 0: wait, as before.
+ */
+export async function claimHostCommandsWithin(hostId: string, max: number, deadlineMs: number,
+  claim: (hostId: string, max: number) => Promise<any[]> = claimHostCommands,
+  onLate?: (rows: any[] | null) => void): Promise<{ rows: any[]; late: boolean }> {
+  const p = claim(hostId, max);
+  if (!(deadlineMs > 0)) return { rows: await p, late: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((r) => { timer = setTimeout(() => r(null), deadlineMs); (timer as any).unref?.(); });
+  try {
+    const rows = await Promise.race([p, deadline]);
+    if (rows === null) {
+      p.then((late) => { if (late.length) onLate?.(late); }, () => onLate?.(null)).catch(() => {});
+      return { rows: [], late: true };
+    }
+    return { rows, late: false };
+  } finally { clearTimeout(timer); }
+}
+
+/**
+ * Make what a late claim took due again at once: each row stays in progress (an unacked row is not proof the host
+ * never got it: an earlier poll may have delivered it and its ack be slow, and pending + picked_at NULL means "the
+ * host has not taken it" to api/volumes.ts apiCommitCommand and buildScheduler.ts reconcileQueuedBuilds), with its
+ * picked_at moved back past the 3 s redelivery line, so the next claim hands it out again; the host keeps one run
+ * per command id. Only rows still exactly as that claim left them (in progress, unacked, unfinished, picked at that
+ * claim's instant: a later claim that handed one out again moved picked_at). Returns how many were made due.
+ */
+export async function releaseLateClaim(hostId: string, rows: any[]): Promise<number> {
+  const picks = rows.filter((r) => r?.id && r?.picked_at).map((r) => ({ id: String(r.id), ms: new Date(r.picked_at).toISOString() }));
+  if (!picks.length) return 0;
+  const released = await db.execute(sql`
+    UPDATE ${hostCommands} hc SET picked_at = now() - interval '3 seconds 1 millisecond'
+      FROM jsonb_to_recordset(${JSON.stringify(picks)}::jsonb) AS x(id text, ms timestamptz)
+     WHERE hc.id = x.id AND hc.host_id = ${hostId}
+       AND hc.status = 'in_progress' AND hc.acked_at IS NULL AND hc.finished_at IS NULL
+       AND date_trunc('milliseconds', hc.picked_at) = x.ms
+    RETURNING hc.id`) as any[];
+  return released.length;
+}
+
 /** The claim statement itself, for claimHostCommands and for a test that
  *  checks how Postgres plans it. */
 export function claimHostCommandsSql(hostId: string, max: number) {
@@ -148,6 +200,9 @@ export function claimHostCommandsSql(hostId: string, max: number) {
     UPDATE ${hostCommands}
        SET status = 'in_progress', picked_at = now()
      WHERE id IN (SELECT id FROM picked)
-     RETURNING *
+     -- The sandbox's env version rides the claim (one primary-key read per returned row) so the poll
+     -- can attach a by-reference env from the control plane's cache without another round trip
+     -- (hostCommandEnv.ts). attachEnvByRef takes the column off before the host sees the row.
+     RETURNING *, (SELECT s.env_version FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_env_version
   `;
 }

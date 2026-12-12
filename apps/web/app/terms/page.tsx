@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { LegalShell } from '../_legal/legal-shell';
 
 export const metadata: Metadata = {
-  title: 'Terms of Service — Platinum',
+  title: 'Terms of Service',   // layout.tsx template: "Terms of Service — Platinum"
   description: 'The terms that govern your use of the Platinum sandbox platform.',
   alternates: { canonical: '/terms' },
 };
@@ -10,6 +10,7 @@ export const metadata: Metadata = {
 export default function TermsPage() {
   return (
     <LegalShell
+      path="/terms"
       title="Terms of Service"
       effective="July 16, 2026"
       intro="These Terms of Service (the “Terms”) form a binding agreement between you (or the organization you represent) and Kortix AI Corp (“Kortix”, “we”, “us”) and govern your access to and use of the Platinum platform at platinum.dev, including our API, SDKs, command-line interface, dashboard, and related services (collectively, the “Service”). By creating an account, generating an API key, or otherwise using the Service, you agree to these Terms. If you do not agree, do not use the Service."

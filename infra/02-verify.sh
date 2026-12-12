@@ -69,6 +69,17 @@ else
   warn "/var/platinum/data not mounted (re-run bootstrap if nvme1n1 was missing)"
 fi
 
+# 7b. Encryption at rest, on a host installed with PT_DATA_CRYPT=1
+#     (docs/internal/host-disk-encryption.md): data volume, keyslots, swap.
+# The udev label link, not blkid -L: that probes every block device, ublk ones included.
+if grep -qx 'PT_DATA_CRYPT=1' /etc/platinum/host.env 2>/dev/null || [ -e /dev/disk/by-label/pt-data-luks ]; then
+  if bash "$(dirname "$0")/scripts/setup-data-crypt.sh" check; then
+    ok "data volume and swap encrypted at rest"
+  else
+    err "encryption at rest: the contract above is broken"
+  fi
+fi
+
 # 8. Spectre/MDS mitigations summary
 echo ""
 echo "── CPU vulnerability mitigations ──"

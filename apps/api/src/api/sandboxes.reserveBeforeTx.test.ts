@@ -9,11 +9,11 @@ import { join } from 'node:path';
 // ~1,800 lines; pin the wiring.
 
 const SBX = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
-const handler = SBX.slice(SBX.indexOf("  .post('/', async (c) => {"), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
+const handler = SBX.slice(SBX.indexOf("\n  .post('/', "), SBX.indexOf("const finalState = await maybeWait(c, sbxId, 'provisioning'"));
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(
-    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !(tpl.hostId && !tpl.manifestS3Key);');
+    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
 });
 
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {
@@ -21,12 +21,17 @@ test('the early reservation and the in-transaction schedule() ask for the same p
   expect(handler).toContain(': await schedule(unpinnedPlacement(deferral, roomiest), tx);');
   // The cid is still drawn inside the collision-retried transaction, on the
   // same round trip as the placed host's reads; no reservation = no capacity.
-  expect(handler).toContain('[placement, placed] = await Promise.all([placeReserved(early, tx), placedReads(early.id)]);');
+  // A keyed create sends the same pair behind its lookup, and reuses that answer.
+  expect(handler).toContain('earlyPlacement = Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);');
+  expect(handler).toContain('const placementReads = earlyPlacement ?? Promise.allSettled([placeReserved(early, tx), placedReads(early.id)]);');
+  expect(handler).toMatch(/startLockedSecrets\(\);\s+const reads = await placementReads;/);
   expect(handler).toContain('placement = early === null ? null');
 });
 
 test('the placed host is read once, after placement is known, on every path', () => {
-  expect((handler.match(/placedReads\(/g) ?? []).length).toBe(2); // one call per path
+  // One call per path: scheduled, reserved, and reserved behind a keyed lookup.
+  // The last two share `earlyPlacement`, so a keyed create still sends one.
+  expect((handler.match(/placedReads\(/g) ?? []).length).toBe(3);
   expect(handler).toMatch(/if \(!placement\) \{ outcome = \{ kind: 'no_capacity', pinnedHostId, workerHost \}; return; \}\s+placed = await placedReads\(placement\.hostId\);/);
 });
 
@@ -35,8 +40,14 @@ test('a create that does not commit returns the reservation, and only once', () 
   expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
   // ...which returns it on any outcome but a committed cold create...
   expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
-  // ...and the finally returns it only for a throw before any transaction
-  // began; after one began the commit may have landed, so it is kept.
-  expect(handler).toContain('if (early && !earlyKept && !spawnTxBegan) await releaseCapacity(early.id,');
-  expect(handler).toMatch(/timing\.mark\('slot_begin'\);\s+spawnTxBegan = true;/);
+  // ...and the finally returns it only before downstream transaction work
+  // began. A bounded keyed opening may SELECT while external gates settle;
+  // that read-only opening cannot have consumed the reservation. Once the
+  // gates and read join, an ambiguous downstream commit must retain it.
+  expect(handler).toContain('if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id,');
+  // Terminal gates own their booking transactionally and skip the external
+  // key-only overlap. The rollback fallback re-enters this guarded branch.
+  expect(handler).toMatch(/if \(overlapKeyGates && !terminalGates\) \{\s+keyOnlyTransaction = true;\s+const \[key\] = inOrder\(tx, \[authoritativeKeyQuery\(tx\)\]\);/);
+  expect(handler).toContain('const [gate, read] = await Promise.allSettled([acquireGates(), key]);');
+  expect(handler).toMatch(/keyOnlyTransaction = false;\s+spawnTxBegan = true;/);
 });

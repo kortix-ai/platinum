@@ -9,7 +9,7 @@ use ptxp_api::boxes::DevBox;
 use ptxp_api::exec::{as_dev, sh_quote, ExecResult};
 use ptxp_api::sandbox::{self, MountReq};
 use ptxp_api::spec::{home_volume, HOME_MOUNT, WORK};
-use ptxp_api::volumes::{UploadOpts, Uploader, Volume};
+use ptxp_api::volumes::{Entry, UploadOpts, UploadResult, Uploader, Volume};
 use ptxp_api::Ctx;
 use ptxp_ui::Sink;
 use std::collections::HashSet;
@@ -1167,6 +1167,86 @@ impl Drop for TmpDir {
     }
 }
 
+/// Where a move stages a repo on the home volume.
+const TRANSFER_DIR: &str = "/.pt/transfer";
+
+/// A stage older than this is left by a run that died (a move's box side is
+/// capped at two hour-long runs): the next move removes it.
+const STALE_STAGE: Duration = Duration::from_secs(12 * 3600);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `/.pt/transfer/<name>-<unix secs>-<id>`: its age is in its name, so a
+/// later run can tell a dead run's stage from a live one.
+fn stage_path(name: &str, now: u64, id: &str) -> String {
+    format!("{TRANSFER_DIR}/{name}-{now}-{id}")
+}
+
+/// The stages in `/.pt/transfer` older than [`STALE_STAGE`] at `now` (unix
+/// secs). The age is the one in the name; a stage from before names carried
+/// it (`<name>-<id>`) falls back to the listing's mtime (ms), and one with
+/// neither is kept.
+fn stale_stages(entries: &[Entry], now: u64) -> Vec<String> {
+    let plausible = |t: u64| (1_600_000_000..=now).contains(&t);
+    entries
+        .iter()
+        .filter(|e| e.kind == "dir")
+        .filter(|e| {
+            let base = e.path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            let named = base.rsplit('-').nth(1).and_then(|t| t.parse::<u64>().ok()).filter(|t| plausible(*t));
+            let at = named.or_else(|| Some(e.mtime / 1000).filter(|t| plausible(*t)));
+            at.is_some_and(|t| now.saturating_sub(t) > STALE_STAGE.as_secs())
+        })
+        .map(|e| {
+            let p = e.path.trim_end_matches('/');
+            if p.starts_with(TRANSFER_DIR) {
+                p.to_string()
+            } else {
+                format!("{TRANSFER_DIR}/{}", p.rsplit('/').next().unwrap_or(p))
+            }
+        })
+        .collect()
+}
+
+/// Remove the stages a dead run left (once per process, best effort: a
+/// failure only leaves them for the next run).
+async fn sweep_stale_stages(vol: &Volume) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SWEPT: AtomicBool = AtomicBool::new(false);
+    if SWEPT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Ok(entries) = vol.list(TRANSFER_DIR, false).await else { return };
+    for p in stale_stages(&entries, now_secs()) {
+        let _ = vol.remove(&p, true).await;
+    }
+}
+
+/// The stage on the home volume, removed when the move ends: by
+/// [`StageGuard::remove`] on every return, and from `Drop` (a cancelled or
+/// panicking move) on the runtime when there is one.
+struct StageGuard {
+    at: Option<(Volume, String)>,
+}
+impl StageGuard {
+    async fn remove(&mut self) {
+        if let Some((vol, stage)) = self.at.take() {
+            let _ = vol.remove(&stage, true).await;
+        }
+    }
+}
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        if let (Some((vol, stage)), Ok(rt)) = (self.at.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(async move {
+                let _ = vol.remove(&stage, true).await;
+            });
+        }
+    }
+}
+
 fn id36() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1198,7 +1278,7 @@ pub async fn move_repo(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink) 
 pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn Sink, home_ready: impl std::future::Future<Output = ()>) -> anyhow::Result<RepoReport> {
     let t0 = Instant::now();
     let id = id36();
-    let stage = format!("/.pt/transfer/{}-{id}", plan.name);
+    let stage = stage_path(&plan.name, now_secs(), &id);
     sink.status(&format!("{}: packing local state", plan.name));
     let clone = plan.remote.as_deref().is_some_and(cloneable);
     let tmp = TmpDir::new()?;
@@ -1214,9 +1294,16 @@ pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn 
             None => None,
         }
     };
+    // The stage carries secrets and env files: once the volume is open it is
+    // removed on every way out (an error, a cancel, a panic), and a run
+    // after a crash sweeps what one left (sweep_stale_stages).
+    let guard = std::sync::Mutex::new(StageGuard { at: None });
     let upload = async {
         let (staged, vol) = tokio::join!(staged_f, Volume::open(&ctx.client, &vol_name));
-        let (staged, vol) = (staged??, vol?);
+        let vol = vol?;
+        guard.lock().unwrap().at = Some((vol.clone(), stage.clone()));
+        sweep_stale_stages(&vol).await;
+        let staged = staged??;
         for n in &staged.notes {
             sink.step(ptxp_ui::Step::warn(n.clone()));
         }
@@ -1231,8 +1318,34 @@ pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn 
         anyhow::Ok((vol, r))
     };
     let (up, _) = tokio::join!(upload, pre);
-    let (vol, r) = up?;
+    let mut guard = guard.into_inner().unwrap_or_else(|p| p.into_inner());
     drop(tmp);
+    let (vol, r) = match up {
+        Ok(v) => v,
+        Err(e) => {
+            guard.remove().await;
+            return Err(e);
+        }
+    };
+    let out = restore_staged(ctx, b, plan, sink, &vol, &stage, &id, &r, t0).await;
+    guard.remove().await;
+    out
+}
+
+/// The box side of [`move_repo_after`]: wait for the stage to be the head,
+/// then copy and rebuild it through a fresh read-only mount of the home.
+#[allow(clippy::too_many_arguments)]
+async fn restore_staged(
+    ctx: &Ctx,
+    b: &DevBox,
+    plan: &RepoPlan,
+    sink: &dyn Sink,
+    vol: &Volume,
+    stage: &str,
+    id: &str,
+    r: &UploadResult,
+    t0: Instant,
+) -> anyhow::Result<RepoReport> {
     // A queued commit is not the head yet, and a fresh mount reads the head.
     if r.commits.iter().any(|c| c.outcome == "queued") {
         let probe = format!("{stage}/plan.json");
@@ -1261,7 +1374,7 @@ pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn 
                 break;
             }
         };
-        let run = ptxp_api::exec::run_long(ctx, b, &transfer_script(plan, &format!("{mnt}{stage}"), &id), &on_line, Duration::from_secs(3600)).await;
+        let run = ptxp_api::exec::run_long(ctx, b, &transfer_script(plan, &format!("{mnt}{stage}"), id), &on_line, Duration::from_secs(3600)).await;
         let _ = sandbox::detach_mount(ctx, b, &mount.id, false).await;
         match run {
             Ok(r) if r.code == STAGE_MISSING && attempt == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
@@ -1275,7 +1388,6 @@ pub async fn move_repo_after(ctx: &Ctx, b: &DevBox, plan: &RepoPlan, sink: &dyn 
             }
         }
     }
-    let _ = vol.remove(&stage, true).await;
     if let Some(e) = err {
         return Err(e);
     }
@@ -1423,6 +1535,31 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    /// A stage dies with its run (secrets and env files in it): a later run
+    /// tells a dead run's stage from a live one by the time in its name, an
+    /// older stage by its mtime, and keeps what it cannot date.
+    #[test]
+    fn stale_stages_are_the_dead_runs_only() {
+        let now = 1_790_000_000u64;
+        let dir = |path: &str, mtime_ms: u64| Entry { path: path.into(), kind: "dir".into(), size: 0, mtime: mtime_ms };
+        let live = stage_path("app-2", now - 600, "k3x");
+        let dead = stage_path("app-2", now - 13 * 3600, "k3y");
+        assert_eq!(dead, format!("/.pt/transfer/app-2-{}-k3y", now - 13 * 3600));
+        let entries = [
+            dir(&live, 0),
+            dir(&dead, 0),
+            // An old-style name (no time) dated by its mtime: old, then fresh.
+            dir("/.pt/transfer/web-abc123", (now - 20 * 3600) * 1000),
+            dir("/.pt/transfer/api-def456", (now - 60) * 1000),
+            // No date at all: kept.
+            dir("/.pt/transfer/db-2", 0),
+            // A relative path from the listing.
+            dir("cli-77-zz", (now - 30 * 3600) * 1000),
+            Entry { path: "/.pt/transfer/stray.txt".into(), kind: "file".into(), size: 1, mtime: 1000 },
+        ];
+        assert_eq!(stale_stages(&entries, now), [dead, "/.pt/transfer/web-abc123".to_string(), "/.pt/transfer/cli-77-zz".to_string()]);
+    }
 
     const ID: &[(&str, &str)] = &[
         ("GIT_AUTHOR_NAME", "t"),

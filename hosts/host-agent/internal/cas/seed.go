@@ -97,27 +97,35 @@ func rememberTemplateSeed(src *os.File, before os.FileInfo, rootfsPath string, m
 // when most chunks match. Callers clear changed-to-zero ranges BEFORE workers
 // run; failed preparation truncates the private output back to an empty file.
 func seedTemplate(ctx context.Context, root string, dst *os.File, target *Manifest) (*Manifest, error) {
+	return seedTemplateFromRecords(ctx, dst, target, loadSeedRecords(ctx, root))
+}
+
+type loadedSeedRecord struct {
+	path   string
+	record seedRecord
+}
+
+// Loading records neither opens the seed inode nor mutates the output. The
+// caller still checks its exact fingerprint immediately around the clone.
+func loadSeedRecords(ctx context.Context, root string) []loadedSeedRecord {
 	if root == "" {
-		return nil, nil
+		return nil
 	}
 	dir, err := os.Open(root)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	defer dir.Close()
 	entries, err := dir.ReadDir(16)
 	if err != nil && err != io.EOF {
-		return nil, nil
+		return nil
 	}
-	type candidate struct {
-		path    string
-		record  seedRecord
-		matches int
-	}
-	var choices []candidate
+	var records []loadedSeedRecord
+	// Optional seeds must not turn speculative reads into unbounded retention.
+	left := maxManifestBytes
 	for _, entry := range entries {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if ctx.Err() != nil || left <= 0 {
+			break
 		}
 		if !entry.IsDir() {
 			continue
@@ -127,13 +135,44 @@ func seedTemplate(ctx context.Context, root string, dst *os.File, target *Manife
 		if err != nil {
 			continue
 		}
-		raw, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(f, left+1))
 		f.Close()
-		if err != nil || int64(len(raw)) > maxManifestBytes {
+		left -= int64(len(raw))
+		if err != nil || left < 0 {
 			continue
 		}
 		var r seedRecord
-		if json.Unmarshal(raw, &r) != nil || r.Manifest == nil || r.Manifest.Validate() != nil || r.Manifest.TotalSize != target.TotalSize || r.Manifest.ChunkSize != target.ChunkSize {
+		if json.Unmarshal(raw, &r) != nil || r.Manifest == nil || r.Manifest.Validate() != nil {
+			continue
+		}
+		records = append(records, loadedSeedRecord{p, r})
+	}
+	return records
+}
+
+// Every speculative loader is cancelled and joined by its owner, including
+// failed manifest fetches, before a materialize can finish.
+func startSeedRecordLoad(ctx context.Context, root string) (func() []loadedSeedRecord, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var records []loadedSeedRecord
+	go func() { defer close(done); records = loadSeedRecords(ctx, root) }()
+	return func() []loadedSeedRecord { <-done; return records }, func() { cancel(); <-done }
+}
+
+func seedTemplateFromRecords(ctx context.Context, dst *os.File, target *Manifest, records []loadedSeedRecord) (*Manifest, error) {
+	type candidate struct {
+		path    string
+		record  seedRecord
+		matches int
+	}
+	var choices []candidate
+	for _, loaded := range records {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		p, r := loaded.path, loaded.record
+		if r.Manifest.TotalSize != target.TotalSize || r.Manifest.ChunkSize != target.ChunkSize {
 			continue
 		}
 		matches := 0

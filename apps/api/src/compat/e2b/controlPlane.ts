@@ -5,6 +5,7 @@
 // and the UNMODIFIED e2b SDK's control calls land here. Per-sandbox filesystem/
 // process/pty traffic goes to the envd host instead (see envd.ts, P2/P3).
 
+import { getOrgSuspension } from '../../orgSuspension';
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
 import { isOrgTombstoned } from '../../orgTombstone';
@@ -51,6 +52,13 @@ e2bControlPlane.use('*', async (c, next) => {
   const auth = await authenticateCompat(c.req.raw, 'e2b');
   if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
     return c.json({ code: 410, message: 'this organization has been deleted' }, 410);
+  }
+  // Suspension too, as server.ts compatTombstoneGate applies on the /api/e2b
+  // mount: the vendor host never passed through that gate, so a suspended org
+  // still drove its sandboxes (network, timeouts, creates) through it.
+  if (auth && auth.role !== 'admin') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) return c.json({ code: 403, message: `this organization is suspended: ${susp.reason}` }, 403);
   }
   return next();
 });

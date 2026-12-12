@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mounted-create-identity",
+  "pr": 3145,
+  "commit": "d3b56de36bee84cc2ea3d08fd76707474101a0dd",
+  "claim": "Mounted sandbox creates remove 1 sequential database round trip: unkeyed 7 to 6 and named keyed 8 to 7, preserving mount and replay semantics.",
+  "metrics": [
+    {
+      "name": "create_mounts_db_rt",
+      "unit": "round trips",
+      "before": 7,
+      "after": 6,
+      "n": 3,
+      "where": "bench",
+      "source": "/workspace/bin/rt default full13 at base adb370dc9f5c7ef53dfafc60f0982e58f75d0fec: 20261109T073510-adb370dc9f5c-17747; candidate d3b56de36bee84cc2ea3d08fd76707474101a0dd: 20261109T073847-d3b56de36bee-8852. Other 11 scenarios unchanged. These counts precede the main merge, not a remeasurement of the merged head."
+    },
+    {
+      "name": "create_named_idem_mounts_db_rt",
+      "unit": "round trips",
+      "before": 8,
+      "after": 7,
+      "n": 3,
+      "where": "bench",
+      "source": "/workspace/bin/rt default full13: base 20261109T073510-adb370dc9f5c-17747; candidate 20261109T073847-d3b56de36bee-8852. Independent ship gate 20261109T074207-climb_mounted-identity-ship-d3b56de36bee.md."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.mounted-identity.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.mounted-identity.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the production change absent, base adb370dc9f5c runs the new suite: 21 pass and 6 fail, including advisory-wave exclusion and INSERT-time placement assertions. Candidate passes 27 with 0 failures; merged head 0e506f1d93ce rechecked 27 pass, 0 fail. Logs: /tmp/g20-identity-proof-base.log, /tmp/g20-identity-proof-cand.log, /tmp/pr3145-merged-mounted.log."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_named_mounted_by_name",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check volume.deep.keyed_create_named_mounted_by_name --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "d3b56de36bee84cc2ea3d08fd76707474101a0dd",
+      "result": "pass",
+      "detail": "Independent gate ACCEPT: create_mounts 7 -> 6, create_mounts_pre_enqueue 6 -> 5, create_named_idem_mounts 8 -> 7, create_named_idem_mounts_pre_enqueue 7 -> 6. All 13 official scenarios counted; other 11 unchanged. Host and guest trees identical to measured base. This is round-trip evidence, not end-to-end latency.",
+      "source": "bench ship 20261109T074207-climb_mounted-identity-ship-d3b56de36bee.md; base full13 20261109T073510-adb370dc9f5c-17747; candidate full13 20261109T073847-d3b56de36bee-8852"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "dde3340e372d40f1c6fffa0fca9489523108be6e",
+      "result": "pass",
+      "detail": "Operator ran volume.deep.keyed_create_named_mounted_by_name from this PR head against Development: PASS in 22.7 s, keyed_create=2527 ms. Development ran main without PR3145, so this proves the live test and mounted keyed-create contract, not this candidate's effect. The latency sample is not a before/after measurement.",
+      "source": "Operator bench note 2026-11-09 09:52 UTC; giga run 20261109T095153-12c066"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Exact-candidate live lane evaluation and merged-head round-trip remeasurement",
+      "why": "Dev ran main without PR3145. Merged head 0e506f1d93ce passes mounted27 and tsc; full13 counts belong to pre-merge d3b56de36bee. Operator confirmed mounted phase-attribution races invalidate some runs; no effect inferred from invalid runs. PR lane must evaluate current head."
+    },
+    {
+      "what": "Production end-to-end latency and preprod release gate",
+      "why": "No production access or promotion. Official bench round-trip counts isolate the removed dependency. Release controller owns the live lane and preprod gate."
+    }
+  ],
+  "rollback": "Revert PR #3145. No database schema, host-agent or guest change.",
+  "links": ["https://github.com/kortix-ai/platinum/pull/3145"]
+}

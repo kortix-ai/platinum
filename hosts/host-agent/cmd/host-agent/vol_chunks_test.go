@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -209,6 +210,58 @@ func TestVolCatalogWire(t *testing.T) {
 		if !strings.HasPrefix(p, "/internal/hosts/host_test_cat/vol/chunks/") {
 			t.Fatalf("posted to %s", p)
 		}
+	}
+}
+
+// A claim slower than its bound gives up (the commit stores its chunks) and is
+// counted; a report as slow is still within its longer bound and recorded. A
+// claim the caller cancelled is not a control-plane timeout.
+func TestVolCatalogTimeoutsAreBoundedAndCounted(t *testing.T) {
+	slow := volCatalogClaimTimeout + 500*time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(slow):
+		case <-r.Context().Done():
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/vol/chunks/claim") {
+			_, _ = w.Write([]byte(`{"chunks":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"recorded":1}`))
+	}))
+	defer srv.Close()
+	origURL, origHost := cpURL, hostID
+	cpURL, hostID = srv.URL, "host_test_cat"
+	defer func() { cpURL, hostID = origURL, origHost }()
+
+	cat := volCatalog{volumeID: "vol_1"}
+	chunk := volimg.Sum([]byte("c"))
+	claims, reports := volCatalogClaimTimeouts.Load(), volCatalogReportTimeouts.Load()
+	t0 := time.Now()
+	if _, err := cat.Claim(context.Background(), "org", "vol_1", "vc_up", []volimg.CatalogChunk{{Sha: chunk, Raw: 1}}, nil); err == nil {
+		t.Fatal("a claim slower than its bound answered")
+	}
+	if d := time.Since(t0); d > volCatalogClaimTimeout+time.Second {
+		t.Fatalf("claim took %s, bound %s", d, volCatalogClaimTimeout)
+	}
+	if got := volCatalogClaimTimeouts.Load() - claims; got != 1 {
+		t.Fatalf("claim timeouts counted %d, want 1", got)
+	}
+	ref := volimg.ChunkRef{Sha: chunk, Pack: chunk, Stored: 1, FrameRaw: 1, Raw: 1}
+	if err := cat.Stored(context.Background(), "org", "vol_1", "vc_up", []volimg.ChunkRef{ref}); err != nil {
+		t.Fatalf("report within its bound failed: %v", err)
+	}
+	if got := volCatalogReportTimeouts.Load() - reports; got != 0 {
+		t.Fatalf("report timeouts counted %d, want 0", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := cat.Claim(ctx, "org", "vol_1", "vc_up", []volimg.CatalogChunk{{Sha: chunk, Raw: 1}}, nil); err == nil {
+		t.Fatal("a cancelled claim answered")
+	}
+	if got := volCatalogClaimTimeouts.Load() - claims; got != 1 {
+		t.Fatalf("a caller's own deadline was counted as a catalog timeout (%d)", got)
 	}
 }
 

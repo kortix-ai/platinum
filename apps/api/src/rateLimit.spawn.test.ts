@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { spawnAdmit, shouldAuditThrottle } from './rateLimit';
+import { spawnAdmit, spawnIpKey, shouldAuditThrottle } from './rateLimit';
 
 // spawnAdmit is pure apart from the module-global bucket Map, so every case
 // below uses a UNIQUE org id / ip and passes an explicit `now` (never
@@ -87,6 +87,39 @@ describe('spawnAdmit', () => {
     expect(denials).toBeGreaterThan(0);
   });
 
+  test('an org with its own IP bucket neither drains nor resizes the shared one', () => {
+    const ip = 'shared-ip-own-bucket';
+    // The configured org: its own per-IP bucket, burst 200 (orgSpawnLimits().ipOwnBucket).
+    let own = 0;
+    for (let i = 0; i < 150; i++) if (spawnAdmit('org-own-ip', `${ip}@org-own-ip`, 1000, 10_000, 50, 200, 9_000).ok) own++;
+    expect(own).toBe(150);
+    // A neighbour behind the same address still has the full shared burst of 20, at 20.
+    let shared = 0;
+    let denial: any = null;
+    for (let i = 0; i < 25; i++) {
+      const r = spawnAdmit('org-neighbour', ip, 1000, 10_000, 5, 20, 9_000);
+      if (r.ok) shared++;
+      else if (!denial) denial = r;
+    }
+    expect(shared).toBe(20);
+    expect(denial.burst).toBe(20);
+  });
+
+  test('a denial names the bucket key that refused it', () => {
+    let orgDenial: any = null;
+    for (let i = 0; i < 3 && !orgDenial; i++) {
+      const r = spawnAdmit('org-keyname', `keyname-ip-${i}`, 1, 2, 0, 0, 10_000);
+      if (!r.ok) orgDenial = r;
+    }
+    expect(orgDenial.key).toBe('spawn-org:org-keyname');
+    let ipDenial: any = null;
+    for (let i = 0; i < 3 && !ipDenial; i++) {
+      const r = spawnAdmit('org-keyname-ip', 'keyname-ip@org-keyname-ip', 0, 1, 1, 2, 10_000);
+      if (!r.ok) ipDenial = r;
+    }
+    expect(ipDenial.key).toBe('spawn:keyname-ip@org-keyname-ip');
+  });
+
   test('a drained org bucket refills over time', () => {
     const org = 'org-refill';
     for (let i = 0; i < 6; i++) spawnAdmit(org, 'refill-ip', 1, 5, 0, 0, 8_000);
@@ -108,5 +141,34 @@ describe('shouldAuditThrottle', () => {
     expect(shouldAuditThrottle('spawn-org:indep-a', 200_000)).toBe(true);
     expect(shouldAuditThrottle('spawn:indep-b', 200_000)).toBe(true);
     expect(shouldAuditThrottle('spawn-org:indep-a', 200_500)).toBe(false);
+  });
+});
+
+describe('spawnIpKey: creates with no client address key their IP bucket on their org', () => {
+  test('the key: an address as itself; no address, or an org with its own IP limits, per org', () => {
+    expect(spawnIpKey('203.0.113.7', 'org_a', false)).toBe('203.0.113.7');
+    expect(spawnIpKey('203.0.113.7', 'org_a', true)).toBe('203.0.113.7@org_a');
+    expect(spawnIpKey('unknown', 'org_a', false)).toBe('unknown@org_a');
+    expect(spawnIpKey('unknown', 'org_b', false)).toBe('unknown@org_b');
+  });
+  test("one org's burst of in-process creates no longer refuses another org's", () => {
+    const t = 7_000;
+    const a = 'org-inproc-a', b = 'org-inproc-b';
+    let allowedA = 0;
+    for (let i = 0; i < 50; i++) if (spawnAdmit(a, spawnIpKey('unknown', a, false), 20, 100, 5, 20, t).ok) allowedA++;
+    // A is held to the IP axis's burst (20) on its own key...
+    expect(allowedA).toBe(20);
+    // ...and B, in the same instant, still has its whole burst.
+    let allowedB = 0;
+    for (let i = 0; i < 20; i++) if (spawnAdmit(b, spawnIpKey('unknown', b, false), 20, 100, 5, 20, t).ok) allowedB++;
+    expect(allowedB).toBe(20);
+  });
+  test('two orgs behind one real address still share that address\'s bucket (unchanged)', () => {
+    const t = 9_000;
+    const ip = '198.51.100.9';
+    let allowed = 0;
+    for (let i = 0; i < 15; i++) if (spawnAdmit('org-real-a', spawnIpKey(ip, 'org-real-a', false), 20, 100, 5, 20, t).ok) allowed++;
+    for (let i = 0; i < 15; i++) if (spawnAdmit('org-real-b', spawnIpKey(ip, 'org-real-b', false), 20, 100, 5, 20, t).ok) allowed++;
+    expect(allowed).toBe(20);
   });
 });

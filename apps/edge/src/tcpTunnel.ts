@@ -6,14 +6,19 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
-import type { Socket } from 'bun';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
+import type { WsBudget } from './wsBudget';
 
 // Guest → client bytes the edge holds while the client leg is backed up, and
 // client → guest bytes it holds while the guest is not reading. The guest
 // socket is paused past HIGH_WATER; a WebSocket cannot be paused, so its
 // direction is dropped past MAX_QUEUED instead.
 const MAX_QUEUED = 16 * 1024 * 1024;
+
+/** After the client leaves, how long the guest gets to read what is still
+ *  queued for it and close; then its socket is cut and the charge released.
+ *  The same window as guestWebSocket.ts GUEST_WS_CLOSE_LINGER_MS. */
+export const TCP_TUNNEL_CLOSE_LINGER_MS = 5_000;
 
 export type TcpTunnelTarget = { hostname: string; port: number };
 
@@ -126,7 +131,8 @@ export async function trustedProxyV1Line(
 // Host header to route one. Such a tunnel reaches only a tcp exposure, which
 // is public anyway, but it skips all the CP does per connection: the per-port
 // and per-address connection caps and the request meter. And everything the
-// CP sends on that leg is plain HTTP, so a v1 claim read off it could be
+// CP sends on that leg is plain HTTP (unless flags.edge_tls takes it to the
+// edge's pinned TLS port, cpTls.ts), so a v1 claim read off it could be
 // replayed for 5 minutes.
 //
 // So the CP signs each tunnel it opens, once:
@@ -217,15 +223,28 @@ type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
 
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
-  opts: { log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string } = {},
+  opts: {
+    log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string;
+    /** Bytes queued for a guest that is not reading are charged here (wsBudget.ts), like a WebSocket's. */
+    budget?: WsBudget; sandboxKey?: string;
+    /** TCP_TUNNEL_CLOSE_LINGER_MS (tests shorten it). */
+    closeLingerMs?: number;
+  } = {},
 ): Promise<PreparedWsProxy & { drain(): void }> {
   const log = opts.log ?? ((l: string) => console.log(l));
   const connect = opts.connect ?? Bun.connect;
+  const sandboxKey = opts.sandboxKey ?? '';
+  // What this tunnel has charged to the budget; released as the guest reads it,
+  // and whatever is left when the tunnel ends.
+  let charged = 0;
+  const charge = (n: number) => { if (opts.budget && !opts.budget.take(sandboxKey, n)) return false; charged += n; return true; };
+  const uncharge = (n: number) => { const m = Math.min(n, charged); if (m > 0) { opts.budget?.give(sandboxKey, m); charged -= m; } };
   let client: ClientSocket & { send(d: Uint8Array): number } | undefined;
   let ended: { code: number; reason: string } | undefined;
   const early: Uint8Array[] = [];
   let earlyBytes = 0;
   let guestPaused = false;
+  let linger: ReturnType<typeof setTimeout> | undefined;
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
@@ -243,7 +262,20 @@ export function prepareTcpTunnel(
           settled = true;
           if (opts.proxyLine) guest.write(opts.proxyLine);
           // The client finished: hand the guest what is still queued, then end.
-          const endGuest = () => { if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true; };
+          // Only `drain` ends a guest with bytes queued, and the client's
+          // admission slot is already released (wsProxy close), so a guest that
+          // never reads would keep its socket and the charged bytes for good:
+          // past the linger it is cut, as guestWebSocket.ts cuts a guest that
+          // never answers the edge's close frame.
+          const endGuest = () => {
+            if (!linger) {
+              linger = setTimeout(() => {
+                guest.data.queue = []; guest.data.queued = 0; uncharge(charged);
+                try { guest.terminate(); } catch {}
+              }, opts.closeLingerMs ?? TCP_TUNNEL_CLOSE_LINGER_MS);
+            }
+            if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true;
+          };
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
@@ -251,9 +283,15 @@ export function prepareTcpTunnel(
               if (n >= bytes.byteLength) return;
               bytes = bytes.subarray(Math.max(n, 0));
             }
+            if (!charge(bytes.byteLength)) {
+              log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
+              // The client first: ending the guest can report its close at once.
+              endClient(1013, 'edge memory budget'); guest.end();
+              return;
+            }
             st.queue.push(bytes.slice());
             st.queued += bytes.byteLength;
-            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); guest.end(); endClient(1011, 'guest not reading'); }
+            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.end(); }
           };
           resolve({
             attach(ws) {
@@ -287,12 +325,15 @@ export function prepareTcpTunnel(
           while (st.queue.length) {
             const head = st.queue[0]!;
             const n = guest.write(head);
-            if (n < head.byteLength) { st.queue[0] = head.subarray(Math.max(n, 0)); st.queued -= Math.max(n, 0); return; }
-            st.queue.shift(); st.queued -= head.byteLength;
+            if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
+            st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
           }
           if (st.ending) guest.end();
         },
-        close() { endClient(1000, 'guest closed'); },
+        close(guest) {
+          if (linger) clearTimeout(linger);
+          guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
+        },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {
           if (!settled) { settled = true; reject(new Error(`guest refused ${target.hostname}:${target.port}: ${e?.message ?? e}`)); }

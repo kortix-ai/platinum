@@ -41,7 +41,20 @@ type RecipeWarmer interface {
 
 // batchBlocks is how many blocks one batch reads: a demand read that joins
 // the batch waits for its chunk ranges, so it stays small.
-var batchBlocks = envInt("VOLD_RA_BATCH_BLOCKS", 8)
+var batchBlocks = clampBatchBlocks(envInt("VOLD_RA_BATCH_BLOCKS", 8))
+
+// batchBlocksCap bounds batchBlocks: a batch is planned and held as one.
+const batchBlocksCap = 64
+
+// clampBatchBlocks keeps a batch to between one block (a batch that read
+// none would never launch) and batchBlocksCap.
+func clampBatchBlocks(n int64) int64 {
+	c := min(max(n, 1), batchBlocksCap)
+	if c != n {
+		log.Printf("[vold] batch of %d blocks out of range, using %d", n, c)
+	}
+	return c
+}
 
 // recipeWarmParallel is how many recipes one mount's prefetch reads at once,
 // and recipeWarmSlots how many images' prefetches run on the host at once.
@@ -52,10 +65,9 @@ var (
 
 // batcher returns the store's batch reader when reads of a mount of this
 // format with this L2 policy can use it. Format 1 blocks are whole objects,
-// format 3 reads through its locators, and a read the L2 serves goes block by
-// block through it.
+// and a read the L2 serves goes block by block through it.
 func (d *Daemon) batcher(format int, useL2 bool) BlockBatcher {
-	if format != FormatChunked || d.packed(format) || (useL2 && d.l2.c != nil) {
+	if format != FormatChunked || (useL2 && d.l2.c != nil) {
 		return nil
 	}
 	b, _ := d.cfg.Store.(BlockBatcher)
@@ -200,21 +212,30 @@ func (d *Daemon) warmRecipes(org, key string, base *ImageMap, stop <-chan struct
 	case <-d.ctx.Done():
 		return
 	}
+	// The warm walks the map: a base still loading its segments is loaded
+	// whole first, here in the background.
+	lctx, cancel := context.WithTimeout(d.ctx, segLoadTimeout)
+	err := base.LoadAll(lctx, 8)
+	cancel()
+	if err != nil {
+		return
+	}
 	d.hintBase(org, base, FormatChunked)
 	var shas []string
 	seen := map[Sha]bool{}
-	for _, s := range base.Blocks {
+	base.Each(func(_ int64, s Sha) bool {
 		if len(shas) >= recipeWarmBlocks {
-			break
+			return false
 		}
-		if !s.IsZero() && !seen[s] {
+		if !seen[s] {
 			seen[s] = true
 			if d.l1.Has(org, s.String()) {
-				continue // in the cache: its recipe is not wanted
+				return true // in the cache: its recipe is not wanted
 			}
 			shas = append(shas, s.String())
 		}
-	}
+		return true
+	})
 	if len(shas) == 0 {
 		return
 	}

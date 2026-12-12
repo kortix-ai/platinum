@@ -70,15 +70,17 @@ func TestFreshMountPrefetchesTheBlocksItsCommitWrote(t *testing.T) {
 	r.startBootTrace()
 	waitTrace(t, "the written blocks in L1", func() bool {
 		for blk := range data {
-			if !r.d.l1.Has("org", base.Blocks[blk].String()) {
+			if !r.d.l1.Has("org", base.At(blk).String()) {
 				return false
 			}
 		}
 		return true
 	})
-	// One at a time they would take wrote x lat (2 s); the prefetch takes
-	// a few rounds of lat.
-	if el := time.Since(t0); el > wrote*lat/3 {
+	// One at a time they would take at least wrote x lat (2 s): every fetch
+	// sleeps lat. Idle, the prefetch takes a few rounds of lat; a loaded CI
+	// runner took 833 ms. Half the serial floor still proves the fetches
+	// overlapped without failing on a busy runner.
+	if el := time.Since(t0); el > wrote*lat/2 {
 		t.Fatalf("prefetch took %s: not parallel", el)
 	}
 	for blk, want := range data {
@@ -287,7 +289,8 @@ func failingCommit(t *testing.T, st *failStore, n int, composeFails bool) (*Moun
 		h, _, _ := st.memStore.Put(ctx, "org", old)
 		st.badGet = h
 		base := m.ls.Load().base.Clone()
-		base.Blocks[n-1], _ = ParseSha(h)
+		s, _ := ParseSha(h)
+		base.Set(int64(n-1), s)
 		m.ls.Store(&layerSet{active: m.ls.Load().active, base: base})
 	}
 	for i := range n - 1 {

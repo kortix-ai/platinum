@@ -168,6 +168,10 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   // an unshipped row for a deleted org would fail every shipper pass forever.
   await pg`DELETE FROM billing_settlement_outbox WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_settlement_claims WHERE org_id = ${orgId}`;
+  // Referral earnings name the org's ledger rows and its referral (no foreign
+  // key to either, by design: referrals.ts); cleared so nothing dangles.
+  await pg`DELETE FROM referral_earnings        WHERE referred_org_id = ${orgId}`.catch(() => {});
+  await pg`DELETE FROM referrals                WHERE referred_org_id = ${orgId}`.catch(() => {});
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
   // No foreign key (migration 0165), so these never block the org DELETE; cleared

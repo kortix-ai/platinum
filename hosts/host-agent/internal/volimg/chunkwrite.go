@@ -130,13 +130,20 @@ type ChunkedResult struct {
 	CatalogErrors int
 	PlanDur       time.Duration
 	WaitDur       time.Duration
-	TotalDur      time.Duration
+	// Where PlanDur went: the planner held up handing batches to the
+	// flusher (its queue full, or the host's flush memory spent), and
+	// waiting at the end for the batches still queued to resolve. The rest
+	// is the planner's own reading and cutting.
+	PlanBlocked, PlanDrain time.Duration
+	// Wall time with a catalog call in flight, per lane (claims on the
+	// planner's path, registrations beside it, polls for pending chunks),
+	// and the summed time of the Stored reports.
+	CatalogClaims, CatalogReg, CatalogPolls, CatalogReports time.Duration
+
+	TotalDur time.Duration
 	// Stored are the chunks this write stored, set even when it fails: the
 	// next try of the commit passes them back as Known. Empty with OnStored.
 	Stored []ChunkRef
-	// Placed (a whole-block plan): where each block whose recipe is one
-	// whole-block chunk is, by block (the locators' entries).
-	Placed map[int64]ChunkRef
 	// Kept (ChunkedWrite.Keep): the checked recipes, by block.
 	Kept map[int64]*Recipe
 }
@@ -396,6 +403,8 @@ type chunkWriter struct {
 	storedFails atomic.Int64
 	// storedSpent: nanoseconds spent in Stored reports, across uploads.
 	storedSpent atomic.Int64
+	// planBlocked: nanoseconds the planner waited to hand a batch off.
+	planBlocked atomic.Int64
 	// uploadedBytes: pack bytes, counted as the uploads seal them.
 	uploadedBytes atomic.Int64
 }
@@ -488,7 +497,7 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	cw := &chunkWriter{w: &w, ctx: ctx, gone: map[SHA]bool{}, claimed: map[SHA]*packClaim{},
 		pbIdx: map[SHA][]int{}, packsAhead: make(chan struct{}, packsAheadMax)}
-	cw.pb = cw.newPack()
+	cw.pb = NewPackBuilder()
 	cw.repCond = sync.NewCond(&cw.repMu)
 	cw.repCtx = ctx
 	repCancel := func() {}
@@ -557,6 +566,9 @@ func WriteChunked(ctx context.Context, w ChunkedWrite) (ChunkedResult, error) {
 	cw.res.Stored = cw.stored
 	cw.catErrsReturned.Store(cw.catErrs.Load())
 	cw.res.CatalogErrors = int(cw.catErrsReturned.Load())
+	l := cw.lanes()
+	cw.res.CatalogClaims, cw.res.CatalogReg, cw.res.CatalogPolls = l.plan.spentNow(), l.reg.spentNow(), l.poll.spentNow()
+	cw.res.CatalogReports = time.Duration(cw.storedSpent.Load())
 	return cw.res, err
 }
 
@@ -590,9 +602,6 @@ var chunksPerBlock = int64(BlockSize / FileCDC.Avg)
 // commit mixes both, so the two are added: a block a small file sits in is
 // counted twice, which errs on the side of holding more.
 func plannedChunks(in ChunkPlanIn) int64 {
-	if in.Whole {
-		return int64(len(in.Blocks))
-	}
 	return int64(len(in.Files)) + int64(len(in.Blocks))*chunksPerBlock
 }
 
@@ -677,8 +686,11 @@ func (cw *chunkWriter) write(t0 time.Time) (err error) {
 	}
 	// The batches handed off are resolved before the plan is final: the
 	// planning that remains was waiting on them.
+	tDrain := time.Now()
 	stopFlusher()
+	cw.res.PlanDrain = time.Since(tDrain)
 	cw.res.PlanDur = time.Since(t0)
+	cw.res.PlanBlocked = time.Duration(cw.planBlocked.Load())
 	if err != nil {
 		return err
 	}
@@ -738,6 +750,8 @@ func (cw *chunkWriter) handOff() error {
 	// Waiting on the host's other writers is not a stall of this one: the
 	// wait is bracketed by progress.
 	Progressed(cw.ctx)
+	t0 := time.Now()
+	defer func() { cw.planBlocked.Add(int64(time.Since(t0))) }()
 	if _, err := flushMem.acquire(cw.ctx, mem, func() int64 { return flushMemMax }); err != nil {
 		cw.upFail(err)
 		return err
@@ -1068,6 +1082,13 @@ type claimLane struct {
 	spent              time.Duration
 	logged             bool
 	wake               chan struct{} // closed, and replaced, when a claim ends
+}
+
+// spentNow is the lane's wall time with a call in flight so far.
+func (l *claimLane) spentNow() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.spentLocked()
 }
 
 func (l *claimLane) spentLocked() time.Duration {
@@ -1599,28 +1620,12 @@ func (cw *chunkWriter) setRef(idx int, r ChunkRef) {
 	cw.mu.Unlock()
 }
 
-// newPack starts the write's next pack: a format 3 one for a whole-block plan.
-func (cw *chunkWriter) newPack() *PackBuilder {
-	if cw.w.Plan.Whole {
-		return NewWholePackBuilder()
-	}
-	return NewPackBuilder()
-}
-
-// packTarget is the raw bytes a pack of this write holds before the next.
-func (cw *chunkWriter) packTarget() int {
-	if cw.w.Plan.Whole {
-		return PackTargetWhole
-	}
-	return PackTarget
-}
-
 func (cw *chunkWriter) addToPack(idx int, sha SHA, raw []byte) {
 	cw.pb.Add(sha, raw)
 	cw.pbIdx[sha] = append(cw.pbIdx[sha], idx)
 	cw.res.NewChunks++
 	cw.res.NewBytes += int64(len(raw))
-	if cw.pb.Len() >= cw.packTarget() {
+	if cw.pb.Len() >= PackTarget {
 		cw.finishPack()
 	}
 }
@@ -1633,7 +1638,7 @@ func (cw *chunkWriter) finishPack() {
 		return
 	}
 	pb, idx := cw.pb, cw.pbIdx
-	cw.pb, cw.pbIdx = cw.newPack(), map[SHA][]int{}
+	cw.pb, cw.pbIdx = NewPackBuilder(), map[SHA][]int{}
 	select {
 	case cw.packsAhead <- struct{}{}:
 	case <-cw.ctx.Done():
@@ -1643,7 +1648,7 @@ func (cw *chunkWriter) finishPack() {
 	// The level is chosen as the pack is sealed: the write's new bytes so
 	// far include this pack's, and only a full pack compresses at the bulk
 	// level (the write's tail is what a small commit waits for).
-	level := packLevel(pb.Len() >= cw.packTarget(), cw.w.Plan.Whole, cw.res.NewBytes)
+	level := packLevel(pb.Len() >= PackTarget, cw.res.NewBytes)
 	// The raw frames and, while compressing, as much again for the body.
 	mem := 2 * int64(pb.Len())
 	if err := cw.memWait(mem); err != nil {
@@ -1913,7 +1918,6 @@ func (cw *chunkWriter) writeRecipes() error {
 	var mu sync.Mutex
 	var bytesUp int64
 	var raws, recs int
-	placed := map[int64]ChunkRef{}
 	kept := map[int64]*Recipe{}
 	g, gctx := newGroup(cw.ctx, int(cw.putWidth()))
 	for _, b := range blocks {
@@ -1928,10 +1932,6 @@ func (cw *chunkWriter) writeRecipes() error {
 			}
 			defer writeMem.release(BlockSize)
 			rec, err := cw.recipe(b)
-			if err == nil && cw.w.Plan.Whole && (len(rec.Chunks) != 1 || rec.Chunks[0].Sha != sha) {
-				// The block read for the plan is not the block the map names.
-				err = fmt.Errorf("whole chunk is not block %s", sha)
-			}
 			if err == nil {
 				err = cw.check(b, rec)
 			}
@@ -1968,9 +1968,6 @@ func (cw *chunkWriter) writeRecipes() error {
 				return fmt.Errorf("put recipe of block %d: %w", b.Blk, err)
 			}
 			mu.Lock()
-			if cw.w.Plan.Whole && len(rec.Chunks) == 1 && len(rec.Spans) == 1 && rec.Spans[0].Len == BlockSize && rec.Chunks[0].Sha == sha {
-				placed[b.Blk] = rec.Chunks[0]
-			}
 			recs++
 			bytesUp += int64(len(EncodeRecipe(rec)))
 			mu.Unlock()
@@ -1978,9 +1975,6 @@ func (cw *chunkWriter) writeRecipes() error {
 		})
 	}
 	err := g.Wait()
-	if cw.w.Plan.Whole {
-		cw.res.Placed = placed
-	}
 	if cw.w.Keep {
 		cw.res.Kept = kept
 	}

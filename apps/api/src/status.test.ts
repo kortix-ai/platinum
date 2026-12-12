@@ -2,7 +2,7 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { capacityStatus, provisioningStatus, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, type Level } from './status';
+import { capacityStatus, provisioningStatus, apiLatencyStatus, sampleFindings, API_SLOW_MS, overall, buildPerformance, bucketLabel, fmtSecs, fmtRatio, renderStatusHtml, barsAsOf, settledFleet, COMPUTE_RECHECK_MS, type Level } from './status';
 
 test('capacityStatus: 0 reachable → major outage', () => {
   expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
@@ -125,12 +125,100 @@ test('fmtRatio: any value is shown, small ones with two decimals', () => {
 
 test('renderStatusHtml: volumes section shows create, fork and the dedup ratio; none → no section', () => {
   const metric = (key: string, name: string, median_s: number | null) => ({ key, name, median_s, series: [] });
-  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 0.39, storage_ratio: 6.4, bill_ratio: 0.39 };
+  const volumes = { from: iso(100), bucket_hours: 3, metrics: [metric('create', 'Create', 0.21), metric('fork', 'Fork', null)], dedup_ratio: 6.4 };
   const html = renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes });
   expect(html).toContain('Volumes · last 7 days');
   expect(html).toContain('<b>210ms</b><small> median</small>');
   expect(html).toContain('<b>—</b><small> median</small>');
-  expect(html).toMatch(/<span class=n title="[^"]*">Storage ratio<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ stored<\/small>/);
-  expect(html).toMatch(/<span class=n title="[^"]*history[^"]*">Bill ratio<\/span><span class=u title="[^"]*"><b>0\.39×<\/b><small> files ÷ billed<\/small>/);
+  expect(html).toMatch(/<span class=n title="[^"]*forks[^"]*">Dedupe<\/span><span class=u title="[^"]*"><b>6\.4×<\/b><small> files ÷ unique<\/small>/i);
+  expect(html.match(/<small> files ÷ /g)).toHaveLength(1);
   expect(renderStatusHtml({ updated_at: 'now', overall: 'operational', components: [], performance: null, volumes: null })).not.toContain('Volumes');
+});
+
+// Prod 2026-11-18 00:01: every component's today bar served grey ("no data") through
+// a night with every sample operational: the 10-minute uptime cache reloaded after
+// midnight, before the new day's first sample was stored.
+const day = (date: string, status = 'operational') => ({ date, status, downtime_min: 0, uptime_pct: status === 'no_data' ? null : 100 });
+test('barsAsOf: today with no stored sample yet takes the live reading, not no_data', () => {
+  const bars = barsAsOf([day('2026-11-16'), day('2026-11-17'), day('2026-11-18', 'no_data')], '2026-11-18', 'operational');
+  expect(bars.map((d) => d.status)).toEqual(['operational', 'operational', 'operational']);
+  expect(bars[2]).toEqual({ date: '2026-11-18', status: 'operational', downtime_min: 0, uptime_pct: 100 });
+  // honest both ways: a live outage today is shown, weighted as a stored sample is
+  expect(barsAsOf([day('2026-11-18', 'no_data')], '2026-11-18', 'major_outage')[0]).toMatchObject({ status: 'major_outage', uptime_pct: 0 });
+  expect(barsAsOf([day('2026-11-18', 'no_data')], '2026-11-18', 'partial_outage')[0]).toMatchObject({ status: 'partial_outage', uptime_pct: 70 });
+});
+test('barsAsOf: a cache built before midnight rolls today in and the oldest day off', () => {
+  const bars = barsAsOf([day('2026-11-15'), day('2026-11-16'), day('2026-11-17')], '2026-11-18', 'operational');
+  expect(bars.map((d) => d.date)).toEqual(['2026-11-16', '2026-11-17', '2026-11-18']);
+  expect(bars[2].status).toBe('operational');
+  // a snapshot days old: the missing past days stay no_data (nothing invented), today is live
+  const old = barsAsOf([day('2026-11-14'), day('2026-11-15'), day('2026-11-16')], '2026-11-18', 'degraded');
+  expect(old.map((d) => `${d.date} ${d.status}`)).toEqual(['2026-11-16 operational', '2026-11-17 no_data', '2026-11-18 degraded']);
+});
+test('barsAsOf: stored days, past no_data days and an empty row are left alone', () => {
+  const stored = [day('2026-11-16', 'no_data'), day('2026-11-17', 'degraded'), day('2026-11-18', 'partial_outage')];
+  expect(barsAsOf(stored, '2026-11-18', 'operational')).toEqual(stored);
+  expect(barsAsOf([], '2026-11-18', 'operational')).toEqual([]);
+});
+
+// The public API component is degraded only on sustained latency: 2026-11-12/13/14 each went yellow
+// on one slow SELECT 1 that the next query did not repeat; 2026-11-10's 42-minute pool wait stays degraded.
+test('apiLatencyStatus: fast probe → operational, no re-check needed', () => {
+  expect(apiLatencyStatus(12, null).status).toBe('operational');
+  expect(apiLatencyStatus(API_SLOW_MS, null).status).toBe('operational');
+});
+test('apiLatencyStatus: one slow probe that the re-check clears → operational', () => {
+  expect(apiLatencyStatus(1800, 15).status).toBe('operational');
+});
+test('apiLatencyStatus: slow probe and slow re-check → degraded', () => {
+  const r = apiLatencyStatus(1800, 1400);
+  expect(r.status).toBe('degraded');
+  expect(r.detail).toBe('elevated latency');
+});
+test('apiLatencyStatus: slow probe with no re-check → degraded', () => {
+  expect(apiLatencyStatus(1800, null).status).toBe('degraded');
+});
+
+test('sampleFindings: nothing to report when every component is operational', () => {
+  const comps = [{ key: 'api', name: 'API', status: 'operational' as Level, detail: 'operational' }];
+  expect(sampleFindings(comps, { apiMs: 9 })).toEqual([]);
+});
+test('sampleFindings: names the missing hosts and the probe timings the public detail leaves out', () => {
+  const comps = [
+    { key: 'api', name: 'API', status: 'degraded' as Level, detail: 'elevated latency' },
+    { key: 'compute', name: 'Compute', status: 'degraded' as Level, detail: 'some hosts affected' },
+    { key: 'provisioning', name: 'Provisioning', status: 'operational' as Level, detail: 'operational' },
+  ];
+  const f = sampleFindings(comps, { apiMs: 1800, apiRecheckMs: 1400, notReady: [{ id: 'host_A', state: 'ready', heartbeatAgeS: 95 }] });
+  expect(f.map((x) => x.key)).toEqual(['api', 'compute']);
+  expect(f[0].line).toBe('api degraded: elevated latency (SELECT 1 1800 ms, re-check 1400 ms)');
+  expect(f[1].line).toBe('compute degraded: some hosts affected (not ready: host_A ready hb 95s)');
+});
+
+// Prod 2026-11-18 18:14:58: the first sample of a fresh control plane read one host a heartbeat late
+// ("ready hb 66s") during a colour swap and turned the public day yellow; the host was back within the minute.
+const fleet = (known: number, ready: number, placeable = ready) => ({ known, ready, placeable });
+test('settledFleet: a fully ready fleet is counted once, no wait', async () => {
+  let n = 0, slept = 0;
+  const r = await settledFleet(async () => { n++; return fleet(8, 8); }, COMPUTE_RECHECK_MS, async (ms) => { slept += ms; });
+  expect([n, slept]).toEqual([1, 0]);
+  expect(r).toEqual({ fleet: fleet(8, 8) });
+});
+test('settledFleet: a host a heartbeat late is counted again after the wait, and the re-count is the sample', async () => {
+  const reads = [fleet(8, 7), fleet(8, 8)];
+  let slept = 0;
+  const r = await settledFleet(async () => reads.shift()!, COMPUTE_RECHECK_MS, async (ms) => { slept += ms; });
+  expect(slept).toBe(COMPUTE_RECHECK_MS);
+  expect(r.fleet).toEqual(fleet(8, 8));
+  expect(r.first).toEqual(fleet(8, 7));
+});
+test('settledFleet: a host still not ready on the re-count stays not ready (a real outage is reported)', async () => {
+  const reads = [fleet(8, 7), fleet(8, 7)];
+  const r = await settledFleet(async () => reads.shift()!, COMPUTE_RECHECK_MS, async () => {});
+  expect(r.fleet).toEqual(fleet(8, 7));
+});
+test('settledFleet: no re-check unless asked (the page path never waits)', async () => {
+  let n = 0;
+  const r = await settledFleet(async () => { n++; return fleet(8, 0); }, 0, async () => { throw new Error('slept'); });
+  expect([n, r.fleet.ready]).toEqual([1, 0]);
 });

@@ -1,0 +1,129 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "rpo-brake-during-commit",
+  "pr": 4199,
+  "commit": "ef804bfef088572a28d0e1dc97c6e6f3e52c3167",
+  "claim": "Under heavy writes a block volume's unsaved age stays near its 60 s RPO: 2M-file churn max 138 -> 52 s, 4x fio storm 63 -> 43 s on the rig; guest writes slow 181 -> 135 MiB/s.",
+  "metrics": [
+    {
+      "name": "max unsaved age, 2M-file tree with 6-way churn, soft index, 600 s, 60 s target",
+      "unit": "s",
+      "before": 138.0,
+      "after": 52.3,
+      "n": 1,
+      "where": "bench",
+      "source": "allen-metal rig 2026-12-06: sudo -E PT_RPO_SOAK=1 ./host-agent.test -test.run '^TestVolRpoSoak$' (real vold over ublk, ext4, rig bucket; guest capped 200 MB/s by io.max), before = harness 8d96969a1 without the fix, after = ef804bfef; summary.json max_unsaved_s of out-tree-base / out-tree-fix; p99 132.0 -> 48.3 s, samples over 60 s 889 -> 0"
+    },
+    {
+      "name": "guest write rate, same 2M-file churn runs (the brake's cost)",
+      "unit": "MiB/s",
+      "before": 181.1,
+      "after": 134.6,
+      "n": 1,
+      "where": "bench",
+      "source": "same runs: summary.json guest_mibs of out-tree-base / out-tree-fix (108685 / 80788 MiB written in 600 s)"
+    },
+    {
+      "name": "max unsaved age, 2M-file tree with 2-way churn, 60 s target",
+      "unit": "s",
+      "before": 158.9,
+      "after": 57.1,
+      "n": 1,
+      "where": "bench",
+      "source": "same harness and builds: summary.json max_unsaved_s of out-treelight-sbase / out-treelight-sfix; p99 152.7 -> 51.1 s, guest rate 179.0 -> 144.3 MiB/s"
+    },
+    {
+      "name": "max unsaved age, uncapped 4x fio storm, 60 s target",
+      "unit": "s",
+      "before": 62.8,
+      "after": 42.6,
+      "n": 1,
+      "where": "bench",
+      "source": "same harness and builds: summary.json max_unsaved_s of out-storm-base / out-storm-fix; p99 59.9 -> 41.2 s, samples over 60 s 13 -> 0, guest rate 149.3 -> 116.0 MiB/s"
+    },
+    {
+      "name": "max unsaved age, 40 GB sequential write, 60 s target",
+      "unit": "s",
+      "before": 48.2,
+      "after": 44.0,
+      "n": 1,
+      "where": "bench",
+      "source": "same harness and builds: summary.json max_unsaved_s of out-bulk-base / out-bulk-fix; p99 46.7 -> 40.8 s"
+    },
+    {
+      "name": "max unsaved age, mixed (git clone, tar of 52k files, SQLite), 60 s target",
+      "unit": "s",
+      "before": 53.1,
+      "after": 43.7,
+      "n": 1,
+      "where": "bench",
+      "source": "same harness and builds: summary.json max_unsaved_s of out-mixed-base / out-mixed-fix; p99 50.8 -> 41.2 s"
+    },
+    {
+      "name": "max unsaved age, 100 MB/s sequential (about 90% of the drain), 60 s target",
+      "unit": "s",
+      "before": 38.8,
+      "after": 43.6,
+      "n": 1,
+      "where": "bench",
+      "source": "same harness and builds: summary.json max_unsaved_s of out-bulk100-sbase / out-bulk100-sfix; p99 37.0 -> 39.5 s, guest rate 104.7 -> 103.9 MiB/s; commits run back to back here, under the bound either way"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/rpo_test.go::TestRpoBrakeEngagesDuringALongCommit",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'TestRpoBrakeEngagesDuringALongCommit|TestRpoProjectionCountsTheFixedCost' -v ./internal/vold/ (go1.26.10, linux, jang, this branch's head d45eb260e): PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same head with ef804bfef's backpressure.go, commit.go and mount.go reverted: FAIL, rpo_test.go:634: no throttle while the commit was in flight with writes 50 s unsaved"
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/rpo_test.go::TestRpoProjectionCountsTheFixedCost",
+      "kind": "unit",
+      "command": "same run as above: PASS (the projection adds each commit's non-upload part, capped at half the target)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.large_save_many_paths_reads_back",
+      "kind": "giga",
+      "command": "The pre-prod gate runs it with the change on the release that carries this merge (PR lane runs are off). Dev without it (b0f9aff203fa), python3 giga.py run --target dev --check volume.deep.large_save_many_paths_reads_back, run 20261207T063600-7f9e47: PASS, 69.0 s, mount_commit 3096 ms",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "d45eb260eb2b1d2200894181511c2d77e8660e23",
+      "result": "pass",
+      "detail": "Tests run 47747104004 on this head: 34 of 34 CI jobs passed (go-host-agent vold shards included); its gate was red for the missing feature label and this file",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/47747104004"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "repeat runs of each soak workload",
+      "why": "each workload ran once per build on the rig (5-10 minutes each); the rows are single runs, not medians"
+    },
+    {
+      "what": "the giga check on Dev with this change",
+      "why": "Dev serves main and this PR is not merged; the pre-prod gate runs the check on the release that carries it"
+    },
+    {
+      "what": "a pre-prod gate run on this head",
+      "why": "the gate runs on the load lane for the release that carries this merge; a development agent does not dispatch it"
+    },
+    {
+      "what": "the unsaved age on prod hosts",
+      "why": "the rig's drain is CPU-bound on a 6-core host (vold at about 500% CPU while uploading); prod hosts drain at their own rate, measured after deploy"
+    }
+  ],
+  "rollback": "Revert the squash commit: the brake is checked only between commits again and the projection is age plus dirty over drain. No format, schema, flag or stored state changes.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4199",
+    "hosts/host-agent/internal/vold/backpressure.go",
+    "hosts/host-agent/cmd/host-agent/vol_rpo_soak_test.go"
+  ]
+}

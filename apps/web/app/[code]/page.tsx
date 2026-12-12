@@ -5,13 +5,12 @@
 // next.config.ts rewrites both match first) and never reveals a private code.
 //
 // Server shell + one client island (claim-client.tsx) for the account →
-// verify → claim steps. Built on the landing design system (.landing-root),
-// like not-found.tsx: platinum tokens, mono/Inter split, both themes.
+// verify → claim steps. Built on the landing design system (.landing-root):
+// platinum tokens and the mono/Inter split; dark only, like the sign-in screen.
 
 import { notFound } from 'next/navigation';
 import '../_landing/landing.css';
-import { HallmarkArt } from '../_landing/feature-art';
-import ThemeToggle from '../_landing/theme-toggle';
+import './claim.css';
 import PtLogo from '@/components/pt-logo';
 import ClaimClient, { type PromoPreview } from './claim-client';
 
@@ -50,32 +49,13 @@ export default async function ClaimPage({ params }: { params: Promise<{ code: st
   if (!p) notFound();
 
   return (
-    <div className="landing-root" style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column' }}>
-      <header
-        className="pt-frame-b"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', height: 60, padding: '0 28px', flexShrink: 0 }}
-      >
-        <a href="/" style={{ color: 'var(--pt-100)' }} aria-label="Platinum home">
+    <div className="landing-root pt-claim">
+      <header className="pt-claim-top">
+        <a href="/" style={{ color: '#f4f4f7' }} aria-label="Platinum home">
           <PtLogo />
         </a>
-        <ThemeToggle />
       </header>
-
-      <main
-        style={{
-          flex: '1 0 auto',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          textAlign: 'center',
-          padding: '40px 24px 72px',
-        }}
-      >
-        {/* the Pt hallmark stamped on an ingot — rides the 404 hero's bright resting tones */}
-        <div className="pt-nf-art" style={{ width: '100%', maxWidth: 280 }} aria-hidden="true">
-          <HallmarkArt />
-        </div>
+      <main className="pt-claim-main">
         <ClaimClient promo={p} />
       </main>
     </div>

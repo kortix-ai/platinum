@@ -80,7 +80,7 @@ for (const c of [
 // with three request statements queued behind it.
 for (const c of [
   { name: 'provisioning SLI', table: 'host_commands', fragment: 'AS attempts', read: async () => (await import('./status')).computeComponents() },
-  { name: '90-day uptime', table: 'status_samples', fragment: 'FROM status_samples', read: async () => (await import('./status')).getStatus() },
+  { name: '90-day uptime', table: 'status_samples', fragment: 'FROM status_samples', read: async () => (await import('./status')).queryUptime() },
 ]) {
   dbTest(`the ${c.name} read waits on the status page's client, not on a request connection`, async () => {
     let blocked: Promise<unknown> | null = null;

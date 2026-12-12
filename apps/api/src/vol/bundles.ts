@@ -8,8 +8,8 @@
  * the sweep, dedupe and every writer use: a bundle never makes a pack or a
  * block reachable, a host that cannot read one reads the recipes, and a host
  * that finds one stale or damaged drops it for them. So the sweep neither
- * lists nor reads this namespace (sweep.ts lists blocks, maps, idx, recipes,
- * packs and locs), and nothing here can hold back a delete.
+ * lists nor reads this namespace (sweep.ts lists blocks, maps, idx, recipes and
+ * packs), and nothing here can hold back a delete.
  *
  * What they cost is storage: a commit writes one per group it changed and the
  * keys name the group's contents, so every change leaves its group's earlier
@@ -24,7 +24,7 @@ import { eachLimit } from './sweep';
 /** How long a bundle is kept after it was written. */
 export const BUNDLE_TTL_MS = 14 * 24 * 3_600_000;
 /** Most bundles one reap deletes: a big org's backlog goes over several sweeps. */
-export const BUNDLE_REAP_MAX = 20_000;
+const BUNDLE_REAP_MAX = 20_000;
 const REAP_PARALLEL = 16;
 
 export type BundleReapIO = {
@@ -32,7 +32,7 @@ export type BundleReapIO = {
   del(key: string): Promise<void>;
 };
 
-export type BundleReapResult = { listed: number; deleted: number; kept: number };
+type BundleReapResult = { listed: number; deleted: number; kept: number };
 
 /**
  * Deletes the org's bundles older than the ttl. `prefix` is the org's

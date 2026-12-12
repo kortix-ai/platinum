@@ -85,7 +85,7 @@ const requestLateral = sql`
 
 export type PaymentState = 'settled' | 'partially_refunded' | 'refunded' | 'disputed';
 
-export interface PaymentRow {
+interface PaymentRow {
   ledger_id: string;
   org_id: string;
   org_name: string | null;
@@ -152,7 +152,7 @@ function shapeRow(r: any): PaymentRow {
   };
 }
 
-export interface ListPaymentsArgs {
+interface ListPaymentsArgs {
   limit: number;
   offset: number;
   /** Substring over org id, org name, and all three payment ids. */
@@ -293,7 +293,7 @@ export async function getRefundRequests(paymentIntentId: string | null): Promise
 
 // ── the live Stripe view ──────────────────────────────────────────────────
 
-export interface StripeView {
+interface StripeView {
   ok: boolean;
   error?: string;
   payment_intent: string | null;
@@ -365,7 +365,7 @@ export async function fetchStripeView(paymentIntentId: string | null): Promise<S
 
 // ── what a refund knocks over ─────────────────────────────────────────────
 
-export interface AutoTopupImpact {
+interface AutoTopupImpact {
   enabled: boolean;
   suspended: boolean;
   suspended_reason: string | null;
@@ -392,7 +392,7 @@ export interface AutoTopupImpact {
   note: string | null;
 }
 
-export interface Consequences {
+interface Consequences {
   org_id: string;
   balance_micros: number;
   balance_usd: number;
@@ -472,7 +472,7 @@ export class RefundError extends Error {
   }
 }
 
-export interface IssueRefundArgs {
+interface IssueRefundArgs {
   paymentIntentId: string;
   /** Omit for "everything still refundable", resolved before the Stripe call. */
   amountCents?: number | null;
@@ -483,7 +483,7 @@ export interface IssueRefundArgs {
   actorId: string | null;
 }
 
-export interface IssueRefundResult {
+interface IssueRefundResult {
   applied: boolean;
   request_id: string;
   state: string;
@@ -807,10 +807,17 @@ async function settleRefund(a: {
   // immediately; slower rails report 'pending' and settle via webhook later.
   const state = status === 'failed' || status === 'canceled' ? 'failed'
     : status === 'succeeded' ? 'succeeded' : 'pending';
+  // The create response is the OLDEST word on this refund. The webhook may have
+  // settled the row already (it finds it by platinum_request_id), so the state
+  // moves only out of 'pending': a create response saying 'pending' must not
+  // un-settle a refund the webhook already recorded as done.
   await db.execute(sql`
     UPDATE billing_refund_requests
-       SET state = ${state}, stripe_refund_id = ${refundId}, amount_cents = ${num(refund?.amount) || requested},
-           failure_code = ${state === 'failed' ? status : null}, updated_at = now()
+       SET state = CASE WHEN state = 'pending' THEN ${state} ELSE state END,
+           stripe_refund_id = COALESCE(stripe_refund_id, ${refundId}),
+           amount_cents = ${num(refund?.amount) || requested},
+           failure_code = CASE WHEN state = 'pending' THEN ${state === 'failed' ? status : null}::text ELSE failure_code END,
+           updated_at = now()
      WHERE id = ${requestId}
   `);
 

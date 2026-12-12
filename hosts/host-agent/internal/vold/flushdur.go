@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Flush durability (Policy.Durability).
@@ -43,6 +46,14 @@ import (
 //     manifest's sha is kept in flushmf/ beside the mount. The image the last
 //     flush acknowledged is the mount's newest commit plus the manifests made
 //     after its epoch (RebuildFromFlushes).
+//
+// The chain lives as long as its generation. A Mount that takes a generation
+// over on this host (a daemon restart, a host-agent roll, a reopen) continues
+// it from the head file and the chain's newest link (resumeFlushChain), and
+// every manifest names its predecessor's epoch (PrevEpoch), so a replay stops
+// at the newest commit and never reads what it holds. What a replay still
+// needs and the L2 alone holds is copied to the store before its pin runs
+// out (flushkeep.go).
 //
 // The dirty-since-flush set is a bitset of 1 MiB blocks, marked after a
 // write's bytes land in the overlay. A Mount's first durable flush also takes
@@ -94,7 +105,12 @@ func (m *Mount) durability() string {
 
 // flushState is a mount's dirty-since-flush set and its flush chain.
 type flushState struct {
-	dirty    []uint64 // one bit per 1 MiB block, updated atomically
+	// dirty: one bit per 1 MiB block, updated atomically, in pages of
+	// flushPageWords words made on the first mark into one, so the set costs
+	// what was written: whole, it was 128 KiB per TiB of volume size, 1.2 GiB
+	// at 10,000 TiB, and every take scanned all of it.
+	dirty    []atomic.Pointer[[flushPageWords]uint64]
+	nBlocks  int64
 	overflow atomic.Bool
 	started  atomic.Uint64 // durable flushes begun
 
@@ -103,25 +119,53 @@ type flushState struct {
 	seeded bool       // a flush took every uncommitted block
 	seq    uint64     // manifests made
 	prev   string     // the sha of the newest manifest
+	prevEp int        // its epoch
 	synced string     // the epochs state.json was last fsynced with
+	// resumed: the chain was picked up from the head file and the store
+	// (once per Mount: at its open after a restart or reopen, else at its
+	// first peer flush). A failed resume is tried again no sooner than
+	// resumeAt, so a store outage does not make every fsync wait it out.
+	resumed     bool
+	resumeErr   error
+	resumeAt    time.Time
+	resumeAfter time.Duration
+
+	// The manifests whose objects only the L2 holds (flushkeep.go).
+	keepMu    sync.Mutex
+	keep      []*flushRecord
+	keepArmed bool
+	keepAt    time.Time
+	keepTimer *time.Timer
 }
 
+// flushPageWords: the words of one page of the dirty set (4 KiB, 32 GiB of
+// image).
+const flushPageWords = 512
+
 func newFlushState(nBlocks int64) *flushState {
-	return &flushState{dirty: make([]uint64, (nBlocks+63)/64)}
+	words := (nBlocks + 63) / 64
+	return &flushState{dirty: make([]atomic.Pointer[[flushPageWords]uint64], (words+flushPageWords-1)/flushPageWords), nBlocks: nBlocks}
 }
 
 // mark adds blocks [b0, b1] to the set. Called after the write's bytes are in
 // the overlay, before the write completes.
 func (f *flushState) mark(b0, b1 int64) {
 	for b := b0; b <= b1; b++ {
-		w := b / 64
-		if b < 0 || w >= int64(len(f.dirty)) {
+		if b < 0 || b >= f.nBlocks {
 			f.overflow.Store(true)
 			continue
 		}
+		w := b / 64
+		pg := &f.dirty[w/flushPageWords]
+		p := pg.Load()
+		if p == nil {
+			pg.CompareAndSwap(nil, new([flushPageWords]uint64))
+			p = pg.Load()
+		}
+		word := &p[w%flushPageWords]
 		bit := uint64(1) << (b % 64)
-		if atomic.LoadUint64(&f.dirty[w])&bit == 0 {
-			orWord(&f.dirty[w], bit)
+		if atomic.LoadUint64(word)&bit == 0 {
+			orWord(word, bit)
 		}
 	}
 }
@@ -129,18 +173,22 @@ func (f *flushState) mark(b0, b1 int64) {
 // take empties the set and returns its blocks, and whether it overflowed.
 func (f *flushState) take() ([]int64, bool) {
 	var out []int64
-	for w := range f.dirty {
-		if atomic.LoadUint64(&f.dirty[w]) == 0 {
+	for pi := range f.dirty {
+		p := f.dirty[pi].Load()
+		if p == nil {
 			continue
 		}
-		v := atomic.SwapUint64(&f.dirty[w], 0)
-		for v != 0 {
-			i := int64(0)
-			for v&(1<<i) == 0 {
-				i++
+		for k := range p {
+			if atomic.LoadUint64(&p[k]) == 0 {
+				continue
 			}
-			out = append(out, int64(w)*64+i)
-			v &^= 1 << i
+			v := atomic.SwapUint64(&p[k], 0)
+			w := int64(pi)*flushPageWords + int64(k)
+			for v != 0 {
+				i := int64(bits.TrailingZeros64(v))
+				out = append(out, w*64+i)
+				v &^= 1 << i
+			}
 		}
 	}
 	return out, f.overflow.Swap(false)
@@ -195,6 +243,12 @@ type FlushManifest struct {
 	Prev         string           `json:"prev,omitempty"`
 	Blocks       map[int64]string `json:"blocks"`
 	Parts        []string         `json:"parts,omitempty"`
+	// PrevEpoch is Prev's epoch: a replay over a commit of that epoch or a
+	// newer one stops here without reading Prev (0: not recorded).
+	PrevEpoch int `json:"prevEpoch,omitempty"`
+	// At is when the flush was made (unix seconds), so a Mount that resumes
+	// the chain knows how long its L2 pins have left.
+	At int64 `json:"at,omitempty"`
 }
 
 // flushHead is flushmf/<mount>.g<generation>.json: the newest manifest.
@@ -212,6 +266,11 @@ func (d *Daemon) flushHeadPath(mountID string, gen int) string {
 // durableFlush makes every write that completed before it durable at the
 // mount's level. Flushes that arrive while one runs share the next one.
 func (m *Mount) durableFlush(ctx context.Context, level string) error {
+	// A fenced generation's writes can never land and a faulted mount's may
+	// be another mapping's: acknowledging either fsync would be a lie.
+	if err := m.unwritable(); err != nil {
+		return err
+	}
 	f := m.flushState()
 	target := f.started.Load() + 1
 	f.mu.Lock()
@@ -223,6 +282,11 @@ func (m *Mount) durableFlush(ctx context.Context, level string) error {
 	t0 := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, flushTimeout)
 	defer cancel()
+	if level == DurabilityPeer {
+		if err := m.resumeOnce(ctx, f); err != nil {
+			return err
+		}
+	}
 	blks, over := f.take()
 	seeding := !f.seeded || over
 	err := m.flushOnce(ctx, f, level, blks, seeding)
@@ -262,11 +326,147 @@ func (m *Mount) flushOnce(ctx context.Context, f *flushState, level string, blks
 	if level != DurabilityPeer {
 		return nil
 	}
-	shas, err := m.putFlushBlocks(ctx, ls, blks)
+	shas, onL2, err := m.putFlushBlocks(ctx, ls, blks)
 	if err != nil {
 		return err
 	}
-	return m.putFlushManifest(ctx, f, ls, eps, blks, shas)
+	return m.putFlushManifest(ctx, f, ls, eps, blks, shas, onL2)
+}
+
+// resumeBackoffMax bounds the wait between failed resumes.
+const resumeBackoffMax = 30 * time.Second
+
+// resumeOnce resumes the chain unless that is done, or failed too recently
+// (then it answers the last error at once). f.mu is held. On success it
+// starts recalling what the chain needs kept (flushkeep.go).
+func (m *Mount) resumeOnce(ctx context.Context, f *flushState) error {
+	if f.resumed {
+		return nil
+	}
+	if f.resumeErr != nil && time.Now().Before(f.resumeAt) {
+		return f.resumeErr
+	}
+	if err := m.resumeFlushChain(ctx, f); err != nil {
+		f.resumeAfter = min(max(2*f.resumeAfter, time.Second), resumeBackoffMax)
+		f.resumeErr, f.resumeAt = err, time.Now().Add(f.resumeAfter)
+		log.Printf("[vold] %s resume the flush chain (again in %s): %v", m.key(), f.resumeAfter, err)
+		return err
+	}
+	f.resumed, f.resumeErr, f.resumeAfter = true, nil, 0
+	if f.prev != "" {
+		log.Printf("[vold] %s resumed its flush chain at seq %d", m.key(), f.seq)
+		go m.recallFlushRecords(f, f.prev)
+	}
+	return nil
+}
+
+// resumeFlushChainSoon resumes the chain of a peer Mount that took a
+// generation over (a recovery, a reopen) right away, not at the guest's
+// first fsync: until it has, nothing keeps the previous process's L2-only
+// flushes past their pins, and the guest may never fsync again.
+func (m *Mount) resumeFlushChainSoon() {
+	if m.durability() != DurabilityPeer {
+		return
+	}
+	if _, ok := m.d.cfg.Store.(volimg.FlushChainStore); !ok {
+		if _, err := os.Stat(m.d.flushHeadPath(m.st.MountID, m.st.Generation)); err != nil {
+			return
+		}
+	}
+	f := m.flushState()
+	go func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.resumed || m.gone.Load() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(m.d.ctx, flushTimeout)
+		defer cancel()
+		_ = m.resumeOnce(ctx, f)
+	}()
+}
+
+// resumeFlushChain continues the generation's chain where an earlier Mount
+// of it left off: the head file this host wrote, then each link after it
+// (links are dense: a flush link per seq, a seal at most once on top), so a
+// long chain costs a GET or two, not a listing. The head's own link must be
+// there and name the head: a chain pruned after a replay sealed it keeps only
+// the seal, and a head file one flush behind would otherwise probe into the
+// pruned gap and miss the seal above it. Without a head file, or when its
+// link does not check out, the chain is listed. A new generation finds
+// nothing and starts at seq 1. A chain sealed by a replay elsewhere fails
+// the flush, as its link would.
+func (m *Mount) resumeFlushChain(ctx context.Context, f *flushState) error {
+	p := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
+	if b, err := os.ReadFile(p); err == nil {
+		var h flushHead
+		if err := json.Unmarshal(b, &h); err != nil {
+			return fmt.Errorf("flush head %s: %w", p, err)
+		}
+		if h.Head != "" && h.Seq > f.seq {
+			f.seq, f.prev, f.prevEp = h.Seq, h.Head, h.Epoch
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("flush head: %w", err)
+	}
+	cs, ok := m.d.cfg.Store.(volimg.FlushChainStore)
+	if !ok {
+		return nil
+	}
+	org, vol, mnt, gen := m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation
+	read := func(seq int64) (*FlushLink, error) {
+		raw, err := cs.GetFlushLink(ctx, org, vol, mnt, gen, seq)
+		if errors.Is(err, volimg.ErrNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+		}
+		var l FlushLink
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return nil, fmt.Errorf("resume flush chain: link %d: %w", seq, err)
+		}
+		if l.Kind != linkFlush {
+			m.d.alert("vold.flush_sealed", errFlushSealed, map[string]string{"mountId": mnt, "volumeId": vol})
+			return nil, errFlushSealed
+		}
+		return &l, nil
+	}
+	verified := false
+	if f.seq > 0 {
+		l, err := read(int64(f.seq))
+		if err != nil {
+			return err
+		}
+		verified = l != nil && l.Head == f.prev
+	}
+	if !verified {
+		seqs, err := cs.ListFlushLinks(ctx, org, vol, mnt, gen)
+		if err != nil {
+			return fmt.Errorf("resume flush chain: %w", err)
+		}
+		if n := len(seqs); n > 0 {
+			top := seqs[n-1]
+			l, err := read(top) // a seal on top fails here
+			if err != nil {
+				return err
+			}
+			if l != nil && top >= int64(f.seq) {
+				f.seq, f.prev, f.prevEp = uint64(top), l.Head, l.Epoch
+			}
+		}
+	}
+	for f.seq > 0 {
+		l, err := read(int64(f.seq) + 1)
+		if err != nil {
+			return err
+		}
+		if l == nil {
+			break
+		}
+		f.seq, f.prev, f.prevEp = f.seq+1, l.Head, l.Epoch
+	}
+	return nil
 }
 
 // seedBlocks adds every block of the uncommitted epochs to blks.
@@ -345,10 +545,12 @@ func fsyncPath(p string) error {
 }
 
 // putFlushBlocks reads each block as the guest now sees it and puts it off
-// the host. A hole, or a block the base already holds, needs no copy.
-func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) ([]Sha, error) {
-	shas := make([]Sha, len(blks))
-	err := m.parallel(ctx, len(blks), func(i int, buf []byte) error {
+// the host. A hole, or a block the base already holds, needs no copy. onL2
+// holds the shas only the L2 took.
+func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) (shas []Sha, onL2 []string, err error) {
+	shas = make([]Sha, len(blks))
+	l2Only := make([]bool, len(blks))
+	err = m.parallel(ctx, len(blks), func(i int, buf []byte) error {
 		blk := blks[i]
 		if err := ls.readAt(ctx, commitReader{m}, buf, blk*BlockSize, false); err != nil {
 			return fmt.Errorf("read block %d: %w", blk, err)
@@ -358,17 +560,25 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 		}
 		sha := sum(buf)
 		shas[i] = sha
-		if blk < int64(len(ls.base.Blocks)) && ls.base.Blocks[blk] == sha {
+		if blk < ls.base.NBlocks() && ls.base.At(blk) == sha {
 			return nil
 		}
-		return m.putFlushObject(ctx, sha.String(), buf)
+		l2, err := m.putFlushObject(ctx, sha.String(), buf)
+		l2Only[i] = l2
+		return err
 	})
-	return shas, err
+	for i, l2 := range l2Only {
+		if l2 {
+			onL2 = append(onL2, shas[i].String())
+		}
+	}
+	return shas, onL2, err
 }
 
 // putFlushObject puts one object on the L2, pinned like a fast-acked block,
-// else in S3, retrying until ctx ends.
-func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) error {
+// else in S3, retrying until ctx ends. onL2 says the L2 took it (and the
+// store did not).
+func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) (onL2 bool, err error) {
 	d, org := m.d, m.org()
 	useL2 := m.st.Policy.L2 && d.l2.c != nil
 	var last error
@@ -378,7 +588,7 @@ func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) erro
 			_, err := d.l2.putPinned(lctx, org, sha, raw, time.Now().Add(fastAckPinFor))
 			cancel()
 			if err == nil {
-				return nil
+				return true, nil
 			}
 			last = err
 		}
@@ -390,15 +600,15 @@ func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) erro
 				_, _, err = d.cfg.Store.Put(ctx, org, raw)
 			}
 			if err == nil {
-				return nil
+				return false, nil
 			}
 			last = err
 		} else if !useL2 {
-			return ErrStoreDisabled
+			return false, ErrStoreDisabled
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("put %s: %w (last: %v)", sha, ctx.Err(), last)
+			return false, fmt.Errorf("put %s: %w (last: %v)", sha, ctx.Err(), last)
 		case <-time.After(min(time.Duration(attempt+1)*50*time.Millisecond, time.Second)):
 		}
 	}
@@ -406,7 +616,7 @@ func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) erro
 
 // putFlushManifest puts the flush's manifest (and its parts) off the host,
 // then records it as the head.
-func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSet, eps []*epoch, blks []int64, shas []Sha) error {
+func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSet, eps []*epoch, blks []int64, shas []Sha, onL2 []string) error {
 	all := make(map[int64]string, len(blks))
 	for i, b := range blks {
 		if shas[i].IsZero() {
@@ -415,8 +625,11 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 			all[b] = shas[i].String()
 		}
 	}
-	mf := FlushManifest{V: 1, VolumeID: m.st.VolumeID, MountID: m.st.MountID, Generation: m.st.Generation,
+	mf := FlushManifest{V: 1, VolumeID: m.st.VolumeID, MountID: m.st.MountID, Generation: m.st.Generation, At: time.Now().Unix(),
 		Seq: f.seq + 1, Epoch: ls.active.id, BaseCommitID: m.BaseRef().CommitID, Prev: f.prev, Blocks: all}
+	if f.prev != "" {
+		mf.PrevEpoch = f.prevEp
+	}
 	for _, e := range eps[1:] {
 		if e.commitID != "" {
 			if mf.Epochs == nil {
@@ -432,16 +645,22 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 			for _, b := range blks[i:min(i+flushManifestPartBlocks, len(blks))] {
 				part.Blocks[b] = all[b]
 			}
-			sha, err := m.putManifestObject(ctx, &part)
+			sha, l2, err := m.putManifestObject(ctx, &part)
 			if err != nil {
 				return err
 			}
 			mf.Parts = append(mf.Parts, sha)
+			if l2 {
+				onL2 = append(onL2, sha)
+			}
 		}
 	}
-	head, err := m.putManifestObject(ctx, &mf)
+	head, l2, err := m.putManifestObject(ctx, &mf)
 	if err != nil {
 		return err
+	}
+	if l2 {
+		onL2 = append(onL2, head)
 	}
 	// The off-host head and the fence (flushchain.go): a chain sealed by a
 	// replay elsewhere fails this flush, so it is never acknowledged.
@@ -451,6 +670,13 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 		}
 		return err
 	}
+	// The manifest is off the host and its link is published: it is the
+	// chain's head from here on, whether or not the local head file below
+	// is written. Advancing only after that write would leave a failed write
+	// retrying this seq with a new manifest, which its own link refuses as
+	// a seal, and would leave the L2-only objects it names unkept.
+	f.seq, f.prev, f.prevEp = mf.Seq, head, mf.Epoch
+	m.keepFlushRecord(f, &flushRecord{at: time.Now(), epoch: mf.Epoch, shas: onL2})
 	b, err := json.Marshal(flushHead{Org: m.org(), Head: head, Seq: mf.Seq, Epoch: mf.Epoch})
 	if err != nil {
 		return err
@@ -459,11 +685,7 @@ func (m *Mount) putFlushManifest(ctx context.Context, f *flushState, ls *layerSe
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	if err := writeFileSynced(p, b); err != nil {
-		return err
-	}
-	f.seq, f.prev = mf.Seq, head
-	return nil
+	return writeFileSynced(p, b)
 }
 
 // dropFlushHead removes the mount's flush head when it is retired: its
@@ -486,19 +708,27 @@ func (m *Mount) dropFlushHead() {
 	}
 }
 
-func (m *Mount) putManifestObject(ctx context.Context, mf *FlushManifest) (string, error) {
+func (m *Mount) putManifestObject(ctx context.Context, mf *FlushManifest) (string, bool, error) {
 	raw, err := json.Marshal(mf)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	sha := sum(raw).String()
-	return sha, m.putFlushObject(ctx, sha, raw)
+	l2, err := m.putFlushObject(ctx, sha, raw)
+	return sha, l2, err
 }
 
 // LoadFlushManifests walks a generation's manifest chain back from head,
 // reading each object with get, and returns the manifests oldest first with
 // their parts folded in.
 func LoadFlushManifests(head string, get func(sha string) ([]byte, error)) ([]*FlushManifest, error) {
+	return loadFlushManifests(head, 0, get)
+}
+
+// loadFlushManifests is LoadFlushManifests that stops at the first manifest
+// whose predecessor is of epoch after or older (after > 0): a commit of that
+// epoch holds everything those manifests do, so they are never read.
+func loadFlushManifests(head string, after int, get func(sha string) ([]byte, error)) ([]*FlushManifest, error) {
 	read := func(sha string) (*FlushManifest, error) {
 		raw, err := get(sha)
 		if err != nil {
@@ -539,6 +769,9 @@ func LoadFlushManifests(head string, get func(sha string) ([]byte, error)) ([]*F
 		if len(out) > 1 && out[len(out)-2].Seq != mf.Seq+1 {
 			return nil, fmt.Errorf("manifest %s: seq %d after %d", sha, mf.Seq, out[len(out)-2].Seq)
 		}
+		if after > 0 && mf.PrevEpoch > 0 && mf.PrevEpoch <= after {
+			break
+		}
 		sha = mf.Prev
 	}
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
@@ -554,12 +787,26 @@ func LoadFlushManifests(head string, get func(sha string) ([]byte, error)) ([]*F
 // manifests of epochs up to baseEpoch are already in base.
 func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*ImageMap, error) {
 	next := base.Clone()
+	// The segments the manifests change are loaded first (lazymap.go).
+	var blks []int64
+	for _, mf := range mfs {
+		if mf.Epoch > baseEpoch {
+			for blk := range mf.Blocks {
+				blks = append(blks, blk)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), segLoadTimeout)
+	defer cancel()
+	if err := next.ReadyBlocks(ctx, blks); err != nil {
+		return nil, err
+	}
 	for _, mf := range mfs {
 		if mf.Epoch <= baseEpoch {
 			continue
 		}
 		for blk, s := range mf.Blocks {
-			if blk < 0 || blk >= int64(len(next.Blocks)) {
+			if blk < 0 || blk >= next.NBlocks() {
 				return nil, fmt.Errorf("manifest %d: block %d outside the image", mf.Seq, blk)
 			}
 			var sha Sha
@@ -570,7 +817,7 @@ func RebuildFromFlushes(base *ImageMap, baseEpoch int, mfs []*FlushManifest) (*I
 				}
 				sha = p
 			}
-			next.Blocks[blk] = sha
+			next.Set(blk, sha)
 			if seg := blk / SegmentBlocks; seg < int64(len(next.segShas)) {
 				next.segShas[seg] = nil
 			}

@@ -1,0 +1,173 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-pg-watch",
+  "pr": 3760,
+  "commit": "b0f7948d15061b833b9b196f493dd3cad5fa8cbb",
+  "claim": "Postgres metad: one volume at 1k sandboxes (realistic mix, 1 op/s each) went from 405 to 905 ops/s and op p50 from 1958 ms to 52 ms; hot mix 1k now holds (p99 71 ms).",
+  "metrics": [
+    {
+      "name": "ops/s, 1,000 sandboxes on one volume, realistic mix, 1 op/s each, prod topology (10 host sessions x 100), 3 metads",
+      "unit": "ops/s",
+      "before": 405,
+      "after": 905,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/one.sh old r 1000 (origin/main 66977323f) vs bin/one.sh new7 r 1000 (b0f7948d1) on a rented EM-I220E-NVME, PG16 local, SFS_PG_CONNS=6 SFS_PG_HICONNS=2 SFS_PG_POLL=20ms SFS_PG_STAMP=group, 180 s steady; swarm-report labels w-old-r-1000, w-new7-r-1000"
+    },
+    {
+      "name": "client op p50, same runs",
+      "unit": "ms",
+      "before": 1957.9,
+      "after": 52.0,
+      "n": 1,
+      "where": "bench",
+      "source": "same runs, swarm-report op p50"
+    },
+    {
+      "name": "client op p99, same runs",
+      "unit": "ms",
+      "before": 11206.7,
+      "after": 2801.7,
+      "n": 1,
+      "where": "bench",
+      "source": "same runs, swarm-report op p99"
+    },
+    {
+      "name": "ops/s, 1,500 sandboxes, realistic mix, prod topology",
+      "unit": "ops/s",
+      "after": 729,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/one.sh new7 r 1500 (label w-new7-r-1500); the watch-only build at this shape gave 369"
+    },
+    {
+      "name": "ops/s, 2,500 sandboxes, realistic mix, prod topology",
+      "unit": "ops/s",
+      "after": 734,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/one.sh new7 r 2500 (label w-new7-r-2500): 2,341 client timeouts, lost 0, 1 ref anomaly of the class origin/main also shows under timeouts"
+    },
+    {
+      "name": "client op p99, 1,000 sandboxes, hot mix (shared CAS refs and logs), prod topology",
+      "unit": "ms",
+      "after": 71.2,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/one.sh new7 h 1000 (label w-new7-h-1000): 1001 of 1000 ops/s, PASS"
+    },
+    {
+      "name": "read round trips inside the volume lock per mkdir (depth 3)",
+      "unit": "round trips",
+      "before": 4.01,
+      "after": 0.0,
+      "n": 200,
+      "where": "local",
+      "source": "SFS_PG=postgres://sfs@127.0.0.1:56491/sfs (scratch PG16) SFS_PG_STAMP=group go test ./internal/metad -run TestPgRoundTrips -v (origin/main code vs this branch)"
+    },
+    {
+      "name": "read round trips inside the volume lock per lease grant (depth 4)",
+      "unit": "round trips",
+      "before": 10.02,
+      "after": 0.01,
+      "n": 200,
+      "where": "local",
+      "source": "same TestPgRoundTrips run, lease grant phase"
+    },
+    {
+      "name": "doorbell keys read by the watch for 400 commits with 500 doorbells watched",
+      "unit": "keys",
+      "before": 77500,
+      "after": 0,
+      "n": 400,
+      "where": "local",
+      "source": "TestPgWatchReadsPerCommit; before = the same test with every poll forced to read every doorbell (the origin/main poll)"
+    },
+    {
+      "name": "volume lock hold p99, metad 0, realistic mix 1k",
+      "unit": "ms",
+      "before": 151.9,
+      "after": 9.1,
+      "n_after": 21669,
+      "where": "bench",
+      "source": "/stats pg.lock_hold of metad 0: w-new5-r-1000 (pre-run without the check fixes) vs w-new6-r-1000",
+      "n_before": 2553
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/kv_pgwatch_test.go: TestPgWatchReadsPerCommit",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG=postgres://sfs@127.0.0.1:56491/sfs SFS_PG_STAMP=group go test ./internal/metad -run TestPgWatch -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with every poll reading every doorbell (the origin/main poll) the test reads 77,500 doorbell keys for 400 commits with 500 watches and fails"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/kv_pgwatch_test.go: TestPgWatchNewWatchStale, TestPgWatchMissedNotification, TestPgWatchClearRange",
+      "kind": "integration",
+      "command": "same command",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: full package against PG16, group stamp mode",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && TMPDIR=/Volumes/sfstmp SFS_PG=postgres://sfs@127.0.0.1:56491/sfs SFS_PG_STAMP=group go test ./internal/metad -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad and internal/wire2 on the in-memory store",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && TMPDIR=/Volumes/sfstmp go test ./internal/metad ./internal/wire2 -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (the PR bench lane, Benchmaxxer / dynamic, lane 49fdebbef on 269463a44: PASS, light 222/222; guards the volume path around this change, the lane's hosts serve no shared volumes)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b0f7948d15061b833b9b196f493dd3cad5fa8cbb",
+      "result": "pass",
+      "detail": "realistic 1k/1.5k/2.5k and hot 1k, prod topology: every run lost 0, bad 0, log missing/torn/dup 0, forks 0, off-chain 0; 2.5k had 1 'ref read no such file' anomaly, the class origin/main also shows under client timeouts (old lab runs p5h-pg-5000, p5-pg-2500-c24, p5h-fdb-10000)",
+      "source": "swarm-verify + swarm-report on the rented box, labels w-new7-r-1000, w-new7-r-1500, w-new7-r-2500, w-new7-h-1000"
+    },
+    {
+      "kind": "bench",
+      "commit": "b0f7948d15061b833b9b196f493dd3cad5fa8cbb",
+      "result": "pass",
+      "detail": "kill -9 of metad 1 at 90 s into realistic mix 1k, prod topology (restarted by systemd 2 s later): 911 of 1000 ops/s, errors 0, files lost 0, log 952 acked missing 0, refs acked 843, forks 0, off-chain 0, anomalies 0",
+      "source": "CRASH=metad:90 bin/one.sh new7 r 1000 (label w-new7-r-1000-crash)"
+    },
+    {
+      "kind": "bench",
+      "commit": "8c4c649e64ae929edf14b9966a64c7edba2f12e2",
+      "result": "pass",
+      "detail": "kill -9 of metad 1 at 90 s into hot mix 1k (restarted by systemd 2 s later): 993 of 1000 ops/s, errors 0, lost 0, log 10,427 acked missing 0, refs acked 6,667, forks 0, off-chain 0, anomalies 0",
+      "source": "CRASH=metad:90 bin/one.sh new2 h 1000 (label w-new2-h-1000-crash)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "perf change to the shared-volume metadata service, which is off in prod; measured on a dedicated lab box instead"
+    },
+    {
+      "what": "store latency of a remote Postgres (prod metad's RDB over the network)",
+      "why": "the lab Postgres was local; fewer round trips inside the lock should matter more with a real RTT, not verified"
+    },
+    {
+      "what": "the Postgres metad watch and group pre-run on the bench lane (a volume.shared giga check)",
+      "why": "the lane's hosts serve no shared volumes, so every volume.shared check skips there; the store paths were exercised by the lab swarm runs and the PG16 package tests above"
+    }
+  ],
+  "rollback": "git revert of the PR's commits; no schema or data change (NOTIFY needs no table; the stats fields go away)"
+}

@@ -36,7 +36,8 @@
 // The limiter itself is unchanged: same token bucket, same key, same defaults,
 // same admin exemption, same `0 disables`.
 
-import { envInt, rateAllow, rateCheck, rateRefund } from './rateLimit';
+import { envInt, rateCheck } from './rateLimit';
+import { orgMutLimits } from './config';
 
 /** Documented in OPS.md. Changing either changes a published default. */
 const DEFAULT_RATE = 20;
@@ -53,7 +54,7 @@ export const orgMutBurst = (): number => envInt('PT_ORG_MUT_BURST', DEFAULT_BURS
 
 let denied = 0;
 
-export type OrgMutationDecision =
+type OrgMutationDecision =
   | { ok: true }
   | { ok: false; ratePerS: number; burst: number; retryAfterS: number };
 
@@ -64,29 +65,13 @@ export type OrgMutationDecision =
  * they are policy about WHO is limited and belong beside the routing, not here.
  */
 export function orgMutationCheck(orgId: string, now: number = Date.now()): OrgMutationDecision {
-  const ratePerS = orgMutRatePerS();
-  const burst = orgMutBurst();
+  // The org's own mutRatePerS / mutBurst, else the platform's (config.ts orgMutLimits).
+  const { ratePerS, burst } = orgMutLimits(orgId, orgMutRatePerS(), orgMutBurst());
   if (ratePerS <= 0) return { ok: true };
   const r = rateCheck(`orgmut:${orgId}`, ratePerS, burst, now);
   if (r.ok) return { ok: true };
   denied += 1;
   return { ok: false, ratePerS, burst, retryAfterS: r.retryAfterS };
-}
-
-/**
- * Return the org token a write was charged when the write changed nothing.
- *
- * A periodic client re-exposes every sandbox's ports: prod 2026-11-04, one org
- * sent up to 92 POST /expose in one second, nearly all no-ops, and drained the
- * 60-token burst, so 5,169 of its writes were refused in 3 h, among them the
- * stops, starts and execs that arrived in the same second. A no-op costs one
- * cached read. Bounded per sandbox (1/s, burst 5) so refunds cannot turn
- * repeated no-ops on one box into an unlimited write budget.
- */
-export function orgMutationRefund(orgId: string, sandboxId: string, now: number = Date.now()): void {
-  if (orgMutRatePerS() <= 0) return;
-  if (!rateAllow(`orgmutrefund:${sandboxId}`, 1, 5, now)) return;
-  rateRefund(`orgmut:${orgId}`, orgMutBurst());
 }
 
 /**

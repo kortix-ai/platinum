@@ -1,24 +1,29 @@
 // Platinum landing — split-screen, sharp edges, off-white metallic primary.
-// Server component; interactive bits live in /_landing/* client components.
+// Server component; interactive bits live in /_landing_classic/* client components.
 
-import './_landing/landing.css';
-import LandingCtaProbe from './_landing/cta-probe';
-import JourneyMount from './_landing/journey-mount';
-import JourneyNoiseBg from './_landing/journey-noise-bg';
-import JourneyQuote from './_landing/journey-quote';
-import ScaleHud from './_landing/scale-hud';
-import RightPane from './_landing/right-pane';
-import InstallCode from './_landing/install-code';
-import FeatureWords from './_landing/feature-words';
-import UseCases from './_landing/use-cases';
-import Economics from './_landing/economics';
-import WheelForwarder from './_landing/wheel-forwarder';
-import ThemeToggle from './_landing/theme-toggle';
-import PtLogo from '@/components/pt-logo';
-import Faq, { FAQ_ITEMS } from './_landing/faq';
-import { highlight } from './_landing/highlight';
-import { SNIPPETS, type Tab } from './_landing/snippets';
+import './_landing_classic/landing.css';
+import LandingCtaProbe from './_landing_classic/cta-probe';
+import JourneyMount from './_landing_classic/journey-mount';
+import JourneyNoiseBg from './_landing_classic/journey-noise-bg';
+import JourneyQuote from './_landing_classic/journey-quote';
+import ScaleHud from './_landing_classic/scale-hud';
+import RightPane from './_landing_classic/right-pane';
+import InstallCode from './_landing_classic/install-code';
+import FeatureWords from './_landing_classic/feature-words';
+import UseCases from './_landing_classic/use-cases';
+import Economics from './_landing_classic/economics';
+import WheelForwarder from './_landing_classic/wheel-forwarder';
+import ThemeToggle from './_landing_classic/theme-toggle';
+import BrandMenu from './_landing_classic/brand-menu';
+import { jetbrainsStack, jetbrainsVariables } from './_landing_classic/fonts/jetbrains-mono';
+import Faq, { FAQ_ITEMS } from './_landing_classic/faq';
+import { highlight } from './_landing_classic/highlight';
+import { SNIPPETS, type Tab } from './_landing_classic/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
+import { hasPosts } from '@/lib/blog-source';
+import type { Metadata } from 'next';
+
+export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -30,8 +35,14 @@ export default async function Home() {
 
   return (
     <div
-      className="landing-root"
-      style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}
+      // The classic landing (restored 2026-11-30) keeps its own face: JetBrains Mono, scoped to this page, as the
+      // site set it on <html> before the Obel Mono brand pass.
+      className={`landing-root ${jetbrainsVariables}`}
+      style={{
+        display: 'flex', height: '100vh', overflow: 'hidden',
+        ['--font-jetbrains' as string]: jetbrainsStack,
+        ['--font-mono' as string]: "var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace",
+      }}
     >
       {/* pre-paint theme restore lives in layout.tsx — one script, all routes */}
       {/* structured data: Organization + SoftwareApplication + FAQ (mirrors FAQ_ITEMS) */}
@@ -45,23 +56,33 @@ export default async function Home() {
                 '@type': 'Organization',
                 '@id': `${SITE_ORIGIN}/#org`,
                 name: 'Platinum',
+                // "platinum.dev" in search returns other Platinums: the domain name and the public profiles tell
+                // search engines which Platinum this is.
+                alternateName: 'platinum.dev',
+                description: 'The microVM sandbox API for AI agents.',
                 url: SITE_ORIGIN,
                 parentOrganization: { '@type': 'Organization', name: 'Kortix', url: 'https://kortix.com' },
-                sameAs: ['https://github.com/kortix-ai/platinum'],
+                sameAs: [
+                  'https://github.com/kortix-ai/platinum',
+                  'https://x.com/platinumdotdev',
+                  'https://pypi.org/project/platinum-sdk/',
+                  'https://www.npmjs.com/package/@platinum-dev/sdk',
+                ],
               },
               {
                 '@type': 'SoftwareApplication',
                 '@id': `${SITE_ORIGIN}/#app`,
                 name: 'Platinum',
+                url: SITE_ORIGIN,
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
                   price: '0.0324',
                   priceCurrency: 'USD',
-                  description: '$0.0324 per vCPU-hour + $0.0108 per GB RAM-hour, billed per second. Egress $0.04 per GiB.',
+                  description: '$0.0324 per vCPU-hour + $0.0108 per GiB RAM-hour, billed per second. Egress $0.04 per GiB.',
                 },
                 provider: { '@id': `${SITE_ORIGIN}/#org` },
               },
@@ -106,9 +127,8 @@ export default async function Home() {
           className="flex items-center px-8"
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
-          <a href="/" style={{ color: 'var(--pt-100)' }}>
-            <PtLogo />
-          </a>
+          {/* right-click: copy the logo as SVG, download the kit, open /design-system */}
+          <BrandMenu style={{ color: 'var(--pt-100)' }} />
         </header>
 
         {/* the journey owns the whole pane */}
@@ -116,16 +136,13 @@ export default async function Home() {
 
         {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
         <div
-          className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
-          style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
+          className="pt-pane-bar px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
             <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
-            {/* probe-managed CTA swap target — kept hidden so the probe's
-                classList toggle has something to grab without changing layout. */}
-            <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
           <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />
@@ -138,7 +155,7 @@ export default async function Home() {
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
-      <RightPane>
+      <RightPane blog={hasPosts}>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band">
@@ -150,7 +167,7 @@ export default async function Home() {
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>boot in 400 ms</strong>,
+            Small, powerful computers for AI agents. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
             stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 
@@ -175,7 +192,7 @@ export default async function Home() {
         </section>
 
         {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the 400ms claim lives in the hero/Boot card, Docker-as-template in
+            the 0.6 s claim lives in the hero/Boot card, Docker-as-template in
             the install snippets. Components (docker-native.tsx, console-
             preview.tsx) stay in the repo; restore from git history of this
             file if revived. */}
@@ -201,11 +218,18 @@ export default async function Home() {
         {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
         <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">About</span></div>
-          {/* full-width team photo (transparent cut-out PNG) — no backdrop, just a
-              smooth vertical vignette so it dissolves into the page. */}
+          {/* full-width team photo (transparent cut-out) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
+              alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
+              the page, which loaded eagerly although it sits six screens down. Lazy now; width/height reserve its
+              box. team.png stays in public/ for links that already point at it. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            src="/team.png"
+            src="/team.webp"
+            width={1600}
+            height={900}
+            loading="lazy"
+            decoding="async"
             alt="The Kortix team"
             style={{
               width: '100%',
@@ -271,7 +295,7 @@ export default async function Home() {
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
                 <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
-                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span aria-hidden>→</span></div>
               </a>
             ))}
           </div>

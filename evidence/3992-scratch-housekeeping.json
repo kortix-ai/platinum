@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "scratch-housekeeping",
+  "pr": 3992,
+  "commit": "988ef7662c30ca5c27d556761ab5c881b307d0d2",
+  "claim": "Placement moves a pnpm node_modules off /work by reinstalling it (4 s offline), and a 90% full scratch disk empties idle worktrees' placed folders: 2 of 2, unsaved work identical.",
+  "metrics": [
+    {
+      "name": "/work used while placement moved 4 worktrees' pnpm node_modules to the scratch disk by reinstall",
+      "unit": "KB",
+      "before": 426108,
+      "after": 255900,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-12-11T20:34Z/2026-12-11T20:45Z",
+      "source": "the scratch e2e: python3 -I verify/experience/housekeeping/scratch.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos (throwaway e2e-hks-cfd0fa, v2 layout, deleted afterwards; ptxp 0.2.5737 (363b16324231), ptxp/ tree identical to this stack's head); df -P /work before placement and after its scans (phase A)"
+    },
+    {
+      "name": "entries in an idle worktree's placed node_modules, scratch deps filesystem at 90%",
+      "unit": "entries",
+      "before": 10,
+      "after": 0,
+      "n": 2,
+      "where": "prod",
+      "source": "the scratch e2e: python3 -I verify/experience/housekeeping/scratch.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos (throwaway e2e-hks-cfd0fa, v2 layout, deleted afterwards; ptxp 0.2.5737 (363b16324231), ptxp/ tree identical to this stack's head); phase B: ballast to 90% of /scratch/deps; ls -A count of idle1 and idle2 (the untouched 'later' worktree's same install holds 10); the agent's pass, by itself, 122 s"
+    },
+    {
+      "name": "a placed pnpm node_modules installed again from the store on the deps filesystem (offline)",
+      "unit": "seconds",
+      "after": 4,
+      "n": 1,
+      "where": "prod",
+      "source": "the scratch e2e: python3 -I verify/experience/housekeeping/scratch.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos (throwaway e2e-hks-cfd0fa, v2 layout, deleted afterwards; ptxp 0.2.5737 (363b16324231), ptxp/ tree identical to this stack's head); placement's log: 'installed again (offline) in 4 s, 84244 KB on the deps filesystem' (the first, from the registry, 18 s); nlink 1 on scratch, every worktree resolves its packages"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_ptxp_housekeeping.py::ptxp.housekeeping.scratch_disk_empties_idle_placed_folders",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target prod --check ptxp.housekeeping.scratch_disk_empties_idle_placed_folders (run 20261211T220123-4905ff)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GIGA_PTXP_SRC=main's ptxp/crates/ptxp/src at 24b6b1ce7acf (#3979 merged, this PR's base): FAIL 'scratch at 90%: .../t-dirty/node_modules/x still there; ...' (run 20261211T220137-168100): nothing cleaned a filling scratch disk"
+    },
+    {
+      "id": "ptxp/crates/ptxp/src/cleanup.rs::a_filling_scratch_disk_empties_idle_worktrees_placed_folders, a_filling_scratch_disk_starts_a_pass_too; placement.rs::a_pnpm_node_modules_is_reinstalled_never_copied_and_only_with_nobody_in_it",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test --workspace (rust 1.95.0, macOS; 955 passed, 0 failed on the stack's head)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/experience/housekeeping/scratch.py",
+      "kind": "e2e",
+      "command": "python3 -I verify/experience/housekeeping/scratch.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos --out result.json (throwaway e2e-hks-cfd0fa, deleted afterwards)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-prod",
+      "commit": "988ef7662c30ca5c27d556761ab5c881b307d0d2",
+      "detail": "giga check on a fresh pt-base sandbox in prod: at 70% nothing emptied; at 90% the idle worktrees' placed node_modules emptied with the mount points kept, /work's build output and unsaved work kept, busy/locked/kept untouched, the reinstall list updated, clean.log naming the branch",
+      "source": "giga run 20261211T220123-4905ff",
+      "result": "pass"
+    },
+    {
+      "kind": "live-prod",
+      "commit": "988ef7662c30ca5c27d556761ab5c881b307d0d2",
+      "detail": "scratch e2e e2e-hks-cfd0fa: pnpm node_modules moved by reinstall (registry 18 s, offline 4 s), the busy worktree left on /work; at 90% deps fill the agent emptied idle1 and idle2 (0 entries), kept later and proc, unsaved edits identical, nothing reinstalled; box and volumes deleted",
+      "source": "verify/experience/housekeeping/scratch.py",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the deps filesystem's growth with the old cp -a on the same fixture",
+      "why": "this run measured the reinstall only; main2's own placement on 2026-12-03 with cp -a grew the deps filesystem from 24 to 80 GB of 89 in 45 min (5.5 to 5.9 GB per worktree), on a different tree"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "ptxp runs inside PTXP boxes and is released by ptxp-release, not by the control-plane or host rollout the gate measures"
+    }
+  ],
+  "rollback": "Revert the squash commit on main; boxes pick up the previous ptxp at their next update. Placed folders stay mounted as before; /work/.pt/placed-installed is read the same by the previous build.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3992",
+    "docs/internal/storage-classes.md"
+  ]
+}

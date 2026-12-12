@@ -3,7 +3,12 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
+import {
+  configuredResidentialProviders, RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured, ResidentialTargetingUnsupported,
+} from '../residentialProxy';
+import { normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf } from '../residentialTargeting';
+import { isoCountryProblem } from '../isoCountry';
+import { publicApiUrl } from '../publicUrl';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -115,7 +120,7 @@ const MAX_NETWORK_BYTES = 8 * 1024;
  * certificate. Refuse the combination up front rather than create a sandbox
  * whose credential works in some processes and mysteriously fails in others.
  */
-export const SECRET_TRUST_ENV_KEYS = Object.freeze([
+const SECRET_TRUST_ENV_KEYS = Object.freeze([
   'NODE_EXTRA_CA_CERTS',
   'REQUESTS_CA_BUNDLE',
   'SSL_CERT_FILE',
@@ -203,13 +208,25 @@ const ResidentialZ = z.union([
   z.boolean(),
   z.object({
     country: z.string().max(8).optional(),
+    // Targeting beyond the country (residentialTargeting.ts): ISO 3166-2, a city name, an ASN,
+    // the mobile pool. Refused when no configured provider serves the combination.
+    state: z.string().max(16).optional(),
+    city: z.string().max(200).optional(),
+    asn: z.union([z.number(), z.string().max(16)]).optional(),
+    network: z.enum(['residential', 'mobile']).optional(),
+    // Refuse an exit the control plane's lookup places outside the state or city (residentialExit.ts).
+    strict_target: z.boolean().optional(),
     bypass: z.array(z.string().max(300)).max(32).optional(),
+    // Read-only: GET shows it for a managed-proxy browser's sandbox, whose policy keeps it
+    // whatever a POST says (browserNetworkUpdate). Accepted so the read-back can be sent back;
+    // it asks for nothing.
+    web_only: z.boolean().optional(),
   }).strict(),
 ]);
 
 // ── Request schema ──────────────────────────────────────────────────────────
 
-export const NetworkInputZ = z.object({
+const NetworkInputZ = z.object({
   // E2B `allowInternetAccess`. Falsy ≡ deny_out: ['0.0.0.0/0'] (their words).
   allow_internet_access: z.boolean().optional(),
   allowInternetAccess:   z.boolean().optional(),
@@ -242,21 +259,28 @@ export interface NetworkPolicy {
   /** Resolver CIDRs auto-allowed on port 53 ONLY (tighter than E2B's blanket
    *  8.8.8.8 allow, which also opens DoH on :443 to the same address). */
   allowDns: string[];
-  /** Per-host request transforms, applied by the proxy. */
-  rules: Array<{ host: string; headers: Record<string, string> }>;
+  /** Per-host request transforms, applied by the proxy. `substitute` is
+   *  CP-DERIVED only (never accepted from a tenant): the header names in which
+   *  the proxy may swap a placeholder the guest wrote, for a placeholder-mode
+   *  org secret's exact hosts. Names only — no value, no placeholder. */
+  rules: Array<{ host: string; headers: Record<string, string>; substitute?: string[] }>;
   /** Whether the host must redirect :80/:443 into the egress proxy. False keeps
    *  the pure-nft path: no proxy in the datapath, no added latency, no MITM. */
   proxy: boolean;
   /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
-   *  no credential: the host fetches the proxy URL separately. */
-  residential?: { country: string | null; bypass: string[] };
+   *  no credential: the host fetches the proxy URL separately. `webOnly`: a
+   *  browser's sandbox (browserResidential), never a caller's. */
+  residential?: { country: string | null; bypass: string[]; webOnly?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
  *  (infra/scripts/template-from-docker.sh). Auto-allowed on :53 when domain
  *  filtering is on, otherwise a default-deny policy would break DNS and the
- *  domain allow-list could never resolve anything. */
+ *  domain allow-list could never resolve anything. A host at netPolicyV >= 4
+ *  ignores this under default-deny: it redirects every :53 query to its own
+ *  resolver, which answers allow-listed names only (host-agent egressdns.go).
+ *  It is still sent for older hosts. */
 export const GUEST_RESOLVERS = ['1.1.1.1/32', '8.8.8.8/32'];
 
 export const ALL_TRAFFIC = '0.0.0.0/0';
@@ -415,9 +439,84 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   if (country !== null && !/^[a-z]{2}$/.test(country)) {
     throw new Error(`residential_proxy.country must be an ISO 3166-1 alpha-2 code such as "us" (got ${JSON.stringify(opts.country)})`);
   }
+  // Two letters is not a country: `uk` would reach the provider, which targets by ISO code.
+  const notIso = country === null ? null : isoCountryProblem(opts.country!.trim());
+  if (notIso) throw new Error(`residential_proxy.country: ${notIso}`);
+  // A state, city, ASN or the mobile pool: normalized, then refused unless a configured
+  // provider serves the combination (a state may also give the country).
+  let target;
+  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network, strict_target: opts.strict_target }); }
+  catch (e) { if (e instanceof ResidentialTargetInvalid) throw new Error(`residential_proxy.${e.message}`); throw e; }
+  const refused = targetingRefusal(configuredResidentialProviders(), target);
+  if (refused) throw new ResidentialTargetingUnsupported(`residential_proxy: ${refused}`);
   const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
   if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
-  return { country, bypass };
+  return { country: target.country, bypass, ...targetFields(target) };
+}
+
+/**
+ * The residential proxy of a managed-proxy browser's sandbox: the browsers service's create
+ * (sandboxes.ts serviceMetadataOf; browsers/proxy.ts sandboxNetwork), never a caller's, so a
+ * plain sandbox's residential proxy keeps its documented shape. Measured on Dev 2026-12-03, a
+ * managed browser with the plain shape loaded http://portquiz.net:8080 from the datacenter
+ * address while :443 left residential, held Google's GCM connection on :5228 from it in 4 of 4
+ * browsers, resolved over 1.1.1.1/8.8.8.8 from it, and dialed github.com directly. So:
+ *
+ * - `webOnly` (host egresspolicy.Wire.WebOnly, netPolicyV 5): the guest sends nothing past the
+ *   egress proxy (TCP :80/:443, through the exit) but DNS to the image's own resolvers. An
+ *   older host ignores the field and enforces the rest; placement does not wait for it.
+ * - those resolvers in `allowDns`, which webOnly leaves open. Chromium resolves over HTTPS
+ *   through the exit (image.ts DOH_POLICY); the guest's plain DNS stays because the exit check
+ *   (browsers/proxy.ts), the request signer and Chromium's one lookup of its DoH server use it.
+ * - no bypass but the platform's own API (platformApiHost): every name a page loads goes
+ *   through the exit, also the package hosts and *.platinum.dev (any tenant serves pages from a
+ *   preview URL there) a plain sandbox dials directly. The API host serves no tenant content, so
+ *   a page learns nothing from reaching it, and the request signer (browsers/webBotAuthGuest.ts)
+ *   holds a site's first request while it asks the API: through the exit that wait grew.
+ *
+ * A caller's address allow is refused: the host refuses webOnly beside one (an allowed address
+ * on every port is what webOnly closes), so it would fail the apply instead.
+ *
+ * `direct`: hosts an auto browser (browsers/auto.ts) keeps on the datacenter address while on the
+ * exit, because they block residential exits (Google search) or already loaded directly. Only the
+ * control plane's own decision puts a host here; POST /:id/network never does (browserNetworkUpdate
+ * passes none), so a caller still cannot open a bypass on a managed browser.
+ */
+export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost(), direct: readonly string[] = []): NetworkPolicy {
+  if (!p.residential) return p;
+  if (p.allow.length) {
+    throw new Error('a managed-proxy browser\'s sandbox takes no address in allow_out: its traffic leaves through the residential exit, on ports 80 and 443 only');
+  }
+  return {
+    ...p,
+    allowDns: uniq([...p.allowDns, ...GUEST_RESOLVERS]),
+    // Its targeting (a state, city, ASN, the mobile pool) rides along: the sandbox's exit is the one asked for.
+    residential: { country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: uniq([...(apiHost ? [apiHost] : []), ...direct.map(normalizeDomain)]), webOnly: true },
+  };
+}
+
+/** The platform API's host (publicUrl.ts publicApiUrl, where the browser's request signer
+ *  asks), the one host a managed-proxy browser's sandbox dials directly; null when that URL
+ *  names no domain (an address, or no URL at all). */
+export function platformApiHost(): string | null {
+  try { return normalizeDomain(new URL(publicApiUrl()).hostname); } catch { return null; }
+}
+
+/**
+ * POST /:id/network on a browser's sandbox (its metadata.browser_id, which only the browsers
+ * service sets). A residential proxy in the request gets the browser's shape whatever the
+ * request says of it (browserResidential), so re-sending GET's `owned` block keeps webOnly and
+ * the bypass. A request without one, on a sandbox that has the managed proxy, is refused: it
+ * would move the browser's traffic to the datacenter address. `direct`: the hosts an auto browser
+ * on the exit keeps on the datacenter address (browsers/auto.ts autoDirectFor), kept in the bypass.
+ */
+export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null, direct: readonly string[] = []): { policy: NetworkPolicy } | { refused: string } {
+  if (next.residential) return { policy: browserResidential(next, platformApiHost(), direct) };
+  if (stored?.residential?.webOnly) {
+    return { refused: 'this sandbox is a browser\'s with the managed residential proxy, which its network policy keeps: '
+      + 'send residential_proxy with the rest of the policy, or create a browser without a managed proxy' };
+  }
+  return { policy: next };
 }
 
 /** The legacy {mode, cidrs} surface, expressed in the canonical model. */
@@ -449,9 +548,13 @@ export function legacyView(p: NetworkPolicy): { mode: 'allow' | 'deny'; cidrs: s
 
 /** Host-agent wire payload for `sandbox.egress_policy`. A host that predates
  *  `upstream` rejects proxy=true with no domains or rules, so it fails the
- *  apply closed instead of running the sandbox from its datacenter address. */
+ *  apply closed instead of running the sandbox from its datacenter address.
+ *  `webOnly` only when set, so every other payload is byte-identical to before. */
 export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
-  return { sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [] };
+  return {
+    sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [],
+    ...(p.residential?.webOnly ? { webOnly: true as const } : {}),
+  };
 }
 
 /**
@@ -488,7 +591,12 @@ function publicHeaders(headers: Record<string, string>): Record<string, string> 
 
 /** E2B-shaped `rules` from the canonical list, with CP-owned values redacted. */
 function rulesView(rules: NetworkPolicy['rules']): Record<string, unknown> {
-  return Object.fromEntries(rules.map((r) => [r.host, [{ transform: { headers: publicHeaders(r.headers) } }]]));
+  return Object.fromEntries(rules.map((r) => [r.host, [{
+    transform: { headers: publicHeaders(r.headers) },
+    // Header NAMES only: which headers a placeholder-mode secret may be swapped
+    // into on this host. Shown so a read-back reports the policy in force.
+    ...(r.substitute?.length ? { substitute: r.substitute } : {}),
+  }]]));
 }
 
 /**
@@ -531,11 +639,16 @@ function ownedView(t: NetworkPolicy) {
 }
 
 /** The tenant's own bypass entries (defaults are re-added on every write, so
- *  echoing them would round-trip them into the caller's list). */
-function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[] } } {
+ *  echoing them would round-trip them into the caller's list). `web_only` only
+ *  for a managed-proxy browser's sandbox (browserResidential); the input takes
+ *  it back and asks nothing by it, so the round trip holds. */
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; web_only?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } } {
   if (!p.residential) return {};
   const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
-  return { residential_proxy: { country: p.residential.country, bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };
+  return { residential_proxy: {
+    country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: p.residential.bypass.filter((d) => !defaults.has(d)),
+    ...(p.residential.webOnly ? { web_only: true as const } : {}),
+  } };
 }
 
 /**
@@ -561,7 +674,10 @@ function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
       credentials.add(v);
       headers[name] = v;
     }
-    if (Object.keys(headers).length > 0) rules.push({ host: r.host, headers });
+    // A substitution grant is CP-owned by construction (the tenant schema has
+    // no field for it), and it is a credential destination.
+    const substitute = r.substitute?.length ? r.substitute : undefined;
+    if (Object.keys(headers).length > 0 || substitute) rules.push({ host: r.host, headers, ...(substitute ? { substitute } : {}) });
   }
   return {
     allow_out: eff.domains.filter((d) => !tenantDomains.has(d.toLowerCase())),
@@ -588,7 +704,7 @@ function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
  *  see ownedView for why that split is load-bearing rather than cosmetic.
  *  `managed` is READ-ONLY: no endpoint accepts it, and the input schema refuses
  *  the values it contains. */
-export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: NetworkPolicy | null) {
+export function toPublicView(p: NetworkPolicy, appliedAt?: string | null, owned?: NetworkPolicy | null) {
   // Omitted ⇒ the caller has no separate tenant policy to show, which means the
   // policy IS the tenant's (the no-binding case, and the over-cap read-back that
   // reports the stored policy alone). Defaulting to `p` keeps `owned` present and
@@ -611,10 +727,6 @@ export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: Netwo
   };
 }
 
-/** True when the two policies enforce the same thing (skip a redundant apply). */
-export function samePolicy(a: NetworkPolicy | null, b: NetworkPolicy | null): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
 
 /**
  * The network policy stored on a sandbox row, in canonical form.
@@ -717,7 +829,7 @@ function healStoredRules(p: NetworkPolicy): NetworkPolicy {
 //     per-host caps can be — and are — enforced.
 
 /** One host's request transforms. Same shape as `NetworkPolicy['rules'][n]`. */
-export type TransformRule = { host: string; headers: Record<string, string> };
+type TransformRule = { host: string; headers: Record<string, string>; substitute?: string[] };
 
 /**
  * A merged policy the HOST would reject. Thrown rather than clamped: silently
@@ -725,7 +837,7 @@ export type TransformRule = { host: string; headers: Record<string, string> };
  * oversized policy makes egresspolicy.Parse fail wholesale, which takes the
  * sandbox's whole nft chain — and every later start — with it.
  */
-export type PolicyCap = 'headers_per_host' | 'rule_hosts' | 'domains';
+type PolicyCap = 'headers_per_host' | 'rule_hosts' | 'domains';
 
 export class PolicyCapError extends Error {
   cap: PolicyCap;
@@ -806,6 +918,17 @@ export function withDerivedRules(
     // match, so a duplicate host entry is a rule that is silently never applied.
     if (!rule) { rule = { host: d.host, headers: {} }; rules.push(rule); }
     for (const [name, value] of Object.entries(d.headers)) rule.headers[name] = value;
+    if (d.substitute?.length) {
+      // A substitution grant WINS over a tenant header of the same name, the
+      // same way a derived header does: the proxy Sets a rule header over the
+      // guest's, so a tenant value there would overwrite every placeholder the
+      // guest wrote, and the host refuses to arm a binding in that state.
+      const granted = new Set(d.substitute.map((n) => n.toLowerCase()));
+      for (const name of Object.keys(rule.headers)) {
+        if (granted.has(name.toLowerCase()) && !isPlaceholder(rule.headers[name])) delete rule.headers[name];
+      }
+      rule.substitute = [...new Set([...(rule.substitute ?? []), ...granted])].sort();
+    }
   }
   if (rules.length > MAX_RULE_HOSTS) {
     throw new PolicyCapError('rule_hosts', MAX_RULE_HOSTS,
@@ -816,6 +939,14 @@ export function withDerivedRules(
     if (n > MAX_HEADERS_PER_HOST) {
       throw new PolicyCapError('headers_per_host', MAX_HEADERS_PER_HOST,
         `the merged egress policy would set ${n} headers on ${r.host}, and a host enforces at most ${MAX_HEADERS_PER_HOST} per host`,
+        r.host);
+    }
+    // The host caps `substitute` at the same per-host number (egresspolicy
+    // parseSubstitute) and refuses the WHOLE policy past it.
+    const ns = r.substitute?.length ?? 0;
+    if (ns > MAX_HEADERS_PER_HOST) {
+      throw new PolicyCapError('headers_per_host', MAX_HEADERS_PER_HOST,
+        `the merged egress policy would grant placeholder substitution in ${ns} headers on ${r.host}, and a host enforces at most ${MAX_HEADERS_PER_HOST} per host`,
         r.host);
     }
   }
@@ -869,8 +1000,11 @@ export function withDerivedRules(
 /** The two row shapes the derivation reads. Exactly the columns it needs.
  *  `headerName` is optional so the many literals in the tests (and any caller
  *  that predates the column) keep meaning "no explicit claim". */
-export type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
-export type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null };
+type BindingRuleRow = { id: string; secretId: string; placeholder: string; headerName?: string | null };
+type SecretRuleRow = { id: string; allow: string[] | null; headers: string[] | null; mode?: string | null };
+
+/** Placeholder mode — the guest writes the placeholder, the proxy swaps it. */
+const isPlaceholderMode = (s: SecretRuleRow | undefined): boolean => s?.mode === 'placeholder';
 
 /**
  * Which header this binding lands in on `host`, or null when it has nowhere to
@@ -893,9 +1027,15 @@ export function freeHeaderFor(
   derived: readonly TransformRule[], host: string, headers: readonly string[],
   claim?: string | null,
 ): string | null {
-  const taken = derived.find((r) => r.host === host.toLowerCase())?.headers ?? {};
-  if (claim) return headers.includes(claim) && taken[claim] === undefined ? claim : null;
-  return headers.find((h) => taken[h] === undefined) ?? null;
+  const rule = derived.find((r) => r.host === host.toLowerCase());
+  const taken = rule?.headers ?? {};
+  // A header a placeholder-mode binding may be swapped into on this host is
+  // TAKEN for a header-mode binding: Setting it would overwrite the guest's
+  // placeholder on every request.
+  const granted = new Set(rule?.substitute ?? []);
+  const free = (h: string) => taken[h] === undefined && !granted.has(h);
+  if (claim) return headers.includes(claim) && free(claim) ? claim : null;
+  return headers.find(free) ?? null;
 }
 
 /**
@@ -931,9 +1071,26 @@ export function deriveRules(
   // differ.
   const ordered = [...bindings].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byHost = new Map<string, Record<string, string>>();
+  // ── placeholder mode first ───────────────────────────────────────────────
+  // A placeholder-mode binding claims no header; it GRANTS substitution in
+  // every header its secret names, on every host it allows. Granted before the
+  // header-mode pass so that pass sees the grants as taken (freeHeaderFor):
+  // the result is the same whatever order the rows were created in, and bind
+  // refuses a header-mode binding that would have needed one of them.
+  const substByHost = new Map<string, Set<string>>();
   for (const b of ordered) {
     const s = byId.get(b.secretId);
-    if (!s) continue;
+    if (!s || !isPlaceholderMode(s)) continue;
+    for (const rawHost of s.allow ?? []) {
+      const host = rawHost.toLowerCase();
+      let set = substByHost.get(host);
+      if (!set) { set = new Set(); substByHost.set(host, set); }
+      for (const h of s.headers ?? []) set.add(h.toLowerCase());
+    }
+  }
+  for (const b of ordered) {
+    const s = byId.get(b.secretId);
+    if (!s || isPlaceholderMode(s)) continue;
     for (const rawHost of s.allow ?? []) {
       const host = rawHost.toLowerCase();
       let headers = byHost.get(host);
@@ -943,17 +1100,23 @@ export function deriveRules(
       // check uses, so the refusal and the derive can never disagree about which
       // header a binding would land in.
       const free = freeHeaderFor(
-        [{ host, headers }], host, s.headers ?? [], b.headerName ?? null,
+        [{ host, headers, substitute: [...(substByHost.get(host) ?? [])] }], host, s.headers ?? [], b.headerName ?? null,
       );
       if (free === null) continue;
       headers[free] = b.placeholder;
     }
   }
-  return [...byHost.entries()]
+  const hosts = new Set([...byHost.keys(), ...substByHost.keys()]);
+  return [...hosts]
+    .map((host) => {
+      const headers = byHost.get(host) ?? {};
+      const substitute = [...(substByHost.get(host) ?? [])].sort();
+      return { host, headers, ...(substitute.length ? { substitute } : {}) };
+    })
     // A host every one of whose claimants was unplaceable leaves an empty map;
-    // the host-agent drops a rule with no headers, so do not emit one.
-    .filter(([, headers]) => Object.keys(headers).length > 0)
-    .map(([host, headers]) => ({ host, headers }))
+    // the host-agent drops a rule with neither headers nor a grant, so do not
+    // emit one.
+    .filter((r) => Object.keys(r.headers).length > 0 || (r.substitute?.length ?? 0) > 0)
     .sort((a, b) => (a.host < b.host ? -1 : a.host > b.host ? 1 : 0));
 }
 
@@ -982,7 +1145,7 @@ async function bindingRows(dbOrTx: any, sandboxIds: readonly string[]): Promise<
   if (bindings.length === 0) return { bindings, secrets: [] };
   const secretIds = [...new Set(bindings.map((b) => b.secretId))];
   const secrets: SecretRuleRow[] = await dbOrTx
-    .select({ id: orgSecrets.id, allow: orgSecrets.allow, headers: orgSecrets.headers })
+    .select({ id: orgSecrets.id, allow: orgSecrets.allow, headers: orgSecrets.headers, mode: orgSecrets.mode })
     .from(orgSecrets)
     .where(and(inArray(orgSecrets.id, secretIds), isNull(orgSecrets.deletedAt)));
   return { bindings, secrets };
@@ -1067,7 +1230,16 @@ export function unplacedBindings(d: DerivedForSandbox): Array<{ bindingId: strin
     if (!s) continue;                                    // deleted: the lease drops it too
     for (const rawHost of s.allow ?? []) {
       const host = rawHost.toLowerCase();
-      const headers = d.rules.find((r) => r.host === host)?.headers ?? {};
+      const rule = d.rules.find((r) => r.host === host);
+      const headers = rule?.headers ?? {};
+      if (isPlaceholderMode(s)) {
+        // The host's arming condition for this mode (placeholderBindingSupported):
+        // every named header granted, none of them Set by the rule.
+        const granted = new Set(rule?.substitute ?? []);
+        const names = (s.headers ?? []).map((h) => h.toLowerCase());
+        if (!names.every((h) => granted.has(h) && headers[h] === undefined)) out.push({ bindingId: b.id, host });
+        continue;
+      }
       if (!(s.headers ?? []).some((h) => headers[h] === b.placeholder)) {
         out.push({ bindingId: b.id, host });
       }
@@ -1260,4 +1432,71 @@ export function inheritedNetworkMetadata(
   // later attach/detach cycle.
   const { source: _source, ...network } = p as NetworkPolicy & { source?: string };
   return { network };
+}
+
+// ── Blocked connections (GET /v1/sandboxes/:id/network/blocked) ─────────────
+//
+// The host keeps, per sandbox and in memory, the egress its policy denied:
+// proxy refusals by SNI / Host name, firewall drops by destination address,
+// port and protocol (at most 10/s per deny rule, burst 20), and DNS refusals
+// by name. The buffer is cleared when the sandbox's TAP is (re)created and
+// lives in host-agent memory. Aggregated per
+// (destination, port, protocol) with a count and first/last seen, at most
+// BLOCKED_CAPACITY entries (the least recently seen is evicted). The host never
+// sends a URL path, a header, a body or a query string; this projection still
+// cuts every destination at the first character a hostname or address cannot
+// hold, so nothing that slipped through could reach a caller.
+
+/** Entries the host keeps per sandbox (egressblocked.go blockedCapacity). */
+export const BLOCKED_CAPACITY = 200;
+const BLOCKED_PROTOCOLS = new Set(['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other']);
+const BLOCKED_VIA = new Set(['proxy', 'firewall', 'dns']);
+
+export interface BlockedConnection {
+  destination: string;
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+const iso = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+
+/** A hostname or an IPv4/IPv6 literal, lowercased, cut at the first character
+ *  neither can contain, at most 253 characters. Empty when nothing is left. */
+export function blockedDestination(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  const m = /^[a-z0-9._:*-]*/.exec(v.trim().toLowerCase());
+  return (m?.[0] ?? '').slice(0, 253);
+}
+
+/** The host's `sandbox.egress_blocked` result, validated and clamped: unknown
+ *  enum values and unparseable rows are dropped, newest first, capped. */
+export function blockedView(raw: unknown): { capacity: number; evicted: number; firewall_recording: boolean; entries: BlockedConnection[] } {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const out: BlockedConnection[] = [];
+  for (const e of Array.isArray(r.entries) ? r.entries : []) {
+    if (!e || typeof e !== 'object') continue;
+    const x = e as Record<string, unknown>;
+    const destination = blockedDestination(x.destination);
+    const protocol = String(x.protocol);
+    const via = String(x.via);
+    const first = iso(x.first_seen), last = iso(x.last_seen);
+    if (!destination || !BLOCKED_PROTOCOLS.has(protocol) || !BLOCKED_VIA.has(via) || !first || !last) continue;
+    const port = Number.isInteger(x.port) && (x.port as number) >= 0 && (x.port as number) <= 65535 ? x.port as number : 0;
+    const count = Number.isInteger(x.count) && (x.count as number) >= 1 ? x.count as number : 1;
+    out.push({ destination, port, protocol: protocol as BlockedConnection['protocol'], via: via as BlockedConnection['via'], count, first_seen: first, last_seen: last });
+  }
+  out.sort((a, b) => (a.last_seen < b.last_seen ? 1 : a.last_seen > b.last_seen ? -1 : 0));
+  const evicted = Number.isInteger(r.evicted) && (r.evicted as number) >= 0 ? r.evicted as number : 0;
+  // false: the host could not open its firewall log (NFLOG), so drops by
+  // address are still enforced but not recorded. Proxy and DNS refusals are.
+  const firewall_recording = r.firewall !== false;
+  return { capacity: BLOCKED_CAPACITY, evicted, firewall_recording, entries: out.slice(0, BLOCKED_CAPACITY) };
 }

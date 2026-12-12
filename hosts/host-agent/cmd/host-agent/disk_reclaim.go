@@ -390,6 +390,10 @@ func reclaimUnderDiskPressure() {
 		evictCachesUnderPressure()
 	}
 
+	// On a loop-backed data root none of the above reaches the disk under the
+	// image until it is trimmed (datadisk_trim.go).
+	kickDataRootTrim("disk-reclaim")
+
 	if after, ok := dataDiskUsedPct(); ok {
 		log.Printf("[disk-reclaim] aggressive reclaim done: freed %d deprecated template rootfs; disk now at %d%%", freedTpls, after)
 	}

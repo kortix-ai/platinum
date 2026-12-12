@@ -56,8 +56,13 @@ import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment, suspendAutoTopup } from './credits';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { afterCashMoved } from './referralHook';
 import { billingAudit, getOrderBySession, markOrderState, markRefundRequestState, type BillingOrder } from './billingOrders';
 import { requestPoolMax } from './db/poolSize';
+import { captureMessage } from './observability';
+
+/** Stripe's ~72h redelivery ladder plus a day: past this a grant cannot arrive by itself. */
+const GRANT_PENDING_MAX_MS = 96 * 3600_000;
 
 /**
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
@@ -79,7 +84,7 @@ import { requestPoolMax } from './db/poolSize';
  * that had already gone back to the card. The audit row said status=error and
  * nothing acted on it.
  */
-export class GrantNotYetAppliedError extends Error {
+class GrantNotYetAppliedError extends Error {
   readonly refundId: string;
   constructor(refundId: string, paymentIntentId: string | null, orderState: string) {
     super(`refund ${refundId} arrived before its grant (pi=${paymentIntentId ?? '-'}, order state=${orderState}) `
@@ -91,7 +96,7 @@ export class GrantNotYetAppliedError extends Error {
 
 /** A reinstatement arrived before the withdrawal it reverses. Retryable: Stripe
  *  redelivers, and by then the withdrawal has landed and can be replayed. */
-export class WithdrawalNotYetAppliedError extends Error {
+class WithdrawalNotYetAppliedError extends Error {
   constructor(disputeId: string) {
     super(`dispute ${disputeId} reinstated before its withdrawal was applied — returning 5xx so Stripe redelivers`);
     this.name = 'GrantNotYetAppliedError';   // same retry class as a refund that overtook its grant
@@ -109,7 +114,7 @@ export class UnresolvedChargeError extends Error {
   }
 }
 
-export interface Resolution {
+interface Resolution {
   orgId: string;
   orderId: string | null;
   /** The frozen quote, when one was found. Carries the charge↔credit exchange rate. */
@@ -411,7 +416,7 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
       await markRefundRequestState(refundId, 'failed', {
         code: typeof refund.status === 'string' ? refund.status : null,
         message: typeof refund.failure_reason === 'string' ? refund.failure_reason : null,
-      });
+      }, refund.metadata?.platinum_request_id);
       // The money never reached the customer, so a clawback taken while the
       // refund read 'succeeded' has to be given back.
       await reverseFailedRefundClawback(refundId, refund, event);
@@ -513,6 +518,9 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
         },
         status: 'error',
       });
+      // A HELD order (paid, never credited) refunded by an operator is resolved:
+      // the customer has their money back, so it stops reading as owed.
+      if (res.order?.state === 'held' && res.orderId) await markOrderState(res.orderId, 'refunded');
       return null;
     }
     if (clawback !== amountMicros) {
@@ -578,13 +586,14 @@ async function handleRefundLocked(event: any, refundId: string): Promise<void> {
   // issued from the admin panel, close its request row out — this is the ONLY
   // path that runs for a refund created 'pending' on a slow rail and settled by
   // Stripe hours later, so without it that row reads 'pending' forever.
-  await markRefundRequestState(refundId, 'succeeded');
+  await markRefundRequestState(refundId, 'succeeded', undefined, refund.metadata?.platinum_request_id);
 
   console.log(
     `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // net cash dropped — reclaim the tier if it no longer qualifies
+  afterCashMoved(res.orgId);         // reverse the referrer's commission on it, in proportion (referrals.ts)
 }
 
 /**
@@ -842,6 +851,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
   void maybeEvaluateOrg(res.orgId);   // chargeback pulled cash — reclaim the tier if warranted
+  afterCashMoved(res.orgId);
 }
 
 /**
@@ -970,6 +980,7 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
   void maybeEvaluateOrg(orgId);   // cash restored — re-qualify the tier if warranted
+  afterCashMoved(orgId);
 }
 
 /** `charge.dispute.closed` — audit only. The money already moved via the
@@ -1094,6 +1105,7 @@ async function reverseFailedRefundClawback(refundId: string, refund: any, event:
   });
   console.log(`[refunds] ${refundId} ${refund.status}: returned ${-num(claw.amount_micros)}µ$ to ${claw.org_id} applied=${adj.applied}`);
   void maybeEvaluateOrg(claw.org_id);
+  afterCashMoved(claw.org_id);
 }
 
 /**
@@ -1103,7 +1115,24 @@ async function reverseFailedRefundClawback(refundId: string, refund: any, event:
  * an auto top-up whose charge exists but whose credit has not been applied.
  */
 async function grantPending(res: Resolution): Promise<string | null> {
-  if (res.order && (res.order.state === 'quoted' || res.order.state === 'paid')) return `order ${res.order.state}`;
+  if (res.order && (res.order.state === 'quoted' || res.order.state === 'paid')) {
+    // BOUNDED. A grant arrives by Stripe redelivering the checkout event, and
+    // Stripe stops after ~72h. An order still quoted/paid past that will never be
+    // granted by itself, so waiting on it only turned this refund or dispute into
+    // a retry loop that Stripe eventually dropped with no clawback recorded. Past
+    // the bound it is not pending: the clawback proceeds against what was
+    // actually granted, and an operator is paged about the order.
+    const since = res.order.updatedAt ? new Date(res.order.updatedAt).getTime() : Date.now();
+    if (Date.now() - since > GRANT_PENDING_MAX_MS) {
+      try {
+        captureMessage('[billing] an order stayed ungranted past the Stripe retry horizon', 'error', {
+          alertKey: 'billing.order_grant_never_landed', orgId: res.order.orgId, orderId: res.order.id, state: res.order.state,
+        });
+      } catch { /* alerting must not fail the clawback */ }
+      return null;
+    }
+    return `order ${res.order.state}`;
+  }
   if (!res.paymentIntentId) return null;
   const rows = await db.execute(sql`
     SELECT state FROM topup_attempts

@@ -9,7 +9,6 @@ import { resolve } from 'node:path';
 import { NextRequest } from 'next/server';
 import { credentials, ptxpAccess, PTXP_PATHS } from '../lib/ptxp-access';
 import { MISSING_PATH, ptxpGate } from '../lib/ptxp-gate';
-import { config } from '../proxy';
 
 const here = import.meta.dirname;
 const read = (p: string) => readFileSync(resolve(here, p), 'utf8');
@@ -36,8 +35,6 @@ test('every PTXP path, and only those, is gated by the proxy', () => {
     assert.ok(PTXP_PATHS.test(p), p);
   }
   for (const p of ['/', '/ptxpx', '/docs', '/dashboard', '/docs/ptxp-like', '/pricing']) assert.ok(!PTXP_PATHS.test(p), p);
-  const m = config.matcher as string[];
-  for (const p of ['/ptxp', '/ptxp/:path*', '/experience', '/experience/:path*']) assert.ok(m.includes(p), p);
 });
 
 test('anonymous: 404 as an unknown path, and the control plane is never asked', async () => {
@@ -121,8 +118,8 @@ test('nothing public links to PTXP: sitemap, landing, nav, redirects', () => {
     '../app/robots.txt/route.ts', '../app/llms.txt/route.ts', '../app/llms-full.txt/route.ts', '../lib/agent-discovery.ts']) {
     assert.ok(!/\/ptxp|\bPTXP\b|\/experience\b/.test(read(f)), `${f} mentions PTXP`);
   }
-  // The dashboard's link exists only for an org with PTXP.
-  assert.match(read('../app/dashboard/page.tsx'), /me\?\.features\?\.ptxpEnabled && h\('a', \{\s*href: '\/ptxp\/app'/);
+  // The dashboard's rail has no PTXP row either (owner call 12-07): PTXP is reached at /ptxp/app.
+  assert.ok(!/label: 'PTXP'/.test(read('../app/dashboard/page.tsx')), 'the dashboard rail links to PTXP');
   // And the PTXP-only API operation stays out of the public reference.
   assert.match(read('../lib/openapi.ts'), /'\/v1\/sandboxes\/\{id\}\/layout'/);
 });

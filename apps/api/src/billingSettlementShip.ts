@@ -40,8 +40,8 @@ import { dbGlobal, onGlobalDbRecovered } from './db/global';
 import { useCredits } from './credits';
 import { cfgNumber, K } from './config';
 
-export type SettlementTarget = 'org' | 'user' | 'debit';
-export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage';
+type SettlementTarget = 'org' | 'user' | 'debit';
+export type SettlementKind = 'flush' | 'sampler' | 'requests' | 'volume' | 'inference' | 'egress' | 'residential_proxy' | 'build' | 'snapshot' | 'worker_storage' | 'captcha';
 
 export type SettlementRow = {
   key: string;
@@ -59,24 +59,30 @@ export type SettlementRow = {
   metadata?: Record<string, unknown> | null;
 };
 
-/** Insert the rows a writer owes, inside the writer's own regional transaction. Duplicate keys are ignored. */
-export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
-  // Sent together, not one after another: the inserts are independent (one key each, ON CONFLICT
-  // DO NOTHING) and share the writer's transaction, which pipelines them into one round trip. A
-  // failure still aborts that transaction as before. A delete's finalize writes three (org, user,
-  // debit): two round trips fewer on every stop and delete (cp-roundtrips delete).
+/** Build the writer's final batch without starting any SQL. Keys include conflicts. */
+export function settlementBatch(rows: SettlementRow[]): { queries: SQL[]; keys: string[] } {
   const due = rows.map((r) => ({ r, micros: Math.round(r.micros) })).filter(({ micros }) => micros > 0);
-  await Promise.all(due.map(({ r, micros }) => tx.execute(sql`
+  const queries = due.map(({ r, micros }) => sql`
       INSERT INTO billing_settlement_outbox
         (key, kind, target, org_id, user_id, sandbox_id, period_start, micros, settles, bump_debited, metadata)
       VALUES (${r.key}, ${r.kind}, ${r.target}, ${r.orgId}, ${r.userId ?? null}, ${r.sandboxId ?? null},
               ${r.periodStart}::timestamptz, ${micros}, ${r.settles ?? 1}, ${r.bumpDebited ?? false},
               ${r.metadata ? JSON.stringify(r.metadata) : null}::jsonb)
-      ON CONFLICT (key) DO NOTHING`)));
-  return due.map(({ r }) => r.key);
+      ON CONFLICT (key) DO NOTHING`);
+  return { queries, keys: due.map(({ r }) => r.key) };
 }
 
-export type ShipOutcome =
+/** Insert the rows a writer owes, inside its regional transaction. Duplicate keys are ignored. */
+export async function recordSettlementRows(tx: { execute: (q: any) => Promise<any> }, rows: SettlementRow[]): Promise<string[]> {
+  const batch = settlementBatch(rows);
+  // The independent inserts share a flight. Drain all before an owning caller
+  // can roll back a SAVEPOINT, retaining the first statement's own error.
+  const results = await Promise.allSettled(batch.queries.map((q) => tx.execute(q)));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+  return batch.keys;
+}
+
+type ShipOutcome =
   | { status: 'shipped'; applied: boolean; debitedMicros: number }
   | { status: 'already' }
   | { status: 'missing' }
@@ -101,7 +107,7 @@ type OutboxRow = {
 // After QUARANTINE_AFTER failures (about five hours of them) the row is
 // quarantined: logged loudly once and retried only every six hours. It is
 // never deleted — it is money owed. The recovery pass still takes it, last.
-export const QUARANTINE_AFTER = 10;
+const QUARANTINE_AFTER = 10;
 const retryAt = (attempts: SQL) => sql`now() + CASE WHEN ${attempts} >= ${QUARANTINE_AFTER} THEN interval '6 hours'
   ELSE LEAST(interval '1 hour', interval '5 seconds' * power(4, ${attempts} - 1)) END`;
 
@@ -209,7 +215,8 @@ export async function shipSettlement(key: string): Promise<ShipOutcome> {
           : row.kind === 'residential_proxy' ? 'Residential proxy'
           : row.kind === 'build' ? 'Template build'
           : row.kind === 'snapshot' ? 'Snapshot storage'
-          : row.kind === 'worker_storage' ? 'Worker storage' : 'sandbox usage',
+          : row.kind === 'worker_storage' ? 'Worker storage'
+          : row.kind === 'captcha' ? 'Browser CAPTCHA solves' : 'sandbox usage',
         metadata: row.metadata ?? undefined,
         tx: g,
       });

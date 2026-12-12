@@ -126,7 +126,7 @@ mock.module('./s3', () => ({
     },
   }),
 }));
-const { runCasChunkGc, __setBatchDeleteImpl, trashPurgeable, TRASH_PURGE_MIN_AGE_DAYS } = await import('./casGC');
+const { runCasChunkGc, __setBatchDeleteImpl, trashPurgeable, TRASH_PURGE_MIN_AGE_DAYS, clampTrashMinAgeDays, TRASH_PURGE_MIN_AGE_FLOOR_DAYS } = await import('./casGC');
 
 let deleted: string[] = [];
 beforeEach(() => {
@@ -223,4 +223,24 @@ test('SEVERAL MANIFESTS PUBLISHED MID-PURGE: concurrent workers never see a half
     overlap.manifestRequested.release();
     purgeOverlap = null;
   }
+});
+
+test('the age floor is configurable: a shorter floor purges younger trash, and a live chunk is kept at any floor', () => {
+  const t = Date.now();
+  const fourDays = t - 4 * DAY;
+  // At the default, 4 days old is kept.
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: fourDays }, () => false, t)).toBe(false);
+  // At 3 days it may go, and at 3 days a 2-day-old object still stays.
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: fourDays }, () => false, t, 3)).toBe(true);
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: t - 2 * DAY }, () => false, t, 3)).toBe(false);
+  // What the live set names is never purged, however short the floor.
+  expect(trashPurgeable({ sha: 'x', lastModifiedMs: fourDays }, () => true, t, 3)).toBe(false);
+});
+
+test('the floor cannot be configured below its minimum, and an unreadable value keeps the default', () => {
+  expect(clampTrashMinAgeDays(1)).toBe(TRASH_PURGE_MIN_AGE_FLOOR_DAYS);
+  expect(clampTrashMinAgeDays(0)).toBe(TRASH_PURGE_MIN_AGE_FLOOR_DAYS);
+  expect(clampTrashMinAgeDays(3)).toBe(3);
+  expect(clampTrashMinAgeDays(99)).toBe(30);
+  expect(clampTrashMinAgeDays(NaN)).toBe(TRASH_PURGE_MIN_AGE_DAYS);
 });

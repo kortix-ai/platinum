@@ -22,6 +22,14 @@ const STABLE_RESOURCE_ID = /^[A-Za-z0-9_-]+$/;
 const PORCELAIN_RESOURCE_ARGS = ['id', 'snapshot', 'delivery', 'sandbox'] as const;
 
 /** Validate an opaque API resource id before it is interpolated into a route. */
+/** Whether a `--no-<name>` flag was given. citty reads `--no-x` as `x: false`
+ *  and never sets `'no-x'`, so a flag read only as `args['no-x']` was silently
+ *  ignored: `pt sandbox network <id> --no-internet` sent an empty policy and
+ *  left the sandbox open (prod, 2026-11-16). */
+export function noFlag(args: Record<string, unknown>, name: string): boolean {
+  return args[`no-${name}`] === true || args[name] === false;
+}
+
 export function resourceIdSegment(value: unknown, label = 'resource id'): string {
   const id = String(value ?? '');
   if (id.length < 1 || id.length > 128 || !STABLE_RESOURCE_ID.test(id)) {
@@ -136,6 +144,16 @@ export async function promptHidden(question: string): Promise<string> {
 export async function confirm(question: string, def = false): Promise<boolean> {
   const a = (await ask(`${question} ${def ? '[Y/n]' : '[y/N]'} `)).toLowerCase();
   return a === '' ? def : a === 'y' || a === 'yes';
+}
+
+/** A `--ttl` value in seconds: a bare number of seconds, or a number with an
+ *  s/m/h/d unit (`90s`, `30m`, `1h`, `1d`). The API takes 60..86400. */
+export function parseTtl(raw: unknown, flag = '--ttl'): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$/i.exec(String(raw ?? ''));
+  if (!m) throw new CliError(`${flag} must be seconds or a duration like 90s, 30m, 1h, 1d`);
+  const secs = Math.round(Number(m[1]) * ({ '': 1, s: 1, m: 60, h: 3600, d: 86_400 } as Record<string, number>)[m[2].toLowerCase()]);
+  if (secs < 60 || secs > 86_400) throw new CliError(`${flag} must be between 1m and 24h (60-86400 seconds)`);
+  return secs;
 }
 
 // non-error status line to stderr, silenced by --quiet

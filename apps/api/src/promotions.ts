@@ -29,6 +29,9 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { applyCreditAdjustment, mailboxHash } from './credits';
 import { ledgerDedupReady } from './billingGuard';
+import { isDisposableEmail, velocityAllows } from './promoAbuse';
+import { cfgNumber, K } from './config';
+import { captureMessage } from './observability';
 
 // Ambiguous glyphs removed: no O/0, I/1. 30 symbols, 4x4 body = ~20 bits/group,
 // 3 groups = ~60 bits of entropy, far beyond guessing a live code.
@@ -70,7 +73,7 @@ export function generateCode(): string {
   return 'PT-' + groups.join('-');
 }
 
-export type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
+type PromoStatus = 'scheduled' | 'active' | 'exhausted' | 'expired' | 'disabled';
 
 /** Computed lifecycle status. Order matters: disabled and expired outrank active. */
 export function promoStatus(p: {
@@ -102,18 +105,20 @@ export class BillingNotReadyError extends Error {
 // (email_unverified, sign_in_required) or about a PUBLIC code, whose existence
 // is printed (already_claimed, ended). A private code still answers every
 // code-side failure with PromotionUnavailableError.
-export type PromotionRefusal = 'email_unverified' | 'sign_in_required' | 'already_claimed' | 'ended';
+type PromotionRefusal = 'email_unverified' | 'email_not_eligible' | 'sign_in_required' | 'already_claimed' | 'ended' | 'busy';
 const REFUSAL_TEXT: Record<PromotionRefusal, string> = {
   email_unverified: 'Verify your email address to claim this offer.',
+  email_not_eligible: 'Use a permanent email address to claim this offer; disposable addresses are not eligible.',
   sign_in_required: 'Sign in to claim this offer.',
   already_claimed: 'This offer has already been claimed by you, your organization or your email address.',
   ended: 'This offer has ended.',
+  busy: 'This offer is taking many claims right now. Try again in an hour.',
 };
 export class PromotionRefusedError extends Error {
   constructor(public readonly code: PromotionRefusal) { super(REFUSAL_TEXT[code]); }
 }
 
-export interface RedeemResult {
+interface RedeemResult {
   applied: boolean;
   balanceMicros: number;
   creditMicros: number;
@@ -149,8 +154,18 @@ export async function promoGuardsReady(): Promise<boolean> {
   } catch { guardsOk = false; }
   return guardsOk;
 }
-/** Test seam: forget the cached answer. */
-export function _resetPromoGuardsForTest(): void { guardsOk = false; guardsCheckedAt = 0; }
+
+// One alert per group per hour: the breaker refuses every claim past the limit,
+// and each refusal must not page.
+const breakerAlertedAt = new Map<string, number>();
+function alertBreaker(group: string, n: number, max: number): void {
+  const last = breakerAlertedAt.get(group) ?? 0;
+  if (Date.now() - last < 3_600_000) return;
+  breakerAlertedAt.set(group, Date.now());
+  const msg = `promotion velocity breaker: ${group} took ${n} claims in the last hour (limit ${max}); further claims refused 'busy'`;
+  console.warn(`[promotions] ${msg}`);
+  try { captureMessage(msg, 'warning', { alertKey: 'promo.velocity_breaker', group, claims: n, limit: max }); } catch { /* alerting must not fail a claim */ }
+}
 
 /** The redeemer's folded mailbox hash, or the refusal. Null for a system redemption. */
 async function redeemerMailbox(actorUserId: string | null): Promise<string | null> {
@@ -159,6 +174,8 @@ async function redeemerMailbox(actorUserId: string | null): Promise<string | nul
     SELECT email, email_verified FROM bauth_user WHERE id = ${actorUserId} LIMIT 1
   `) as any[];
   if (!u?.email || u.email_verified !== true) throw new PromotionRefusedError('email_unverified');
+  // A throwaway inbox is a new person for free (promoAbuse.ts).
+  if (isDisposableEmail(String(u.email))) throw new PromotionRefusedError('email_not_eligible');
   return mailboxHash(String(u.email));
 }
 
@@ -219,6 +236,23 @@ export async function redeemPromotion(args: {
     const creditMicros = Number(promo.credit_micros);
     const ttlS = promo.credit_ttl_seconds == null ? null : Number(promo.credit_ttl_seconds);
     const claimGroup = promo.claim_group ?? null;
+
+    // Velocity breaker (promoAbuse.ts): a person redeems, never a script. Counted
+    // under the promotion's row lock, so concurrent claims see each other. A
+    // grouped campaign counts the whole group (each code's row is its own lock,
+    // so two codes racing can each pass once at the edge: off by one, not by many).
+    const maxPerHour = cfgNumber(K.PROMO_MAX_CLAIMS_PER_HOUR);
+    if (maxPerHour > 0) {
+      const [v] = await tx.execute(claimGroup
+        ? sql`SELECT count(*)::int AS n FROM billing_promotion_redemptions
+               WHERE claim_group = ${claimGroup} AND redeemed_at > now() - interval '1 hour'`
+        : sql`SELECT count(*)::int AS n FROM billing_promotion_redemptions
+               WHERE promotion_id = ${promo.id} AND redeemed_at > now() - interval '1 hour'`) as any[];
+      if (!velocityAllows(Number(v?.n ?? 0), maxPerHour)) {
+        alertBreaker(claimGroup ?? promo.code_normalized, Number(v?.n ?? 0), maxPerHour);
+        throw isPublic ? new PromotionRefusedError('busy') : new PromotionUnavailableError();
+      }
+    }
     const idempotencyKey = `promo:${promo.id}:org:${args.orgId}`;
 
     // Claim the slot. Any of the uniques (promotion × org | user | mailbox, and
@@ -316,6 +350,65 @@ export async function publicPromotionPreview(raw: string): Promise<null | {
     starts_at: new Date(p.starts_at).toISOString(),
     ends_at: new Date(p.ends_at).toISOString(),
     status: s === 'active' ? 'active' : s === 'scheduled' ? 'scheduled' : 'ended',
+  };
+}
+
+interface ClaimStatus {
+  /** This person may not claim the offer again: redeemPromotion would answer already_claimed. */
+  claimed: boolean;
+  /** The claim that blocks it is on the asking org (else another org, user or account on the same inbox). */
+  on_this_org: boolean;
+  /** When that claim's credit expires; null = never, or not claimed. */
+  expires_at: string | null;
+  /** The expiry sweep already took that credit back. */
+  expired: boolean;
+}
+
+/**
+ * Has this person already claimed this PUBLIC offer? The claim page asks before
+ * it draws the Claim button, so a second visit says "Already claimed." instead
+ * of offering a button that can only answer 409.
+ *
+ * The same rule as the uniques redeemPromotion trips on: a redemption of this
+ * promotion, or of any promotion in its claim group, by this org, this user or
+ * this folded mailbox. Expired credit still counts (the uniques ignore expiry).
+ * Null for a code that is not public: the route answers the preview's 404, so a
+ * private code stays unfindable. Read on the GLOBAL database, where redeem
+ * writes, so a claim made a moment ago is never missed on a lagging replica.
+ */
+export async function promotionClaimStatus(args: {
+  code: string; orgId: string; userId: string | null;
+}): Promise<ClaimStatus | null> {
+  const codeNorm = normalizeCode(args.code);
+  if (!PUBLIC_CODE_RE.test(codeNorm)) return null;
+  const [p] = await dbGlobal.execute(sql`
+    SELECT id, claim_group FROM billing_promotions
+     WHERE code_normalized = ${codeNorm} AND is_public
+     LIMIT 1
+  `) as any[];
+  if (!p) return null;
+
+  let mailboxKey: string | null = null;
+  if (args.userId) {
+    const [u] = await db.execute(sql`SELECT email FROM bauth_user WHERE id = ${args.userId} LIMIT 1`) as any[];
+    if (u?.email) mailboxKey = mailboxHash(String(u.email));
+  }
+  // A NULL claim_group, user or mailbox matches nothing (= NULL is never true),
+  // exactly as NULLs bind nothing in the unique indexes.
+  const [r] = await dbGlobal.execute(sql`
+    SELECT r.org_id = ${args.orgId} AS on_this_org, r.expires_at, r.expired_at
+      FROM billing_promotion_redemptions r
+     WHERE (r.promotion_id = ${p.id} OR r.claim_group = ${p.claim_group ?? null})
+       AND (r.org_id = ${args.orgId} OR r.actor_user_id = ${args.userId} OR r.mailbox_key = ${mailboxKey})
+     ORDER BY (r.org_id = ${args.orgId}) DESC, r.redeemed_at DESC
+     LIMIT 1
+  `) as any[];
+  if (!r) return { claimed: false, on_this_org: false, expires_at: null, expired: false };
+  return {
+    claimed: true,
+    on_this_org: r.on_this_org === true,
+    expires_at: r.expires_at ? new Date(r.expires_at).toISOString() : null,
+    expired: r.expired_at != null,
   };
 }
 

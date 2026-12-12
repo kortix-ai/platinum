@@ -16,7 +16,11 @@ test('refs are attached at DISPATCH, not at enqueue', () => {
   // A stop's refs upload is asynchronous, so a command queued at stop time can
   // be older than the refs describing it. Dispatch reads the freshest state and
   // is the one place all four archive enqueue sites pass through.
-  expect(poll).toContain('attachArchiveRefs(await claimHostCommands(');
+  // The claim and the attach are two timed steps now ([poll-timing]): the refs still go on the
+  // rows the claim just returned, in the poll route, before they are answered.
+  // The claim answers within hosts.poll_claim_deadline_ms (hostCommandClaim.ts claimHostCommandsWithin).
+  expect(poll).toContain('const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs');
+  expect(poll).toContain('const refs = await attachArchiveRefs(claimed);');
 });
 
 test('the skip is gated on the SAME fleet gate as the reaper', () => {

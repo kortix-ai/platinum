@@ -8,6 +8,7 @@
 // lookup), a late index is recorded only as the bytes stored, a host's flush
 // report never drops the held index for other bytes, and a commit already in
 // that state heals: its row takes the stored index and its merges run again.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { dbTest, intPg, DB_READY } from '../test/integration';
@@ -246,8 +247,13 @@ dbTest('a late index report that lost the row to another is told so (index_settl
   const { eq } = await import('drizzle-orm');
   const orig = db.update.bind(db);
   let raced = false;
+  // Only this report's own update is intercepted. db is shared, and a commit a
+  // test before this one left running in the background can update
+  // volume_commits first: it took the fake, and this report wrote for real and
+  // answered 200. Scoped to the call by async context, not by arrival order.
+  const thisReport = new AsyncLocalStorage<true>();
   (db as any).update = (t: any) => {
-    if (t === volumeCommits && !raced) {
+    if (t === volumeCommits && !raced && thisReport.getStore()) {
       raced = true;
       return { set: () => ({ where: () => ({ returning: async () => {
         await orig(volumeCommits).set({ indexSha: sha(theirs) }).where(eq(volumeCommits.id, v.c));
@@ -257,7 +263,7 @@ dbTest('a late index report that lost the row to another is told so (index_settl
     return orig(t);
   };
   try {
-    const r = await hostCommitIndexed(hostId, v.c, { volumeId: v.id, indexSha: sha(mine), logicalBytes: 1, fileCount: 1 });
+    const r = await thisReport.run(true, () => hostCommitIndexed(hostId, v.c, { volumeId: v.id, indexSha: sha(mine), logicalBytes: 1, fileCount: 1 }));
     expect([r.status, (r.body as any).code]).toEqual([409, 'index_settled']);
   } finally {
     (db as any).update = orig;

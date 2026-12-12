@@ -159,6 +159,8 @@ struct Fake {
     link_ready: AtomicBool,
     /// The box is stopped (its idle timer): `peek` says so.
     asleep: AtomicBool,
+    /// The state `peek` reports while asleep (default stopped).
+    asleep_as: Mutex<Option<BoxState>>,
     peeks: AtomicU32,
     /// A hung guest: an exec never comes back.
     exec_hangs: AtomicBool,
@@ -199,7 +201,11 @@ impl Remote for Fake {
     async fn peek(&self, b: &DevBox) -> anyhow::Result<DevBox> {
         self.peeks.fetch_add(1, Ordering::SeqCst);
         let mut b = b.clone();
-        b.state = if self.asleep.load(Ordering::SeqCst) { BoxState::Stopped } else { BoxState::Running };
+        b.state = if self.asleep.load(Ordering::SeqCst) {
+            self.asleep_as.lock().unwrap().clone().unwrap_or(BoxState::Stopped)
+        } else {
+            BoxState::Running
+        };
         Ok(b)
     }
     fn remember(&self, _b: &DevBox) {
@@ -308,6 +314,7 @@ async fn rig(tty: bool) -> Rig {
         forgot: AtomicU32::new(0),
         link_ready: AtomicBool::new(false),
         asleep: AtomicBool::new(false),
+        asleep_as: Mutex::default(),
         peeks: AtomicU32::new(0),
         exec_hangs: AtomicBool::new(false),
     });
@@ -484,6 +491,40 @@ async fn a_window_never_wakes_a_box_that_went_to_sleep_until_a_key() {
     r.ctl(1, Ctl::Send(b"[exited]")).await;
     r.ctl(1, Ctl::Close(1000)).await;
     assert_eq!(done(h).await.unwrap(), 0);
+}
+
+/// A box being archived under the window (its root disk going to object
+/// storage) is falling asleep, like a stop: the window says so and waits for
+/// a key, never "reconnecting" into a wake that cannot run it yet.
+#[tokio::test]
+async fn a_box_archiving_under_the_window_is_asleep_not_reconnecting() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    let woken_before = r.fake.lookups.load(Ordering::SeqCst);
+    *r.fake.asleep_as.lock().unwrap() = Some(BoxState::Archiving);
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Cut).await;
+    r.until_out("went to sleep").await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(r.fake.lookups.load(Ordering::SeqCst), woken_before, "not woken without a key");
+    assert!(!h.is_finished(), "not given up as lost after reconnect_for");
+    h.abort();
+}
+
+/// A box lost under the window is reported at once, not after reconnect_for.
+#[tokio::test]
+async fn a_box_lost_under_the_window_ends_it_at_once() {
+    let mut r = rig(true).await;
+    let h = r.start(AttachOpts::default());
+    r.next().await;
+    r.until_out("drawn0").await;
+    *r.fake.asleep_as.lock().unwrap() = Some(BoxState::Lost);
+    r.fake.asleep.store(true, Ordering::SeqCst);
+    r.ctl(0, Ctl::Cut).await;
+    assert!(done(h).await.is_err(), "a lost box ends the window");
+    assert_eq!(r.st.conns.load(Ordering::SeqCst), 1, "no reconnect to a lost box");
 }
 
 #[tokio::test]

@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-stored-budget-alerts",
+  "pr": 3134,
+  "commit": "6caeaa81298ef4a7606a41a18f4c1ac1c178fd93",
+  "claim": "An org crossing 70% and then 90% of its stored-bytes budget now gets 2 emails, one per level, where it used to get 0 before refusals began at 100%.",
+  "metrics": [
+    {
+      "name": "budget alert mails for one org crossing 70% and then 90% of its stored-bytes budget",
+      "unit": "mails",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "before: git grep volMaxStoredGiB on the merge base finds no mail path; after: bun test apps/api/src/vol/storedBudgetAlerts.int.test.ts with an injected sender"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/storedBudgetAlerts.int.test.ts: an org crossing its budget levels is mailed once per level, and again after falling back",
+      "kind": "integration",
+      "command": "cd apps/api && bun test apps/api/src/vol/storedBudgetAlerts.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the level write removed from runStoredBudgetAlerts, the repeat pass mailed again instead of returning an empty list: 1 pass, 1 fail."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.stored_budget_alert_levels",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --check volume.deep.stored_budget_alert_levels",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the rig control plane on an older commit: FAIL, preview answered HTTP 404, run 20261109T050128-516b7a."
+    },
+    {
+      "id": "apps/api/src/email/templates/layout.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/email/templates/layout.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6caeaa81298ef4a7606a41a18f4c1ac1c178fd93",
+      "result": "pass",
+      "detail": "The check passed in 4.3 s against this code on a control plane sharing the rig's database, after a 1 MiB write through a rig host.",
+      "source": "giga run 20261109T052222-b44023 on the local rig"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "delivery of a real email through the provider",
+      "why": "tests inject the sender so no customer or test address receives mail; the render was checked by eye and by the layout test"
+    },
+    {
+      "what": "how many prod orgs are above 70% at first deploy",
+      "why": "each of those orgs receives one mail on the first pass, and the count is taken before the prod promotion"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the load lane runs the dynamic check on this head after the feature label is applied; the gate itself runs at release"
+    }
+  ],
+  "rollback": "Revert the PR. It has no migration; DELETE FROM region_state WHERE key LIKE 'vol.stored_alert.%' removes the recorded levels."
+}

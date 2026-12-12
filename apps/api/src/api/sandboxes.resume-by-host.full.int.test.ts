@@ -203,7 +203,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   // Boot and fixture roots are independent; both still belong to this hook's
-  // default watchdog, and teardown retains the whole graph if the hook times out.
+  // watchdog (20 s, below), and teardown retains the whole graph if the hook times out.
   const boot = bootFullServer();
   const fixtures = (async () => {
     // Register both host identities before submitting their atomic INSERT so
@@ -238,7 +238,10 @@ beforeAll(async () => {
   })();
   setupPromise = joinSetup([boot, fixtures]);
   await setupPromise;
-});
+  // 20 s, not the 5 s default: the boot is a child `bun test --coverage` importing the whole server, and on
+  // a loaded runner it outlived the default watchdog, which SIGTERMed it before readiness ("full server
+  // exited before readiness (SIGTERM)", main Dev deploy of 4c0fef434, 2026-11-09). Teardown is unchanged.
+}, 20_000);
 afterAll(async () => {
   if (!pg) return;
   tearingDown = true;

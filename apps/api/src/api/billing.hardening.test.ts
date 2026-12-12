@@ -35,9 +35,12 @@ const state: any = {
   ledgerRows: [] as any[],
   ledgerCalls: [] as any[],
   usageCalls: [] as any[],
+  usageEx: undefined as unknown,
+  otherEx: undefined as unknown,
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
+  recoverResult: null as any,
   detachCalls: [] as any[],
   defaultCalls: [] as any[],
   syncCalls: [] as any[],
@@ -137,7 +140,10 @@ mock.module('../credits', () => ({
 
 mock.module('../billing', () => ({
   getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  // The route reads usage through the rollup-backed reader now (billing.ts); it is the same usage read.
+  getOrgUsageFromRollup: async (o: string, since?: number, ex?: unknown) => { state.usageCalls.push(['usage', since]); state.usageEx = ex; return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
+  countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
   getUserSpendMicros: async () => 0,
 }));
@@ -147,7 +153,7 @@ mock.module('../spendLimits', () => ({
   refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
-  otherRegionsUsageMicros: async () => 0,
+  otherRegionsUsageMicros: async (o: string, since: number, ex?: unknown) => { state.otherEx = ex; return 0; },
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
@@ -196,7 +202,7 @@ mock.module('../paymentMethods', () => ({
 
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
-  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return state.recoverResult ?? { cleared: true, canceled: 0 }; },
   autoTopupStatus: async () => {
     if (state.statusThrows) throw new Error('topup_attempts unavailable');
     return { available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null };
@@ -252,9 +258,12 @@ beforeEach(() => {
   state.ledgerRows = [];
   state.ledgerCalls = [];
   state.usageCalls = [];
+  state.usageEx = undefined;
+  state.otherEx = undefined;
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
+  state.recoverResult = null;
   state.detachCalls = [];
   state.defaultCalls = [];
   state.syncCalls = [];
@@ -315,6 +324,15 @@ test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', as
   expect(() => new Date(since).toISOString()).not.toThrow();
 });
 
+// Prod 2026-12-09: the cross-region figure is an exact month-to-date aggregate
+// per period (seconds of IO for a heavy org), and it ran on the request pool
+// while every other read of this route ran on the route's own client.
+test('GET /usage reads the other regions\' share on the same client as the usage itself, not the request pool', async () => {
+  expect((await get('/usage')).status).toBe(200);
+  expect(state.usageEx).toBeDefined();
+  expect(state.otherEx).toBe(state.usageEx);
+});
+
 test('GET /usage?since_ms=abc → 200, no since filter applied', async () => {
   expect((await get('/usage?since_ms=abc')).status).toBe(200);
   expect(state.usageCalls[0]).toEqual(['usage', undefined]);
@@ -328,6 +346,45 @@ test('GET /usage?group=sandbox&limit=abc → 200', async () => {
 test('GET /usage?series=hour&since_ms=-5 → 200 (negative clamps to 0)', async () => {
   expect((await get('/usage?series=hour&since_ms=-5')).status).toBe(200);
   expect(state.usageCalls[0]).toEqual(['series', 0]);
+});
+
+// since_ms=1 read an org's whole usage history. Clamped silently: hourly series
+// to 93 days back, everything else to 400; 0 / absent keep the default window.
+const DAY = 86_400_000;
+const near = (got: number, want: number) => expect(Math.abs(got - want)).toBeLessThan(5_000);
+
+test('GET /usage?series=hour&since_ms=1 → since clamped to 93 days ago, still 200', async () => {
+  const r = await get('/usage?series=hour&since_ms=1');
+  expect(r.status).toBe(200);
+  const [kind, since] = state.usageCalls[0];
+  expect(kind).toBe('series');
+  near(since, Date.now() - 93 * DAY);
+});
+
+test('GET /usage?series=day / group=sandbox / plain with an ancient since_ms → clamped to 400 days ago', async () => {
+  for (const q of ['?series=day&since_ms=1', '?group=sandbox&since_ms=1000', '?since_ms=1']) {
+    state.usageCalls = [];
+    expect((await get(`/usage${q}`)).status).toBe(200);
+    near(state.usageCalls[0][1], Date.now() - 400 * DAY);
+  }
+});
+
+test('GET /usage within the window is untouched (the dashboard asks <= 30 days)', async () => {
+  const thirty = Date.now() - 30 * DAY;
+  expect((await get(`/usage?series=hour&since_ms=${thirty}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', thirty]);
+  state.usageCalls = [];
+  const year = Date.now() - 365 * DAY;
+  expect((await get(`/usage?series=day&since_ms=${year}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', year]);
+  state.usageCalls = [];
+  // 100 days is inside the 400-day window for the roll-up, outside the hourly one.
+  const hundred = Date.now() - 100 * DAY;
+  expect((await get(`/usage?since_ms=${hundred}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['usage', hundred]);
+  state.usageCalls = [];
+  expect((await get(`/usage?series=hour&since_ms=${hundred}`)).status).toBe(200);
+  near(state.usageCalls[0][1], Date.now() - 93 * DAY);
 });
 
 // ── checkout: the money gate ──────────────────────────────────────────────
@@ -965,6 +1022,23 @@ test('an explicit enable on a SUSPENDED account clears the breaker and frees the
   const r = await post('/auto-topup', { enabled: true });
   expect(r.status).toBe(200);
   expect(state.recoverCalls).toEqual(['org_a']);
+});
+
+test('a hold that lands after the route read the account is refused, not reported as re-armed', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'hold' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(409);
+  expect(((await r.json()) as any).code).toBe('auto_topup_on_hold');
+});
+
+test('a stuck charge Stripe would not cancel keeps the breaker tripped and says so', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'authentication required', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'stripe_unresolved' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(502);
 });
 
 test('disabling does NOT clear a suspension (only an explicit enable is the customer saying "fixed")', async () => {

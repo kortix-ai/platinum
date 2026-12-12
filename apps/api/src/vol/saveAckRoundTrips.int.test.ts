@@ -46,9 +46,10 @@ afterAll(async () => {
   if (!DB_READY) return pg.end();
   const { __setVolCopyImpl } = await import('./s3');
   __setVolCopyImpl(null);
-  await pg`DELETE FROM volume_chunks WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM volume_chunk_refs WHERE org_id = ${orgId}`;
   for (const v of vols) {
     await pg`DELETE FROM volume_pending_blocks WHERE volume_id = ${v}`;
+    await pg`DELETE FROM volume_pending_commits WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_meta WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${v}`;
@@ -155,8 +156,12 @@ dbTest('a small save: the chunk claim and the head update wait on 2 round trips 
   await save(v);
   const seeded = { sha: sha('seed'), raw: 1000 };
   const upload = newCommitId();
-  // A first call teaches the control plane the volume's org; then the chunk is recorded and the filter holds it.
+  // Measure a warmed filter. Its first pass snapshots the heap's page count;
+  // a store during that pass can legitimately land beyond that snapshot.
+  // Wait for the initial pass before recording the chunk so its live filter
+  // receives the store, independent of CI's database scheduling.
   expect((await hostClaimChunks(hostId, { volumeId: v.id, upload, chunks: [seeded], gone: [] })).status).toBe(200);
+  await chunkFilter.settled();
   expect((await hostChunksStored(hostId, { volumeId: v.id, upload, refs: [{ ...seeded, pack: sha('pk'), off: 0, stored: 300, frameRaw: 1000, at: 0 }] })).status).toBe(200);
   await chunkFilter.settled();
   const next = body(v);
@@ -177,7 +182,7 @@ const tables = async (v: Vol, c: string, intent: string, b: Record<string, any>)
     FROM volume_commits WHERE id = ${c}`;
   const [vol] = await pg`SELECT commit_seq::int AS seq, durable_seq::int AS durable, logical_bytes::text AS logical, file_count, head_commit_id = ${c} AS head_ok FROM volumes WHERE id = ${v.id}`;
   const [m] = await pg`SELECT base_commit_id = ${c} AS base_ok, last_commit_id = ${c} AS last_ok, last_commit_at IS NOT NULL AS at FROM volume_mounts WHERE id = ${v.mount}`;
-  const pending = await pg`SELECT sha, l2_node, host_id, org_id FROM volume_pending_blocks WHERE commit_id = ${c} ORDER BY sha`;
+  const pending = await pg`SELECT sha, l2_node, host_id, org_id FROM volume_pending_rows WHERE commit_id = ${c} ORDER BY sha`;
   const [it] = await pg`SELECT state, finished_at IS NOT NULL AS ended FROM volume_commit_intents WHERE id = ${intent}`;
   return { commit, vol, m, pending, it };
 };
@@ -309,7 +314,7 @@ dbTest('a write failing at any position of a short-way head update keeps nothing
     ['volume_commits', 'INSERT', `NEW.id = '${c}'`],
     ['volumes', 'UPDATE', `NEW.id = '${v.id}'`],
     ['volume_commit_meta', 'INSERT', `NEW.commit_id = '${c}'`],
-    ['volume_pending_blocks', 'INSERT', `NEW.commit_id = '${c}'`],
+    ['volume_pending_commits', 'INSERT', `NEW.commit_id = '${c}'`],
     ['volume_commit_intents', 'UPDATE', `NEW.id = '${intent}'`],
     ['volume_mounts', 'UPDATE', `NEW.id = '${v.mount}'`],
   ];
@@ -336,7 +341,7 @@ dbTest('a write failing at any position of a short-way head update keeps nothing
     }
     const [vol] = await pg`SELECT head_commit_id, commit_seq::int AS seq FROM volumes WHERE id = ${v.id}`;
     expect(`${table}: ${vol!.head_commit_id}/${vol!.seq}`).toBe(`${table}: ${v.head}/2`);
-    for (const t of ['volume_commits', 'volume_commit_meta', 'volume_pending_blocks'] as const) {
+    for (const t of ['volume_commits', 'volume_commit_meta', 'volume_pending_commits'] as const) {
       const col = t === 'volume_commits' ? 'id' : 'commit_id';
       expect((await pg.unsafe(`SELECT count(*)::int AS n FROM ${t} WHERE ${col} = '${c}'`))[0]!.n, `${table}: ${t}`).toBe(0);
     }
@@ -406,14 +411,21 @@ dbTest('small-save acknowledgement latency, before and after, at 10 ms and 15 ms
       const took = performance.now() - t0;
       expect((r.result.body as any).outcome).toBe('fast');
       landed(v, b);
-      return took;
+      return { took, rt: r.rt };
     };
     await one(false); await one(true); // warm
     const before: number[] = [], after: number[] = [];
-    for (let i = 0; i < 9; i++) { before.push(await one(true)); after.push(await one(false)); }
+    for (let i = 0; i < 9; i++) {
+      const [long, short] = [await one(true), await one(false)];
+      // The saving is asserted as a count of round trips. The times go in the
+      // table: they also hold how busy the runner is (a 1.2 ms miss on a 54.8 ms
+      // bound failed the prod deploy of f7ec527c5).
+      expect([long.rt, short.rt]).toEqual([2, 1]);
+      before.push(long.took);
+      after.push(short.took);
+    }
     const [b, a] = [median(before), median(after)];
     table.push(`${ms} ms/round trip: before ${b.toFixed(1)} ms, after ${a.toFixed(1)} ms (${(b - a).toFixed(1)} ms saved)`);
-    expect(a).toBeLessThan(b - ms * 0.5);
   }
   console.log(`[ackrt] claim + submit, median of 9\n${table.join('\n')}`);
 });

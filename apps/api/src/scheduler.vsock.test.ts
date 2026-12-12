@@ -18,7 +18,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // allocVsockCid probe returns [] → "cid is free", so it returns on the first roll.
-mock.module('./db/client', () => ({ db: { execute: async () => [] } }));
+// Counted, so a test can say whether the probe ran.
+let probes = 0;
+mock.module('./db/client', () => ({ db: { execute: async () => { probes++; return []; } } }));
 
 const { isVsockCidCollision, writeWithVsockCid } = await import('./scheduler');
 
@@ -75,6 +77,30 @@ test('gives up after a bounded number of persistent collisions', async () => {
   expect(calls).toBe(5); // bounded — does not spin forever on a saturated host
 });
 
+// ── firstUnprobed (org setting spawnFewerRoundTrips: clone and fork) ─────────
+
+test('firstUnprobed: the first cid goes out without the probe; a collision re-rolls WITH it', async () => {
+  probes = 0;
+  const tried: number[] = [];
+  let n = 0;
+  const cid = await writeWithVsockCid('host_1', async (c) => {
+    tried.push(c);
+    if (n++ === 0) throw vsockErr; // the unprobed cid was taken: the unique index said so
+  }, { firstUnprobed: true });
+  expect(tried.length).toBe(2);
+  expect(cid).toBe(tried[1]);
+  for (const c of tried) { expect(c).toBeGreaterThanOrEqual(100); expect(c).toBeLessThan(1_000_100); }
+  expect(probes).toBe(1); // the first attempt sent none, the re-roll one
+});
+
+test('firstUnprobed: one write, no probe, on the common path; without it, one probe first', async () => {
+  probes = 0;
+  await writeWithVsockCid('host_1', async () => {}, { firstUnprobed: true });
+  expect(probes).toBe(0);
+  await writeWithVsockCid('host_1', async () => {});
+  expect(probes).toBe(1);
+});
+
 // ── source guards: the four write sites are wired through the backstop ───────
 
 const SBX = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
@@ -86,8 +112,12 @@ test('the standalone write sites (restore, clone, fork) go through writeWithVsoc
 });
 
 test('the create transaction opts into vsock-collision retries', () => {
-  // Also a dropped connection before COMMIT since #2591; the vsock collision stays first.
-  expect(SBX.includes('alsoRetry: (e) => isVsockCidCollision(e) ||')).toBe(true);
+  // Terminal admission adds a classified rollback-only fallback. CID and
+  // pre-COMMIT connection failures remain retryable after that classification.
+  const retry = SBX.match(/alsoRetry: \(e\) => \{([\s\S]*?)\n    \} \}/)?.[1];
+  expect(retry).toBeDefined();
+  expect(retry!).toContain("terminalGates && (e?.code === 'PTA01' || e?.code === 'PTA04')");
+  expect(retry!).toContain('return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e))');
 });
 
 test('no raw allocVsockCid write site remains in the handlers', () => {

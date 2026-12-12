@@ -1,0 +1,159 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: write a restore's wake-up pages to a file the host asks for
+
+Patch 0008 records the pages an on-demand restore faults on, in first-touch
+order, but only a snapshot of that VM ever writes them out (memory-hot,
+beside memory-ranges). A template's image is taken from a cold-booted builder
+that was never restored, and no clone of a template is ever snapshotted, so
+a template restore never has a list and never gets one: every clone faults
+its whole wake-up set again, one page at a time through the single handler
+thread. A browser create spends ~1.6-2.6 s from its start to the first CDP
+answer (Dev, n=9, #3965), and since #3963 keeps the guest page cache in the
+image the CDP proxy's node and Chromium are guest RAM, read through faults.
+
+So let the host ask for the list. Before the restore it creates an empty
+memory-hot.record beside memory-ranges; the restore opens it (write, on the
+restoring thread, under the vmm seccomp filter that already opens and writes
+snapshot files), and the uffd-handler thread fills it once, in memory-hot's
+format, when the prefault is done, or when the session ends before that. Only
+this session's faults, not merged with any list it replayed: the host asks
+only for an image it has no list for. No file, no record; a write error only
+costs the host its list. Filling it is one write(2) of at most 512 KiB on an
+fd already open, at the end of the session, when no fault is waiting.
+
+The host keeps the record as the template's list and hands it to every later
+restore of that image as its memory-hot, which 0008 and 0010 replay. The
+host agent finds this patch by the "memory-hot.record" bytes in the binary.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 0da0aedc..839e1971 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -245,14 +245,53 @@ fn read_hot_pages(path: &Path) -> Vec<u64> {
+         .collect()
+ }
+ 
+-fn write_hot_pages(path: &Path, pages: &[u64]) -> io::Result<()> {
++fn encode_hot_pages(pages: &[u64]) -> Vec<u8> {
+     let mut data = Vec::with_capacity(16 + pages.len() * 8);
+     data.extend_from_slice(HOT_MAGIC);
+     data.extend_from_slice(&(pages.len() as u64).to_le_bytes());
+     for p in pages {
+         data.extend_from_slice(&p.to_le_bytes());
+     }
+-    std::fs::write(path, data)
++    data
++}
++
++fn write_hot_pages(path: &Path, pages: &[u64]) -> io::Result<()> {
++    std::fs::write(path, encode_hot_pages(pages))
++}
++
++/// The host asks for this session's faults by creating this file, empty,
++/// beside memory-ranges before the restore. A template's image comes from a
++/// cold-booted builder that was never restored, so it has no memory-hot and
++/// nothing above can give it one: no snapshot is ever taken of a clone. The
++/// host keeps what lands here as the template's list and hands it to the
++/// template's later restores as their memory-hot.
++const HOT_RECORD_FILENAME: &str = "memory-hot.record";
++
++/// The host's record request, opened now, on the restoring thread, so that
++/// filling it later from the uffd-handler thread is a write(2) on an open fd.
++/// None when the host did not ask (no file) or the file cannot be opened.
++fn open_hot_record(path: &Path) -> Option<File> {
++    match OpenOptions::new().write(true).truncate(true).open(path) {
++        Ok(f) => Some(f),
++        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
++        Err(e) => {
++            warn!("UFFD restore: cannot open {}: {e}", path.display());
++            None
++        }
++    }
++}
++
++/// Fills the host's record request with `pages` (memory-hot's format), once:
++/// it takes the file, so a second call does nothing. Best effort.
++fn write_hot_record(record: &mut Option<File>, pages: &[u64]) {
++    use std::io::Write;
++    let Some(mut f) = record.take() else {
++        return;
++    };
++    match f.write_all(&encode_hot_pages(pages)) {
++        Ok(()) => info!("UFFD handler: recorded {} wake-up pages for the host", pages.len()),
++        Err(e) => warn!("UFFD handler: cannot write the hot record: {e}"),
++    }
+ }
+ 
+ /// This session's on-demand faults, first-touched first, then the pages of the
+@@ -1125,6 +1164,7 @@ impl MemoryManager {
+ 
+         let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
+         let prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
++        let hot_record = open_hot_record(&file_path.with_file_name(HOT_RECORD_FILENAME));
+         let hot_out = Arc::clone(&self.uffd_hot_pages);
+         *hot_out.lock().unwrap() = prev_hot.clone();
+ 
+@@ -1213,6 +1253,7 @@ impl MemoryManager {
+                         &handler_ranges,
+                         max_page_size,
+                         &ready_tx,
++                        hot_record,
+                         &prev_hot,
+                         &hot_out,
+                     );
+@@ -1335,6 +1376,7 @@ impl MemoryManager {
+         ranges: &[UffdRange],
+         page_size: u64,
+         ready_tx: &SyncSender<()>,
++        mut hot_record: Option<File>,
+         prev_hot: &[u64],
+         hot_out: &Mutex<Vec<u64>>,
+     ) -> Result<(), io::Error> {
+@@ -1542,6 +1584,9 @@ impl MemoryManager {
+                             // Before the log line: the host snapshots this VM as
+                             // soon as it reads it, and the snapshot saves this list.
+                             *hot_out.lock().unwrap() = merge_hot_pages(&served_order, prev_hot);
++                            // This session's faults alone: the host asks only
++                            // for an image it has no list for.
++                            write_hot_record(&mut hot_record, &served_order);
+                             let elapsed = prefault_start.elapsed();
+                             info!(
+                                 "UFFD handler: prefault done in {elapsed:.3?} — \
+@@ -1567,6 +1612,7 @@ impl MemoryManager {
+         });
+         // Whatever ended the session, the next snapshot carries what it faulted on.
+         *hot_out.lock().unwrap() = merge_hot_pages(&served_order, prev_hot);
++        write_hot_record(&mut hot_record, &served_order);
+         result
+     }
+ 
+@@ -4005,6 +4051,29 @@ mod unit_tests {
+         assert!(head.is_empty() && rest.is_empty());
+     }
+ 
++    #[test]
++    fn hot_record_is_written_once_and_only_when_the_host_asks() {
++        use super::{HOT_RECORD_FILENAME, open_hot_record, write_hot_record};
++        let dir = std::env::temp_dir().join(format!("pt-hot-rec-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join(HOT_RECORD_FILENAME);
++        assert!(open_hot_record(&path).is_none(), "no request file, no record");
++        assert!(!path.exists(), "the record is never created by CH, only filled");
++        std::fs::write(&path, b"stale").unwrap();
++        let mut record = open_hot_record(&path);
++        assert!(record.is_some(), "an existing request file is opened");
++        let pages = vec![0x9000_u64, 0x1000, 0x3_0000_0000, 0x5000];
++        write_hot_record(&mut record, &pages);
++        assert!(record.is_none(), "the record is written once");
++        write_hot_record(&mut record, &[0xdead_0000]);
++        assert_eq!(
++            read_hot_pages(&path),
++            pages,
++            "the record is memory-hot's format, in first-touch order, nothing stale left"
++        );
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
+         UffdRange {
+             host_addr: 0,

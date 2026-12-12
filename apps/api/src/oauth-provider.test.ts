@@ -19,7 +19,7 @@ describe('Better Auth OAuth Provider posture', () => {
       new URL('../node_modules/@better-auth/oauth-provider/package.json', import.meta.url),
       'utf8',
     ));
-    expect(pkg.version).toBe('1.6.24');
+    expect(pkg.version).toBe('1.7.10');
     expect(provider).toBeTruthy();
   });
 
@@ -37,7 +37,8 @@ describe('Better Auth OAuth Provider posture', () => {
   test('binds API consent to an organization and emits only an org_id claim', async () => {
     expect(typeof provider.options.postLogin.consentReferenceId).toBe('function');
     expect(typeof provider.options.customAccessTokenClaims).toBe('function');
-    expect(provider.options.validAudiences).toContain('http://localhost:3000');
+    expect(provider.options.resources).toContain('http://localhost:3000');
+    expect(provider.options.enforcePerClientResources).toBe(false);
     await expect(provider.options.postLogin.consentReferenceId({
       user: { id: 'user_1' },
       session: {},

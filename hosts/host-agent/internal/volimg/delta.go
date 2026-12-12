@@ -854,12 +854,14 @@ func (d *deltaRun) keep(path string, e *Entry) {
 }
 
 // delBelow deletes every base path under dir, and dir itself with self.
-// The subtree's pages, from dir's to the one after its last path, are read
-// ahead.
+// The pages the walk reads are read ahead: dir's, then from the one its
+// first descendant sorts into to the one after its last path (the walk
+// skips the pages between, which hold only siblings such as "dir.bak").
 func (d *deltaRun) delBelow(dir string, self bool) error {
 	var plan []int
 	if a, b := d.base.pageOf(dir), d.base.pageOf(dir+"0"); a < b {
-		for pi := a; pi <= b; pi++ {
+		plan = append(plan, a)
+		for pi := d.base.pageOf(dir + "/"); pi <= b; pi++ {
 			plan = append(plan, pi)
 		}
 	}
@@ -1755,6 +1757,10 @@ func FullIndex(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, error) 
 	stack := []item{{"", uint32(root.Ino)}}
 	seen := map[uint32]bool{uint32(root.Ino): true}
 	paths := newPathBudget(ctx)
+	// A hard-linked file's extent list is kept once and shared by its links:
+	// each directory's IGETN decodes its own copy, and 65k links of a
+	// 25k-extent file across directories were 39 GB of copies held at once.
+	shared := map[uint64][]Extent{}
 	for len(stack) > 0 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1787,6 +1793,18 @@ func FullIndex(ctx context.Context, fs *Volfs, vid [16]byte) ([]EntryOp, error) 
 				continue // too long for the index: neither it nor its subtree is built
 			}
 			e.Path, e.Vid = p, vid
+			if len(e.Extents) > 0 {
+				if x, ok := shared[e.Ino]; ok {
+					e.Extents = x
+				} else {
+					if ManyLinksOrExtents(e) {
+						shared[e.Ino] = e.Extents
+					}
+					if err := paths.HoldExtents(len(e.Extents)); err != nil {
+						return nil, err
+					}
+				}
+			}
 			ops = append(ops, EntryOp{Entry: e})
 			if e.Type == TypeDir && !seen[d.Ino] {
 				seen[d.Ino] = true

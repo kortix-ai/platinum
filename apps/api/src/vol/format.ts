@@ -7,6 +7,15 @@ import { decodeEnvelope } from './s3';
 
 export const BLOCK_SIZE = 1_048_576;
 export const SEGMENT_BLOCKS = 4096;
+/**
+ * Whether n is an image size in bytes: a whole number of blocks, 0 allowed
+ * when zeroOk. Past 8 PiB a byte count is no safe integer, but a multiple of
+ * BLOCK_SIZE stays exact as a number (and through JSON) far beyond the
+ * largest ext4 filesystem (2^48 blocks of 4 KiB, 1 EiB), which bounds it here.
+ */
+export function isImageSize(n: number, zeroOk = false): boolean {
+  return Number.isInteger(n) && n >= (zeroOk ? 0 : BLOCK_SIZE) && n <= 2 ** 60 && n % BLOCK_SIZE === 0;
+}
 const ZERO_SHA = '0'.repeat(64);
 
 export type CommitRef = { commitId: string; imageSha: string; indexSha: string; sizeBytes: number; subPath?: string };
@@ -145,12 +154,13 @@ export type CommitRow = {
   id: string; volumeId: string; orgId: string; seq: number | null; onHead: boolean; kind: string;
   parentId: string | null; baseId: string | null; mergedFrom: string[];
   authorKind: string; authorId: string | null; sandboxId: string | null; mountId: string | null;
+  onBehalfOf?: { kind: string; id: string; label: string } | null; message?: string | null;
   imageSha: string; indexSha: string | null; sizeBytes: number; logicalBytes: number; fileCount: number;
   stats: unknown; overwrittenCount: number; createdAt: Date | string;
 };
 
 /** RFC 3339 with microseconds and a Z, the form commit.json uses. */
-export function rfc3339Micro(d: Date | string): string {
+function rfc3339Micro(d: Date | string): string {
   const iso = new Date(d).toISOString(); // ms precision
   return `${iso.slice(0, 23)}000Z`;
 }
@@ -167,6 +177,9 @@ export function commitJson(c: CommitRow): string {
     index: c.indexSha ? { key: `commits/${c.id}/index.bin`, sha: c.indexSha } : null,
     sizeBytes: c.sizeBytes, logicalBytes: c.logicalBytes, fileCount: c.fileCount, author,
     createdAt: rfc3339Micro(c.createdAt), stats: c.stats ?? {}, overwrittenCount: c.overwrittenCount ?? 0,
+    // Only when the writer named them: every other commit.json stays as it was.
+    ...(c.onBehalfOf ? { onBehalfOf: c.onBehalfOf } : {}),
+    ...(c.message != null ? { message: c.message } : {}),
   });
 }
 

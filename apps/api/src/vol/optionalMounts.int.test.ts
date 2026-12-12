@@ -14,6 +14,9 @@ import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { objectStorageForFile } from '../test/objectStorage';
+// Volumes follow object storage; a placeholder bucket turns them on.
+objectStorageForFile();
 
 // The gateway port, its CA and the grant signer are read at import time.
 const dir = mkdtempSync(join(tmpdir(), 'pt-optional-mounts-'));
@@ -33,7 +36,7 @@ const { Hono } = await import('hono');
 const { dbTest, intPg, DB_READY } = await import('../test/integration');
 const { cleanupOrg, makeHost, makeOrg, makeTemplate } = await import('../test/factories');
 const { newCommitId, newVolumeId } = await import('./paths');
-const { GUEST_VOL_CAP, GUEST_NODEFS_CAP } = await import('./mounts');
+const { GUEST_VOL_CAP } = await import('./mounts');
 const { K, setConfig, cfgNumber } = await import('../config');
 const { sandboxesRoute } = await import('../api/sandboxes');
 const { sandboxVolumesRoute } = await import('../api/volumes');
@@ -52,8 +55,6 @@ const gateway = Bun.serve({
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'e'.repeat(64);
-const FLAGS = [K.VOLUMES_ENABLED, K.VOL_V1_ENABLED, K.VOL_NODE_SHARE] as const;
-let flagsBefore: Array<{ key: string; value: unknown }> = [];
 let ORG = '', HOST = '', TPL = '';
 const OVER_BUDGET = 'volgw: subimage Company/media/voice.wav: volimg: scratch image over budget';
 
@@ -93,11 +94,11 @@ async function subimage(volId: string, commitId: string, sub: string) {
 }
 
 /** A derivation of (commit, folder) that already failed, as the gateway reports it. */
-async function failedDerivation(volId: string, commitId: string, sub: string, o: { tooLarge?: number } = {}) {
+async function failedDerivation(volId: string, commitId: string, sub: string, o: { tooLarge?: number; maxBytes?: number } = {}) {
   const result = o.tooLarge ? { code: 'sub_path_too_large', bytes: o.tooLarge } : {};
   await pg`INSERT INTO host_commands (id, host_id, op, payload, status, error_message, result, created_at)
            VALUES (${`cmd_${crypto.randomUUID().replace(/-/g, '')}`}, ${HOST}, 'volume.gateway.subimage',
-                   ${pg.json({ volumeId: volId, orgId: ORG, commit: { commitId }, subPath: sub, maxBytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES) })},
+                   ${pg.json({ volumeId: volId, orgId: ORG, commit: { commitId }, subPath: sub, maxBytes: o.maxBytes ?? cfgNumber(K.VOL_SUBDIR_MAX_BYTES) })},
                    'failed', ${o.tooLarge ? 'sub_path_too_large: the folder is larger than a sub_path mount allows' : OVER_BUDGET},
                    ${pg.json(result)}, now())`;
 }
@@ -127,12 +128,6 @@ const running = (sandboxId: string) => pg`UPDATE sandboxes SET state = 'running'
 
 beforeAll(async () => {
   if (!DB_READY) return;
-  flagsBefore = await pg`SELECT key, value FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}` as any;
-  await setConfig(K.VOLUMES_ENABLED, true, 'optionalMounts.int');
-  await setConfig(K.VOL_V1_ENABLED, true, 'optionalMounts.int');
-  // Node share off: a share "node" request runs private (flag_off), as on a
-  // host without node share; the decision path is the same.
-  await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready', region: 'fr-par' });
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 32768, disk_total_gb = 500, vol_v = 3, vol_config_fingerprint = ${FP},
@@ -157,8 +152,6 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
   await cleanupOrg(pg, ORG).catch(() => {});
-  await pg`DELETE FROM app_config WHERE key IN ${pg(FLAGS as unknown as string[])}`;
-  for (const r of flagsBefore) await pg`INSERT INTO app_config (key, value, updated_by) VALUES (${r.key}, ${pg.json(r.value as any)}, 'optionalMounts.int')`;
   await pg.end();
 });
 
@@ -215,16 +208,15 @@ dbTest('a required node mount of a drive folder whose head is not derived opens 
   expect([r.mounted_commit_id, r.base_commit_id, r.state]).toEqual([drive.c1, drive.c1, 'pending']);
 });
 
-dbTest('sub_path_too_large on an optional mount → 201, the mount failed with bytes and max_bytes; required → 422', async () => {
+dbTest('a derivation a host refused at the volume\'s own size answers at once: an optional mount is held pending, a required one is 503', async () => {
   const drive = await volume();
-  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3, maxBytes: 100 * 1024 ** 3 });
   const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
   expect(res.status, await res.clone().text()).toBe(201);
   const m = (await res.json() as any).volume_mounts[0];
-  expect(m).toMatchObject({ state: 'failed', code: 'sub_path_too_large', bytes: 20 * 1024 ** 3, max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), retry_at: null });
-  const required = await create({ '/drives/company': { volume: drive.name, subdir: '/Company' } });
-  expect(required.status).toBe(422);
-  expect(await required.json()).toMatchObject({ code: 'sub_path_too_large' });
+  expect(m).toMatchObject({ state: 'pending', code: 'sub_path_derive_failed' });
+  const required = await quiet(() => create({ '/drives/company': { volume: drive.name, subdir: '/Company' } }));
+  expect(required.status).toBe(503);
 });
 
 dbTest('an optional mount of a volume that does not exist → 201, listed in volume_mount_failures; required → 404', async () => {
@@ -255,6 +247,32 @@ dbTest('required must be a boolean, and an exclusive mount cannot be optional', 
   const bad = await create({ '/data': { volume: data.name, required: 'no' } });
   expect(bad.status).toBe(400);
   expect((await bad.json() as any).error).toContain('required must be a boolean');
+});
+
+dbTest('mounted create dispatches its parent billing anchor before the optional child scope', async () => {
+  const { dirname } = await import('node:path');
+  const { Query } = await import(join(dirname(Bun.resolveSync('postgres', import.meta.dir)), 'query.js'));
+  const handle = Query.prototype.handle;
+  const sent: string[] = [];
+  Query.prototype.handle = function(this: any) {
+    if (!this.executed) sent.push(String(this.strings?.[0] ?? ''));
+    return handle.call(this);
+  };
+  try {
+    const data = await volume();
+    const res = await create({ '/data': { volume: data.name, required: false } });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const sbx = (await res.json() as any).id;
+    const anchor = sent.findIndex(q => /INSERT INTO sandbox_billing_watermark/i.test(q));
+    const child = sent.findIndex(q => /^SAVEPOINT/i.test(q));
+    const mount = sent.findIndex(q => /insert into "volume_mounts"/i.test(q));
+    expect(anchor).toBeGreaterThanOrEqual(0);
+    expect(child).toBeGreaterThan(anchor);
+    expect(mount).toBeGreaterThan(child);
+    expect(sent.filter(q => /INSERT INTO sandbox_billing_watermark/i.test(q))).toHaveLength(1);
+    expect(Number((await pg`SELECT count(*)::int AS n FROM sandbox_billing_watermark WHERE sandbox_id = ${sbx}`)[0]!.n)).toBe(1);
+    await running(sbx);
+  } finally { Query.prototype.handle = handle; }
 });
 
 // ── the retry loop ────────────────────────────────────────────────────────
@@ -303,22 +321,19 @@ dbTest('a retry that fails again backs off: attempts grow and retry_at moves out
   }
 });
 
-dbTest('a failed size refusal is retried when the head moves, not before', async () => {
+dbTest('a mount held as sub_path_too_large before the upgrade is retried at once, and attaches', async () => {
   const { retryHeldMounts } = await import('./optionalMounts');
   const drive = await volume();
-  await failedDerivation(drive.volId, drive.c2, 'Company', { tooLarge: 20 * 1024 ** 3 });
+  await subimage(drive.volId, drive.c2, 'Company');
   const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company', required: false } });
   const sbx = (await res.json() as any).id as string;
   await running(sbx);
-  expect((await quiet(() => retryHeldMounts())).claimed).toBe(0);
-  // A new head: the folder may be smaller now; its image is there.
-  const c3 = newCommitId();
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-           VALUES (${c3}, ${drive.volId}, ${ORG}, 3, true, 'merge', 'system', ${sha('3')}, ${sha('f')}, 1073741824, true)`;
-  await pg`UPDATE volumes SET head_commit_id = ${c3} WHERE id = ${drive.volId}`;
-  await subimage(drive.volId, c3, 'Company');
+  // As a CP before this change left it: failed, due, judged under this cap, head unchanged.
+  await pg`UPDATE volume_mounts SET state = 'failed', device_id = NULL, retry_at = now() - interval '1 minute', error_code = 'sub_path_too_large',
+             error_detail = ${pg.json({ max_bytes: cfgNumber(K.VOL_SUBDIR_MAX_BYTES), bytes: 20 * 1024 ** 3, head_commit_id: drive.c2 })}
+           WHERE sandbox_id = ${sbx}`;
   expect(await quiet(() => retryHeldMounts())).toMatchObject({ claimed: 1, attached: 1 });
-  expect((await row(sbx, '/drives/company')).mounted_commit_id).toBe(c3);
+  expect((await row(sbx, '/drives/company')).retry_at).toBeNull();
 });
 
 // ── the host ──────────────────────────────────────────────────────────────
@@ -413,7 +428,7 @@ dbTest('a required hot attach of the same folder still answers 503 as before', a
 // ── a stuck volume cannot hold a create ───────────────────────────────────
 
 /** Another transaction holds the volume's rootvol advisory lock, as a stuck create or delete would. */
-async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' | 'replica' = 'rootvol'): Promise<T> {
+async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol' | 'row' | 'commit' = 'rootvol'): Promise<T> {
   let release!: () => void;
   const gate = new Promise<void>((r) => { release = r; });
   let locked!: () => void;
@@ -421,7 +436,7 @@ async function holdingLock<T>(volId: string, f: () => Promise<T>, kind: 'rootvol
   const holder = pg.begin(async (t) => {
     if (kind === 'row') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR UPDATE`;
     else if (kind === 'commit') await t`SELECT 1 FROM volumes WHERE id = ${volId} FOR NO KEY UPDATE`;
-    else await t`SELECT pg_advisory_xact_lock(hashtext(${`${kind === 'replica' ? 'vol-replica' : 'rootvol'}:${volId}`}))`;
+    else await t`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${volId}`}))`;
     locked();
     await gate;
   });
@@ -462,11 +477,14 @@ dbTest('a locked volume: a required mount fails fast with 503 volume_locked and 
 dbTest('a failed volume read after the create commits is not a 500', async () => {
   const data = await volume();
   const mounts = await import('./mounts');
-  const spy = spyOn(mounts, 'sandboxMounts').mockRejectedValue(new Error('connection terminated'));
+  // Both the ordinary pool read and the owned post-COMMIT projection share
+  // this completion step. Fail the response lookup, not just one transport.
+  const spy = spyOn(mounts, 'serializeNamedMountRows').mockRejectedValue(new Error('connection terminated'));
   try {
     const res = await quiet(() => create({ '/data': { volume: data.name } }));
     expect(res.status, await res.clone().text()).toBe(201);
     expect((await res.json() as any).mounts_unavailable).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
   } finally { spy.mockRestore(); }
 });
 
@@ -524,29 +542,6 @@ dbTest('a volume row held FOR UPDATE: the optional mount cannot be held, so the 
   expect(Number((await pg`SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id IN (${stuck.volId}, ${data.volId})`)[0]!.n)).toBe(0);
 });
 
-dbTest('a node-share replica lock held: an optional node mount is held at once, the create is 201', async () => {
-  const stuck = await volume();
-  const data = await volume();
-  await setConfig(K.VOL_NODE_SHARE, true, 'optionalMounts.int');
-  await pg`UPDATE hosts SET vol_v = 8 WHERE id = ${HOST}`;
-  await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP, GUEST_NODEFS_CAP])} WHERE id = ${TPL}`;
-  try {
-    const t0 = performance.now();
-    const res = await holdingLock(stuck.volId, () => quiet(() => create({
-      '/drives/stuck': { volume: stuck.name, share: 'node', required: false },
-      '/data': { volume: data.name },
-    })), 'replica');
-    expect(res.status, await res.clone().text()).toBe(201);
-    expect(performance.now() - t0).toBeLessThan(5_000);
-    const body = await res.json() as any;
-    expect(body.volume_mounts.find((m: any) => m.mount_path === '/drives/stuck')).toMatchObject({ required: false, code: 'volume_locked' });
-  } finally {
-    await setConfig(K.VOL_NODE_SHARE, false, 'optionalMounts.int');
-    await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${HOST}`;
-    await pg`UPDATE templates SET guest_caps = ${pg.json([GUEST_VOL_CAP])} WHERE id = ${TPL}`;
-  }
-});
-
 dbTest('a commit in flight on a required or healthy volume does not make the probe drop or fail anything', async () => {
   const req = await volume(), ok = await volume(), stuck = await volume();
   const res = await holdingLock(req.volId, () => holdingLock(ok.volId, () => holdingLock(stuck.volId, () => quiet(() => create({
@@ -579,6 +574,19 @@ dbTest('the mount pass times its two parts in [create-timing]: wm_insert and wm_
   const line = lines.find((l) => l.startsWith('[create-timing]'));
   expect(line).toBeTruthy();
   expect(line!).toMatch(/ wm_insert=\d+ wm_writer=\d+ w_mount_rows=\d+/);
+  // [create-wm]: the INSERTs' replies alone, which come in before (or with) the checks behind them.
+  const wm = lines.find((l) => l.startsWith('[create-wm]'));
+  // spawn=: when each spawn write ahead of the mount INSERTs answered, and when the mount pass
+  // began, ms from their dispatch (prod 2026-11-08: Kortix rows p50 107 ms included them).
+  expect(wm, lines.join('\n')).toMatch(/^\[create-wm\] sbx_\w+ rows=\d+ insert=\d+ writer=\d+ spawn=(\w+:\d+,)*pass:\d+$/);
+  const n = (k: string) => Number(wm!.match(new RegExp(` ${k}=(\\d+)`))![1]);
+  expect(n('rows')).toBeLessThanOrEqual(n('insert'));
+  const at = Object.fromEntries(wm!.split(' spawn=')[1]!.split(',').map((kv) => kv.split(':')).map(([k, v]) => [k, Number(v)]));
+  expect(Object.keys(at)).toEqual(expect.arrayContaining(['sbx', 'wmark', 'pass']));
+  // One connection answers in order: the sandbox row's reply is in no later than the mount
+  // INSERTs' that rode behind it. Each number is a whole ms taken when its callback ran, so a loaded
+  // runner's event loop shifts them by a few ms: 1 ms of slack failed #3108's api-int (sbx 5 > 4).
+  expect(at.sbx!).toBeLessThanOrEqual(at.pass! + n('rows') + 5);
 });
 
 dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and enq_insert, carved out of writes', async () => {
@@ -599,4 +607,24 @@ dbTest('the create times its enqueue in [create-timing]: enq_replay, enq_vol and
   for (const p of ['enq_replay', 'enq_vol', 'enq_insert']) expect(line!).toMatch(new RegExp(` ${p}=\\d+`));
   // Carved out of the enqueue's wait, so they come before 'writes'.
   expect(line!.indexOf(' enq_insert=')).toBeLessThan(line!.indexOf(' writes='));
+});
+
+dbTest('a required sub_path mount with no image is held at a boot, never left out silently; a start asks for its image first', async () => {
+  const { onSandboxState, volMountsForCommand, settleBootImages } = await import('./mounts');
+  const { db } = await import('../db/client');
+  // The file's earlier sandboxes hold the org's pool; this one needs room.
+  await pg`UPDATE sandboxes SET deleted_at = now() WHERE org_id = ${ORG} AND deleted_at IS NULL`;
+  const drive = await volume();
+  await subimage(drive.volId, drive.c2, 'Company');
+  const res = await create({ '/drives/company': { volume: drive.name, subdir: '/Company' } });
+  const sbx = (await res.json() as any).id as string;
+  await onSandboxState(sbx, 'stopped');
+  await pg`DELETE FROM volume_subimages WHERE volume_id = ${drive.volId}`;
+  await settleBootImages(sbx, 0);
+  const [{ n }] = await pg`SELECT count(*)::int AS n FROM host_commands WHERE op = 'volume.gateway.subimage' AND payload->>'volumeId' = ${drive.volId} AND status = 'pending'` as any;
+  expect(n).toBeGreaterThan(0);
+  const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true));
+  expect(boot.volMounts ?? []).toEqual([]);
+  const r = await row(sbx, '/drives/company');
+  expect([r.state, r.error_code, r.required]).toEqual(['pending', 'sub_path_deriving', true]);
 });

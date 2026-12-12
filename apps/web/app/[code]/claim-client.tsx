@@ -9,11 +9,19 @@
 //                  which come back here through ?next=)
 //   unverified   → the verification link, sent back to this page
 //   ready        → one button: POST /v1/billing/promotions/redeem
+//   already      → "Already claimed." without the button, when the server's
+//                  claim-status read says this person claimed it before
 //   claimed      → the credit and when it expires
 // Refusals carry their reason (promotions.ts PromotionRefusedError): a public
 // code may say it was already claimed or has ended.
+//
+// A visitor never sees a code. The two printed links (roll-up, flyer) are ONE
+// offer in one claim group; the path only records where the claimer came from,
+// through the redemption's promotion.
 
 import { useCallback, useEffect, useState } from 'react';
+import ClaimBar from './claim-bar';
+import { alreadyClaimed, readClaimStatus, signedInStep, type Step } from './claim-state';
 
 export type PromoPreview = {
   code: string;
@@ -25,13 +33,6 @@ export type PromoPreview = {
 };
 
 type Me = { user?: { email?: string; emailVerified?: boolean } | null } | null;
-type Step =
-  | { kind: 'loading' }
-  | { kind: 'signed-out' }
-  | { kind: 'unverified'; email: string }
-  | { kind: 'ready'; email: string }
-  | { kind: 'claimed'; creditUsd: number; expiresAt: string | null }
-  | { kind: 'refused'; title: string; body: string; dashboard?: boolean };
 
 const usd = (n: number) => (Number.isInteger(n) ? `$${n}` : `$${n.toFixed(2)}`);
 const lifeText = (s: number | null) => {
@@ -59,11 +60,14 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
       const me = (await r.json().catch(() => null)) as Me;
       const email = me?.user?.email ?? '';
       if (!me?.user) return setStep({ kind: 'signed-out' });
-      setStep(me.user.emailVerified ? { kind: 'ready', email } : { kind: 'unverified', email });
+      // Ask before drawing the button: the step stays 'loading' (nothing drawn)
+      // until the answer, so a repeat visitor never sees a Claim button flash.
+      const verified = !!me.user.emailVerified;
+      setStep(signedInStep(email, verified, verified ? await readClaimStatus(promo.code) : null));
     } catch {
       setStep({ kind: 'signed-out' });
     }
-  }, []);
+  }, [promo.code]);
 
   useEffect(() => {
     // Back from the verification link: drop our flag from the URL, then re-read.
@@ -103,15 +107,17 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
       }
       const code = j?.code ?? '';
       if (code === 'email_unverified') return void probe();
-      if (code === 'already_claimed') {
-        return setStep({ kind: 'refused', title: 'Already claimed.', body: 'This offer is one per person, and it is already on your account, your organization or your email address.', dashboard: true });
-      }
+      if (code === 'already_claimed') return setStep(alreadyClaimed());
       if (code === 'ended' || code === 'promotion_unavailable' || r.status === 404) {
         return setStep({ kind: 'refused', title: 'This offer has ended.', body: 'You can still create sandboxes with credit you add yourself.', dashboard: true });
       }
       if (code === 'forbidden') {
         return setStep({ kind: 'refused', title: 'Ask an owner to claim.', body: 'Only an owner or admin of this organization can add credit. Switch to your own workspace in the dashboard, then come back.', dashboard: true });
       }
+      if (code === 'email_not_eligible') {
+        return setStep({ kind: 'refused', title: 'Use a permanent email.', body: 'Disposable email addresses are not eligible for this offer. Sign in with a permanent address to claim it.', dashboard: true });
+      }
+      if (code === 'busy') return setNote('This offer is taking many claims right now. Try again in an hour.');
       if (r.status === 429) return setNote('Too many attempts. Wait a minute and try again.');
       setNote(j?.error || 'Something went wrong. Try again shortly.');
     } catch {
@@ -122,107 +128,76 @@ export default function ClaimClient({ promo }: { promo: PromoPreview }) {
   const next = encodeURIComponent(here);
   const ended = promo.status === 'ended';
   const scheduled = promo.status === 'scheduled';
+  const struck = step.kind === 'claimed';
 
-  return (
-    <div style={{ width: '100%', maxWidth: 520, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-      <div className="pt-label" style={{ marginTop: 22 }}>Code {promo.code}</div>
-
-      <h1 className="pt-metal tabular-nums" style={{ fontSize: 'clamp(34px, 5vw, 52px)', lineHeight: 1.05, letterSpacing: '-0.03em', margin: '14px 0 0' }}>
-        {usd(promo.credit_usd)} of compute,<br />on us.
-      </h1>
-
-      <p style={{ color: 'var(--pt-300)', fontSize: 15, lineHeight: 1.6, margin: '14px 0 0', maxWidth: 440 }}>
-        Small, powerful computers for AI agents.
-        {life ? <> The credit is yours for {life} from the moment you claim it.</> : null}
-      </p>
-
-      <Steps step={step} />
-
-      <div style={{ marginTop: 26, minHeight: 92, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }} aria-live="polite">
-        {ended ? (
-          <Message title="This offer has ended." body="You can still create sandboxes with credit you add yourself." dashboard />
-        ) : scheduled ? (
-          <Message title={`Opens ${when(promo.starts_at)}.`} body="Come back then to claim it." />
-        ) : step.kind === 'loading' ? (
-          <span className="pt-label" style={{ opacity: 0.6 }}>Checking your account…</span>
-        ) : step.kind === 'signed-out' ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10 }}>
-            <a className="pt-btn-primary" href={`/dashboard?next=${next}#signup`}>Create an account</a>
-            <a className="pt-btn-secondary" href={`/dashboard?next=${next}#login`}>Sign in</a>
-          </div>
-        ) : step.kind === 'unverified' ? (
-          <>
-            <p style={{ color: 'var(--pt-300)', fontSize: 14, margin: 0 }}>
-              {sent ? <>Sent. Open the link in <b style={{ color: 'var(--pt-200)' }}>{step.email}</b> to come back here.</>
-                : <>Verify <b style={{ color: 'var(--pt-200)' }}>{step.email}</b> to claim. Check your inbox for the link.</>}
-            </p>
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10 }}>
-              <button className="pt-btn-secondary" onClick={() => resend(step.email)} disabled={busy}>
-                {busy ? 'Sending…' : sent ? 'Send it again' : 'Send the link again'}
-              </button>
-              <button className="pt-btn-secondary" onClick={() => void probe()} disabled={busy}>I verified it</button>
-            </div>
-          </>
-        ) : step.kind === 'ready' ? (
-          <>
-            <button className="pt-btn-primary" onClick={claim} disabled={busy} style={{ minWidth: 200 }}>
-              {busy ? 'Claiming…' : `Claim ${usd(promo.credit_usd)}`}
-            </button>
-            <span style={{ color: 'var(--pt-500)', fontSize: 12 }}>Signed in as {step.email}</span>
-          </>
-        ) : step.kind === 'claimed' ? (
-          <>
-            <div className="pt-metal tabular-nums" style={{ fontSize: 20, letterSpacing: '-0.01em' }}>
-              {usd(step.creditUsd)} added to your account.
-            </div>
-            {step.expiresAt ? (
-              <span style={{ color: 'var(--pt-400)', fontSize: 13 }}>Use it by {when(step.expiresAt)}.</span>
-            ) : null}
-            <a className="pt-btn-primary" href="/dashboard#sandboxes" style={{ marginTop: 4 }}>Create a sandbox</a>
-          </>
-        ) : (
-          <Message title={step.title} body={step.body} dashboard={step.dashboard} />
-        )}
-        {note ? <span style={{ color: 'var(--pt-400)', fontSize: 13 }}>{note}</span> : null}
-      </div>
-
-      <p style={{ color: 'var(--pt-500)', fontSize: 12, lineHeight: 1.6, margin: '34px 0 0', maxWidth: 440 }}>
-        One per person. Covers sandboxes, volumes and snapshots, on the free plan&apos;s limits. Not inference.
-      </p>
-    </div>
-  );
-}
-
-function Steps({ step }: { step: Step }) {
-  const at = step.kind === 'signed-out' || step.kind === 'loading' ? 0
-    : step.kind === 'unverified' ? 1
-    : step.kind === 'ready' ? 2 : 3;
-  const names = ['Account', 'Verify email', 'Claim'];
-  return (
-    <ol aria-label="Steps" style={{ display: 'flex', gap: 18, listStyle: 'none', padding: 0, margin: '26px 0 0' }}>
-      {names.map((n, i) => (
-        <li key={n} className="pt-label" style={{ display: 'flex', alignItems: 'center', gap: 7, opacity: i <= at ? 1 : 0.42 }}>
-          <span
-            aria-hidden="true"
-            style={{
-              width: 7, height: 7, display: 'inline-block',
-              background: i < at ? 'var(--pt-300)' : i === at ? 'var(--pt-purple, #a78bfa)' : 'transparent',
-              border: '1px solid var(--pt-500)',
-            }}
-          />
-          {n}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function Message({ title, body, dashboard }: { title: string; body: string; dashboard?: boolean }) {
   return (
     <>
-      <div style={{ color: 'var(--pt-200)', fontSize: 17 }}>{title}</div>
-      <p style={{ color: 'var(--pt-400)', fontSize: 14, lineHeight: 1.55, margin: 0, maxWidth: 420 }}>{body}</p>
-      {dashboard ? <a className="pt-btn-secondary" href="/dashboard">Open the dashboard</a> : null}
+      <ClaimBar usd={usd(promo.credit_usd)} life={life} struck={struck} />
+
+      <div className="pt-claim-copy">
+        <h1 className="tabular-nums">{usd(promo.credit_usd)} of compute,<br />on us.</h1>
+        <p className="pt-claim-sub">Small, powerful computers for AI agents.</p>
+
+        <div className="pt-claim-act" aria-live="polite">
+          {ended ? (
+            <Message title="This offer has ended." body="You can still run sandboxes with credit you add yourself." dashboard />
+          ) : scheduled ? (
+            <Message title={`Opens ${when(promo.starts_at)}.`} body="Come back then to claim it." />
+          ) : step.kind === 'loading' ? null : step.kind === 'signed-out' ? (
+            <div className="pt-claim-row">
+              <a className="pt-btn-primary" href={`/dashboard?next=${next}#signup`}>Create an account</a>
+              <a className="pt-btn-secondary" href={`/dashboard?next=${next}#login`}>Sign in</a>
+            </div>
+          ) : step.kind === 'unverified' ? (
+            <>
+              <p className="pt-claim-note">
+                {sent ? <>Sent. The link in <b>{step.email}</b> brings you back here.</>
+                  : <>Verify <b>{step.email}</b> to claim. The link is in your inbox.</>}
+              </p>
+              <div className="pt-claim-row">
+                <button className="pt-btn-secondary" onClick={() => resend(step.email)} disabled={busy}>
+                  {busy ? 'Sending…' : sent ? 'Send it again' : 'Send the link again'}
+                </button>
+                <button className="pt-btn-secondary" onClick={() => void probe()} disabled={busy}>I verified it</button>
+              </div>
+            </>
+          ) : step.kind === 'ready' ? (
+            <>
+              <div className="pt-claim-row">
+                <button className="pt-btn-primary" onClick={claim} disabled={busy} style={{ minWidth: 220 }}>
+                  {busy ? 'Claiming…' : `Claim ${usd(promo.credit_usd)}`}
+                </button>
+              </div>
+              <span className="pt-claim-whisper">Signed in as {step.email}</span>
+            </>
+          ) : step.kind === 'claimed' ? (
+            <>
+              <div className="pt-claim-title tabular-nums">{usd(step.creditUsd)} is on your account.</div>
+              {step.expiresAt ? <span className="pt-claim-whisper">Use it by {when(step.expiresAt)}.</span> : null}
+              <div className="pt-claim-row"><a className="pt-btn-primary" href="/dashboard#sandboxes">Create a sandbox</a></div>
+            </>
+          ) : (
+            <Message title={step.title} body={step.body} dashboard={step.dashboard}
+              whisper={step.useBy ? `Use it by ${when(step.useBy)}.` : null} />
+          )}
+          {note ? <span className="pt-claim-note">{note}</span> : null}
+        </div>
+
+        <p className="pt-claim-fine">
+          {life ? `${life}. ` : ''}Compute only, for new users.
+        </p>
+      </div>
+    </>
+  );
+}
+
+function Message({ title, body, dashboard, whisper }: { title: string; body: string; dashboard?: boolean; whisper?: string | null }) {
+  return (
+    <>
+      <div className="pt-claim-title">{title}</div>
+      <p className="pt-claim-note">{body}</p>
+      {whisper ? <span className="pt-claim-whisper">{whisper}</span> : null}
+      {dashboard ? <div className="pt-claim-row"><a className="pt-btn-secondary" href="/dashboard">Open the dashboard</a></div> : null}
     </>
   );
 }

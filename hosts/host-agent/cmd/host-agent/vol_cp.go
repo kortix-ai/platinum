@@ -158,9 +158,20 @@ func (volCP) ReportMount(ctx context.Context, mountID string, r vold.MountReport
 	return volPost(ctx, volPath("mounts/%s/report", url.PathEscape(mountID)), r, nil, 15*time.Second)
 }
 
+var _ vold.Ext4CP = volCP{}
+
+// Ext4Features reports the ext4 features a mount's image carries that the
+// host does not handle (vold.Ext4CP); none, when it carries none.
+func (volCP) Ext4Features(ctx context.Context, mountID string, features []string) error {
+	if features == nil {
+		features = []string{}
+	}
+	return volPost(ctx, volPath("mounts/%s/ext4-features", url.PathEscape(mountID)), map[string]any{"features": features}, nil, 15*time.Second)
+}
+
 // AwaitHead long-polls for the head, optionally until a merge job finishes.
 func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false)
+	return volCP{}.awaitHead(ctx, mountID, afterJob, "", wait, false, false)
 }
 
 // AwaitSettledHead is head once every merge of the mount's own commits has
@@ -168,12 +179,19 @@ func (volCP) AwaitHead(ctx context.Context, mountID, afterJob string, wait time.
 // the mount shows: a sub_path mount's head read then never waits on the
 // folder's derivation (HeadResp.Behind, HeadResp.Deriving).
 func (volCP) AwaitSettledHead(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true)
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true, false)
+}
+
+// AwaitSettledHeadLanded is AwaitSettledHead that also asks whether from is
+// on the head (HeadResp.FromLanded): a pull's one extra lookup, which a
+// drive sync's head reads do not pay.
+func (volCP) AwaitSettledHeadLanded(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, true, true)
 }
 
 // AwaitHeadFrom is AwaitHead for a mount that shows from (AwaitSettledHead).
 func (volCP) AwaitHeadFrom(ctx context.Context, mountID, from string, wait time.Duration) (vold.HeadResp, error) {
-	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false)
+	return volCP{}.awaitHead(ctx, mountID, "", from, wait, false, false)
 }
 
 // volHeadDeriveBudget bounds how long one head read waits out the control
@@ -220,11 +238,11 @@ type volHeadUnavailable struct {
 
 func (e *volHeadUnavailable) Unwrap() error { return e.httpStatusError }
 
-func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled, landed bool) (vold.HeadResp, error) {
 	deadline := time.Now().Add(volHeadDeriveBudget)
 	delay := volHeadDeriveDelay
 	for {
-		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled)
+		out, err := volCP{}.headOnce(ctx, mountID, afterJob, from, wait, settled, landed)
 		var un *volHeadUnavailable
 		if !errors.As(err, &un) {
 			return out, err
@@ -250,7 +268,7 @@ func (volCP) awaitHead(ctx context.Context, mountID, afterJob, from string, wait
 	}
 }
 
-func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled bool) (vold.HeadResp, error) {
+func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait time.Duration, settled, landed bool) (vold.HeadResp, error) {
 	var out vold.HeadResp
 	q := url.Values{}
 	if afterJob != "" {
@@ -261,6 +279,9 @@ func (volCP) headOnce(ctx context.Context, mountID, afterJob, from string, wait 
 	}
 	if from != "" {
 		q.Set("from", from)
+		if landed {
+			q.Set("fromLanded", "1")
+		}
 	}
 	q.Set("waitMs", fmt.Sprint(wait.Milliseconds()))
 	p := volPath("mounts/%s/head", url.PathEscape(mountID)) + "?" + q.Encode()
@@ -348,7 +369,15 @@ func (volCP) WaitApplied(ctx context.Context, mountID, commit string, wait time.
 
 // MetaFlushed reports that a commit's inline metadata is in S3; the control
 // plane may drop its copy.
+// Batched with the host's other reports when the control plane takes them
+// (vol_reports.go).
 func (volCP) MetaFlushed(ctx context.Context, volumeID, commitID string) error {
+	if vold.CPTakesReports() {
+		err := volMetaReports.do(ctx, volReportMeta, map[string]any{"commitId": commitID, "volumeId": volumeID}, 0, volReportMetaLinger)
+		if !errors.Is(err, errVolReportsGone) {
+			return err
+		}
+	}
 	return volPost(ctx, volPath("commits/%s/meta-flushed", url.PathEscape(commitID)), map[string]any{"volumeId": volumeID}, nil, 15*time.Second)
 }
 
@@ -382,11 +411,44 @@ func (volCP) LookupCommit(ctx context.Context, volumeID, mountID, commitID strin
 // BlocksFlushed reports fast-acked blocks of one commit ("" for blocks
 // whose commit is not known) whose S3 copy now exists.
 func (volCP) BlocksFlushed(ctx context.Context, commitID string, shas []string) error {
+	return volPost(ctx, volPath("blocks/flushed"), flushedBody(commitID, shas), nil, 15*time.Second)
+}
+
+func flushedBody(commitID string, shas []string) map[string]any {
 	body := map[string]any{"shas": shas}
 	if commitID != "" {
 		body["commitId"] = commitID
 	}
-	return volPost(ctx, volPath("blocks/flushed"), body, nil, 15*time.Second)
+	return body
+}
+
+var _ vold.BlocksBatchCP = volCP{}
+
+// BlocksFlushedBatch reports several commits' flushed blocks in one batched
+// report (vold.BlocksBatchCP), sent with whatever else the host has queued.
+// A control plane without the batched route gets one request per commit.
+func (volCP) BlocksFlushedBatch(ctx context.Context, reports []vold.FlushedReport) ([]error, error) {
+	bodies := make([]any, len(reports))
+	shas := make([]int, len(reports))
+	for i, r := range reports {
+		bodies[i], shas[i] = flushedBody(r.CommitID, r.Shas), len(r.Shas)
+	}
+	errs, err := volReports.doMany(ctx, volReportFlushed, bodies, shas, 0)
+	if !errors.Is(err, errVolReportsGone) {
+		return errs, err
+	}
+	errs = make([]error, len(reports))
+	for i, r := range reports {
+		var he *httpStatusError
+		if errs[i] = (volCP{}).BlocksFlushed(ctx, r.CommitID, r.Shas); errs[i] != nil && !(errors.As(errs[i], &he) && (he.status == 404 || he.status == 400)) {
+			// The CP is failing: the rest are sent next tick, not now.
+			for j := i + 1; j < len(errs); j++ {
+				errs[j] = errs[i]
+			}
+			break
+		}
+	}
+	return errs, nil
 }
 
 // volMetaMaxBytes bounds one metadata object read back from the CP.

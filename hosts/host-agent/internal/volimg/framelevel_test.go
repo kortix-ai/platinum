@@ -11,19 +11,17 @@ import (
 
 func TestPackLevelPolicy(t *testing.T) {
 	for _, c := range []struct {
-		name      string
-		full, whl bool
-		newBytes  int64
-		want      zstd.EncoderLevel
+		name     string
+		full     bool
+		newBytes int64
+		want     zstd.EncoderLevel
 	}{
-		{"a full pack of a small write is compressed at the bulk level", true, false, 8 << 20, frameLevelBulk},
-		{"the write's tail pack is not", false, false, 8 << 20, frameLevelTail},
-		{"a full pack at the budget is still bulk", true, false, bulkBudget, frameLevelBulk},
-		{"a full pack past the budget falls back to the tail level", true, false, bulkBudget + 1, frameLevelTail},
-		{"a whole-block plan keeps the default level", true, true, 8 << 20, zstd.SpeedDefault},
-		{"a whole-block tail keeps the default level", false, true, 8 << 20, zstd.SpeedDefault},
+		{"a full pack of a small write is compressed at the bulk level", true, 8 << 20, frameLevelBulk},
+		{"the write's tail pack is not", false, 8 << 20, frameLevelTail},
+		{"a full pack at the budget is still bulk", true, bulkBudget, frameLevelBulk},
+		{"a full pack past the budget falls back to the tail level", true, bulkBudget + 1, frameLevelTail},
 	} {
-		if got := packLevel(c.full, c.whl, c.newBytes); got != c.want {
+		if got := packLevel(c.full, c.newBytes); got != c.want {
 			t.Errorf("%s: level %v, want %v", c.name, got, c.want)
 		}
 	}

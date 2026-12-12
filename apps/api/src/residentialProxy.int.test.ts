@@ -21,7 +21,7 @@ const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWL
 const HOST = `host_resi_${process.pid}`, OTHER = `host_resi_other_${process.pid}`;
 let pg: ReturnType<typeof postgres> | null = null;
 let snapshot: any[] = [];
-let ORG = '', BROKE = '', TPL = '', RESI = '', PLAIN = '', ELSEWHERE = '', BROKE_SBX = '';
+let ORG = '', BROKE = '', TPL = '', RESI = '', PLAIN = '', ELSEWHERE = '', BROKE_SBX = '', ONE_EPOCH = '', PER_LIFE = '';
 const env = { u: process.env.IPROYAL_PROXY_USERNAME, p: process.env.IPROYAL_PROXY_PASSWORD };
 
 beforeAll(async () => {
@@ -57,6 +57,8 @@ beforeAll(async () => {
   PLAIN = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST });
   ELSEWHERE = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: OTHER });
   BROKE_SBX = await makeSandbox(pg, { orgId: BROKE, templateId: TPL, hostId: HOST });
+  ONE_EPOCH = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST });
+  PER_LIFE = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST });
   for (const id of [RESI, ELSEWHERE, BROKE_SBX]) {
     await pg`UPDATE sandboxes SET metadata = metadata || ${pg.json({ network } as any)} WHERE id = ${id}`;
   }
@@ -66,7 +68,7 @@ afterAll(async () => {
   if (env.u === undefined) delete process.env.IPROYAL_PROXY_USERNAME; else process.env.IPROYAL_PROXY_USERNAME = env.u;
   if (env.p === undefined) delete process.env.IPROYAL_PROXY_PASSWORD; else process.env.IPROYAL_PROXY_PASSWORD = env.p;
   if (!pg) return;
-  const ids = [RESI, PLAIN, ELSEWHERE, BROKE_SBX];
+  const ids = [RESI, PLAIN, ELSEWHERE, BROKE_SBX, ONE_EPOCH, PER_LIFE].filter(Boolean);
   await pg`DELETE FROM sandbox_egress_cursor WHERE sandbox_id IN ${pg(ids)}`;
   await pg`DELETE FROM sandbox_egress_hourly WHERE sandbox_id IN ${pg(ids)}`;
   await pg`DELETE FROM billing_events WHERE org_id IN ${pg([ORG, BROKE])}`;
@@ -118,6 +120,36 @@ dbTest('residential bytes become one charge per increase, separate from egress',
     .toEqual([['sandbox.residential_proxy', 'residential_bytes', 45 * MIB, 1024, 'usr_resi_int']]);
   const ledger = await pg!`SELECT amount_micros, description FROM credit_ledger WHERE org_id = ${ORG} AND type = 'usage'`;
   expect(ledger.map((l: any) => [Number(l.amount_micros), l.description])).toEqual([[-45, 'Residential proxy']]);
+});
+
+// A browser stopped and resumed on one host starts a new residential counter
+// at 0 each time (upstream.go). The cursor bills a counter only past its
+// epoch's highest value, so the host must mint an epoch per counter: three
+// lives of 40, 25 and 25 MiB under one epoch billed 40 MiB, the most any one
+// life reached.
+dbTest('a residential counter that restarts inside its epoch is billed only past its high-water mark; an epoch per life bills every byte', async () => {
+  const send = (sbx: string, recs: Array<[epoch: string, bytes: number, final?: boolean]>) =>
+    ingestNetUsage(HOST, recs.map(([epoch, bytes, final]) => ({ sandboxId: sbx, epoch, egressBytes: 0, residentialBytes: bytes, final })));
+  const billed = async (sbx: string) => Number((await pg!`SELECT COALESCE(SUM(residential_bytes), 0)::bigint AS r
+    FROM sandbox_egress_hourly WHERE sandbox_id = ${sbx}`)[0].r) / MIB;
+
+  // One epoch for the agent's life, as the host sent it before the fix.
+  for (const recs of [[['rp1111aaaa', 30 * MIB]], [['rp1111aaaa', 40 * MIB]], [['rp1111aaaa', 40 * MIB, true]],
+                      [['rp1111aaaa', 25 * MIB]], [['rp1111aaaa', 25 * MIB, true]],
+                      [['rp1111aaaa', 5 * MIB]], [['rp1111aaaa', 25 * MIB]], [['rp1111aaaa', 25 * MIB, true]]] as const) {
+    expect((await send(ONE_EPOCH, recs as any)).acked.length).toBe(1);
+  }
+  expect(await billed(ONE_EPOCH)).toBe(40);
+
+  // An epoch per life. The second life's first report shares a batch with the
+  // first life's final (the stop's flush was still queued): both are opened and acked.
+  expect((await send(PER_LIFE, [['rp00000000000000a1', 30 * MIB]])).acked.length).toBe(1);
+  expect((await send(PER_LIFE, [['rp00000000000000a1', 40 * MIB, true], ['rp00000000000000a2', 10 * MIB]])).acked)
+    .toEqual([{ sandboxId: PER_LIFE, epoch: 'rp00000000000000a1' }, { sandboxId: PER_LIFE, epoch: 'rp00000000000000a2' }]);
+  await send(PER_LIFE, [['rp00000000000000a2', 25 * MIB, true]]);
+  await send(PER_LIFE, [['rp00000000000000a3', 5 * MIB]]);
+  await send(PER_LIFE, [['rp00000000000000a3', 25 * MIB, true]]);
+  expect(await billed(PER_LIFE)).toBe(90);
 });
 
 dbTest('the charge feed pages oldest first, resumes from a cursor, and holds back the last two minutes', async () => {

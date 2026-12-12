@@ -103,7 +103,7 @@ func prewarmFixture(t *testing.T) (*Daemon, *countingStore, CommitRef) {
 	for i, b := range blocks {
 		h, _, _ := st.Put(context.Background(), "org", b)
 		s, _ := ParseSha(h)
-		img.Blocks[i] = s
+		img.Set(i, s)
 	}
 	desc, bodies := img.Describe(nil)
 	for s, body := range bodies {
@@ -186,7 +186,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 		}
 	}
 	m, _, _ := d.loadImage(context.Background(), "org", "vol_1", ref)
-	for i, s := range m.Blocks {
+	for i, s := range m.Range(0, m.NBlocks()) {
 		if !s.IsZero() && !d.l1.Has("org", s.String()) {
 			t.Fatalf("block %d not in L1 after the prewarm", i)
 		}
@@ -201,7 +201,7 @@ func TestPrewarmFillsL1OnceAndJoins(t *testing.T) {
 	if err != nil || r.Dropped != 7 {
 		t.Fatalf("drop %+v, %v", r, err)
 	}
-	if d.l1.Has("org", m.Blocks[6].String()) {
+	if d.l1.Has("org", m.At(6).String()) {
 		t.Fatal("block still in L1 after the drop")
 	}
 }
@@ -227,9 +227,9 @@ func TestPrewarmPinnedBlockSurvivesDrop(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, _, _ := d.loadImage(context.Background(), "org", "vol_1", ref)
-	d.l1.Pin("org", m.Blocks[6].String())
+	d.l1.Pin("org", m.At(6).String())
 	r, err := d.Prewarm(context.Background(), PrewarmReq{OrgID: "org", VolumeID: "vol_1", Commit: ref, Drop: true})
-	if err != nil || r.Dropped != 6 || !d.l1.Has("org", m.Blocks[6].String()) {
+	if err != nil || r.Dropped != 6 || !d.l1.Has("org", m.At(6).String()) {
 		t.Fatalf("drop %+v, %v: a pinned block must stay", r, err)
 	}
 }
@@ -238,43 +238,3 @@ func TestPrewarmPinnedBlockSurvivesDrop(t *testing.T) {
 // them, when a read on the host waits on a fetch: the prewarm returns as
 // soon as the boot set is in, and gives back its slot. With no read
 // waiting they are fetched.
-func TestPrewarmTraceTailSkipsWhileAReadWaits(t *testing.T) {
-	d, _, ref := prewarmFixture(t)
-	m, _, err := d.loadImage(context.Background(), "org", "vol_1", ref)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var blks []int64
-	seen := map[Sha]bool{}
-	for i, s := range m.Blocks {
-		if !s.IsZero() && !seen[s] {
-			seen[s] = true
-			blks = append(blks, int64(i))
-		}
-	}
-	if len(blks) < 4 {
-		t.Fatalf("fixture has %d distinct blocks", len(blks))
-	}
-	in := func(b int64) bool { return d.l1.Has("org", m.Blocks[b].String()) }
-	req := PrewarmReq{OrgID: "org", VolumeID: "vol_1", Commit: ref, Blocks: blks, BootBlocks: 2}
-	d.l1.Waiting.Store(1)
-	r, err := d.Prewarm(context.Background(), req)
-	if err != nil || r.Fetched+r.Local != 2 || r.Skipped != len(blks)-2 {
-		t.Fatalf("with a read waiting: %+v, %v; want the 2 boot blocks and %d skipped", r, err, len(blks)-2)
-	}
-	for _, b := range blks[2:] {
-		if in(b) {
-			t.Fatalf("tail block %d fetched while a read waited", b)
-		}
-	}
-	d.l1.Waiting.Store(0)
-	r, err = d.Prewarm(context.Background(), req)
-	if err != nil || r.Skipped != 0 || r.Fetched != len(blks)-2 {
-		t.Fatalf("with no read waiting: %+v, %v", r, err)
-	}
-	for _, b := range blks {
-		if !in(b) {
-			t.Fatalf("block %d not fetched", b)
-		}
-	}
-}

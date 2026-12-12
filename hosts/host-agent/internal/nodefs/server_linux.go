@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -23,15 +24,18 @@ import (
 )
 
 // MaxWrite is the largest WRITE payload (and READ reply) a session
-// negotiates. It bounds a frame (nodefswire.MaxPayload) and the messages
-// on the session's internal seqpacket pair to go-fuse, whose send buffer
-// must hold one whole. The guest relay sizes its buffers from the same
-// number.
+// negotiates with a relay that does not offer nodefswire.FeatureBigIO. It
+// bounds the messages on the session's internal seqpacket pair to go-fuse,
+// whose send buffer must hold one whole. Such a relay sizes its buffers from
+// the same number.
 const MaxWrite = 128 << 10
 
-// bufSize holds any FUSE message either way: a WRITE request or READ reply
-// (headers plus MaxWrite) with room to spare.
+// bufSize holds any FUSE message either way of a MaxWrite session: a WRITE
+// request or READ reply (headers plus MaxWrite) with room to spare.
 const bufSize = MaxWrite + 64<<10
+
+// bigBufSize holds any FUSE message of a big-I/O session (BigIO payloads).
+const bigBufSize = nodefswire.BigIO + 64<<10
 
 // Options says what one guest channel serves.
 type Options struct {
@@ -96,9 +100,33 @@ type Config struct {
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
 	MaxQueued int
+	// MaxRetained bounds the bytes of replies a session keeps for its
+	// guest to acknowledge (the buffers they hold, which a resume
+	// resends). A correct relay acknowledges within a millisecond; a guest
+	// that does not would grow the server's memory, which every volume on
+	// the host shares, so past it the session ends. Zero means 256 MiB.
+	MaxRetained int
+	// MaxRetainedPerPeer bounds the bytes of unacknowledged replies one
+	// peer's sessions keep together: MaxRetained alone lets a guest hold
+	// MaxSessionsPerPeer times it. Past it, the peer's session keeping the
+	// most ends; its other sessions and other guests go on. Zero means 1 GiB.
+	MaxRetainedPerPeer int
 	// HandshakeTimeout bounds the wait for HELLO and for INIT. Zero means
 	// 10 seconds.
 	HandshakeTimeout time.Duration
+	// MaxHandlesPerPeer bounds the files and directory streams one peer's
+	// sessions hold open at once; past it OPEN, CREATE and OPENDIR answer
+	// EMFILE. Each holds a host fd in this process, whose fd limit every
+	// guest on the host shares: without a bound one guest opening files
+	// until it runs out of its own limit takes the host's. Zero means 16384.
+	MaxHandlesPerPeer int
+	// MaxSessionsPerPeer bounds the sessions one peer holds (attached,
+	// waiting or dormant). A dormant session keeps its root fd and its
+	// socket pair for DormantTTL, so a guest that connects and drops in a
+	// loop would otherwise pile them up. A new session past the bound
+	// ends the peer's oldest detached one, or is refused if all are
+	// attached. Zero means 64.
+	MaxSessionsPerPeer int
 }
 
 // Hub serves guest channels and groups the sessions that serve the same
@@ -110,8 +138,93 @@ type Hub struct {
 	mu       sync.Mutex
 	groups   map[string]*group
 	sessions map[uint64]*Session
+	// alias: a root path -> the share root it names; served: a share root
+	// -> the path it is served from, when another (Reroot, reroot_linux.go).
+	alias  map[string]string
+	served map[string]string
+	// moving: a share root -> the gate of the Reroot moving its sessions'
+	// files (a session that starts meanwhile waits behind it too)
+	moving map[string]*rerootGate
+	// rerootMu orders Reroots.
+	rerootMu sync.Mutex
 
 	obs observed // observe_linux.go
+
+	// handles: peer -> *atomic.Int64, the files and directory streams its
+	// sessions hold (Config.MaxHandlesPerPeer)
+	handles sync.Map
+	// retained: peer -> *peerRetained, the reply bytes its sessions keep
+	// unacknowledged (Config.MaxRetainedPerPeer)
+	retained sync.Map
+
+	// Directory leases (lease_linux.go): the table of each root, lease
+	// ids, and the keeper that watches the host client's leases.
+	lmu        sync.Mutex
+	leaseTabs  map[string]*leaseTable
+	leaseIDs   atomic.Uint64
+	keeperOnce sync.Once
+}
+
+// peerHandles is the open-handle count of peer's sessions.
+func (h *Hub) peerHandles(peer string) *atomic.Int64 {
+	if v, ok := h.handles.Load(peer); ok {
+		return v.(*atomic.Int64)
+	}
+	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	return v.(*atomic.Int64)
+}
+
+// peerRetained is what one peer's sessions keep unacknowledged together.
+type peerRetained struct {
+	bytes  atomic.Int64
+	ending atomic.Bool // a session is being ended for MaxRetainedPerPeer
+}
+
+// add moves the account by n bytes and returns it (0 with none: a session
+// made without a hub).
+func (p *peerRetained) add(n int) int64 {
+	if p == nil {
+		return 0
+	}
+	return p.bytes.Add(int64(n))
+}
+
+// peerRetainedOf is peer's retained-reply account.
+func (h *Hub) peerRetainedOf(peer string) *peerRetained {
+	if v, ok := h.retained.Load(peer); ok {
+		return v.(*peerRetained)
+	}
+	v, _ := h.retained.LoadOrStore(peer, new(peerRetained))
+	return v.(*peerRetained)
+}
+
+// endBiggestRetainer ends the session of peer that keeps the most reply
+// bytes unacknowledged: the peer is over Config.MaxRetainedPerPeer.
+func (h *Hub) endBiggestRetainer(peer string) {
+	if h.peerRetainedOf(peer).bytes.Load() <= int64(h.cfg.MaxRetainedPerPeer) {
+		return // a session ended meanwhile
+	}
+	h.mu.Lock()
+	var victim *Session
+	most := 0
+	for _, s := range h.sessions {
+		if s.peer != peer {
+			continue
+		}
+		s.ch.rmu.Lock()
+		n := s.ch.retainedBytes
+		s.ch.rmu.Unlock()
+		if n > most {
+			victim, most = s, n
+		}
+	}
+	h.mu.Unlock()
+	if victim == nil {
+		return
+	}
+	victim.ch.overRetained.Store(true)
+	victim.opts.Logger.Printf("nodefs: session %x: its guest's sessions left more than %d bytes of replies unacknowledged (%d in this one); ending the session", victim.id, h.cfg.MaxRetainedPerPeer, most)
+	victim.end(nodefswire.RejectClosed, "too many unacknowledged replies")
 }
 
 // NewHub returns an empty Hub.
@@ -128,10 +241,23 @@ func NewHub(cfg Config) *Hub {
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
 	}
+	if cfg.MaxRetained <= 0 {
+		cfg.MaxRetained = 256 << 20
+	}
+	if cfg.MaxRetainedPerPeer <= 0 {
+		cfg.MaxRetainedPerPeer = 1 << 30
+	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
-	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session)}
+	if cfg.MaxHandlesPerPeer <= 0 {
+		cfg.MaxHandlesPerPeer = 16384
+	}
+	if cfg.MaxSessionsPerPeer <= 0 {
+		cfg.MaxSessionsPerPeer = 64
+	}
+	return &Hub{cfg: cfg, groups: make(map[string]*group), sessions: make(map[uint64]*Session),
+		alias: make(map[string]string), served: make(map[string]string), moving: make(map[string]*rerootGate)}
 }
 
 // group is the live sessions of one Root.
@@ -149,15 +275,29 @@ type Session struct {
 	groupKey string
 	opts     Options
 	subdir   string // cleaned Subdir, "" for the whole root
+	// maxIO is the session's max_write and largest READ: MaxWrite, or
+	// nodefswire.BigIO for a relay that offers it. Set before INIT.
+	maxIO int
 
 	id       uint64
 	token    nodefswire.Token
 	peer     string
 	attachID string
+	born     time.Time
+	// handles counts the open files and directory streams of every
+	// session of peer (Hub.peerHandles), this one's included.
+	handles *atomic.Int64
 
-	rootFd  int    // O_PATH directory fd of Root/Subdir
-	rootDev uint64 // st_dev of the root: lookups never cross a mount
-	root    *node
+	// rootp is the O_PATH directory fd of Root/Subdir and its st_dev
+	// (lookups never cross a mount), swapped by a Reroot; rootMu orders a
+	// swap with the session's end (rootClosed).
+	rootp      atomic.Pointer[rootRef]
+	rootMu     sync.Mutex
+	rootClosed bool
+	// moving is set while a Reroot moves this session's files onto its new
+	// root: ops that resolve from the root wait for it (rerootGate).
+	moving atomic.Pointer[rerootGate]
+	root   *node
 
 	server *fuse.Server
 	ch     channel
@@ -167,10 +307,66 @@ type Session struct {
 	dirs    map[*dirStream]struct{} // nil once torn down
 
 	events  chan event
+	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
+	// staleArms: guest thread id -> staleArm, the last ESTALE it got for a
+	// replaced file (secondStale)
+	staleArms sync.Map
+	// stalePaths: path -> time of the last ESTALE for a replaced file there
+	// (secondStale)
+	stalePaths sync.Map
+	// staleLog*: noteStale's rate limit
+	staleLogSec     atomic.Int64
+	staleLogN       atomic.Int64
+	staleLogDropped atomic.Int64
+
+	// fileAttr is how long the guest may cache a file's attributes, in
+	// nanoseconds (attr_linux.go): fileAttrTimeout if its relay delivers
+	// attribute invalidations in order, else 0. Set at every HELLO.
+	fileAttr atomic.Int64
+	// storeOK: the guest's relay writes a FUSE_NOTIFY_STORE in line
+	// (store_linux.go); stores counts the ones sent. Set at every HELLO.
+	storeOK atomic.Bool
+	stores  atomic.Uint64
+
+	// What the guest may hold of its files' attributes (attr_linux.go
+	// sentAttrs): the record by FUSE node id, the numbering of requests
+	// answering with attributes, whether a READDIRPLUS was answered (its
+	// entries are not recorded, so no open trusts the record after one),
+	// the node id of each OPEN being served (by cancel channel), how many
+	// opens kept the guest's attributes, and how many replies were found
+	// stale after one did.
+	sentMu    sync.Mutex
+	sent      map[uint64]sentAttrs
+	attrSeq   atomic.Uint64
+	plusSeen  atomic.Bool
+	openID    sync.Map
+	attrSkips atomic.Uint64
+	attrStale atomic.Uint64
+
+	// Directory leases (lease_linux.go): whether the relay takes them, the
+	// root's table, this session's leases by id and by FUSE node id, the
+	// directories its MKDIRs made (by cancel channel, for the grant), and
+	// counts.
+	leaseOK         atomic.Bool
+	namesOK         atomic.Bool // grants may list names (FeatureLeaseNames)
+	behindOK        atomic.Bool // FLUSHes may be answered by the relay (FeatureFlushBehind)
+	lt              atomic.Pointer[leaseTable]
+	leaseMu         sync.Mutex
+	leases          map[uint64]*dirLease
+	leaseByNode     map[uint64]*dirLease
+	mkdirs          sync.Map
+	misses          sync.Map // LOOKUPs that found nothing, by cancel channel: the directory (grantDir)
+	leaseGrants     atomic.Uint64
+	leaseRevokes    atomic.Uint64
+	leaseTimeouts   atomic.Uint64
+	leaseListed     atomic.Uint64
+	behindPublishes atomic.Uint64
+	noGrant         atomic.Int64  // no lease before then (unix ns): an answered close failed (behindFailed)
+	renewSlots      chan struct{} // NoteRenews being answered (maxRenews)
 
 	torn     sync.Once
 	done     chan struct{}
@@ -238,6 +434,9 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 	if hello.Session != 0 {
 		h.mu.Lock()
 		s := h.sessions[hello.Session]
+		// A grant may name its root by the path it was served from before
+		// a Reroot or by the one it is served from now: the same share.
+		att.Options.Root = h.canonLocked(att.Options.Root)
 		h.mu.Unlock()
 		// One answer for every mismatch: a guest learns nothing about
 		// sessions that are not its own.
@@ -253,17 +452,19 @@ func (h *Hub) ServeConn(ctx context.Context, conn net.Conn, peer string) (*Sessi
 			reject(conn, nodefswire.RejectUnauthorized, "attachment changed")
 			return nil, ErrUnauthorized
 		}
+		s.setFeatures(hello.Features)
 		if err := s.attach(conn, hello.Recv, true); err != nil {
 			return nil, err
 		}
 		return s, nil
 	}
 
-	s, err := h.newSession(att, peer)
+	s, err := h.newSession(att, peer, hello.Features&nodefswire.FeatureBigIO != 0)
 	if err != nil {
 		reject(conn, nodefswire.RejectUnauthorized, err.Error())
 		return nil, err
 	}
+	s.setFeatures(hello.Features)
 	if err := s.attach(conn, 0, false); err != nil {
 		s.end(nodefswire.RejectClosed, "")
 		return nil, err
@@ -301,7 +502,8 @@ func reject(conn net.Conn, code nodefswire.RejectCode, msg string) {
 	conn.Close()
 }
 
-func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
+// newSession opens a session; bigIO: the relay offers nodefswire.FeatureBigIO.
+func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, error) {
 	opts := att.Options
 	if opts.Root == "" || !filepath.IsAbs(opts.Root) {
 		return nil, fmt.Errorf("nodefs: root %q must be an absolute path", opts.Root)
@@ -319,26 +521,28 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := h.makeRoomFor(peer); err != nil {
+		return nil, err
+	}
 
-	base, err := unix.Open(opts.Root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("nodefs: open root: %w", err)
-	}
-	rootFd := base
-	if sub != "" {
-		rootFd, err = unix.Openat2(base, sub, &unix.OpenHow{
-			Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-			Resolve: resolveFlags,
-		})
-		unix.Close(base)
-		if err != nil {
-			return nil, fmt.Errorf("nodefs: open subdir %q: %w", sub, err)
+	// A root moved by a Reroot is served from where it went; the session
+	// keeps the root its grant names as its share's identity.
+	h.mu.Lock()
+	key := h.canonLocked(opts.Root)
+	servedAt := h.servedLocked(key)
+	h.mu.Unlock()
+	opts.Root = key
+	rootFd, rootDev, err := openRoot(servedAt, sub)
+	if err != nil && errors.Is(err, unix.ENOENT) && sub != "" && !opts.ReadOnly {
+		// A writable mount of a folder that does not exist yet starts it
+		// empty, as a block volume's sub_path mount does.
+		if merr := mkdirBeneath(servedAt, sub); merr != nil {
+			return nil, merr
 		}
+		rootFd, rootDev, err = openRoot(servedAt, sub)
 	}
-	var st unix.Stat_t
-	if err := unix.Fstat(rootFd, &st); err != nil {
-		unix.Close(rootFd)
-		return nil, fmt.Errorf("nodefs: stat root: %w", err)
+	if err != nil {
+		return nil, err
 	}
 	// go-fuse speaks to a SOCK_SEQPACKET pair, one FUSE message per socket
 	// message, exactly as on P0's seqpacket channel; the session's
@@ -348,26 +552,38 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
-	growSocketBuffers(pair[0])
-	growSocketBuffers(pair[1])
+	bigOK := growSocketBuffers(pair[0])
+	bigOK = growSocketBuffers(pair[1]) && bigOK
 
 	s := &Session{
 		hub:      h,
-		groupKey: filepath.Clean(opts.Root),
+		groupKey: key,
 		opts:     opts,
 		subdir:   sub,
 		peer:     peer,
 		attachID: att.ID,
-		rootFd:   rootFd,
-		rootDev:  st.Dev,
+		born:     time.Now(),
+		handles:  h.peerHandles(peer),
 		files:    make(map[*file]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
 		served:   make(chan struct{}),
 		teardown: make(chan struct{}),
+
+		leases:      map[uint64]*dirLease{},
+		leaseByNode: map[uint64]*dirLease{},
+		renewSlots:  make(chan struct{}, maxRenews),
 	}
+	s.ch.peerRetained = h.peerRetainedOf(peer)
+	s.rootp.Store(newRootRef(rootFd, rootDev))
 	s.root = &node{s: s}
+	// The transfer size is fixed for the session's life (INIT is answered
+	// once, and a resume keeps it), before the channel's goroutines start.
+	s.maxIO = MaxWrite
+	if bigIO && bigOK {
+		s.maxIO = nodefswire.BigIO
+	}
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
 
@@ -378,7 +594,18 @@ func (h *Hub) newSession(att Attachment, peer string) (*Session, error) {
 		s.id = binary.LittleEndian.Uint64(b[:])
 	}
 	h.sessions[s.id] = s
+	now := h.servedLocked(key)
+	if g := h.moving[key]; g != nil {
+		s.moving.Store(g)
+	}
 	h.mu.Unlock()
+	if now != servedAt {
+		// Rerooted while this session opened its root: no op has run on it
+		// yet, so it simply takes the new one.
+		if fd, dev, err := openRoot(now, sub); err == nil {
+			s.rootp.Swap(newRootRef(fd, dev)).put()
+		}
+	}
 	return s, nil
 }
 
@@ -415,7 +642,7 @@ func (s *Session) start() {
 		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
 		s.end(nodefswire.RejectClosed, "init failed")
 		close(s.served)
-		unix.Close(s.rootFd)
+		s.closeRoot()
 		close(s.done)
 		return
 	}
@@ -429,7 +656,7 @@ func (s *Session) start() {
 	// Only now is no handler running, so the root fd can no longer be in
 	// use by a resolve: closing it earlier could hand its number to another
 	// open and point a resolve somewhere else.
-	unix.Close(s.rootFd)
+	s.closeRoot()
 	close(s.done)
 }
 
@@ -460,7 +687,126 @@ func (r *rawFS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.At
 		r.s.byPath.Store(cancel, struct{}{})
 		defer r.s.byPath.Delete(cancel)
 	}
-	return r.RawFileSystem.GetAttr(cancel, in, out)
+	start := r.s.attrStart()
+	st := r.RawFileSystem.GetAttr(cancel, in, out)
+	if st == fuse.OK && r.s.noteAttrs(in.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+// The requests below answer with a file's attributes: each is numbered
+// before it reads them, and its reply is recorded before it is sent
+// (attr_linux.go sentAttrs).
+
+func (r *rawFS) entry(start uint64, st fuse.Status, out *fuse.EntryOut) fuse.Status {
+	if st == fuse.OK && r.s.noteAttrs(out.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(out.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.entry(start, r.RawFileSystem.Lookup(cancel, h, name, out), out)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Unlink(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Unlink(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+func (r *rawFS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	st := r.RawFileSystem.Rmdir(cancel, h, name)
+	if n, ok := r.s.misses.LoadAndDelete(cancel); ok {
+		r.s.grantDir(h.Unique, h.NodeId, n.(*node))
+	}
+	return st
+}
+
+// Flush holds a FLUSH the relay answered itself back by
+// testBehindDelay (tests).
+func (r *rawFS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
+	if in.Unused == nodefswire.FlushBehindMark {
+		if d := testBehindDelay.Load(); d > 0 {
+			time.Sleep(time.Duration(d))
+		}
+	}
+	return r.RawFileSystem.Flush(cancel, in)
+}
+
+func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Create(cancel, in, name, out), &out.EntryOut)
+}
+
+func (r *rawFS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Mknod(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.entry(start, r.RawFileSystem.Mkdir(cancel, in, name, out), out)
+	if g, ok := r.s.mkdirs.LoadAndDelete(cancel); ok && st == fuse.OK {
+		// The grant goes out ahead of this reply (lease_linux.go).
+		r.s.grant(in.Unique, out.NodeId, g.(mkdirGrant))
+	}
+	return st
+}
+
+func (r *rawFS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Link(cancel, in, name, out), out)
+}
+
+func (r *rawFS) Symlink(cancel <-chan struct{}, h *fuse.InHeader, target, name string, out *fuse.EntryOut) fuse.Status {
+	start := r.s.attrStart()
+	return r.entry(start, r.RawFileSystem.Symlink(cancel, h, target, name, out), out)
+}
+
+func (r *rawFS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.RawFileSystem.SetAttr(cancel, in, out)
+	if st == fuse.OK && r.s.noteAttrs(in.NodeId, &out.Attr, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) Statx(cancel <-chan struct{}, in *fuse.StatxIn, out *fuse.StatxOut) fuse.Status {
+	start := r.s.attrStart()
+	st := r.RawFileSystem.Statx(cancel, in, out)
+	if r.s.unknownAttrs(in.NodeId, start) {
+		r.s.staleAttrs(in.NodeId)
+	}
+	return st
+}
+
+func (r *rawFS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	r.s.plusSeen.Store(true) // not offered (mountOptions); its entries are not recorded
+	return r.RawFileSystem.ReadDirPlus(cancel, in, out)
+}
+
+func (r *rawFS) Forget(nodeid, nlookup uint64) {
+	r.s.forgetAttrs(nodeid)
+	r.s.leaseForget(nodeid)
+	r.RawFileSystem.Forget(nodeid, nlookup)
+}
+
+// Open makes the open's node id known to the node (openNodeID).
+func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	r.s.openID.Store(cancel, in.NodeId)
+	defer r.s.openID.Delete(cancel)
+	return r.RawFileSystem.Open(cancel, in, out)
 }
 
 // OpenDir sets the reply's open flags to exactly what the node chose: the
@@ -498,7 +844,7 @@ func (s *Session) getattrByPath(ctx context.Context) bool {
 
 func (s *Session) mountOptions() *fuse.MountOptions {
 	return &fuse.MountOptions{
-		MaxWrite:      MaxWrite,
+		MaxWrite:      s.maxIO,
 		MaxBackground: 64,
 		Name:          "nodefs",
 		FsName:        "nodefs",
@@ -524,14 +870,35 @@ func (s *Session) mountOptions() *fuse.MountOptions {
 		// for close-to-open: every open drops the page cache, a read past
 		// the cached size refreshes it, and a short READ shrinks it. Pages
 		// of a file another guest keeps open are dropped by our explicit
-		// FUSE_NOTIFY_INVAL_INODE instead.
-		ExplicitDataCacheControl: true,
+		// FUSE_NOTIFY_INVAL_INODE too.
+		//
+		// Nor EXPLICIT_INVAL_DATA: without it the guest kernel drops a
+		// file's pages itself when an attribute reply changes its size.
+		// That is what keeps a reader with the file open from reading
+		// zeros: a short READ ends inside a page, which the kernel fills
+		// with zeros past the end and caches; when another writer (a
+		// peer guest, or another host's client of a shared volume, which
+		// no notification of ours covers) grows the file, the guest's
+		// next GETATTR, up to fileAttrTimeout later, brings the new
+		// size, and with that page still cached its zeros would be read
+		// as the bytes written there. Our FUSE_NOTIFY_INVAL_INODE is
+		// asynchronous and comes later or never; the kernel's own drop
+		// happens in the syscall that learns the size, before it reads.
+		//
 		// Passthrough registers backing fds with an ioctl on /dev/fuse,
 		// which a socket does not have. Writeback caching would let a
 		// guest pick O_APPEND offsets from its own cached size.
-		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE,
-		Logger:               s.opts.Logger,
-		Debug:                s.opts.Debug,
+		DisabledCapabilities: fuse.CAP_PASSTHROUGH | fuse.CAP_WRITEBACK_CACHE | fuse.CAP_AUTO_INVAL_DATA | fuse.CAP_EXPLICIT_INVAL_DATA,
+		// ASYNC_DIO: an asynchronous direct I/O (io_submit, io_uring)
+		// goes out as a background request and returns, so a guest
+		// with 16 reads queued has 16 in flight here, not one. Without
+		// it the guest kernel waits for each reply before io_submit
+		// returns, and any queue depth runs as depth 1. The kernel still
+		// sends a write that extends the file synchronously, and each
+		// request is a pread/pwrite on the host fd, as before.
+		ExtraCapabilities: fuse.CAP_ASYNC_DIO,
+		Logger:            s.opts.Logger,
+		Debug:             s.opts.Debug,
 	}
 }
 
@@ -559,11 +926,17 @@ func (s *Session) Dropped() uint64 { return s.dropped.Load() }
 // whichever of end or the end of Serve comes first.
 func (s *Session) tearDown() {
 	s.torn.Do(func() {
+		// its replies' bytes leave the peer's account before it leaves the
+		// hub: endBiggestRetainer never sees the account over for a
+		// session it can no longer find
+		s.ch.releaseRetained()
 		s.hub.leave(s)
 		close(s.teardown)
+		s.endLeases()
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil
+		s.handles.Add(-int64(len(files) + len(dirs)))
 		s.filesMu.Unlock()
 		for f := range files {
 			f.close()
@@ -630,7 +1003,9 @@ func (h *Hub) ClosePeer(peer string, wait time.Duration) int {
 // file system mounted there can be unmounted. A dormant session holds its
 // root open until it expires; a root about to go away must not wait for that.
 func (h *Hub) CloseRoot(root string, wait time.Duration) int {
-	key := filepath.Clean(root)
+	h.mu.Lock()
+	key := h.canonLocked(root)
+	h.mu.Unlock()
 	return h.closeWhere(func(s *Session) bool { return s.groupKey == key }, wait)
 }
 
@@ -670,39 +1045,100 @@ func (h *Hub) Sessions() int {
 	return len(h.sessions)
 }
 
-func (s *Session) addFile(f *file) bool {
+// ErrTooManySessions refuses a new session of a peer that holds
+// Config.MaxSessionsPerPeer sessions, every one of them attached.
+var ErrTooManySessions = errors.New("nodefs: the peer holds too many sessions")
+
+// makeRoomFor keeps peer under Config.MaxSessionsPerPeer before it opens a
+// new session: past it, the peer's oldest detached session (dormant or
+// waiting for its guest) ends. One still in its handshake is not taken.
+func (h *Hub) makeRoomFor(peer string) error {
+	for {
+		h.mu.Lock()
+		n := 0
+		var victim *Session
+		for _, s := range h.sessions {
+			if s.peer != peer {
+				continue
+			}
+			n++
+			if s.Attached() || time.Since(s.born) < h.cfg.HandshakeTimeout {
+				continue
+			}
+			if victim == nil || s.born.Before(victim.born) {
+				victim = s
+			}
+		}
+		h.mu.Unlock()
+		if n < h.cfg.MaxSessionsPerPeer {
+			return nil
+		}
+		if victim == nil {
+			return ErrTooManySessions
+		}
+		victim.end(nodefswire.RejectClosed, "the guest holds too many sessions") // leaves h.sessions (tearDown)
+	}
+}
+
+// addFile puts f in the session's table: 0, EIO (the session was torn down
+// while the open was in flight) or EMFILE (the peer holds
+// Config.MaxHandlesPerPeer handles).
+func (s *Session) addFile(f *file) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.files == nil {
-		return false // torn down while the open was in flight
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.files[f] = struct{}{}
+	return 0
+}
+
+// takeHandle counts one more open handle of the peer, unless it holds as
+// many as it may.
+func (s *Session) takeHandle() bool {
+	if s.handles.Add(1) > int64(s.hub.cfg.MaxHandlesPerPeer) {
+		s.handles.Add(-1)
+		return false
+	}
 	return true
+}
+
+// handlesFull: the peer may open no more handles now.
+func (s *Session) handlesFull() bool {
+	return s.handles.Load() >= int64(s.hub.cfg.MaxHandlesPerPeer)
 }
 
 func (s *Session) removeFile(f *file) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.files != nil {
+	if _, ok := s.files[f]; ok {
 		delete(s.files, f)
+		s.handles.Add(-1)
 	}
 }
 
-func (s *Session) addDir(d *dirStream) bool {
+func (s *Session) addDir(d *dirStream) syscall.Errno {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if s.dirs == nil {
-		return false
+		return syscall.EIO
+	}
+	if !s.takeHandle() {
+		return syscall.EMFILE
 	}
 	s.dirs[d] = struct{}{}
-	return true
+	return 0
 }
 
 func (s *Session) removeDir(d *dirStream) {
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
-	if s.dirs != nil {
+	if _, ok := s.dirs[d]; ok {
 		delete(s.dirs, d)
+		s.handles.Add(-1)
 	}
 }
 
@@ -749,8 +1185,10 @@ func cleanSubdir(sub string) (string, error) {
 
 // growSocketBuffers makes room for many messages in flight. A unix
 // seqpacket message must also fit the send buffer whole. Root may exceed
-// wmem_max with the FORCE variants; failure only costs throughput.
-func growSocketBuffers(fd int) {
+// wmem_max with the FORCE variants; failure only costs throughput. It says
+// whether the send buffer holds a few big-I/O messages (bigBufSize): only
+// then may the session negotiate nodefswire.BigIO.
+func growSocketBuffers(fd int) bool {
 	const want = 4 << 20
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, want)
@@ -758,4 +1196,7 @@ func growSocketBuffers(fd int) {
 	if unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, want) != nil {
 		unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, want)
 	}
+	// Linux reports twice what was set (the bookkeeping overhead).
+	got, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
+	return err == nil && got >= 4*bigBufSize
 }

@@ -6,6 +6,8 @@
 //     claim group (the roll-up and flyer codes are one $100, not two)
 //   - a public code may say why (already_claimed, ended); a private one stays
 //     uniform (promotion_unavailable)
+//   - the claim page's status read answers "claimed" exactly when redeem would
+//     refuse, so a second visit never shows a button that can only fail
 //   - the credit expires: the sweep takes back exactly what is unspent, never
 //     the org's cash, and a replay moves nothing
 //   - a promo org is still a free org: no cash on the ledger, no inference
@@ -18,12 +20,13 @@ import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, cleanupOrg } from './test/factories';
 import {
-  redeemPromotion, publicPromotionPreview, promoGuardsReady,
+  redeemPromotion, publicPromotionPreview, promoGuardsReady, promotionClaimStatus,
   PromotionUnavailableError, PromotionRefusedError,
 } from './promotions';
-import { expireRedemption, expireDuePromotions } from './promotionExpiry';
+import { expireRedemption, expireDuePromotions, warnExpiringPromotions } from './promotionExpiry';
 import { useCredits, applyCreditAdjustment } from './credits';
 import { inferencePaidFor, _resetInferencePaidCache } from './inferencePaid';
+import { K, setConfig, resetConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const ORGS: string[] = [];
@@ -156,6 +159,101 @@ dbTest('the public preview answers only for a public code, and never names the c
   expect(await publicPromotionPreview(code('NONE'))).toBeNull();
 });
 
+dbTest('claim status says "claimed" exactly when redeem would refuse: this link, the group, another workspace, the same inbox', async () => {
+  const g = group('st');
+  const roll = code('SR'); const fly = code('SF');
+  await promo({ code: roll, group: g, ttlS: 7 * 86_400, isPublic: true }); await promo({ code: fly, group: g, isPublic: true });
+  const local = `st${run.toLowerCase()}${seq++}`;
+  const a = await user(`${local}@gmail.com`);
+  const o = await org();
+  const status = (c: string, orgId: string, userId: string | null) => promotionClaimStatus({ code: c, orgId, userId });
+
+  // Nobody has claimed yet: the page may draw the button.
+  expect(await status(roll, o, a)).toEqual({ claimed: false, on_this_org: false, expires_at: null, expired: false });
+  const r = await redeemPromotion({ code: roll, orgId: o, actorUserId: a });
+  // Back on the same link (lower case, as printed), same workspace: claimed here, with its expiry.
+  expect(await status(roll.toLowerCase(), o, a))
+    .toEqual({ claimed: true, on_this_org: true, expires_at: r.expiresAt!.toISOString(), expired: false });
+  // The other printed link of the same offer.
+  expect(await status(fly, o, a)).toMatchObject({ claimed: true, on_this_org: true });
+  // The same person in a second workspace: claimed, but not on this one.
+  const o2 = await org();
+  expect(await status(fly, o2, a)).toMatchObject({ claimed: true, on_this_org: false });
+  expect(await refusal(redeemPromotion({ code: fly, orgId: o2, actorUserId: a }))).toBe('already_claimed');
+  // A second account on the same inbox (Gmail dots and +tags fold), in its own workspace.
+  const b = await user(`${local.slice(0, 2)}.${local.slice(2)}+promo@googlemail.com`);
+  const o3 = await org();
+  expect(await status(roll, o3, b)).toMatchObject({ claimed: true, on_this_org: false });
+  expect(await refusal(redeemPromotion({ code: roll, orgId: o3, actorUserId: b }))).toBe('already_claimed');
+  // Another person in the workspace that claimed: the workspace is one in the group.
+  const c2 = await user(mail('st2'));
+  expect(await status(roll, o, c2)).toMatchObject({ claimed: true, on_this_org: true });
+  // An org key with no person behind it: the workspace alone decides.
+  expect((await status(roll, o, null))?.claimed).toBe(true);
+  // A different person in a fresh workspace has not claimed, and redeem agrees.
+  const o4 = await org();
+  expect(await status(fly, o4, c2)).toEqual({ claimed: false, on_this_org: false, expires_at: null, expired: false });
+  expect((await status(fly, o4, null))?.claimed).toBe(false);
+  expect(await refusal(redeemPromotion({ code: fly, orgId: o4, actorUserId: c2 }))).toBe('ok');
+  // Expired credit still counts: the uniques ignore expiry, so a second claim is still refused.
+  await pg!`UPDATE billing_promotion_redemptions SET expired_at = now() WHERE org_id = ${o} AND claim_group = ${g}`;
+  expect(await status(roll, o, a)).toMatchObject({ claimed: true, on_this_org: true, expired: true });
+});
+
+dbTest('claim status for a public code with no claim group: only that code counts, never another ungrouped one', async () => {
+  const one = code('SN1'); const two = code('SN2');
+  await promo({ code: one, isPublic: true }); await promo({ code: two, isPublic: true });
+  const o = await org(); const u = await user(mail('stn'));
+  await redeemPromotion({ code: one, orgId: o, actorUserId: u });
+  expect(await promotionClaimStatus({ code: one, orgId: o, userId: u })).toMatchObject({ claimed: true, on_this_org: true });
+  // A NULL claim_group must not join every other ungrouped redemption.
+  expect(await promotionClaimStatus({ code: two, orgId: o, userId: u }))
+    .toEqual({ claimed: false, on_this_org: false, expires_at: null, expired: false });
+  expect(await refusal(redeemPromotion({ code: two, orgId: o, actorUserId: u }))).toBe('ok');
+});
+
+dbTest('claim status is null for a private or unknown code (the route 404s, as the preview does)', async () => {
+  const o = await org(); const u = await user(mail('stp'));
+  const priv = code('SP'); await promo({ code: priv });
+  await redeemPromotion({ code: priv, orgId: o, actorUserId: u });
+  expect(await promotionClaimStatus({ code: priv, orgId: o, userId: u })).toBeNull();
+  expect(await promotionClaimStatus({ code: code('SNONE'), orgId: o, userId: u })).toBeNull();
+  expect(await promotionClaimStatus({ code: 'a', orgId: o, userId: u })).toBeNull();
+});
+
+dbTest('the day-before mail goes out once, and only for long-lived credit with money left', async () => {
+  const c = code('WN'); await promo({ code: c, ttlS: 7 * 86_400, isPublic: true });
+  const claim = async (label: string) => {
+    const o = await org(); await redeemPromotion({ code: c, orgId: o, actorUserId: await user(mail(label)) });
+    return o;
+  };
+  const warnedAt = async (o: string) =>
+    (await pg!`SELECT expiry_warned_at FROM billing_promotion_redemptions WHERE org_id = ${o}`)[0]?.expiry_warned_at ?? null;
+  const set = (o: string, redeemedDaysAgo: number, endsInHours: number) => pg!`
+    UPDATE billing_promotion_redemptions
+       SET redeemed_at = now() - ${redeemedDaysAgo} * interval '1 day', expires_at = now() + ${endsInHours} * interval '1 hour'
+     WHERE org_id = ${o}`;
+
+  const due = await claim('wdue');       await set(due, 6, 12);
+  const spent = await claim('wspent');   await set(spent, 6, 12);
+  await useCredits({ orgId: spent, amountMicros: 100 * USD, idempotencyKey: `test-usage:${spent}:1` });
+  const notYet = await claim('wlater');  await set(notYet, 3, 72);
+  const short = await claim('wshort');   await set(short, 1, 12);
+  const over = await claim('wover');     await set(over, 7, -1);
+
+  const first = await warnExpiringPromotions({ limit: 200 });
+  expect(first.warned).toBe(1);
+  expect(await warnedAt(due)).not.toBeNull();
+  expect(await warnedAt(spent)).not.toBeNull();   // claimed, so it is never looked at again, and no mail: nothing is left
+  expect(await warnedAt(notYet)).toBeNull();
+  expect(await warnedAt(short)).toBeNull();
+  expect(await warnedAt(over)).toBeNull();
+
+  expect((await warnExpiringPromotions({ limit: 200 })).warned).toBe(0);
+  await pg!`UPDATE billing_promotion_redemptions SET expires_at = now() + interval '1 hour' WHERE org_id = ${notYet}`;
+  expect((await warnExpiringPromotions({ limit: 200 })).warned).toBe(1);
+});
+
 dbTest('expiry takes back exactly the unspent promo, never cash, and only once', async () => {
   // Org A: promo only, spends $12.34 of it.
   const a = await org(); const ua = await user(mail('expa'));
@@ -219,3 +317,34 @@ dbTest('a promo org is still a free org: no cash on the ledger, so no inference'
   const internal = await makeOrg(pg!, { internal: true }); ORGS.push(internal);
   expect(await inferencePaidFor(internal)).toBe(true);
 });
+
+dbTest('a verified throwaway inbox is refused before the code is read, and nothing moves', async () => {
+  const o = await org(); const u = await user(mail('dsp', 'yopmail.com'));
+  const c = code('DS'); await promo({ code: c, isPublic: true });
+  expect(await refusal(redeemPromotion({ code: c, orgId: o, actorUserId: u }))).toBe('email_not_eligible');
+  expect(await refusal(redeemPromotion({ code: code('DSNONE'), orgId: o, actorUserId: u }))).toBe('email_not_eligible');
+  expect(await balance(o)).toBe(0);
+});
+
+dbTest('the velocity breaker stops a group past its hourly limit, across its codes; a private code stays uniform', async () => {
+  await setConfig(K.PROMO_MAX_CLAIMS_PER_HOUR, 2, 'promo.claim');
+  try {
+    const g = group('fast'); const a = code('VA'); const b = code('VB');
+    await promo({ code: a, group: g, isPublic: true }); await promo({ code: b, group: g, isPublic: true });
+    const claim = async (c: string) => refusal(redeemPromotion({ code: c, orgId: await org(), actorUserId: await user(mail('vel')) }));
+    expect(await claim(a)).toBe('ok');
+    expect(await claim(b)).toBe('ok');
+    expect(await claim(a)).toBe('busy');
+    expect(await claim(b)).toBe('busy');
+    // An hour later the window has moved on.
+    await pg!`UPDATE billing_promotion_redemptions SET redeemed_at = now() - interval '61 minutes' WHERE claim_group = ${g}`;
+    expect(await claim(a)).toBe('ok');
+
+    const priv = code('VP'); await promo({ code: priv });
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vp')) }))).toBe('ok');
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vq')) }))).toBe('ok');
+    expect(await refusal(redeemPromotion({ code: priv, orgId: await org(), actorUserId: await user(mail('vr')) }))).toBe('unavailable');
+  } finally {
+    await resetConfig(K.PROMO_MAX_CLAIMS_PER_HOUR, 'promo.claim').catch(() => {});
+  }
+}, 30_000);

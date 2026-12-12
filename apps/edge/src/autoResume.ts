@@ -3,7 +3,7 @@
 // state poll until it is running, and the request carries on. Everything the
 // edge needs from the outside world is injected, so the two failure modes that
 // bit dev on 2026-09-05 are CLAIMS (autoResume.test.ts), not comments:
-//   • a resume the control plane REFUSED (402/403/404/429) must not spend the
+//   • a resume the control plane REFUSED (402/403/404/429, 409 sandbox_deleting) must not spend the
 //     whole poll budget — ~60 GETs — on a box that will not come up;
 //   • a poll the control plane refuses must be SAID once per status change, not
 //     swallowed: a 403 (host key outside its allowlist) polled for 30 s and
@@ -48,6 +48,31 @@ export function parseResumeMs(raw: string | undefined): number {
 // 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
 // box will not come up until the org frees compute, so polling only waits.
 export const REFUSED = [402, 403, 404, 429] as const;
+/** 409 codes that end a wake at once too. Any other 409 (in_progress) is a start in flight: polled.
+ *  sandbox_deleting: the browsers expiry sweep is deleting the box (apps/api/src/browsers/lifetimeKey.ts). */
+export const REFUSED_409_CODES = ['sandbox_deleting'] as const;
+/** After a REFUSED /resume, requests for that sandbox fail fast this long without asking again. */
+export const REFUSED_COOLDOWN_MS = 10_000;
+const REFUSED_MEMO_MAX = 10_000;
+
+// The control plane's sandbox states, as a wake reads them (OpenAPI
+// SandboxState.state):
+//   asleep          stopped, archived          -> POST /resume, then poll
+//   coming up       pending, provisioning, starting, resuming, restoring,
+//                   unarchiving, migrating      -> a start is in flight: join it (poll, no POST)
+//   falling asleep  stopping, archiving         -> poll until it settles asleep, then resume
+//   dead            failed-*, lost, deleted     -> never polled: no wait brings it up
+// Any other (future) state is returned as it is.
+const ASLEEP = ['stopped', 'archived'];
+const COMING_UP = ['pending', 'provisioning', 'starting', 'resuming', 'restoring', 'unarchiving', 'migrating'];
+const FALLING_ASLEEP = ['stopping', 'archiving'];
+export const isDeadState = (state: string) => state.startsWith('failed') || state === 'lost' || state === 'deleted';
+/** A known state in which the sandbox has no serving guest: asleep, coming up, falling asleep, or dead. */
+export const isNotServingState = (state: string) =>
+  ASLEEP.includes(state) || COMING_UP.includes(state) || FALLING_ASLEEP.includes(state) || isDeadState(state);
+
+/** currentRoute's bound: it is asked while a request waits. */
+export const CURRENT_ROUTE_TIMEOUT_MS = 5_000;
 
 export function makeAutoResume(deps: AutoResumeDeps) {
   const fetchImpl = deps.fetchImpl ?? fetch;
@@ -57,19 +82,25 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   const pollMs = deps.pollMs ?? 500;
   const wakingNow = new Map<string, Promise<ResumeRoute | null>>();   // dedup concurrent wakeups
   const lastPollStatus = new Map<string, number>();                    // last non-OK CP status per wake
+  // A refused wake was answered fast but not remembered: every request for a
+  // stopped preview (anonymous, any rate) cost one POST /resume to the control
+  // plane, which reads the sandbox, the org's credit and pool each time, and
+  // two log lines here. The refusal now holds for REFUSED_COOLDOWN_MS.
+  const refusedUntil = new Map<string, number>();
 
   // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
   // poll threw CONNECT_TIMEOUT on every host and silently killed auto-resume
   // fleet-wide (caught live 2026-06-10).
-  async function routeViaCP(fullId: string): Promise<ResumeRoute | null> {
+  async function routeViaCP(fullId: string, ask: { signal?: AbortSignal; refused?: (status: number) => void } = {}): Promise<ResumeRoute | null> {
     try {
-      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken } });
+      const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${fullId}`, { headers: { 'Authorization': 'Bearer ' + deps.cpToken }, ...(ask.signal ? { signal: ask.signal } : {}) });
       if (!r.ok) {
         if (lastPollStatus.get(fullId) !== r.status) {
           lastPollStatus.set(fullId, r.status);
           log(`[auto-resume] ${fullId} state poll → ${r.status}`);
         }
+        ask.refused?.(r.status);
         return null;
       }
       lastPollStatus.delete(fullId);
@@ -86,34 +117,59 @@ export function makeAutoResume(deps: AutoResumeDeps) {
       };
     } catch { return null; }
   }
+  /**
+   * The sandbox as the control plane sees it now, for a request whose guest has
+   * not answered (staleRoute.ts). `gone` is a 404: deleted, or, for a host key,
+   * no longer placed on this host. null: no answer, or any other refusal.
+   */
+  async function currentRoute(fullId: string): Promise<ResumeRoute | 'gone' | null> {
+    let refused = 0;
+    const r = await routeViaCP(fullId, { signal: AbortSignal.timeout(CURRENT_ROUTE_TIMEOUT_MS), refused: (status) => { refused = status; } });
+    return r ?? (refused === 404 ? 'gone' : null);
+  }
 
   async function wakeIfNeeded(shortId: string, route: ResumeRoute): Promise<ResumeRoute | null> {
     if (route.state === 'running' && route.internalIp) return route;
-    // Only from explicitly-stopped states: failed-start / provisioning do not resume.
-    if (!['stopped', 'archived'].includes(route.state)) return route;
+    const known = [...ASLEEP, ...COMING_UP, ...FALLING_ASLEEP];
+    if (route.deleted || isDeadState(route.state) || !known.includes(route.state)) return route;
     // The owner turned auto-resume off: only their own /start brings it back.
     // previewGate.ts refuses before calling here; this keeps any other caller
     // from waking it either. The control plane's /resume refuses it as well.
     if (route.autoResume === false) return route;
     if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
+    const held = refusedUntil.get(shortId);
+    if (held !== undefined) {
+      if (now() < held) return null;
+      refusedUntil.delete(shortId);
+    }
     const p = (async () => {
       const t0 = now();
-      try {
-        const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume`, {
-          method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
-        });
-        log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
-        // Definitive refusal — 402 = out of credits (the box will NOT come up
-        // until they top up), 403/404 = not this edge's to wake, 429 = the
-        // org's pool is full. Fail fast; a
-        // repeat hit fails fast again until /resume starts succeeding.
-        if ((REFUSED as readonly number[]).includes(r.status)) {
-          log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
-          return null;
+      let resumed = false;
+      /** POST /resume once; false when the control plane refused it for good. */
+      const resume = async (state: string): Promise<boolean> => {
+        resumed = true;
+        try {
+          const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume`, {
+            method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
+          });
+          log(`[auto-resume] ${route.fullId} state=${state} resume → ${r.status}`);
+          const code = r.status === 409 ? String(((await r.json().catch(() => null)) as { code?: unknown } | null)?.code ?? '') : '';
+          // Definitive refusal — 402 = out of credits (the box will NOT come up
+          // until they top up), 403/404 = not this edge's to wake, 429 = the
+          // org's pool is full. Fail fast; a
+          // repeat hit fails fast again until /resume starts succeeding.
+          if ((REFUSED as readonly number[]).includes(r.status) || (REFUSED_409_CODES as readonly string[]).includes(code)) {
+            log(`[auto-resume] ${route.fullId} refused (${r.status}${code ? ` ${code}` : ''}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
+            if (refusedUntil.size >= REFUSED_MEMO_MAX) refusedUntil.clear();
+            refusedUntil.set(shortId, now() + REFUSED_COOLDOWN_MS);
+            return false;
+          }
+        } catch (e: any) {
+          log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
         }
-      } catch (e: any) {
-        log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
-      }
+        return true;
+      };
+      if (ASLEEP.includes(route.state) && !(await resume(route.state))) return null;
       const deadline = now() + deps.resumeMs;
       while (now() < deadline) {
         const r = await routeViaCP(route.fullId);
@@ -123,6 +179,13 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           return r;
         }
         if (r && r.deleted) return r;
+        // A start that failed, a lost host: no wait brings it up.
+        if (r && isDeadState(r.state)) {
+          log(`[auto-resume] ${route.fullId} is ${r.state} — not waiting`);
+          return r;
+        }
+        // A stop or archive that settled: now it can be resumed.
+        if (r && !resumed && ASLEEP.includes(r.state) && r.autoResume !== false && !(await resume(r.state))) return null;
         await sleep(pollMs);
       }
       log(`[auto-resume] ${route.fullId} did not reach running within ${deps.resumeMs}ms`);
@@ -132,5 +195,5 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     return p;
   }
 
-  return { wakeIfNeeded, routeViaCP };
+  return { wakeIfNeeded, routeViaCP, currentRoute };
 }

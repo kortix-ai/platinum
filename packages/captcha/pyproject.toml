@@ -1,0 +1,18 @@
+[project]
+name = "platinum-captcha"
+version = "0.1.0"
+description = "Detect and solve reCAPTCHA v2 and hCaptcha on a CDP-driven page with local models"
+requires-python = ">=3.10"
+dependencies = ["playwright>=1.45", "numpy", "pillow"]
+
+[project.optional-dependencies]
+audio = ["faster-whisper>=1.0", "av"]
+vision = ["onnxruntime>=1.17", "tokenizers"]
+bench = ["psutil"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["platinum_captcha"]

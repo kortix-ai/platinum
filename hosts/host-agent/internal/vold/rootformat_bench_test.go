@@ -326,7 +326,7 @@ func TestRootFormatSaveBench(t *testing.T) {
 			rm.st.Policy.Format = arm.format
 		}
 		var written []int64
-		for blk, sha := range img.Blocks {
+		for blk, sha := range img.Range(0, img.NBlocks()) {
 			if !sha.IsZero() {
 				written = append(written, int64(blk))
 			}
@@ -349,7 +349,7 @@ func TestRootFormatSaveBench(t *testing.T) {
 						t.Errorf("%s n=%d rep=%d: read block %d: %v", arm.name, n, rep, written[i], err)
 						return
 					}
-					if sum(buf) != img.Blocks[written[i]] {
+					if sum(buf) != img.At(written[i]) {
 						t.Errorf("block %d reads back wrong", written[i])
 						return
 					}

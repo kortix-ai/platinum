@@ -9,23 +9,50 @@
 // runs) and sums DA hit counts per line — same semantics as `lcov -a`. Line
 // coverage % = lines with hits > 0 / lines instrumented. Exits non-zero if
 // total coverage < MIN_COVERAGE (env, default 0).
+//
+// Every input must exist. With --parts, each input is one test job's whole
+// report (tests.yml's PR comment: api-unit and each api-int shard), and must
+// also hold at least one record. A missing input exits 1 and, with --summary,
+// writes a summary that says the report is incomplete and names what is
+// missing, with no percentage: a total over the parts that happened to arrive
+// would read like the real number.
 
-import { readFileSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 
 const args = process.argv.slice(2);
 let outPath = "merged.info";
 let summaryPath = "";
 let allSourcesDir = "";
+let parts = false;
 const inputs: string[] = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--out") outPath = args[++i];
   else if (args[i] === "--summary") summaryPath = args[++i];
   else if (args[i] === "--all-sources") allSourcesDir = args[++i];
+  else if (args[i] === "--parts") parts = true;
   else inputs.push(args[i]);
 }
 if (inputs.length === 0) {
-  console.error("usage: bun scripts/merge-lcov.ts [--out f] [--summary f] <lcov.info...>");
+  console.error("usage: bun scripts/merge-lcov.ts [--out f] [--summary f] [--all-sources dir] [--parts] <lcov.info...>");
   process.exit(2);
+}
+
+const missing = inputs.filter(
+  (p) => !existsSync(p) || (parts && !/^SF:/m.test(readFileSync(p, "utf8"))),
+);
+if (missing.length > 0) {
+  const what = parts ? "coverage part(s)" : "lcov report(s)";
+  console.error(`FAIL: ${missing.length} of ${inputs.length} ${what} missing or empty: ${missing.join(", ")}`);
+  if (summaryPath)
+    writeFileSync(
+      summaryPath,
+      `<!-- pt-ci-coverage -->\n## apps/api coverage: incomplete\n\n` +
+        `${missing.length} of ${inputs.length} ${what} did not arrive, so this run has no coverage number ` +
+        `(a total over the rest would read like the real one):\n\n` +
+        missing.map((p) => `- \`${p.split("/").pop()}\``).join("\n") +
+        "\n",
+    );
+  process.exit(1);
 }
 
 // file -> line -> summed hits

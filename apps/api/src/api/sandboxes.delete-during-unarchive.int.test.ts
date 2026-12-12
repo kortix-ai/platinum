@@ -268,6 +268,54 @@ describe('the ordinary path is untouched', () => {
     expect(res.status).toBe(200);
     expect((await row(id)).state).toBe('starting');
   });
+
+  // Lane 2026-11-07 00:25:43: the restore finished at .445, reconcileStuckArchive
+  // moved the row to 'stopped' at .544, and /start looked at .596: 404
+  // sandbox_not_found on a healthy box. The two writes land together here, so the
+  // route cannot see one without the other. `reclaim` is someone else's claim.
+  const restoreConvergedByReconciler = (id: string, reclaim = false) => (async () => {
+    for (let i = 0; i < 2_000; i++) {
+      const moved = await pg!.begin(async (tx) => {
+        const done = await tx`UPDATE host_commands SET status = 'done', finished_at = now()
+                               WHERE sandbox_id = ${id} AND op = 'sandbox.unarchive'
+                                 AND status IN ('pending', 'in_progress') RETURNING id`;
+        if (!done.length) return false;
+        await tx`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id} AND state = 'unarchiving'`;
+        if (reclaim) await tx`UPDATE sandboxes SET lifecycle_claimed_at = now() + interval '1 second' WHERE id = ${id}`;
+        return true;
+      });
+      if (moved) return;
+      await Bun.sleep(5);
+    }
+    throw new Error('the unarchive never appeared');
+  })();
+
+  for (const route of ['start', 'resume']) {
+    dbTest(`/${route}: a restore the reconciler already moved to stopped is still this request's start`, async () => {
+      const h = await host();
+      const id = await archived(h);
+
+      const converged = restoreConvergedByReconciler(id);
+      const res = await post(id, route);
+      await converged;
+
+      expect(res.status).toBe(200);
+      expect(await ops(id)).toContain('sandbox.start');
+      expect((await row(id)).state).toBe('starting');
+    });
+  }
+
+  dbTest('a stopped row under someone else\'s claim is not this request\'s: nothing is enqueued', async () => {
+    const h = await host();
+    const id = await archived(h);
+
+    const converged = restoreConvergedByReconciler(id, true);
+    const res = await post(id, 'start');
+    await converged;
+
+    expect(res.status).toBe(404);
+    expect(await ops(id)).not.toContain('sandbox.start');
+  });
 });
 
 // ── /fork: the same class, on a wait FOUR TIMES longer ──────────────────────

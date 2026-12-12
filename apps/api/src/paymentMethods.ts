@@ -22,7 +22,7 @@ import { getAccount, setAutoTopup, setAutoTopupPaymentMethod } from './credits';
 import { billingAudit } from './billingOrders';
 import { maybeEvaluateOrg, grantCardMilestone } from './tierUpgrade';
 
-export interface SavedCard {
+interface SavedCard {
   id: string;                       // OUR row id — what the DELETE endpoint takes
   orgId: string;
   stripePaymentMethodId: string;
@@ -262,7 +262,7 @@ export async function recordPaymentMethod(args: {
   }
   const card = toCard(rows[0]);
   void grantCardMilestone(card.orgId);   // one-time card-linked bonus (new event)
-  void maybeEvaluateOrg(card.orgId);      // a saved card may unlock the next tier
+  void maybeEvaluateOrg(card.orgId);      // a ladder rung may ask for a saved card (the default ladder has none)
   await withCardLock(card.orgId, (tx) => healDefault(tx, card.orgId));
   const fresh = await getPaymentMethod(card.orgId, card.id);
   return fresh ?? card;
@@ -623,7 +623,7 @@ export async function syncPaymentMethodsFromStripe(orgId: string, customerId: st
   return { cards: live, duplicatesRemoved, prunedRows };
 }
 
-export interface DetachResult {
+interface DetachResult {
   card: SavedCard;
   /** True when removing this card also switched auto top-up off. */
   autoTopupDisabled: boolean;
@@ -707,8 +707,9 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     },
   });
 
-  // Removing a card can revoke tier qualification (t2 needs a card on file), so
-  // reclaim promptly instead of waiting for the sweep.
+  // Removing a card can revoke tier qualification when a ladder rung asks for a
+  // card on file (the default ladder has none), so reclaim promptly instead of
+  // waiting for the sweep.
   void maybeEvaluateOrg(orgId);
 
   return {

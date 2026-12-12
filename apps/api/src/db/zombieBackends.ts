@@ -17,6 +17,10 @@
 // longer than any client ever legitimately takes between Describe and Bind, or
 // idle inside a transaction past what statement_timeout allows a request.
 //
+// A backend whose socket this process saw go away is ended at once
+// (db/lostBackends.ts). This pass is the backstop, and it covers what no client
+// saw: a process that died, a socket that stayed open with nothing on it.
+//
 // Only backends whose application_name starts with platinum-cp (every pool in
 // db/client.ts names itself so): never a migration, an operator's psql, or
 // another service.
@@ -37,6 +41,20 @@
 // closes the socket, which fails whatever the client still waits on there and
 // gives the connection back to the pool.
 //
+// A backend of ours IDLE outside any transaction for minutes is wedged on our
+// side: every pool closes a connection after 30 s idle (idle_timeout), so the
+// only way one stays idle at the server is a client that still counts it busy,
+// waiting on a reply it will never take (the server answered and went idle).
+// Prod 2026-11-10 18:02-19:39: 21 request-pool connections went that way, each
+// right after connecting (idle for exactly its age, 17-96 min), and nothing
+// noticed: no transaction, no lock, so neither rule above sees them, and the
+// silent-read check only covers hedged reads. The pool was down to a few
+// working connections and GET /v1/sandboxes/:id p50 reached 23 s while the
+// database sat idle; ending them took it from 15.7 s to 0.1 s in a minute.
+// Ending such a backend loses nothing (no transaction, nothing held): the
+// client's stuck statement fails and the pool opens a fresh connection. So it
+// is always ended, like an aborted transaction.
+//
 // Runs on the region leader. During a handover two processes can overlap for a
 // pass, which is harmless: terminating a backend is idempotent.
 
@@ -44,28 +62,33 @@ import { sql } from 'drizzle-orm';
 import { cfgBool, K } from '../config';
 
 /** Mid-statement, waiting for the client: legitimately milliseconds. */
-export const ZOMBIE_CLIENT_READ_S = 60;
+const ZOMBIE_CLIENT_READ_S = 60;
 /** Idle inside an open transaction: a request's statements are capped at 30 s. */
-export const ZOMBIE_IDLE_IN_TX_S = 120;
-export const ZOMBIE_REAP_EVERY_MS = 30_000;
+const ZOMBIE_IDLE_IN_TX_S = 120;
+/** Idle outside a transaction: 10x the pools' idle_timeout (30 s), past which the client has lost it. */
+const ZOMBIE_IDLE_S = 300;
+const ZOMBIE_REAP_EVERY_MS = 30_000;
 
-export type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; query: string; terminated: boolean };
+type ZombieBackend = { pid: number; app: string; state: string; wait_event: string | null; age_s: number; connection_s: number | null; wrote: boolean; query: string; terminated: boolean };
 
 type Executor = { execute: (q: ReturnType<typeof sql>) => Promise<unknown> };
 
 export async function reapZombieBackends(
   ex: Executor,
-  opts: { clientReadS?: number; idleInTxS?: number; appPrefix?: string; reapIdleInTx?: boolean } = {},
+  opts: { clientReadS?: number; idleInTxS?: number; idleS?: number; appPrefix?: string; reapIdleInTx?: boolean } = {},
 ): Promise<ZombieBackend[]> {
   const clientReadS = opts.clientReadS ?? ZOMBIE_CLIENT_READ_S;
   const idleInTxS = opts.idleInTxS ?? ZOMBIE_IDLE_IN_TX_S;
+  const idleS = opts.idleS ?? ZOMBIE_IDLE_S;
   const reapIdleInTx = opts.reapIdleInTx ?? cfgBool(K.DB_ZOMBIE_REAP_IDLE_IN_TX);
   const appLike = `${(opts.appPrefix ?? 'platinum-cp').replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
   const rows = await ex.execute(sql`
     SELECT pid, application_name AS app, state, wait_event,
            extract(epoch from now() - CASE WHEN state = 'active' THEN query_start ELSE state_change END)::int AS age_s,
+           extract(epoch from now() - backend_start)::int AS connection_s,
+           backend_xid IS NOT NULL AS wrote,
            left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query,
-           CASE WHEN state IN ('active', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
+           CASE WHEN state IN ('active', 'idle', 'idle in transaction (aborted)') OR ${reapIdleInTx} THEN pg_terminate_backend(pid) ELSE false END AS terminated
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
        AND pid <> pg_backend_pid()
@@ -73,11 +96,13 @@ export async function reapZombieBackends(
        AND ((state = 'active' AND wait_event_type = 'Client' AND wait_event = 'ClientRead'
              AND query_start < now() - make_interval(secs => ${clientReadS}))
          OR (state IN ('idle in transaction', 'idle in transaction (aborted)')
-             AND state_change < now() - make_interval(secs => ${idleInTxS})))
+             AND state_change < now() - make_interval(secs => ${idleInTxS}))
+         OR (state = 'idle' AND backend_xid IS NULL AND backend_xmin IS NULL
+             AND state_change < now() - make_interval(secs => ${idleS})))
   `) as ZombieBackend[];
   for (const r of rows) {
     const verb = r.terminated ? 'terminated' : (r.state === 'idle in transaction' ? 'would terminate (report-only)' : 'could not terminate');
-    console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s): ${r.query}`);
+    console.error(`[db.zombie] ${verb} backend ${r.pid} (${r.app}, ${r.state}/${r.wait_event ?? '-'} for ${r.age_s}s, connection ${r.connection_s ?? '?'} s old, ${r.wrote ? 'holding a write' : 'nothing written'}): ${r.query}`);
   }
   if (rows.length) {
     const { captureException } = await import('../observability');

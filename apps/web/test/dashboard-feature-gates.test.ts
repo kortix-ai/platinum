@@ -42,6 +42,7 @@ function bodyArm(tab: string): string {
 const GATED: Array<[string, string]> = [
   ['workers', 'cellRuntimeEnabled'],
   ['apps', 'appsEnabled'],
+  ['runners', 'runnersEnabled'],
 ];
 
 describe('a flag-gated tab is conditional in the sidebar', () => {
@@ -90,12 +91,21 @@ describe('an ungated tab stays unconditional', () => {
 });
 
 describe('the gate and the refusal read the same flag', () => {
-  test('cellRuntimeEnabled is served from cfgBool(K.CELL_RUNTIME)', () => {
+  test('cellRuntimeEnabled is served from the per-org predicate', () => {
     const auth = readFileSync(resolve(here, '../../api/src/api/auth.ts'), 'utf8');
-    // Not a re-derivation: the create path refuses on cfgBool(K.CELL_RUNTIME)
-    // (api/sandboxes.ts). One flag through one helper is what stops the tab and
-    // the 501 from drifting apart.
-    assert.ok(auth.includes('cellRuntimeEnabled: cfgBool(K.CELL_RUNTIME)'),
-      'auth.ts must serve cellRuntimeEnabled from the same flag the refusal reads');
+    // Not a re-derivation: the create path refuses on cellRuntimeEnabled
+    // (api/sandboxes.ts). One predicate is what stops the tab and the 501 from
+    // drifting apart.
+    assert.ok(auth.includes('cellRuntimeEnabled: cellRuntimeEnabled(auth.orgId)'),
+      'auth.ts must serve cellRuntimeEnabled from the same predicate the refusal reads');
+  });
+  test('runnersEnabled is the switch every runner route 404s behind, and the App check they answer 503 behind', () => {
+    const auth = readFileSync(resolve(here, '../../api/src/api/auth.ts'), 'utf8');
+    const routes = readFileSync(resolve(here, '../../api/src/api/runners.ts'), 'utf8');
+    assert.ok(auth.includes('runnersEnabled: runnersOn() && runnerAppConfigured()'),
+      'auth.ts must serve runnersEnabled from runners.enabled and runnerAppConfigured');
+    assert.ok(routes.includes("runnersOn() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404)"),
+      'the runner routes must 404 on runners.enabled off');
+    assert.ok(routes.includes('if (!runnerAppConfigured())'), 'the runner routes must refuse on runnerAppConfigured');
   });
 });

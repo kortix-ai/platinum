@@ -83,6 +83,29 @@ const REDACT_HEADERS = [
  * source-version stamp so a spike of errors ties back to the deploy that caused
  * it — the exact signal we lacked when a code-before-migrate deploy 500'd prod.
  */
+/** Sentry drops any event whose message contains one of these (substring, case-sensitive):
+ *  transport churn between the CP, hosts and guests that heals itself. A report that must
+ *  arrive whatever its cause (alert-cron's own fatal) rewrites them first. */
+export const IGNORED_ERROR_MESSAGES: readonly string[] = [
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'AbortError',
+  'The operation was aborted',
+  'socket hang up',
+];
+
+/** `text` with every IGNORED_ERROR_MESSAGES token made unmatchable but still readable
+ *  ('ECONNREFUSED' -> 'econnrefused', 'socket hang up' -> 'socket-hang-up'). */
+export function unfiltered(text: string): string {
+  let out = text;
+  for (const t of IGNORED_ERROR_MESSAGES) out = out.split(t).join(t.toLowerCase().replace(/ /g, '-'));
+  return out;
+}
+
 export function initObservability(opts: { release: string }): void {
   // Read config at init (not import) time so the process is fully configured
   // and the module has no import-time side effects.
@@ -112,17 +135,7 @@ export function initObservability(opts: { release: string }): void {
 
     // Transport / connectivity churn between the CP, hosts (Tailscale) and
     // guests (vsock proxy). These are expected and self-healing — not bugs.
-    ignoreErrors: [
-      'ECONNREFUSED',
-      'ECONNRESET',
-      'ETIMEDOUT',
-      'EPIPE',
-      'ENETUNREACH',
-      'EHOSTUNREACH',
-      'AbortError',
-      'The operation was aborted',
-      'socket hang up',
-    ],
+    ignoreErrors: [...IGNORED_ERROR_MESSAGES],
 
     beforeSend(event) {
       // Scrub request-borne secrets. Only relevant if request data is ever
@@ -135,6 +148,7 @@ export function initObservability(opts: { release: string }): void {
         if (event.request.cookies) event.request.cookies = '[redacted]' as any;
         if (event.request.data != null) event.request.data = '[redacted]' as any;
       }
+      mirrorSentEvent(event);
       return event;
     },
 
@@ -159,7 +173,7 @@ export function initObservability(opts: { release: string }): void {
 }
 
 /** Non-PII context attached to a captured error. */
-export interface CaptureContext {
+interface CaptureContext {
   orgId?: string;
   apiKeyId?: string | null;
   method?: string;
@@ -205,6 +219,29 @@ export function captureException(error: unknown, context?: CaptureContext): void
   });
 }
 
+/**
+ * One journal line per event that leaves for Better Stack. beforeSend sees only
+ * what will be sent (the ignore lists already ran), so the journal holds the
+ * same stream as the Better Stack dashboard: readable on the host without a
+ * Better Stack read token, and by the watchdog's errwatch, which reports a new
+ * signature the tick it appears (2026-11-15: the only way to see "the weird
+ * errors" was to ask for a token nobody had). Written to stdout directly, not
+ * through console.*, so the console breadcrumb wrapper never sees it and a send
+ * can never feed another.
+ */
+export function sentEventLine(event: { level?: string; message?: string; fingerprint?: string[];
+  exception?: { values?: Array<{ type?: string; value?: string }> }; tags?: Record<string, unknown> }): string {
+  const ex = event.exception?.values?.[event.exception.values.length - 1];
+  const what = ex ? `${ex.type ?? 'Error'}: ${ex.value ?? ''}` : (event.message ?? '');
+  const fp = event.fingerprint?.length ? ` fp=${event.fingerprint.join('/')}` : '';
+  const key = event.tags?.alertKey ? ` alertKey=${String(event.tags.alertKey)}` : '';
+  return `[observability] sent ${event.level ?? 'error'}${fp}${key}: ${what.replace(/\s+/g, ' ').slice(0, 300)}`;
+}
+
+function mirrorSentEvent(event: Parameters<typeof sentEventLine>[0]): void {
+  try { process.stdout.write(sentEventLine(event) + '\n'); } catch { /* never let the mirror stop a send */ }
+}
+
 /** Is error tracking actually wired up? Callers with a fallback path (the
  *  alert cron logs to the journal instead) need to know. */
 export function observabilityEnabled(): boolean { return enabled; }
@@ -225,7 +262,13 @@ export function captureMessage(
   Sentry.withScope((scope) => {
     scope.setLevel(level);
     if (context) for (const [k, v] of Object.entries(context)) scope.setExtra(k, v);
-    if (context?.alertKey) scope.setTag('alertKey', String(context.alertKey));
+    if (context?.alertKey) {
+      scope.setTag('alertKey', String(context.alertKey));
+      // One issue per alert (and region), however its numbers change: the
+      // message carries the live counts, and grouping by it opened a new issue
+      // every time a number moved.
+      scope.setFingerprint(['alert-cron', String(context.alertKey), String(context.region ?? 'home')]);
+    }
     Sentry.captureMessage(message);
   });
 }

@@ -34,6 +34,21 @@ afterAll(async () => {
   await pg.end();
 });
 
+dbTest('a CAS sweep gone quiet reads from its report row; no row at all is quiet', async () => {
+  const key = 'cas.gc.sweep_report';
+  await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  const cfg = readConfig({});
+  expect((await gather(pg!, cfg)).metrics.casSweepStaleSec).toBe(0);
+  await pg!`INSERT INTO region_state (key, value, updated_at) VALUES (${key}, '{"v":1}'::jsonb, now() - interval '3 days')`;
+  try {
+    const { metrics } = await gather(pg!, cfg);
+    expect(metrics.casSweepStaleSec).toBeGreaterThan(71 * 3600);
+    expect(evaluate(metrics, cfg).map((a) => a.key)).toContain('cas_sweep_stale');
+  } finally {
+    await pg!`DELETE FROM region_state WHERE key = ${key}`;
+  }
+});
+
 dbTest('every check executes against real Postgres', async () => {
   const g = await gather(pg!, readConfig({}));
   // The whole point: a query that does not type-check against the real schema
@@ -1362,6 +1377,8 @@ dbTest('guest_disk_full counts a box only once it has stayed full for the window
     expect(later.ids).toContain(full);
     expect(later.ids).not.toContain(fine);
     expect(later.detail).toContain(full);
+    // No app_config row: limits.disk_autogrow_max_gb is its default 0, so the page says why.
+    expect(later.detail).toContain(`${full} 98% of 500 GB [autogrow off: limits.disk_autogrow_max_gb is 0`);
     expect(evaluate({ ...(await gather(pg!, cfg)).metrics, guestDiskFull: later.count }, cfg, 0, '', '', '', '', later.detail)
       .some((a) => a.key === 'guest_disk_full')).toBe(true);
     // It frees space: it leaves the map, and a new fill starts the window again.

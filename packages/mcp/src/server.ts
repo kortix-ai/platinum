@@ -30,6 +30,11 @@ import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYT
 import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
 } from './defaultSandbox.js';
+import { registerBrowserTools } from './browserTools.js';
+import { registerRunnerTools } from './runnerTools.js';
+import { BrowserPool, defaultBrowserPool } from './browserPool.js';
+export { BrowserPool };
+export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
 
@@ -37,12 +42,14 @@ export const VERSION = '0.3.0';
  *  set is never REGISTERED — the model never sees it (prompt-injection
  *  blast-radius reduction; defense-in-depth, not the security boundary — the
  *  control plane's scope gate remains the real enforcement). */
-export type Permission = 'read' | 'exec' | 'write' | 'manage';
-export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
-/** Fresh-install default: everything EXCEPT manage. `manage` (sandbox
+export type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
+export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage', 'solve'];
+/** Fresh-install default: everything EXCEPT manage and solve. `manage` (sandbox
  *  create/delete/expose and, later, egress) is opt-in — a bare `pt mcp start`
  *  can read, run, and write files but cannot create, delete, or publish
- *  infrastructure until the operator grants it (--permissions read,exec,write,manage). */
+ *  infrastructure until the operator grants it (--permissions read,exec,write,manage).
+ *  `solve` (browser_captcha_solve) is opt-in too: solving a CAPTCHA can break a
+ *  site's terms, so it is never on unless the operator asks for it. */
 export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 
 /** Every registered tool that resolves + acts on a specific sandbox id (via
@@ -68,9 +75,9 @@ export interface BuildServerOpts {
    *  box that disappears is a prescriptive error, not a silent replacement. */
   pinnedSandboxId?: string;
   /** Which tool groups to register (default: DEFAULT_PERMISSIONS = read,exec,
-   *  write — NOT manage). read = list/read/search; exec = run_command/run_code
+   *  write — NOT manage or solve). read = list/read/search; exec = run_command/run_code
    *  (may auto-create the default sandbox); write = fs_write; manage =
-   *  sandbox_create/delete/expose (opt-in). */
+   *  sandbox_create/delete/expose (opt-in); solve = browser_captcha_solve (opt-in). */
   permissions?: Permission[];
   /** HARD scope: every sandbox-bound tool is locked to this id. Implies pin.
    *  An explicit foreign sandbox_id is rejected BEFORE any SDK call;
@@ -80,6 +87,10 @@ export interface BuildServerOpts {
   /** Allow sandbox_expose with public:true (default false → private tokenized
    *  URLs only). */
   allowPublicExpose?: boolean;
+  /** Where the browser tools keep their CDP connections. Default: one pool per
+   *  process, shared by every server built in it; entries are keyed by the
+   *  client's API URL + key, so callers never share a connection. */
+  browserPool?: BrowserPool;
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -510,8 +521,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
-      + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
-      + 'use template_list + sandbox_create for richer images.',
+      + 'The default pt-base template is Debian with Python 3.12, pip and bash (no git, node, curl or wget: '
+      + 'apt-get installs them), or use template_list + sandbox_create for richer images.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
@@ -543,8 +554,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'Run a code snippet in a Platinum sandbox (python | node | bash | sh). Same sandbox handling '
       + 'as run_command: sandbox_id optional (reuse-or-create the ephemeral default, auto-resume when '
       + 'stopped), capped + signposted output, partial output on timeout. The interpreter must exist '
-      + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
-      + 'python/node template via template_list + sandbox_create for those languages.',
+      + 'in the guest image — the default pt-base template has python, bash and sh (no node); '
+      + 'install node with apt-get or pick a template via template_list + sandbox_create.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
@@ -1013,6 +1024,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      pool: z.string().min(1).max(64).regex(/^[a-z0-9-]+$/, 'pool name').optional()
+        .describe("Host pool to place on (e.g. 'fast'); omit for the general fleet. Falls back to the general fleet when the pool is full."),
+      ssh_keys: z.array(z.string().min(1).max(16_384)).max(16).optional()
+        .describe('OpenSSH public keys written to /root/.ssh/authorized_keys.'),
+      ttl_seconds: z.number().int().min(60).max(86_400).optional()
+        .describe('Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after creation.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1046,6 +1063,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
+      expires_at: z.string().nullable().optional().describe('Only with ttl_seconds: when the sandbox is deleted.'),
       secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
       mounts: z.array(z.object({
@@ -1067,6 +1085,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
+        ...(a.pool ? { pool: a.pool } : {}),
+        ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
+        ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),
         secrets: a.secrets,
         volumes: a.volumes
           ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
@@ -1082,7 +1103,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: ${idle}, archives ${EPHEMERAL_ARCHIVE_DAYS}d after it stops, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it stops`
         : `persistent: ${idle}, archives to S3 once stopped past your org's retention window `
-          + '(resumes transparently on next use), never auto-deletes — delete it when done';
+          + '(resumes transparently on next use), '
+          + (a.ttl_seconds !== undefined ? 'deleted at its hard lifetime below' : 'never auto-deletes — delete it when done');
       const region = st.region ?? a.region ?? null;
       // Attached credentials are reported back by ALIAS and STATE, never by
       // value (there is none to report). Best effort: the box exists either
@@ -1103,6 +1125,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
+      const expiresAt = a.ttl_seconds !== undefined ? (st.expires_at ?? null) : undefined;
+      if (a.ttl_seconds !== undefined) lines.push(`[hard lifetime: deleted at ${expiresAt ?? `${a.ttl_seconds}s after creation`}]`);
+      if (a.pool && st.placedPool && st.placedPool !== a.pool) lines.push(`[pool ${a.pool} was full: placed on ${st.placedPool}]`);
       if (mounts?.length) {
         lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}${m.code ? ` (${m.code})` : ''}`).join(', ')}]`);
       }
@@ -1115,6 +1140,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
+          ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
           ...(attached ? { secrets: attached } : {}),
           ...(mounts ? { mounts } : {}),
         },
@@ -1388,7 +1414,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'block_all cuts ALL outbound; allow_only permits outbound ONLY to the listed CIDRs and blocks '
       + 'everything else; block blocks the listed CIDRs while leaving everything else reachable; '
       + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
-      + '10.0.0.0/8.',
+      + '10.0.0.0/8. Every action replaces the whole policy: it also drops domain and header rules and '
+      + 'turns off a residential proxy.',
     inputSchema: {
       sandbox_id: stableIdSchema.describe('Sandbox to apply the policy to.'),
       policy: z.discriminatedUnion('action', [
@@ -1911,17 +1938,21 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. ' + VOLUME_SYNC_NOTE,
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
+      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
+      + 'its own copy, shared by commits, with history, tags and fork. sync_mode applies to block volumes only. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('drive (default): mounts sync on their own. git: mounts change only on commit and pull.'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull. Ignored where one sync mode is on for the organization (the volume is drive).'),
     },
-    outputSchema: { id: z.string(), name: z.string(), sync_mode: z.string() },
+    outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name, sync_mode }) => {
+  }, async ({ name, type, sync_mode }) => {
     try {
-      const v = await client.volumes.create(name, sync_mode ? { syncMode: sync_mode } : undefined);
-      return { content: [text(`created volume ${v.name} (${v.id}, ${v.syncMode} mode)`)], structuredContent: { id: v.id, name: v.name, sync_mode: v.syncMode } };
+      const v = await client.volumes.create(name, { ...(type ? { type } : {}), ...(sync_mode ? { syncMode: sync_mode } : {}) });
+      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 
@@ -2247,6 +2278,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       };
     } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
+
+  // ═══ Browsers ════════════════════════════════════════════════════════════
+  // See browserTools.ts. A browser is not the confined sandbox, so none of these
+  // register under --confine-sandbox (the same rule as the volume tools).
+  if (!confined) {
+    registerBrowserTools(server, client, { can: enabled, pool: opts.browserPool ?? defaultBrowserPool });
+  }
+
+  // ═══ Runners ═════════════════════════════════════════════════════════════
+  // See runnerTools.ts. A runner VM is outside the confined sandbox too.
+  if (!confined) registerRunnerTools(server, client, { can: enabled });
 
   return server;
 }

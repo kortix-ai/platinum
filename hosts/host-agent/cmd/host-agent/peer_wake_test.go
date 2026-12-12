@@ -141,7 +141,7 @@ func TestACellStateChangeAsksForABeatNow(t *testing.T) {
 	}
 
 	// Started: the host minted the cell's storage identity at boot.
-	if _, err := mintCellS3Identity("sbx_STARTED", "org_1", "10.42.0.31"); err != nil {
+	if _, err := mintCellS3Identity("sbx_STARTED", "org_1", testCellWorker, "10.42.0.31"); err != nil {
 		t.Fatal(err)
 	}
 	if !beatEarlyForCell("sbx_STARTED") || !drainHeartbeatWake() {
@@ -182,7 +182,7 @@ func TestACellCompletionIsDeliveredOnTheNextBeat(t *testing.T) {
 	}
 	h := src[strings.Index(src, "func handle("):]
 	h = h[:strings.Index(h, "\n}\n")]
-	retry := strings.Index(h, "if cerr = post(); cerr == nil {")
+	retry := strings.Index(h, "cerr := postCompleteWithRetry(post, time.Sleep)")
 	wake := strings.Index(h, "if cerr == nil {\n\t\tdelivered()\n")
 	if retry < 0 || wake < 0 || wake < retry {
 		t.Fatal("handle() must ask for the early beat once the completion POST has succeeded, not before")

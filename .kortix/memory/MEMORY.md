@@ -106,7 +106,7 @@ statement against it without being asked to.
   an environment-scoped GitHub secret.
 - **A Scaleway project SSH key becomes root on that project's Instances at their
   next boot.** `scw-fetch-ssh-keys` rewrites `/root/.ssh/authorized_keys` on the EU
-  CP, vulcan-app and kdrive-1. Add an install key to the project only for the
+  CP, the CI-runner app instance and kdrive-1. Add an install key to the project only for the
   install, then delete it. Put permanent keys in `/root/.ssh/instance_keys`.
 - **After onboarding a host, list its keys.** Run `ssh-keygen -lf` on root's and
   ubuntu's `authorized_keys` and compare with the fleet. `SHA256:OPYs…` (the old
@@ -146,3 +146,10 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
 - **Commit each tested fix on its own,** with a message that says what broke.
 - **Ask "what changed, and when"** on any incident — dated `git log` and row
   timestamps, not just symptoms.
+- **Never recursively unlink a template directory CAS is publishing into**
+  (KRTX-4556): a held chunk GET reproduced `rename ... ENOENT`. Template
+  eviction waits for the writer, then moves the dir to vms-trash; that part is
+  behind `flags.template_eviction_serialized` (default off). The revalidation of
+  a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
+  on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
+  `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.

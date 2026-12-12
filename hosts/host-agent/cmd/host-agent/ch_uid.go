@@ -217,19 +217,37 @@ func jailAPISock(sandboxID string) string {
 // instant. A no-op when PT_CH_UID is unset, and under PT_CH_UID_PER_VM (see
 // chownForCH): a restore source then gets per-VM ACL entries at launch, and is
 // never chowned to one VM.
+//
+// A path the CH user already owns is left alone. Every warm fork walks its
+// shared template directory here (restoreCloneFrom), and an lchown is an XFS
+// transaction even when nothing changes; on rootfs-template.ext4 it also needs
+// the inode lock exclusively, so it queued behind every in-flight reflink of
+// that file under a burst of restores.
 func chownTreeForCH(dir string) {
 	if chPerVMEnabled() {
 		return
 	}
-	if _, _, ok := chUIDForDrop(); !ok {
+	uid, gid, ok := chUIDForDrop()
+	if !ok {
 		return
 	}
-	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
-		if err == nil {
-			chownForCH(p)
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !chOwnedBy(d, uid, gid) {
+			_ = chLchown(p, uid, gid)
 		}
 		return nil
 	})
+}
+
+// chOwnedBy reports whether a walked entry (lstat'ed: a symlink is the link
+// itself) is already uid:gid. False when it cannot tell, so the caller chowns.
+func chOwnedBy(d fs.DirEntry, uid, gid int) bool {
+	fi, err := d.Info()
+	if err != nil {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid && int(st.Gid) == gid
 }
 
 // chownJailForCH gives the CH user the per-sandbox jail: its rootfs, stop-snap,

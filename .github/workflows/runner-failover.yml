@@ -1,0 +1,57 @@
+# Moves the managed public repos to GitHub-hosted runners when Platinum Runners
+# stops taking jobs, and back when it recovers. Observe-only until
+# RUNNERS_FAILOVER_ENABLED=true, and a dry run until RUNNERS_FAILOVER_DRY_RUN=false.
+#
+# Where the tick itself runs: RUNNERS_FAILOVER_RUNS_ON, default ubuntu-latest.
+# It must keep working while Platinum Runners is down, so never a CI_RUNNER_*
+# variable or a platinum-* label. In a private repo every ubuntu-latest tick is
+# a billed GitHub-hosted minute (48 a day at this schedule), so there set it to
+# a self-hosted runner label that does not depend on Platinum Runners; keep
+# ubuntu-latest only when this workflow runs in a public repo.
+# See docs/internal/runner-failover.md.
+name: Runner failover watchdog
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+# One tick at a time; a slow tick delays the next instead of racing it.
+concurrency:
+  group: runner-failover
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    runs-on: ${{ vars.RUNNERS_FAILOVER_RUNS_ON || 'ubuntu-latest' }}
+    timeout-minutes: 8
+    env:
+      HAS_APP: ${{ secrets.RUNNERS_FAILOVER_APP_ID != '' && secrets.RUNNERS_FAILOVER_APP_PRIVATE_KEY != '' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # A GitHub App installation token (preferred) for every repo the App is
+      # installed on in this owner; otherwise the RUNNERS_FAILOVER_TOKEN secret.
+      - name: App token
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        with:
+          app-id: ${{ secrets.RUNNERS_FAILOVER_APP_ID }}
+          private-key: ${{ secrets.RUNNERS_FAILOVER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.2 }
+      # No install step: the watchdog imports only runners/labels.ts and
+      # billingMeter.ts, which have no package dependencies.
+      - name: Tick
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || secrets.RUNNERS_FAILOVER_TOKEN }}
+          RUNNERS_FAILOVER_ENABLED: ${{ vars.RUNNERS_FAILOVER_ENABLED }}
+          RUNNERS_FAILOVER_DRY_RUN: ${{ vars.RUNNERS_FAILOVER_DRY_RUN }}
+          RUNNERS_FAILOVER_REPOS: ${{ vars.RUNNERS_FAILOVER_REPOS }}
+          RUNNERS_FAILOVER_HEALTH_URL: ${{ vars.RUNNERS_FAILOVER_HEALTH_URL }}
+          RUNNERS_FAILOVER_WEBHOOK_URL: ${{ secrets.RUNNERS_FAILOVER_WEBHOOK_URL }}
+        run: bun apps/api/scripts/runner-failover/main.ts

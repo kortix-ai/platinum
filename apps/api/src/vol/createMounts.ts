@@ -1,13 +1,13 @@
 // The volume work inside the sandbox spawn transaction, kept from stalling it.
 //
 // That transaction holds the org's advisory lock and a spawn slot while it takes
-// the volumes' locks (assertSingleWriter's rootvol advisory lock and row lock,
-// a node share's replica lock). Under only the 30 s statement timeout, one stuck
+// the volumes' locks (assertSingleWriter's rootvol advisory lock and row
+// lock). Under only the 30 s statement timeout, one stuck
 // volume row stalled every create in the org and ate the spawn slots. Here the
 // mount work runs under a short lock_timeout.
 //
 // The rows and the single-writer checks are written in ONE pass over the whole
-// set (insertMountRows decides the private-mount cap and the node-share parking
+// set (insertMountRows decides the private-mount cap and the past-the-cap parking
 // over the set it is given, assertSingleWriter takes every lock once in volume
 // id order), exactly as without optional mounts. When the set holds optional
 // mounts the pass runs in one savepoint; if it dies of a lock timeout, each
@@ -17,8 +17,10 @@
 // create as it always did. A deadlock (40P01) is left for the spawn retry.
 import { sql } from 'drizzle-orm';
 import { startQuery } from '../db/startQuery';
+import { inOrder, pipelinedSavepoint } from '../db/pipeline';
 import { VolConflict } from './commits';
-import { holdFor, insertMountRows, specOfPrepared, type HeldMount, type PreparedMount } from './mounts';
+import { bootReads, holdFor, insertMountRows, specOfPrepared, type CreateBootSnapshot, type HeldMount, type PreparedMount } from './mounts';
+import { scratchForCommand } from '../scratchDisk';
 import { assertSingleWriter } from './rootVolume';
 
 type Tx = any;
@@ -26,7 +28,7 @@ type Tx = any;
 export const MOUNT_LOCK_TIMEOUT_MS = 2_000;
 /** After one pass timed out the stuck volume is known: the probe only needs to see it is still locked. */
 const PROBE_LOCK_TIMEOUT_MS = 200;
-export const VOLUME_LOCKED = 'volume_locked';
+const VOLUME_LOCKED = 'volume_locked';
 
 const pgCode = (e: unknown): string | undefined => {
   for (let x: any = e, i = 0; x && i < 4; x = x.cause, i++) if (typeof x.code === 'string' && /^[0-9A-Z]{5}$/.test(x.code)) return x.code;
@@ -36,11 +38,11 @@ const pgCode = (e: unknown): string | undefined => {
 export const isLockTimeout = (e: unknown): boolean => pgCode(e) === '55P03';
 
 /** The refusal for a volume whose lock could not be taken in time; no database message in it (it names backend pids). */
-export const volumeLocked = (): VolConflict =>
+const volumeLocked = (): VolConflict =>
   new VolConflict(503, VOLUME_LOCKED, 'a volume this sandbox mounts is locked by another operation; retry shortly', { retry_after: 2 });
 
-/** ms: where the mount pass spent its time, for [create-timing] (wm_insert, wm_writer); the rest is lock_timeout and savepoint round trips. */
-export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number } };
+/** ms: insert is the combined INSERT/check pass; writer overlaps it (queue-to-check completion), not an additive phase. The rest is lock_timeout/savepoints. */
+export type CreateMounts = { prepared: PreparedMount[]; held: HeldMount[]; ms?: { insert: number; writer: number; rows: number }; bootSnapshot?: CreateBootSnapshot };
 
 export async function writeCreateMounts(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId: string | null | undefined,
@@ -51,43 +53,69 @@ export async function writeCreateMounts(
   // the timeout is set before the pass's first statement, and the old value
   // is in hand long before restore reads it. Waited for alone it was a round
   // trip inside every create with a mount (prod 2026-11-03).
-  const priorRead = startQuery(tx.execute(sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`) as PromiseLike<Array<{ v: string }>>);
+  const [priorRead] = inOrder(tx, [sql`SELECT current_setting('lock_timeout') AS v, set_config('lock_timeout', ${`${MOUNT_LOCK_TIMEOUT_MS}ms`}, true)`]) as [Promise<Array<{ v: string }>>];
   priorRead.catch(() => {}); // a failed set fails the pass's statements behind it: that error is the one reported
   const restore = async () => {
     const [{ v: prior }] = await priorRead;
     // Sent with the next statements, answered with them: one connection runs them in order.
     startQuery(tx.execute(sql`SELECT set_config('lock_timeout', ${prior}, true)`)).catch(() => {});
   };
-  // Prod 2026-11-03: one tenant's creates spent 116-160 ms here (w_mount_rows)
-  // where the round trips account for ~60; the two parts say which one holds
-  // the rest.
-  const ms = { insert: 0, writer: 0 };
+  // INSERTs and writer checks now share the pass: insert includes both;
+  // writer measures the overlapping checks, not an additional serial wait.
+  // rows: from the pass's start to the INSERTs' replies, alone. The checks ride behind them on
+  // the same connection, so insert - rows is what the checks added. Prod 2026-11-07: Kortix
+  // wm_insert p50 194 ms with wm_writer 0, against 29 ms on the lane at the same round trip;
+  // this says whether the INSERT itself is what waits.
+  const ms = { insert: 0, writer: 0, rows: 0 };
+  let bootSnapshot: CreateBootSnapshot | undefined;
   const pass = async (mounts: PreparedMount[], heldRows: HeldMount[], tx2: Tx) => {
     const t0 = performance.now();
-    await insertMountRows(tx2, sandboxId, orgId, hostId, mounts, templateId, heldRows);
-    const t1 = performance.now();
-    await assertSingleWriter(tx2, mounts, sandboxId);
-    ms.insert += t1 - t0;
-    ms.writer += performance.now() - t1;
+    let data: CreateBootSnapshot['data'] | undefined;
+    let scratch: CreateBootSnapshot['scratch'] = null;
+    await insertMountRows(tx2, sandboxId, orgId, hostId, mounts, templateId, heldRows, async () => {
+      const t1 = performance.now();
+      try {
+        // The narrow shared path queues only SQL checks synchronously. Root,
+        // exclusive and ownership-changing mounts keep the original later read:
+        // their async helpers can still be issuing writes after this callback.
+        const simple = mounts.every((p) => !p.exclusive && p.mountPath !== '/' && p.vol.deleteWithSandbox === false);
+        await assertSingleWriter(tx2, mounts, sandboxId, simple ? async () => {
+          // The same command preparation also moves/reads scratch. Send both
+          // behind checks: leaving either at enqueue retains its reply barrier.
+          const results = await Promise.allSettled([
+            scratchForCommand(tx2, sandboxId, hostId), bootReads(tx2, sandboxId, hostId),
+          ]);
+          for (const r of results) if (r.status === 'rejected') throw r.reason;
+          scratch = (results[0] as PromiseFulfilledResult<CreateBootSnapshot['scratch']>).value;
+          data = (results[1] as PromiseFulfilledResult<CreateBootSnapshot['data']>).value;
+        } : undefined);
+      }
+      finally { ms.writer += performance.now() - t1; }
+    }, () => { ms.rows += performance.now() - t0; });
+    // Only a wholly successful pass publishes its snapshot; timed-out optional
+    // passes are rolled back and their snapshots are discarded.
+    bootSnapshot = data ? { sandboxId, hostId, data, scratch } : undefined;
+    ms.insert += performance.now() - t0;
   };
   const optional = prepared.filter((p) => p.optional);
   if (!optional.length) {
     try { await pass(prepared, held, tx); } catch (e) { throw isLockTimeout(e) ? volumeLocked() : e; }
     await restore();
-    return { prepared, held, ms };
+    return { prepared, held, ms, bootSnapshot };
   }
 
   // The pass in a savepoint, so a lock timeout leaves the transaction usable
-  // for the probe below. It must be tx.transaction(), not a SAVEPOINT sent by
-  // hand: postgres.js keeps the first failed statement of a scope and throws
-  // it when the scope ends, even when the caller caught it, so a lock timeout
+  // for the probe below. It must be a driver-owned child scope, not a SAVEPOINT
+  // sent by hand: postgres.js keeps the first failed statement of a scope and
+  // throws it when the scope ends even when the caller caught it. A lock timeout
   // in the spawn's own scope failed the create (optionalMounts.int, "a locked
-  // volume"). Its savepoint goes out right behind the lock_timeout set above
-  // and is answered with it: the two cost one round trip.
+  // volume"). The opt-in child queues admission and the first pass together,
+  // after the parent's writes and timeout set, without waiting for admission's
+  // reply. It still joins admission before success or rollback.
   try {
-    await tx.transaction((sp: Tx) => pass(prepared, held, sp));
+    await pipelinedSavepoint(tx, (sp: Tx) => pass(prepared, held, sp));
     await restore();
-    return { prepared, held, ms };
+    return { prepared, held, ms, bootSnapshot };
   } catch (e) {
     if (!isLockTimeout(e)) throw e;
   }
@@ -98,12 +126,11 @@ export async function writeCreateMounts(
   await tx.execute(sql`SELECT set_config('lock_timeout', ${`${PROBE_LOCK_TIMEOUT_MS}ms`}, true)`);
   const requiredVols = new Set(prepared.filter((p) => !p.optional).map((p) => p.vol.id));
   const soleVols = new Set(prepared.filter((p) => p.exclusive || p.mountPath === '/').map((p) => p.vol.id));
-  const shareVols = new Set(prepared.filter((p) => p.share).map((p) => p.vol.id));
   const dropped = new Set<string>();
   for (const id of [...new Set(prepared.map((p) => p.vol.id))].sort()) {
     // The locks a mount of this volume waits on, one volume at a time in id order: the single-writer
     // advisory lock, the volume row (a held FOR UPDATE blocks the mount row's foreign key and the
-    // ownership update), and the replica lock a node-share mount takes.
+    // ownership update).
     const take = async (t: Tx) => {
       // The same mode the pass takes (rootVolume.ts assertSingleWriter): shared unless root or exclusive.
       await t.execute(soleVols.has(id)
@@ -115,7 +142,6 @@ export async function writeCreateMounts(
       await t.execute(soleVols.has(id)
         ? sql`SELECT 1 FROM volumes WHERE id = ${id} FOR NO KEY UPDATE`
         : sql`SELECT 1 FROM volumes WHERE id = ${id} FOR KEY SHARE`);
-      if (shareVols.has(id)) await t.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`vol-replica:${id}`}))`);
     };
     try {
       if (requiredVols.has(id)) await take(tx); else await tx.transaction(take);

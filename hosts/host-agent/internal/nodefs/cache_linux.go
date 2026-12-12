@@ -38,6 +38,11 @@ type cacheState struct {
 	stamp stamp
 	valid bool
 	open  map[stamp]int // handles of this guest open, by their open stamp
+	// used: a handle of this guest was opened on the object, so its pages
+	// may be in the guest's cache. storing is closed once the store an open
+	// is sending ahead of its reply is on the wire (store_linux.go).
+	used    bool
+	storing chan struct{}
 }
 
 type stamp struct {
@@ -71,10 +76,34 @@ type cacheHold struct {
 // says the guest may fill its cache from this handle and have it trusted
 // by a later open. The handle releases its hold when it closes.
 func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, keep, cacheable bool) {
+	h, keep, cacheable, _ = c.openedStore(st, mayKeep, false)
+	return h, keep, cacheable
+}
+
+// openedStore is opened for an open that may store the file's bytes in
+// the guest's cache ahead of its reply (store_linux.go). store says it
+// should: the guest never had a handle on the object (so it caches none
+// of its pages) and none is open. The caller then closes the returned
+// hold's storing channel (storeDone) once the store is sent or given up.
+// Any open of the object meanwhile waits for that before it replies, so
+// the guest has no handle to read or write through, and no page locked,
+// until the store is in its kernel.
+func (c *cacheState) openedStore(st *syscall.Stat_t, mayKeep, mayStore bool) (h *cacheHold, keep, cacheable, store bool) {
 	now := stampOf(st)
 	ok := settled(st)
 	c.mu.Lock()
+	for c.storing != nil {
+		ch := c.storing
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+	}
 	defer c.mu.Unlock()
+	store = mayStore && !c.used && len(c.open) == 0
+	c.used = true
+	if store {
+		c.storing = make(chan struct{})
+	}
 	keep = mayKeep && c.valid && c.stamp == now
 	if !keep {
 		c.stamp = now
@@ -89,7 +118,37 @@ func (c *cacheState) opened(st *syscall.Stat_t, mayKeep bool) (h *cacheHold, kee
 		c.open = make(map[stamp]int)
 	}
 	c.open[now]++
-	return &cacheHold{c: c, at: now}, keep, c.valid
+	return &cacheHold{c: c, at: now}, keep, c.valid, store
+}
+
+// usedBy notes a handle that bypasses the guest's page cache (O_APPEND,
+// which openedStore does not count) once a store being sent is out: none
+// is sent from then on.
+func (c *cacheState) usedBy() {
+	c.mu.Lock()
+	for c.storing != nil {
+		ch := c.storing
+		c.mu.Unlock()
+		<-ch
+		c.mu.Lock()
+	}
+	c.used = true
+	c.mu.Unlock()
+}
+
+// storeDone ends the store an openedStore asked for. stale says the bytes
+// sent may not be the object's at the stamp recorded: the stamp is no
+// longer trusted, so the next open drops what the guest caches.
+func (h *cacheHold) storeDone(stale bool) {
+	h.c.mu.Lock()
+	if stale {
+		h.c.valid = false
+	}
+	if h.c.storing != nil {
+		close(h.c.storing)
+		h.c.storing = nil
+	}
+	h.c.mu.Unlock()
 }
 
 func (h *cacheHold) release() {
@@ -103,4 +162,46 @@ func (h *cacheHold) release() {
 			delete(h.c.open, h.at)
 		}
 	})
+}
+
+// A granted lock is a cache barrier too, as on NFS. A program that keeps a
+// file open and coordinates through locks (SQLite: read a page, change it,
+// write it back, under one lock) never reopens it, so the open-time check
+// above never runs, and the FUSE_NOTIFY_INVAL_INODE of another writer's
+// change may come late or, for a change made on another host, not at all.
+// So the host compares the object's stamp when the lock is granted with the
+// stamp when this guest last unlocked it (its own writes under the lock are
+// on the host by then: no writeback cache), and drops the guest's pages
+// before the grant is answered when they differ. The relay delivers that
+// invalidation before the reply (nodefsrelay lockReply).
+type lockCache struct {
+	mu    sync.Mutex
+	stamp stamp
+	valid bool
+}
+
+// unlocking records the object's stamp as this guest lets go of a lock.
+func (l *lockCache) unlocking(fd int) {
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil {
+		return
+	}
+	l.mu.Lock()
+	l.stamp, l.valid = stampOf(&st), settled(&st)
+	l.mu.Unlock()
+}
+
+// granted says whether the guest's pages may be stale now that it holds a
+// lock: the object changed since this guest last unlocked it.
+func (l *lockCache) granted(fd int) bool {
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil {
+		return true
+	}
+	now := stampOf(&st)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	stale := !l.valid || l.stamp != now
+	l.stamp, l.valid = now, settled(&st)
+	return stale
 }

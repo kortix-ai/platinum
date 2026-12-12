@@ -200,8 +200,12 @@ def admin_req(ctx, method, path, body=None):
     if not tok:
         return None
     data = json.dumps(body).encode() if body is not None else None
+    # The User-Agent every other giga request sends: Dev's edge answers Python's default one 403
+    # (Cloudflare 1010), so every admin call there failed, and the checks that need one skipped
+    # or failed on it.
     req = urllib.request.Request(ctx.t.api + path, data=data, method=method,
-                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+                                 headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json",
+                                          "User-Agent": "giga-eval/1"})
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
@@ -708,7 +712,7 @@ def journey(c, tag):
         rb = r.body if isinstance(r.body, dict) else {}
         out["refusals"].append({"code": r.code, "ms": round(r.ms), "machine_code": rb.get("code"),
                                 "why": str(rb.get("error"))[:80],
-                                "excluded": sorted({x.get("reason", "?") for x in (rb.get("excluded_hosts") or [])})})
+                                "resource": rb.get("resource")})
         if r.code not in (429, 503) or time.time() > end:
             out["errors"].append(f"create {r.code}: {str(r.body)[:120]}")
             return out

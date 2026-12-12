@@ -5,6 +5,8 @@ package vold
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold/ublk"
@@ -130,11 +132,50 @@ func TestFlushChainSealOfAnEmptyChain(t *testing.T) {
 // A store without chains (an older store, the L2-only test setups) keeps
 // today's behaviour: the flush is acknowledged with only the local head.
 func TestFlushWithoutChainStoreUnchanged(t *testing.T) {
-	m, _, _ := newDurMount(t, 4*BlockSize, DurabilityPeer)
+	m, _, st := newDurMount(t, 4*BlockSize, DurabilityPeer)
+	m.d.cfg.Store = st
 	q := newFakeQueue(m)
 	defer q.wait()
 	if rc := writeAndFlush(t, q, 0, 'x'); rc != 0 {
 		t.Fatalf("flush %d", rc)
+	}
+}
+
+// A flush whose link is published but whose local head file cannot be
+// written fails, and the mount's next flush still succeeds: it goes on at
+// the next seq instead of colliding with its own earlier link.
+func TestFlushAfterAFailedLocalHeadWrite(t *testing.T) {
+	m, _, st := newDurMount(t, 8*BlockSize, DurabilityPeer)
+	cs := chainedStore{flushingStore: st, chain: volimg.NewMemStore()}
+	m.d.cfg.Store = cs
+	q := newFakeQueue(m)
+	defer q.wait()
+	if rc := writeAndFlush(t, q, 0, 'a'); rc != 0 {
+		t.Fatalf("flush 1: %d", rc)
+	}
+	// the head path is a non-empty dir: the head file write fails
+	p := m.d.flushHeadPath(m.st.MountID, m.st.Generation)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if rc := writeAndFlush(t, q, BlockSize, 'b'); rc == 0 {
+		t.Fatal("flush 2 was acknowledged though its head file was not written")
+	}
+	if err := os.RemoveAll(p); err != nil {
+		t.Fatal(err)
+	}
+	if rc := writeAndFlush(t, q, 2*BlockSize, 'c'); rc != 0 {
+		t.Fatalf("flush 3 after the local write recovered: %d", rc)
+	}
+	seqs, _ := cs.ListFlushLinks(context.Background(), m.org(), m.st.VolumeID, m.st.MountID, m.st.Generation)
+	if len(seqs) != 3 || seqs[2] != 3 {
+		t.Fatalf("chain links %v, want [1 2 3]", seqs)
+	}
+	if h := headOf(t, m); h.Seq != 3 {
+		t.Fatalf("local head at seq %d, want 3", h.Seq)
 	}
 }
 

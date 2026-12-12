@@ -18,9 +18,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 export const requestScope = new AsyncLocalStorage<true>();
-export const inRequest = (): boolean => requestScope.getStore() === true;
+const inRequest = (): boolean => requestScope.getStore() === true;
+/** Whether this code runs inside a request or WebSocket event's scope (server.ts scopeServe). */
+export const inRequestScope = inRequest;
 
-export const BACKGROUND_SLOW_MS = 1_000;
+const BACKGROUND_SLOW_MS = 1_000;
 let slowMs = BACKGROUND_SLOW_MS;
 const SLOW_LOG_EVERY_MS = 60_000;
 const SUMMARY_MS = 10 * 60_000;

@@ -16,7 +16,8 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('host-roll:{0}:
 #
 # What it does: build the linux/amd64 host binaries (stamped with the git sha so
 # hosts.agent_version stops reporting "dev"), then roll the selected hosts one at
-# a time, health-gated, abort-on-failure.
+# a time, health-gated, abort-on-failure. A dispatch can opt into roll_parallel=N
+# (2..8): the first host alone as a canary, then N at a time, batch by batch.
 #
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY  — deploy key (same key authorized on CP + all hosts;
@@ -33,6 +34,7 @@ on:
     paths:
       - 'hosts/**'
       - 'apps/edge/**'
+      - 'apps/runner-cache/**'
       # apps/api/src/api/sandboxes.ts is DELIBERATELY NOT HERE. Nothing in the
       # host build reads it: build-host-binaries.sh, deploy-hosts.sh and
       # host-install.sh reference it zero times. The tests that DO read it are
@@ -61,6 +63,10 @@ on:
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
       - 'infra/scripts/render-edge-env.sh'   # the edge proxy's env is rendered on every host deploy
+      - 'infra/scripts/edge-watchdog.sh'     # restarts a hung edge (#3249); the roll installs and arms it
+      - 'infra/systemd/platinum-edge-watchdog.service'
+      - 'infra/systemd/platinum-edge-watchdog.timer'
+      - 'infra/test/edge-watchdog.test.sh'
       - 'infra/scripts/verify-control-plane-manifest.sh'
       - 'infra/scripts/verify-host-agent-readback.sh'
       - 'infra/scripts/select-cp-targets.py'
@@ -72,6 +78,7 @@ on:
       - 'infra/scripts/cleanup-legacy-volume-units.sh'
       - 'infra/test/cleanup-legacy-volume-units.test.sh'
       - 'infra/test/deploy-hosts-cas-env.test.sh'
+      - 'infra/test/deploy-hosts-sharedfs.test.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/apply-host-live-resize-env.sh'
       - 'infra/test/deploy-hosts-live-resize-env.test.sh'
@@ -84,7 +91,30 @@ on:
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/scripts/ensure-direct-tcp-firewall.sh'
+      - 'infra/scripts/ensure-direct-listener-firewall.sh'
+      - 'infra/scripts/direct-listener-rules.sh'
+      - 'infra/scripts/ensure-direct-fleet-set.sh'
+      - 'infra/systemd/platinum-direct-fleet.service'
+      - 'infra/systemd/platinum-direct-fleet.timer'
+      - 'infra/test/ensure-direct-fleet-set.test.sh'
+      - 'infra/scripts/direct-conncount-selftest.sh'
+      - 'infra/test/direct-conncount-selftest.test.sh'
+      - 'infra/test/ensure-direct-listener-firewall.test.sh'
+      - 'infra/test/edge-direct-unit.test.sh'
+      - 'infra/systemd/platinum-edge-direct.service'
+      - 'infra/systemd/platinum-edge-direct-alert.service'
+      - 'infra/systemd/platinum-edge-direct-watchdog.service'
+      - 'infra/systemd/platinum-edge-direct-watchdog.timer'
+      - 'infra/scripts/pin-cpu-performance.sh'      # the CPU governor pin the roll applies
+      - 'infra/systemd/platinum-cpu-performance.service'
+      - 'infra/test/cpu-performance-pin.test.sh'
       - 'infra/test/ensure-direct-tcp-firewall.test.sh'
+      - 'infra/scripts/verify-host-input-firewall.sh'
+      - 'infra/scripts/verify-nic-pinned.sh'
+      - 'infra/test/verify-nic-pinned.test.sh'
+      - 'infra/scripts/verify-boot-units.sh'
+      - 'infra/test/verify-boot-units.test.sh'
+      - 'infra/test/verify-host-input-firewall.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
       - 'infra/scripts/promote-host-secret-carrier.sh'
       - 'infra/test/promote-host-secret-carrier.test.sh'
@@ -135,6 +165,11 @@ on:
         description: 'With ch=patched or ch=prev: replace only the Cloud Hypervisor binary. No source sync, no host-agent restart, no agent readback. Running VMs keep their binary; new launches and restores use the new one. For a CH fix that must not carry a host-agent change.'
         required: false
         default: 'false'
+      roll_parallel:
+        description: 'Hosts rolled at once, 1-8. 1 (default) = one at a time. N>1 = the first host rolls and soaks alone as a canary, then the rest N at a time; a batch must pass on every host before the next starts.'
+        required: false
+        type: string
+        default: '1'
 
 concurrency:
   group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
@@ -164,10 +199,22 @@ jobs:
   # Like deploy-cp, the suite passes ONCE PER EXACT SHA: the Platinum CI
   # controller sets vars.PT_TESTS_RECEIPT to the run that proved every leg of
   # tests.yml on this commit (a host roll of a promoted SHA, or the same push's
-  # own tests-first phase), and `tests` is skipped. Unset, the suite runs.
+  # own tests-first phase), and `tests` is skipped. Unset, the suite runs, and
+  # inside it every lane whose inputs already passed (the merged pull request on
+  # the same tree, deploy-cp's call for this commit) is skipped on its proof;
+  # see tests.yml's header.
   tests:
     if: ${{ vars.PT_TESTS_RECEIPT == '' }}
     uses: ./.github/workflows/tests.yml
+    # tests.yml's changes/gate jobs read the proof artifacts and this run's jobs
+    # (actions: read) and post the PR report on pull requests (write, unused on
+    # a push); a called job cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+      issues: write
+      statuses: read # tests.yml's gate reads a feature PR's head status (#3093); without it the call fails to start
 
   # NEVER ROLL THE FLEET BACKWARDS. The group above never cancels an in-flight
   # roll, and a push run that queued behind one can start after a NEWER push run
@@ -221,15 +268,26 @@ jobs:
         env:
           TESTS: ${{ needs.tests.result }}
           RECEIPT: ${{ vars.PT_TESTS_RECEIPT }}
+          RECEIPT_SHA: ${{ vars.PT_TESTS_RECEIPT_SHA }}
+          CI_URL: ${{ vars.PLATINUM_CI_URL }}
+        # Skipped is only acceptable on a controller receipt bound to this exact
+        # commit, under act (see the script).
+        run: bash infra/scripts/verify-tests-receipt.sh "roll hosts"
+
+      # A lane's hosts take only that lane's branch, as deploy-cp.yml maps it.
+      # The environment here comes from a dispatch INPUT, so without this a
+      # dispatch from main with environment=Production rolled main's code onto
+      # the production fleet, past staging and promote-prod. The control plane's
+      # host-roll buttons already dispatch on the lane's own ref (cluster.ts).
+      - name: The environment matches the branch
+        env:
+          ENVIRONMENT: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
+          REF: ${{ github.ref_name }}
         run: |
-          if [ "$TESTS" = success ]; then echo "tests.yml passed in this run"; exit 0; fi
-          # Skipped is only acceptable on a controller run id (32 hex).
-          if [ "$TESTS" = skipped ] && printf '%s' "$RECEIPT" | grep -Eq '^[0-9a-f]{32}$'; then
-            echo "tests.yml already passed on $(git rev-parse HEAD) in Platinum CI run $RECEIPT"
-            exit 0
-          fi
-          echo "::error::refusing to roll hosts: tests=$TESTS receipt='$RECEIPT'"
-          exit 1
+          case "$ENVIRONMENT:$REF" in
+            Development:main|Staging:staging|Production:prod) echo "$ENVIRONMENT hosts roll from $REF" ;;
+            *) echo "::error::refusing to roll $ENVIRONMENT hosts from '$REF': Development rolls from main, Staging from staging, Production from prod"; exit 1 ;;
+          esac
 
       - name: Configure SSH to the hosts
         id: target
@@ -437,6 +495,25 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' }}
         run: infra/build-host-binaries.sh
 
+      - name: Build pt-sharedfs with FoundationDB (metad boxes, not shipped to hosts)
+        # The metad boxes run pt-sharedfs -tags fdb (infra/fdb/build-sharedfs-fdb.sh,
+        # libfdb_c pinned and sha256-checked). Nothing in this roll installs it:
+        # it is kept as this run's artifact for docs/internal/sharedfs-fdb-runbook.md
+        # (Ship a new metad). A failure here must never hold a host roll.
+        if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' }}
+        continue-on-error: true
+        run: bash infra/fdb/build-sharedfs-fdb.sh
+
+      - name: Keep pt-sharedfs-fdb as an artifact
+        if: ${{ github.event.inputs.edge_only != 'true' && github.event.inputs.ch_only != 'true' && hashFiles('dist/pt-sharedfs-fdb') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pt-sharedfs-fdb-${{ github.sha }}
+          path: dist/pt-sharedfs-fdb
+          retention-days: 30
+          if-no-files-found: error
+
       - name: Build the patched Cloud Hypervisor (ch=patched)
         # deploy-hosts.sh never replaces CH, so a CH fix had no path to a running
         # fleet (prod 2026-10-16: patches/0005, the uffd unregister-before-close
@@ -502,6 +579,9 @@ jobs:
           # A Production host without the fleet's host.env profile is refused before it is
           # touched (deploy-hosts.sh fleet profile gate; node-7, 2026-11-04). Dev and staging warn.
           PT_FLEET_PROFILE_GATE: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && 'enforce' || 'warn' }}
+          # Post-roll soak per host (deploy-hosts.sh): a kernel soft lockup or a dead agent within 300 s of
+          # the gate stops the roll at that host (node-4 locked up 3 min after its gate on 2026-11-18).
+          PT_ROLL_SOAK_S: ${{ (github.event_name == 'workflow_dispatch' && inputs.environment == 'Production') && '300' || '0' }}
           PT_CAS_CODEC: ${{ vars.PT_CAS_CODEC }}
           # Live resize headroom for new cold boots: off | root | all, and its
           # ceilings (infra/scripts/apply-host-live-resize-env.sh). Per lane.
@@ -516,8 +596,16 @@ jobs:
           # A push roll never touches CH; only an explicit dispatch does.
           CH_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.ch || 'none' }}
           CH_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.ch_only || 'false' }}
+          # Hosts rolled at once (infra/scripts/roll-batches.sh). 1, the default
+          # and every push roll, is the one-host-at-a-time loop below. N>1 is an
+          # explicit dispatch's opt-in: canary first, then N at a time.
+          PT_ROLL_PARALLEL: ${{ github.event_name == 'workflow_dispatch' && inputs.roll_parallel || '1' }}
         run: |
           set -euo pipefail
+          case "${PT_ROLL_PARALLEL:-1}" in
+            1|2|3|4|5|6|7|8) ;;
+            *) echo "::error::roll_parallel must be a whole number from 1 to 8 (got '${PT_ROLL_PARALLEL}'); nothing was rolled"; exit 1 ;;
+          esac
           if [ "${CH_ONLY:-false}" = true ] && [ "${CH_MODE:-none}" = none ]; then
             echo "::error::ch_only=true needs ch=patched or ch=prev"
             exit 1
@@ -533,11 +621,14 @@ jobs:
               infra/scripts/verify-control-plane-manifest.sh "$candidate_cp" "$expected_agent"
             done
           }
-          verify_all_cp
-          for host in "${target_hosts[@]}"; do
+          # One host's whole roll. Called as a plain command only, so set -e
+          # stops it at the first failed step (roll-batches.sh refuses to run it
+          # anywhere errexit is off).
+          roll_one_host() {
+            local host=$1 owner cp_target expected_origin rollout_started_at
             # CP and host workflows have independent concurrency groups. Fence
             # every mutation on every listener so a later CP release cannot
-            # overtake this long serial roll and still let it report green.
+            # overtake this long roll and still let it report green.
             verify_all_cp
             owner=$(bash infra/scripts/resolve-host-cp.sh "$host")
             cp_target=$(printf '%s' "$owner" | jq -er '.target')
@@ -558,7 +649,7 @@ jobs:
               # refuses a binary missing any required marker).
               infra/deploy-ch.sh verify "$host"
               verify_all_cp
-              continue
+              return 0
             fi
             PT_EXPECT_CONTROL_PLANE_URL="$expected_origin" infra/deploy-hosts.sh "$host"
             [ "${CH_MODE:-none}" = none ] || infra/deploy-ch.sh verify "$host"
@@ -567,7 +658,19 @@ jobs:
               ROLLOUT_STARTED_AT="$rollout_started_at" \
               infra/scripts/verify-host-agent-readback.sh
             verify_all_cp
-          done
+          }
+          verify_all_cp
+          if [ "${PT_ROLL_PARALLEL:-1}" = 1 ]; then
+            for host in "${target_hosts[@]}"; do
+              roll_one_host "$host"
+            done
+          else
+            # The first host alone (roll, soak, readback), then the rest
+            # PT_ROLL_PARALLEL at a time, each line prefixed with its host; any
+            # failure exits 1 before the next batch, naming the host(s).
+            . infra/scripts/roll-batches.sh
+            roll_canary_then_batches "$PT_ROLL_PARALLEL" roll_one_host "${target_hosts[@]}"
+          fi
           verify_all_cp
 
       - name: Restart edge proxy only (health-gated)

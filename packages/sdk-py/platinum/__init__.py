@@ -17,8 +17,8 @@ Inline declarative image — build + boot in one call (cache-hit on repeat):
     sbx = dn.sandboxes.create(image=image, env={"PORT": "8080"},
                               wait_for_running=True, wait_timeout_ms=600_000)
 
-The client is synchronous (httpx.Client). It performs no automatic retries —
-a 429 or a failed create is surfaced to the caller, never silently retried.
+The client is synchronous (httpx.Client). A request the server refused before
+doing any work, or asked to be retried, is retried (``retries``, default 3).
 """
 
 from __future__ import annotations
@@ -27,14 +27,19 @@ import copy
 import base64
 import codecs
 import json as _json
+import concurrent.futures
 import os
 import re
+import threading
 import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union, cast
+from urllib.parse import quote as _url_quote
 
 import httpx
+from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
+from ._regional import KNOWN_REGIONAL_HOSTS, RegionalRoutes, create_region, is_bare_resource, regional_fallback, routed_id, routes_for as _routes_for
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -53,6 +58,11 @@ __all__ = [
     "serialize_network",
     # exec
     "MAX_EXEC_TIMEOUT_MS",
+    # runners
+    "Runner", "RUNNER_SIZES", "RUNNER_IMAGES", "TTL_MIN_SECONDS", "TTL_MAX_SECONDS",
+    "CACHE_TAG_PATTERN", "MAX_CACHES_PER_RUNNER", "CACHE_SIZE_GB_MAX", "RUNNER_FINISH_OUTCOMES",
+    # regional routing
+    "KNOWN_REGIONAL_HOSTS",
 ]
 
 # Default per-request timeout (seconds). File bulk I/O overrides per call.
@@ -136,8 +146,8 @@ class ConflictError(PlatinumError):
 
 
 class RateLimitError(PlatinumError):
-    """429 — rate limited. The SDK never auto-retries (by contract); back off
-    using ``retry_after_seconds`` when the server provided it."""
+    """429 — rate limited, still, after the client's retries (``retries``,
+    default 3); back off using ``retry_after_seconds`` when the server provided it."""
 
     def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None,
                  retry_after_seconds: Optional[int] = None):
@@ -330,6 +340,18 @@ class ExecResult:
     #: True when ``timeout_ms`` above is a clamped-down version of what this
     #: call asked for. ``None`` whenever the request was honoured as sent.
     timeout_ms_clamped: Optional[bool] = None
+    #: run_code with ``context`` only: the cell's outputs, each ``{"type", "data"}``
+    #: (the last expression as text/plain, plus text/html, text/markdown or
+    #: image/png when it offers them; matplotlib figures as image/png, base64).
+    results: Optional[List[Dict[str, str]]] = None
+    #: run_code with ``context`` only: ``{"name", "value", "traceback"}`` of the
+    #: exception the cell raised, or None. ``ContextLost``: the interpreter exited.
+    exception: Optional[Dict[str, str]] = None
+    #: run_code with ``context`` only: this call started the context's
+    #: interpreter, so earlier state is gone (first use, reset, or a cold boot).
+    context_started: Optional[bool] = None
+    #: run_code with ``context`` only: the cell was interrupted at the deadline.
+    timed_out: Optional[bool] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
@@ -393,19 +415,67 @@ def _pinnable_origin(configured: str, candidate: Any) -> Optional[str]:
     return o if host == parent or host.endswith("." + parent) else None
 
 
+# Browser create and resume wait server-side for the sandbox (up to 120 s) and
+# then for CDP (up to 90 s), inside the API's 255 s request cap. The client waits
+# past that cap, or longer when its own timeout is longer.
+_BROWSER_WAIT_S = 260.0
+
+
+def _browser_wait(client: Any) -> float:
+    return max(_BROWSER_WAIT_S, float(getattr(client, "_timeout", 0) or 0))
+
+
+def _metadata_query(metadata: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """``{"owner": "u1"}`` as the ``metadata[owner]=u1`` query a browser list filters on. An empty
+    value raises: the query drops empty values, and a filter dropped on the way lists every row."""
+    out: Dict[str, str] = {}
+    for k, v in (metadata or {}).items():
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"metadata filter {k}: give a non-empty string value")
+        out[f"metadata[{k}]"] = v
+    return out
+
+
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = _DEFAULT_TIMEOUT,
-                 transport: Optional[httpx.BaseTransport] = None):
+                 transport: Optional[httpx.BaseTransport] = None,
+                 retries: int = 3,
+                 regional_routing: Optional[bool] = None):
         """``transport`` injects an httpx transport (e.g. ``httpx.MockTransport``
-        in tests) — the counterpart of the TS SDK's ``fetch`` option."""
+        in tests) — the counterpart of the TS SDK's ``fetch`` option.
+
+        ``retries`` (default 3, 0 disables) resends a request the server
+        refused or asked to be retried (its ``Should-Retry`` / ``retryable``
+        signal; else a 429 or 503, a 502/504 or a dropped connection on
+        GET/HEAD/OPTIONS/DELETE, or a connection that never opened), with
+        exponential backoff and jitter within the request's timeout. A
+        streamed body is sent once.
+
+        ``regional_routing`` sends each call about a sandbox or browser
+        straight to the API host of its region (e.g.
+        ``https://us-east.api.platinum.dev``), and a create that names a region
+        to that region's host, instead of through the default host, which
+        forwards them. Default: on for the hosted API
+        (``https://api.platinum.dev``), off for any other ``api_url``.
+        ``False`` (or the environment variable PLATINUM_REGIONAL_ROUTING=0)
+        keeps every call on ``api_url``, except a sandbox handle's, which pins
+        to the sandbox's ``api_url`` as before. A call the regional host cannot
+        serve goes to the default host once (see ``platinum/_regional.py``)."""
+        self._retries = retries_option(retries)
+        self._timeout = timeout
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PLATINUM_API_URL") or os.environ.get("PT_API_URL")
                         or DEFAULT_API_URL).rstrip("/")
-        # No retries: httpx.Client does not retry by default, and we never wrap
-        # it in a retrying transport — the no-auto-retry / no-429-retry contract.
+        # Where calls go when regional routing is on (None: off). Shared by
+        # every client of the same default host in this process, so a client
+        # made per call still routes a resource another client created; a
+        # pinned client (_for_origin, a copy) shares it too.
+        self._routes: Optional[RegionalRoutes] = _routes_for(
+            self.api_url, DEFAULT_API_URL, regional_routing, os.environ.get("PLATINUM_REGIONAL_ROUTING"))
+        # Retries live in request() (_retry.py), never in the transport.
         # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
         # API is transparent instead of surfacing as an exception.
         self._http = httpx.Client(timeout=timeout, follow_redirects=True,
@@ -429,17 +499,34 @@ class Platinum:
         o = _pinnable_origin(self.api_url, raw)
         if not o or o == self.api_url:
             return self
+        # With regional routing on, a handle pins only to the default host or a
+        # host the region map holds (the seed's or GET /v1/regions'), never to
+        # any other name a row carries. Off, the rule above is the whole rule.
+        routes = self._routes
+        if routes is not None and o != routes.home and not routes.holds_host(o):
+            return self
         pinned = self._origins.get(o)
         if pinned is None:
             # Shares the HTTP session (token, transport, timeouts) and the
             # per-origin cache. copy.copy alone kept every namespace bound to
             # THIS client, so refresh/wait_state/delete on a regional handle
-            # still went to the global endpoint.
+            # still went to the global endpoint. It shares the routes too: a
+            # call it cannot get served there goes to the default host once.
             pinned = copy.copy(self)
             pinned.api_url = o
             pinned._bind_namespaces()
             self._origins[o] = pinned
         return pinned
+
+    def _origin_for(self, routes: RegionalRoutes, method: str, path: str, body: Any) -> str:
+        """The origin a call starts on when regional routing is on. A pinned
+        client stays on its own origin unless that host was unreachable."""
+        if self.api_url != routes.home:
+            return routes.home if routes.is_down(self.api_url) else self.api_url
+        region = create_region(method, path, body)
+        if region is not None and routes.needs_regions(region):
+            routes.read_regions(lambda: self._call(0, "GET", "/v1/regions", timeout=5.0))
+        return routes.host_for(method, path, body)
 
     def _bind_namespaces(self) -> None:
         # The namespaces hold the client they were built with, so a client
@@ -450,7 +537,13 @@ class Platinum:
         self.regions = _Regions(self)
         self.health = _Health(self)
         self.webhooks = _Webhooks(self)
+        self.browsers = _Browsers(self)
+        #: Snapshots by id: find or delete one after its sandbox is gone. See :class:`_Snapshots`.
+        self.snapshots = _Snapshots(self)
         self.secrets = _Secrets(self)
+        #: Runners: sandboxes sized, imaged and placed for CI work by the API.
+        self.runners = _Runners(self)
+        self.auth = _Auth(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
         self.volumes = _Volumes(self)
@@ -463,6 +556,23 @@ class Platinum:
 
     def close(self) -> None:
         self._http.close()
+
+    @classmethod
+    def from_oidc(cls, token: str, api_url: Optional[str] = None,
+                  timeout: float = _DEFAULT_TIMEOUT,
+                  transport: Optional[httpx.BaseTransport] = None,
+                  retries: int = 3,
+                  org_id: Optional[str] = None,
+                  regional_routing: Optional[bool] = None) -> "Platinum":
+        """Exchange a CI job's OIDC token for a short-lived key
+        (``auth.oidc_exchange``) and return a client that uses it — for CI
+        jobs that hold no Platinum key at all. ``org_id`` as for
+        ``oidc_exchange``."""
+        with cls(token="oidc-exchange", api_url=api_url, timeout=timeout,
+                 transport=transport, retries=retries, regional_routing=regional_routing) as anon:
+            minted = anon.auth.oidc_exchange(token, org_id=org_id)
+        return cls(token=minted["api_key"], api_url=api_url, timeout=timeout,
+                   transport=transport, retries=retries, regional_routing=regional_routing)
 
     # ──────────── low-level request (escape hatch) ────────────
     def request(self, method: str, path: str, *,
@@ -480,6 +590,30 @@ class Platinum:
         (like fetch in the TS SDK); any status >= 400 raises the matching
         PlatinumError subclass, and transport failures raise
         PlatinumTimeoutError / PlatinumConnectionError."""
+        return self._call(self._retries, method, path, json=json, query=query, content=content, files=files, data=data,
+                          headers=headers, raw=raw, raw_response=raw_response, timeout=timeout)
+
+    def _request_once(self, method: str, path: str, **kw: Any) -> Any:
+        """One attempt, never retried: for the SDK's own loops that already
+        retry (volume uploads and commits), where the client's retries on
+        top would multiply the waits. Not resent to the default host either; a
+        failure still marks a regional host down, so the loop's next attempt
+        goes there."""
+        return self._call(0, method, path, single=True, **kw)
+
+    def _call(self, tries: int, method: str, path: str, *,
+                    json: Optional[dict[str, Any]] = None,
+                    query: Optional[Dict[str, Any]] = None,
+                    content: Optional[Any] = None,
+                    files: Optional[Dict[str, Any]] = None,
+                    data: Optional[Dict[str, Any]] = None,
+                    headers: Optional[Dict[str, str]] = None,
+                    raw: bool = False,
+                    raw_response: bool = False,
+                    timeout: Optional[float] = None,
+                    anonymous: bool = False,
+                    single: bool = False) -> Any:
+
         kwargs: dict[str, Any] = {}
         if json is not None:
             kwargs["json"] = json
@@ -497,33 +631,70 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
-        try:
+        # Retries (_retry.py): their waits stay inside the request's timeout.
+        once = single or not resendable(content, files)
+        if once:
+            tries = 0
+        deadline = runtime.now() + retry_budget(timeout, self._timeout)
+        routes = self._routes
+        origin = self._origin_for(routes, method, path, json) if routes is not None else self.api_url
+        attempt = 0
+        while True:
             try:
-                r = self._http.request(method, self.api_url + path, **kwargs)
-            except httpx.TimeoutException as e:
-                raise PlatinumTimeoutError(
-                    None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
-            except httpx.HTTPError as e:
-                raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
-            if r.status_code >= 400:
                 try:
-                    body: Any = r.json()
-                except Exception:
-                    body = r.text
-                ra = r.headers.get("retry-after")
-                retry_after = int(ra) if ra and ra.isdigit() else None
-                raise _error_from_response(method, path, r.status_code, body, retry_after)
-        except PlatinumError as e:
-            _attach_idempotency_key(e, headers)
-            raise
+                    if anonymous:
+                        # Routes that authenticate by their body (the OIDC
+                        # exchange) get no authorization header at all.
+                        req = self._http.build_request(method, origin + path, **kwargs)
+                        req.headers.pop("authorization", None)
+                        r = self._http.send(req)
+                    else:
+                        r = self._http.request(method, origin + path, **kwargs)
+                except httpx.TimeoutException as e:
+                    raise PlatinumTimeoutError(
+                        None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+                except httpx.HTTPError as e:
+                    raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if r.status_code >= 400:
+                    try:
+                        body: Any = r.json()
+                    except Exception:
+                        body = r.text
+                    ra = r.headers.get("retry-after")
+                    retry_after = int(ra) if ra and ra.isdigit() else None
+                    raise note_response(_error_from_response(method, path, r.status_code, body, retry_after), r.headers)
+                break
+            except PlatinumError as e:
+                # A regional host that could not serve the call: the default
+                # host gets it once, within the deadline, before (and apart
+                # from) the retries below.
+                if routes is not None and origin != routes.home:
+                    verdict = regional_fallback(e, method, pinned=self.api_url != routes.home,
+                                                bare=is_bare_resource(path), routed=routed_id(path) is not None)
+                    if verdict is not None:
+                        routes.failed(origin, path, verdict)
+                        if verdict.resend and not once and runtime.now() < deadline:
+                            origin = routes.home
+                            continue
+                if attempt < tries and should_retry(e, method, path):
+                    wait = retry_delay(e, attempt)
+                    if runtime.now() + wait <= deadline:
+                        runtime.sleep(wait)
+                        attempt += 1
+                        continue
+                _attach_idempotency_key(e, headers)
+                raise
         if raw_response:
             return r
         if raw:
             return r.content
         try:
-            return r.json()
+            answer = r.json()
         except Exception:
             return r.text
+        if routes is not None:
+            routes.learn(method, path, answer)
+        return answer
 
     # Backward-compatible internal alias.
     def _req(self, method: str, path: str, json: Optional[dict[str, Any]] = None) -> Any:
@@ -544,6 +715,25 @@ _TYPE_DEPRECATED = ("sandboxes.create(type=...) is ignored by the API and is no 
                     "The parameter will be removed in the next minor release.")
 _SNAPSHOT_NAME_DEPRECATED = ("snapshot(name=...) is ignored by the API and is no longer sent. "
                              "The parameter will be removed in the next minor release.")
+
+
+class _Snapshots:
+    """Snapshots by their id alone. A durable snapshot (an organization
+    setting) outlives its sandbox; these find and delete it after the sandbox
+    is gone. Boot a new sandbox from one with ``sandboxes.from_snapshot()``."""
+
+    def __init__(self, c: "Platinum"):
+        self._c = c
+
+    def get(self, snapshot_id: str) -> dict[str, Any]:
+        """GET /v1/sandboxes/snapshots/:id. ``sandbox_deleted`` says whether its sandbox is gone."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
+
+    def delete(self, snapshot_id: str) -> dict[str, Any]:
+        """DELETE /v1/sandboxes/snapshots/:id: its row, its bill and its disk on the host."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/snapshots/{_resource_id_segment(snapshot_id, 'sandbox snapshot id')}"))
 
 
 class _Sandboxes:
@@ -579,6 +769,7 @@ class _Sandboxes:
                network: Optional[dict[str, Any]] = None,
                secrets: Optional[List[Any]] = None,
                volumes: Optional[Dict[str, Any]] = None,
+               ttl_seconds: Optional[int] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -629,12 +820,19 @@ class _Sandboxes:
 
             volumes={"/data": vol, "/ref": other.read_only()}
 
+        ``ttl_seconds``: hard lifetime (60..86400). The sandbox is DELETED, not
+        stopped, this long after the create, and billing ends there; the
+        response carries the deadline as ``expires_at`` and
+        ``update(id, ttl_seconds=...)`` moves it.
+
         ``type`` is deprecated: the API ignores it, so it is no longer sent and
         passing it emits a DeprecationWarning.
         """
         if type is not None:
             _warn_deprecated(_TYPE_DEPRECATED)
         body: Dict[str, Any] = {}
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = _check_ttl(ttl_seconds)
         if template is not None:
             body["template"] = template
         if image is not None:
@@ -670,9 +868,17 @@ class _Sandboxes:
             body["secrets"] = [_serialize_secret_attach(e) for e in secrets]
         if volumes is not None:
             body["volumes"] = serialize_volume_mounts(volumes)
+        return self._post_create(body, wait_for_running, wait_timeout_ms)[0]
 
+    def _post_create(self, body: Dict[str, Any], wait_for_running: bool,
+                     wait_timeout_ms: Optional[int],
+                     headers: Optional[Dict[str, str]] = None) -> "tuple[Sandbox, dict[str, Any]]":
+        """POST /v1/sandboxes with a body already on the wire shape, plus the
+        running-wait. Returns the handle and the raw create answer, which
+        carries fields the handle does not keep (a runner's ``runner`` block)."""
         query = None
         rpc_timeout = None
+        effective_wait = 60_000
         # Passing wait_timeout_ms alone implies waiting (same rule as the TS
         # SDK, where waitTimeoutMs without waitForRunning already waited).
         if wait_for_running or wait_timeout_ms is not None:
@@ -682,7 +888,7 @@ class _Sandboxes:
             rpc_timeout = effective_wait / 1000.0 + 30.0
 
         started = time.time()
-        r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
+        r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout, headers=headers)
         # The handle talks to the control plane that OWNS the sandbox (its
         # region); the client object keeps talking to the global endpoint.
         sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"), name=r.get("name"),
@@ -690,7 +896,7 @@ class _Sandboxes:
         if query is not None and r.get("state") != "running":
             sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
                             poll_past_deadline=False, last=r)
-        return sbx
+        return sbx, r
 
     def get(self, sandbox_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}"))
@@ -701,6 +907,29 @@ class _Sandboxes:
         s = self.get(sandbox_id)
         return Sandbox(self._c._for_origin(s.get("api_url")), s["id"], state=s.get("state"), name=s.get("name"),
                        host_id=s.get("hostId"))
+
+    def from_snapshot(self, snapshot_id: str, *, wait_for_running: bool = False,
+                      wait_timeout_ms: Optional[int] = None) -> "Sandbox":
+        """A new sandbox from one of your organization's snapshots (POST
+        /v1/sandboxes/from-snapshot), on the host that holds it. With durable
+        snapshots on for the organization, this also works after the
+        snapshot's sandbox was deleted. Waits like create(): with
+        ``wait_for_running=True`` (or ``wait_timeout_ms``) it returns only once
+        the sandbox is running, or raises."""
+        query = None
+        rpc_timeout = None
+        effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+        if wait_for_running or wait_timeout_ms is not None:
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
+            rpc_timeout = effective_wait / 1000.0 + 30.0
+        started = time.time()
+        r = self._c.request("POST", "/v1/sandboxes/from-snapshot", json={"snapshot_id": snapshot_id},
+                            query=query, timeout=rpc_timeout)
+        sbx = Sandbox(self._c._for_origin(r.get("api_url")), r["id"], state=r.get("state"))
+        if query is not None and r.get("state") != "running":
+            sbx._wait_until("running", started + effective_wait / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                            poll_past_deadline=False, last=r)
+        return sbx
 
     def list(self, *, limit: int = 50, offset: int = 0,
              state: Optional[str] = None, runtime: Optional[str] = None, worker: Optional[str] = None,
@@ -755,22 +984,312 @@ class _Sandboxes:
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json={"name": name}))
 
     def update(self, sandbox_id: str, *, name: Optional[str] = None,
-               auto_resume: Optional[bool] = None) -> dict[str, Any]:
+               auto_resume: Optional[bool] = None,
+               ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """PATCH /v1/sandboxes/:id. Fields left as ``None`` are unchanged.
 
         ``name`` sets the display label (``""`` clears it; 409 if another
         active sandbox uses it). ``auto_resume=False`` stops an inbound request
         to an exposed port from waking the sandbox while it is stopped; only
-        ``start()``/``resume()`` bring it back."""
-        body: dict[str, Any] = {}
-        if name is not None:
-            body["name"] = name
-        if auto_resume is not None:
-            body["auto_resume"] = auto_resume
-        if not body:
-            raise ValueError("update() needs at least one field")
+        ``start()``/``resume()`` bring it back. ``ttl_seconds`` sets a new hard
+        lifetime counted from now (60..86400)."""
+        body = _update_body(name, auto_resume, ttl_seconds)
         return cast("dict[str, Any]", self._c.request(
             "PATCH", f"/v1/sandboxes/{_resource_id_segment(sandbox_id, 'sandbox id')}", json=body))
+
+
+def _update_body(name: Optional[str], auto_resume: Optional[bool],
+                 ttl_seconds: Optional[int]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    if name is not None:
+        body["name"] = name
+    if auto_resume is not None:
+        body["auto_resume"] = auto_resume
+    if ttl_seconds is not None:
+        body["ttl_seconds"] = _check_ttl(ttl_seconds)
+    if not body:
+        raise ValueError("update() needs at least one field")
+    return body
+
+
+# ── Runners as compute ────────────────────────────────────────────────────────
+# A runner VM is an ordinary sandbox the API sizes, images and places for CI
+# work (POST /v1/sandboxes {runner: {...}}). Exec, processes and the terminal
+# are the sandbox ones. Named caches: each (org, tag) is a volume; a runner
+# mounts its own fork at ``path``, and ``runners.finish(id, success=True)``
+# promotes the forks to the next cache version (last writer wins) while
+# ``success=False`` — or an expiry, or a delete without finish — discards them.
+
+#: The runner sizes the API accepts.
+RUNNER_SIZES = ("2vcpu", "4vcpu", "8vcpu", "16vcpu", "32vcpu")
+#: The runner images the API accepts; ``ubuntu-2404`` when omitted.
+RUNNER_IMAGES = ("ubuntu-2404", "ubuntu-2204")
+#: Hard lifetime bounds for any sandbox, in seconds (``ttl_seconds``).
+TTL_MIN_SECONDS = 60
+TTL_MAX_SECONDS = 86_400
+_TTL_MIN_SECONDS = TTL_MIN_SECONDS
+_TTL_MAX_SECONDS = TTL_MAX_SECONDS
+#: A cache tag the API accepts: 1-63 of ``[A-Za-z0-9._-]``, starting with a
+#: letter or digit (the API's CACHE_TAG_RE, runners/apiCaches.ts).
+CACHE_TAG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+#: Named caches one runner may mount.
+MAX_CACHES_PER_RUNNER = 8
+#: Largest ``size_gb`` a cache mount may ask for.
+CACHE_SIZE_GB_MAX = 1000
+#: What a finish does with each cache copy (its ``outcome``): ``promoting``
+#: becomes the cache's next version once the VM's mount has saved, unless a
+#: later finish already won; ``discarding`` is dropped, and ``reason`` says why.
+RUNNER_FINISH_OUTCOMES = ("promoting", "discarding")
+#: The finish call stops writers and promotes volumes; give it room.
+_RUNNER_FINISH_TIMEOUT = 300.0
+
+
+def _check_ttl(ttl: Any, field: str = "ttl_seconds") -> int:
+    """A ``ttl_seconds`` before it is sent: whole seconds in 60..86400."""
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or not (_TTL_MIN_SECONDS <= ttl <= _TTL_MAX_SECONDS):
+        raise ValueError(f"{field} must be a whole number of seconds from {_TTL_MIN_SECONDS} to {_TTL_MAX_SECONDS}")
+    return ttl
+
+
+def _check_cache_tag(tag: Any, field: str = "cache tag") -> str:
+    """A cache tag the API can hold (:data:`CACHE_TAG_PATTERN`)."""
+    if not isinstance(tag, str) or not CACHE_TAG_PATTERN.fullmatch(tag):
+        raise ValueError(f"{field}: a cache tag is 1-63 of A-Z a-z 0-9 . _ -, starting with a letter or digit")
+    return tag
+
+
+def _idempotency_headers(key: Optional[str]) -> Optional[Dict[str, str]]:
+    """The ``Idempotency-Key`` header, or None without a key. Checked as the
+    API reads it: trimmed, then 8-255 characters."""
+    if key is None:
+        return None
+    k = key.strip() if isinstance(key, str) else ""
+    if not (8 <= len(k) <= 255):
+        raise ValueError("idempotency_key must be 8-255 characters (outer whitespace not counted)")
+    return {"idempotency-key": k}
+
+
+def _finish_verdict(e: "PlatinumError") -> Optional[Dict[str, Any]]:
+    """A finish whose delete failed (502 ``delete_failed``) still recorded its
+    verdict on the caches: that answer, or None for any other error."""
+    b = e.body
+    if e.status == 502 and isinstance(b, dict) and b.get("code") == "delete_failed" and isinstance(b.get("caches"), list):
+        return b
+    return None
+
+
+def _runner_create_body(size: str, image: Optional[str], caches: Optional[List[Dict[str, Any]]],
+                        ttl_seconds: Optional[int], extra: Dict[str, Any]) -> Dict[str, Any]:
+    """The POST /v1/sandboxes body of a runner create, rebuilt field by field
+    so a misspelt key is an error here rather than silently dropped."""
+    if size not in RUNNER_SIZES:
+        raise ValueError(f"size must be one of {', '.join(RUNNER_SIZES)}")
+    if image is not None and image not in RUNNER_IMAGES:
+        raise ValueError(f"image must be one of {', '.join(RUNNER_IMAGES)}")
+    runner: Dict[str, Any] = {"size": size}
+    if image is not None:
+        runner["image"] = image
+    if caches is not None:
+        if len(caches) > MAX_CACHES_PER_RUNNER:
+            raise ValueError(f"a runner mounts at most {MAX_CACHES_PER_RUNNER} caches")
+        out = []
+        seen: Set[str] = set()
+        seen_tags: Set[str] = set()
+        for i, c in enumerate(caches):
+            if (not isinstance(c, dict) or not isinstance(c.get("tag"), str) or not c["tag"]
+                    or not isinstance(c.get("path"), str) or not c["path"].startswith("/")):
+                raise ValueError(f"caches[{i}] needs a tag and an absolute path")
+            _check_cache_tag(c["tag"], f"caches[{i}].tag")
+            if c["tag"] in seen_tags:
+                raise ValueError(f"caches[{i}]: tag {c['tag']} is named twice")
+            seen_tags.add(c["tag"])
+            if c["path"] in seen:
+                raise ValueError(f"caches[{i}]: {c['path']} is mounted twice")
+            seen.add(c["path"])
+            entry: Dict[str, Any] = {"tag": c["tag"], "path": c["path"]}
+            if c.get("size_gb") is not None:
+                sg = c["size_gb"]
+                if isinstance(sg, bool) or not isinstance(sg, int) or not (1 <= sg <= CACHE_SIZE_GB_MAX):
+                    raise ValueError(f"caches[{i}].size_gb must be a whole number from 1 to {CACHE_SIZE_GB_MAX}")
+                entry["size_gb"] = sg
+            out.append(entry)
+        runner["caches"] = out
+    if ttl_seconds is not None:
+        runner["ttl_seconds"] = _check_ttl(ttl_seconds)
+    body: Dict[str, Any] = {"runner": runner}
+    for k, v in extra.items():
+        if v is not None:
+            body[k] = v
+    return body
+
+
+def _runner_info(r: Dict[str, Any], size: str, image: Optional[str]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """(expires_at, the runner block) from a runner create's answer."""
+    info: Dict[str, Any] = r["runner"] if isinstance(r.get("runner"), dict) else {}
+    expires_at = r["expires_at"] if isinstance(r.get("expires_at"), str) else info.get("expires_at")
+    return expires_at, {
+        "size": info.get("size", size),
+        "image": info.get("image", image or "ubuntu-2404"),
+        "expires_at": info.get("expires_at", expires_at),
+        "caches": info["caches"] if isinstance(info.get("caches"), list) else [],
+    }
+
+
+def _to_runner_caches(raw: Any) -> List[Dict[str, Any]]:
+    """GET /v1/runners/caches, whether it arrives bare or as ``{caches}``."""
+    rows = raw if isinstance(raw, list) else ((raw.get("caches") if isinstance(raw, dict) else None) or [])
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        # The API sends used_bytes and last_used_at (api/runnerCaches.ts); size / last_used are the SDK's names.
+        size = next((r.get(k) for k in ("size", "used_bytes", "size_bytes")
+                     if isinstance(r.get(k), int) and not isinstance(r.get(k), bool)), None)
+        last_used = next((r.get(k) for k in ("last_used", "last_used_at") if isinstance(r.get(k), str)), None)
+        out.append({**r, "tag": str(r.get("tag") or ""), "size": size,
+                    "last_used": last_used,
+                    "versions": r.get("versions") if isinstance(r.get("versions"), int) else None})
+    return out
+
+
+def _cache_tag_segment(tag: Any) -> str:
+    """A cache tag as one URL segment. A tag outside the API's rule is refused
+    here: the API would answer it 404 "cache not found", which reads as if the
+    cache were gone."""
+    return _url_quote(_check_cache_tag(tag), safe="")
+
+
+def _finish_body(success: Any) -> Dict[str, Any]:
+    if not isinstance(success, bool):
+        raise ValueError("runners.finish needs success=True or success=False")
+    return {"success": success}
+
+
+def _oidc_body(token: Any, org_id: Optional[str] = None) -> Dict[str, Any]:
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("oidc_exchange needs the OIDC token (a JWT)")
+    body: Dict[str, Any] = {"token": token.strip()}
+    if org_id is not None:
+        if not isinstance(org_id, str) or not org_id.strip():
+            raise ValueError("org_id must be a non-empty string")
+        body["org_id"] = org_id.strip()
+    return body
+
+
+class Runner:
+    """``runners.create()``'s answer: the runner's ``id`` and ``expires_at``,
+    the ``runner`` block of the create response (size, image, expires_at, and
+    caches with their volume and fork ids; a cache's ``volume_id`` is None on
+    first use), ``replayed`` (True when the API answered an earlier create
+    with the same ``idempotency_key``: no second VM was made), and a
+    ``sandbox`` handle to run commands with (``runner.sandbox.process.start(...)``,
+    ``.exec``, ``.sh``)."""
+
+    def __init__(self, id: str, state: Optional[str], expires_at: Optional[str],
+                 runner: Dict[str, Any], sandbox: Any, replayed: bool = False):
+        self.id = id
+        self.state = state
+        self.expires_at = expires_at
+        self.runner = runner
+        self.replayed = replayed
+        self.sandbox = sandbox
+
+    def __repr__(self) -> str:
+        return (f"Runner(id={self.id!r}, size={self.runner.get('size')!r}, "
+                f"state={self.state!r}, expires_at={self.expires_at!r})")
+
+
+class _RunnerCaches:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list(self) -> List[Dict[str, Any]]:
+        """GET /v1/runners/caches — tag, size, last_used and versions of each."""
+        return _to_runner_caches(self._c.request("GET", "/v1/runners/caches"))
+
+    def delete(self, tag: str) -> None:
+        """DELETE /v1/runners/caches/:tag — the cache and every version of it."""
+        self._c.request("DELETE", f"/v1/runners/caches/{_cache_tag_segment(tag)}")
+
+
+class _Runners:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.caches = _RunnerCaches(client)
+
+    def create(self, *, size: str,
+               image: Optional[str] = None,
+               caches: Optional[List[Dict[str, Any]]] = None,
+               ttl_seconds: Optional[int] = None,
+               name: Optional[str] = None,
+               region: Optional[str] = None,
+               env: Optional[Dict[str, str]] = None,
+               ssh_keys: Optional[List[str]] = None,
+               metadata: Optional[Dict[str, Any]] = None,
+               wait_for_running: bool = False,
+               wait_timeout_ms: Optional[int] = None,
+               idempotency_key: Optional[str] = None) -> Runner:
+        """POST /v1/sandboxes ``{runner: {size, image?, caches?, ttl_seconds?}}``.
+
+        ``size``: one of :data:`RUNNER_SIZES`. ``image``: one of
+        :data:`RUNNER_IMAGES` (default ``ubuntu-2404``). ``caches``:
+        ``[{"tag": "npm", "path": "/root/.npm", "size_gb": 20}]`` — each mounts
+        this VM's own fork of the org's cache ``tag`` (at most
+        :data:`MAX_CACHES_PER_RUNNER`; a tag matches :data:`CACHE_TAG_PATTERN`).
+        ``ttl_seconds``: hard lifetime (default 3600, max 86400).
+        ``wait_for_running`` / ``wait_timeout_ms`` as for ``sandboxes.create``.
+        ``idempotency_key`` (8-255 characters) is sent as ``Idempotency-Key``:
+        a create resent with the same key and arguments (a CI step retried
+        after a lost answer) gets the first create's runner back, with
+        ``replayed`` True, instead of a second VM."""
+        body = _runner_create_body(size, image, caches, ttl_seconds,
+                                   {"name": name, "region": region, "env": env,
+                                    "ssh_keys": ssh_keys, "metadata": metadata})
+        headers = _idempotency_headers(idempotency_key)
+        sbx, r = self._c.sandboxes._post_create(body, wait_for_running, wait_timeout_ms, headers)
+        expires_at, info = _runner_info(r, size, image)
+        return Runner(r["id"], r.get("state"), expires_at, info, sbx, replayed=r.get("replayed") is True)
+
+    def finish(self, runner_id: str, *, success: bool) -> Dict[str, Any]:
+        """POST /v1/sandboxes/:id/runner/finish — stops the VM's writers,
+        promotes its cache forks to the next version when ``success`` (last
+        writer wins) or discards them, then deletes the VM.
+
+        Read each cache's ``outcome`` (:data:`RUNNER_FINISH_OUTCOMES`): a
+        ``success=True`` finish still discards a fork that did not stop
+        cleanly, with a ``reason``. When only the delete failed (502
+        ``delete_failed``) this returns the answer, ``deleted`` False, instead
+        of raising: the verdict is recorded and a second finish would not
+        report it again; the VM's ttl still deletes it."""
+        try:
+            return cast("Dict[str, Any]", self._c.request(
+                "POST", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}/runner/finish",
+                json=_finish_body(success), timeout=max(self._c._timeout, _RUNNER_FINISH_TIMEOUT)))
+        except PlatinumError as e:
+            verdict = _finish_verdict(e)
+            if verdict is None:
+                raise
+            return verdict
+
+    def delete(self, runner_id: str) -> None:
+        """DELETE /v1/sandboxes/:id — without a finish, which discards its cache forks."""
+        self._c.request("DELETE", f"/v1/sandboxes/{_resource_id_segment(runner_id, 'runner id')}")
+
+
+class _Auth:
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def oidc_exchange(self, token: str, *, org_id: Optional[str] = None) -> Dict[str, Any]:
+        """POST /v1/auth/oidc/exchange — trade a CI job's OIDC token (GitHub
+        Actions, GitLab, Buildkite) for a short-lived API key scoped by the
+        organization's matching trust: ``{api_key, key_id, expires_at, org_id,
+        scopes, trust_id}``. ``org_id`` picks the organization when the token
+        matches trusts of more than one (409 ``ambiguous_org`` otherwise).
+        Sent without this client's key; use :meth:`Platinum.from_oidc` when
+        there is no key to build a client with."""
+        return cast("Dict[str, Any]", self._c._call(
+            self._c._retries, "POST", "/v1/auth/oidc/exchange", json=_oidc_body(token, org_id), anonymous=True))
 
 
 class _Templates:
@@ -880,6 +1399,19 @@ def _resource_id_segment(value: str, label: str = "resource id") -> str:
     return resource_id
 
 
+def _file_name_segment(name: str) -> str:
+    """A browser file's name (one name: no slash, no leading dot, no control character, at most
+    255 bytes), percent-encoded into one URL segment. Refused here before any request."""
+    from urllib.parse import quote
+    value = str(name or "")
+    if (not value or value[0] == "." or "/" in value or len(value.encode()) > 255
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value)):
+        raise ValidationError(0, {"field": "name"},
+                              "a file name is one name of at most 255 bytes, without a slash, a leading dot or a control character",
+                              "invalid_file_name")
+    return quote(value, safe="")
+
+
 def _port_segment(value: Any) -> str:
     """Validate a numeric TCP port before using it as a URL path segment."""
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
@@ -921,6 +1453,10 @@ def _serialize_secret_attach(entry: Any) -> Any:
     out: Dict[str, Any] = {"secret": secret}
     if "alias" in e:
         out["alias"] = e["alias"]
+    # Placeholder mode: the env var the guest reads the placeholder from. The
+    # same field as ``alias`` on the server, spelled for what it is.
+    if "env" in e:
+        out["env"] = e["env"]
     if "header" in e:
         out["header"] = e["header"]
     return out
@@ -953,6 +1489,7 @@ def _to_secret(raw: Any) -> dict[str, Any]:
         "allow": _str_list(r.get("allow")),
         "headers": _str_list(r.get("headers")),
         "on_echo": "redact" if r.get("on_echo") == "redact" else "block",
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "created_at": _str_or_none(r.get("created_at")),
         "created_by": _str_or_none(r.get("created_by")),
         "last_used_at": _str_or_none(r.get("last_used_at")),
@@ -992,7 +1529,7 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
     alias = _str(r.get("alias")) or _str(r.get("env_name"))
     state = r.get("state") if r.get("state") in ("armed", "arming") else "unavailable"
     on_echo = r.get("on_echo")
-    return {
+    out = {
         "binding_id": _str(r.get("binding_id")),
         "secret_id": _str(r.get("secret_id")),
         "secret_name": _str_or_none(r.get("secret_name")),
@@ -1000,10 +1537,19 @@ def _to_attached_secret(raw: Any) -> dict[str, Any]:
         "env_name": alias,
         "hosts": _str_list(r.get("hosts")),
         "header": _str_or_none(r.get("header")),
+        "mode": "placeholder" if r.get("mode") == "placeholder" else "header",
         "on_echo": on_echo if on_echo in ("redact", "block") else None,
         "gen": r.get("gen") if isinstance(r.get("gen"), int) else None,
         "state": state,
     }
+    # Placeholder mode only: the env var holding the placeholder, and the
+    # headers it may be swapped in. Never the placeholder itself.
+    env = r.get("env")
+    if isinstance(env, str) and env:
+        out["env"] = env
+    if isinstance(r.get("headers"), list):
+        out["headers"] = _str_list(r.get("headers"))
+    return out
 
 
 def _to_sandbox_secrets(raw: Any) -> dict[str, Any]:
@@ -1085,22 +1631,31 @@ class _Secrets:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, name: str, value: str, *, allow: List[str], headers: List[str],
+    def create(self, name: str, value: str, *, allow: List[str],
+               headers: Optional[List[str]] = None,
                description: Optional[str] = None,
-               on_echo: Optional[str] = None) -> dict[str, Any]:
+               on_echo: Optional[str] = None,
+               mode: Optional[str] = None) -> dict[str, Any]:
         """POST /v1/secrets — store a credential. Returns metadata, never the value.
 
-        ``allow`` is EXACT hostnames (no wildcards) and ``headers`` is the
-        request headers the proxy may write the value into. Both are required
-        and non-empty: a secret with no destination, or nowhere to land, can
-        never be spent.
+        ``allow`` is EXACT hostnames (no wildcards). ``mode`` is ``"header"``
+        (the default: the proxy writes the value into one of ``headers``, which
+        is required) or ``"placeholder"`` (the sandbox env holds ``pt_secret_…``
+        under the binding's name and the proxy swaps it inside the header the
+        client put it in; ``headers`` defaults to ``["authorization",
+        "x-api-key"]``). In placeholder mode store the bare credential — the
+        client writes the scheme.
         """
         body: Dict[str, Any] = {"name": name, "value": value,
-                                "allow": _check_allow(allow), "headers": headers}
+                                "allow": _check_allow(allow)}
+        if headers is not None:
+            body["headers"] = headers
         if description is not None:
             body["description"] = description
         if on_echo is not None:
             body["on_echo"] = on_echo
+        if mode is not None:
+            body["mode"] = mode
         return _to_secret(self._c.request("POST", "/v1/secrets", json=body))
 
     def list(self, *, limit: Optional[int] = None,
@@ -1199,12 +1754,639 @@ class _Secrets:
             "DELETE", f"/v1/secrets/bindings/{_secret_path(binding_id)}"))
 
 
+class _BrowserRecordings:
+    """Session recordings of a browser created with ``record=True``: each running period as an
+    H.264 MP4 of the tab the agent was on."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list(self, browser_id: str, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """``{rows, has_more}``, newest first. ``before`` (a ``started_at``) pages back."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings", query={"limit": limit, "before": before}))
+
+    def get(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """One recording, with ``url``: the MP4, playable without a credential until
+        ``url_expires_at`` (byte ranges are served). ``None`` until anything of it is stored."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+    def delete(self, browser_id: str, recording_id: str) -> dict[str, Any]:
+        """Erases it now: its key, then its stored chunks."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/recordings/{_resource_id_segment(recording_id, 'recording id')}"))
+
+
+class _BrowserHandoff:
+    """A person takes the browser for a while (2FA, a CAPTCHA), then hands it back.
+    While a handoff is active, connections made with the browser's CDP URL (the agent's) lose
+    what would race the person: ``block="input"`` (default) refuses Input, navigation,
+    tab and dialog commands; ``block="all"`` refuses everything but what keeps the
+    browser responsive. Each refusal is a CDP error naming the handoff."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def start(self, browser_id: str, instructions: Optional[str] = None,
+              timeout_seconds: Optional[int] = None, block: Optional[str] = None) -> dict[str, Any]:
+        """A control link for the person (``url``, ``cdp_url``) and the ``handoff``.
+        One at a time: a second answers 409 ``handoff_active``. It ends by
+        ``complete``, by the person's Done on the page, or after ``timeout_seconds``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff",
+            json=_compact({"instructions": instructions, "timeout_seconds": timeout_seconds, "block": block})))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        """``{"handoff": ...}`` from the browser (``GET /v1/browsers/{id}``): the active handoff,
+        or the last to end; ``None`` when none."""
+        b = cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+        return {"handoff": b.get("handoff")}
+
+    def complete(self, browser_id: str, result: Optional[str] = None,
+                 note: Optional[str] = None) -> dict[str, Any]:
+        """Ends the active handoff (``result`` ``"done"`` or ``"failed"``) and lets the agent go.
+        409 ``no_active_handoff`` when none is active."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/handoff/complete",
+            json=_compact({"result": result, "note": note})))
+
+
+class _BrowserDownloads:
+    """What the browser's pages downloaded. The browser sets this up itself: every file a page
+    downloads (a link, a form, script), whichever CDP client drives it, lands in its downloads
+    directory and stays there through pause and resume until deleted. At most 256 MiB a file,
+    and 1 GiB and 1000 files in all, are kept."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def list(self, browser_id: str) -> dict[str, Any]:
+        """``{downloads: [{name, size, mime, created_at, sha256}], running: [{name, received_bytes,
+        total_bytes, started_at}], total_bytes, max_file_bytes, max_total_bytes, max_files, truncated}``,
+        newest first. A running download counts toward the caps; one without progress for 3 minutes is
+        cancelled, and ``delete`` of its name cancels it. Needs a running browser and
+        ``browsers:write`` (a site picks the names). A browser started from a sealed profile with
+        full CDP refuses it (403 ``profile_sealed``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads"))
+
+    def read(self, browser_id: str, name: str, timeout: Optional[float] = None) -> bytes:
+        """One download's bytes, whole. Needs ``browsers:write`` (a file's bytes are page content)."""
+        return cast("bytes", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}",
+            raw=True, timeout=timeout))
+
+    def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        """``{"name", "deleted": True}``; with no file of that name, the running downloads of that name
+        are cancelled: ``{"name", "cancelled": n}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/downloads/{_file_name_segment(name)}"))
+
+
+class _BrowserUploads:
+    """Files put into the browser for a page to upload. ``create`` answers with ``path``, the
+    file's place in the browser: put it on a file input with ``browsers.set_file_input`` (or
+    CDP ``DOM.setFileInputFiles``, Puppeteer's ``uploadFile(path)``). At most 100 MiB a file
+    and 1 GiB in all."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, browser_id: str, name: str, body: _Bytes, timeout: Optional[float] = None) -> dict[str, Any]:
+        """``{name, path, size, sha256, mime, created_at}``. A file of the same name is replaced.
+        ``name`` is one file name: no slash, no leading dot."""
+        _file_name_segment(name)  # a name the server refuses is refused here, before the bytes are sent
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads",
+            query={"name": name}, content=body, headers={"content-type": "application/octet-stream"}, timeout=timeout))
+
+    def list(self, browser_id: str) -> dict[str, Any]:
+        """``{uploads: [{name, path, size, mime, created_at, sha256}], total_bytes, ...}``, newest first."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads"))
+
+    def delete(self, browser_id: str, name: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/uploads/{_file_name_segment(name)}"))
+
+
+class _Browsers:
+    """Headless Chromium with a persistent profile, driven over CDP. Off until
+    the operator enables it; every call 404s while it is off."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+        self.profiles = _BrowserProfiles(client)
+        self.recordings = _BrowserRecordings(client)
+        self.signing_keys = _BrowserSigningKeys(client)
+        self.downloads = _BrowserDownloads(client)
+        self.uploads = _BrowserUploads(client)
+        self.extensions = _BrowserExtensions(client)
+        self.credentials = _BrowserCredentials(client)
+
+    def create(self, name: Optional[str] = None, idle_timeout_minutes: Optional[int] = None,
+               region: Optional[str] = None, idempotency_key: Optional[str] = None,
+               profile_id: Optional[str] = None,
+               fingerprint: Union[dict[str, Any], bool, None] = None,
+               proxy: Optional[dict[str, Any]] = None,
+               cdp_access: Optional[str] = None,
+               headful: Optional[bool] = None,
+               web_bot_auth: Union[bool, dict[str, str], None] = None,
+               metadata: Optional[Dict[str, str]] = None,
+               max_duration_minutes: Optional[int] = None,
+               on_expire: Optional[str] = None,
+               record: Optional[bool] = None,
+               viewport: Optional[Dict[str, int]] = None,
+               console_events: Optional[bool] = None,
+               solve_captchas: Optional[bool] = None,
+               captcha: Optional[Dict[str, Any]] = None,
+               mode: Optional[str] = None,
+               extensions: Optional[List[str]] = None,
+               credentials: Optional[List[str]] = None,
+               exclusive: Optional[bool] = None,
+               start_url: Optional[str] = None,
+               persist: Optional[bool] = None) -> dict[str, Any]:
+        """Returns once CDP is ready, with ``cdp_url`` and ``cdp_url_expires_at``.
+        ``profile_id`` starts it with that saved profile's cookies and localStorage.
+        ``exclusive=True`` (with ``profile_id``): this browser holds the profile until it is deleted,
+        and every other create from it answers 409 ``profile_in_use`` with the holder's
+        ``browser_id``. Needs the organization's browserAccounts grant.
+        ``persist=True`` (needs ``profile_id``): every stop (pause, delete, the idle timeout,
+        ``max_duration_minutes``) saves the browser into the profile first, and it holds the
+        profile as ``exclusive=True`` does, without the grant.
+        ``fingerprint`` (``{"country", "timezone", "locale", "platform"}``) is the desktop the
+        browser presents, drawn from the profile (else the browser); ``False``: Chromium as it is.
+
+        ``proxy`` routes the browser through a proxy: bring your own with
+        ``{"server": "socks5://host:1080", "username": ..., "password": ..., "country": "DE"}``
+        (http, https or socks5; credentials may instead ride in the URL), or Platinum's
+        residential proxy with ``{"type": "managed", "country": "US"}``, targeted further with
+        ``"state": "US-CA"`` (ISO 3166-2), ``"city": "Los Angeles"``, ``"asn": 7922`` or
+        ``"network": "mobile"`` (a combination no provider of the deployment serves is refused
+        with 400 ``residential_targeting_unsupported``; reads report ``exit_city``,
+        ``exit_region``, ``exit_asn`` and ``exit_in_target``; an exit in another network
+        than ``asn`` fails with 500 ``proxy_exit_asn_mismatch``, and ``"strict_target": True``
+        fails one outside the state or city with 500 ``proxy_exit_outside_target``). The timezone and
+        languages follow the proxy's ``country``, else the exit country (with a fingerprint on,
+        its ``country`` defaults to the proxy's) and WebRTC never sends UDP around the proxy.
+        For your own proxy, ``country`` routes nothing: your proxy picks the exit.
+        Reads show ``proxy`` without its credentials. A proxy that refuses them fails the
+        create with ``proxy_auth_failed``.
+        ``cdp_access="restricted"``: a CDP client can drive pages but cannot read cookies
+        (httpOnly included), request bodies or the browser's files. Default ``"full"``.
+        ``console_events=True``: CDP clients (Playwright, Puppeteer) get the page's console calls and
+        uncaught errors, and pages can tell a client is attached. Off by default: pages cannot tell,
+        ``page.on("pageerror")`` never fires and ``page.on("console")`` hears only Chrome's own log
+        entries. Fixed at create.
+        ``headful=True`` runs a real Chromium window on a virtual 1920x1080 display instead of
+        headless Chromium.
+        ``web_bot_auth=True`` signs every http(s) request it sends (Web Bot Auth, RFC 9421) under the
+        platform's key; ``web_bot_auth={"key_id": ...}`` under one of your organization's own keys
+        (``browsers.signing_keys``).
+        ``metadata`` (``{"owner": "u1"}``) tags the browser: reads return it and
+        ``list(metadata=...)`` finds the browsers that carry it.
+        ``max_duration_minutes`` (1 to 10080) caps how long it runs in one go: at ``expires_at``
+        the server pauses it, or deletes it with ``on_expire="delete"``. The clock starts when it
+        is ready and again at each resume. Omitted: no limit.
+        ``record=True`` records every running period as an H.264 MP4 of the tab the agent is on,
+        taken outside every page so no page can detect it (``browsers.recordings``).
+        ``viewport`` (``{"width": 1280, "height": 720}``, width 500-1920, height 300-1080) is a headless
+        browser's page viewport (``window.innerWidth`` x ``innerHeight``): the window is sized around
+        it, nothing is emulated, and every tab opens at it. Omitted: the fingerprint's window.
+        ``solve_captchas=True``: the browser clicks the checkbox of a Cloudflare Turnstile widget or
+        challenge page itself, for any client (not reCAPTCHA, hCaptcha or GeeTest); refused with
+        ``web_bot_auth`` or ``fingerprint=False``.
+        ``mode="auto"`` (granted per organization), for a browser without ``profile_id``: the browser
+        chooses what you leave out. It starts on its datacenter address, moves to a checked residential
+        exit in ``fingerprint["country"]`` (US when none) when a site blocks it, keeps hosts that load
+        directly off the exit, goes back after clean loads, solves CAPTCHAs when your organization may,
+        and remembers per host what worked. ``proxy``, ``captcha`` and ``headful`` given beside it are
+        kept as given.
+
+        ``extensions`` (at most 5 ``bex_…`` ids from ``browsers.extensions.upload``) are loaded
+        when Chromium starts. A browser with ``cdp_access="restricted"`` or a sealed profile refuses
+        one whose permissions are not all on its allowlist, or whose content scripts do not all run
+        in the page's own world (``"world": "MAIN"``): 400 ``extension_not_allowed``; an
+        extension's ``restricted_blockers`` say why.
+
+
+        ``captcha`` (``{"solve": "auto" | "manual" | "off", "max_solves": n, "max_spend_usd": x,
+        "share_custom_proxy": bool}``) solves CAPTCHAs, granted per organization. ``"auto"`` (recommended):
+        the browser solves what it meets and puts the token in the page, so your code needs no
+        CAPTCHA call. ``"manual"``: only when ``captcha_solve`` asks. Each success is billed;
+        failures are free. See docs/browsers-captcha.md.
+
+        ``credentials`` (names or ``bcr_`` ids, ``browsers.credentials``) are the logins the browser
+        may sign in with (``browsers.login``). They need restricted CDP: left out, ``cdp_access`` is
+        ``"restricted"``.
+
+        ``start_url`` (http or https, at most 4096 characters): the start tab opens it before the
+        create returns, so the browser comes back already on that page. It returns once the
+        navigation committed (the response headers arrived and the tab holds the document); the page
+        may still be loading. It opens after the proxy, the profile's cookies and the request signer
+        are in. With ``cdp_access="restricted"``, public web addresses only. A navigation that fails
+        (``net::ERR_...``) or does not commit within 30 s fails the create: a
+        :class:`ValidationError` with code ``start_url_failed`` (422)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers",
+            json=_compact({"name": name, "idle_timeout_minutes": idle_timeout_minutes, "region": region, "cdp_access": cdp_access,
+                           "profile_id": profile_id, "fingerprint": fingerprint, "proxy": proxy,
+                           "headful": headful, "web_bot_auth": web_bot_auth, "metadata": metadata,
+                           "max_duration_minutes": max_duration_minutes, "on_expire": on_expire, "record": record,
+                           "viewport": viewport,
+                           "console_events": console_events,
+                           "solve_captchas": solve_captchas, "captcha": captcha, "mode": mode,
+                           "extensions": extensions, "credentials": credentials, "exclusive": exclusive,
+                           "start_url": start_url, "persist": persist}),
+            headers={"idempotency-key": idempotency_key} if idempotency_key else None,
+            timeout=_browser_wait(self._c)))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the browsers whose tags hold every pair."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers", query={"limit": limit, "offset": offset, **_metadata_query(metadata)}))
+
+    def get(self, browser_id: str) -> dict[str, Any]:
+        """One browser. Carries ``usage``: an estimate of what it has used and cost since it was
+        created, and ``expires_at`` when it has a ``max_duration_minutes``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}"))
+
+    def limits(self) -> dict[str, Any]:
+        """The organization's running browsers against how many its pool fits, in this region,
+        the idle timeout a create that names none gets, and ``prices``: dollars per GiB through
+        the managed proxy (``residential_gib_usd``, both directions) on top of egress
+        (``egress_gib_usd``)."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers/limits"))
+
+    def pause(self, browser_id: str) -> dict[str, Any]:
+        """Closes every CDP WebSocket."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/pause", json={}, timeout=_browser_wait(self._c)))
+
+    def resume(self, browser_id: str) -> dict[str, Any]:
+        """Returns once CDP is ready again, with a fresh ``cdp_url``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/resume", json={}, timeout=_browser_wait(self._c)))
+
+    def delete(self, browser_id: str) -> dict[str, Any]:
+        """Deletes the profile permanently. A ``persist`` browser saves into its profile first."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}", timeout=_browser_wait(self._c)))
+
+    def events(self, browser_id: str, limit: Optional[int] = None, cursor: Optional[str] = None,
+               since: Any = None) -> dict[str, Any]:
+        """This browser's lifecycle events of the last 7 days, oldest first:
+        ``{"rows", "has_more", "next_cursor", "retention_days"}``. Pass ``next_cursor`` back as
+        ``cursor``. ``since`` (ISO 8601 string or datetime) starts from that time."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
+    def all_events(self, limit: Optional[int] = None, cursor: Optional[str] = None,
+                   since: Any = None) -> dict[str, Any]:
+        """Every browser's lifecycle events of the last 7 days, oldest first. Same page shape as ``events``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/events",
+            query={"limit": limit, "cursor": cursor, "since": since.isoformat() if hasattr(since, "isoformat") else since}))
+
+    def captcha_solve(self, browser_id: str, type: Optional[str] = None, action: Optional[str] = None) -> dict[str, Any]:
+        """Solve the CAPTCHAs open in the browser's pages now (``type`` picks one kind; ``action`` is
+        for reCAPTCHA v3, whose token comes back). Billed per success. Returns ``{"captchas": [...]}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha/solve",
+            json=_compact({"type": type, "action": action}), timeout=150.0))
+
+    def captcha(self, browser_id: str, limit: Optional[int] = None) -> dict[str, Any]:
+        """What the browser solved, passed and spent: ``{settings, totals, solves}``, newest first."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/captcha", query={"limit": limit}))
+
+    def cdp_url(self, browser_id: str, ttl_seconds: Optional[int] = None,
+                rotate: Optional[bool] = None) -> dict[str, Any]:
+        """Mint a CDP URL (a credential). Works while paused; connecting then wakes the browser."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/cdp-url",
+            json=_compact({"ttl_seconds": ttl_seconds, "rotate": rotate})))
+
+    def login(self, browser_id: str, credential: str) -> dict[str, Any]:
+        """Sign the browser in with one of its credentials (by name or id). The browser types the
+        username, the password and a TOTP code in a tab no CDP client can see, starting at the
+        credential's own login_url, on its exact origins only, and the session's cookies become the browser's. Answers
+        ``{status, credential_id, origin, typed, steps, cookies, duration_ms}``; ``status`` is
+        ``logged_in``, ``no_login_form``, ``login_failed``, ``needs_code``, ``other_origin``, ``insecure``,
+        ``unexpected_form`` or ``cross_origin_form``."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/login",
+            json={"credential": credential}, timeout=_browser_wait(self._c)))
+
+    def attach_credentials(self, browser_id: str, credentials: List[str]) -> dict[str, Any]:
+        """Let the browser sign in with more credentials (names or ids)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials", json={"credentials": credentials}))
+
+    def detach_credential(self, browser_id: str, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    def save_profile(self, browser_id: str, profile_id: str, format: Optional[str] = None,
+                     service_worker_cache: Optional[bool] = None,
+                     require_origins: Optional[List[str]] = None,
+                     min_cookies: Optional[int] = None) -> dict[str, Any]:
+        """Save this running browser into the profile: its cookies and localStorage, or
+        (``format="full"``) a new version of its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). The profile's own
+        format when ``format`` is left out. ``service_worker_cache=True`` keeps the Cache API
+        storage of service workers in a full save. Answers with counts, not values.
+
+        A guarded save (a cookie save, not ``format="full"``): ``require_origins`` (http(s) origins
+        such as ``"https://github.com"``) the browser's cookie jar must hold cookies for,
+        ``min_cookies`` of them each (default 1; alone, for the whole jar). A jar short of it is
+        refused with :class:`ConflictError`, code ``profile_save_refused`` (its body names
+        ``missing_origins`` and ``cookie_count``), and the profile is left as it was: a signed-out
+        browser cannot replace a good profile."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/save-profile",
+            json=_compact({"profile_id": profile_id, "format": format, "service_worker_cache": service_worker_cache,
+                           "require_origins": require_origins, "min_cookies": min_cookies}),
+            timeout=_browser_wait(self._c)))
+
+    def load_profile(self, browser_id: str, profile_id: str) -> dict[str, Any]:
+        """Load a profile into this running browser, replacing what it stores: a state replaces its
+        cookies and localStorage; a full profile its whole profile directory, which restarts its
+        Chromium (``chromium_restarted``: open tabs close, CDP connections drop). A ``persist``
+        browser loads only its own profile. Answers with the profile's counts, not values."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/load-profile",
+            json={"profile_id": profile_id}, timeout=_browser_wait(self._c)))
+
+    def live_url(self, browser_id: str, mode: Optional[str] = None,
+                 ttl_seconds: Optional[int] = None,
+                 allowed_origins: Optional[List[str]] = None,
+                 allow_subdomains: Optional[bool] = None) -> dict[str, Any]:
+        """A link to the browser's screen: ``url`` to show or embed in an iframe, ``cdp_url``
+        for a viewer of your own, and for a headful browser ``screen_url``, its whole screen as
+        RFB (VNC) in a WebSocket for noVNC or any RFB 3.8 client (``None`` when headless).
+        ``mode="view"`` (default) watches; ``"control"`` also sends mouse, keys and text;
+        ``"drive"`` also opens, closes and moves tabs on the public web. None can run script in
+        the browser's existing pages or read cookies: the control plane enforces it.
+        ``allowed_origins`` (``"control"`` or ``"drive"`` only): while the link is connected,
+        every top-level page in the browser stays on these http(s) origins, e.g.
+        ``["https://www.linkedin.com"]``; clicks, redirects, form posts, scripts, new tabs and
+        the link's own address bar that would leave them are stopped in the browser. The
+        agent's CDP connection is not limited. ``allow_subdomains=True`` allows each origin's
+        site and every host under it.
+        ``cdp_url(rotate=True)`` revokes every link."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url",
+            json=_compact({"mode": mode, "ttl_seconds": ttl_seconds,
+                           "allowed_origins": allowed_origins, "allow_subdomains": allow_subdomains})))
+
+    def revoke_live_url(self, browser_id: str, link_id: str) -> dict[str, Any]:
+        """New connections on the link are refused, and open ones close."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/{_resource_id_segment(browser_id, 'browser id')}/live-url/{_resource_id_segment(link_id, 'live link id')}"))
+
+    @property
+    def handoff(self) -> "_BrowserHandoff":
+        """Hand the browser to a person and back: ``start``, ``get``, ``complete``."""
+        return _BrowserHandoff(self._c)
+
+    def set_file_input(self, cdp: Any, selector: str, paths: Union[str, List[str]]) -> None:
+        """Put files the browser holds (``uploads.create``'s ``path``) on the file input ``selector``
+        matches, over a CDP session you hold on the page: Playwright's
+        ``page.context.new_cdp_session(page)``. Sends ``DOM.setFileInputFiles``, which a
+        restricted browser takes for uploaded files only. The page sees the files as if a person
+        had chosen them."""
+        files = [paths] if isinstance(paths, str) else list(paths)
+        doc = cdp.send("DOM.getDocument", {"depth": 0})
+        found = cdp.send("DOM.querySelector", {"nodeId": doc["root"]["nodeId"], "selector": selector})
+        if not found.get("nodeId"):
+            raise ValueError(f"no element matches {selector!r}")
+        cdp.send("DOM.setFileInputFiles", {"nodeId": found["nodeId"], "files": files})
+
+
+class _BrowserProfiles:
+    """Saved browser profiles. A profile holds live session cookies: treat it as a credential."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: Optional[str] = None, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               format: Optional[str] = None) -> dict[str, Any]:
+        """An empty profile; fill it with ``browsers.save_profile`` or ``upload``.
+        ``format="full"`` keeps the whole Chromium profile directory (``upload_archive``,
+        ``save_profile(..., format="full")``).
+        ``exportable=False`` makes it sealed: it loads and saves, and ``download`` is refused
+        (403 ``profile_sealed``) for every key. ``metadata`` tags it. ``external_id`` is your own id
+        for it (your user's account id), unique in the organization: when the organization already
+        has a profile with it, that profile is answered as it is (``created: False``), so a retried
+        create never makes a second one; ``name`` may then be left out. ``external_id`` needs the
+        organization's browserAccounts grant (403 ``browser_accounts_not_enabled`` without it)."""
+        if name is None and external_id is None:
+            raise ValueError("give a name or an external_id")
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers/profiles",
+            json=_compact({"name": name, "format": format, "exportable": exportable, "metadata": metadata, "external_id": external_id})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None,
+             metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``. ``metadata`` keeps the profiles whose tags hold every pair;
+        ``external_id`` keeps the one profile with it."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles",
+            query={"limit": limit, "offset": offset, "external_id": external_id, **_metadata_query(metadata)}))
+
+    def find_by_external_id(self, external_id: str) -> Optional[dict[str, Any]]:
+        """The profile with this external_id, or None: one ``list(external_id=...)`` read."""
+        if not isinstance(external_id, str) or not external_id:
+            raise ValueError("find_by_external_id: give a non-empty external_id")
+        page = cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/profiles", query={"external_id": external_id, "limit": 1}))
+        rows = page.get("rows") or []
+        return cast("dict[str, Any]", rows[0]) if rows else None
+
+    def get(self, profile_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def upload_archive(self, profile_id: str, archive: bytes) -> dict[str, Any]:
+        """A new version of a full profile from a tar.zst of a Chromium user-data-dir
+        (``tar -C <dir> -cf - . | zstd``). Checked whole before it is kept."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            content=archive, headers={"content-type": "application/zstd"}, timeout=_browser_wait(self._c)))
+
+    def download_archive(self, profile_id: str) -> bytes:
+        """The current version's tar.zst (a credential). A sealed profile refuses it (403 ``profile_sealed``)."""
+        return cast(bytes, self._c.request(
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/archive",
+            raw=True, timeout=_browser_wait(self._c)))
+
+    def versions(self, profile_id: str) -> dict[str, Any]:
+        """The kept versions of a full profile, newest first: ``{id, format, current, versions}``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/versions"))
+
+    def rollback(self, profile_id: str, version: int) -> dict[str, Any]:
+        """Make a kept version the one browsers load."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/rollback", json={"version": version}))
+
+    def release_lease(self, profile_id: str) -> dict[str, Any]:
+        """Take the profile back from the browser that holds it
+        (``exclusive_browser_id``); that browser saves nothing more into it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/lease"))
+
+    def usage(self, profile_id: str) -> dict[str, Any]:
+        """What the browsers started from the profile sent, through the residential proxy too:
+        ``{browsers, egress_bytes, residential_bytes, estimated_cost_usd, breakdown_usd}`` over this
+        region's browsers, deleted ones included. Needs the organization's browserAccounts grant
+        (403 ``browser_accounts_not_enabled`` without it)."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/usage"))
+
+    def update(self, profile_id: str, exportable: Optional[bool] = None,
+               metadata: Optional[Dict[str, str]] = None, external_id: Optional[str] = None,
+               clear_external_id: bool = False) -> dict[str, Any]:
+        """Seal the profile (``exportable=False``, for good), replace its metadata, or set
+        ``external_id`` (``clear_external_id=True`` removes it). ``exportable=True`` on a sealed
+        profile is refused (409 ``profile_sealed``); an external_id another profile has, with 409
+        ``external_id_taken``."""
+        if clear_external_id and external_id is not None:
+            raise ValueError("give external_id or clear_external_id, not both")
+        body: dict[str, Any] = _compact({"exportable": exportable, "metadata": metadata, "external_id": external_id})
+        if clear_external_id:
+            body["external_id"] = None
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}", json=body))
+
+    def delete(self, profile_id: str) -> dict[str, Any]:
+        """Browsers started from it keep what they loaded."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}"))
+
+    def upload(self, profile_id: str, state: dict[str, Any]) -> dict[str, Any]:
+        """Replace the state with a Playwright storageState (at most 4 MiB)."""
+        return cast("dict[str, Any]", self._c.request(
+            "PUT", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state", json=state))
+
+    def download(self, profile_id: str) -> dict[str, Any]:
+        """The state, ready for ``new_context(storage_state=...)``. A sealed profile refuses it
+        (403 ``profile_sealed``)."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/profiles/{_resource_id_segment(profile_id, 'profile id')}/state"))
+
+
+class _BrowserExtensions:
+    """Your organization's Chrome extensions. Load them into a browser:
+    ``browsers.create(extensions=[ext["id"]])``."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def upload(self, data: bytes, name: Optional[str] = None,
+               allow_permissions: Optional[List[str]] = None) -> dict[str, Any]:
+        """A CRX or a zip of an unpacked extension (manifest_version 3), at most 10 MiB.
+        ``allow_permissions`` names the dangerous permissions you allow it (``debugger``,
+        ``nativeMessaging``, ``proxy``, ``privacy``); one asked for and not allowed refuses the
+        upload (400 ``extension_permission_refused``)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", "/v1/browsers/extensions", content=bytes(data),
+            headers={"content-type": "application/octet-stream"},
+            query={"name": name, "allow_permissions": ",".join(allow_permissions) if allow_permissions else None}))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page, newest first: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/extensions", query={"limit": limit, "offset": offset}))
+
+    def get(self, extension_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+    def delete(self, extension_id: str) -> dict[str, Any]:
+        """Browsers created with it keep their copy."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/extensions/{_resource_id_segment(extension_id, 'extension id')}"))
+
+
+class _BrowserCredentials:
+    """Logins your browsers sign in with (``browsers.login``): a username, a password and an
+    optional TOTP secret for exact https origins. They are write-only: reads show the name,
+    the origins, the login URL and ``has_totp``, never a value."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: str, origins: List[str], username: str, password: str,
+               totp_secret: Union[str, dict[str, Any], None] = None, login_url: Optional[str] = None) -> dict[str, Any]:
+        """``origins`` are exact https origins (``https://host[:port]``, no wildcard). ``totp_secret``
+        is the base32 secret shown beside a QR code, an ``otpauth://totp/`` URI, or
+        ``{"secret", "digits", "period", "algorithm"}``."""
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/credentials", json=_compact({
+            "name": name, "origins": origins, "login_url": login_url, "username": username, "password": password, "totp_secret": totp_secret})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/browsers/credentials", query={"limit": limit, "offset": offset}))
+
+    def get(self, credential: str) -> dict[str, Any]:
+        """By name or id."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+    def update(self, credential: str, *, name: Optional[str] = None, origins: Optional[List[str]] = None,
+               login_url: Optional[str] = None, username: Optional[str] = None, password: Optional[str] = None,
+               totp_secret: Union[str, dict[str, Any], None] = None, remove_totp: bool = False,
+               remove_login_url: bool = False) -> dict[str, Any]:
+        """Any field. A new password also lifts the stop after refused logins."""
+        body: dict[str, Any] = _compact({"name": name, "origins": origins, "login_url": login_url, "username": username,
+                                          "password": password, "totp_secret": totp_secret})
+        if remove_totp:
+            body["totp_secret"] = None
+        if remove_login_url:
+            body["login_url"] = None
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}", json=body))
+
+    def delete(self, credential: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/credentials/{_resource_id_segment(credential, 'credential')}"))
+
+
+class _BrowserSigningKeys:
+    """Your organization's own Web Bot Auth signing keys (Ed25519). Reads show the public key
+    only; a private key is stored sealed and never returned. Sign with one:
+    ``browsers.create(web_bot_auth={"key_id": key["id"]})``."""
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, name: Optional[str] = None, signature_agent: Optional[str] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """Generate a key, or upload ``private_key`` (PKCS#8 PEM text, or a JWK with
+        ``kty="OKP"``, ``crv="Ed25519"`` and ``d``). ``signature_agent`` is your own
+        directory URL; omitted, Platinum hosts a directory for your organization."""
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/browsers/signing-keys", json=_compact(
+            {"name": name, "signature_agent": signature_agent, "private_key": private_key})))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        """One page: ``{rows, total, has_more}``."""
+        return cast("dict[str, Any]", self._c.request(
+            "GET", "/v1/browsers/signing-keys", query={"limit": limit, "offset": offset}))
+
+    def get(self, key_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
+
+    def rotate(self, key_id: str, overlap_seconds: Optional[int] = None,
+               private_key: Union[str, dict[str, Any], None] = None) -> dict[str, Any]:
+        """A new key beside this one, which keeps signing until ``overlap_seconds`` pass (default 86400)."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}/rotate",
+            json=_compact({"overlap_seconds": overlap_seconds, "private_key": private_key})))
+
+    def delete(self, key_id: str) -> dict[str, Any]:
+        """Browsers using it move to the newest key of its rotation line, or stop signing."""
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/browsers/signing-keys/{_resource_id_segment(key_id, 'signing key id')}"))
+
+
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
 
     def list(self) -> list[dict[str, Any]]:
-        """Regions with at least one ready host."""
+        """Regions with at least one ready host: ``{region, label, gpuAvailable,
+        api_url}``. ``api_url`` is the API host that serves the region (the
+        default host for a region without one of its own); regional routing
+        reads it. Servers that predate it leave it out."""
         return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/regions"))
 
 
@@ -1213,6 +2395,7 @@ class _Health:
         self._c = client
 
     def check(self) -> dict[str, Any]:
+        """``status`` and ``ts``, plus ``version`` (``git:<sha>``) and ``commit`` (the sha, or None) of the build that answered."""
         return cast("dict[str, Any]", self._c.request("GET", "/health"))
 
 
@@ -1254,6 +2437,20 @@ def _settled(r: Any, s: dict[str, Any], sandbox_id: str) -> dict[str, Any]:
         out["host_id"] = s["hostId"]
     return out
 
+
+
+# ``resume=True`` on exec/run_code: the API starts a stopped sandbox before the
+# call (docs/sandboxes.md#resume-on-call). The start waits up to 60 s on the
+# server, so the client's deadline grows by that much.
+_RESUME_SLACK_S = 60.0
+
+
+def _resume_query(resume: bool) -> str:
+    return "?resume=true" if resume else ""
+
+
+def _resume_slack_s(resume: bool) -> float:
+    return _RESUME_SLACK_S if resume else 0.0
 
 class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
@@ -1359,8 +2556,22 @@ class Sandbox:
         if not isinstance(r, dict) or r.get("state") != "stopped":
             self.wait_state("stopped", timeout=wait_timeout_ms / 1000.0)
 
-    def resume(self) -> None:
-        self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={})
+    def resume(self, wait_timeout_ms: int = 30_000) -> None:
+        """Resume a paused sandbox (alias of start(): memory and disk come back)
+        and return once it is running, as pause() returns once it is stopped. A
+        command sent right after resume() reaches a running sandbox instead of
+        a 409 sandbox_not_running. One budget covers the server's hold and the
+        polls after it, as in start(). Restoring an archived sandbox can take
+        longer than the 30 s default: pass a larger ``wait_timeout_ms``."""
+        started = time.time()
+        r = self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/resume", json={},
+            query={"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms},
+            timeout=wait_timeout_ms / 1000.0 + 30.0)
+        if isinstance(r, dict) and r.get("state") == "running":
+            return
+        self._wait_until("running", started + wait_timeout_ms / 1000.0, _WAIT_CONTINUE_INTERVAL,
+                             poll_past_deadline=False, last=r)
 
     def fork(self) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/fork", json={}))
@@ -1406,6 +2617,29 @@ class Sandbox:
         while it is stopped. Off = only ``start()``/``resume()`` bring it back."""
         return self._c.sandboxes.update(self.id, auto_resume=enabled)
 
+    def create_key(self, name: Optional[str] = None,
+                   expires_at: Any = None) -> dict[str, Any]:
+        """Mint an API key confined to this sandbox (scope ``sandbox:<id>``): it
+        acts on this sandbox and its direct children, and creates sandboxes only
+        as its children. Called with a key that is itself confined to a sandbox,
+        it works only on that sandbox's direct children, so each level of an
+        agent tree gets its own, narrower key. Expires in 24 h by default, at
+        most 30 days, never after the calling key. ``token`` is returned only here."""
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys",
+            json=_key_body(name, expires_at)))
+
+    def list_keys(self) -> list[dict[str, Any]]:
+        """The live keys confined to this sandbox that create_key() minted."""
+        r = self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys")
+        return list((r or {}).get("keys") or [])
+
+    def revoke_key(self, key_id: str) -> dict[str, Any]:
+        """Revoke one of this sandbox's keys, and every key minted from it."""
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/keys/"
+                      f"{_resource_id_segment(key_id, 'key id')}"))
+
     def set_env(self, env: Dict[str, Optional[str]]) -> dict[str, Any]:
         """Merge environment variables into this sandbox. A ``None`` value
         REMOVES that key; keys you do not mention are left untouched.
@@ -1429,17 +2663,20 @@ class Sandbox:
         self.delete()
 
     def stop(self, wait_for_stopped: bool = False,
-             wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
+             wait_timeout_ms: Optional[int] = None,
+             memory: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/stop — stop the VM, keep identity + disk (restart later
         with .start()). ``wait_for_stopped`` holds the response server-side
         until the host confirms. The server caps that hold at 60s; past it the
         SDK polls until ``stopped`` or ``wait_timeout_ms``, then raises
-        PlatinumTimeoutError."""
+        PlatinumTimeoutError. ``memory="discard"`` stops without a memory
+        image: the next start cold-boots the kept disk."""
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
         started = time.time()
         r = cast("dict[str, Any]", self._c.request(
-            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop", json={},
+            "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/stop",
+            json={"memory": memory} if memory else {},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
             timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
         if not wait or (isinstance(r, dict) and r.get("state") == "stopped"):
@@ -1503,18 +2740,20 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
-    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
         """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
-        plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        plain string (``"echo hi && ls"``, wrapped in sh -c by the API).
+        ``resume=True`` starts a stopped or archived sandbox first
+        (``?resume=true``) instead of the API answering 409 sandbox_not_running."""
         # Sent as asked. A ``timeout_ms`` above MAX_EXEC_TIMEOUT_MS is clamped
         # by the API, which says so on the response — refusing it here would
         # break callers whose commands finish well inside the budget anyway.
         #
         # Client deadline sits comfortably above the server's own guest timeout
         # + queued-path hold so the server always answers first.
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec",
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/exec{_resume_query(resume)}",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
-                            timeout=timeout_ms / 1000.0 + 10.0)
+                            timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
         if r.get("error"):
             raise PlatinumError(0, r, r["error"], "exec_failed")
         rr = r.get("result") or {}
@@ -1523,22 +2762,20 @@ class Sandbox:
                           timeout_ms=r.get("timeout_ms"),
                           timeout_ms_clamped=r.get("timeout_ms_clamped"))
 
-    def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
-        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
+    def sh(self, script: str, timeout_ms: int = 30_000, resume: bool = False) -> ExecResult:
+        return self.exec(["sh", "-c", script], timeout_ms=timeout_ms, resume=resume)
 
-    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000) -> ExecResult:
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000, resume: bool = False,
+                 context: Optional[str] = None, reset: bool = False) -> ExecResult:
         """Run a snippet. When ``lang`` is omitted the sandbox's create-time
-        ``language`` applies (server default: python)."""
-        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
-        if lang is not None:
-            body["lang"] = lang
-        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code",
-                            json=body, timeout=timeout_ms / 1000.0 + 10.0)
-        return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"),
-                          duration_ms=r.get("duration_ms"), lang=r.get("lang"),
-                          timeout_ms=r.get("timeout_ms"),
-                          timeout_ms_clamped=r.get("timeout_ms_clamped"))
+        ``language`` applies (server default: python). With ``context``, it runs
+        in that named Python interpreter, which keeps variables, imports and
+        loaded data between calls, and the result carries ``results`` and
+        ``exception``. ``reset=True`` starts the context fresh first."""
+        body = _run_code_body(code, lang, timeout_ms, context, reset)
+        r = self._c.request("POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/run-code{_resume_query(resume)}",
+                            json=body, timeout=timeout_ms / 1000.0 + 10.0 + _resume_slack_s(resume))
+        return _run_code_result(r)
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
@@ -1605,8 +2842,18 @@ class Sandbox:
             "POST", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network", json=serialize_network(network or {})))
 
     def get_network(self) -> dict[str, Any]:
-        """GET /:id/network — the policy currently in force."""
+        """GET /:id/network — the policy currently in force. ``pending: True``
+        means it was stored while the sandbox was not running and the next start
+        applies it before the guest's first packet."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network"))
+
+    def get_blocked_connections(self) -> dict[str, Any]:
+        """GET /:id/network/blocked — the egress this sandbox's policy denied
+        (proxy refusals by name, firewall drops by address, DNS refusals by
+        name), newest first. Each entry: destination, port, protocol, via,
+        count, first_seen, last_seen. Held in the host's memory: a sandbox that
+        is not running answers ``live: False`` with no entries."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/network/blocked"))
 
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
@@ -1620,6 +2867,14 @@ class Sandbox:
         ~30s after start)."""
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/metrics"))
 
+    def events(self, limit: Optional[int] = None, before: Optional[str] = None) -> dict[str, Any]:
+        """GET /:id/events — what happened to this sandbox (failed starts,
+        retries, disk pressure, ...), newest first, as ``{"events": [...],
+        "next_cursor": ...}``. ``limit`` defaults to 50 (max 200); ``before`` is
+        the previous page's ``next_cursor``."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self.id, 'sandbox id')}/events",
+                               query={"limit": limit, "before": before}))
+
     def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
         cost) plus live utilisation; ``since_ms`` bounds the window."""
@@ -1630,12 +2885,76 @@ class Sandbox:
         return f"<Sandbox id={self.id}>"
 
 
+
+#: The largest file body ``files.write()`` sends in one request. The edge in
+#: front of the API refuses a request body over 100 MB with an HTML 413 that never
+#: reaches the API, so a larger write goes up in parts of this size and the guest
+#: joins them. A control plane whose per-write limit is lower answers 413 with
+#: ``max_bytes``, and the write is redone in parts of that size.
+FILE_WRITE_PART_BYTES = 64 * 1024 * 1024
+_FILE_WRITE_PARTS_IN_FLIGHT = 4
+# The most parts one files.write() sends: 16 GiB at 64 MiB each.
+_FILE_WRITE_MAX_PARTS = 256
+# Joins the parts into the destination in place: an existing file keeps its inode and mode. Every
+# part must exist first, so a join missing one never touches the destination. The parts are
+# removed whatever happens.
+_JOIN_PARTS_SH = ('d=$1; shift; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                  '[ $rc = 0 ] && { cat -- "$@" > "$d"; rc=$?; }; rm -f -- "$@"; exit $rc')
+# Joins the parts into a sibling temp file, flushes it and renames it over the destination.
+_JOIN_PARTS_ATOMIC_SH = ('d=$1; t=$2; shift 2; rc=0; for p in "$@"; do [ -f "$p" ] || { echo "missing part $p" >&2; rc=3; }; done; '
+                         '[ $rc = 0 ] && { cat -- "$@" > "$t" && sync -- "$t" && mv -f -- "$t" "$d"; rc=$?; }; '
+                         'rm -f -- "$@" "$t"; exit $rc')
+
+def _write_limit_from(e: BaseException) -> Optional[int]:
+    """The per-write limit a 413 from the API states (``max_bytes``), or None (the edge's HTML 413 states none)."""
+    if not isinstance(e, PlatinumError) or e.status != 413 or not isinstance(e.body, dict):
+        return None
+    m = e.body.get("max_bytes")
+    return m if isinstance(m, int) and not isinstance(m, bool) and m > 0 else None
+
+
+def _sized_file_body(body: "_Bytes") -> "tuple[_Bytes, int]":
+    """The body and its size in bytes, encoding a str only when it might exceed one part."""
+    if isinstance(body, str):
+        if len(body) * 4 <= FILE_WRITE_PART_BYTES:
+            return body, len(body) * 4
+        data = body.encode("utf-8")
+        return data, len(data)
+    return body, len(body)
+
+
+def _file_parts(path: str, size: int, part_bytes: int) -> "tuple[List[str], str]":
+    """Hidden files next to ``path`` for each part (same directory, so a rename stays on one
+    filesystem), and the atomic join's temp path. Raises the 413 a write over the part cap
+    would get."""
+    n = (size + part_bytes - 1) // part_bytes
+    if n > _FILE_WRITE_MAX_PARTS:
+        raise PlatinumError(413, {"code": "payload_too_large", "max_bytes": part_bytes * _FILE_WRITE_MAX_PARTS},
+                            f"files.write({path}): {size} bytes would take {n} parts of {part_bytes} bytes; "
+                            f"the most is {_FILE_WRITE_MAX_PARTS}", code="payload_too_large")
+    d = path[:path.rfind("/") + 1]
+    tag = os.urandom(6).hex()
+    return [f"{d}.pt-part-{tag}-{i}" for i in range(n)], f"{d}.pt-part-{tag}-all"
+
+def _join_argv(path: str, parts: List[str], tmp: str, atomic: bool) -> List[str]:
+    if atomic:
+        return ["sh", "-c", _JOIN_PARTS_ATOMIC_SH, "sh", path, tmp, *parts]
+    return ["sh", "-c", _JOIN_PARTS_SH, "sh", path, *parts]
+
+
+def _join_failed(path: str, parts: List[str], r: Any) -> PlatinumError:
+    return PlatinumError(500, {"stderr": r.stderr, "exit_code": r.exit_code},
+                         f"files.write({path}): joining {len(parts)} parts failed (exit {r.exit_code}): {r.stderr[:300]}",
+                         code="file_write_join_failed")
+
+
 class _SandboxFiles:
     """vsock file ops — small reads/writes anywhere in the guest FS."""
 
     def __init__(self, sbx: "Sandbox"):
         self._c = sbx._c
         self._id = sbx.id
+        self._sbx = sbx
 
     def read(self, path: str, timeout: Optional[float] = None) -> bytes:
         return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files",
@@ -1663,6 +2982,20 @@ class _SandboxFiles:
         becomes a regular file, hard links keep the old bytes, and the old
         file's ownership and mode are not inherited.
         """
+        body, size = _sized_file_body(body)
+        if size > FILE_WRITE_PART_BYTES:
+            return self._write_in_parts(path, body, FILE_WRITE_PART_BYTES, timeout, atomic)
+        try:
+            self._put_once(path, body, timeout, atomic)
+        except PlatinumError as e:
+            # A control plane whose per-write limit is below this body says so: send it in parts of that size.
+            limit = _write_limit_from(e)
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            if limit is None or limit >= len(data):
+                raise
+            self._write_in_parts(path, data, limit, timeout, atomic)
+
+    def _put_once(self, path: str, body: _Bytes, timeout: Optional[float], atomic: bool) -> None:
         route = f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/files"
         if atomic:
             route += "/atomic"
@@ -1675,6 +3008,56 @@ class _SandboxFiles:
             if atomic and e.code != "sandbox_not_found":
                 raise _atomic_route_missing(route, e) from e
             raise
+
+    def _write_in_parts(self, path: str, body: _Bytes, part_bytes: int, timeout: Optional[float],
+                        atomic: bool, retried: bool = False) -> None:
+        """``write()`` for a body over one request's limit: each part goes to a
+        hidden file next to ``path``, up to four at a time, then one exec joins
+        them and removes the parts. A plain write joins in place, so an existing
+        file keeps its inode and mode (and, as with a single write, a join that
+        fails part way leaves the file partly written); ``atomic`` joins into a
+        temp file, flushes it and renames it over ``path``, so a failure leaves
+        the old file. The first failed part stops the rest; the parts are
+        removed after any failure, once nothing is still uploading."""
+        data = memoryview(body.encode("utf-8") if isinstance(body, str) else body)
+        parts, tmp = _file_parts(path, len(data), part_bytes)
+        stop = threading.Event()
+
+        def remove_parts() -> None:
+            try:
+                self._sbx.exec(["rm", "-f", "--", *parts, tmp], timeout_ms=60_000)
+            except Exception:
+                pass
+
+        def put(i: int) -> None:
+            if stop.is_set():
+                return
+            try:
+                self._put_once(parts[i], bytes(data[i * part_bytes:(i + 1) * part_bytes]), timeout, False)
+            except BaseException:
+                stop.set()
+                raise
+
+        joined = False
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(_FILE_WRITE_PARTS_IN_FLIGHT, len(parts))) as pool:
+                futures = [pool.submit(put, i) for i in range(len(parts))]
+                # Every part settles before anything is removed (the pool's exit waits).
+            failed = [e for e in (f.exception() for f in futures) if e is not None]
+            if failed:
+                limit = _write_limit_from(failed[0])
+                if limit is not None and limit < part_bytes and not retried:
+                    remove_parts()
+                    joined = True  # cleaned up here; the retry owns its own parts
+                    return self._write_in_parts(path, data.tobytes(), limit, timeout, atomic, retried=True)
+                raise failed[0]
+            r = self._sbx.exec(_join_argv(path, parts, tmp, atomic), timeout_ms=MAX_EXEC_TIMEOUT_MS)
+            if r.exit_code != 0:
+                raise _join_failed(path, parts, r)
+            joined = True
+        finally:
+            if not joined:
+                remove_parts()
 
     def replace_file(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         """``write(path, body, atomic=True)``, named for what it guarantees.
@@ -2105,11 +3488,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
     """Turn one SSE frame into a ProcessEvent, or None for a frame with nothing
     for the caller in it (a keepalive, a malformed payload).
 
-    ``error`` is deliberately NOT mapped here: the stream loops treat it as a
-    broken connection and reconnect from the last offset, which is the whole
-    point of an offset-addressed protocol — the control plane emits it when it
-    loses contact with the guest, and a guest that comes back mid-build should
-    not cost the caller the rest of the log."""
+    ``error`` is deliberately NOT mapped here: it is not an event for the
+    caller's loop but a failure, raised by _ProcStreamer.on_frame."""
     if event not in ("stdout", "stderr", "exit", "end"):
         return None
     try:
@@ -2138,8 +3518,8 @@ def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
 
 def _sse_error_frame(event: str, data: str) -> Optional[str]:
     """The control plane's ``error`` frame, as a message — None for every other
-    frame. Split out from _to_process_event because the two stream loops need to
-    act on it (reconnect) rather than hand it to the caller."""
+    frame. Split out from _to_process_event because the stream loops raise it
+    rather than hand it to the caller."""
     if event != "error":
         return None
     try:
@@ -2203,7 +3583,8 @@ def _normalize_proc_cmd(cmd: Union[str, List[str]]) -> List[str]:
     return ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
 
 
-# Client-side reconnect budget for stream(). Five is enough to ride out a
+# Client-side reconnect budget for stream(), the same as the TS SDK's
+# (STREAM_RECONNECTS, with the same reset rule). Five is enough to ride out a
 # resume rebinding the guest's vsock listener or a proxy dropping an idle
 # connection, and small enough that a genuinely dead guest surfaces in seconds
 # instead of retrying forever. The budget RESETS whenever a connection produced
@@ -2266,13 +3647,16 @@ class _ProcStreamer:
         ``skip``   nothing for the caller (a keepalive, a malformed payload);
         ``yield``  hand this event over and keep reading;
         ``final``  hand this event over and RETURN — the process exited;
-        ``break``  this connection is finished (capped, or the control plane
-                   reported it lost contact); the loop resumes from the offsets.
+        ``break``  this connection is finished (capped); the loop resumes from
+                   the offsets.
+
+        A server ``error`` frame raises PlatinumError ``process_stream_error``,
+        as in the TS SDK: the control plane already retried its guest before
+        saying so, and the caller's tail is now incomplete.
         """
         err = _sse_error_frame(*frame)
         if err is not None:
-            self._error = err
-            return ("break", None)
+            raise PlatinumError(0, {"error": err}, f"process stream failed: {err}", "process_stream_error")
         ev = _to_process_event(*frame)
         if ev is None:
             return ("skip", None)
@@ -2702,6 +4086,37 @@ class _SandboxSecrets:
 # ───────────────────────── template builder ─────────────────────────
 
 
+def _run_code_body(code: str, lang: Optional[str], timeout_ms: int,
+                   context: Optional[str], reset: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
+    if lang is not None:
+        body["lang"] = lang
+    if context is not None:
+        body["context"] = context
+    if reset:
+        body["reset"] = True
+    return body
+
+
+def _run_code_result(r: Dict[str, Any]) -> "ExecResult":
+    return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
+                      exit_code=r.get("exit_code", 0), error=r.get("error"),
+                      duration_ms=r.get("duration_ms"), lang=r.get("lang"),
+                      timeout_ms=r.get("timeout_ms"),
+                      timeout_ms_clamped=r.get("timeout_ms_clamped"),
+                      results=r.get("results"), exception=r.get("exception"),
+                      context_started=r.get("context_started"), timed_out=r.get("timed_out"))
+
+
+def _key_body(name: Optional[str], expires_at: Any) -> dict[str, Any]:
+    """POST /v1/sandboxes/:id/keys body: an ISO string, or a datetime made into one."""
+    if expires_at is not None and hasattr(expires_at, "isoformat"):
+        if getattr(expires_at, "tzinfo", None) is None:
+            raise ValueError("expires_at: pass a timezone-aware datetime or an ISO 8601 string with an offset")
+        expires_at = expires_at.isoformat()
+    return _compact({"name": name, "expires_at": expires_at})
+
+
 def _compact(d: dict[str, Any]) -> dict[str, Any]:
     """Drop None values so unset optionals are ABSENT on the wire — the API
     validates optional fields with schemas that reject explicit null."""
@@ -2792,6 +4207,7 @@ class Template:
     steps: list[dict[str, Any]] = field(default_factory=list)
     _entrypoint: Optional[str] = None
     _ready_cmd: Optional[str] = None
+    _capture: Optional[dict[str, Any]] = None
 
     # ── base image factories ──
     @staticmethod
@@ -2880,6 +4296,22 @@ class Template:
         self._ready_cmd = cmd
         return self
 
+    def stateful(self, when: Optional[dict[str, Any]] = None,
+                 env: Optional[dict[str, str]] = None) -> "Template":
+        """Capture the running builder, memory included, once ``when`` passes.
+
+        ``when`` is the API's capture condition: ``{"cmd": "..."}`` (capture
+        once it exits 0), ``{"http": {"port": 8000, "path": "/health"}}``
+        (capture once it returns 2xx), and an optional ``"timeoutSec"``
+        (default 180, at most 1800). With neither, the capture happens as soon
+        as the builder boots. Sandboxes created from the template start from
+        the capture with its processes running. ``env`` is set in the builder
+        only, and every sandbox inherits it through the capture. Needs
+        ``build()``: an inline ``image`` at sandbox create cannot be captured.
+        """
+        self._capture = {"when": when, "env": env}
+        return self
+
     # ── build ──
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
@@ -2898,6 +4330,9 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
+            "capture": "stateful" if self._capture is not None else None,
+            "capture_condition": (self._capture or {}).get("when"),
+            "capture_env": (self._capture or {}).get("env"),
         })
 
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
@@ -2906,6 +4341,9 @@ class Template:
                       size_mb: Optional[int] = None) -> dict[str, Any]:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
+        if self._capture is not None:
+            raise ValueError("stateful(): an inline image cannot be captured. "
+                             "Build a named template with build() and create from its name.")
         return _compact({
             "base_image": self.base,
             "steps": self.steps,

@@ -74,15 +74,17 @@ export class AtomicScene implements JourneyScene {
           return c;
         }
 
+        const float ATOM_START = 0.345;
         void main(){
           float aspect = uRes.x / max(1.0, uRes.y);
           vec2 uv = vUv - 0.5; uv.x *= aspect;
           uv += uMouse * 0.02;
           float t = uTime;
 
-          // start well zoomed OUT (small atom, lots of dark grainy field) →
-          // zoom IN toward the core as you scroll.
-          float scl = mix(0.10, 0.42, uLocal);   // atom radius in uv
+          // start at the size the lattice's focal atom has when the camera finishes its dive into it
+          // (scene3-molecular.ts FOCUS_Z: radius ≈ 0.334 of the height, the cloud's edge sits at ~0.97·scl),
+          // so the hand-off lands on the same disc; then keep sinking toward the core as you scroll.
+          float scl = mix(ATOM_START, 0.66, uLocal);   // atom radius in uv
           vec2 p = uv / scl;
           float r = length(p);
 

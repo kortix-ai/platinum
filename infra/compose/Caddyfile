@@ -72,7 +72,10 @@
 # `dns <provider> {env.DNS_API_TOKEN}`.
 #
 # Preview hosts are <port>-<sandbox>.{$PT_SBX_DOMAIN}: one label under the
-# domain, so the single wildcard site address covers them all.
+# domain, so the single wildcard site address covers them all. That holds while
+# PT_REGION is unset on the server (the default). With it set, previews become
+# <port>-<sandbox>.<region>.{$PT_SBX_DOMAIN}, and each region needs a site
+# `*.<region>.{$PT_SBX_DOMAIN}` like this one.
 *.{$PT_SBX_DOMAIN} {
 	tls {
 		on_demand
@@ -98,4 +101,19 @@
 #
 # http://*.{$PT_SBX_DOMAIN} {
 # 	import proxy_to_server
+# }
+
+# ── Public endpoint for the bundled store (optional) ─────────────────────
+# Dockerfile builds (`POST /v1/templates/from-build/presign`) give the client a
+# presigned URL to upload the build context straight to the bucket. The bundled
+# `s3` service sits on a private address, so clients outside that network cannot
+# reach it. To give it a public HTTPS name: point {$PT_S3_PUBLIC_DOMAIN} (for
+# example s3.example.com) at this box, set PT_S3_PUBLIC_DOMAIN=s3.example.com and
+# PT_S3_PUBLIC_ENDPOINT=https://s3.example.com in .env, then uncomment.
+# Upload URLs are signed for that host and reverse_proxy keeps the Host header,
+# so the store accepts the signature. The server and hosts keep PT_S3_ENDPOINT.
+#
+# {$PT_S3_PUBLIC_DOMAIN} {
+# 	import security_headers
+# 	reverse_proxy s3:9000
 # }

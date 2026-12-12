@@ -39,15 +39,17 @@ jobs:
         env: [dev] # add `prod` after the prod cutover
     services:
       postgres:
-        image: public.ecr.aws/docker/library/postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: platinum
           POSTGRES_PASSWORD: platinum
           POSTGRES_DB: pt_shadow
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
@@ -90,8 +92,11 @@ jobs:
           # Use the postgres:16 client for BOTH dumps so client/server versions
           # match and can't add spurious diff noise. --network host lets the
           # container reach the localhost shadow service.
-          dump() { docker run --rm --network host public.ecr.aws/docker/library/postgres:16 \
-            pg_dump -s --no-owner --no-privileges --no-comments "$1"; }
+          # hand_migrations_applied is the hand-lane runner's own ledger, not
+          # schema: the fresh build above applies the files with plain psql.
+          dump() { docker run --rm --network host mirror.gcr.io/library/postgres:16 \
+            pg_dump -s --no-owner --no-privileges --no-comments \
+              --exclude-table=public.hand_migrations_applied "$1"; }
           # Strip volatile/environmental lines that aren't real schema:
           # comments, SET/set_config, blank lines, and pg_dump's \restrict /
           # \unrestrict psql meta-commands (they carry a random per-run token).

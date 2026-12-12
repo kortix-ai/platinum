@@ -1,0 +1,106 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sharedfs-quota-grants",
+ "pr": 3702,
+ "commit": "af14ae9898e56b5ba754e32743a52bd503713e00",
+ "claim": "A shared volume's quota grants run one batched, conflict-free transaction at a time and give up to 1 GiB far from the quota; a busy volume's file API calls fail in 3 s.",
+ "metrics": [
+  {
+   "name": "grant p50 latency, 6 writers on one volume, Postgres group mode behind a 17 ms RTT proxy",
+   "unit": "ms",
+   "before": 491,
+   "after": 153,
+   "n": 440,
+   "where": "dev",
+   "window": "2026-11-23T03:50:00Z",
+   "source": "TestQuotaGrantBench on allen-metal against a scratch postgres:17 container, SFS_PG_CONNS=6 SFS_PG_HICONNS=2, 20 s; before = origin/main a97f14496 with the same test file"
+  },
+  {
+   "name": "store retries per grant, same bench, Postgres group mode",
+   "unit": "retries/grant",
+   "before": 1.0,
+   "after": 0,
+   "n": 440,
+   "where": "dev",
+   "window": "2026-11-23T03:50:00Z",
+   "source": "TestQuotaGrantBench grant_retries / asks: 180/180 before, 0/440 after"
+  },
+  {
+   "name": "grant p99 latency, same bench, Postgres commit mode",
+   "unit": "ms",
+   "before": 3711,
+   "after": 353,
+   "n": 715,
+   "where": "dev",
+   "window": "2026-11-23T04:00:00Z",
+   "source": "TestQuotaGrantBench with SFS_PG_STAMP=commit on a fresh database; retries per grant 2.38 before, 0.045 after"
+  },
+  {
+   "name": "bytes each grant hands out, same bench",
+   "unit": "MiB/grant",
+   "before": 16,
+   "after": 1024,
+   "n": 440,
+   "where": "dev",
+   "window": "2026-11-23T03:50:00Z",
+   "source": "TestQuotaGrantBench mib_per_ask"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/sharedfs/internal/metad/quotagrant_test.go: TestQuotaGrantsConcurrent",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -race -run TestQuotaGrantsConcurrent ./internal/metad (also with SFS_PG, group and commit modes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "24 clients filling a 256 MiB quota: 281 store retries on group mode, 816 on commit mode, and no grant above the ask"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/quotasize_test.go: TestQuotaGrantSize",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -run TestQuotaGrantSize ./internal/metad",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "grantSize does not exist on main"
+  },
+  {
+   "id": "hosts/sharedfs/internal/fileapi/busy_test.go: TestBusyVolumeFailsFast",
+   "kind": "unit",
+   "command": "cd hosts/sharedfs && go test -race -run TestBusyVolumeFailsFast ./internal/fileapi",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "a volume whose hello never answers holds the request for 30 s and answers 503 unavailable with no retry_after"
+  },
+  {
+   "id": "apps/api/src/vol/sharedfsFiles.test.ts: a busy volume answers a fast retryable 503 with retry_after",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/sharedfsFiles.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "volume_busy fell through to 503 unavailable without retry_after"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume files through the control plane's file API path and sandbox stop/start)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "af14ae9898e56b5ba754e32743a52bd503713e00",
+   "result": "pass",
+   "detail": "metad full suite -race 193 s green, fileapi full suite -race green, client2 quota tests -race green, grant bench before/after on allen-metal",
+   "source": "go test on allen-metal (linux/amd64) with a scratch postgres:17 container on a high port, removed after"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "grant latency and file API busy answers on prod volumes",
+   "why": "measured after deploy from metad pgstat retries and the file API's volume_busy count"
+  }
+ ],
+ "rollback": "Revert the PR: grants run in parallel transactions again and the file API waits up to 30 s for a session."
+}

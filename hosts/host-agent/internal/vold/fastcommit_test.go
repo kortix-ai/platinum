@@ -27,7 +27,8 @@ type fastCP struct {
 	flushed []string          // commit ids reported meta-flushed
 	blocks  map[string][]string
 	head    string
-	early   []string // blocks reported flushed before their commit was submitted
+	early   []string   // blocks reported flushed before their commit was submitted
+	ack     *AckPolicy // sent with each commit's answer
 }
 
 func newFastCP() *fastCP {
@@ -52,7 +53,7 @@ func (c *fastCP) SubmitCommit(_ context.Context, r CommitReq) (CommitResp, error
 	}
 	c.reqs = append(c.reqs, r)
 	c.head = r.CommitID
-	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID}, nil
+	return CommitResp{Outcome: "fast", HeadCommitID: r.CommitID, AckPolicy: c.ack}, nil
 }
 
 func (c *fastCP) AwaitHead(context.Context, string, string, time.Duration) (HeadResp, error) {
@@ -255,7 +256,7 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load the unflushed image through the control plane: %v", err)
 	}
-	if img.Blocks[3] != m.ls.Load().base.Blocks[3] || img.Blocks[3].IsZero() {
+	if img.At(3) != m.ls.Load().base.At(3) || img.At(3).IsZero() {
 		t.Fatal("the image rebuilt from the control plane is not the committed one")
 	}
 
@@ -292,6 +293,41 @@ func TestInlineCommitMetadataRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(m.d.metaPendingPath(req.CommitID)); !os.IsNotExist(err) {
 		t.Fatalf("pending metadata left after the flush: %v", err)
+	}
+}
+
+// A redaction gives a kept commit a new image.json (its residue zeroed) and
+// holds it in the control plane until the flush puts it in S3; until then S3
+// has the old bytes under the commit's key. A host that opens the commit by
+// its new sha takes the held copy, not the old one.
+func TestLoadImageTakesTheHeldCopyOverAStaleOne(t *testing.T) {
+	const size = 8 * BlockSize
+	m, cp, objs := newFastMount(t, size, true)
+	ctx := context.Background()
+	if err := m.writeAt(ctx, bytes.Repeat([]byte("volume bytes "), 1000), 3*BlockSize); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.commitEpoch(ctx, takeEpoch(t, m)); err != nil {
+		t.Fatal(err)
+	}
+	req := cp.reqs[0]
+	var old []byte
+	for _, o := range req.Meta {
+		if o.Kind == MetaImage {
+			old = o.Body
+		}
+	}
+	// S3 has the commit's old image.json; the control plane holds the new one.
+	objs.put(req.CommitID+"/image.json", old)
+	scrubbed := append(append([]byte(nil), old...), '\n')
+	cp.mu.Lock()
+	cp.meta[MetaImage+"/"+sum(scrubbed).String()] = scrubbed
+	cp.mu.Unlock()
+	other := newTestMount(t, size)
+	other.d.cfg.CP, other.d.cfg.Objects = cp, objs
+	ref := CommitRef{CommitID: req.CommitID, ImageSha: sum(scrubbed).String(), IndexSha: req.IndexSha, SizeBytes: req.SizeBytes}
+	if _, _, err := other.d.loadImage(ctx, "org", "vol_fast", ref); err != nil {
+		t.Fatalf("open by the new sha while S3 has the old image.json: %v", err)
 	}
 }
 
@@ -393,14 +429,14 @@ func TestStaleBaseIsRebuilt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
+	if fmt.Sprint(got.Range(0, got.NBlocks())) != fmt.Sprint(want.Range(0, want.NBlocks())) {
 		t.Fatal("the rebuilt base is not the committed image")
 	}
 	if tag, _ := os.ReadFile(filepath.Join(m.dir, "base.tag")); string(tag) != st.BaseRef.ImageSha {
 		t.Fatalf("base.tag after the rebuild: %q", tag)
 	}
 	// A current tag reads base.bin as is.
-	if got, err := m.d.loadBase(m.dir, st); err != nil || fmt.Sprint(got.Blocks) != fmt.Sprint(want.Blocks) {
+	if got, err := m.d.loadBase(m.dir, st); err != nil || fmt.Sprint(got.Range(0, got.NBlocks())) != fmt.Sprint(want.Range(0, want.NBlocks())) {
 		t.Fatalf("reload: %v", err)
 	}
 }
@@ -439,8 +475,8 @@ func TestFastAckMarkerRestart(t *testing.T) {
 	}
 	d.s3Queue = make(chan fastAckPut, 16)
 	d.requeueFastAck()
-	go d.fastAckLoop()
-	go d.flushedLoop()
+	goLoop(t, d, d.fastAckLoop)
+	goLoop(t, d, d.flushedLoop)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		cp.mu.Lock()
@@ -562,7 +598,7 @@ func TestWriteBehindFuzz(t *testing.T) {
 			}
 			// Rebuilt from the object store alone, as another host would.
 			base := m.ls.Load().base
-			for blk, sha := range base.Blocks {
+			for blk, sha := range base.Range(0, base.NBlocks()) {
 				want := model[int64(blk)*BlockSize : int64(blk+1)*BlockSize]
 				if sha.IsZero() {
 					if !isZero(want) {
@@ -613,7 +649,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 	n := 0
 	for _, blk := range e.bm.dirtyBlocks() {
 		if sha, ok := m.wbReuse(context.Background(), e, base, blk, buf); ok {
-			next.Blocks[blk] = sha
+			next.Set(blk, sha)
 			n++
 			continue
 		}
@@ -621,7 +657,7 @@ func commitOldestWB(t *testing.T, m *Mount) int {
 		if err != nil {
 			t.Fatalf("commit block %d: %v", blk, err)
 		}
-		next.Blocks[blk] = sha
+		next.Set(blk, sha)
 	}
 	m.mergeDown(e, next)
 	m.wbForget(e.id)
@@ -720,8 +756,8 @@ func TestFastAckFlushedAfterSubmit(t *testing.T) {
 	m.d.cfg.L2 = l2
 	m.d.l2 = newL2Tier(m.d.ctx, l2)
 	m.st.Policy.L2, m.st.Policy.FastAck = true, true
-	go m.d.fastAckLoop()
-	go m.d.flushedLoop()
+	goLoop(t, m.d, m.d.fastAckLoop)
+	goLoop(t, m.d, m.d.flushedLoop)
 	ctx := context.Background()
 	raw := bytes.Repeat([]byte{9}, BlockSize)
 	sha := sum(raw).String()

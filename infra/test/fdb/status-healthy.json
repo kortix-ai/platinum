@@ -1,0 +1,240 @@
+{
+ "client": {
+  "coordinators": {
+   "coordinators": [
+    {
+     "address": "10.0.0.1:4500",
+     "reachable": true
+    },
+    {
+     "address": "10.0.0.2:4500",
+     "reachable": true
+    },
+    {
+     "address": "10.0.0.3:4500",
+     "reachable": true
+    }
+   ],
+   "quorum_reachable": true
+  },
+  "database_status": {
+   "available": true,
+   "healthy": true
+  },
+  "messages": []
+ },
+ "cluster": {
+  "configuration": {
+   "redundancy_mode": "double",
+   "storage_engine": "ssd-2",
+   "coordinators_count": 3
+  },
+  "data": {
+   "state": {
+    "healthy": true,
+    "min_replicas_remaining": 2,
+    "name": "healthy"
+   }
+  },
+  "fault_tolerance": {
+   "max_zone_failures_without_losing_availability": 1,
+   "max_zone_failures_without_losing_data": 1
+  },
+  "latency_probe": {
+   "commit_seconds": 0.004,
+   "read_seconds": 0.0008,
+   "transaction_start_seconds": 0.0005
+  },
+  "qos": {
+   "worst_queue_bytes_storage_server": 12000000,
+   "worst_queue_bytes_log_server": 3000000,
+   "worst_data_lag_storage_server": {
+    "seconds": 0.4,
+    "versions": 400000
+   },
+   "worst_durability_lag_storage_server": {
+    "seconds": 5.1,
+    "versions": 5100000
+   },
+   "performance_limited_by": {
+    "name": "workload",
+    "description": "The database is not being saturated by the workload."
+   }
+  },
+  "layers": {
+   "_valid": true,
+   "backup": {
+    "instances_running": 3,
+    "paused": false,
+    "tags": {
+     "default": {
+      "current_status": "is differential",
+      "running_backup": true,
+      "running_backup_is_restorable": true,
+      "last_restorable_seconds_behind": 42.7,
+      "last_restorable_version": 1000
+     }
+    }
+   }
+  },
+  "processes": {
+   "p01": {
+    "address": "10.0.0.1:4500",
+    "class_type": "stateless",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "coordinator"
+     },
+     {
+      "role": "cluster_controller"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb1"
+   },
+   "p02": {
+    "address": "10.0.0.1:4501",
+    "class_type": "transaction",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "log"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb1"
+   },
+   "p03": {
+    "address": "10.0.0.1:4502",
+    "class_type": "storage",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "storage"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb1"
+   },
+   "p04": {
+    "address": "10.0.0.2:4500",
+    "class_type": "stateless",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "coordinator"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb2"
+   },
+   "p05": {
+    "address": "10.0.0.2:4501",
+    "class_type": "transaction",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "log"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb2"
+   },
+   "p06": {
+    "address": "10.0.0.2:4502",
+    "class_type": "storage",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "storage"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb2"
+   },
+   "p07": {
+    "address": "10.0.0.3:4500",
+    "class_type": "stateless",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "coordinator"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb3"
+   },
+   "p08": {
+    "address": "10.0.0.3:4501",
+    "class_type": "transaction",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "log"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb3"
+   },
+   "p09": {
+    "address": "10.0.0.3:4502",
+    "class_type": "storage",
+    "degraded": false,
+    "excluded": false,
+    "roles": [
+     {
+      "role": "storage"
+     }
+    ],
+    "disk": {
+     "free_bytes": 858993459200,
+     "total_bytes": 1073741824000,
+     "busy": 0.05
+    },
+    "machine_id": "fdb3"
+   }
+  },
+  "messages": []
+ }
+}

@@ -11,12 +11,15 @@ import json
 import re
 import secrets
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import nullcontext
 
-from checks_deep_account import multipart, mutating
-from core import Fail, StateProbeIncomplete, check
+import gutil
+from checks_deep_account import multipart, mutating, require_workers
+from core import Fail, Skip, StateProbeIncomplete, check
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 
@@ -103,8 +106,12 @@ class WorkerLifecycle:
         if remaining <= 0:
             raise StateProbeIncomplete("Worker cleanup deadline" if cleanup else "Worker lifecycle deadline")
         with self.ctx.cleanup_phase(timeout=remaining) if cleanup else nullcontext():
+            # Measured requests take no retries: a 429/503 there is part of the result. Cleanup only has to
+            # finish: a DELETE the org write limiter refused (429) left the Worker up, and the absence checks
+            # after it failed the run (lane 2026-11-15: "delete HTTP 429; … HTTP 200, expected 404", on PRs
+            # that touched nothing near Workers). It retries within the cleanup deadline.
             return self.ctx.req(method, path, timeout=min(self.REQUEST_S, remaining),
-                                retry_429=False, retry_503=False, **kw)
+                                retry_429=cleanup, retry_503=cleanup, **kw)
 
     def api(self, method, path, expected, *, cleanup=False, **kw):
         code, data, ms = self.request(method, path, cleanup=cleanup, **kw)
@@ -278,6 +285,9 @@ class WorkerLifecycle:
             rows = self.api("GET", "/v1/workers", 200, cleanup=True).get("workers")
             if not isinstance(rows, list) or any(w.get("name") == self.name for w in rows):
                 raise Fail("owned Worker remains enumerated")
+            # Read what the delete left with a credential minted after it: deleting a Worker is to revoke
+            # the credentials minted before it (#3660), so the old one may be refused here.
+            self.credential = self.api("POST", self.path + "/storage-credentials", 201, cleanup=True, body={"ttl_seconds": 600})
             if self.objects(cleanup=True):
                 raise Fail("owned Worker storage remains")
             if uncertain:
@@ -323,8 +333,357 @@ class WorkerLifecycle:
         self.ctx.metric("worker_lifecycle_verified", True)
 
 
-@check("workers.lifecycle_under_load", "workers", cost="heavy")
+# Serial (2026-11-16): its measured requests take no retries, so a 429 from the org write limiter is a failure,
+# and in a parallel heavy tier the other checks' writes are what trip it. An A/B ran the tier eight wide twice:
+# 11 and 14 retried 429s across the tier (four wide: 3-5) and this check failed once, "Worker POST
+# /v1/workers/<name>/versions: HTTP 429, expected 201"; it also failed twice at four wide. Alone it takes ~1 s.
+@check("workers.lifecycle_under_load", "workers", cost="heavy", serial=True)
 def lifecycle_under_load(ctx):
     """Owned A/B upload, byte-exact storage/manifest/index, activation, enumeration and proven deletion; no guest execution."""
     mutating(ctx)
+    require_workers(ctx)
     WorkerLifecycle(ctx).run()
+
+
+@check("workers.unfinished_upload_deleted", "workers")
+def unfinished_upload_deleted(ctx):
+    """An unfinished multipart upload in a Worker's folder goes with the Worker. Its parts are stored
+    and billed to Platinum but are not objects, so before 2026-11-16 DELETE /v1/workers/:name deleted
+    the folder's objects and left the upload in the bucket for good (and the meter, which lists
+    objects, never measured it). Through the API-issued storage credential: start an upload and store
+    one part (ListParts shows it), DELETE the Worker -> 200 with aborted_uploads >= 1 though the folder
+    holds no object, then ListParts of that upload is 404."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    obj = f"{cred['endpoint'].rstrip('/')}/{name}/giga/unfinished.bin"
+
+    def s3(method, query, data=None):
+        url = obj + "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + "?" + u.query, base_url=f"{u.scheme}://{u.netloc}", raw=True,
+                       headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    deleted, upload = False, None
+    try:
+        code, b, _ = s3("POST", {"uploads": ""})
+        found = re.search(r"<UploadId>([^<]+)</UploadId>", text(b))
+        if code != 200 or not found:
+            raise Fail(f"CreateMultipartUpload through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        upload = found.group(1)
+        code, b, _ = s3("PUT", {"partNumber": "1", "uploadId": upload}, data=b"g" * 4096)
+        if code != 200:
+            raise Fail(f"UploadPart: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", {"uploadId": upload})
+        if code != 200 or "<Size>4096</Size>" not in text(b):
+            raise Fail(f"ListParts before the delete: HTTP {code}, wanted the 4096-byte part: {text(b)[:200]}")
+        code, d, _ = ctx.req("DELETE", path, retry_503=False)
+        deleted = code == 200
+        if code != 200 or not isinstance(d, dict):
+            raise Fail(f"DELETE {path} of a folder holding only an unfinished upload: HTTP {code}, expected 200: {d}")
+        if not isinstance(d.get("aborted_uploads"), int) or d["aborted_uploads"] < 1:
+            raise Fail(f"DELETE {path}: aborted_uploads {d.get('aborted_uploads')!r}, expected >= 1; the upload's parts stay in the bucket")
+        # The credential that started the upload may be revoked by the delete (#3660): 403 AccessDenied
+        # then, NoSuchUpload before that change. Either way, one minted after the delete asks the store,
+        # and the upload must be gone there.
+        code, b, _ = s3("GET", {"uploadId": upload})
+        if not (code == 404 or (code == 403 and "AccessDenied" in text(b))):
+            raise Fail(f"ListParts with the credential minted before the delete: HTTP {code}, expected 404 NoSuchUpload or 403 AccessDenied: {text(b)[:200]}")
+        code, cred2, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+        if code != 201 or not isinstance(cred2, dict):
+            raise Fail(f"Worker storage credential after the delete: HTTP {code}")
+        url = obj + "?" + urllib.parse.urlencode({"uploadId": upload})
+        u = urllib.parse.urlsplit(url)
+        code, b, _ = ctx.req("GET", u.path + "?" + u.query, base_url=f"{u.scheme}://{u.netloc}", raw=True,
+                             headers=signed_headers("GET", url, cred2), retry_503=False)
+        if code != 404:
+            raise Fail(f"ListParts after the delete: HTTP {code}, expected 404 NoSuchUpload: {text(b)[:200]}")
+    finally:
+        if not deleted:
+            if upload:
+                s3("DELETE", {"uploadId": upload})  # leave no part behind on a server without the fix
+            ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.credential_dies_with_worker", "workers")
+def credential_dies_with_worker(ctx):
+    """Deleting a Worker revokes the storage credentials minted for it before the delete. They are
+    stateless and live up to 12 h, so before 2026-11-21 one minted before DELETE /v1/workers/:name
+    (a deploy secret in CI, say) kept reading and writing that name's folder and re-created what the
+    delete had erased. Through the API-issued credential: PUT an object, DELETE the Worker -> 200, then
+    the old credential's PUT and GET -> 403 AccessDenied; a credential minted after the delete lists
+    an empty folder (the refused PUT wrote nothing) and can store into the Worker of that name again."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+
+    def mint():
+        code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+        if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+            raise Fail(f"Worker storage credential: HTTP {code}")
+        return cred
+
+    def s3(cred, method, key, query=None, data=None):
+        url = f"{cred['endpoint'].rstrip('/')}/{name}" + (f"/{key}" if key else "")
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    try:
+        old = mint()
+        code, b, _ = s3(old, "PUT", "giga/before.txt", data=b"before")
+        if code != 200:
+            raise Fail(f"PUT through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        code, d, _ = ctx.req("DELETE", path, retry_503=False)
+        if code != 200 or not isinstance(d, dict) or d.get("deleted_objects", 0) < 1:
+            raise Fail(f"DELETE {path}: HTTP {code}: {d}")
+        for method, key, data in (("PUT", "giga/after.txt", b"written behind the delete"), ("GET", "giga/before.txt", None)):
+            code, b, _ = s3(old, method, key, data=data)
+            if code != 403 or "AccessDenied" not in text(b):
+                raise Fail(f"{method} {key} with the credential minted before the delete: HTTP {code}, expected 403 AccessDenied: {text(b)[:200]}")
+        new = mint()
+        code, b, _ = s3(new, "GET", "", {"list-type": "2"})
+        if code != 200 or "<Key>" in text(b):
+            raise Fail(f"LIST with a credential minted after the delete: HTTP {code}, expected an empty folder: {text(b)[:300]}")
+        code, b, _ = s3(new, "PUT", "giga/again.txt", data=b"again")
+        if code != 200:
+            raise Fail(f"PUT with a credential minted after the delete: HTTP {code}: {text(b)[:200]}")
+    finally:
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.storage_subresource_refused", "workers")
+def storage_subresource_refused(ctx):
+    """The Worker storage gateway forwards an object get/put/list/delete and a multipart upload, and no
+    other S3 sub-resource. Before 2026-11-18 it checked the method only, so a Worker storage credential
+    could `PUT <key>?acl` (make an object of Platinum's shared bucket public), `?retention` (lock it past
+    the Worker's and the org's deletion), `?tagging`, or read the bucket's `?policy` / `?acl`. Through the
+    API-issued credential: PUT an object (200), then each sub-resource request -> 403 AccessDenied, and a
+    PUT with an object-lock header -> refused before it is stored; a plain GET still answers the bytes."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    base = f"{cred['endpoint'].rstrip('/')}/{name}"
+
+    def s3(method, key, query=None, data=None, extra=None):
+        url = f"{base}/{key}" if key else base
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        headers = signed_headers(method, url, cred)
+        if extra:
+            headers.update(extra)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=headers, data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    try:
+        code, b, _ = s3("PUT", "giga/subres.txt", data=b"giga-subres")
+        if code != 200:
+            raise Fail(f"PUT through the Worker storage gateway: HTTP {code}: {text(b)[:200]}")
+        tagging = b"<Tagging><TagSet><Tag><Key>a</Key><Value>b</Value></Tag></TagSet></Tagging>"
+        for method, key, query, data in (
+            ("PUT", "giga/subres.txt", {"tagging": ""}, tagging),
+            ("PUT", "giga/subres.txt", {"acl": ""}, b"<AccessControlPolicy/>"),
+            ("PUT", "giga/subres.txt", {"retention": ""}, b"<Retention><Mode>COMPLIANCE</Mode></Retention>"),
+            ("GET", "giga/subres.txt", {"tagging": ""}, None),
+            ("GET", "", {"policy": ""}, None),
+            ("GET", "", {"acl": ""}, None),
+        ):
+            code, b, _ = s3(method, key, query, data)
+            what = f"{method} {key or '<bucket>'}?{next(iter(query))}"
+            if code != 403 or "AccessDenied" not in text(b):
+                raise Fail(f"{what} through the Worker storage gateway: HTTP {code}, expected 403 AccessDenied: {text(b)[:200]}")
+        code, b, _ = s3("PUT", "giga/locked.txt", data=b"x",
+                        extra={"x-amz-object-lock-mode": "COMPLIANCE", "x-amz-object-lock-retain-until-date": "2099-01-01T00:00:00Z"})
+        if code < 400:
+            raise Fail(f"PUT with an object-lock header: HTTP {code}, expected a refusal")
+        code, b, _ = s3("GET", "giga/subres.txt")
+        if code != 200 or text(b) != "giga-subres":
+            raise Fail(f"a plain GET after the refusals: HTTP {code}: {text(b)[:200]}")
+    finally:
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+@check("workers.storage_key_with_orgs", "workers")
+def storage_key_with_orgs(ctx):
+    """A Worker may name an object with `orgs/` inside it (`users/orgs/acme.json`). The gateway's
+    leak backstop read whole responses for `orgs/`, so before 2026-11-20 completing a multipart upload
+    of such a key answered 502 after the object was written, and a GET of a missing one answered 502
+    instead of NoSuchKey (#3630). Through the API-issued storage credential: PUT two such keys (one
+    spelled like another tenant's path), LIST shows both exactly and no platform prefix, a multipart
+    upload of one completes 200 with its own key and the object reads back, and a missing one is 404
+    NoSuchKey."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    code, cred, _ = ctx.req("POST", path + "/storage-credentials", {"ttl_seconds": 600}, retry_503=False)
+    if code != 201 or not isinstance(cred, dict) or not isinstance(cred.get("endpoint"), str):
+        raise Fail(f"Worker storage credential: HTTP {code}")
+    base = f"{cred['endpoint'].rstrip('/')}/{name}"
+
+    def s3(method, key, query=None, data=None):
+        url = f"{base}/{key}" if key else base
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        u = urllib.parse.urlsplit(url)
+        return ctx.req(method, u.path + (("?" + u.query) if u.query else ""), base_url=f"{u.scheme}://{u.netloc}",
+                       raw=True, headers=signed_headers(method, url, cred), data=data, retry_503=False)
+
+    def text(b):
+        return b.decode("utf-8", "replace") if isinstance(b, (bytes, bytearray)) else str(b)
+
+    def no_fence(what, body):
+        # The guest sees keys relative to its own folder; the platform's org/worker prefix never reaches it.
+        if f"workers/{name}/" in body:
+            raise Fail(f"{what}: the platform prefix reached the Worker: {body[:300]}")
+
+    mine = ("giga/users/orgs/acme.json", "giga/orgs/org_x/workers/y/k")
+    upload = None
+    try:
+        for key in mine:
+            code, b, _ = s3("PUT", key, data=key.encode())
+            if code != 200:
+                raise Fail(f"PUT {key}: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", "", {"list-type": "2", "prefix": "giga/"})
+        if code != 200:
+            raise Fail(f"LIST of keys with orgs/ inside them: HTTP {code}, expected 200: {text(b)[:200]}")
+        for key in mine:
+            if f"<Key>{key}</Key>" not in text(b):
+                raise Fail(f"LIST lost {key}: {text(b)[:300]}")
+        no_fence("LIST", text(b))
+        big = "giga/orgs/big.bin"
+        code, b, _ = s3("POST", big, {"uploads": ""})
+        found = re.search(r"<UploadId>([^<]+)</UploadId>", text(b))
+        if code != 200 or not found:
+            raise Fail(f"CreateMultipartUpload of {big}: HTTP {code}: {text(b)[:200]}")
+        upload = found.group(1)
+        code, b, _ = s3("PUT", big, {"partNumber": "1", "uploadId": upload}, data=b"o" * 4096)
+        if code != 200:
+            raise Fail(f"UploadPart: HTTP {code}: {text(b)[:200]}")
+        code, b, _ = s3("GET", big, {"uploadId": upload})
+        etag = re.search(r"<ETag>([^<]+)</ETag>", text(b))
+        if code != 200 or not etag:
+            raise Fail(f"ListParts: HTTP {code}: {text(b)[:200]}")
+        done = (f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag.group(1)}</ETag></Part>"
+                f"</CompleteMultipartUpload>").encode()
+        code, b, _ = s3("POST", big, {"uploadId": upload}, data=done)
+        if code != 200 or f"<Key>{big}</Key>" not in text(b):
+            raise Fail(f"CompleteMultipartUpload of {big}: HTTP {code}, expected 200 naming the key: {text(b)[:300]}")
+        upload = None
+        no_fence("CompleteMultipartUpload", text(b))
+        code, b, _ = s3("GET", big)
+        if code != 200 or len(b) != 4096:
+            raise Fail(f"GET {big} after completing: HTTP {code}, {len(b)} bytes, expected 4096")
+        code, b, _ = s3("GET", "giga/orgs/gone.json")
+        if code != 404 or "NoSuchKey" not in text(b):
+            raise Fail(f"GET of a missing key with orgs/ inside it: HTTP {code}, expected 404 NoSuchKey: {text(b)[:200]}")
+        no_fence("NoSuchKey", text(b))
+    finally:
+        if upload:
+            s3("DELETE", "giga/orgs/big.bin", {"uploadId": upload})
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)
+
+
+def _edge_get(url, timeout=20):
+    """(status, body) of an unauthenticated GET of a preview URL; a reset or timeout is (0, reason)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")[:200]
+    except Exception as e:  # noqa: BLE001
+        return 0, str(e)[:200]
+
+
+@check("workers.cell_serves_activated_version", "workers", cost="heavy", serial=True)
+def cell_serves_activated_version(ctx):
+    """A real cell serves the Worker version the API activated, and follows the next activation.
+    A cell's celld reads deploy/current.json, the manifest and the bundle, and takes its lease with
+    conditional writes, all through its host's storage gateway (cell_s3_forward.go): a cell that
+    answers with the activated bundle's text proves that path end to end, through the edge. Upload
+    and activate A, boot a cell for the Worker, expose :8080, GET -> "<name>:A"; upload and activate
+    B -> the same cell answers "<name>:B" within its pointer poll. Skipped where there is no
+    pt-celld runner (the load lane)."""
+    mutating(ctx)
+    require_workers(ctx)
+    name = owned_name(ctx.run_id)
+    path = f"/v1/workers/{name}"
+    sid = None
+
+    def deploy(variant):
+        data, man = bundle(name, variant), manifest(name, variant)
+        body, content_type = multipart([("bundle", "index.js", "application/javascript", data),
+                                        ("manifest", None, "application/json", json.dumps(man).encode())])
+        code, up, _ = ctx.req("POST", path + "/versions", data=body, headers={"Content-Type": content_type}, retry_503=False)
+        if code != 201 or not isinstance(up, dict) or not up.get("version"):
+            raise Fail(f"Worker upload {variant}: HTTP {code}: {str(up)[:200]}")
+        code, act, _ = ctx.req("POST", path + "/activate", {"version": up["version"]}, retry_503=False)
+        if code != 200:
+            raise Fail(f"Worker activate {variant}: HTTP {code}: {str(act)[:200]}")
+
+    def serves(url, want, within_s):
+        t0, last = time.time(), None
+        while time.time() - t0 < within_s:
+            last = _edge_get(url)
+            if last == (200, want):
+                return round((time.time() - t0) * 1000)
+            time.sleep(2)
+        raise Fail(f"the cell did not answer {want!r} within {within_s} s; last: HTTP {last[0]} {last[1][:120]!r}")
+
+    try:
+        deploy("A")
+        code, c, _ = ctx.req("POST", "/v1/sandboxes", {"runtime": "cell", "worker": name, "template": "pt-celld"}, retry_503=False)
+        if code == 404 and isinstance(c, dict) and c.get("code") == "template_not_found":
+            raise Skip("no pt-celld runner here")
+        if code == 503:
+            raise Skip(f"no room for a cell here: {str(c)[:160]}")
+        if code not in (200, 201) or not isinstance(c, dict) or not c.get("id"):
+            raise Fail(f"cell create: HTTP {code}: {str(c)[:200]}")
+        sid = c["id"]
+        t0, state = time.time(), None
+        while time.time() - t0 < 180:
+            code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+            state = (row or {}).get("state") if isinstance(row, dict) else None
+            if state == "running":
+                break
+            if state in ("failed-start", "error", "deleted"):
+                raise Fail(f"cell {sid} went {state}: {str((row or {}).get('error_message') or (row or {}).get('errorMessage'))[:200]}")
+            time.sleep(2)
+        if state != "running":
+            raise Fail(f"cell {sid} not running after 180 s (state {state})")
+        ctx.time("cell_create_to_running", (time.time() - t0) * 1000)
+        code, ex, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/expose", {"port": 8080})
+        if code != 200 or not isinstance(ex, dict) or not ex.get("url"):
+            raise Fail(f"expose 8080 on the cell: HTTP {code}: {str(ex)[:200]}")
+        url = ex["url"]
+        if not gutil.resolvable(url):
+            raise Skip(f"preview host of {url.split('/')[2][:60]} does not resolve from this runner")
+        ctx.time("cell_first_answer", serves(url, f"{name}:A", 120))
+        deploy("B")
+        ctx.time("cell_adopts_activation", serves(url, f"{name}:B", 120))
+    finally:
+        if sid:
+            ctx.req("DELETE", f"/v1/sandboxes/{sid}", retry_429=True, retry_503=True)
+        ctx.req("DELETE", path, retry_429=True, retry_503=True)

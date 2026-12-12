@@ -47,7 +47,7 @@ export const BUILD_PRODUCING_OPS = [
   'template.patch',
 ] as const;
 
-export type BuildProducingOp = (typeof BUILD_PRODUCING_OPS)[number];
+type BuildProducingOp = (typeof BUILD_PRODUCING_OPS)[number];
 
 // The cancellation op. Named so callers can reference it explicitly and so the
 // invariant below (cancel is NOT a producing op) is enforced in code, not prose.

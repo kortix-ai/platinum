@@ -77,8 +77,11 @@ function eligibilitySql(): string {
   // a copy here would let the shipped list grow past what this file tests.
   const marks = src.slice(src.indexOf('const RECOVERABLE_MARKS_SQL'));
   const marksSql = marks.slice(marks.indexOf('sql`') + 4, marks.indexOf('`;'));
+  const exclusive = src.slice(src.indexOf('const LIVE_EXCLUSIVE_MOUNT_SQL'));
+  const exclusiveSql = exclusive.slice(exclusive.indexOf('sql`') + 4, exclusive.indexOf('`;'));
   return q
     .replace(/\$\{RECOVERABLE_MARKS_SQL\}/g, marksSql)
+    .replace(/\$\{LIVE_EXCLUSIVE_MOUNT_SQL\}/g, exclusiveSql)
     .replace(/\$\{sandboxes\}/g, 'sandboxes')
     .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
     .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');
@@ -165,6 +168,21 @@ describe('what must never be auto-restored', () => {
   dbTest('a running sandbox is untouched', async () => {
     const id = await reaped({ state: 'running' });
     expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a sandbox that mounts a volume exclusively: its backup holds the volume as it was then', async () => {
+    const id = await reaped();
+    const vol = `vol_excl_${id.slice(-12)}`;
+    await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, vol_format, commit_seq)
+              VALUES (${vol}, ${orgId}, ${vol}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, 1, 0)`;
+    await pg!`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state, exclusive)
+              VALUES (${`vm_${id.slice(-20)}`}, ${vol}, ${orgId}, ${id}, ${hostId}, '/workspace', 1, 'lost', true)`;
+    try {
+      expect(await eligible()).not.toContain(id);
+    } finally {
+      await pg!`DELETE FROM volume_mounts WHERE volume_id = ${vol}`;
+      await pg!`DELETE FROM volumes WHERE id = ${vol}`;
+    }
   });
 });
 

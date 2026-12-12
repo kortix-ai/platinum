@@ -265,7 +265,7 @@ async function cmdOrder(args: string[], f: Flags) {
   console.log(`body        ${JSON.stringify(res.request.body)}`);
   console.log(`mode        ${mode}${mode === 'test' && plan.url.includes('robot-ws') ? ' (Robot test=true: Hetzner does not process it)' : ''}`);
   console.log(`result      ${res.sent ? `sent, HTTP ${res.status}: ${JSON.stringify(res.response).slice(0, 600)}` : `not sent: ${res.reason}`}`);
-  if (res.createdDespiteError?.length) console.log(`WARNING     ${res.createdDespiteError.length} order(s) exist in 'delivering' despite the error: ${res.createdDespiteError.join(' ')}\n            Scaleway may deliver and bill them. Open a Scaleway support ticket to cancel; do not re-send.`);
+  if (res.createdDespiteError?.length) console.log(`WARNING     ${res.createdDespiteError.length} Scaleway server(s) of this name exist (an earlier order, or one created despite the error): ${res.createdDespiteError.join(' ')}\n            Scaleway may deliver and bill them. Open a Scaleway support ticket to cancel; do not re-send.`);
   console.log(`\napproval hash ${hash}`);
   console.log(`A real order needs Marko's explicit OK for this server, this price and this location, then:\n  bun infra/compute-market/cm.ts order ${source} ${id} ${(f['ssh-key'] ?? []).map((k: string) => `--ssh-key ${k} `).join('')}--real --approve ${hash}`);
 }

@@ -246,12 +246,11 @@ func TestResumeIndependentVolumesGoTogetherBesideRoot(t *testing.T) {
 // resumeFakeVold serves open and close on a unix socket: mount ids in cold answer
 // not_restorable, in fail answer an error, and every open and close is recorded.
 type resumeFakeVold struct {
-	mu      sync.Mutex
-	opens   []string
-	closes  []string
-	cold    map[string]bool
-	fail    map[string]bool
-	opening atomic.Int32
+	mu     sync.Mutex
+	opens  []string
+	closes []string
+	cold   map[string]bool
+	fail   map[string]bool
 }
 
 func startResumeFakeVold(t *testing.T, node string, fv *resumeFakeVold) {
@@ -351,9 +350,9 @@ func TestPrepareForRestoreColdDecisionClosesWhatOpened(t *testing.T) {
 			fv := &resumeFakeVold{cold: map[string]bool{tc.cold: true}}
 			startResumeFakeVold(t, node, fv)
 			snap := writeVolMetas(t, restoreMetas("m1", "m2", "m3"))
-			cold, err := volPrepareForRestore(context.Background(), "sbx_prep", snap)
-			if err != nil || !cold {
-				t.Fatalf("cold=%v err=%v, want a cold boot", cold, err)
+			cold, why := volPrepareForRestore(context.Background(), "sbx_prep", snap)
+			if !cold || why == "" {
+				t.Fatalf("cold=%v why=%q, want a cold boot with a reason", cold, why)
 			}
 			fv.mu.Lock()
 			defer fv.mu.Unlock()
@@ -367,15 +366,19 @@ func TestPrepareForRestoreColdDecisionClosesWhatOpened(t *testing.T) {
 	}
 }
 
-// A hard error on one mount is returned, and the others that reopened go back.
+// A hard error on one mount sends the start to a cold boot naming it, and the
+// others that reopened go back.
 func TestPrepareForRestoreErrorClosesWhatOpened(t *testing.T) {
+	prev := volReopenRetryDelay
+	volReopenRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { volReopenRetryDelay = prev })
 	node := anyBlockNode(t)
 	fv := &resumeFakeVold{fail: map[string]bool{"m2": true}}
 	startResumeFakeVold(t, node, fv)
 	snap := writeVolMetas(t, restoreMetas("m1", "m2", "m3"))
-	cold, err := volPrepareForRestore(context.Background(), "sbx_prep", snap)
-	if cold || err == nil || !strings.Contains(err.Error(), "m2") {
-		t.Fatalf("cold=%v err=%v, want the error of m2", cold, err)
+	cold, why := volPrepareForRestore(context.Background(), "sbx_prep", snap)
+	if !cold || !strings.Contains(why, "m2") {
+		t.Fatalf("cold=%v why=%q, want a cold boot naming m2", cold, why)
 	}
 	fv.mu.Lock()
 	defer fv.mu.Unlock()

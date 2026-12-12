@@ -2,11 +2,13 @@ package vold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // errOutside is a read or write past the image. The block device never sends
@@ -25,6 +27,19 @@ const MaxReplayBytes = 2 << 30
 // ErrReplayTooLarge fails a replay that rewrites more than MaxReplayBytes.
 var ErrReplayTooLarge = &CodedError{Code: "commit_failed", Msg: "the journal replay rewrites more than the host allows"}
 
+// JournalUnreplayableCode classifies a commit whose crash-consistent image
+// cannot be made clean: its journal replay failed for good.
+const JournalUnreplayableCode = "journal_unreplayable"
+
+// ErrJournalUnreplayable is what a JournalReplayer wraps a failure in that
+// is the helper's own statement that the image cannot be replayed, or a
+// replay larger than MaxReplayBytes (ReplayVerdict). Anything else is
+// retried as before.
+var ErrJournalUnreplayable = coded(JournalUnreplayableCode, "the journal of a crash-consistent save cannot be replayed")
+
+// unreplayable reports a commit that failed on such a replay.
+func unreplayable(err error) bool { return errors.Is(err, ErrJournalUnreplayable) }
+
 // Scratch collects a helper's writes (journal replay) at 4 KiB granularity
 // over an image. The units live in a sparse file next to the epoch, not on
 // the heap: a guest picks its journal size, and a replay of a large one must
@@ -37,6 +52,36 @@ type Scratch struct {
 	path  string
 	units map[int64]struct{}
 	max   int64
+	stats ReplayStats
+}
+
+// ReplayStats is what the journal replay into a scratch cost, for the
+// commit's log line: where a slow crash-consistent save spent its replay.
+type ReplayStats struct {
+	// Reads, ReadBytes and ReadTime: the image reads the host answered for
+	// the helper, and its time answering them. Writes: the image writes the
+	// helper sent (each block home once, plus the journal's superblocks).
+	Reads, ReadBytes int64
+	ReadTime         time.Duration
+	Writes           int64
+}
+
+// AddReplayStats adds what one helper run of the replay into s cost (a
+// replay from a mark the helper refuses runs it twice).
+func (s *Scratch) AddReplayStats(st ReplayStats) {
+	s.mu.Lock()
+	s.stats.Reads += st.Reads
+	s.stats.ReadBytes += st.ReadBytes
+	s.stats.ReadTime += st.ReadTime
+	s.stats.Writes += st.Writes
+	s.mu.Unlock()
+}
+
+// ReplayStats is what AddReplayStats recorded.
+func (s *Scratch) ReplayStats() ReplayStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stats
 }
 
 // NewScratch returns an empty scratch overlay over img, backed by a sparse
@@ -99,7 +144,13 @@ func (s *Scratch) readUnit(u, in int64, p []byte) error {
 	return err
 }
 
-// ReadAt reads through the scratch overlay.
+// ReadAt reads through the scratch overlay. Each read answered is progress
+// of the commit under ctx (progressed): a journal replay reads the image
+// from the host's disk and asks the store nothing, so without it the
+// commit's stall deadline could not tell a long replay that is walking its
+// log from one that is stuck, and cut both (prod 2026-12-11, node-5: four
+// crash-consistent saves cut at "no progress in replay for 10m0s", each
+// retry starting the replay over and cut the same way).
 func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 	if !inImage(off, int64(len(p)), s.img.Size()) {
 		return errOutside
@@ -107,6 +158,7 @@ func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 	if err := s.img.ReadAt(ctx, p, off); err != nil {
 		return err
 	}
+	defer progressed(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.units) == 0 {
@@ -126,7 +178,7 @@ func (s *Scratch) ReadAt(ctx context.Context, p []byte, off int64) error {
 }
 
 // WriteAt writes into the scratch overlay, completing partial units from the
-// image below.
+// image below. A write that lands is progress, as a read is (ReadAt).
 func (s *Scratch) WriteAt(ctx context.Context, p []byte, off int64) error {
 	if !inImage(off, int64(len(p)), s.img.Size()) {
 		return errOutside
@@ -159,7 +211,24 @@ func (s *Scratch) WriteAt(ctx context.Context, p []byte, off int64) error {
 		s.mu.Unlock()
 		p, off = p[n:], off+n
 	}
+	progressed(ctx)
 	return nil
+}
+
+// drop forgets unit u: reads see the image below again. A replay unit that
+// holds what the image already has changes nothing, and is dropped so the
+// commit neither composes nor shields it.
+func (s *Scratch) drop(u int64) {
+	s.mu.Lock()
+	delete(s.units, u)
+	s.mu.Unlock()
+}
+
+// Reset forgets every unit: the scratch is empty again over its image.
+func (s *Scratch) Reset() {
+	s.mu.Lock()
+	s.units = map[int64]struct{}{}
+	s.mu.Unlock()
 }
 
 // Close releases the file; Remove deletes it too.

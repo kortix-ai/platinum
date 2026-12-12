@@ -1,0 +1,10 @@
+[Unit]
+Description=Platinum Docker Hub mirror disk cap, daily
+
+[Timer]
+OnCalendar=*-*-* 05:30:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

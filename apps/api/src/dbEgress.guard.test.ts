@@ -34,22 +34,19 @@ const BUDGET: Record<Kind, Record<string, number>> = {
   templatesFullRow: {
     'api/admin.ts': 2,
     'api/hosts.ts': 1,
-    'api/sandboxes.ts': 9,
+    'api/sandboxes.ts': 5,
     'api/templates.ts': 14,
     'reconciler.ts': 6,
     'seedBaker.ts': 4,
-    'vol/rootVolume.ts': 1,
   },
   sandboxesFullRow: {
     'api/cluster.ts': 1,
     'api/hosts.ts': 1,
     'api/sandboxAgent.ts': 1,
-    'api/sandboxes.ts': 15,
+    'api/sandboxes.ts': 12,
     'api/volumes.ts': 3,
     'migration.ts': 3,
     'server.ts': 1,
-    'vol/nodeReplicas.ts': 1,
-    'vol/nodeShareMove.ts': 1,
     'vol/optionalMounts.ts': 1,
   },
   hostsMetadataWhole: {
@@ -57,7 +54,7 @@ const BUDGET: Record<Kind, Record<string, number>> = {
     'api/sandboxes.ts': 2,
     'liveResize.ts': 1,
     'templatePrewarm.ts': 2,
-    'vol/nodeShareMove.ts': 1,
+    'vol/startPins.ts': 1,
   },
 };
 
@@ -110,16 +107,33 @@ test('no file reads more heavy whole rows than its frozen budget, and every budg
   expect(problems).toEqual([]);
 });
 
-test('the root-seed reaper and the host heartbeat never read a whole template or host metadata', () => {
+test('the root-seed reaper, the dense-recipe gate and the host heartbeat never read a whole template or host metadata', () => {
   const rootVolume = code(readFileSync(join(SRC_ROOT, 'vol/rootVolume.ts'), 'utf8'));
   const reaper = rootVolume.slice(rootVolume.indexOf('export async function reapRootSeeds'));
   const reaperBody = reaper.slice(0, reaper.indexOf('\n}\n'));
   expect(reaperBody).not.toMatch(PATTERNS.templatesFullRow);
   expect(reaperBody).toContain('SEED_TEMPLATE_COLUMNS');
 
+  const dense = code(readFileSync(join(SRC_ROOT, 'vol/denseRecipes.ts'), 'utf8'));
+  expect(dense).not.toMatch(/h\.metadata\s+FROM\s+hosts/);
+  expect(dense).toContain("h.metadata->'volRecipeSpansV'");
+
   const hosts = code(readFileSync(join(SRC_ROOT, 'api/hosts.ts'), 'utf8'));
   const beat = hosts.slice(hosts.indexOf("/:id/heartbeat'"));
   const beatBody = beat.slice(0, beat.indexOf("\n  .post('"));
   expect(beatBody.length).toBeGreaterThan(1000);
   expect(beatBody).not.toMatch(/\b\w+:\s*hosts\.metadata\s*[,}]/);
+});
+
+// loadSbx(c) reads the FULL sandbox row, env_vars included: ~175 KB for a
+// Kortix sandbox (prod 2026-11-05), billed PlanetScale egress on every call.
+// A handler that only needs state or host fields uses loadSbxLite(c) or the
+// narrow by-id reads. Frozen like the budgets above: lower it when you remove
+// one, never raise it without a reason in the PR.
+// DELETE's handler admission now projects only its response/billing fields;
+// it no longer fetches the full sandbox (and its env_vars) through loadSbx.
+const LOADSBX_FULL_BUDGET = 17;
+test('api/sandboxes.ts loads the full row (env_vars included) no more often than its frozen budget', () => {
+  const n = (code(readFileSync(join(SRC_ROOT, 'api/sandboxes.ts'), 'utf8')).match(/await loadSbx\(c\)/g) ?? []).length;
+  expect(n).toBe(LOADSBX_FULL_BUDGET);
 });

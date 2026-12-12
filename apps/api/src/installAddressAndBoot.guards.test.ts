@@ -88,9 +88,12 @@ test('an operator-exported PT_INTERNAL_IP lands in host.env, so registration mat
   expect(run({ PT_HOST_IP: '' })).toBe('');
 });
 
-test('without a bundled vmlinux the installer stages the GRUB-pinned kernel, not uname -r', () => {
-  const start = INSTALL.indexOf('  PINNED_KVER=');
-  const end = INSTALL.indexOf('\nfi\n', INSTALL.indexOf('  if [ -n "\\$PINNED_KVER" ]')) + '\n  fi'.length;
+// Only the first host of a control plane without dist/vmlinux stages its own kernel
+// (no fleet kernel exists yet); every later one stages the fleet's or stops
+// (installGuestKernel.guards.test.ts).
+test('the first host without a bundled vmlinux stages the GRUB-pinned kernel, not uname -r', () => {
+  const start = INSTALL.indexOf('    PINNED_KVER=');
+  const end = INSTALL.indexOf('\n    fi\n', INSTALL.indexOf('    if [ -n "\\$PINNED_KVER" ]')) + '\n    fi'.length;
   expect(start).toBeGreaterThan(-1);
   // Render the block as bash sees it, against a temp root with a stub get-vmlinux.sh.
   const block = INSTALL.slice(start, end).replace(/\\\$/g, '$').replace(/\\\\/g, '\\');
@@ -98,13 +101,13 @@ test('without a bundled vmlinux the installer stages the GRUB-pinned kernel, not
     const dir = mkdtempSync(join(tmpdir(), 'guestk-'));
     mkdirSync(join(dir, 'infra', 'scripts'), { recursive: true });
     mkdirSync(join(dir, 'boot'));
-    writeFileSync(join(dir, 'infra', 'scripts', 'get-vmlinux.sh'), 'printf "%s" "${PT_GUEST_KVER:-uname}"\n');
+    writeFileSync(join(dir, 'infra', 'scripts', 'get-vmlinux.sh'), 'printf "GV=%s\\n" "${PT_GUEST_KVER:-uname}"\n');
     writeFileSync(join(dir, 'grub'), grubDefault === null ? '' : `GRUB_DEFAULT="${grubDefault}"\n`);
     if (bootKver) writeFileSync(join(dir, 'boot', `vmlinuz-${bootKver}`), '');
     const script = block.replaceAll('/etc/default/grub', join(dir, 'grub')).replaceAll('"/boot/', `"${dir}/boot/`);
     const out = Bun.spawnSync(['bash', '-c', script], { cwd: dir }).stdout.toString();
     rmSync(dir, { recursive: true, force: true });
-    return out;
+    return out.match(/^GV=(.*)$/m)?.[1] ?? out;
   };
   const pinned = 'Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-88-generic';
   expect(run(pinned, '6.8.0-88-generic')).toBe('6.8.0-88-generic');
@@ -391,5 +394,68 @@ test('no host script persists `flush ruleset` or a dump of the live ruleset', ()
       expect(src, f).not.toMatch(/nft list ruleset[^\n]*>|printf[^\n]*flush ruleset/);
       expect(src, f).not.toMatch(/^\s*flush ruleset/m);
     }
+  }
+});
+
+// A host on the machine that also runs the Compose control plane: Caddy holds :80,
+// so the edge listens on PT_EDGE_PORT. That port is the control plane's alone, like
+// :18048, and the base ruleset accepts 8080 from anyone, so its jump goes FIRST in the
+// chain, live and at boot. Loopback is exempt (the installer probes the edge there).
+// :80, unset or explicit, is left exactly as before.
+test('setup-vsock-rpc.sh firewalls a non-80 edge port to the control plane and leaves :80 alone', () => {
+  const T = mkdtempSync(join(tmpdir(), 'vsock-edge-'));
+  try {
+    const bin = join(T, 'bin'); mkdirSync(bin);
+    const stub = (name: string, body: string) => { writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`); chmodSync(join(bin, name), 0o755); };
+    const calls = join(T, 'nft.calls');
+    stub('id', 'echo 0');
+    stub('curl', 'exit 7');
+    stub('nft', [`echo "$*" >> '${calls}'`,
+      'case "$*" in *"list chain inet platinum_filter input"*) echo "tcp dport {22, 80, 443, 3000, 8080} accept # handle 7"; echo "ct state new drop # handle 9" ;; esac',
+      'exit 0'].join('\n'));
+    const conf = join(T, 'nftables.conf');
+    const base = readFileSync(join(REPO, 'infra', 'scripts', 'nftables-base.nft'), 'utf8');
+    const run = (env: Record<string, string>) => {
+      writeFileSync(calls, '');
+      writeFileSync(conf, base);
+      const r = Bun.spawnSync(['bash', join(REPO, 'infra', 'scripts', 'setup-vsock-rpc.sh')], {
+        env: { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, PT_VSOCK_RPC_TOKEN: 't', PT_CP_IP: '172.31.250.10',
+          PT_VSOCK_TLS_DIR: join(T, 'tls'), PT_NFTABLES_CONF: conf, PUBLIC_IP: '203.0.113.5', ...env },
+      });
+      return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString(),
+        live: readFileSync(calls, 'utf8'), file: readFileSync(conf, 'utf8') };
+    };
+
+    const edge = run({ PT_EDGE_PORT: '8080' });
+    expect(edge.code, edge.out).toBe(0);
+    // Live: inserted at the top of the chain (no handle), above the base accept of 8080.
+    expect(edge.live).toContain('insert rule inet platinum_filter input iifname != "lo" tcp dport 8080 jump vsock_rpc\n');
+    expect(edge.live).toContain('insert rule inet platinum_filter input handle 9 tcp dport 18048 jump vsock_rpc');
+    expect(edge.live).toContain('ip saddr 172.31.250.10 accept');
+    // At boot: the block's input chain jumps for 8080 before the base ruleset's accept.
+    const jump = edge.file.indexOf('iifname != "lo" tcp dport 8080 jump vsock_rpc comment "pt-vsock-rpc-edge"');
+    expect(jump).toBeGreaterThan(-1);
+    expect(jump).toBeLessThan(edge.file.indexOf('tcp dport {22, 80, 443, 3000, 8080} accept'));
+    expect(edge.file).toContain('ip saddr 172.31.250.10 accept');
+    expect(edge.out).toContain('firewalled :18048 and :8080 to 172.31.250.10');
+
+    // :80, unset or explicit: no edge rule, and the same commands and file either way.
+    const unset = run({});
+    const eighty = run({ PT_EDGE_PORT: '80' });
+    for (const r of [unset, eighty]) {
+      expect(r.code, r.out).toBe(0);
+      expect(r.live).not.toContain('iifname');
+      expect(r.file).not.toContain('pt-vsock-rpc-edge');
+      expect(r.out).toContain('firewalled :18048 to 172.31.250.10 +');
+    }
+    expect(eighty.live).toBe(unset.live);
+    expect(eighty.file).toBe(unset.file);
+
+    // A port that is not one fails before any rule is written.
+    const bad = run({ PT_EDGE_PORT: '80; reboot' });
+    expect(bad.code).not.toBe(0);
+    expect(bad.live).toBe('');
+  } finally {
+    rmSync(T, { recursive: true, force: true });
   }
 });

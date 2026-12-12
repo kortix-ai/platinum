@@ -53,8 +53,9 @@ type FlushReplay struct {
 // replayWalkMax bounds how many generations a replay looks back.
 const replayWalkMax = 32
 
-// sealedChain is one generation a replay sealed, and the link pruning keeps
-// (its seal when the replay took the chain over; 0 for an empty one).
+// sealedChain is one generation a replay sealed, and the link pruning keeps:
+// its seal, whether the chain was taken over or empty (0 only in records an
+// older daemon wrote, which are never pruned).
 type sealedChain struct {
 	Gen  int   `json:"gen"`
 	Keep int64 `json:"keep,omitempty"`
@@ -74,15 +75,17 @@ func replaySource(ctx context.Context, cs volimg.FlushChainStore, org, volumeID 
 		floor = r.Generation - replayWalkMax + 1
 	}
 	for g := r.Generation; g >= floor && g >= 1; g-- {
-		last, err := SealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
+		last, seal, err := sealFlushChain(ctx, cs, org, volumeID, r.MountID, g, by)
 		if err != nil {
 			return 0, false, sealed, fmt.Errorf("seal %s g%d: %w", r.MountID, g, err)
 		}
+		// Every prune keeps the seal, an empty chain's too: the generation
+		// may be open on a lost host that never flushed, and without its
+		// seal that host's first flush would be acknowledged.
 		if last != nil {
-			// The seal sits right above the last flush.
-			return g, true, append(sealed, sealedChain{Gen: g, Keep: last.Seq + 1}), nil
+			return g, true, append(sealed, sealedChain{Gen: g, Keep: seal}), nil
 		}
-		sealed = append(sealed, sealedChain{Gen: g})
+		sealed = append(sealed, sealedChain{Gen: g, Keep: seal})
 	}
 	return 0, false, sealed, nil
 }
@@ -121,6 +124,12 @@ func (m *Mount) pruneSealedChains() {
 		defer cancel()
 		done := map[int]bool{}
 		for _, c := range todo {
+			if c.Keep <= 0 {
+				// Recorded without its seal's seq (an older daemon): a prune
+				// with nothing to keep would delete the seal. Leave the chain.
+				done[c.Gen] = true
+				continue
+			}
 			if err := cs.PruneFlushChain(ctx, org, vol, mnt, c.Gen, c.Keep); err != nil {
 				log.Printf("[vold] %s: prune the flush chain of g%d: %v", m.key(), c.Gen, err)
 				continue
@@ -128,6 +137,12 @@ func (m *Mount) pruneSealedChains() {
 			done[c.Gen] = true
 		}
 		m.stMu.Lock()
+		defer m.stMu.Unlock()
+		if m.gone.Load() {
+			// Retired meanwhile: its directory was moved away, and a later
+			// mount of the generation may already hold the path.
+			return
+		}
 		kept := m.st.SealedChains[:0]
 		for _, c := range m.st.SealedChains {
 			if !done[c.Gen] {
@@ -139,7 +154,6 @@ func (m *Mount) pruneSealedChains() {
 		}
 		m.st.SealedChains = kept
 		_ = m.saveStateLocked()
-		m.stMu.Unlock()
 	}()
 }
 
@@ -195,7 +209,8 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 	org := m.org()
 	get := func(sha string) ([]byte, error) {
 		if m.d.l2.c != nil {
-			if b, err := m.d.l2.get(ctx, org, sha); err == nil {
+			// getObject: a manifest is smaller than a block.
+			if b, err := m.d.l2.getObject(ctx, org, sha); err == nil {
 				return b, nil
 			}
 		}
@@ -211,7 +226,17 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return res, nil
 	}
 	res.Generation = gen
-	mfs, err := ReplayFlushChain(ctx, cs, get, org, m.st.VolumeID, r.MountID, gen, by)
+	// The head's commit marker first: the manifests of the epochs it holds
+	// are not read (the L2 may no longer have them).
+	headEpoch, headFound, err := commitEpochOf(ctx, cs, org, m.st.VolumeID, r.MountID, gen, m.st.BaseCommitID)
+	if err != nil {
+		return res, fmt.Errorf("replay: the head's commit marker: %w", err)
+	}
+	after := 0
+	if headFound {
+		after = headEpoch
+	}
+	mfs, err := replayFlushChain(ctx, cs, get, org, m.st.VolumeID, r.MountID, gen, by, after)
 	if err != nil {
 		return res, fmt.Errorf("replay %s g%d: %w", r.MountID, gen, err)
 	}
@@ -222,10 +247,8 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 	ls := m.ls.Load()
 	base := ls.base
 	be, ok := replayBaseEpoch(mfs, m.st.BaseCommitID)
-	if e, found, err := commitEpochOf(ctx, cs, org, m.st.VolumeID, r.MountID, gen, m.st.BaseCommitID); err != nil {
-		return res, fmt.Errorf("replay: the head's commit marker: %w", err)
-	} else if found {
-		be, ok = e, true
+	if headFound {
+		be, ok = headEpoch, true
 	}
 	if !ok {
 		res.Skipped = fmt.Sprintf("head %s is not a commit of generation %d", m.st.BaseCommitID, gen)
@@ -245,12 +268,11 @@ func (m *Mount) replayLostGeneration(ctx context.Context, r *FlushReplay) (Repla
 		return res, err
 	}
 	zero := make([]byte, BlockSize)
-	for blk := range next.Blocks {
-		if blk < len(base.Blocks) && next.Blocks[blk] == base.Blocks[blk] {
-			continue
-		}
+	var changed []int64
+	next.EachChanged(base, func(blk int64, _, _ Sha) { changed = append(changed, blk) })
+	for _, blk := range changed {
 		data := zero
-		if s := next.Blocks[blk]; !s.IsZero() {
+		if s := next.At(blk); !s.IsZero() {
 			b, err := get(s.String())
 			if err != nil {
 				return res, fmt.Errorf("replay block %d (%s): %w", blk, s.String()[:12], err)

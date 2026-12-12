@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createHash, createHmac } from 'node:crypto';
-import { presignObjectUrl, type S3Cfg } from './s3';
+import { clientS3Cfg, presignObjectUrl, type S3Cfg } from './s3';
 
 // What S3 does with a presigned URL, written from the SigV4 spec and nothing
 // else: decode the query, re-encode every name and value per RFC 3986, sort,
@@ -63,5 +63,41 @@ describe('presignObjectUrl signs what S3 will verify', () => {
     expect(verifyPresigned(url.replace('X-Amz-Expires=3600', 'X-Amz-Expires=86400'), 'PUT', cfg('').secret)).toBe(false);
     expect(verifyPresigned(url.replace('build-contexts/x', 'build-contexts/y'), 'PUT', cfg('').secret)).toBe(false);
     expect(verifyPresigned(url, 'PUT', 'another-secret')).toBe(false);
+  });
+});
+
+describe('clientS3Cfg: presigned URLs for API clients use the public endpoint', () => {
+  const priv: S3Cfg = { ...cfg('SCWEXAMPLEKEY0000000'), endpoint: 'http://10.0.0.2:9000' };
+  const withEnv = async (v: string | undefined, fn: () => Promise<void>) => {
+    const prev = process.env.PT_S3_PUBLIC_ENDPOINT;
+    if (v === undefined) delete process.env.PT_S3_PUBLIC_ENDPOINT; else process.env.PT_S3_PUBLIC_ENDPOINT = v;
+    try { await fn(); } finally {
+      if (prev === undefined) delete process.env.PT_S3_PUBLIC_ENDPOINT; else process.env.PT_S3_PUBLIC_ENDPOINT = prev;
+    }
+  };
+  const put = (c: S3Cfg) => presignObjectUrl(c, 'build-contexts/x.tar.gz', { method: 'PUT', expiresIn: 3600 });
+
+  it('unset or blank: the configured endpoint, same object', async () => {
+    for (const v of [undefined, '', '  ']) await withEnv(v, async () => {
+      expect(clientS3Cfg(priv)).toBe(priv);
+      const url = await put(clientS3Cfg(priv));
+      expect(new URL(url).origin).toBe('http://10.0.0.2:9000');
+      expect(verifyPresigned(url, 'PUT', priv.secret)).toBe(true);
+    });
+  });
+
+  it('bare host[:port] means https; an explicit scheme is kept; signed for that host', async () => {
+    await withEnv('s3.example.com/', async () => {
+      const url = await put(clientS3Cfg(priv));
+      const u = new URL(url);
+      expect(u.origin + u.pathname).toBe('https://s3.example.com/platinum-bench-cas/build-contexts/x.tar.gz');
+      expect(verifyPresigned(url, 'PUT', priv.secret)).toBe(true);
+      expect(priv.endpoint).toBe('http://10.0.0.2:9000'); // the server's own config is untouched
+    });
+    await withEnv('http://203.0.113.5:9000', async () => {
+      const url = await put(clientS3Cfg(priv));
+      expect(new URL(url).origin).toBe('http://203.0.113.5:9000');
+      expect(verifyPresigned(url, 'PUT', priv.secret)).toBe(true);
+    });
   });
 });

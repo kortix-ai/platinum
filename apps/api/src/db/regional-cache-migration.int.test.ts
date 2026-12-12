@@ -16,6 +16,10 @@ import { DB_READY } from '../test/integration';
 const migrationsFolder = join(dirname(fileURLToPath(import.meta.url)), '../../drizzle/migrations');
 const migrations = readMigrationFiles({ migrationsFolder });
 const finalMigration = migrations.at(-1)!;
+// 0177_retire_juicefs_triggers: the first migration without the JuiceFS fences.
+const RETIRED_JUICEFS_FENCES = migrations.findIndex((m) =>
+  m.sql.some((st) => st.includes('DROP FUNCTION IF EXISTS juicefs_operation_identity_binding_immutable()')));
+if (RETIRED_JUICEFS_FENCES < 0) throw new Error('0177_retire_juicefs_triggers not found');
 // The "adopts the old draft schema" scenario below tests a property specific
 // to 0049 itself (it was written to be safely re-appliable against a DB that
 // already has its objects from an out-of-band draft apply) — NOT a property
@@ -452,19 +456,21 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeGatewayLedgerTables: 5,
       sharedVolumeGatewayReservationColumns: 5,
       sharedVolumeLegacyOneLiveRwIndex: true,
-      sharedVolumeGatewayDeleteFence: true,
+      // 0177 retired the legacy JuiceFS / shared-volume triggers (no writer
+      // since #1268); the tables, their columns and CHECKs remain.
+      sharedVolumeGatewayDeleteFence: false,
       sharedVolumeGatewayRateAction: true,
       sharedVolumeGatewayHashKeyVersion: true,
       juicefsGitProjects: true,
       juicefsGitProjectDeleteKind: true,
-      juicefsIdentityBindingFences: 7,
+      juicefsIdentityBindingFences: 0,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
-      juicefsRecoveryHandoffImmutable: true,
+      juicefsRecoveryHandoffImmutable: false,
       juicefsTransportClosureSupersedeState: true,
       juicefsRecoveryAuthorityTables: 7,
       juicefsRecoveryEvidenceTables: 2,
-      juicefsRecoveryEvidenceDeferredFences: 2,
+      juicefsRecoveryEvidenceDeferredFences: 0,
       requestWatermarks: true,
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
@@ -560,8 +566,10 @@ test.skipIf(!DB_READY)('canonical JuiceFS migration keeps fork edges per-operati
   try {
     await admin.unsafe(`create database "${name}"`);
     const scratchUrl = databaseUrl(name);
-    await runMigrator(scratchUrl);
+    // The fences under test here were retired by 0177 (no writer since #1268),
+    // so this proves them as they shipped: every migration before that one.
     const scratch = postgres(scratchUrl, { max: 1, prepare: false, onnotice: () => {} });
+    await applyPrefix(scratch, RETIRED_JUICEFS_FENCES);
     try {
       const org = 'org_juicefs_identity';
       const source = 'vol_juicefs_identity_source';

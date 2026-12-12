@@ -53,6 +53,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -316,6 +317,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 				ProducerEncodedChunkCache: regionalProducerCache(),
 				Class:                     chunkclass.SnapMem,
 				DropReadCache:             dropClone,
+				CloneSourceCache:          dropClone,
 			})
 			if uerr != nil {
 				memErr = fmt.Errorf("memory cas upload: %w", uerr)
@@ -380,9 +382,12 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		skey := generationPrefix + "/sidecar.tar"
 		body := sidecarBuf.Bytes()
 		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
-		_, perr := s3Client.Mc().PutObject(pctx, s3Client.Bucket(), skey,
-			bytes.NewReader(body), int64(len(body)),
-			minio.PutObjectOptions{ContentType: "application/x-tar"})
+		perr := pts3.Retry(pctx, pts3.RetryAttempts, func(ctx context.Context) error {
+			_, err := s3Client.Mc().PutObject(ctx, s3Client.Bucket(), skey,
+				bytes.NewReader(body), int64(len(body)),
+				minio.PutObjectOptions{ContentType: "application/x-tar"})
+			return err
+		})
 		pcancel()
 		if perr != nil {
 			return refs, fmt.Errorf("sidecar PUT: %w", perr)
@@ -430,7 +435,11 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		}
 		dkey := generationPrefix + "/resume-v2.json"
 		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
-		info, perr := s3Client.Mc().PutObject(pctx, refs.S3Bucket, dkey, bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "application/json"})
+		var info minio.UploadInfo
+		perr := pts3.Retry(pctx, pts3.RetryAttempts, func(ctx context.Context) (err error) {
+			info, err = s3Client.Mc().PutObject(ctx, refs.S3Bucket, dkey, bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "application/json"})
+			return err
+		})
 		pcancel()
 		if perr != nil {
 			return refs, fmt.Errorf("resume descriptor PUT: %w", perr)
@@ -530,6 +539,14 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	// heavy as the only nested order and keeping local fast paths off the gate.
 	heavyOpsGate.acquire(background)
 	heavyHeld := true
+	// Only a paused authoritative start lends its full-warm reader across
+	// publication. Failure must join before rollback or candidate cleanup.
+	var handedWarm *fetchedFullWarm
+	defer func() {
+		if retErr != nil {
+			handedWarm.join()
+		}
+	}()
 	defer func() {
 		if heavyHeld {
 			heavyOpsGate.release(background)
@@ -548,7 +565,12 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	if err != nil {
 		return fmt.Errorf("create restore candidate: %w", err)
 	}
-	defer removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	defer func() {
+		if retErr != nil {
+			handedWarm.join()
+		}
+		removeRestoreCandidateUnlessJournaled(jailDir, candidateDir)
+	}()
 	snapDir := filepath.Join(candidateDir, "stop-snap")
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir snap: %w", err)
@@ -562,16 +584,21 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 	timing.begin("sidecar_fetch")
 	if refs.SidecarS3Key != "" {
 		gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
-		obj, gerr := s3Client.Mc().GetObject(gctx, refsBucket(refs), refs.SidecarS3Key, minio.GetObjectOptions{})
-		if gerr != nil {
-			gcancel()
-			return fmt.Errorf("sidecar GET: %w", gerr)
-		}
-		body, rerr := io.ReadAll(io.LimitReader(obj, maxResumeSidecarBytes+1))
-		_ = obj.Close()
+		var body []byte
+		gerr := pts3.Retry(gctx, pts3.RetryAttempts, func(ctx context.Context) error {
+			obj, err := s3Client.Mc().GetObject(ctx, refsBucket(refs), refs.SidecarS3Key, minio.GetObjectOptions{})
+			if err != nil {
+				return fmt.Errorf("sidecar GET: %w", err)
+			}
+			defer obj.Close()
+			if body, err = io.ReadAll(io.LimitReader(obj, maxResumeSidecarBytes+1)); err != nil {
+				return fmt.Errorf("sidecar read: %w", err)
+			}
+			return nil
+		})
 		gcancel()
-		if rerr != nil {
-			return fmt.Errorf("sidecar read: %w", rerr)
+		if gerr != nil {
+			return gerr
 		}
 		if int64(len(body)) > maxResumeSidecarBytes {
 			return fmt.Errorf("sidecar exceeds %d bytes", maxResumeSidecarBytes)
@@ -673,7 +700,12 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 					// materialize it shares the disk with (twin ABBA, 2026-11-02).
 					warmStopSnapMemorySync(sandboxID, snapDir, stopSnapSyncWarmBudget())
 				} else {
-					warmOneSnapshot(snapDir)
+					w, _ := ctx.Value(fetchedFullWarmKey{}).(*fetchedFullWarm)
+					if !background && lifecycleHeld && allowReplacement && resumeRestorePaused() && w.begin(snapDir) {
+						handedWarm = w
+					} else {
+						warmOneSnapshot(snapDir)
+					}
 				}
 				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
@@ -714,7 +746,16 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		timing.markFailurePhase("staged_validation")
 		return fmt.Errorf("staged snapshot validation: %w", stagedErr)
 	}
-	heavyOpsGate.release(background)
+	if handedWarm != nil {
+		// Preserve the I/O permit until BOTH validation and the original full
+		// read finish, even though publication/paused startup may now proceed.
+		go func() {
+			handedWarm.join()
+			heavyOpsGate.release(background)
+		}()
+	} else {
+		heavyOpsGate.release(background)
+	}
 	heavyHeld = false
 
 	if !lifecycleHeld {
@@ -735,6 +776,7 @@ func downloadVMDirFromS3WithLifecycle(ctx context.Context, sandboxID, jailDir st
 		return errors.New("local stop snapshot changed while this generation downloaded; refusing stale publication")
 	}
 	if err := publishStagedSnapshot(jailDir, candidateDir, refs); err != nil {
+		handedWarm.join()
 		rollbackErr := recoverSnapshotRestoreTransaction(sandboxID, jailDir)
 		if rollbackErr != nil {
 			return fmt.Errorf("publish restored snapshot: %v (rollback failed: %w)", err, rollbackErr)
@@ -849,21 +891,27 @@ func fetchAndValidateResumeDescriptor(ctx context.Context, sandboxID string, ref
 	}
 	gctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	obj, err := s3Client.Mc().GetObject(gctx, refsBucket(refs), refs.DescriptorKey, minio.GetObjectOptions{})
+	var info minio.ObjectInfo
+	var body []byte
+	err := pts3.Retry(gctx, pts3.RetryAttempts, func(ctx context.Context) error {
+		obj, err := s3Client.Mc().GetObject(ctx, refsBucket(refs), refs.DescriptorKey, minio.GetObjectOptions{})
+		if err != nil {
+			return fmt.Errorf("resume descriptor GET: %w", err)
+		}
+		defer obj.Close()
+		if info, err = obj.Stat(); err != nil {
+			return fmt.Errorf("resume descriptor stat: %w", err)
+		}
+		if body, err = io.ReadAll(io.LimitReader(obj, (1<<20)+1)); err != nil {
+			return fmt.Errorf("resume descriptor read: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return descriptor, fmt.Errorf("resume descriptor GET: %w", err)
-	}
-	defer obj.Close()
-	info, err := obj.Stat()
-	if err != nil {
-		return descriptor, fmt.Errorf("resume descriptor stat: %w", err)
+		return descriptor, err
 	}
 	if refs.DescriptorETag != "" && strings.Trim(info.ETag, "\"") != strings.Trim(refs.DescriptorETag, "\"") {
 		return descriptor, fmt.Errorf("resume descriptor ETag mismatch: got %q want %q", info.ETag, refs.DescriptorETag)
-	}
-	body, err := io.ReadAll(io.LimitReader(obj, (1<<20)+1))
-	if err != nil {
-		return descriptor, fmt.Errorf("resume descriptor read: %w", err)
 	}
 	if len(body) > 1<<20 {
 		return descriptor, errors.New("resume descriptor exceeds 1 MiB")

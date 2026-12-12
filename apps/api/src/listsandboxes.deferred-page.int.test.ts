@@ -74,7 +74,7 @@ dbTest('the wide select reads the page\'s ids only: the OFFSET is applied to the
   } finally {
     proto.logQuery = orig;
   }
-  const wide = queries.find((q) => /select .*"metadata".* from "sandboxes"/i.test(q) && /order by/i.test(q));
+  const wide = queries.find((q) => /select [\s\S]*"metadata"[\s\S]* from "sandboxes"/i.test(q) && /order by/i.test(q));
   expect(wide, queries.join('\n---\n')).toBeTruthy();
   // the OFFSET lives inside the id subquery; the wide select itself has none
   expect(wide!).toMatch(/"sandboxes"\."id" in \(\s*SELECT id FROM sandboxes WHERE [\s\S]*LIMIT \$\d+ OFFSET \$\d+\s*\)/);

@@ -139,7 +139,7 @@ async function awaitExactHostRollWorkflowRun(token: string, target: string, gith
 // asked for a Development roll of production hosts. The lane now comes from
 // PT_SENTRY_ENV, which env.sh check pins per profile (dev|staging|production);
 // PT_HOST_ROLL_LANE overrides it. Unknown ⇒ refuse, never guess.
-export type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
+type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
 const HOST_ROLL_LANES: Record<string, HostRollLane> = {
   main: { ref: 'main', environment: 'Development' },
   dev: { ref: 'main', environment: 'Development' },
@@ -251,12 +251,12 @@ async function hostRollRunStatus(run: { via?: string; id?: string }): Promise<Ho
 //   - hosts already on a current build are skipped unless includeCurrent;
 //   - the least-loaded host goes first, so a bad build is caught by the health
 //     gate on the machine running the fewest sandboxes.
-export const HOST_ROLL_FRESH_HB_S = 90;
-export type RegionRollCandidate = {
+const HOST_ROLL_FRESH_HB_S = 90;
+type RegionRollCandidate = {
   id: string; region: string | null; publicRegion: string | null; state: string; hbAgeS: number | null;
   agentVersion: string | null; target: string | null; running: number;
 };
-export function selectRegionRollHosts(
+function selectRegionRollHosts(
   rows: RegionRollCandidate[], region: string, currentSet: string[], includeCurrent: boolean,
 ) {
   const isCurrent = (v: string | null) => !!v && currentSet.length > 0
@@ -913,9 +913,15 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would keep the revoked key authenticating for the full 30s TTL — the
       // exact window the agent's 1s command poll would land in.
       for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
+      // Its direct-routing name goes before the answer does, then its certificate row
+      // (directCert.ts): the record first, retried, within 20 s in all (the API's idle limit is 60 s,
+      // Cloudflare's proxy 100 s). 'kept' (no DNS configuration, Cloudflare failing, or out of time)
+      // keeps the row, and the region leader's reconciler removes both; the answer says so.
+      const directDns = await import('../directCert').then(({ forgetDirectHost }) => forgetDirectHost(id, { deadlineMs: 20_000 }))
+        .catch((e) => { console.error(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`); return 'kept' as const; });
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
-        metadata: { revoked_api_keys: outcome.prefixes.length } });
-      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
+        metadata: { revoked_api_keys: outcome.prefixes.length, direct_dns: directDns } });
+      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length, direct_dns: directDns });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
       // actual reason instead of a generic 500.
@@ -935,7 +941,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       zone:         z.string().min(1).max(64).optional(),
       // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
       // the shared fleet; anything else is a DEDICATED pool that only creates
-      // naming it are placed into (e.g. 'fast' for the Vulcan CI hosts).
+      // naming it are placed into (e.g. 'fast' for the CI-runner hosts).
       pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
     }).parse(await c.req.json().catch(() => ({})));

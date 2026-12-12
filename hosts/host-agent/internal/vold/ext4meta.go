@@ -26,13 +26,15 @@ const (
 	ext4IncompatMetaBG  = 0x10
 	ext4IncompatRecover = 0x4
 	ext4BGInodeUninit   = 0x1
+	ext4BGBlockUninit   = 0x2
 	ext4MaxMetaBlocks   = 1 << 16 // 64 GiB of metadata blocks: never in practice
 	// The image is written by the guest, so the geometry is untrusted: a
 	// filesystem with more groups or a larger descriptor table than these
-	// (16 TiB of 4 KiB blocks has 131072 groups, 8 MiB of descriptors) is
-	// refused rather than allocated for.
-	ext4MaxGroups = 1 << 18
-	ext4MaxGDT    = 16 << 20
+	// (128 TiB of 4 KiB blocks has 1M groups, 64 MiB of descriptors; past
+	// 40 TiB mkempty makes clusters, and at most 2^18 groups, whatever the
+	// size) is refused rather than allocated for.
+	ext4MaxGroups = 1 << 20
+	ext4MaxGDT    = 64 << 20
 	// ext4MinPerGroup is the fewest blocks per group mke2fs makes.
 	ext4MinPerGroup = 256
 	// The directory scan reads at most this many extent tree nodes per
@@ -49,10 +51,22 @@ const (
 	ext4ModeDir         = 0x4000
 )
 
+// bigalloc: block bitmaps of one bit a cluster of 2^n blocks.
+const (
+	ext4RoCompatBigalloc = 0x200
+	// ext4MaxClusterBits: the most blocks a cluster holds, as a power of
+	// two (mke2fs's own limit).
+	ext4MaxClusterBits = 16
+)
+
 // ext4Group is one block group's metadata, in filesystem blocks.
 type ext4Group struct {
 	blockBitmap, inodeBitmap, inodeTable int64
 	usedInodes                           int64 // 0 when the group's inodes are uninitialised
+	// blockUninit: the group's block bitmap is not initialised on disk
+	// (EXT4_BG_BLOCK_UNINIT): no block of the group is in use but its own
+	// metadata.
+	blockUninit bool
 }
 
 // ext4Geom is a filesystem's layout as its superblock and group descriptors
@@ -64,6 +78,17 @@ type ext4Geom struct {
 	gdtOff    int64
 	gdtLen    int64
 	groups    []ext4Group
+	first     int64 // the first data block (group 0 starts there)
+	perGroup  int64 // blocks per group
+	// cluster: filesystem blocks per allocation cluster (1 but for bigalloc,
+	// whose block bitmaps hold one bit a cluster).
+	cluster int64
+	// inodesPerGroup sizes each group's whole inode table.
+	inodesPerGroup int64
+	// journal: the internal journal's extents, in filesystem blocks, from
+	// the superblock's copy of the journal inode's extent root (none when
+	// that copy is absent or is not a single-level extent tree).
+	journal [][2]int64 // {start, length}
 }
 
 // readExt4Geom parses the superblock and the descriptor table. read reads
@@ -100,10 +125,18 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	perGroup := int64(le32(sb, 0x20))
 	inodesPerGroup := int64(le32(sb, 0x28))
 	inodeSize := int64(le16(sb, 0x58))
+	cluster := int64(1)
+	if le32(sb, 0x64)&ext4RoCompatBigalloc != 0 {
+		lc := le32(sb, 0x1C)
+		if lc < logBS || lc-logBS > ext4MaxClusterBits {
+			return nil, fmt.Errorf("ext4: cluster size 2^%d", 10+lc)
+		}
+		cluster = int64(1) << (lc - logBS)
+	}
 	pow2 := func(v int64) bool { return v > 0 && v&(v-1) == 0 }
 	// The kernel's own checks (ext4_fill_super), plus mke2fs's floor on the
 	// group size: every allocation below is sized from these.
-	if perGroup < ext4MinPerGroup || perGroup > 8*bs || inodesPerGroup <= 0 || inodesPerGroup > 8*bs ||
+	if perGroup < ext4MinPerGroup || perGroup > 8*bs*cluster || perGroup%cluster != 0 || inodesPerGroup <= 0 || inodesPerGroup > 8*bs ||
 		!pow2(inodeSize) || inodeSize < 128 || inodeSize > bs ||
 		int64(blocks) <= first || int64(blocks) > (size+bs)/bs {
 		return nil, fmt.Errorf("ext4: bad superblock")
@@ -118,7 +151,24 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 	if ic := int64(le32(sb, 0x00)); ic != groups*inodesPerGroup {
 		return nil, fmt.Errorf("ext4: inode count %d is not %d groups of %d", ic, groups, inodesPerGroup)
 	}
-	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize}
+	g := &ext4Geom{size: size, bs: bs, inodeSize: inodeSize, gdtOff: (first + 1) * bs, gdtLen: groups * descSize, first: first, perGroup: perGroup,
+		cluster: cluster, inodesPerGroup: inodesPerGroup}
+	// s_jnl_backup_type 1 (EXT3_JNL_BACKUP_BLOCKS): s_jnl_blocks holds the
+	// journal inode's i_block, here an extent root.
+	if sb[0xFD] == 1 && le32(sb, 0xE0) != 0 {
+		root := sb[0x10C : 0x10C+60]
+		if le16(root, 0) == ext4ExtentMagic && le16(root, 6) == 0 {
+			for k := 0; k < min(int(le16(root, 2)), 4); k++ {
+				e := root[12+12*k:]
+				n := int64(le16(e, 4))
+				if n > 32768 {
+					n -= 32768
+				}
+				start := int64(le16(e, 6))<<32 | int64(le32(e, 8))
+				g.journal = append(g.journal, [2]int64{start, n})
+			}
+		}
+	}
 	if g.gdtOff+g.gdtLen > size {
 		return nil, fmt.Errorf("ext4: descriptors past the image")
 	}
@@ -137,7 +187,7 @@ func readExt4Geom(read func(off int64, p []byte) error, size int64) (*ext4Geom, 
 			it |= le32(e, 0x28) << 32
 			unused |= int64(le16(e, 0x32)) << 16
 		}
-		gr := ext4Group{blockBitmap: int64(bb), inodeBitmap: int64(ib), inodeTable: int64(it)}
+		gr := ext4Group{blockBitmap: int64(bb), inodeBitmap: int64(ib), inodeTable: int64(it), blockUninit: le16(e, 0x12)&ext4BGBlockUninit != 0}
 		if le16(e, 0x12)&ext4BGInodeUninit == 0 {
 			gr.usedInodes = min(max(inodesPerGroup-unused, 0), inodesPerGroup)
 		}
@@ -188,6 +238,100 @@ func (g *ext4Geom) tableBlocks() []int64 {
 		s.addRange(g.size, gr.inodeTable*g.bs, gr.usedInodes*g.inodeSize)
 	}
 	return s.sorted()
+}
+
+// dataBlocks returns the image blocks holding at least one filesystem block
+// in use (by the groups' block bitmaps) that is not fixed metadata, sorted:
+// what a read of every file can touch. Fixed metadata is the internal
+// journal, the bitmaps and the whole inode tables, which the bitmaps mark
+// in use from mkfs on: on a 100 GiB filesystem the tables alone are 1.6 GiB
+// "in use" whatever the files hold (their used part is in metaBlocks). It
+// reads one bitmap per group, so call it once the bitmaps are local
+// (metaBlocks has them). A group whose bitmap is uninitialised holds only
+// its own metadata. Past limit blocks it stops and reports false.
+func (g *ext4Geom) dataBlocks(ctx context.Context, read func(off int64, p []byte) error, limit int) ([]int64, bool, error) {
+	fsBlocks := g.size / g.bs
+	perImg := BlockSize / g.bs // filesystem blocks per image block
+	if perImg < 1 {
+		return nil, false, fmt.Errorf("ext4: block size %d", g.bs)
+	}
+	fixed := g.fixedExtents()
+	// skipFixed returns the end of the fixed extent holding fsb, or 0.
+	skipFixed := func(fsb int64) int64 {
+		k := sort.Search(len(fixed), func(k int) bool { return fixed[k][0]+fixed[k][1] > fsb })
+		if k < len(fixed) && fixed[k][0] <= fsb {
+			return fixed[k][0] + fixed[k][1]
+		}
+		return 0
+	}
+	set := blockSet{}
+	bm := make([]byte, g.bs)
+	for i, gr := range g.groups {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		start := g.first + int64(i)*g.perGroup
+		n := min(g.perGroup, fsBlocks-start)
+		if gr.blockUninit || n <= 0 || gr.blockBitmap <= 0 || (gr.blockBitmap+1)*g.bs > g.size {
+			continue
+		}
+		if err := read(gr.blockBitmap*g.bs, bm); err != nil {
+			return nil, false, err
+		}
+		// One bit a cluster (a block but for bigalloc): bit j is blocks
+		// [start+j*c, start+(j+1)*c).
+		c := max(g.cluster, 1)
+		for j := int64(0); j*c < n; j++ {
+			if j&7 == 0 && bm[j>>3] == 0 {
+				j += 7
+				continue
+			}
+			if bm[j>>3]&(1<<(j&7)) == 0 {
+				continue
+			}
+			fsb := start + j*c
+			if end := skipFixed(fsb); end > 0 {
+				j = (end-start+c-1)/c - 1
+				continue
+			}
+			for ib := fsb / perImg; ib <= (min(fsb+c, fsBlocks)-1)/perImg; ib++ {
+				set[ib] = true
+			}
+			if len(set) > limit {
+				return nil, false, nil
+			}
+			last := (min(fsb+c, fsBlocks) - 1) / perImg
+			j = ((last+1)*perImg-start+c-1)/c - 1 // the rest of this image block
+		}
+	}
+	return set.sorted(), true, nil
+}
+
+// fixedExtents is the filesystem's fixed metadata as sorted, merged
+// {start, length} extents of filesystem blocks: the journal, every group's
+// bitmaps and its whole inode table.
+func (g *ext4Geom) fixedExtents() [][2]int64 {
+	tableLen := (g.inodesPerGroup*g.inodeSize + g.bs - 1) / g.bs
+	es := append([][2]int64(nil), g.journal...)
+	for _, gr := range g.groups {
+		es = append(es, [2]int64{gr.blockBitmap, 1}, [2]int64{gr.inodeBitmap, 1})
+		if tableLen > 0 {
+			es = append(es, [2]int64{gr.inodeTable, tableLen})
+		}
+	}
+	sort.Slice(es, func(i, j int) bool { return es[i][0] < es[j][0] })
+	out := es[:0]
+	for _, e := range es {
+		if e[0] <= 0 || e[1] <= 0 {
+			continue
+		}
+		if n := len(out); n > 0 && e[0] <= out[n-1][0]+out[n-1][1] {
+			out[n-1][1] = max(out[n-1][1], e[0]+e[1]-out[n-1][0])
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // dirBlocks scans the used inode tables for directories and returns the

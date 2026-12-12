@@ -185,11 +185,12 @@ describe('the three routes that carried it', () => {
 
   test('/start re-claims on the tombstone', () => {
     // /start re-claims on its own claim (state + token), which implies the tombstone check.
-    expect(routeHas('start', /state = \$\{claim\.state\} AND deleted_at IS NULL/)).toBe(true);
+    expect(routeHas('start', /\$\{startClaimHeld\(claim\)\} AND deleted_at IS NULL/)).toBe(true);
   });
 
   test('/resume re-claims on the tombstone', () => {
-    expect(routeHas('resume', /state IN \('starting', 'unarchiving'\) AND deleted_at IS NULL/)).toBe(true);
+    // Like /start: on its own claim (state + token), which implies the tombstone check.
+    expect(routeHas('resume', /\$\{startClaimHeld\(claim\)\} AND deleted_at IS NULL/)).toBe(true);
   });
 
   test('/fork re-reads the SOURCE before cloning from it', () => {

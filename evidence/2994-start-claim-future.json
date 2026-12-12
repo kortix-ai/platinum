@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "start-claim-future",
+  "pr": 2994,
+  "commit": "a5f293ab6d6f4ec99e67865e323d8d67a684272b",
+  "claim": "A start claim with a timestamp after the reconciler statement's NOW() counts as fresh, so the reconciler no longer reverts a start in the moment before its command lands.",
+  "metrics": [
+    {
+      "name": "prod: POST /start that the reconciler reverted, before this change",
+      "unit": "ms",
+      "before": 30130,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T22:34:17Z/2026-11-06T22:34:47Z",
+      "source": "[req] and [start-timing] lines via pt-cp for sbx_01M6SFYS1HFJ6KR7ZTHRE6GKXC: 200 with state=stopped, wait=29999"
+    },
+    {
+      "name": "prod: gap between the claim and its start command, the window that was hit",
+      "unit": "ms",
+      "before": 20,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T22:34:17Z",
+      "source": "sandboxes.lifecycle_claimed_at 22:34:17.358025 and host_commands.created_at 22:34:17.378003, read-only via pt-cp"
+    },
+    {
+      "name": "prod: starts reverted this way in the journald reach, before this change",
+      "unit": "events",
+      "before": 1,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T15:28Z/2026-11-06T22:34Z",
+      "source": "grep of [reconciler] starting w/ no start cmd via pt-cp"
+    }
+  ],
+  "tests": [
+    {
+      "id": "reconciler.freshclaim.int.test.ts::a claim newer than the statement's own NOW() is fresh, not stale",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/reconciler.freshclaim.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the BETWEEN NOW() - grace AND NOW() predicate restored: Expected true, Received false, on claim_fresh"
+    },
+    {
+      "id": "reconciler.startgrace.test.ts::fresh claims use a bounded database-timed lease, not process-local state",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/reconciler.startgrace.test.ts (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "a5f293ab6d6f4ec99e67865e323d8d67a684272b",
+      "result": "pass",
+      "detail": "reconciler.freshclaim.int on Postgres 16 plus startgrace and freshclaim unit 8/8; stuckstart, restore-reaper, noDestructionWithoutProof, destructivePaths guard and the same units 40/40 with bun 1.4.2",
+      "source": "local run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The window is a statement's planning time inside a 20 ms hand-off and cannot be forced from the API. The integration test puts a row in that position through the production selector and revert."
+    },
+    {
+      "what": "frequency over days",
+      "why": "A count from sandboxes.error_message over 4 days timed out at 15 s on prod and was not repeated, and a later start can clear that column. Journald reaches 7 h."
+    },
+    {
+      "what": "the statement's own NOW() at the event",
+      "why": "It was not logged. The cause is deduced: a claim milliseconds old can only fail this check when it is newer than NOW()."
+    }
+  ],
+  "rollback": "Revert the PR: the upper bound returns. No schema or config change."
+}

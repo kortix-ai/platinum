@@ -1,6 +1,12 @@
 // The money rule: nothing but an approved, matching plan can send a real order.
 import { describe, expect, test } from 'bun:test';
+import { chmodSync, existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { approvalHash, buildOrder, sendOrder, type OrderPlan } from '../lib/order';
+
+// A fresh order ledger per test: a real order never touches the home one.
+const ledger = () => mkdtempSync(join(tmpdir(), 'cm-ledger-'));
 import type { Offer } from '../lib/types';
 
 const auction: Offer = {
@@ -62,9 +68,49 @@ describe('Robot server market order', () => {
 
   test('a matching approval sends test=false exactly once', async () => {
     const { calls, f } = recorder();
-    await sendOrder(plan, { mode: 'real', approve: approvalHash(plan) }, creds, f);
+    await sendOrder(plan, { mode: 'real', approve: approvalHash(plan), ledgerDir: ledger() }, creds, f);
     expect(calls).toHaveLength(1);
     expect(new URLSearchParams(calls[0].body).get('test')).toBe('false');
+  });
+
+  test('an approval sends ONE real order: a re-run with the same token is refused, even after a timeout', async () => {
+    const dir = ledger();
+    const h = approvalHash(plan);
+    // The first POST times out: the order may have been placed.
+    let posts = 0;
+    const timedOut = (async () => { posts++; throw new DOMException('The operation timed out.', 'TimeoutError'); }) as unknown as typeof fetch;
+    await expect(sendOrder(plan, { mode: 'real', approve: h, ledgerDir: dir }, creds, timedOut)).rejects.toThrow(/timed out/);
+    const rec = JSON.parse(readFileSync(join(dir, `${h}.json`), 'utf8'));
+    expect(rec.state).toBe('unknown');
+    const { calls, f } = recorder();
+    const again = await sendOrder(plan, { mode: 'real', approve: h, ledgerDir: dir }, creds, f);
+    expect(again.sent).toBe(false);
+    expect(again.reason).toContain(`approval ${h} was already used`);
+    expect(calls).toHaveLength(0);
+    expect(posts).toBe(1);
+    // Test orders (Robot test=true) place nothing and are never blocked by it.
+    expect((await sendOrder(plan, { mode: 'test', ledgerDir: dir }, creds, f)).sent).toBe(true);
+  });
+
+  test('an answered real order is recorded and refused on a re-send', async () => {
+    const dir = ledger();
+    const { calls, f } = recorder();
+    expect((await sendOrder(plan, { mode: 'real', approve: approvalHash(plan), ledgerDir: dir }, creds, f)).sent).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, `${approvalHash(plan)}.json`), 'utf8'))).toMatchObject({ state: 'answered', status: 201, offerId: '2999001' });
+    expect((await sendOrder(plan, { mode: 'real', approve: approvalHash(plan), ledgerDir: dir }, creds, f)).sent).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
+  test('a ledger that cannot be written refuses the real order (fail closed)', async () => {
+    const dir = ledger();
+    chmodSync(dir, 0o500);
+    const { calls, f } = recorder();
+    const r = await sendOrder(plan, { mode: 'real', approve: approvalHash(plan), ledgerDir: join(dir, 'sub') }, creds, f);
+    chmodSync(dir, 0o700);
+    expect(r.sent).toBe(false);
+    expect(r.reason).toContain('cannot be written');
+    expect(calls).toHaveLength(0);
+    expect(existsSync(join(dir, 'sub'))).toBe(false);
   });
 
   test('no webservice credentials or no SSH key: nothing is sent', async () => {
@@ -97,8 +143,8 @@ describe('Scaleway and OVH have no test mode: dry run', () => {
 
   // A fake Scaleway: GET lists the servers in `pending`, POST answers `postStatus`
   // and, like the real API on `No server available`, still creates a delivering server.
-  function fakeScaleway(pending: string[], postStatus: number) {
-    const servers = pending.map((id) => ({ id, name: 'pt-host-fr-par-2', status: 'delivering', project_id: 'p-synthetic' }));
+  function fakeScaleway(pending: string[], postStatus: number, status = 'delivering') {
+    const servers = pending.map((id) => ({ id, name: 'pt-host-fr-par-2', status, project_id: 'p-synthetic' }));
     const methods: string[] = [];
     const f = (async (_url: string, init: RequestInit) => {
       methods.push(init.method ?? 'GET');
@@ -114,19 +160,24 @@ describe('Scaleway and OVH have no test mode: dry run', () => {
   test('Scaleway: a 400 that still created a server is reported, not hidden', async () => {
     const p = buildOrder(scw, { sshKeyFingerprints: [], scwProjectId: 'p-synthetic' });
     const { methods, f } = fakeScaleway([], 400);
-    const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p) }, { scwSecretKey: 's' }, f);
+    const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p), ledgerDir: ledger() }, { scwSecretKey: 's' }, f);
     expect(r.status).toBe(400);
     expect(r.createdDespiteError).toEqual(['srv-1']);
     expect(methods).toEqual(['GET', 'POST', 'GET']);
   });
 
-  test('Scaleway: refuses to order again while an order of that name is delivering', async () => {
+  test('Scaleway: refuses to order again while a server of that name exists, in any status', async () => {
     const p = buildOrder(scw, { sshKeyFingerprints: [], scwProjectId: 'p-synthetic' });
-    const { methods, f } = fakeScaleway(['srv-old'], 400);
-    const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p) }, { scwSecretKey: 's' }, f);
-    expect(r.sent).toBe(false);
-    expect(r.reason).toContain("already wait in 'delivering'");
-    expect(methods).toEqual(['GET']);
+    for (const status of ['delivering', 'ordered', 'out_of_stock', 'ready']) {
+      const { methods, f } = fakeScaleway(['srv-old'], 400, status);
+      const dir = ledger();
+      const r = await sendOrder(p, { mode: 'real', approve: approvalHash(p), ledgerDir: dir }, { scwSecretKey: 's' }, f);
+      expect(r.sent, status).toBe(false);
+      expect(r.reason, status).toContain(`srv-old: ${status}`);
+      expect(methods, status).toEqual(['GET']);
+      // Refused before the claim: the token is not spent.
+      expect(existsSync(join(dir, `${approvalHash(p)}.json`)), status).toBe(false);
+    }
   });
 
   test('OVH is never sendable (no API keys yet), even approved', async () => {

@@ -202,7 +202,7 @@ func TestRehydrationOnlyActsOnIdsTheControlPlaneAnsweredFor(t *testing.T) {
 		t.Fatal("rehydrateEgressFor must ignore ids this host is not running")
 	}
 	if !strings.Contains(fn, "if it.Egress == nil {") || !strings.Contains(fn, "clearEgressPolicyFromTap(") ||
-		!strings.Contains(fn, "applyEgressPolicyToTap(") {
+		!strings.Contains(fn, "applyEgressPolicyToTapGated(") {
 		t.Fatal("an explicit `egress: null` must clear the TAP instead of parsing an invalid empty Wire — otherwise ordinary recovered VMs stay unhydrated forever")
 	}
 	if !strings.Contains(fn, "markPolicyHydrated(it.SandboxID)") {
@@ -232,7 +232,7 @@ func TestGuestCATrustStaysPendingUntilTheGuestOperationSucceeds(t *testing.T) {
 }
 
 func TestWarmRestoreOverlapsCATrustWithMandatoryNetworkReadiness(t *testing.T) {
-	fn := funcBody(t, srcOf(t, "snapshot.go"), "func restoreClone(")
+	fn := funcBody(t, srcOf(t, "snapshot.go"), "func restoreCloneFrom(")
 	start := strings.Index(fn, "go func() { done <- installCAInGuest(sandboxID, guestCA) }()")
 	reconfigure := strings.Index(fn, "setGuestMAC(sandboxID, newMac)")
 	verify := strings.Index(fn, "verifyGuestOnIP(")

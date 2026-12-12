@@ -126,6 +126,15 @@ regional-table access while a trigger's `nextval()` still fails. In the
 September 27 repair this blocked volume creation on
 `volume_billing_intervals_id_seq`; `volume_merge_jobs_seq_seq` also needed USAGE.
 Grant only regional sequences to the app role, leaving global copies read-only.
+Since 2026-12-11 the US database's default privileges cover sequences as well as
+tables (`ALTER DEFAULT PRIVILEGES FOR ROLE <schema owner> IN SCHEMA public GRANT
+USAGE, SELECT ON SEQUENCES TO <app role>`, beside the existing `arwd` default on
+tables), so a migration that adds a regional table with a `bigserial` no longer
+needs a hand grant. Before that, migration 0253 (`host_recent_reservations`,
+#4416) shipped with table DML but no USAGE on its id sequence: every US host
+reservation failed with `permission denied for sequence` from 10:57 to 11:06 UTC
+on 2026-12-11 (all US browser creates). Check `pg_default_acl` on a new regional
+database; both `r` and `S` rows must name the app role.
 
 A worker PID or a recent keepalive is insufficient replication proof. Check
 advancing received/applied positions, publisher `confirmed_flush_lsn`, bounded

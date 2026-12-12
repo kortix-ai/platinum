@@ -15,8 +15,27 @@
 // anyway — handlers return untyped c.json(); verify/spec-contract.sh guards them.
 // A future refinement could source request bodies from a zod-only schema module.
 
+import { API_SANDBOX_STATES } from '../sandboxState';
+import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
+
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
+
+// A browser's or a saved profile's owner tags (browsers/metadata.ts).
+const OwnerMetadata = (extra = ''): JSON => ({
+  type: 'object',
+  additionalProperties: { type: 'string', minLength: 1, maxLength: METADATA_VALUE_MAX },
+  maxProperties: METADATA_MAX_KEYS,
+  description: `String tags, such as the id of the end user a platform runs this for. At most ${METADATA_MAX_KEYS} keys of `
+    + `1-${METADATA_KEY_MAX} characters from A-Z a-z 0-9 _ . : -, values of 1-${METADATA_VALUE_MAX} characters, 16 KiB in all.${extra}`,
+});
+// metadata[key]=value on a list: exact match on each pair, all of them.
+const metadataFilterParam = (what: string): JSON => ({
+  name: 'metadata', in: 'query', required: false, style: 'deepObject', explode: true,
+  schema: { type: 'object', additionalProperties: { type: 'string', minLength: 1 }, maxProperties: METADATA_FILTER_MAX_KEYS },
+  description: `metadata[key]=value: only ${what} whose metadata has every pair given, each value exactly. `
+    + `At most ${METADATA_FILTER_MAX_KEYS} keys; any other metadata parameter is a 400.`,
+});
 
 // Inline image spec (mirror of ImageSpecZ input).
 const ImageSpec: JSON = {
@@ -36,6 +55,789 @@ const ImageSpec: JSON = {
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
+  // Runners as compute (runners/apiRunner.ts, runners/apiCaches.ts).
+  RunnerSpec: {
+    type: 'object', additionalProperties: false, required: ['size'],
+    description: 'Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), '
+      + 'pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, '
+      + 'the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, '
+      + 'disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or '
+      + 'scratch_gb (400 runner_field_conflict). The organization\'s caps still apply, counted across every region it may use '
+      + '(live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, '
+      + 'retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room '
+      + 'left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds '
+      + 'after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry '
+      + 'with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at '
+      + 'a cap while its first try committed.',
+    properties: {
+      size: { type: 'string', enum: ['2vcpu', '4vcpu', '8vcpu', '16vcpu', '32vcpu'], description: '4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan\'s) is refused.' },
+      image: { type: 'string', enum: ['ubuntu-2404', 'ubuntu-2204'], default: 'ubuntu-2404' },
+      caches: {
+        type: 'array', maxItems: 8, items: ref('RunnerCacheRequest'),
+        description: 'Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches\' next versions (last finish wins); anything else discards them.',
+      },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.' },
+    },
+  },
+  RunnerCacheRequest: {
+    type: 'object', additionalProperties: false, required: ['tag', 'path'],
+    properties: {
+      tag: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$', description: 'The cache, per organization. Made on first use (empty).' },
+      path: { type: 'string', description: 'Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 1000, description: 'The room this VM\'s copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization\'s per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs.' },
+    },
+  },
+  RunnerCache: {
+    type: 'object',
+    properties: {
+      tag: { type: 'string' }, path: { type: 'string' },
+      volume_id: { type: ['string', 'null'], description: 'The cache version this VM\'s copy started from; null when the cache had none (first use).' },
+      fork_volume_id: { type: 'string', description: 'This VM\'s own copy, mounted at path.' },
+    },
+    required: ['tag', 'path', 'volume_id', 'fork_volume_id'],
+  },
+  RunnerInfo: {
+    type: 'object',
+    properties: {
+      size: { type: 'string' }, image: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' },
+      caches: { type: 'array', items: ref('RunnerCache') },
+    },
+    required: ['size', 'image', 'expires_at', 'caches'],
+  },
+  RunnerFinished: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, success: { type: 'boolean' }, deleted: { type: 'boolean' },
+      finished_at: { type: 'string', format: 'date-time' },
+      caches: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            tag: { type: 'string' }, path: { type: 'string' }, fork_volume_id: { type: 'string' },
+            outcome: { type: 'string', enum: ['promoting', 'discarding'], description: 'promoting: becomes the cache\'s next version once the VM\'s mount has saved, unless a later finish already won.' },
+            reason: { type: 'string' },
+          },
+        },
+      },
+      error: { type: 'string' }, code: { type: 'string', description: 'delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.' },
+    },
+    required: ['id', 'success', 'deleted', 'caches'],
+  },
+  RunnerLive: {
+    type: 'object',
+    description: 'The organization\'s live runner VMs and its runner limits. This region\'s by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.',
+    properties: {
+      region: { type: ['string', 'null'], description: 'The region that answered.' },
+      api_runners: { type: 'integer', description: 'Live runner VMs made through POST /v1/sandboxes with `runner`.' },
+      runners: { type: 'integer', description: 'Those plus the organization\'s live GitHub runner VMs.' },
+      limits: ref('RunnerLimits'),
+      regions: ref('RunnerLiveRegions'),
+    },
+    required: ['region', 'api_runners', 'runners', 'limits'],
+  },
+  RunnerLimits: {
+    type: 'object',
+    properties: {
+      api_runners: { type: 'integer', description: 'The most API runner VMs live at once (429 runner_limit_reached past it).' },
+      api_runner_vcpus: { type: 'integer', description: 'The most vCPUs one API runner VM may have (403 runner_size_over_cap).' },
+      runners: { type: 'integer', description: 'The most runner VMs of every kind live at once (429 runner_limit).' },
+    },
+    required: ['api_runners', 'api_runner_vcpus', 'runners'],
+  },
+  RunnerLiveRegions: {
+    type: 'object', description: 'With ?regions=all: the regions that did not answer (their runners are not in the counts).',
+    properties: { unavailable: { type: 'array', items: { type: 'string' } } }, required: ['unavailable'],
+  },
+  RunnerCacheEntry: {
+    type: 'object',
+    properties: {
+      tag: { type: 'string' },
+      volume_id: { type: ['string', 'null'], description: 'The current version; null before a first successful finish.' },
+      size_gb: { type: ['integer', 'null'] }, used_bytes: { type: ['integer', 'null'] },
+      versions: { type: 'integer', description: 'Versions promoted so far.' },
+      open_copies: { type: 'integer', description: 'Copies held by runner VMs, not yet settled.' },
+      last_used_at: { type: 'string', format: 'date-time' },
+      committed_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+  },
+  BlockedProtocol: { type: 'string', enum: ['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other'] },
+  BlockedVia: {
+    type: 'string', enum: ['proxy', 'firewall', 'dns'],
+    description: 'proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.',
+  },
+  BlockedReason: { type: 'string', enum: ['sandbox_not_running', 'host_unsupported'], description: 'Why live is false.' },
+  BlockedConnection: {
+    type: 'object',
+    description: 'One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.',
+    properties: {
+      destination: { type: 'string', maxLength: 253, description: 'The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.' },
+      port: { type: 'integer', minimum: 0, maximum: 65535, description: '0 for a protocol without ports (ICMP).' },
+      protocol: { $ref: '#/components/schemas/BlockedProtocol' },
+      via: { $ref: '#/components/schemas/BlockedVia' },
+      count: { type: 'integer', minimum: 1 },
+      first_seen: { type: 'string', format: 'date-time' },
+      last_seen: { type: 'string', format: 'date-time' },
+    },
+    required: ['destination', 'port', 'protocol', 'via', 'count', 'first_seen', 'last_seen'],
+  },
+  BlockedConnections: {
+    type: 'object',
+    description: 'The egress this sandbox\'s network policy denied, newest first. Held in the host-agent\'s memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox\'s network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.',
+    properties: {
+      sandbox_id: { type: 'string' },
+      live: { type: 'boolean', description: 'true when the running sandbox\'s host answered. false: see reason.' },
+      state: { type: 'string' },
+      reason: { $ref: '#/components/schemas/BlockedReason' },
+      capacity: { type: 'integer' },
+      evicted: { type: 'integer', description: 'Entries evicted since the buffer was created.' },
+      firewall_recording: { type: 'boolean', description: 'false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.' },
+      entries: { type: 'array', items: { $ref: '#/components/schemas/BlockedConnection' } },
+    },
+    required: ['sandbox_id', 'live', 'state', 'capacity', 'evicted', 'firewall_recording', 'entries'],
+  },
+  SandboxScheduleRunStatus: {
+    type: 'string',
+    enum: ['ok', 'failed', 'timed_out', 'error'],
+    description: 'ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).',
+  },
+  SandboxScheduleLastRun: {
+    type: 'object',
+    properties: {
+      at: { type: 'string', format: 'date-time' },
+      status: ref('SandboxScheduleRunStatus'),
+      exit_code: { type: ['integer', 'null'] },
+      duration_ms: { type: ['integer', 'null'] },
+      error: { type: ['string', 'null'] },
+    },
+    required: ['at', 'status', 'exit_code', 'duration_ms', 'error'],
+  },
+  SandboxSchedule: {
+    type: 'object',
+    description: 'A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.',
+    properties: {
+      id: { type: 'string' },
+      sandbox_id: { type: 'string' },
+      cron: { type: 'string', description: 'Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.' },
+      cmd: { type: 'array', items: { type: 'string' } },
+      timeout_s: { type: 'integer' },
+      stop_after: { type: 'boolean' },
+      next_run_at: { type: 'string', format: 'date-time' },
+      running: { type: 'boolean', description: 'A run of this schedule is in progress.' },
+      last_run: { oneOf: [ref('SandboxScheduleLastRun'), { type: 'null' }], description: 'The latest finished run (at = when it started); null before the first one finishes.' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'sandbox_id', 'cron', 'cmd', 'timeout_s', 'stop_after', 'next_run_at', 'running', 'last_run', 'created_at'],
+  },
+  SandboxKey: {
+    type: 'object',
+    description: 'An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.',
+    properties: {
+      id: { type: 'string' },
+      name: { type: 'string' },
+      prefix: { type: 'string', description: 'The leading part of the token, to tell keys apart.' },
+      scopes: { type: 'array', items: { type: 'string' } },
+      sandbox_id: { type: 'string' },
+      parent_key_id: { type: ['string', 'null'], description: 'The key that minted this one; null when a session did.' },
+      created_at: { type: 'string', format: 'date-time' },
+      expires_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'prefix', 'scopes', 'sandbox_id', 'parent_key_id', 'created_at', 'expires_at'],
+  },
+  SandboxKeyMinted: {
+    type: 'object',
+    description: 'A new sandbox key with its token. The token is returned once, here, and never again.',
+    allOf: [ref('SandboxKey'), { type: 'object', properties: { token: { type: 'string' } }, required: ['token'] }],
+  },
+  // Live links and the handoff (browsers/live.ts). The enums are named so the generated models
+  // name them too, rather than renumbering every other model's.
+  BrowserLiveMode: { type: 'string', enum: ['view', 'control', 'drive'], description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
+  BrowserHandoffStatus: { type: 'string', enum: ['active', 'done', 'failed', 'timeout'] },
+  BrowserHandoffBlock: { type: 'string', enum: ['input', 'all'], description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose while a handoff is active. Live links are not held.' },
+  BrowserLiveUrl: {
+    type: 'object',
+    description: 'A live link: the browser\'s screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, '
+      + 'not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or '
+      + 'network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.',
+    properties: {
+      id: { type: 'string', description: 'lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.' },
+      mode: ref('BrowserLiveMode'),
+      url: { type: 'string', description: 'The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.' },
+      cdp_url: { type: 'string', description: 'wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.' },
+      screen_url: {
+        type: ['string', 'null'],
+        description: 'wss://… A headful browser\'s whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), '
+          + 'for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input '
+          + 'over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP '
+          + 'screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the '
+          + 'screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.',
+      },
+      expires_at: { type: 'string' },
+      allowed_origins: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: the origins as you named them, each written as its origin.' },
+      allow_subdomains: { type: 'boolean', description: 'Only on a link limited to origins: whether each origin\'s site and its subdomains are allowed.' },
+      origin_rules: { type: 'array', items: { type: 'string' }, description: 'Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).' },
+    },
+    required: ['id', 'mode', 'url', 'cdp_url', 'screen_url', 'expires_at'],
+  },
+  BrowserHandoff: {
+    type: 'object',
+    description: 'A person has, or had, the browser. While `active`, connections made with the browser\'s CDP URL (the agent\'s) lose what would race the person '
+      + '(block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, '
+      + 'and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.',
+    properties: {
+      id: { type: 'string', description: 'hnd_<ulid>' },
+      status: ref('BrowserHandoffStatus'),
+      block: ref('BrowserHandoffBlock'),
+      instructions: { type: ['string', 'null'] },
+      started_at: { type: 'string' },
+      expires_at: { type: 'string', description: 'When an active handoff ends by itself, as timeout.' },
+      ended_at: { type: ['string', 'null'] },
+      note: { type: ['string', 'null'], description: 'What the person or the API said when it ended.' },
+    },
+    required: ['id', 'status', 'block', 'instructions', 'started_at', 'expires_at', 'ended_at', 'note'],
+  },
+  // ── Platinum Browsers (/v1/browsers) ──
+  Browser: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'brw_<ulid>' },
+      name: { type: ['string', 'null'] },
+      status: {
+        type: 'string', enum: ['starting', 'running', 'unresponsive', 'pausing', 'paused', 'resuming', 'failed', 'deleting', 'deleted'],
+        description: 'Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. '
+          + '`unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. '
+          + '`deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.',
+      },
+      sandbox_id: { type: ['string', 'null'] },
+      headful: { type: 'boolean', description: 'A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.' },
+      max_duration_minutes: { type: ['integer', 'null'], minimum: 1, maximum: 10080, description: 'The longest the browser runs in one go, as created; null = no limit.' },
+      on_expire: { type: ['string', 'null'], description: '"pause" or "delete": what happens at expires_at. null without max_duration_minutes.' },
+      expires_at: {
+        type: ['string', 'null'],
+        description: 'When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. '
+          + 'The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, '
+          + 'a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.',
+      },
+      usage: {
+        type: 'object',
+        description: 'On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. '
+          + 'null when the usage read failed or another region forwarded the request.',
+      },
+      region: { type: ['string', 'null'] },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, description: '0 = never paused for idleness. A CDP session does not count as activity.' },
+      web_bot_auth_key_id: { type: ['string', 'null'], description: 'The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.' },
+      web_bot_auth: { type: 'boolean', description: 'Whether the browser signs its requests (Web Bot Auth).' },
+      profile_id: { type: ['string', 'null'], description: 'The saved profile the browser was created from; null without one. load-profile does not change it.' },
+      persist: { type: 'boolean', description: 'Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.' },
+      last_persist_at: { type: ['string', 'null'], description: 'When the last save at a stop succeeded; null before the first.' },
+      last_persist_error: {
+        description: 'Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.',
+        oneOf: [{ type: 'object', properties: { code: { type: 'string' }, message: { type: 'string' }, at: { type: 'string' } }, required: ['code', 'message', 'at'] }, { type: 'null' }],
+      },
+      captcha: ref('BrowserCaptcha'),
+      mode: { type: ['string', 'null'], description: '"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.' },
+      auto: {
+        type: ['object', 'null'],
+        description: 'mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.',
+        properties: {
+          egress: { type: 'string', enum: ['direct', 'residential', 'fixed'] },
+          country: { type: 'string' },
+          direct: { type: 'array', items: { type: 'string' } },
+          changes: { type: 'integer', minimum: 0 },
+        },
+      },
+      solve_captchas: { type: 'boolean', description: 'Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.' },
+      credential_ids: {
+        type: 'array', items: { type: 'string' },
+        description: 'The organization\'s login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.',
+      },
+      last_error: { type: ['string', 'null'] },
+      proxy: {
+        oneOf: [ref('BrowserProxyView'), { type: 'null' }],
+        description: 'The proxy the browser runs behind, or null. Never carries its username or password.',
+      },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+      started_in_ms: {
+        type: ['integer', 'null'], minimum: 0,
+        description: 'How long the create took, in milliseconds: from the request to the browser taking CDP connections. '
+          + 'null while it starts, and for a browser that never became ready.',
+      },
+      metadata: OwnerMetadata(' `{}` when the create gave none.'),
+      record: { type: 'boolean', description: 'Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.' },
+      viewport: {
+        type: ['object', 'null'], description: 'The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.',
+        properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'],
+      },
+      extensions: {
+        type: 'array', items: ref('BrowserAttachedExtension'),
+        description: 'The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.',
+      },
+    },
+    required: ['id', 'name', 'status', 'sandbox_id', 'headful', 'region', 'idle_timeout_minutes', 'web_bot_auth', 'solve_captchas', 'last_error', 'created_at', 'updated_at', 'started_in_ms', 'metadata', 'record', 'viewport'],
+  },
+  BrowserRecording: {
+    type: 'object',
+    description: 'One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. '
+      + 'A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser\'s delete.',
+    properties: {
+      id: { type: 'string', description: 'brec_<ulid>' },
+      browser_id: { type: 'string' },
+      status: { type: 'string', enum: ['recording', 'ready'], description: 'recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.' },
+      started_at: { type: 'string', description: 'When its first frame was taken.' },
+      ended_at: { type: ['string', 'null'], description: 'When its last frame was taken; null while recording.' },
+      end_reason: {
+        type: ['string', 'null'], enum: ['paused', 'deleted', 'handoff', 'limit', 'error', null],
+        description: 'Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached '
+          + 'its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.',
+      },
+      duration_ms: { type: 'integer', minimum: 0, description: 'From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.' },
+      size_bytes: { type: 'integer', minimum: 0, description: 'The MP4\'s size.' },
+      width: { type: ['integer', 'null'], description: 'The video\'s width in pixels: the tab\'s, scaled down to fit 1280x800.' },
+      height: { type: ['integer', 'null'] },
+      content_type: { type: 'string', enum: ['video/mp4'] },
+      expires_at: { type: ['string', 'null'], description: 'When it is erased (its retention after it ended). null while recording.' },
+    },
+    required: ['id', 'browser_id', 'status', 'started_at', 'ended_at', 'end_reason', 'duration_ms', 'size_bytes', 'width', 'height', 'content_type', 'expires_at'],
+  },
+  BrowserAttachedExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_… in your extension store.' },
+      name: { type: 'string' },
+      version: { type: 'string' },
+      chrome_id: { type: 'string', description: 'The ID Chromium gives it: chrome-extension://<chrome_id>/.' },
+    },
+    required: ['id', 'name', 'version', 'chrome_id'],
+  },
+  BrowserExtension: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'bex_<ulid>.' },
+      name: { type: 'string', description: 'The upload\'s `name`, else the manifest\'s (localized from its default locale).' },
+      version: { type: 'string' },
+      description: { type: ['string', 'null'] },
+      chrome_id: {
+        type: 'string',
+        description: 'The ID Chromium gives it in every browser: its manifest `key`\'s (a CRX\'s key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.',
+      },
+      permissions: { type: 'array', items: { type: 'string' }, description: 'API permissions it asks for, optional ones included.' },
+      host_permissions: { type: 'array', items: { type: 'string' }, description: 'Host patterns it asks for, optional ones and content script matches included.' },
+      allowed_permissions: { type: 'array', items: { type: 'string' }, description: 'The dangerous permissions the upload allowed by name (allow_permissions).' },
+      restricted_blockers: {
+        type: 'array', items: { type: 'string' },
+        description: 'Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.',
+      },
+      size_bytes: { type: 'integer', description: 'The upload\'s size.' },
+      unpacked_bytes: { type: 'integer' },
+      files: { type: 'integer' },
+      sha256: { type: 'string', description: 'SHA-256 of the upload, hex.' },
+      created_at: { type: 'string' },
+    },
+    required: ['id', 'name', 'version', 'description', 'chrome_id', 'permissions', 'host_permissions', 'allowed_permissions', 'restricted_blockers', 'size_bytes', 'unpacked_bytes', 'files', 'sha256', 'created_at'],
+  },
+  BrowserCaptcha: {
+    type: 'object',
+    description: 'CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.',
+    properties: {
+      solve: { type: 'string', enum: ['auto', 'manual', 'off'], description: 'auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.' },
+      max_solves: { type: 'integer', description: 'The most solves this browser may ask for in its life (the create\'s, or the platform default when lower).' },
+      max_spend_usd: { type: 'number', description: 'The most this browser may spend on solves, USD.' },
+      share_custom_proxy: { type: 'boolean', description: 'Whether a custom proxy\'s address and credentials may go to the solver for IP-bound CAPTCHAs.' },
+    },
+    required: ['solve'],
+  },
+  BrowserCaptchaSolve: {
+    type: 'object',
+    description: 'One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).',
+    properties: {
+      id: { type: 'string', description: 'cap_<ulid>' },
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest', 'datadome'], description: 'datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).' },
+      host: { type: ['string', 'null'], description: 'The page\'s host (never its path).' },
+      mode: { type: 'string', enum: ['auto', 'manual'] },
+      status: { type: 'string', enum: ['pending', 'passed', 'solved', 'failed'] },
+      method: { type: 'string', enum: ['waited', 'solver'] },
+      code: { type: ['string', 'null'], description: 'Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...' },
+      via_exit: { type: 'boolean', description: 'Solved through the browser\'s own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).' },
+      price_usd: { type: 'number', description: 'What this solve cost; 0 unless solved.' },
+      latency_ms: { type: ['integer', 'null'] },
+      created_at: { type: 'string' },
+      settled_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'type', 'status', 'price_usd', 'created_at'],
+  },
+  BrowserProxyView: {
+    type: 'object',
+    properties: {
+      type: { type: 'string', enum: ['custom', 'managed'] },
+      server: { type: ['string', 'null'], description: 'scheme://host:port of a custom proxy, never with credentials; null for a managed one.' },
+      authenticated: { type: 'boolean', description: 'Whether a username was given.' },
+      exit_ip: { type: ['string', 'null'], description: 'The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer.' },
+      country: { type: ['string', 'null'], description: 'ISO 3166-1 alpha-2 the browser presents as.' },
+      timezone: { type: ['string', 'null'], description: 'IANA zone the browser runs in.' },
+      locale: { type: ['string', 'null'], description: 'BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).' },
+      state: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.' },
+      city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city asked for.' },
+      asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number asked for.' },
+      network: { type: 'string', enum: ['residential', 'mobile'], description: 'Managed proxy with targeting only: the exit pool.' },
+      exit_city: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.' },
+      strict_target: { type: 'boolean', enum: [true], description: 'Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.' },
+      exit_region: { type: ['string', 'null'], description: 'Managed proxy with targeting only: the region (state) the lookup placed the exit in.' },
+      exit_asn: { type: ['integer', 'null'], description: 'Managed proxy with targeting only: the autonomous system number of the exit\'s network, as the lookup named it; null when it did not say.' },
+      exit_in_target: { type: ['boolean', 'null'], description: 'Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target).' },
+    },
+    required: ['type', 'server', 'authenticated', 'exit_ip', 'country', 'timezone', 'locale'],
+  },
+  BrowserProxy: {
+    oneOf: [
+      {
+        type: 'object', title: 'BrowserCustomProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['custom'], description: 'Optional: a body with `server` is a custom proxy.' },
+          server: { type: 'string', maxLength: 1024, description: 'http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.' },
+          username: { type: 'string', maxLength: 255 },
+          password: { type: 'string', maxLength: 255, description: 'Sealed at rest; never returned, logged or echoed in an error.' },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.' },
+        },
+        required: ['server'],
+      },
+      {
+        type: 'object', title: 'BrowserManagedProxy', additionalProperties: false,
+        properties: {
+          type: { type: 'string', enum: ['managed'] },
+          country: { type: 'string', pattern: '^[A-Za-z]{2}$', description: 'Exit country, e.g. US. Omitted: any (or the state\'s country).' },
+          state: { type: 'string', maxLength: 16, description: 'ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser\'s timezone where the state names one (US, CA, AU).' },
+          city: { type: 'string', maxLength: 200, description: 'City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.' },
+          asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".' },
+          network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool: residential (the default) or mobile (exits on mobile carriers).' },
+          strict_target: { type: 'boolean', description: 'true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.' },
+        },
+        required: ['type'],
+      },
+    ],
+    description: 'A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy '
+      + '(network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, '
+      + '402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. '
+      + 'A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. '
+      + 'A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. '
+      + 'A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, '
+      + 'up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, '
+      + 'fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. '
+      + 'A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, '
+      + 'naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; '
+      + 'city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.',
+  },
+  BrowserCdpUrl: {
+    type: 'object',
+    properties: {
+      cdp_url: { type: 'string', description: 'wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.' },
+      cdp_url_direct: { type: 'string', description: 'Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.' },
+      expires_at: { type: 'string' },
+    },
+    required: ['cdp_url', 'expires_at'],
+  },
+  BrowserWithCdpUrl: {
+    allOf: [ref('Browser'), {
+      type: 'object',
+      properties: {
+        cdp_url: { type: 'string' }, cdp_url_expires_at: { type: 'string' },
+        cdp_url_direct: { type: 'string', description: 'Only with direct routing: cdp_url on the browser\'s own host (see BrowserCdpUrl).' },
+        cdp_access: { type: 'string', enum: ['full', 'restricted'], description: 'On the create\'s answer: what a holder of a CDP URL may do, as created. It never changes.' },
+        console_events: { type: 'boolean', description: 'On the create\'s answer: whether CDP clients get the page\'s console calls and uncaught errors, as created. It never changes.' },
+        block_ads: { type: 'boolean', description: 'On the create\'s answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.' },
+      },
+      required: ['cdp_url', 'cdp_url_expires_at'],
+    }],
+  },
+  BrowserProfile: {
+    type: 'object',
+    description: 'A saved profile: a browser\'s cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.',
+    properties: {
+      id: { type: 'string', description: 'bpf_<ulid>' },
+      name: { type: 'string' },
+      format: {
+        type: 'string', enum: ['state', 'full'],
+        description: 'state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.',
+      },
+      archive: { anyOf: [ref('BrowserProfileArchive'), { type: 'null' }], description: 'A full profile\'s current version; null for a state profile or before the first save.' },
+      chromium_restarted: { type: 'boolean', description: 'Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.' },
+      cookie_count: { type: 'integer' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'Origins whose localStorage the profile holds.' },
+      state_bytes: { type: 'integer', description: 'Size of the stored state JSON.' },
+      saved_at: { type: ['string', 'null'], description: 'Last save or upload; null until the first.' },
+      created_at: { type: 'string' },
+      updated_at: { type: 'string' },
+      exportable: {
+        type: 'boolean',
+        description: 'false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state '
+          + 'answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser '
+          + 'with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full").',
+      },
+      metadata: OwnerMetadata(' `{}` when none was given.'),
+      external_id: {
+        type: ['string', 'null'],
+        description: 'Your own id for the profile (for example your user\'s account id), unique in the organization; null when none was given. '
+          + 'GET /v1/browsers/profiles?external_id= finds it.',
+      },
+      exclusive_browser_id: { type: ['string', 'null'], description: 'The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.' },
+      created: { type: 'boolean', description: 'Only on a create that named an external_id: true when this create made the profile, false when it already existed.' },
+      fingerprint: {
+        oneOf: [ref('BrowserProfileMachine'), { type: 'null' }],
+        description: 'The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents '
+          + 'that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser '
+          + 'saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before '
+          + 'pinning existed are pinned to linux.',
+      },
+    },
+    required: ['id', 'name', 'format', 'cookie_count', 'origins', 'state_bytes', 'archive', 'saved_at', 'created_at', 'updated_at', 'exportable', 'metadata', 'fingerprint', 'external_id', 'exclusive_browser_id'],
+  },
+  BrowserProfileCostBreakdown: {
+    type: 'object',
+    description: 'The network part of the estimate, in US dollars at the list per-GiB prices.',
+    properties: { egress: { type: 'number' }, residential: { type: 'number' } },
+    required: ['egress', 'residential'],
+  },
+  BrowserProfileUsage: {
+    type: 'object',
+    description: 'What the browsers started from a saved profile sent: this region\'s browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). '
+      + 'Network only; a browser\'s compute is in GET /v1/browsers/{id} usage. An estimate, like a browser\'s: the newest minute or two is not in it.',
+    properties: {
+      profile_id: { type: 'string' },
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      browsers: { type: 'integer', description: 'This region\'s browsers started from the profile, deleted ones included.' },
+      egress_bytes: { type: 'integer', description: 'Bytes those browsers sent out, the residential proxy\'s included.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions: the profile\'s exit. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserProfileCostBreakdown'),
+    },
+    required: ['profile_id', 'estimate', 'browsers', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserProfileArchive: {
+    type: 'object',
+    description: 'One kept version of a full profile.',
+    properties: {
+      version: { type: 'integer', minimum: 1 },
+      bytes: { type: 'integer', description: 'The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it.' },
+      unpacked_bytes: { type: 'integer', description: 'The tar stream it decompresses to.' },
+      files: { type: 'integer' },
+      chromium_version: { type: 'string', description: 'The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer).' },
+      sha256: { type: 'string', description: 'Of the tar.zst.' },
+      source: { type: 'string', enum: ['capture', 'upload'] },
+      browser_id: { type: ['string', 'null'], description: 'The browser a capture came from.' },
+      saved_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['version', 'bytes', 'unpacked_bytes', 'files', 'chromium_version', 'sha256', 'source', 'browser_id', 'saved_at'],
+  },
+  BrowserFile: {
+    type: 'object',
+    description: 'One file of a browser: a page\'s download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.',
+    properties: {
+      name: { type: 'string', maxLength: 255 },
+      size: { type: 'integer', description: 'Bytes.' },
+      mime: { type: 'string', description: 'The type the name\'s extension says; application/octet-stream when none.' },
+      created_at: { type: 'string', format: 'date-time' },
+      sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Of the bytes, hex.' },
+    },
+    required: ['name', 'size', 'mime', 'created_at', 'sha256'],
+  },
+  BrowserUpload: {
+    allOf: [ref('BrowserFile'), {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). '
+            + 'A restricted browser\'s clients may name these files, and only these, in a file input.',
+        },
+      },
+      required: ['path'],
+    }],
+  },
+  BrowserDownloads: {
+    type: 'object',
+    description: 'What the browser\'s pages downloaded, newest first. Kept on the browser\'s disk through pause and resume, until deleted. '
+      + 'Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.',
+    properties: {
+      downloads: { type: 'array', items: ref('BrowserFile') },
+      running: {
+        type: 'array',
+        description: 'Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, received_bytes: { type: 'integer' }, total_bytes: { type: 'integer', description: '0 when the site gave no length.' },
+            started_at: { type: ['string', 'null'], format: 'date-time' },
+          },
+          required: ['name', 'received_bytes', 'total_bytes', 'started_at'],
+        },
+      },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer', description: 'A download over it is cancelled and not kept.' },
+      max_total_bytes: { type: 'integer', description: 'A download that would take the total over it, running ones counted, is cancelled and not kept.' },
+      max_files: { type: 'integer', description: 'Files kept in all; one more is cancelled and not kept.' },
+      truncated: { type: 'boolean', description: 'More than 1000 files: the newest 1000 are listed.' },
+    },
+    required: ['downloads', 'running', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'max_files', 'truncated'],
+  },
+  BrowserUploads: {
+    type: 'object',
+    description: 'The files put into the browser for its pages to upload, newest first.',
+    properties: {
+      uploads: { type: 'array', items: ref('BrowserUpload') },
+      total_bytes: { type: 'integer' },
+      max_file_bytes: { type: 'integer' },
+      max_total_bytes: { type: 'integer' },
+      truncated: { type: 'boolean' },
+    },
+    required: ['uploads', 'total_bytes', 'max_file_bytes', 'max_total_bytes', 'truncated'],
+  },
+  BrowserPlatform: {
+    type: 'string', enum: ['linux', 'windows', 'mac'],
+    description: 'The operating system a browser\'s fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.',
+  },
+  BrowserProfileMachine: {
+    type: 'object',
+    description: 'The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.',
+    properties: { platform: ref('BrowserPlatform') },
+    required: ['platform'],
+  },
+  BrowserStorageState: {
+    type: 'object',
+    description: 'Playwright\'s storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.',
+    properties: {
+      cookies: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' }, value: { type: 'string' }, domain: { type: 'string' }, path: { type: 'string' },
+            expires: { type: 'number', description: 'Unix seconds; -1 = a session cookie.' },
+            httpOnly: { type: 'boolean' }, secure: { type: 'boolean' },
+            sameSite: { type: 'string', enum: ['Strict', 'Lax', 'None'] },
+          },
+          required: ['name', 'value', 'domain'],
+        },
+      },
+      origins: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            origin: { type: 'string', description: 'e.g. https://example.com' },
+            localStorage: {
+              type: 'array',
+              items: { type: 'object', properties: { name: { type: 'string' }, value: { type: 'string' } }, required: ['name', 'value'] },
+            },
+          },
+          required: ['origin', 'localStorage'],
+        },
+      },
+    },
+  },
+  // Named, so each generated client names them once (an inline enum renumbers every later StatusN in the Python models).
+  BrowserSigningKeyJwk: {
+    type: 'object', description: 'A public key as a JWK, as the key directory lists it.',
+    properties: {
+      kty: { type: 'string', enum: ['OKP'] }, crv: { type: 'string', enum: ['Ed25519'] },
+      x: { type: 'string', description: 'base64url public key.' }, kid: { type: 'string', description: 'Its thumbprint.' },
+    },
+    required: ['kty', 'crv', 'x', 'kid'],
+  },
+  BrowserSigningKeySource: { type: 'string', enum: ['generated', 'uploaded'] },
+  BrowserSigningKeyStatus: {
+    type: 'string', enum: ['active', 'retiring', 'retired'],
+    description: '`retiring`: rotated, still published and signing until retires_at. `retired`: neither.',
+  },
+  BrowserSigningKey: {
+    type: 'object',
+    description: 'An organization\'s own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform\'s key. '
+      + 'Reads show the public key only; the private key is stored sealed and never returned.',
+    properties: {
+      id: { type: 'string', description: 'The key\'s JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.' },
+      name: { type: ['string', 'null'] },
+      public_key: ref('BrowserSigningKeyJwk'),
+      source: ref('BrowserSigningKeySource'),
+      signature_agent: {
+        type: 'string',
+        description: 'The Signature-Agent its signatures carry: Platinum\'s directory for the organization, or the directory URL given at create.',
+      },
+      directory_url: {
+        type: 'string',
+        description: 'Where Platinum serves this key\'s signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: '
+          + 'proxy your /.well-known/http-message-signatures-directory to it.',
+      },
+      status: ref('BrowserSigningKeyStatus'),
+      replaces: { type: ['string', 'null'], description: 'The key this one rotated.' },
+      replaced_by: { type: ['string', 'null'], description: 'The key that rotated this one.' },
+      retires_at: { type: ['string', 'null'], format: 'date-time' },
+      created_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'public_key', 'source', 'signature_agent', 'directory_url', 'status', 'replaces', 'replaced_by', 'retires_at', 'created_at'],
+  },
+  BrowserCredential: {
+    type: 'object',
+    description: 'A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. '
+      + 'Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser\'s own login step, '
+      + 'in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change '
+      + 'origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. '
+      + 'Enabled per organization: without the grant every route answers 404 credentials_not_enabled.',
+    properties: {
+      id: { type: 'string', description: 'bcr_<ulid>' },
+      name: { type: 'string', description: 'Unique in the organization; credentials are named by it or by id.' },
+      origins: { type: 'array', items: { type: 'string' }, description: 'The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.' },
+      login_url: { type: ['string', 'null'], description: 'Where a login starts when the call names no url; on one of the origins.' },
+      has_totp: { type: 'boolean', description: 'Whether it holds a TOTP secret, so a login answers a code step by itself.' },
+      last_used_at: { type: ['string', 'null'], format: 'date-time' },
+      last_outcome: { type: ['string', 'null'], description: 'The last login\'s status (BrowserLogin.status), or error:<code>.' },
+      created_at: { type: 'string', format: 'date-time' },
+      updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'origins', 'login_url', 'has_totp', 'last_used_at', 'last_outcome', 'created_at', 'updated_at'],
+  },
+  BrowserCredentialTotp: {
+    description: 'A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. '
+      + 'Never returned; the browser is sent only the codes of the 30-second windows around a login.',
+    oneOf: [
+      { type: 'string', maxLength: 2048 },
+      {
+        type: 'object', additionalProperties: false,
+        properties: {
+          secret: { type: 'string', maxLength: 512 }, digits: { type: 'integer', default: 6 }, period: { type: 'integer', default: 30 },
+          algorithm: { type: 'string', enum: ['SHA1', 'SHA256', 'SHA512'], default: 'SHA1' },
+        },
+        required: ['secret'],
+      },
+    ],
+  },
+  BrowserLoginStatus: {
+    type: 'string', enum: ['logged_in', 'no_login_form', 'login_failed', 'needs_code', 'other_origin', 'insecure', 'unexpected_form', 'cross_origin_form'],
+    description: 'logged_in: typed, and no login form is left (the session\'s cookies are now the browser\'s). no_login_form: nothing to type (already signed in, '
+      + 'or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked '
+      + 'for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential '
+      + 'does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. '
+      + 'unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. '
+      + 'cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.',
+  },
+  BrowserLogin: {
+    type: 'object',
+    properties: {
+      status: ref('BrowserLoginStatus'),
+      credential_id: { type: 'string' },
+      credential: { type: 'string', description: 'The credential\'s name.' },
+      origin: { type: ['string', 'null'], description: 'The origin the login tab ended on.' },
+      typed: {
+        type: 'object', description: 'What was typed (never the values).',
+        properties: { username: { type: 'boolean' }, password: { type: 'boolean' }, totp: { type: 'boolean' } },
+        required: ['username', 'password', 'totp'],
+      },
+      steps: { type: 'integer', description: 'Forms submitted (a username page, a password page and a code page are three).' },
+      cookies: { type: 'integer', description: 'Cookies copied into the browser\'s own context on logged_in.' },
+      duration_ms: { type: 'integer' },
+    },
+    required: ['status', 'credential_id', 'credential', 'origin', 'typed', 'steps', 'cookies', 'duration_ms'],
+  },
   // ── Inference (OpenAI-compatible, /v1/inference) ──
   InferenceModel: {
     type: 'object',
@@ -162,6 +964,39 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['error'],
   },
+  // ── Browser lifecycle events (/v1/browsers/events, browsers/events.ts) ──
+  BrowserEventType: {
+    type: 'string', enum: ['browser.created', 'browser.ready', 'browser.failed', 'browser.paused', 'browser.resumed', 'browser.deleted'],
+    description: 'Also the webhook event name (x-pt-event).',
+  },
+  BrowserEvent: {
+    type: 'object',
+    description: 'One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.',
+    properties: {
+      id: { type: 'string', description: 'bev_… The same id in the list and in the webhook delivery: dedupe on it.' },
+      type: ref('BrowserEventType'),
+      browser_id: { type: 'string' },
+      org_id: { type: 'string' },
+      status: { type: 'string', description: 'The browser status when the event was recorded (a Browser `status` value).' },
+      sandbox_id: { type: ['string', 'null'] },
+      region: { type: ['string', 'null'] },
+      seq: { type: 'integer', minimum: 1, description: '1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.' },
+      occurred_at: { type: 'string', format: 'date-time' },
+      reason: { type: 'string', description: 'Why the browser failed. browser.failed only.' },
+    },
+    required: ['id', 'type', 'browser_id', 'org_id', 'status', 'sandbox_id', 'region', 'seq', 'occurred_at'],
+  },
+  BrowserEventPage: {
+    type: 'object',
+    description: 'Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.',
+    properties: {
+      rows: { type: 'array', items: ref('BrowserEvent') },
+      has_more: { type: 'boolean' },
+      next_cursor: { type: ['string', 'null'] },
+      retention_days: { type: 'integer', description: 'Events older than this are not returned.' },
+    },
+    required: ['rows', 'has_more', 'next_cursor', 'retention_days'],
+  },
   // ── Billing (/v1/billing) ──
   StoredResourceKind: { type: 'string', enum: ['volume', 'volume_snapshot', 'scratch', 'worker_storage'], description: 'What the volume meter bills.' },
   MountImagePinCommit: {
@@ -169,7 +1004,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       commit_id: { type: 'string' }, sub_paths: { type: 'array', items: { type: 'string' } },
       last_used_at: { type: 'string', format: 'date-time' }, pinned_until: { type: 'string', format: 'date-time' },
-      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when retention alone would have expired this commit.' },
+      logical_bytes: { type: 'integer' }, beyond_retention: { type: 'boolean', description: 'True when the volume\'s retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.' },
     },
     required: ['commit_id', 'sub_paths', 'last_used_at', 'pinned_until', 'logical_bytes', 'beyond_retention'],
   },
@@ -202,6 +1037,17 @@ export const COMPONENTS: Record<string, JSON> = {
       amount_micros: { type: 'integer', description: 'The metered charge in µ$.' },
       ts: { type: 'string', format: 'date-time', description: 'When the charge settled.' },
       resource: { oneOf: [ref('BillingEventResource'), { type: 'null' }], description: 'Set on `volume.storage` events; null on the others.' },
+      browser: {
+        oneOf: [{
+          type: 'object',
+          properties: {
+            id: { type: 'string' }, metadata: { type: 'object', additionalProperties: { type: 'string' } },
+            profile_id: { type: ['string', 'null'], description: 'The saved profile (bpf_…) the browser started from; null when none.' },
+          },
+          required: ['id', 'metadata', 'profile_id'],
+        }, { type: 'null' }],
+        description: 'Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.',
+      },
     },
     required: ['id', 'cursor', 'sandbox_id', 'event_type', 'size_class', 'quantity', 'unit_price_micros', 'amount_micros', 'ts', 'resource'],
   },
@@ -311,6 +1157,7 @@ export const COMPONENTS: Record<string, JSON> = {
       direct: { type: 'boolean', description: 'tcp only: the port is also open on the host that runs the sandbox.' },
       direct_host: { type: 'string', description: 'tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.' },
       direct_url: { type: 'string', description: 'tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.' },
+      url_direct: { type: 'string', description: 'http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.' },
     },
     required: ['port', 'url', 'public'],
   },
@@ -319,6 +1166,32 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       stdout: { type: 'string' }, stderr: { type: 'string' },
       exit_code: { type: 'integer' }, error: { type: 'string' },
+    },
+    required: ['stdout', 'stderr', 'exit_code'],
+  },
+  CellResult: {
+    type: 'object',
+    description: 'One output of a context cell: the last expression\'s value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).',
+    properties: { type: { type: 'string' }, data: { type: 'string' } },
+    required: ['type', 'data'],
+  },
+  CellException: {
+    type: 'object',
+    description: 'The exception a context cell raised. ContextLost: the interpreter exited during the cell.',
+    properties: { name: { type: 'string' }, value: { type: 'string' }, traceback: { type: 'string' } },
+    required: ['name', 'value', 'traceback'],
+  },
+  RunCodeResult: {
+    type: 'object',
+    properties: {
+      stdout: { type: 'string' }, stderr: { type: 'string' },
+      exit_code: { type: 'integer' }, error: { type: 'string' },
+      duration_ms: { type: 'integer' }, lang: { type: 'string' },
+      context: { type: 'string', description: 'With a context: its name.' },
+      results: { type: 'array', items: ref('CellResult'), description: 'With a context: the cell\'s outputs.' },
+      exception: { oneOf: [ref('CellException'), { type: 'null' }], description: 'With a context: what the cell raised, or null.' },
+      context_started: { type: 'boolean', description: 'With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).' },
+      timed_out: { type: 'boolean', description: 'With a context: the cell was interrupted at timeout_ms; the context keeps its state.' },
     },
     required: ['stdout', 'stderr', 'exit_code'],
   },
@@ -380,6 +1253,30 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['source', 'path', 'sources', 'exists', 'lines', 'truncated'],
   },
+  SandboxEvent: {
+    type: 'object',
+    description: 'One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.',
+    properties: {
+      id: { type: 'string', description: 'Opaque event id; pass the last one as ?before= for the next page.' },
+      time: { type: 'string', format: 'date-time' },
+      type: {
+        type: 'string',
+        description: 'start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.',
+      },
+      severity: { type: 'string', enum: ['info', 'warn', 'error'] },
+      message: { type: 'string', description: 'A short sentence for people. Do not parse it; use `type`.' },
+      detail: { type: 'object', additionalProperties: { type: 'number' }, description: 'Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.' },
+    },
+    required: ['id', 'time', 'type', 'severity', 'message', 'detail'],
+  },
+  SandboxEvents: {
+    type: 'object',
+    properties: {
+      events: { type: 'array', items: ref('SandboxEvent'), description: 'Newest first.' },
+      next_cursor: { type: ['string', 'null'], description: 'Pass as ?before= to read older events; null when there are none.' },
+    },
+    required: ['events', 'next_cursor'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -388,12 +1285,12 @@ export const COMPONENTS: Record<string, JSON> = {
       orgId: { type: 'string' },
       templateId: { type: 'string' },
       hostId: { type: ['string', 'null'] },
+      expires_at: { type: ['string', 'null'], format: 'date-time', description: 'Hard lifetime (ttl_seconds): deleted at this time; null = none.' },
       state: {
         type: 'string',
-        enum: ['pending', 'provisioning', 'starting', 'running', 'stopping',
-               'stopped', 'resuming', 'restoring', 'migrating', 'archiving',
-               'archived', 'unarchiving', 'failed-provision',
-               'failed-start', 'lost', 'deleted'],
+        // sandboxState.ts: what a row can hold, plus three values kept for
+        // published clients (pending, failed-provision and lost are never written).
+        enum: [...API_SANDBOX_STATES],
       },
       type: { type: 'string', enum: ['persistent', 'ephemeral'] },
       region: { type: ['string', 'null'] },
@@ -406,7 +1303,7 @@ export const COMPONENTS: Record<string, JSON> = {
       diskGb: { type: 'integer' },
       runtime: { type: 'string', description: 'Execution backend; one of GET /v1/runtimes. Default microvm.' },
       worker: { type: ['string', 'null'], description: "A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root." },
-      pool: { type: ['string', 'null'], description: 'Host pool the create asked for (`pool`); null = none, the general fleet only.' },
+      pool: { type: ['string', 'null'], description: 'Host pool the create was placed by: the one it asked for (`pool`), or its organization\'s default pool when it named none and one is set; null = none, the general fleet only.' },
       poolFallback: { type: ['string', 'null'], description: "The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox." },
       placedPool: { type: ['string', 'null'], description: "Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed." },
       vsockCid: { type: ['integer', 'null'] },
@@ -420,6 +1317,7 @@ export const COMPONENTS: Record<string, JSON> = {
       memory_saved: { type: ['boolean', 'null'], description: 'Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).' },
       deletedAt: { type: ['string', 'null'] },
       autoResume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.' },
+      max_cost_usd: { type: ['number', 'null'], description: 'Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.' },
       volume_mounts: { type: 'array', items: ref('VolumeMount'), description: 'Present when Volumes are enabled for the org.' },
       root_disk: { oneOf: [ref('RootDisk'), { type: 'null' }], description: "The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved." },
       scratch_disk: { oneOf: [ref('ScratchDisk'), { type: 'null' }], description: "The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none." },
@@ -493,6 +1391,8 @@ export const COMPONENTS: Record<string, JSON> = {
       pool: { type: ['string', 'null'], description: 'Host pool requested; null = none.' },
       pool_fallback: { type: ['string', 'null'], description: "'any' | 'none'; null without a pool." },
       placed_pool: { type: ['string', 'null'], description: "Host pool it landed in ('general' or the requested pool)." },
+      expires_at: { type: 'string', format: 'date-time', description: 'Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.' },
+      runner: ref('RunnerInfo'),
       exposed: { type: 'array', items: ref('ExposedPort') },
       volume_mounts: { type: 'array', items: ref('VolumeMount') },
       mounts_unavailable: { type: 'boolean', description: 'Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.' },
@@ -510,6 +1410,7 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: {
       region: { type: 'string' }, label: { type: 'string' },
       gpuAvailable: { type: 'boolean' },
+      api_url: { type: 'string', description: 'The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.' },
     },
     required: ['region'],
   },
@@ -522,6 +1423,20 @@ export const COMPONENTS: Record<string, JSON> = {
     required: ['id', 'name', 'state'],
   },
   // ── Volumes v1 ──
+  VolumeRetention: {
+    description: 'A block volume\'s own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume\'s stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.',
+    oneOf: [
+      { type: 'object', additionalProperties: false, required: ['mode'], properties: {
+        mode: { type: 'string', const: 'never_expire' },
+        max_stored_bytes: { type: ['integer', 'null'], minimum: 1073741824, description: 'A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.' },
+      } },
+      { type: 'object', additionalProperties: false, required: ['mode', 'days', 'keep_last'], properties: {
+        mode: { type: 'string', const: 'window' },
+        days: { type: 'integer', minimum: 1, maximum: 3650, description: 'Every commit younger than this many days is kept (the head\'s thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).' },
+        keep_last: { type: 'integer', minimum: 1, maximum: 100000, description: 'The newest this many head commits are kept, however old.' },
+      } },
+    ],
+  },
   Volume: {
     type: 'object',
     description: 'A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.',
@@ -529,6 +1444,7 @@ export const COMPONENTS: Record<string, JSON> = {
       id: { type: 'string', description: 'vol_<ulid>' },
       name: { type: 'string' },
       kind: { type: 'string', enum: ['volume'] },
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.' },
       temporary: { type: 'boolean', description: 'Deleted 10 minutes after its last heartbeat or live mount.' },
       head_commit_id: { type: ['string', 'null'] },
       size_limit_bytes: { type: 'integer', description: 'The filesystem size; the tier cap.' },
@@ -541,8 +1457,67 @@ export const COMPONENTS: Record<string, JSON> = {
       updated_at: { type: 'string' },
       last_commit_at: { type: ['string', 'null'] },
       live_mounts: { type: 'integer' },
+      mounted_by: { type: 'array', description: 'GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] } }, required: ['id', 'name'] } },
+      mount_summary: { type: 'object', description: 'GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key\'s sandbox counts its key\'s creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.', properties: {
+        sandboxes: { type: 'integer' }, read_only: { type: 'integer' }, user_count: { type: 'integer' },
+        users: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, name: { type: ['string', 'null'] }, email: { type: ['string', 'null'] }, image: { type: ['string', 'null'] }, sandboxes: { type: 'integer' } }, required: ['id', 'name', 'email', 'image', 'sandboxes'] } },
+      }, required: ['sandboxes', 'read_only', 'user_count', 'users'] },
+      source: { oneOf: [ref('VolumeSource'), { type: 'null' }], description: 'The connected bucket, when one is.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention (PATCH); null: the default policy.' },
+      durability: { type: 'string', description: 'The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.' },
+      durability_effective: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.' },
+      durability_fallback_reason: { type: ['string', 'null'], description: 'GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.' },
     },
     required: ['id', 'name', 'kind', 'temporary', 'head_commit_id', 'size_limit_bytes', 'created_at'],
+  },
+  VolumeSourceRun: {
+    type: 'object',
+    description: 'One sync run of a connected bucket: what it copied, kept and refused.',
+    properties: {
+      id: { type: 'string', description: 'vsr_<ulid>' },
+      direction: { type: 'string', enum: ['import', 'export', 'verify'] },
+      state: { type: 'string', enum: ['queued', 'running', 'done', 'failed', 'canceled'] },
+      created_at: { type: 'string' }, started_at: { type: ['string', 'null'] }, finished_at: { type: ['string', 'null'] },
+      copied: { type: 'integer' }, copied_bytes: { type: 'integer' }, unchanged: { type: 'integer' },
+      skipped: { type: 'integer', description: 'Keys that cannot be files, and paths only on one side (deletes are never copied).' },
+      conflicts: { type: 'integer', description: 'Changed in both the bucket and the volume since the last sync; neither side was written.' },
+      failed: { type: 'integer', description: 'Copies that failed; for a verify run, objects missing from the volume or different in size or content.' },
+      scanned: { type: 'integer', description: 'Objects of the bucket listing an import or verify has gone through.' },
+      scanned_bytes: { type: 'integer', description: 'The listed sizes of those objects.' },
+      resumable: { type: 'boolean', description: 'A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.' },
+      summary: { type: 'object', additionalProperties: { type: 'number' }, description: 'A verify run\'s counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.' },
+      problems: { type: 'array', maxItems: 100, items: { type: 'object', properties: { path: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'reason'] } },
+      error: { type: ['object', 'null'], properties: { code: { type: 'string' }, message: { type: 'string' } } },
+    },
+    required: ['id', 'direction', 'state', 'created_at', 'copied', 'conflicts'],
+  },
+  VolumeSource: {
+    type: 'object',
+    description: 'A bucket connected to a volume. Its access keys are never returned.',
+    properties: {
+      id: { type: 'string', description: 'vsrc_<ulid>' },
+      provider: { type: 'string', enum: ['aws', 'r2', 'gcs', 'tigris', 'custom'] },
+      endpoint: { type: 'string' }, region: { type: 'string' }, bucket: { type: 'string' },
+      prefix: { type: 'string', description: 'Keys under it are the volume files; empty for the whole bucket.' },
+      state: { type: 'string', enum: ['importing', 'exporting', 'verifying', 'ready', 'error'] },
+      error: { type: ['object', 'null'], properties: { code: { type: 'string' }, message: { type: 'string' } } },
+      last_import_at: { type: ['string', 'null'] }, last_export_at: { type: ['string', 'null'] }, created_at: { type: 'string' },
+      last_run: { oneOf: [ref('VolumeSourceRun'), { type: 'null' }] },
+    },
+    required: ['id', 'provider', 'endpoint', 'region', 'bucket', 'prefix', 'state', 'created_at'],
+  },
+  VolumeSourceInput: {
+    type: 'object',
+    description: 'A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint.',
+    properties: {
+      provider: { type: 'string', enum: ['aws', 'r2', 'gcs', 'tigris', 'custom'] },
+      bucket: { type: 'string' }, prefix: { type: 'string' },
+      region: { type: 'string', description: 'Default us-east-1 for aws, auto otherwise.' },
+      endpoint: { type: 'string', description: 'r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3).' },
+      access_key_id: { type: 'string', writeOnly: true }, secret_access_key: { type: 'string', writeOnly: true },
+      session_token: { type: 'string', writeOnly: true, description: 'Temporary credentials\' session token; sealed with the keys.' },
+    },
+    required: ['provider', 'bucket', 'access_key_id', 'secret_access_key'],
   },
   LegacyVolume: {
     type: 'object',
@@ -589,6 +1564,7 @@ export const COMPONENTS: Record<string, JSON> = {
       type: { type: 'string', enum: ['file', 'dir', 'symlink', 'other'] },
       size: { type: 'integer' },
       mtime: { type: 'integer', description: 'Unix milliseconds.' },
+      version: { type: 'string', description: 'Shared volumes: the file\'s version, its read ETag and the If-Match a write names. Equal versions are the same bytes.' },
     },
     required: ['path', 'type', 'size', 'mtime'],
   },
@@ -611,6 +1587,17 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { path: { type: 'string' }, reason: { type: 'string' } },
     required: ['path', 'reason'],
   },
+  OnBehalfOf: {
+    type: 'object',
+    description: 'Who the authenticated caller wrote a commit for, in the caller\'s own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.',
+    properties: {
+      kind: { type: 'string', minLength: 1, maxLength: 32, description: 'e.g. user, agent, system.' },
+      id: { type: 'string', minLength: 1, maxLength: 128, description: 'An opaque id in the caller\'s system.' },
+      label: { type: 'string', minLength: 1, maxLength: 200, description: 'A display name.' },
+    },
+    required: ['kind', 'id', 'label'],
+    additionalProperties: false,
+  },
   VolumeCommit: {
     type: 'object',
     properties: {
@@ -621,15 +1608,47 @@ export const COMPONENTS: Record<string, JSON> = {
       parent_id: { type: ['string', 'null'] }, base_id: { type: ['string', 'null'] },
       merged_from: { type: 'array', items: { type: 'string' } },
       author: { type: 'object', properties: { kind: { type: 'string' }, id: { type: ['string', 'null'] }, mount_id: { type: ['string', 'null'] } } },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume\'s own commits, and on commits no API call names (fork, a sandbox mount\'s commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.' },
+      message: { type: ['string', 'null'], description: 'Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume\'s own commits; the earlier block commits of a volume moved from block to shared keep theirs.' },
       created_at: { type: 'string' },
       logical_bytes: { type: 'integer' }, file_count: { type: 'integer' },
       overwritten_count: { type: 'integer' },
       tags: { type: 'array', items: { type: 'string' } },
+      redacted_at: { type: ['string', 'null'], description: 'When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.' },
       stats: { type: 'object', additionalProperties: true },
       overwritten: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
       skipped: { type: 'array', items: ref('PathReport'), description: 'Only on GET …/commits/{ref}.' },
     },
     required: ['id', 'volume_id', 'on_head', 'kind', 'created_at'],
+  },
+  VolumeRedaction: {
+    type: 'object',
+    description: 'One redaction of a block volume\'s versions. Never holds file content: removed_paths are the paths each redacted version added or changed.',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' },
+      state: { type: 'string', enum: ['running', 'cleaning', 'done', 'failed'], description: 'running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.' },
+      dry_run: { type: 'boolean' },
+      commits: { type: 'array', items: { type: 'string' } },
+      reason: { type: 'string' },
+      requested_by: { type: 'object', properties: { api_key_id: { type: ['string', 'null'] }, user_id: { type: ['string', 'null'] } } },
+      created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] },
+      removed_paths: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, paths: { type: 'array', items: { type: 'string' } } } } },
+      plan: {
+        type: 'object',
+        properties: {
+          versions: { type: 'array', items: { type: 'object', properties: { commit_id: { type: 'string' }, base_id: { type: ['string', 'null'], description: 'The version its content is measured against.' }, sub_path: { type: 'string' } } } },
+          holders: { type: 'array', description: 'Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.', items: { type: 'object', properties: { commit_id: { type: 'string' }, live: { type: 'array', items: { type: 'object', properties: { path: { type: ['string', 'null'] }, owner: { type: 'string', enum: ['file', 'journal', 'metadata'] }, units: { type: 'integer' } } } }, residue_units: { type: 'integer' }, journal_units: { type: 'integer' } } } },
+          scrub: { type: 'array', items: { type: 'string' }, description: 'The holders that get a new image with the units zeroed; every file reads as before.' },
+          units: { type: ['integer', 'null'], description: '4 KiB units of redacted content.' },
+          journal_units: { type: ['integer', 'null'] },
+          forks: { type: 'array', items: { type: 'object', properties: { volume_id: { type: 'string' }, name: { type: 'string' }, commit_id: { type: 'string' } } } },
+          blockers: { type: ['object', 'null'], additionalProperties: true, description: 'mounts, replicas, uploads, merges, unflushed, sub_path_versions.' },
+          refusal: { type: ['object', 'null'], additionalProperties: true, description: 'The refusal the redaction would get (dry run) or got.' },
+        },
+      },
+      error: { type: ['object', 'null'], additionalProperties: true },
+    },
+    required: ['id', 'volume_id', 'state', 'dry_run', 'commits', 'reason', 'created_at', 'plan'],
   },
   CommitResult: {
     type: 'object',
@@ -644,6 +1663,17 @@ export const COMPONENTS: Record<string, JSON> = {
       duration_ms: { type: 'integer' },
     },
     required: ['commit_id', 'outcome', 'head_commit_id', 'overwritten', 'skipped'],
+  },
+  SharedfsFileWrite: {
+    type: 'object',
+    description: 'A shared volume\'s answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume\'s version that holds it.',
+    properties: {
+      outcome: { type: 'string', enum: ['created', 'moved', 'removed', 'updated'] },
+      commit_id: { type: 'string', description: 'The same value as stamp.' },
+      stamp: { type: 'string' },
+      path: { type: 'string', description: 'The folder created, the path moved to, or the path removed.' },
+    },
+    required: ['outcome', 'commit_id', 'stamp', 'path'],
   },
   VolumeMount: {
     type: 'object',
@@ -660,17 +1690,18 @@ export const COMPONENTS: Record<string, JSON> = {
       dirty_bytes: { type: 'integer' }, unflushed: { type: 'boolean' },
       error: { type: ['string', 'null'], description: 'Why the mount could not last catch up, commit or pull; null when the last attempt worked.' },
       share: { type: 'string', enum: ['node', 'private'], description: 'The share mode the attach asked for ("private" when it named none).' },
-      share_effective: { type: 'string', enum: ['node', 'private'], description: 'The share mode the mount actually runs.' },
-      share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private (flag_off, draining, root, not_drive, host_too_old, guest_lacks_nodefs, not_implemented, replica_elsewhere, replica_closing, replica_host_full); null otherwise.' },
+      share_effective: { type: 'string', enum: ['node', 'private'], description: 'What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).' },
+      share_fallback_reason: { type: ['string', 'null'], description: 'Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise.' },
       stale: { type: 'boolean', description: 'The volume\'s head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.' },
-      durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit" (every mount today): once a commit carrying it is stored, not when fsync returns.' },
+      durability: { type: 'string', enum: ['commit', 'node', 'peer'], description: 'When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.' },
+      durability_fallback_reason: { type: ['string', 'null'], description: 'Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.' },
       exclusive: { type: 'boolean', description: 'The volume\'s one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.' },
       required: { type: 'boolean', description: 'false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.' },
       code: { type: ['string', 'null'], description: 'Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.' },
       retry_at: { type: ['string', 'null'], description: 'When the platform next tries a held "pending" optional mount; null otherwise.' },
       attempts: { type: 'integer', description: 'How many times the platform has tried a held optional mount again.' },
-      bytes: { type: ['integer', 'null'], description: 'sub_path_too_large: the size of the folder.' },
-      max_bytes: { type: ['integer', 'null'], description: 'sub_path_too_large: the largest folder a sub_path mount may take.' },
+      bytes: { type: ['integer', 'null'], description: 'Older mounts only (sub_path_too_large): the size of the folder.' },
+      max_bytes: { type: ['integer', 'null'], description: 'Older mounts only (sub_path_too_large): the folder cap they were judged by.' },
       created_at: { type: 'string' },
     },
     required: ['id', 'sandbox_id', 'volume_id', 'mount_path', 'read_only', 'state'],
@@ -699,10 +1730,10 @@ export const COMPONENTS: Record<string, JSON> = {
       read_only: { type: 'boolean', default: false },
       subdir: { type: 'string', description: 'Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.' },
       ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.' },
-      exclusive: { type: 'boolean', default: false, description: 'Preview, off unless enabled for the organization, and only with root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of the sandbox mounts a copy of it. Read/write, the whole volume (no subdir, no ref), share "private" only. Map form only.' },
+      exclusive: { type: 'boolean', default: false, description: 'Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session\'s writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.' },
       delete_with_sandbox: { type: 'boolean', default: false, description: 'With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.' },
       required: { type: 'boolean', default: true, description: 'false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' },
-      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.' },
+      share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' },
     },
     required: ['volume'],
   },
@@ -715,16 +1746,18 @@ export const COMPONENTS: Record<string, JSON> = {
       max: { type: 'integer', description: 'On a refusal of a limit: the limit.' },
       used: { type: 'integer', description: 'On a refusal of a limit: what is held now, when known.' },
       requested: { type: 'integer', description: 'On a refusal of a limit: what the call would add, when known.' },
+      max_without_max_stored_bytes: { type: 'integer', description: 'On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.' },
+      reason: { type: 'string', description: 'A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.' },
     },
     required: ['error', 'code'],
   },
   VolumeLimitsOfVolume: {
     type: 'object',
-    description: 'The limits of one volume. A folder a sandbox mounts by sub_path holds at most sub_path_max_bytes; a write that would take a mounted folder past it is refused 422 sub_path_too_large.',
+    description: 'The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.',
     properties: {
       size_bytes: { type: 'integer', description: 'The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".' },
-      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes".' },
-      sub_path_max_bytes: { type: 'integer', description: 'The folder-mount cap: the sum of file sizes a sub_path mount may hold.' },
+      stored_bytes: { type: 'integer', description: 'Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".' },
+      sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.' },
       max_file_bytes: { type: 'integer', description: 'One file, at most. Past it an upload plan answers 413 file_too_large.' },
       single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.' },
     },
@@ -753,7 +1786,7 @@ export const COMPONENTS: Record<string, JSON> = {
           type: 'object',
           properties: {
             logical_bytes: { type: 'integer' }, free_bytes: { type: 'integer', description: 'size_bytes - logical_bytes; the filesystem keeps some of it for metadata.' },
-            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations.' },
+            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.' },
             file_count: { type: 'integer' },
           },
           required: ['logical_bytes', 'free_bytes', 'stored_bytes', 'file_count'],
@@ -837,7 +1870,12 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   Health: {
     type: 'object',
-    properties: { status: { type: 'string' }, ts: { type: 'string' } },
+    properties: {
+      status: { type: 'string' },
+      ts: { type: 'string' },
+      version: { type: 'string', description: 'The build this process runs, as `git:<sha>`.' },
+      commit: { type: ['string', 'null'], description: 'The git commit of that build; null when not a git build.' },
+    },
     required: ['status', 'ts'],
   },
   SandboxCloneResult: {
@@ -878,6 +1916,12 @@ export const COMPONENTS: Record<string, JSON> = {
         description: 'Request header names the proxy may write the value into. Framing headers are rejected.',
       },
       on_echo: { type: 'string', enum: ['block', 'redact'] },
+      mode: {
+        type: 'string', enum: ['header', 'placeholder'],
+        description: 'header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. '
+          + 'placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, '
+          + 'in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.',
+      },
       created_at: { type: 'string' },
       created_by: { type: ['string', 'null'] },
       last_used_at: { type: ['string', 'null'] },
@@ -910,7 +1954,8 @@ export const COMPONENTS: Record<string, JSON> = {
         type: 'object',
         properties: {
           secret: { type: 'string', description: 'Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.' },
-          alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.' },
+          alias: { type: 'string', description: 'Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case).' },
+          env: { type: 'string', description: 'Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`.' },
           header: { type: 'string', description: 'Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.' },
         },
         required: ['secret'],
@@ -930,7 +1975,10 @@ export const COMPONENTS: Record<string, JSON> = {
       alias: { type: 'string' },
       env_name: { type: 'string', description: 'Always equal to `alias`.' },
       hosts: { type: 'array', items: { type: 'string' }, description: 'EXACT hostnames this credential may be spent against.' },
-      header: { type: ['string', 'null'], description: 'Header the derive actually placed it in — the outcome, not the request.' },
+      header: { type: ['string', 'null'], description: 'Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.' },
+      mode: { type: 'string', enum: ['header', 'placeholder'] },
+      env: { type: 'string', description: 'Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.' },
+      headers: { type: 'array', items: { type: 'string' }, description: 'Placeholder mode only: the headers the placeholder may be swapped in.' },
       on_echo: { type: ['string', 'null'], enum: ['block', 'redact', null] },
       gen: { type: ['integer', 'null'] },
       state: {
@@ -975,7 +2023,131 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['sandbox_id', 'epoch', 'leased_epoch', 'state', 'implied_egress', 'secrets'],
   },
+  // ── Platinum Browsers: cost guardrails (browsers/limits.ts, browsers/usage.ts) ──
+  BrowserUsage: {
+    type: 'object',
+    description: 'An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests '
+      + 'come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current '
+      + 'per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.',
+    properties: {
+      estimate: { type: 'boolean', description: 'Always true: these numbers are an estimate, not the bill.' },
+      since: { type: 'string', description: 'The browser\'s creation.' },
+      running_seconds: { type: 'integer', description: 'Billed running time: vCPU-seconds over the sandbox\'s vCPUs.' },
+      egress_bytes: { type: 'integer', description: 'Bytes the browser sent to the internet.' },
+      residential_bytes: { type: 'integer', description: 'Bytes through the residential (managed) proxy, both directions. Billed on top of egress.' },
+      estimated_cost_usd: { type: 'number', description: 'The sum of breakdown_usd.' },
+      breakdown_usd: ref('BrowserCostBreakdown'),
+      final: {
+        type: 'boolean',
+        description: 'Only for an organization with the browserAccounts grant. true once a deleted browser\'s usage no longer changes: 2 minutes or more '
+          + 'after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser '
+          + 'from the usage you read once this is true.',
+      },
+    },
+    required: ['estimate', 'since', 'running_seconds', 'egress_bytes', 'residential_bytes', 'estimated_cost_usd', 'breakdown_usd'],
+  },
+  BrowserCostBreakdown: {
+    type: 'object',
+    description: 'Estimated dollars by what was used.',
+    properties: {
+      compute: { type: 'number', description: 'vCPU and RAM while running.' },
+      storage: { type: 'number', description: 'Disk, when the installation bills storage.' },
+      requests: { type: 'number' },
+      egress: { type: 'number' },
+      residential: { type: 'number' },
+    },
+    required: ['compute', 'storage', 'requests', 'egress', 'residential'],
+  },
+  BrowserLimits: {
+    type: 'object',
+    description: 'GET /v1/browsers/limits. The organization\'s running browsers against how many its resource pool fits, and how many more a create '
+      + 'would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.',
+    properties: {
+      running: { type: 'integer', description: 'Browsers whose sandbox runs now; the same count as the list\'s X-Total-Running header.' },
+      max_running: { type: 'integer', description: 'Browsers the pool fits with nothing else running: the organization\'s ceiling, not a promise that the region has room for them.' },
+      available: { type: 'integer', description: 'Browsers a create would place now: what the pool has room for beside everything the organization runs '
+        + '(its sandboxes included), and no more than the region\'s machines can take, each browser whole on one machine. 0 while no machine has room '
+        + 'for one browser, however much room the pool or the region has in total.' },
+      browser_size: ref('BrowserSize'),
+      pool: ref('BrowserPoolUse'),
+      default_idle_timeout_minutes: { type: 'integer', description: 'The idle_timeout_minutes a create that names none gets: the organization\'s default, 0 = never.' },
+      default_platform: { allOf: [ref('BrowserPlatform')], description: 'The platform a new browser\'s fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.' },
+      max_duration_minutes_max: { type: 'integer', description: 'The largest max_duration_minutes a create takes.' },
+      prices: ref('BrowserPrices'),
+    },
+    required: ['running', 'max_running', 'available', 'browser_size', 'pool', 'default_idle_timeout_minutes', 'default_platform', 'max_duration_minutes_max', 'prices'],
+  },
+  BrowserPrices: {
+    type: 'object',
+    description: 'What a browser bills at now, in US dollars, read from the live pricing configuration.',
+    properties: {
+      residential_gib_usd: { type: 'number', description: 'Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.' },
+      egress_gib_usd: { type: 'number', description: 'Per GiB the browser sends to the internet.' },
+      running_hour_usd: { type: 'number', description: 'One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.' },
+    },
+    required: ['residential_gib_usd', 'egress_gib_usd', 'running_hour_usd'],
+  },
+  BrowserSize: {
+    type: 'object',
+    description: 'The sandbox every browser runs in.',
+    properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolUse: {
+    type: 'object',
+    description: 'Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.',
+    properties: { cpu: ref('BrowserPoolResource'), ram_mb: ref('BrowserPoolResource'), disk_gb: ref('BrowserPoolResource') },
+    required: ['cpu', 'ram_mb', 'disk_gb'],
+  },
+  BrowserPoolResource: {
+    type: 'object',
+    properties: { used: { type: 'integer' }, cap: { type: 'integer' } },
+    required: ['used', 'cap'],
+  },
 };
+
+// The outbound policy a create's `network` and POST /v1/sandboxes/{id}/network take (api/network.ts NetworkInputZ,
+// which also accepts the camelCase spellings). Lists hold at most 64 entries of at most 300 characters.
+const egressList = (description: string): JSON => ({ type: 'array', maxItems: 64, items: { type: 'string', maxLength: 300 }, description });
+const NetworkSpec: JSON = {
+  type: 'object',
+  properties: {
+    allow_out: egressList('IP addresses, CIDR blocks, hostnames and `*.` wildcards to allow. A hostname allow needs deny_out ["0.0.0.0/0"].'),
+    deny_out: egressList('IP addresses and CIDR blocks to block. "0.0.0.0/0" blocks everything allow_out does not name.'),
+    rules: {
+      type: 'object',
+      description: 'Headers injected into requests to one host, keyed by hostname: {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}. At most 8 rules per host.',
+      additionalProperties: {
+        type: 'array', maxItems: 8,
+        items: { type: 'object', properties: { transform: { type: 'object', properties: { headers: { type: 'object', additionalProperties: { type: 'string' } } } } } },
+      },
+    },
+    residential_proxy: {
+      description: 'Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform\'s residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. '
+        + 'A targeted exit is looked up through the sandbox\'s own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}.',
+      oneOf: [
+        { type: 'boolean' },
+        {
+          type: 'object', additionalProperties: false,
+          properties: {
+            country: { type: 'string', maxLength: 8 },
+            state: { type: 'string', maxLength: 16, description: 'ISO 3166-2, e.g. US-CA.' },
+            city: { type: 'string', maxLength: 200, description: 'City name; needs a country or a state.' },
+            asn: { oneOf: [{ type: 'integer', minimum: 1, maximum: 4294967295 }, { type: 'string', maxLength: 16 }], description: 'Autonomous system number, e.g. 7922 or "AS7922".' },
+            network: { type: 'string', enum: ['residential', 'mobile'], description: 'Exit pool; residential is the default.' },
+            strict_target: { type: 'boolean', description: 'true: refuse an exit the lookup places outside the state or city. Needs a state or a city.' },
+            bypass: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } },
+          },
+        },
+      ],
+    },
+  },
+};
+const syncMode: JSON = {
+  type: 'string', enum: ['drive', 'git'],
+  description: '"drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.',
+};
+const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
 // Curated create request — one canonical key per option (no dual aliases). The
 // runtime CreateBody still accepts ram_mb+ramMb+env+envVars for compatibility.
@@ -985,9 +2157,11 @@ const CreateRequest: JSON = {
     template: { type: 'string', description: 'Pre-built template name or id. Mutually exclusive with image.' },
     image: ImageSpec,
     name: { type: 'string' },
-    type: { type: 'string', enum: ['persistent', 'ephemeral'] },
+    parent_id: { type: 'string', description: 'A running sandbox of this organization to create this one under (404 if missing). Set once: a sandbox never moves to another parent. GET /v1/sandboxes/{id}/children lists them.' },
+    network: { ...NetworkSpec, description: 'Outbound network policy, applied before the sandbox first boots.' },
+    allow_internet_access: allowInternetAccess,
     region: { type: 'string' },
-    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
+    pool: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,31}$', description: "Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool." },
     pool_fallback: { type: 'string', enum: ['any', 'none'], default: 'any', description: "When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`." },
     cpu: { type: 'integer', minimum: 1, maximum: 16 },
     ram_mb: { type: 'integer', minimum: 128, maximum: 65536, description: 'At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume).' },
@@ -1002,8 +2176,11 @@ const CreateRequest: JSON = {
     auto_archive_days: { type: 'integer', minimum: 0 },
     auto_delete_days: { type: 'integer', minimum: 0 },
     auto_resume: { type: 'boolean', default: true, description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. false = only POST /start or /resume brings it back.' },
+    max_cost_usd: { type: 'number', exclusiveMinimum: 0, maximum: 1000000, description: "Spend cap for this sandbox over its life, in dollars. It covers the sandbox and every descendant (parent_id): when their spend together reaches it, every running sandbox in the tree is stopped, and start, resume and a create under it answer 402 sandbox_budget_exhausted (budget_sandbox_id names the capped sandbox) until the cap is raised or cleared with PATCH. Omitted = no cap. A fork or clone gets the same cap for its own spend." },
     backup_interval_min: { type: 'integer', minimum: 0, maximum: 43200, description: 'Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60.' },
-    metadata: { type: 'object', additionalProperties: true },
+    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime (3600 for a runner).' },
+    runner: ref('RunnerSpec'),
+    metadata: { type: 'object', additionalProperties: true, description: 'The key `runner` is reserved (set only on runner VMs) and dropped from a caller\'s metadata.' },
     expose: {
       type: 'array', maxItems: 8,
       items: {
@@ -1039,7 +2216,343 @@ const CreateRequest: JSON = {
 };
 
 // ── request bodies, keyed "METHOD path" ──
+// on_behalf_of and message on a block volume's write, upload, copy, move,
+// removal, new folder or restore (vol/validate.ts): stored on the commit,
+// returned by history. A shared volume refuses them (422 sharedfs_unsupported).
+const onBehalfOfField: JSON = {
+  oneOf: [ref('OnBehalfOf'), { type: 'null' }],
+  description: 'Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given.',
+};
+const messageField: JSON = {
+  type: ['string', 'null'], minLength: 1, maxLength: 2000,
+  description: 'Why, recorded as the commit\'s message. Not blank, by the rule of OnBehalfOf\'s fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message.',
+};
+const SMALL_BODY = 'The body is read up to 64 KiB (413 payload_too_large past it).';
+const UPLOAD_BASE_ID_PLAN = 'A commit id: plan only while it is the volume\'s head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before.';
+const UPLOAD_BASE_ID_COMMIT = 'A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan\'s base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before.';
+const UPLOAD_PAIR = 'on_behalf_of and message are one pair: the commit call\'s pair when it names either one (the other is then null), else the plan\'s pair.';
+
 export const REQUEST_BODIES: Record<string, JSON> = {
+  'POST /v1/browsers': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      idle_timeout_minutes: { type: 'integer', minimum: 0, maximum: 43200, default: 0, description: 'Pause after this many idle minutes; 0 = never. Open CDP traffic is not counted as activity.' },
+      region: { type: 'string', description: 'Public region, as GET /v1/regions lists them.' },
+      max_duration_minutes: {
+        type: 'integer', minimum: 1, maximum: 10080,
+        description: 'The longest the browser runs in one go. Its clock starts when the browser is ready, and again at a resume or a CDP client waking it. '
+          + 'At expires_at it is paused, or deleted with on_expire "delete" (while its sandbox has a live child: paused, and deleted once the child is gone, unless resumed first). Omitted: no limit.',
+      },
+      on_expire: { type: 'string', enum: ['pause', 'delete'], default: 'pause', description: 'pause keeps the browser (memory, disk, cookies); delete removes it. Needs max_duration_minutes.' },
+      profile_id: { type: 'string', description: 'A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser\'s `browser_id`.' },
+      persist: {
+        type: 'boolean', default: false,
+        description: 'Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile\'s format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. '
+          + 'The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser\'s save-profile into it, answers 409 profile_in_use with the holder\'s browser_id.',
+      },
+      extensions: {
+        type: 'array', maxItems: 5, items: { type: 'string' },
+        description: 'Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. '
+          + 'An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page\'s own world ("world": "MAIN"); an extension\'s restricted_blockers say why not: 400 extension_not_allowed. '
+          + '500 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one.',
+      },
+      exclusive: {
+        type: 'boolean',
+        description: 'true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the '
+          + 'profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant.',
+      },
+      cdp_access: {
+        type: 'string', enum: ['full', 'restricted'], default: 'full',
+        description: 'restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), '
+          + 'Cookie and Set-Cookie headers, request bodies, stored site data or the browser\'s files. A refused method answers a CDP error. '
+          + 'A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. '
+          + 'With a sealed profile (exportable: false) it is "restricted" when left out, and "full" is refused with 400 sealed_profile_requires_restricted_cdp. '
+          + '500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.',
+      },
+      console_events: {
+        type: 'boolean', default: false,
+        description: 'false (the default): pages cannot tell a CDP client is attached. Playwright and Puppeteer turn on the Runtime domain, which makes Chromium '
+          + 'serialize every console call for the client, and pages time that (sites show "developer tools open" or "CDP detected"); the browser answers '
+          + 'that for them instead. What differs for the client: it gets none of the page\'s console calls or uncaught errors (page.on("pageerror") never '
+          + 'fires; page.on("console") hears only Chrome\'s own log entries, such as a failed resource load); an exposed function is a JavaScript stand-in for '
+          + 'the first moments of each new document, whose calls reach the client once the real one replaces it (a document the page leaves within those moments loses them); execution contexts have no uniqueId. '
+          + 'true: clients get the page\'s console calls and uncaught errors, and pages can tell a client is attached. 500 browser_console_events_failed when '
+          + 'it cannot be turned on. Fixed at create; kept across pause and resume.',
+      },
+      block_ads: {
+        type: 'boolean', default: false,
+        description: 'true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, '
+          + 'with or without a proxy: each fails inside the browser\'s machine before any DNS lookup or connection, so pages load with fewer '
+          + 'connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, '
+          + 'consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person\'s ad blocker, '
+          + 'which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be '
+          + 'set up. Fixed at create; kept across pause and resume.',
+      },
+      fingerprint: {
+        description: 'The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own.',
+        oneOf: [
+          { type: 'boolean', enum: [false] },
+          {
+            type: 'object', additionalProperties: false,
+            properties: {
+              country: { type: 'string', minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy\'s exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit\'s timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser\'s region reaches the internet from (us-east: America/New_York).' },
+              timezone: { type: 'string', description: 'IANA timezone, over the country\'s.' },
+              locale: { type: 'string', description: 'BCP 47 locale such as de-DE, over the country\'s first language.' },
+              platform: { type: 'string', enum: ['linux', 'windows', 'mac'], description: 'The operating system the browser presents. Default: the profile\'s pinned platform (BrowserProfile.fingerprint), else the installation\'s default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile\'s pin. With windows or mac the fonts and text rendering stay Linux\'s, which fingerprint checkers that compare them with the OS flag.' },
+            },
+          },
+        ],
+      },
+      proxy: ref('BrowserProxy'),
+      headful: { type: 'boolean', default: false, description: 'Run Chromium headful: a real window on a virtual 1920x1080 display, with a desktop font set and WebGL, instead of headless Chromium. The same sandbox size. Works with fingerprint (its screen is the display\'s) and proxy.' },
+      start_url: {
+        type: 'string', maxLength: 4096,
+        description: 'An http(s) URL the browser\'s start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. '
+          + 'The create answers once the navigation COMMITTED: the site\'s response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). '
+          + 'It opens last, after the proxy, the profile\'s cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. '
+          + 'With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium\'s DevTools port on any host), 400 otherwise. '
+          + 'A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium\'s reason (net::ERR_...), and the browser is cleaned up. '
+          + 'Omitted: the browser starts on about:blank.',
+      },
+      web_bot_auth: { type: 'boolean', default: false, description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth) under the platform\'s key, so sites that verify signed agents can recognise it. Keys are listed at /.well-known/http-message-signatures-directory. 400 web_bot_auth_unavailable when the installation has no key.' },
+      solve_captchas: { type: 'boolean', default: false, description: 'The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites\' terms may forbid automated solving.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it.'),
+      captcha: {
+        type: 'object', additionalProperties: false,
+        description: 'CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. '
+          + '"manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. '
+          + '403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth.',
+        properties: {
+          solve: { type: 'string', enum: ['auto', 'manual', 'off'] },
+          max_solves: { type: 'integer', minimum: 1, maximum: 100000, description: 'At most this many solves in the browser\'s life (the platform default caps it too).' },
+          max_spend_usd: { type: 'number', minimum: 0.001, maximum: 10000, description: 'At most this much spent on solves in the browser\'s life.' },
+          share_custom_proxy: { type: 'boolean', default: false, description: 'With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy\'s address and credentials for the solve. Default false. A managed proxy\'s exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).' },
+        },
+        required: ['solve'],
+      },
+      mode: {
+        type: 'string', enum: ['auto'],
+        description: 'auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it '
+          + '(a bot manager\'s block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. '
+          + 'It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, '
+          + 'and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. '
+          + '403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).',
+      },
+      record: {
+        type: 'boolean', default: false,
+        description: 'Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser\'s own recorder outside every page, '
+          + 'so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. '
+          + 'Works with headful, proxy, profile_id and cdp_access "restricted". 500 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.',
+      },
+      viewport: {
+        type: 'object', additionalProperties: false,
+        description: 'The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen '
+          + 'the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing '
+          + 'is emulated, so a page reads the same size from every API. Default: the fingerprint\'s drawn window. 400 for a headful browser, whose window fills its 1920x1080 display.',
+        properties: {
+          width: { type: 'integer', minimum: 500, maximum: 1920, description: 'CSS pixels. Headless Chromium draws no window narrower than 500.' },
+          height: { type: 'integer', minimum: 300, maximum: 1080 },
+        },
+        required: ['width', 'height'],
+      },
+      credentials: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20,
+        description: 'Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). '
+          + 'Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true '
+          + '(400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. '
+          + 'Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. '
+          + 'An unknown one, 404 credential_not_found.',
+      },
+    },
+  },
+  'POST /v1/browsers/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the organization: 1-64 letters, digits, "_" and "-".' },
+      origins: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10,
+        description: 'Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com.',
+      },
+      login_url: { type: 'string', description: 'Where a login starts by default: https, on one of the origins. Omitted: the first origin.' },
+      username: { type: 'string', maxLength: 1024, description: 'Write-only.' },
+      password: { type: 'string', minLength: 1, maxLength: 1024, description: 'Write-only.' },
+      totp_secret: ref('BrowserCredentialTotp'),
+    },
+    required: ['name', 'origins', 'username', 'password'],
+  },
+  'PATCH /v1/browsers/credentials/{id}': {
+    type: 'object', additionalProperties: false, description: 'Give at least one field. Resets the stop after refused logins.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      origins: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 10 },
+      login_url: { type: ['string', 'null'], description: 'null removes it.' },
+      username: { type: 'string', maxLength: 1024 },
+      password: { type: 'string', minLength: 1, maxLength: 1024 },
+      totp_secret: { oneOf: [ref('BrowserCredentialTotp'), { type: 'null' }], description: 'null removes it.' },
+    },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    type: 'object', additionalProperties: false,
+    properties: { credentials: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'Names or bcr_ ids.' } },
+    required: ['credentials'],
+  },
+  'POST /v1/browsers/{id}/login': {
+    type: 'object', additionalProperties: false,
+    description: 'The login starts at the credential\'s login_url (else its first origin): the caller names no URL.',
+    properties: {
+      credential: { type: 'string', description: 'An attached credential, by name or bcr_ id.' },
+    },
+    required: ['credential'],
+  },
+  'POST /v1/browsers/profiles': {
+    type: 'object',
+    description: 'Give a name, an external_id, or both.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64, description: 'Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder\'s `profile_id`). Left out with an external_id: the profile is named after it.' },
+      format: { type: 'string', enum: ['state', 'full'], default: 'state', description: 'full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.' },
+      exportable: { type: 'boolean', default: true, description: 'false makes a sealed profile: it loads and saves, and its state is never downloaded.' },
+      metadata: OwnerMetadata(' Returned on reads; GET /v1/browsers/profiles?metadata[key]=value lists the profiles that carry it.'),
+      external_id: {
+        type: 'string', minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered '
+          + 'as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
+    },
+  },
+  'PUT /v1/browsers/profiles/{id}/archive': {
+    type: 'string', format: 'binary',
+    description: 'A tar.zst of a Chromium user-data-dir (tar -C <dir> -cf - . | zstd), at most 256 MiB by default and 100 MiB through api.platinum.dev. Regular files and directories only, relative paths, a Last Version file. Checked whole before it is kept.',
+  },
+  'POST /v1/browsers/profiles/{id}/rollback': {
+    type: 'object',
+    properties: { version: { type: 'integer', minimum: 1, description: 'A kept version (GET /v1/browsers/profiles/{id}/versions).' } },
+    required: ['version'],
+  },
+  'PATCH /v1/browsers/profiles/{id}': {
+    type: 'object',
+    description: 'Give at least one field.',
+    properties: {
+      exportable: { type: 'boolean', description: 'false seals the profile, for good. true on a sealed profile is refused with 409 profile_sealed.' },
+      metadata: OwnerMetadata(' Replaces the profile\'s metadata whole.'),
+      external_id: {
+        type: ['string', 'null'], minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:@=+-]+$',
+        description: 'Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile\'s `profile_id`. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.',
+      },
+    },
+  },
+  'PUT /v1/browsers/profiles/{id}/state': ref('BrowserStorageState'),
+  'POST /v1/browsers/{id}/save-profile': {
+    type: 'object',
+    properties: {
+      profile_id: { type: 'string', description: 'The profile to save this running browser into: a new version of a full profile, or its storage state replaced. '
+        + 'Into a sealed profile only from a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed).' },
+      format: { type: 'string', enum: ['state', 'full'], description: 'The profile\'s own format when left out. full closes and restarts the browser\'s Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.' },
+      service_worker_cache: { type: 'boolean', default: false, description: 'Full only: keep the Cache API storage of service workers, which is left out by default.' },
+      require_origins: {
+        type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 2048 },
+        description: 'A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser\'s cookie jar must hold cookies for. '
+          + 'A cookie counts for an origin when the browser would send it there: its domain is the origin\'s host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. '
+          + 'A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile.',
+      },
+      min_cookies: {
+        type: 'integer', minimum: 1, maximum: 10000,
+        description: 'With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. '
+          + 'Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was.',
+      },
+    },
+    required: ['profile_id'],
+  },
+  'POST /v1/browsers/{id}/load-profile': {
+    type: 'object',
+    description: 'Load a profile into this running browser, replacing everything it stores: Chromium starts again on the profile\'s directory (a full profile), or on an empty one that the storage state is then loaded into (a state profile, or one with nothing saved). '
+      + 'Open tabs close and CDP connections drop. The browser keeps its fingerprint and exit. A sealed profile marks the browser: it saves only into sealed profiles from then on. '
+      + 'A sealed profile loads only into a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). '
+      + '409 browser_not_running; 409 persist_profile_mismatch when a persist browser is given a profile other than its own; 409 profile_chromium_newer.',
+    properties: { profile_id: { type: 'string', description: 'The profile to load (bpf_…).' } },
+    required: ['profile_id'],
+  },
+  'POST /v1/browsers/{id}/uploads': {
+    type: 'string', format: 'binary',
+    description: 'The file\'s bytes, with ?name=. Or multipart/form-data with exactly one file part (curl -F file=@invoice.pdf), '
+      + 'named by its filename unless ?name= is given. At most 100 MiB (less where the host transport takes less in one write; 413 payload_too_large), '
+      + 'and 1 GiB of uploads per browser (413 uploads_full). A file of the same name is replaced.',
+  },
+  'POST /v1/browsers/{id}/live-url': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      mode: { type: 'string', enum: ['view', 'control', 'drive'], default: 'view', description: 'view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'How long the link opens new connections. An open one stays until closed, revoked or rotated.' },
+      allowed_origins: {
+        type: 'array', items: { type: 'string', maxLength: 300 }, minItems: 1, maxItems: 20,
+        description: 'control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins '
+          + '(e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link\'s own address bar that would leave them is '
+          + 'stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser\'s guest, not by the page. Frames inside an allowed page '
+          + 'are not limited. The agent\'s own CDP connection is not limited. Omitted: no limit.',
+      },
+      allow_subdomains: { type: 'boolean', default: false, description: 'With allowed_origins: allow each origin\'s site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      instructions: { type: 'string', maxLength: 2000, description: 'What the person should do, shown on the live page.' },
+      timeout_seconds: { type: 'integer', minimum: 30, maximum: 3600, default: 600, description: 'The handoff ends by itself (timeout) after this.' },
+      block: { type: 'string', enum: ['input', 'all'], default: 'input', description: 'What connections made with the browser\'s CDP URL (the agent\'s) lose meanwhile.' },
+    },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      result: { type: 'string', enum: ['done', 'failed'], default: 'done' },
+      note: { type: 'string', maxLength: 500 },
+      handoff_id: { type: 'string', pattern: '^hnd_[0-9A-HJKMNP-TV-Z]{26}$', description: 'End only this handoff: 409 no_active_handoff when another one, or none, is active.' },
+    },
+  },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    type: 'object', additionalProperties: false,
+    description: 'One pass over the browser\'s open pages now: each open CAPTCHA (of `type`, when given) is solved and its token put in the page. Needs a browser created with captcha "manual" or "auto".',
+    properties: {
+      type: { type: 'string', enum: ['recaptcha_v2', 'recaptcha_v3', 'turnstile', 'cloudflare_challenge', 'aws_waf', 'geetest'] },
+      action: { type: 'string', maxLength: 200, description: 'reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site\'s own call.' },
+    },
+  },
+  'POST /v1/browsers/{id}/cdp-url': {
+    type: 'object',
+    properties: {
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600 },
+      rotate: { type: 'boolean', default: false, description: 'Invalidate every earlier CDP URL of this browser. Needs a running browser.' },
+    },
+  },
+  'POST /v1/browsers/signing-keys': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 64 },
+      signature_agent: { type: 'string', maxLength: 2048, description: 'Your own directory URL (https, no query). Omitted: Platinum hosts a directory for your organization.' },
+      private_key: {
+        description: 'Upload your own Ed25519 private key: PKCS#8 PEM, or a JWK with kty OKP, crv Ed25519 and d. Omitted: Platinum generates one. '
+          + 'Stored sealed and never returned. Any other kind of key is refused with 400 unsupported_key_type.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
+  'POST /v1/browsers/extensions': {
+    type: 'string', format: 'binary',
+    description: 'The extension: a CRX (version 2 or 3) or a zip of an unpacked extension, at most 10 MiB (40 MiB unpacked, 3000 files). '
+      + 'Send it raw (application/zip, application/x-chrome-extension or application/octet-stream), or as multipart/form-data with a `file` part and `name` and `allow_permissions` fields. '
+      + 'manifest_version 3 only. 400 extension_invalid names what is wrong; 413 payload_too_large past the size. '
+      + 'debugger, nativeMessaging, proxy and privacy are refused (400 extension_permission_refused) unless named in allow_permissions. At most 50 per organization (409 extension_limit); one upload at a time per organization (429 extension_upload_busy, Retry-After).',
+  },
+  'POST /v1/browsers/signing-keys/{id}/rotate': {
+    type: 'object', additionalProperties: false,
+    properties: {
+      overlap_seconds: { type: 'integer', minimum: 0, maximum: 2592000, default: 86400, description: 'How long the old key stays published and signing beside the new one.' },
+      private_key: {
+        description: 'The new key, as for create. Omitted: Platinum generates one.',
+        oneOf: [{ type: 'string', maxLength: 8192 }, { type: 'object', additionalProperties: true }],
+      },
+    },
+  },
   'POST /v1/inference/chat/completions': ref('ChatCompletionRequest'),
   'POST /v1/workers/{name}/versions': {
     type: 'object',
@@ -1068,14 +2581,56 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/volumes': {
     type: 'object',
     description: 'Either a name or {"temporary": true}.',
-    properties: { name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' } },
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' }, temporary: { type: 'boolean' }, sync_mode: syncMode,
+      type: { type: 'string', enum: ['sharedfs', 'block'], description: 'The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.' },
+      region: { type: 'string', description: 'Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region.' },
+      source: ref('VolumeSourceInput'),
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type "sharedfs" it is a 400.' },
+    },
   },
-  'PUT /v1/volumes/{v}': { type: 'object', properties: {} },
-  'PATCH /v1/volumes/{v}': { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  'PUT /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
+    properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
+  },
+  'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
+  'POST /v1/volumes/sources/test': { type: 'object', properties: { source: ref('VolumeSourceInput') }, required: ['source'] },
+  'POST /v1/volumes/{v}/source/sync': { type: 'object', properties: {
+    direction: { type: 'string', enum: ['import', 'export', 'verify'], default: 'import', description: 'verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither.' },
+    resume: { type: 'boolean', description: 'import only: continue the last failed or cancelled import from where it stopped.' },
+  } },
+  'PATCH /v1/volumes/{v}': {
+    type: 'object',
+    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
+    minProperties: 1,
+    properties: {
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
+      sync_mode: syncMode,
+      durability: { type: 'string', enum: ['async', 'fsync'], description: '"fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount\'s next start.' },
+      retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'The volume\'s own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise).' },
+    },
+  },
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
-  'POST /v1/volumes/{v}/restore': { type: 'object', properties: { to: { type: 'string', description: 'A commit id or tag.' } }, required: ['to'] },
-  'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' } } },
+  'POST /v1/volumes/{v}/restore': {
+    type: 'object',
+    description: SMALL_BODY,
+    properties: { to: { type: 'string', description: 'A commit id or tag.' }, on_behalf_of: onBehalfOfField, message: messageField },
+    required: ['to'],
+  },
+  'POST /v1/volumes/{v}/commit': { type: 'object', properties: { mount_id: { type: 'string', description: 'Commit only this mount (default: every read/write mount in a running sandbox).' }, command_ids: { type: 'array', items: { type: 'string' }, description: 'Poll the commits a 202 of this volume named instead of starting new ones.' } } },
   'POST /v1/volumes/{v}/fork': { type: 'object', properties: { name: { type: 'string' }, at: { type: 'string', description: 'A commit id, tag or "head" (default).' } }, required: ['name'] },
+  'POST /v1/volumes/{v}/redactions': {
+    type: 'object',
+    description: `${SMALL_BODY} Removes the content the named versions added or changed, for good. Every other version reads as before. The content is matched by its bytes in every kept version, at any place in the image: a kept version that still serves it as live data is a 409 content_still_live naming it and the path, and the request changes nothing. A named version whose changed files hold only bytes its base already serves in a file is a 422 nothing_to_redact naming it, its base and added_by (the kept version that added that content). A folder (sub_path) version alone is a 422 not_redactable; name it with the version its merge made. One redaction checks up to 50,000 kept versions and 64 GiB of distinct data, and the host's answer (a new image.json per kept version) must fit in 112 MiB; past either, a 422 redaction_too_large.`,
+    properties: {
+      commits: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: 'Commit ids of the volume. Never the head.' },
+      reason: { type: 'string', minLength: 1, maxLength: 1000, description: 'Why; kept on the record and the audit entry.' },
+      confirm_data_loss: { type: 'boolean', enum: [true], description: 'Required (true) unless dry_run.' },
+      dry_run: { type: 'boolean', description: 'Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing.' },
+    },
+    required: ['commits', 'reason'],
+  },
   'PUT /v1/volumes/{v}/files/content': { type: 'string', format: 'binary', description: 'The file bytes, at most 64 MiB. Larger files use the upload protocol.' },
   'POST /v1/volumes/{v}/files/upload': {
     type: 'object',
@@ -1093,26 +2648,70 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         },
       },
       dirs: { type: 'array', items: { type: 'string' } },
+      removes: {
+        type: 'array', maxItems: 10000, items: { type: 'string' },
+        description: 'Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan\'s base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned.',
+      },
+      base_id: { type: 'string', description: UPLOAD_BASE_ID_PLAN },
+      on_behalf_of: { ...onBehalfOfField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
+      message: { ...messageField, description: `Kept with the plan and recorded on its commit. ${UPLOAD_PAIR}` },
     },
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { type: 'string', format: 'binary', description: 'One chunk, at most 1 MiB; its sha256 must equal {sha}.' },
-  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': { type: 'object', properties: {} },
+  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
+    type: 'object',
+    description: `Optional: an empty body is {}; any other body must be a JSON object (400 bad_request). ${UPLOAD_PAIR} Two commit calls of one upload, at the same time or one after the other, make at most one commit. A call of an upload that another call committed records nothing new: it answers that commit, with the pair that commit was recorded with, and the outcome as it stands: fast after fast, merged after merged, queued while the merge has not landed, noop after noop. ${SMALL_BODY}`,
+    properties: { base_id: { type: 'string', description: UPLOAD_BASE_ID_COMMIT }, on_behalf_of: onBehalfOfField, message: messageField },
+  },
   'POST /v1/volumes/{v}/files/copy': {
     type: 'object',
-    properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' } },
+    description: SMALL_BODY,
+    properties: { src: { type: 'string' }, dst: { type: 'string' }, recursive: { type: 'boolean' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField },
     required: ['src', 'dst'],
   },
   'POST /v1/volumes/{v}/files/move': {
-    type: 'object', properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' } }, required: ['src', 'dst'],
+    type: 'object', description: SMALL_BODY,
+    properties: { src: { type: 'string' }, dst: { type: 'string' }, overwrite: { type: 'boolean' }, on_behalf_of: onBehalfOfField, message: messageField }, required: ['src', 'dst'],
+  },
+  'POST /v1/volumes/{v}/files/symlink': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string', description: 'The link.' }, target: { type: 'string', description: 'What the link points to, 1 to 4095 bytes, kept as given.' },
+      mtime_ms: { type: 'integer', description: 'The link\'s modification time, unix ms.' },
+    },
+    required: ['path', 'target'],
+  },
+  'PATCH /v1/volumes/{v}/files': {
+    type: 'object', description: `Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). ${SMALL_BODY}`,
+    properties: {
+      path: { type: 'string' },
+      mode: { type: 'integer', description: 'Permission bits (an integer, or an octal string such as "755").' },
+      mtime_ms: { type: 'integer', description: 'Modification time, unix ms.' },
+    },
+    required: ['path'],
+  },
+  'POST /v1/volumes/{v}/files/folder': {
+    type: 'object', description: SMALL_BODY,
+    properties: {
+      path: { type: 'string', description: 'The folder, created with any missing parents.' },
+      mode: { type: 'integer', description: 'Shared volumes: the folder\'s mode.' }, mtime_ms: { type: 'integer', description: 'Shared volumes: its modification time, unix ms.' },
+      on_behalf_of: onBehalfOfField, message: messageField,
+    },
+    required: ['path'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}': {
     type: 'object',
     description: '{mount} is the URL-encoded absolute mount path (e.g. %2Fdata).',
-    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, required: { type: 'boolean', default: true, description: 'false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Preview, off unless enabled for the organization. "node" asks for the mount to be served from one shared copy of the volume per compute node; it is a request: when node share cannot serve it, share_fallback decides between running "private" (its own disk) and refusing — see share_effective.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'What a "node" request does when node share cannot serve it: "refuse" answers 409 share_unavailable (with the reason) and mounts nothing; "private" mounts a private copy and says why in share_fallback_reason. Default: "refuse" when the volume is node-shared anywhere now, otherwise "private"; always "private" while node share is switched off or draining.' } },
+    properties: { volume: { type: 'string' }, read_only: { type: 'boolean' }, subdir: { type: 'string' }, required: { type: 'boolean', default: true, description: 'false: the mount never fails the attach: one that cannot be prepared answers 202 with the mount held. When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.' }, ref: { type: 'string', description: 'Read-only mounts only: a tag or commit id to serve instead of the head.' }, mount_path: { type: 'string', description: 'The mount path, when {mount} is not one.' }, share: { type: 'string', enum: ['node', 'private'], default: 'private', description: 'Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.' }, share_fallback: { type: 'string', enum: ['refuse', 'private'], description: 'Accepted for compatibility and ignored.' } },
     required: ['volume'],
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': { type: 'object', properties: { wait: { type: 'boolean', default: true }, command_id: { type: 'string', description: 'Poll a commit this mount already started (the command_id of its 202) instead of starting one.' } } },
-  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: {} },
+  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': { type: 'object', properties: { command_id: { type: 'string', description: 'Poll a pull this mount already started (the command_id of its 202, or of a 503 commit_failed) instead of starting one.' } } },
+  'POST /v1/sandboxes/{id}/network': {
+    ...NetworkSpec,
+    description: 'Replaces the whole policy: {} clears every rule. The wrapped create form {"network": {...}, "allow_internet_access": false} is accepted too. On a running sandbox the host applies it before the response. On a stopped, archived or failed-start sandbox it is stored and answered with pending: true and applied_at: null; the next start applies it before the guest\'s first packet. Any other state answers 409 sandbox_not_running with retryable: true.',
+    properties: { ...(NetworkSpec.properties as Record<string, JSON>), allow_internet_access: allowInternetAccess },
+  },
   'POST /v1/sandboxes/{id}/clone': {
     type: 'object',
     description: 'Clone the latest or selected sandbox snapshot.',
@@ -1157,6 +2756,30 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/keys': {
+    type: 'object',
+    description: 'Mint a key confined to this sandbox. A key that is itself confined to a sandbox mints only for that sandbox\'s direct children: 403 key_not_narrower for its own sandbox. 409 delegation_too_deep more than 15 levels below a root, sandbox_key_limit past 5 live keys per sandbox, delegated_key_limit past 1000 per organization.',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 120 },
+      expires_at: { type: 'string', format: 'date-time', description: 'Default 24 h from now, at most 30 days, and never later than the expiry of the key making the call.' },
+    },
+    additionalProperties: false,
+  },
+  'POST /v1/sandboxes/{id}/schedules': {
+    type: 'object',
+    description: 'Schedule a command on this sandbox. 403 schedules_not_enabled while the feature is off; 400 invalid_cron with the reason; 409 too_many_schedules past 10 per sandbox.',
+    properties: {
+      cron: { type: 'string', maxLength: 200, description: 'Five fields (minute hour day-of-month month day-of-week) or an alias (@hourly, @daily, @weekly, @monthly, @yearly), in UTC.' },
+      cmd: {
+        description: 'Command as argv array, or a string run via sh -c.',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+      },
+      timeout_s: { type: 'integer', minimum: 1, maximum: 86400, default: 3600, description: 'The run\'s deadline: the guest kills the process at it and the run is timed_out.' },
+      stop_after: { type: 'boolean', default: true, description: 'Stop the sandbox once the run exits, if the run was what started it.' },
+    },
+    required: ['cron', 'cmd'],
+    additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     type: 'object',
     properties: {
@@ -1184,11 +2807,18 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
-    description: 'Fields that are absent are left unchanged. A body naming neither field clears the name.',
+    description: 'Fields that are absent are left unchanged, including a body that names neither field. Only an explicit name of null or blank clears the name.',
     properties: {
       name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' },
       auto_resume: { type: 'boolean', description: 'Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived.' },
+      max_cost_usd: { type: ['number', 'null'], exclusiveMinimum: 0, maximum: 1000000, description: 'Spend cap for this sandbox over its life, in dollars; null removes it.' },
+      ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, description: 'A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged.' },
     },
+  },
+  'POST /v1/sandboxes/{id}/runner/finish': {
+    type: 'object', additionalProperties: false, required: ['success'],
+    description: 'End a runner VM (one made with `runner`): with success true its cache copies stop cleanly and become the caches\' next versions; otherwise they are discarded. Then the VM is deleted.',
+    properties: { success: { type: 'boolean' } },
   },
   'PATCH /v1/sandboxes/{id}/env': {
     type: 'object',
@@ -1205,14 +2835,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes/{id}/run-code': {
     type: 'object',
     properties: {
-      code: { type: 'string' },
+      code: { type: 'string', description: 'At most 1 MiB; at most 64 KiB with a context.' },
       lang: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
       timeout_ms: { type: 'integer', minimum: 100, maximum: 300000 },
+      context: { type: 'string', pattern: '^[a-z0-9][a-z0-9_-]{0,63}$', description: 'Run in this named Python interpreter, which keeps variables, imports and loaded data between calls. Started on first use; at most 8 per sandbox (409 too_many_contexts). Python only (400 context_requires_python).' },
+      reset: { type: 'boolean', description: 'Start the context\'s interpreter fresh before this cell.' },
     },
     required: ['code'],
   },
   'POST /v1/sandboxes/{id}/expose': {
     type: 'object',
+    description: 'A browser\'s sandbox exposes no port through the sandbox API, for any key: 403 browser_sandbox_expose_refused. Reach a browser through its CDP URL (POST /v1/browsers/{id}/cdp-url) or a live link.',
     properties: {
       port: { type: 'integer', minimum: 1, maximum: 65535 },
       public: { type: 'boolean', default: false, description: 'http: serve without a preview token. tcp: always true; false is refused.' },
@@ -1255,10 +2888,17 @@ export const REQUEST_BODIES: Record<string, JSON> = {
         description: 'The credential. Write-only: no endpoint ever returns it. Printable ASCII, space or tab only (it is written verbatim into a request header).',
       },
       allow: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'Exact hostnames. No wildcards.' },
-      headers: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+      headers: {
+        type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16,
+        description: 'Required in header mode. Placeholder mode defaults to ["authorization", "x-api-key"].',
+      },
       on_echo: { type: 'string', enum: ['block', 'redact'], default: 'block' },
+      mode: {
+        type: 'string', enum: ['header', 'placeholder'], default: 'header',
+        description: 'See Secret.mode. In placeholder mode store the bare credential: the client writes the scheme, and a value starting with Bearer/Basic/token/Bot is refused (value_has_scheme).',
+      },
     },
-    required: ['name', 'value', 'allow', 'headers'],
+    required: ['name', 'value', 'allow'],
   },
   'PATCH /v1/secrets/{id}': {
     type: 'object',
@@ -1308,23 +2948,494 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       anyOf: [base('secret_id'), base('secret')],
     };
   })(),
+  'POST /v1/webhooks': {
+    type: 'object',
+    properties: {
+      url: { type: 'string', format: 'uri', description: 'HTTPS destination URL for signed webhook deliveries.' },
+      secret: { type: 'string', minLength: 16, description: 'HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted).' },
+      events: { type: 'array', items: { type: 'string' }, default: ['*'], description: 'Event types to subscribe to (default ["*"] for all events).' },
+    },
+    required: ['url'],
+  },
+  'PATCH /v1/webhooks/{id}': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      url: { type: 'string', format: 'uri' },
+      events: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  'PUT /v1/billing/limits': {
+    type: 'object',
+    description: 'Set or clear the organization monthly spend cap and soft alert threshold. Omit a field to leave it unchanged; pass null to clear it.',
+    properties: {
+      usage_limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Hard monthly spend cap in USD (null clears).' },
+      usage_alert_usd: { type: ['number', 'null'], minimum: 0, description: 'Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears).' },
+    },
+  },
+  'PUT /v1/billing/user-limits/{userId}': {
+    type: 'object',
+    properties: {
+      limit_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Per-member monthly spend cap in USD (null clears).' },
+    },
+    required: ['limit_usd'],
+  },
+  'POST /v1/billing/auto-topup': {
+    type: 'object',
+    properties: {
+      enabled: { type: 'boolean' },
+      threshold_usd: { type: ['number', 'null'], minimum: 0, description: 'Trigger an automatic top-up when balance drops below this USD amount.' },
+      target_usd: { type: ['number', 'null'], minimum: 0, description: 'Target USD balance to bring the account back up to.' },
+      amount_usd: { type: ['number', 'null'], exclusiveMinimum: 0, description: 'Legacy top-up delta in USD (prefer target_usd).' },
+    },
+    required: ['enabled'],
+  },
+  'POST /v1/templates/from-image': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      image: { type: 'string', description: 'OCI container image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      entrypoint: { type: 'array', items: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'image'],
+  },
+  'POST /v1/templates/from-spec': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      base_image: { type: 'string', description: 'Base OCI image reference.' },
+      version: { type: 'string', default: '1.0.0' },
+      steps: { type: 'array', items: { type: 'object' }, description: 'Declarative build steps (run, copy, env, workdir, etc.).' },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      region: { type: 'string' },
+    },
+    required: ['name', 'base_image'],
+  },
+  'POST /v1/templates/from-build/presign': {
+    type: 'object',
+    properties: {
+      region: { type: 'string', description: 'Target build region (optional; defaults to home region).' },
+    },
+  },
+  'POST /v1/templates/from-build': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      context_s3_key: { type: 'string', description: 'Build context key returned by POST /v1/templates/from-build/presign.' },
+      dockerfile: { type: 'string', default: 'Dockerfile' },
+      version: { type: 'string', default: '1.0.0' },
+      region: { type: 'string' },
+    },
+    required: ['name', 'context_s3_key'],
+  },
+  'POST /v1/templates/from-patch': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', description: 'Lowercase template name ([a-z0-9][a-z0-9._-]*).' },
+      source_template_name: { type: 'string', description: 'Ready CAS-chunked source template to patch.' },
+      files: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        items: {
+          type: 'object',
+          properties: {
+            s3_key: { type: 'string', description: 'Key uploaded via /from-build/presign.' },
+            guest_path: { type: 'string', description: 'Clean absolute path inside the guest rootfs.' },
+            mode: { type: 'integer', minimum: 0, maximum: 65535 },
+          },
+          required: ['s3_key', 'guest_path'],
+        },
+      },
+    },
+    required: ['name', 'source_template_name', 'files'],
+  },
+  'POST /v1/templates/{id}/derive': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 128 },
+      capture_condition: { type: 'object' },
+      capture_env: { type: 'object', additionalProperties: { type: 'string' } },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+    },
+    required: ['name'],
+  },
+  'PATCH /v1/templates/{id}': {
+    type: 'object',
+    properties: {
+      version: { type: 'string', minLength: 1, maxLength: 64 },
+      default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+      ready_cmd: { type: ['string', 'null'] },
+      entrypoint: { oneOf: [{ type: 'array', items: { type: 'string' } }, { type: 'null' }] },
+    },
+  },
+  'POST /v1/sandboxes/{id}/files/replace': {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: 'Directory or file path inside the sandbox.' },
+      find: { type: 'string', minLength: 1, description: 'Extended regular expression to match (sed -E).' },
+      replace: { type: 'string', description: 'Replacement text.' },
+      glob: { type: 'string', default: '*', description: 'Filename glob filter (find -name).' },
+    },
+    required: ['path', 'find', 'replace'],
+  },
+  'POST /v1/sandboxes/{id}/ssh-keys': {
+    type: 'object',
+    properties: {
+      keys: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'SSH public keys to write to /root/.ssh/authorized_keys.' },
+    },
+    required: ['keys'],
+  },
+  'POST /v1/sandboxes/{id}/resize': {
+    type: 'object',
+    description: 'Provide at least one of cpu, ram_mb, disk_gb, or disk_autogrow_max_gb.',
+    properties: {
+      cpu: { type: 'integer', minimum: 1, maximum: 16 },
+      ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+      disk_gb: { type: 'integer', minimum: 1 },
+      disk_autogrow_max_gb: { type: 'integer', minimum: 0 },
+    },
+  },
+  'POST /v1/sandboxes/{id}/restore': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', description: 'Snapshot ID to restore (defaults to latest snapshot).' },
+    },
+  },
+  'POST /v1/sandboxes/from-snapshot': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string', minLength: 1, maxLength: 64, description: 'User snapshot ID to boot a new sandbox from.' },
+    },
+    required: ['snapshot_id'],
+  },
+  'POST /v1/volumes/s3-credentials': {
+    type: 'object',
+    description: 'Omit volume to mint org-wide S3 credentials for the calling API key, or pass volume to scope the credential to a single volume.',
+    properties: {
+      volume: { type: 'string', description: 'Optional volume name or ID to scope the credential to.' },
+      prefix: { type: 'string', maxLength: 1024, description: 'Optional key prefix (no leading "/"); requires volume.' },
+      access: { type: 'string', enum: ['read', 'write', 'readwrite'], description: 'Access level for a volume-scoped credential.' },
+      ttl_seconds: { type: 'integer', minimum: 60, description: 'Credential lifetime in seconds; requires volume.' },
+      max_object_bytes: { type: 'integer', minimum: 1, description: 'Maximum uploaded object size in bytes; requires volume.' },
+      content_types: { type: 'array', items: { type: 'string' }, description: 'Allowed Content-Type prefixes; requires volume.' },
+    },
+  },
+  'PUT /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Replaces the volume\'s S3 CORS, lifecycle, and upload settings.',
+    properties: {
+      cors: { type: 'array', items: { type: 'object' } },
+      lifecycle: { type: 'array', items: { type: 'object' } },
+      upload: { type: 'object' },
+    },
+  },
+  'PATCH /v1/volumes/{v}/s3-config': {
+    type: 'object',
+    description: 'Updates one or more S3 config sections (cors, lifecycle, upload); pass null for a section to clear it.',
+    properties: {
+      cors: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      lifecycle: { oneOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      upload: { oneOf: [{ type: 'object' }, { type: 'null' }] },
+    },
+  },
+};
+// web_bot_auth on a browser create also takes one of the organization's own keys (browsers/signingKeys.ts).
+(REQUEST_BODIES['POST /v1/browsers'].properties as Record<string, JSON>).web_bot_auth = {
+  oneOf: [
+    { type: 'boolean', description: 'true: sign under the platform\'s key. 400 web_bot_auth_unavailable when the installation has none.' },
+    {
+      type: 'object', title: 'BrowserWebBotAuthKey', additionalProperties: false,
+      properties: { key_id: { type: 'string', description: 'One of your organization\'s signing keys (GET /v1/browsers/signing-keys).' } },
+      required: ['key_id'],
+    },
+  ],
+  default: false,
+  description: 'Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. '
+    + 'true signs under the platform\'s key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization\'s own keys. '
+    + 'An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.',
 };
 
 /** Media-type exceptions to the default JSON overlay. Keeping these keyed in
  * the same live-route namespace makes generated clients honest without
  * hard-coding endpoint paths in the generator. */
 export const REQUEST_MEDIA_TYPES: Record<string, string> = {
+  'POST /v1/browsers/{id}/uploads': 'application/octet-stream',
+  'POST /v1/browsers/extensions': 'application/octet-stream',
   'POST /v1/workers/{name}/versions': 'multipart/form-data',
   'PUT /v1/volumes/{v}/files/content': 'application/octet-stream',
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'application/octet-stream',
+  'PUT /v1/browsers/profiles/{id}/archive': 'application/zstd',
 };
 
 export const RESPONSE_MEDIA_TYPES: Record<string, Record<string, string>> = {
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': 'application/octet-stream' },
   'GET /v1/volumes/{v}/files/content': { '200': 'application/octet-stream', '206': 'application/octet-stream' },
+  'GET /v1/browsers/profiles/{id}/archive': { '200': 'application/zstd' },
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
+  'POST /v1/browsers': {
+    '201': ref('BrowserWithCdpUrl'), '200': ref('BrowserWithCdpUrl'),
+    '422': { ...ref('ApiError'), description: 'start_url_failed: the start tab could not open start_url (Chromium\'s net::ERR_ reason, or no commit within 30 s); the browser was cleaned up.' } as JSON,
+  },
+  'GET /v1/browsers': {
+    '200': {
+      type: 'object',
+      properties: {
+        rows: { type: 'array', items: ref('Browser') }, total: { type: 'integer' }, has_more: { type: 'boolean' },
+        regions: {
+          type: 'object',
+          description: 'Present when other regions were asked (an organization enabled for several regions, or ?regions=all): '
+            + 'rows, total and has_more then cover every region that answered. A region in `unavailable` did not answer, so its '
+            + 'browsers are missing from this page; the x-pt-unavailable-regions header names the same regions.',
+          properties: {
+            asked: { type: 'array', items: { type: 'string' }, description: 'The other regions asked, besides the one that served the request.' },
+            unavailable: {
+              type: 'array',
+              items: { type: 'object', properties: { region: { type: 'string' }, error: { type: 'string' } }, required: ['region', 'error'] },
+            },
+          },
+          required: ['asked', 'unavailable'],
+        },
+      },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}': {
+    '200': {
+      allOf: [ref('Browser'), {
+        type: 'object',
+        properties: { handoff: { oneOf: [ref('BrowserHandoff'), { type: 'null' }], description: 'The active handoff, or the last one to end; null when none.' } },
+        required: ['handoff'],
+      }],
+    },
+  },
+  'POST /v1/browsers/{id}/pause': { '200': ref('Browser') },
+  'POST /v1/browsers/{id}/captcha/solve': {
+    '200': {
+      type: 'object',
+      properties: {
+        captchas: {
+          type: 'array',
+          description: 'One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code).',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' }, url: { type: 'string' }, outcome: { type: 'string', enum: ['solved', 'passed', 'failed'] },
+              code: { type: 'string' }, ms: { type: 'integer' }, solve_id: { type: 'string' },
+              token: { type: 'string', description: 'reCAPTCHA v3 only: the token, for the site\'s own call.' },
+            },
+          },
+        },
+      },
+      required: ['captchas'],
+    },
+  },
+  'GET /v1/browsers/{id}/captcha': {
+    '200': {
+      type: 'object',
+      properties: {
+        settings: ref('BrowserCaptcha'),
+        totals: {
+          type: 'object',
+          properties: {
+            solved: { type: 'integer' }, passed: { type: 'integer' }, failed: { type: 'integer' }, pending: { type: 'integer' },
+            spend_usd: { type: 'number', description: 'What the solved ones cost, USD.' },
+            exit_moves: { type: 'integer', description: 'Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free.' },
+          },
+          required: ['solved', 'passed', 'failed', 'pending', 'spend_usd', 'exit_moves'],
+        },
+        solves: { type: 'array', items: ref('BrowserCaptchaSolve'), description: 'Newest first (?limit=, at most 200).' },
+      },
+      required: ['settings', 'totals', 'solves'],
+    },
+  },
+  'GET /v1/browsers/{id}/recordings': {
+    '200': {
+      type: 'object',
+      properties: {
+        rows: { type: 'array', items: ref('BrowserRecording'), description: 'Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50).' },
+        has_more: { type: 'boolean' },
+      },
+      required: ['rows', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/{id}/recordings/{rid}': {
+    '200': {
+      allOf: [ref('BrowserRecording'), {
+        type: 'object',
+        properties: {
+          url: {
+            type: ['string', 'null'],
+            description: 'The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). '
+              + 'Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored.',
+          },
+          url_expires_at: { type: ['string', 'null'] },
+        },
+        required: ['url', 'url_expires_at'],
+      }],
+    },
+  },
+  'DELETE /v1/browsers/{id}/recordings/{rid}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
+  'POST /v1/browsers/{id}/resume': { '200': ref('BrowserWithCdpUrl') },
+  'POST /v1/browsers/{id}/cdp-url': { '200': ref('BrowserCdpUrl') },
+  'POST /v1/browsers/{id}/live-url': { '200': ref('BrowserLiveUrl') },
+  'DELETE /v1/browsers/{id}/live-url/{link}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, revoked: { type: 'boolean', enum: [true] } }, required: ['id', 'revoked'] },
+  },
+  'POST /v1/browsers/{id}/handoff': {
+    '200': { allOf: [ref('BrowserLiveUrl'), { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] }] },
+  },
+  'POST /v1/browsers/{id}/handoff/complete': {
+    '200': { type: 'object', properties: { handoff: ref('BrowserHandoff') }, required: ['handoff'] },
+  },
+  'GET /v1/browsers/{id}/downloads': { '200': ref('BrowserDownloads') },
+  'GET /v1/browsers/{id}/downloads/{name}': { '200': { type: 'string', format: 'binary', description: 'The file, whole, as an attachment (Content-Type from its name).' } },
+  'DELETE /v1/browsers/{id}/downloads/{name}': {
+    '200': {
+      type: 'object',
+      description: 'deleted: the file is gone. cancelled: no file had that name, and this many running downloads of that name were cancelled.',
+      properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] }, cancelled: { type: 'integer', minimum: 1 } },
+      required: ['name'],
+    },
+  },
+  'GET /v1/browsers/{id}/uploads': { '200': ref('BrowserUploads') },
+  'POST /v1/browsers/{id}/uploads': { '201': ref('BrowserUpload') },
+  'DELETE /v1/browsers/{id}/uploads/{name}': {
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['name', 'deleted'] },
+  },
+  'POST /v1/browsers/{id}/save-profile': {
+    '200': ref('BrowserProfile'),
+    '409': {
+      type: 'object', required: ['error', 'code'],
+      description: 'code browser_not_running: save from a running browser. code profile_save_refused: the cookie jar is short of require_origins or min_cookies; the profile was not written.',
+      properties: {
+        error: { type: 'string' }, code: { type: 'string' },
+        missing_origins: { type: 'array', items: { type: 'string' }, description: 'profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie\'s name or value.' },
+        cookie_count: { type: 'integer', description: 'profile_save_refused: the cookies the jar held.' },
+      },
+    },
+  },
+  'POST /v1/browsers/{id}/load-profile': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}/lease': { '200': ref('BrowserProfile') },
+  'POST /v1/browsers/profiles': {
+    '201': ref('BrowserProfile'),
+    '200': { ...ref('BrowserProfile'), description: 'The external_id named a profile the organization already has: that profile, as it is, with `created: false`.' },
+  },
+  'GET /v1/browsers/profiles': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserProfile') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/usage': { '200': ref('BrowserProfileUsage') },
+  'PATCH /v1/browsers/profiles/{id}': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/profiles/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
+  'PUT /v1/browsers/profiles/{id}/state': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/state': { '200': ref('BrowserStorageState') },
+  'PUT /v1/browsers/profiles/{id}/archive': { '200': ref('BrowserProfile') },
+  'GET /v1/browsers/profiles/{id}/archive': { '200': { type: 'string', format: 'binary', description: 'The current version\'s tar.zst. 403 profile_sealed for a sealed profile, whatever the key.' } },
+  'GET /v1/browsers/profiles/{id}/versions': {
+    '200': {
+      type: 'object',
+      properties: {
+        id: { type: 'string' }, format: { type: 'string', enum: ['state', 'full'] },
+        current: { type: ['integer', 'null'], description: 'The version a browser loads.' },
+        versions: { type: 'array', items: ref('BrowserProfileArchive'), description: 'Newest first: the last 3 saves by default, and the current one.' },
+      },
+      required: ['id', 'format', 'current', 'versions'],
+    },
+  },
+  'POST /v1/browsers/profiles/{id}/rollback': { '200': ref('BrowserProfile') },
+  'DELETE /v1/browsers/{id}': {
+    '200': {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        status: {
+          type: 'string', enum: ['deleted', 'deleting'],
+          description: '`deleting`: an organization with instant release is answered before the sandbox goes; a get reads `deleting`, then `deleted`.',
+        },
+      },
+      required: ['id', 'status'],
+    },
+  },
+  'POST /v1/browsers/credentials': { '201': ref('BrowserCredential') },
+  'GET /v1/browsers/credentials': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserCredential') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'PATCH /v1/browsers/credentials/{id}': { '200': ref('BrowserCredential') },
+  'DELETE /v1/browsers/credentials/{id}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+  },
+  'POST /v1/browsers/{id}/credentials': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'DELETE /v1/browsers/{id}/credentials/{credential}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, credential_ids: { type: 'array', items: { type: 'string' } } }, required: ['id', 'credential_ids'] },
+  },
+  'POST /v1/browsers/{id}/login': { '200': ref('BrowserLogin') },
+  'POST /v1/browsers/signing-keys': { '201': ref('BrowserSigningKey') },
+  'GET /v1/browsers/signing-keys': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserSigningKey') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/signing-keys/{id}': { '200': ref('BrowserSigningKey') },
+  'POST /v1/browsers/signing-keys/{id}/rotate': { '201': ref('BrowserSigningKey') },
+  'POST /v1/browsers/extensions': { '201': ref('BrowserExtension') },
+  'GET /v1/browsers/extensions': {
+    '200': {
+      type: 'object',
+      properties: { rows: { type: 'array', items: ref('BrowserExtension') }, total: { type: 'integer' }, has_more: { type: 'boolean' } },
+      required: ['rows', 'total', 'has_more'],
+    },
+  },
+  'GET /v1/browsers/extensions/{id}': { '200': ref('BrowserExtension') },
+  'DELETE /v1/browsers/extensions/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
+  'DELETE /v1/browsers/signing-keys/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } },
+      required: ['id', 'deleted'],
+    },
+  },
   'POST /v1/inference/chat/completions': {
     '200': ref('ChatCompletion'),
     '400': ref('InferenceError'),
@@ -1340,13 +3451,18 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/workers': { '200': { type: 'object', properties: { workers: { type: 'array', items: ref('Worker') } }, required: ['workers'] } },
   'GET /v1/workers/{name}': { '200': ref('Worker') },
   'DELETE /v1/workers/{name}': {
-    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' } }, required: ['name', 'deleted_objects'] },
+    '200': { type: 'object', properties: { name: { type: 'string' }, deleted_objects: { type: 'integer' }, aborted_uploads: { type: 'integer', description: 'Unfinished multipart uploads in the folder, aborted.' } }, required: ['name', 'deleted_objects', 'aborted_uploads'] },
     '409': { type: 'object', description: 'code worker_has_cells: delete its cells first.' },
+    '503': { type: 'object', description: 'code delete_not_recorded: the deletion could not be recorded, so nothing more was deleted (deleted_objects says how much already was) and its storage credentials still work; retry. code storage_unconfigured: no object storage.' },
   },
   'POST /v1/workers/{name}/versions': { '201': ref('WorkerVersion') },
   'POST /v1/workers/{name}/activate': { '200': ref('WorkerActivation') },
   'POST /v1/workers/{name}/storage-credentials': { '201': ref('WorkerStorageCredentials') },
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
+  'POST /v1/sandboxes/{id}/runner/finish': { '200': ref('RunnerFinished'), '502': ref('RunnerFinished') },
+  'GET /v1/runners/live': { '200': ref('RunnerLive') },
+  'GET /v1/runners/caches': { '200': { type: 'object', properties: { caches: { type: 'array', items: ref('RunnerCacheEntry') } }, required: ['caches'] } },
+  'DELETE /v1/runners/caches/{tag}': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, tag: { type: 'string' } }, required: ['ok', 'tag'] } },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
   'POST /v1/sandboxes/{id}/clone': { '201': ref('SandboxCloneResult') },
   'POST /v1/sandboxes/{id}/fork': { '201': ref('SandboxForkResult') },
@@ -1364,7 +3480,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
-  'POST /v1/sandboxes/{id}/run-code': { '200': ref('ExecResult') },
+  'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {
       type: 'object',
@@ -1372,6 +3488,38 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         handle: { type: 'string' }, pid: { type: 'integer' }, pty: { type: 'boolean' },
       },
       required: ['handle', 'pid'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/keys': { '201': ref('SandboxKeyMinted') },
+  'GET /v1/sandboxes/{id}/keys': {
+    '200': {
+      type: 'object',
+      properties: { keys: { type: 'array', items: ref('SandboxKey') } },
+      required: ['keys'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/keys/{keyId}': {
+    '200': {
+      type: 'object',
+      description: 'The key and every key minted from it are revoked.',
+      properties: { id: { type: 'string' }, revoked: { type: 'boolean' } },
+      required: ['id', 'revoked'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/schedules': { '201': ref('SandboxSchedule') },
+  'GET /v1/sandboxes/{id}/schedules': {
+    '200': {
+      type: 'object',
+      properties: { schedules: { type: 'array', items: ref('SandboxSchedule') } },
+      required: ['schedules'],
+    },
+  },
+  'DELETE /v1/sandboxes/{id}/schedules/{scheduleId}': {
+    '200': {
+      type: 'object',
+      description: 'The schedule runs no more. A run already in progress keeps running.',
+      properties: { id: { type: 'string' }, deleted: { type: 'boolean' } },
+      required: ['id', 'deleted'],
     },
   },
   'GET /v1/sandboxes/{id}/processes': {
@@ -1396,6 +3544,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
   'GET /v1/sandboxes/{id}/logs': { '200': ref('SandboxLogs') },
+  'GET /v1/sandboxes/{id}/network/blocked': { '200': ref('BlockedConnections'), '404': ref('ApiError'), '502': ref('ApiError'), '504': ref('ApiError') },
+  'GET /v1/sandboxes/{id}/events': { '200': ref('SandboxEvents'), '404': ref('ApiError') },
   'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
     '200': {
       type: 'object',
@@ -1574,7 +3724,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '503': ref('TemplateMaterialization'),
   },
   // ── Volumes v1 ──
-  'POST /v1/volumes': { '201': ref('Volume'), '403': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes': { '201': ref('Volume'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes': {
     '200': {
       type: 'object',
@@ -1591,9 +3741,9 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       properties: {
         max_volumes: { type: ['integer', 'null'], description: 'null = unlimited.' }, max_bytes_per_volume: { type: 'integer' }, commits_per_minute: { type: 'integer' },
         max_stored_bytes: { type: ['integer', 'null'], description: 'Organization budget for stored volume bytes, history and pending uploads included. null = unlimited.' },
-        max_mounts_per_sandbox: { type: 'integer', description: 'Private mounts per sandbox (each is a disk in the VM). Mounts with share "node" do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any share.' }, node_share: { type: 'boolean', description: 'True when a share "node" mount can run node-shared for this organization (node share on and not draining). False: such a mount runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer', description: 'The older name of sub_path_max_bytes; the same number.' }, used_volumes: { type: 'integer' },
+        max_mounts_per_sandbox: { type: 'integer', description: 'Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count.' }, max_total_mounts_per_sandbox: { type: 'integer', description: 'Mounts per sandbox of any engine.' }, node_share: { type: 'boolean', description: 'Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox.' }, subdir_max_bytes: { type: 'integer', description: 'The older name of sub_path_max_bytes; the same number.' }, used_volumes: { type: 'integer' },
         used_stored_bytes: { type: 'integer', description: 'Against max_stored_bytes: the live volumes\' unique bytes (last sweep) plus open write and upload reservations.' },
-        sub_path_max_bytes: { type: 'integer', description: 'The folder-mount cap: the sum of file sizes one sub_path mount may hold, at most max_bytes_per_volume. A mount of a larger folder: 422 sub_path_too_large. A file-API write that would take a mounted folder past it: the same 422, limit "sub_path_bytes".' },
+        sub_path_max_bytes: { type: 'integer', description: 'The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path, at most max_bytes_per_volume. A file-API write that would take a mounted folder past it: 422 sub_path_too_large, limit "sub_path_bytes". A larger folder still mounts.' },
         max_file_bytes: { type: 'integer', description: 'One file, at most (the volume size). An upload plan naming a larger one: 413 file_too_large.' },
         single_put_max_bytes: { type: 'integer', description: 'One PUT files/content body, at most (413 payload_too_large). Larger files use the upload protocol.' },
         max_request_body_bytes: { type: 'integer', description: 'The API server\'s cap on any request body.' },
@@ -1612,11 +3762,20 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['max_volumes', 'max_bytes_per_volume', 'used_volumes', 'sub_path_max_bytes', 'max_file_bytes', 'single_put_max_bytes', 'upload', 'transfer'],
     },
   },
-  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume') },
+  'PUT /v1/volumes/{v}': { '200': ref('Volume'), '201': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'GET /v1/volumes/{v}': { '200': ref('VolumeDetail'), '404': ref('ApiError') },
-  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '409': ref('ApiError') },
+  'GET /v1/volumes/{v}/source': { '200': ref('VolumeSource'), '404': ref('ApiError') },
+  'POST /v1/volumes/{v}/source': { '201': ref('VolumeSource'), '400': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '429': ref('ApiError') },
+  'DELETE /v1/volumes/{v}/source': { '200': { type: 'object', properties: { id: { type: 'string' }, disconnected: { type: 'boolean' } }, required: ['id', 'disconnected'] }, '404': ref('ApiError') },
+  'POST /v1/volumes/{v}/source/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '403': ref('ApiError'), '404': ref('ApiError') },
+  'POST /v1/volumes/sources/test': { '200': { type: 'object', properties: { ok: { type: 'boolean' }, objects_found: { type: 'integer' }, more: { type: 'boolean' } }, required: ['ok'] }, '400': ref('ApiError'), '403': ref('ApiError'), '429': ref('ApiError') },
+  'POST /v1/volumes/{v}/source/sync': { '202': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
+  'POST /v1/volumes/{v}/source/cancel': { '200': ref('VolumeSourceRun'), '404': ref('ApiError'), '409': ref('ApiError') },
+  'GET /v1/volumes/{v}/source/runs': { '200': { type: 'object', properties: { runs: { type: 'array', items: ref('VolumeSourceRun') } }, required: ['runs'] } },
+  'PATCH /v1/volumes/{v}': { '200': ref('Volume'), '400': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/volumes/{v}': { '204': { type: 'null' }, '404': ref('ApiError'), '409': ref('ApiError') },
   'POST /v1/volumes/{v}/heartbeat': { '204': { type: 'null' } },
+  'GET /v1/volumes/{v}/usage': { '200': { type: 'object', description: 'What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).', properties: { used_bytes: { type: ['integer', 'null'] }, file_count: { type: ['integer', 'null'] }, last_change_at: { type: ['string', 'null'], description: 'Block: the last commit. Shared: the newest change time of any file or folder.' }, too_large: { type: 'boolean' } }, required: ['used_bytes', 'file_count', 'last_change_at', 'too_large'] } },
   'GET /v1/volumes/{v}/mounts': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/volumes/{v}/health': {
     '200': {
@@ -1631,7 +3790,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
           items: {
             type: 'object',
             properties: {
-              code: { type: 'string', description: 'gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, gateway_unhealthy, gateway_probe_failed' },
+              code: { type: 'string', description: 'gateway_lock_held, upload_intent_stale, write_intent_stale, commit_intent_stale, merge_queue_stalled, merge_backing_off, merge_job_parked, mount_stuck_pending, mount_stuck_pulling, mount_stuck_unmounting, mount_unflushed, mount_lost, mount_failed, mount_held, mount_stale, fast_ack_blocks_stuck, fast_ack_lost, mount_fenced_writes_dropped, mount_host_lost_writes_dropped, ext4_fast_commit_on, ext4_files_api_refused, gateway_unhealthy, gateway_probe_failed' },
               severity: { type: 'string', enum: ['stuck', 'degraded', 'notice'] },
               message: { type: 'string' },
               since: { type: ['string', 'null'], format: 'date-time' },
@@ -1653,7 +3812,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '404': ref('ApiError'),
   },
-  'POST /v1/volumes/{v}/commit': { '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] } },
+  'POST /v1/volumes/{v}/commit': {
+    '200': { type: 'object', properties: { commit_id: { type: 'string', description: 'The head commit that holds every commit below: wait on it.' }, head_commit_id: { type: 'string' }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, commit_id: { type: 'string' }, outcome: { type: 'string' } } } } }, required: ['commit_id', 'head_commit_id', 'commits'] },
+    '202': { type: 'object', description: 'A commit is still running: POST again with these command_ids to keep waiting. Answered only to a request that sends Prefer: respond-async; others are held up to 55 s, then get the retryable 503 commit_failed with reason commit_pending and the command_ids to POST again with.', properties: { state: { type: 'string', enum: ['running'] }, command_ids: { type: 'array', items: { type: 'string' } }, commits: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, command_id: { type: 'string' } } } } }, required: ['command_ids'] },
+    '503': ref('ApiError'),
+  },
   'GET /v1/volumes/{v}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/mounts/{mount}/wait': { '200': { type: 'object', properties: { commit_id: { type: 'string' }, head_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' }, mounts: { type: 'array', items: { type: 'object', properties: { mount_id: { type: 'string' }, sandbox_id: { type: 'string' }, mounted_commit_id: { type: ['string', 'null'] }, applied: { type: 'boolean' } } } } }, required: ['commit_id', 'applied', 'mounts'] }, '408': ref('ApiError') },
   'GET /v1/volumes/{v}/commits': {
@@ -1665,6 +3828,13 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/volumes/{v}/tags/{tag}': { '204': { type: 'null' } },
   'POST /v1/volumes/{v}/restore': { '200': ref('VolumeCommit') },
   'POST /v1/volumes/{v}/fork': { '201': ref('Volume') },
+  'POST /v1/volumes/{v}/redactions': {
+    '200': ref('VolumeRedaction'),
+    '202': { ...ref('VolumeRedaction'), description: 'Still running after 600 s: poll GET …/redactions/{id}.' },
+    '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'), '422': ref('ApiError'),
+    '502': { ...ref('ApiError'), description: 'redaction_failed: the host could not finish it. Nothing changed; the record is in redaction.' }, '503': ref('ApiError'),
+  },
+  'GET /v1/volumes/{v}/redactions/{id}': { '200': ref('VolumeRedaction'), '404': ref('ApiError') },
   'GET /v1/volumes/{v}/files': {
     '200': {
       type: 'object',
@@ -1699,9 +3869,17 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
         upload_id: { type: 'string' }, missing: { type: 'array', items: { type: 'string' } }, expires_at: { type: 'string' },
         reserved_bytes: { type: 'integer', description: 'Bytes of the missing blocks, held against the stored-bytes budget until the upload commits or ends.' },
         codecs: { type: 'array', items: { type: 'string' }, description: 'Block encodings accepted besides raw (send with x-pt-block-codec).' },
+        removes: { type: 'integer', description: 'How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them.' },
+        base_id: { type: 'string', description: 'The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan.' },
       },
       required: ['upload_id', 'missing', 'expires_at'],
     },
+    '400': ref('ApiError'),
+    '403': { ...ref('ApiError'), description: 'quota_exceeded, limit names which. bytes: the plan\'s files are larger than the volume, or, without overwrite, what the volume holds less what the plan\'s removes free, plus what it writes, is (used, max, requested; the message says what the removes free, "at least" when the gateway\'s count stopped at a bound: 100,000 paths or 262,144 extents). stored_bytes: the volume\'s or the organization\'s stored-bytes budget (scope). organization_suspended: the organization is suspended. Nothing was planned.' } as JSON,
+    '404': { ...ref('ApiError'), description: 'commit_not_found: base_id names no commit of this volume (a malformed id, a tag or "head" included; ref names it), as GET /v1/volumes/{v}/commits/{ref} answers. Nothing was planned.' } as JSON,
+    '409': { ...ref('ApiError'), description: 'head_moved: base_id is a commit of this volume but not its head (head_commit_id names the head), or a merge is queued or running on the volume (merge_pending: true). path_exists: without overwrite, a file the plan writes exists at its base and is not removed by it (paths names up to 1000). removes_unsupported: the plan names removes and the volume\'s gateway cannot apply them. Nothing was planned.' } as JSON,
+    '413': { ...ref('ApiError'), description: 'file_too_large: a file of the plan is larger than the volume (limit file_bytes; path names it). payload_too_large: the request body is over the API\'s cap (max_request_body_bytes in GET /v1/volumes/limits). Nothing was planned.' } as JSON,
+    '429': { ...ref('ApiError'), description: 'rate_limited, with Retry-After. The organization holds every upload in progress its volume gateway allows (reason org_uploads; uploads names them; next_lapse_seconds; upload.max_in_progress in GET /v1/volumes/limits), or it is past its volume file request rate (retry_after; file_requests_per_second) or its write request rate (bucket org_mutation). Nothing was planned.' } as JSON,
   },
   'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': { '204': { type: 'null' } },
   'GET /v1/volumes/{v}/files/upload': {
@@ -1729,11 +3907,29 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '404': ref('ApiError'), '409': ref('ApiError'),
   },
   'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': {
-    '200': { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' } } }] },
+    '200': { allOf: [ref('CommitResult'), { type: 'object', properties: {
+      files: { type: 'integer' },
+      on_behalf_of: { oneOf: [ref('OnBehalfOf'), { type: 'null' }], description: 'Read from the commit that commit_id names, never taken from this call. The commit this call landed: the pair it recorded. A commit an earlier call of the same upload landed (a repeated call): that call\'s pair, whatever this call sent. outcome noop: no commit is recorded, and this is the pair of the commit left alone (the head, or the commit the upload was planned on when another write moved the head since), not the pair this call sent.' },
+      message: { type: ['string', 'null'], description: 'Paired with on_behalf_of: read from the same commit.' },
+    } }] },
+    '400': { ...ref('ApiError'), description: 'base_mismatch: base_id is not the commit the upload was planned on (base_id and plan_base_id name both); nothing changed and the upload is kept. bad_request: the body or base_id is not valid.' } as JSON,
+    '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: 'head_moved: the upload is bound to a base (the plan\'s or this call\'s base_id) and the volume\'s head is not that commit (head_commit_id names the head), or a merge is pending (merge_pending: true); nothing changed, upload_released is true, and every later call of the upload answers head_moved. path_not_found: a path the plan removes does not exist at its base (path names it); upload_released is true and nothing changed. path_exists and the other refusals of a path keep their codes.' } as JSON,
   },
   'POST /v1/volumes/{v}/files/copy': { '200': ref('CommitResult') },
-  'POST /v1/volumes/{v}/files/move': { '200': ref('CommitResult') },
-  'DELETE /v1/volumes/{v}/files': { '200': ref('CommitResult') },
+  'POST /v1/volumes/{v}/files/move': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved).' } },
+  'POST /v1/volumes/{v}/files/folder': {
+    '201': {
+      description: 'A block volume answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A shared volume answers a SharedfsFileWrite (outcome created).',
+      oneOf: [
+        { allOf: [ref('CommitResult'), { type: 'object', properties: { files: { type: 'integer' }, path: { type: 'string' } } }] },
+        ref('SharedfsFileWrite'),
+      ],
+    },
+  },
+  'POST /v1/volumes/{v}/files/symlink': { '201': ref('SharedfsFileWrite') },
+  'PATCH /v1/volumes/{v}/files': { '200': { allOf: [ref('SharedfsFileWrite'), { type: 'object', properties: { type: { type: 'string' }, size: { type: 'integer' }, mtime: { type: 'integer' }, mode: { type: 'integer' }, version: { type: 'string' } } }], description: 'outcome updated, with the entry as it now is.' } },
+  'DELETE /v1/volumes/{v}/files': { '200': { oneOf: [ref('CommitResult'), ref('SharedfsFileWrite')], description: 'A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed).' } },
   'GET /v1/sandboxes/{id}/volumes': { '200': { type: 'object', properties: { mounts: { type: 'array', items: ref('VolumeMount') } }, required: ['mounts'] } },
   'GET /v1/sandboxes/{id}/volumes/{mount}': { '200': ref('VolumeMount') },
   'POST /v1/sandboxes/{id}/volumes/{mount}': { '201': ref('VolumeMount'), '202': ref('VolumeMount'), '409': ref('ApiError') },
@@ -1743,7 +3939,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/commit': {
     '200': ref('CommitResult'),
-    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others get the retryable 503 commit_failed.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
+    '202': { type: 'object', description: 'The commit is still running (or wait was false): POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason commit_pending and the command_id to POST again with.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
     '409': ref('ApiError'), '503': ref('ApiError'),
   },
   'POST /v1/sandboxes/{id}/volumes/{mount}/pull': {
@@ -1755,9 +3951,17 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       },
       required: ['commit', 'head_commit_id', 'mounted_commit_id', 'generation'],
     },
-    '409': ref('ApiError'),
+    '202': { type: 'object', description: 'The pull is still running: POST again with this command_id to keep waiting. Answered after the wait only to a request that sends Prefer: respond-async; others are held up to 75 s, then get the retryable 503 commit_failed with reason pull_pending and the command_id to POST again with. A pull sent while the mount is already pulling waits on that pull.', properties: { command_id: { type: 'string' }, state: { type: 'string', enum: ['running'] } }, required: ['command_id'] },
+    '409': ref('ApiError'), '503': ref('ApiError'),
   },
+  'GET /v1/browsers/events': { '200': ref('BrowserEventPage') },
+  'GET /v1/browsers/{id}/events': { '200': ref('BrowserEventPage') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
+  'GET /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '404': ref('ApiError') },
+  'PUT /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'PATCH /v1/volumes/{v}/s3-config': { '200': { type: 'object', properties: { cors: { type: 'array', items: { type: 'object' } }, lifecycle: { type: 'array', items: { type: 'object' } }, upload: { type: 'object' } } }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'POST /v1/volumes/s3-credentials': { '200': { type: 'object', properties: { access_key_id: { type: 'string' }, secret_access_key: { type: 'string' }, endpoint: { type: 'string' }, region: { type: 'string' } }, required: ['access_key_id', 'secret_access_key', 'endpoint', 'region'] }, '400': ref('ApiError'), '404': ref('ApiError') },
+  'DELETE /v1/webhooks/{id}': { '200': { type: 'object', properties: { ok: { type: 'boolean' } } }, '403': ref('ApiError'), '404': ref('ApiError') },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },
 };
@@ -1765,18 +3969,72 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
 // ── query params: "METHOD path" -> [ parameter objects ] ──
 const q = (name: string, type = 'string', required = false, extra: JSON = {}): JSON =>
   ({ name, in: 'query', required, schema: { type, ...extra } });
+const putFileMode = q('mode', 'string', false, {
+  description: 'Octal permission bits (e.g. `0755`), applied to the file whether it is new or not. Without it a new file is 0644 '
+    + 'and an existing file keeps its mode. The response `mode` is the mode the file has after the write. Not octal, or over 7777: 400 invalid_mode.',
+});
+
+const putFileStream = q('stream', 'string', false, {
+  enum: ['true'],
+  description: 'For a scratch file you remove if the write fails: the guest writes the bytes as they arrive instead of after the '
+    + 'whole body, so a large write takes about the upload\'s time rather than the upload plus the copy into the sandbox. Needs '
+    + 'Content-Length. A failed upload can leave the file partly written (a plain write never touches the file before the body '
+    + 'is whole). The response carries `streamed: true` when it streamed; a control plane without it ignores the parameter. '
+    + 'The SDKs send it for the parts of a write over one request\'s limit.',
+});
+
+
+// PUT files/content and DELETE files carry on_behalf_of and message in the
+// query: the PUT's body is the file, a DELETE has none.
+const ATTRIBUTION_QUERY: JSON[] = [
+  q('on_behalf_of_kind', 'string', false, { minLength: 1, maxLength: 32, description: 'Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets.' }),
+  q('on_behalf_of_id', 'string', false, { minLength: 1, maxLength: 128, description: 'Block volumes: on_behalf_of.id on the commit.' }),
+  q('on_behalf_of_label', 'string', false, { minLength: 1, maxLength: 200, description: 'Block volumes: on_behalf_of.label on the commit.' }),
+  q('message', 'string', false, { minLength: 1, maxLength: 2000, description: 'Block volumes: why, recorded as the commit\'s message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload\'s JSON body.' }),
+];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/runners/live': [
+    q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
+  ],
+  'GET /v1/browsers': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('regions', 'string', false, { description: '`all` lists the browsers of every region; `local` only this one. Without it, an organization enabled for several regions sees all of them.' }),
+  ],
+  'GET /v1/browsers/profiles': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 }),
+    q('external_id', 'string', false, { maxLength: 128, description: 'Only the profile with this external_id. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
+  ],
+  'GET /v1/browsers/signing-keys': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/{id}/uploads': [q('name', 'string', false, { minLength: 1, maxLength: 255, description: 'The file\'s name in the browser. Required for a raw body; for multipart, it replaces the part\'s filename.' })],
+  'GET /v1/browsers/extensions': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
+  'POST /v1/browsers/extensions': [
+    q('name', 'string', false, { minLength: 1, maxLength: 64, description: 'A name of your own; default: the manifest\'s.' }),
+    q('allow_permissions', 'string', false, { description: 'Comma-separated dangerous permissions you allow it: debugger, nativeMessaging, proxy, privacy.' }),
+  ],
+  'GET /v1/browsers/credentials': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('offset', 'integer', false, { minimum: 0 })],
   'GET /v1/inference/usage': [q('hours', 'integer', false, { minimum: 1, maximum: 2160, description: 'Window in hours (default 720 = 30 days).' })],
   'GET /v1/billing/events': [
     q('cursor', 'string', false, { description: 'The `cursor` of the last event you processed.' }),
     q('event_type', 'string', false, { description: 'Only this meter, e.g. `volume.storage` or `sandbox.residential_proxy`.' }),
+    q('include', 'string', false, { description: '`browser`: each event names the browser its sandbox runs (`browser`), with its metadata. Needs the organization\'s browserAccounts grant: 403 browser_accounts_not_enabled without it.' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 500, description: 'Default 100.' }),
   ],
   'GET /v1/billing/volume-usage': [
     q('since_ms', 'integer', false, { description: 'Window start, epoch ms (default 30 days ago).' }),
     q('until_ms', 'integer', false, { description: 'Window end, epoch ms (default now).' }),
     q('limit', 'integer', false, { minimum: 1, maximum: 1000, description: 'Resources listed (default 200). Totals always cover the whole window.' }),
+  ],
+  // api/browserEvents.ts: the same three on both. The org's list stops 5 s before now (events.ts EVENTS_SETTLE_MS).
+  'GET /v1/browsers/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days. This list leaves out the last 5 seconds, so an event stored a moment after a later one still shows before it: read again for newer events.' }),
+  ],
+  'GET /v1/browsers/{id}/events': [
+    q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }),
+    q('cursor', 'string', false, { description: 'next_cursor from the previous page.' }),
+    q('since', 'string', false, { format: 'date-time', description: 'Only events at or after this time. Never older than 7 days.' }),
   ],
   'POST /v1/sandboxes': [
     q('wait_for_state'), q('wait_timeout_ms', 'integer'),
@@ -1785,14 +4043,14 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'), q('runtime'), q('worker'),
   ],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
-  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), putFileMode, putFileStream],
   // Atomic whole-file replace: the guest writes a temp file and renames it over
   // the destination instead of truncating it in place — the difference a second
   // reader of a shared volume can see. Its OWN route, not a flag on the write
   // above, so a control plane that predates it 404s instead of answering with a
   // successful non-atomic write. 409 atomic_write_unsupported if the CP has the
   // route but the sandbox's guest agent predates the verb.
-  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), q('mode')],
+  'PUT /v1/sandboxes/{id}/files/atomic': [q('path', 'string', true), putFileMode],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],
   'GET /v1/sandboxes/{id}/files/list': [q('path')],
@@ -1800,6 +4058,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
+  'GET /v1/sandboxes/{id}/events': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('before', 'string', false, { description: 'An event id: only older events come back.' })],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
@@ -1823,12 +4082,19 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/volumes/{v}/files/stat': [q('path', 'string', true), q('at')],
   'GET /v1/volumes/{v}/files/usage': [q('path'), q('at')],
   'GET /v1/volumes/{v}/files/content': [q('path', 'string', true), q('at')],
-  'PUT /v1/volumes/{v}/files/content': [q('path', 'string', true), q('overwrite', 'boolean'), q('mode')],
-  'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean')],
+  'PUT /v1/volumes/{v}/files/content': [
+    q('path', 'string', true), q('overwrite', 'boolean'), q('mode'), q('mtime_ms', 'integer', false, { minimum: 0, description: 'Shared volumes: the file\'s modification time, unix milliseconds (default now).' }),
+    ...ATTRIBUTION_QUERY,
+  ],
+  'DELETE /v1/volumes/{v}/files': [q('path', 'string', true), q('recursive', 'boolean'), ...ATTRIBUTION_QUERY],
   'DELETE /v1/sandboxes/{id}/volumes/{mount}': [q('commit', 'boolean')],
 };
+// Both browser lists take the metadata filter, ahead of their paging parameters.
+QUERY_PARAMS['GET /v1/browsers'].unshift(metadataFilterParam('browsers'));
+QUERY_PARAMS['GET /v1/browsers/profiles'].unshift(metadataFilterParam('profiles'));
 
 export const HEADER_PARAMS: Record<string, JSON[]> = {
+  'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
 };
@@ -1839,4 +4105,57 @@ export const HEADER_PARAMS: Record<string, JSON[]> = {
 // maps above.
 export const WILDCARD_OPERATIONS: Record<string, string[]> = {
   '/v1/inference/{path}': ['POST /v1/inference/chat/completions'],
+};
+
+// ── OIDC login from any CI (oidc/routes.ts) ─────────────────────────────────
+// One block appended here so it merges without touching the maps above.
+COMPONENTS.OidcTrust = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' }, name: { type: ['string', 'null'] }, issuer: { type: 'string' }, audience: { type: 'string' },
+    subject_pattern: { type: 'string' }, claims: { type: 'object', additionalProperties: { type: 'string' } },
+    scopes: { type: 'array', items: { type: 'string' } }, ttl_seconds: { type: 'integer' },
+    created_by: { type: ['string', 'null'], description: 'What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.' },
+    created_at: { type: 'string', format: 'date-time' },
+    last_used_at: { type: ['string', 'null'], format: 'date-time' },
+  },
+  required: ['id', 'issuer', 'audience', 'subject_pattern', 'claims', 'scopes', 'ttl_seconds', 'created_at'],
+};
+REQUEST_BODIES['POST /v1/auth/oidc/trusts'] = {
+  type: 'object', additionalProperties: false, required: ['issuer', 'audience', 'subject_pattern', 'scopes'],
+  properties: {
+    name: { type: 'string', minLength: 1, maxLength: 120 },
+    issuer: { type: 'string', maxLength: 512, description: 'https issuer URL: https://token.actions.githubusercontent.com, https://gitlab.com (or a self-managed GitLab), https://agent.buildkite.com, or any OIDC issuer with a discovery document.' },
+    audience: { type: 'string', maxLength: 512, description: 'The aud the CI job requests its token for; must match exactly.' },
+    subject_pattern: { type: 'string', maxLength: 512, description: 'Glob on the token\'s sub (* any run of characters, ? one). On GitHub Actions, gitlab.com and Buildkite it must pin your tenant: repo:<owner>/..., project_path:<group>/..., organization:<slug>:..., or an exact-value tenant claim.' },
+    claims: { type: 'object', additionalProperties: { type: 'string', maxLength: 512 }, maxProperties: 16, description: 'More claims that must match: claim name to glob.' },
+    scopes: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 32, description: 'Scopes of each minted key, as for API keys.' },
+    ttl_seconds: { type: 'integer', minimum: 60, maximum: 86400, default: 3600, description: 'Lifetime of each minted key.' },
+  },
+};
+REQUEST_BODIES['POST /v1/auth/oidc/exchange'] = {
+  type: 'object', additionalProperties: false, required: ['token'],
+  properties: {
+    token: { type: 'string', maxLength: 16384, description: 'The CI job\'s OIDC identity token (a JWT).' },
+    org_id: { type: 'string', description: 'Which organization, when the token matches trusts of more than one.' },
+  },
+};
+RESPONSES['POST /v1/auth/oidc/trusts'] = { '201': ref('OidcTrust') };
+RESPONSES['GET /v1/auth/oidc/trusts'] = {
+  '200': { type: 'object', properties: { trusts: { type: 'array', items: ref('OidcTrust') } }, required: ['trusts'] },
+};
+RESPONSES['GET /v1/auth/oidc/trusts/{id}'] = { '200': ref('OidcTrust') };
+RESPONSES['DELETE /v1/auth/oidc/trusts/{id}'] = {
+  '200': { type: 'object', properties: { ok: { type: 'boolean' }, keys_revoked: { type: 'integer', description: 'Live keys revoked: those the trust minted that had not expired, and the keys minted from them.' } }, required: ['ok', 'keys_revoked'] },
+};
+RESPONSES['POST /v1/auth/oidc/exchange'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      api_key: { type: 'string', description: 'A pt_live_ key, shown once.' }, key_id: { type: 'string' },
+      expires_at: { type: 'string', format: 'date-time' }, org_id: { type: 'string' },
+      scopes: { type: 'array', items: { type: 'string' } }, trust_id: { type: 'string' },
+    },
+    required: ['api_key', 'key_id', 'expires_at', 'org_id', 'scopes', 'trust_id'],
+  },
 };

@@ -127,6 +127,12 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // same bytes and fails the same way. gzip and tar print in either order,
   // hence the bounded window rather than one line.
   { name: 'bad_build_context', re: BAD_BUILD_CONTEXT, sample: 'extract build context: exit status 2: gzip: stdin: invalid compressed data' },
+  // The host refused the tenant's Containerfile before podman ran: a RUN
+  // --mount buildah 1.33 would place outside its cache dir (CVE-2024-9675), or
+  // a spec value that would add Containerfile lines (host-agent
+  // containerfile_guard.go, specLineField). The same file is refused the same
+  // way on every attempt and every host.
+  { name: 'containerfile_refused', re: /containerfile refused( at line \d+)?: /, sample: 'Containerfile refused: line 4: RUN --mount=type=cache: id "../x" has a ".." path component' },
 ];
 
 /**
@@ -263,15 +269,66 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
 const TENANT_INPUT_UNUSABLE =
   /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
 
+/**
+ * The host killed the tenant's `podman build` because it ran past the
+ * active-time ceiling (buildio.go buildActiveCeiling, 45 minutes of unpaused
+ * work; time the host froze the build for a guest boot is not counted):
+ *
+ *   podman build: build killed: exceeded active-time ceiling 45m0s (active≈45m3s, wall=46m10s, paused excluded) — treated as hung; signal: killed
+ *
+ * What ran for those 45 minutes is a RUN step of the tenant's Dockerfile, so it
+ * is their step failing, like one that exits non-zero. It was never the
+ * tenant's: no attempt was billed, so a Dockerfile that never finishes bought
+ * 3 x 45 minutes of build-fleet compute per build start, free, although
+ * buildMetering.ts says "a hang is not free either". It is now a tenant fault:
+ * the attempt that ends the build is billed like any failed step. It is still
+ * RETRIED (not terminal): a step hung on someone else's server (an apt mirror
+ * for 45 minutes, prod 2026-08-05, a Kortix build) is exactly what the retry
+ * exists for. Prod had no such kill in the 30 days before this change.
+ *
+ * Two kills with the same words stay ours, retried and free:
+ *  - the wall backstop (buildWallCeiling, 90 min). With active below the
+ *    ceiling, the build spent that time frozen by the host for guest boots;
+ *  - a kill outside `podman build` (the pull, extract and mkfs of
+ *    template-from-docker.sh, a git clone, a context extract) ran our tooling.
+ *
+ * Matched only at the start of the error text, which the host writes. Tenant
+ * output can reach the error only as a " — " detail after it, and the logs are
+ * not read at all.
+ */
+const ACTIVE_CEILING_KILL = /^podman build: build killed: exceeded active-time ceiling (\S+) \(active≈(\S+), wall=/;
+
+/** A Go time.Duration as the host prints it (45m0s, 1h2m3s, 59s), in ms; null if it is not one. */
+function goDurationMs(s: string): number | null {
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(s);
+  if (!m || (m[1] == null && m[2] == null && m[3] == null)) return null;
+  return ((Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * 60 + Number(m[3] ?? 0)) * 1000;
+}
+
+export function isTenantBuildTimeout(errorMessage?: string | null): boolean {
+  const m = ACTIVE_CEILING_KILL.exec(errorMessage ?? '');
+  if (!m) return false;
+  const ceiling = goDurationMs(m[1]!), active = goDurationMs(m[2]!);
+  return ceiling != null && active != null && active >= ceiling;
+}
+
+// The host's own verdict on the tenant's Containerfile (containerfile_refused
+// above). Anchored to the start of errorMessage, which the host writes; never
+// read from build output, where a tenant's step could print it.
+const CONTAINERFILE_REFUSED = /^Containerfile refused( at line \d+)?: /;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
-  // Their RUN step exited non-zero, their image/repo reference was unusable, or
-  // the build context they uploaded is not a .tar.gz.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both);
+  // Their RUN step exited non-zero or hung past the active ceiling, their
+  // image/repo reference was unusable, the build context they uploaded is not
+  // a .tar.gz, or the host refused their Containerfile before podman ran.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
+    || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  // A step hung past the active ceiling is retried (isTenantBuildTimeout says why).
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
 }
@@ -320,6 +377,8 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'volume.index') return true;
   // A conversion that failed is reported to whoever asked for it, and started again by them.
   if (op === 'volume.gateway.convert') return true;
+  // A redaction that failed is recorded on the redaction and answered to its caller (vol/redact.ts).
+  if (op === 'volume.gateway.redact') return true;
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
 
@@ -414,13 +473,19 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // sits there, it is a file, or it is not a usable path). The caller gets a
   // 409/400 naming the path; prod 2026-10-09 21:36 paged on one of these.
   //
-  // sub_path_too_large: the folder a sub_path mount asked for is over the
-  // cap; the mount gets a 422 with the size and the cap in it.
+  // sub_path_too_large: a host before the folder cap left mounts reported a
+  // folder over its old limit (a volume.gateway.subimage result).
   //
   // Narrow on purpose: only these codes, only on volume ops. commit_failed and
   // anything else a volume op reports is still a real failure.
+  //
+  // template_lacks_shared_volume_support: a share attach to a guest whose
+  // agent predates shared volumes (vol/sharedfs.ts GUEST_LACKS_SHARE); a host
+  // before the code sent the guest's raw answer, 'unknown op'. The caller gets
+  // the fix and the CP refuses that sandbox's next attach up front.
+  if (op === 'volume.share.attach' && /^guest vol_share_mount: unknown op\b/.test(msg)) return true;
   if (op.startsWith('volume.')
-    && /^(volume_busy|read_only_mount|template_lacks_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
+    && /^(volume_busy|read_only_mount|template_lacks_volume_support|template_lacks_shared_volume_support|not_a_volume|sandbox_not_running|mount_gone|mount_path_in_use|mount_path_not_directory|mount_path_invalid|sub_path_too_large)\b/.test(msg)) return true;
 
   // The same refusal at create time: a sandbox created WITH a volume on such a
   // template fails its create, and that one refusal was filed twice as paging
@@ -508,8 +573,22 @@ export function isVanishedJailResume(op?: string | null, errorMessage?: string |
 }
 
 export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
-  return op === 'sandbox.delete'
-    && /deferred: another command is still executing/i.test(errorMessage ?? '');
+  return (op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? ''))
+    || (op === 'template.evict' && (errorMessage ?? '').includes('template.evict deferred: materialize in flight'));
+}
+
+/**
+ * A template.evict the host reports done after waiting for a CAS materialization
+ * that was writing its directory (flags.template_eviction_serialized, KRTX-4556):
+ * how long it waited and the template dir. null for any other command, or for an
+ * eviction whose directory was idle (the host reports no deferredMs then).
+ */
+export function templateEvictDeferral(op?: string | null, result?: unknown): { deferredMs: number; name: string } | null {
+  if (op !== 'template.evict' || !result || typeof result !== 'object') return null;
+  const { deferredMs, evicted } = result as { deferredMs?: unknown; evicted?: unknown };
+  if (typeof deferredMs !== 'number' || !Number.isFinite(deferredMs) || deferredMs <= 0) return null;
+  return { deferredMs: Math.max(1, Math.round(deferredMs)), name: typeof evicted === 'string' ? evicted : '' };
 }
 
 /**
@@ -521,7 +600,7 @@ export function isDeferredDeleteFailure(op?: string | null, errorMessage?: strin
  * isDeferredNotFailed. pageGateMirror.test.ts pins this text in all three
  * places (here, the throw, and the host), so a reworded 409 cannot page again.
  */
-export const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
+const MERGE_REQUEUED_CONFLICT = 'the head moved while the merge ran; the jobs were requeued';
 export function isRequeuedMergeConflict(op?: string | null, errorMessage?: string | null): boolean {
   return op === 'volume.gateway.merge' && (errorMessage ?? '').includes(MERGE_REQUEUED_CONFLICT);
 }

@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "automation-user-agents",
+  "pr": 3118,
+  "commit": "c9b101e58a9ebbdd6d01500060ed7b8cb7df268a",
+  "claim": "Platinum retains complete raw User-Agent values in 1 global table without request-time database writes and publishes consent-aware bot contact guidance.",
+  "metrics": [
+    {
+      "name": "automation-policy response header available to an unauthenticated client",
+      "unit": "present",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "checks_meta.automation_policy(core.Ctx(core.Target(name='public', api=origin, key=''), 'automation-policy')); Development GET / returned 200 without X-Automation-Policy before change; local changed GET / returned 200 with the header and linked public policy"
+    },
+    {
+      "name": "raw User-Agent preserved through real HTTP and PostgreSQL",
+      "unit": "bytes",
+      "after": 11984,
+      "n": 1,
+      "where": "local",
+      "source": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-smoke.ts; actual API POST /telemetry/user-agent followed by SHA-256-keyed SELECT raw_user_agent from isolated PostgreSQL; exact input equality asserted"
+    },
+    {
+      "name": "warm repeated collector observation median",
+      "unit": "ns",
+      "after": 57.738083,
+      "n": 7,
+      "where": "local",
+      "source": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-perf.ts; 7 trials of 1000000 observations after 10000 warmups each; 7 total flush batches for 7070000 observations, no writer call during observe; Bun 1.4.2 macOS arm64"
+    },
+    {
+      "name": "Next-owned API User-Agent observations captured",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n_before": 4,
+      "n_after": 2,
+      "where": "local",
+      "source": "Actual pre-fix production bundle: 4 requests to /api/chat and /api/search yielded 0 raw values. Corrected production bundle: 2 requests yielded 2 exact values. SELECT count(*) FROM user_agents WHERE raw_user_agent LIKE 'LocalSearch/platinum-qa-%' OR raw_user_agent LIKE 'LocalChat/platinum-qa-%': 0 before, 2 after."
+    },
+    {
+      "name": "observation response while the real database table is exclusively locked",
+      "unit": "ms",
+      "after": 0.990042,
+      "n": 1,
+      "where": "local",
+      "source": "/tmp/platinum-automation-smoke.ts: BEGIN; LOCK TABLE user_agents IN ACCESS EXCLUSIVE MODE; POST /telemetry/user-agent completes 204 before unlock; periodic flush blocks, GET /health remains 200, both observations persist after COMMIT"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_meta.py::meta.automation_policy",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3333\",key=\"\"),\"automation-policy-final\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Development GET / returned 200 but no X-Automation-Policy; check failed with GET / does not advertise the automation policy. Actual changed API passed root 200, unauthenticated sandboxes 401, policy 200 and long-UA submission 204."
+    },
+    {
+      "id": "production-built-web-owned-api-raw-user-agent",
+      "kind": "e2e",
+      "command": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-smoke.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The pre-fix production bundle answered /api/search 405 and /api/chat 200 but retained neither User-Agent. The smoke failed with web-owned-search-api: missing raw database value. The corrected bundle passed all 10 scenarios, with both exact owned-API values in PostgreSQL."
+    },
+    {
+      "id": "apps/api/src/userAgents.int.test.ts",
+      "kind": "integration",
+      "command": "DATABASE_URL=postgres://platinum@127.0.0.1:55477/platinum_automation bun --no-env-file test src/userAgents.int.test.ts (PT_DATABASE_URL_GLOBAL unset)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "fresh-and-renumbered-user-agent-migration",
+      "kind": "integration",
+      "command": "/tmp/platinum-automation-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-automation-migration-smoke.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "fresh-claude-authorized-and-no-contact",
+      "kind": "e2e",
+      "command": "psql --host=127.0.0.1 --port=55477 --username=platinum --dbname=platinum_automation --no-psqlrc -c \"select raw_user_agent, observation_count from user_agents where raw_user_agent like '%platinum-qa-claude-b-20261109@example.com%' or raw_user_agent like '%ClaudePrivacySmoke-20261109%';\"",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "899934d7ff52c508994b09d13ba2f9b01e4a900a",
+      "result": "pass",
+      "detail": "Corrected production-built web plus actual API and isolated PostgreSQL passed 10 ingress scenarios and the real database-lock scenario. Both Next-owned API raw headers now persist, while rewritten API requests still count once. The future-dated new migration timestamp was corrected without changing SQL; the existing journal ordering suite passed 14 tests. Web 263 tests, typecheck, production build and real DB collector integration passed again.",
+      "source": "Local full-stack smoke run platinum-qa-78de3931-6166-4aa3-bf12-771783e35269; databaseRows=9; real locked-table response 1.139584 ms; owned API value readback 0 before and 2 after"
+    },
+    {
+      "kind": "giga",
+      "commit": "c9b101e58a9ebbdd6d01500060ed7b8cb7df268a",
+      "result": "pass",
+      "detail": "Actual isolated web/API/PostgreSQL smoke preserved a 11984-byte UA, captured auth refusals, coalesced web repeats, counted API rewrites once and excluded Next static internals. Three fresh Claude Code 2.1.319 / Opus 5.5 sessions verified header/body discovery with two authorized synthetic email contacts and successful contact omission; actual database rows matched. Full web suite 263 pass; API focused suites and real DB integration pass; web typecheck and production build pass.",
+      "source": "Local stack ports 3007/3333/55477; smoke run platinum-qa-4c04af61-5dc7-4508-b4ed-4ff94912e7d0; Claude sessions f8925c1d-62a8-46a5-8eda-c4d5811b83c2, 36fdff14-c98d-4572-829c-d807087fe70d, 615b91b9-14a2-4272-9aa6-0440568cc55a"
+    }
+  ],
+  "not_measured": [
+    {"what": "production latency overhead", "why": "local hot-path and real database-lock measurements are not production latency or a zero-overhead guarantee"},
+    {"what": "Development QA recorder video", "why": "PT_QA_API_KEY and PT_QA_VERCEL_BYPASS were unavailable; Development and Staging web returned the Vercel SSO gate. Local actual-browser policy navigation was exercised instead."},
+    {"what": "lossless capture and universal bot compliance", "why": "bounded best-effort buffers can drop whole observations during saturation, outages, crashes or shutdown deadlines; compliance depends on each independent client"}
+  ],
+  "rollback": "Revert the PR through main and promote the revert through staging and prod. Keep the expand-only user_agents table and existing observations; no destructive down migration is required."
+}

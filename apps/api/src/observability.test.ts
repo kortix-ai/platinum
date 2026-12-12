@@ -348,3 +348,59 @@ describe('disabled when PT_SENTRY_DSN is unset', () => {
     expect(proc.exitCode).toBe(0);
   });
 });
+
+// ─── The journal mirror: one line per event that leaves for Better Stack ─────
+
+describe('every shipped event is mirrored to the journal, and only those', () => {
+  const capture = async (fn: () => void) => {
+    const lines: string[] = [];
+    const real = process.stdout.write.bind(process.stdout);
+    (process.stdout as any).write = (chunk: any, ...rest: any[]) => {
+      const s = String(chunk);
+      if (s.startsWith('[observability] sent ')) lines.push(s);
+      return real(chunk, ...rest);
+    };
+    try { fn(); await settle(obs); } finally { (process.stdout as any).write = real; }
+    return lines;
+  };
+
+  test('an exception and an alert message each print one line that names them', async () => {
+    const lines = await capture(() => {
+      obs.captureException(new Error('mirror-marker-exc\nsecond line'));
+      obs.captureMessage('mirror-marker-alert', 'warning', { alertKey: 'k_mirror' });
+    });
+    expect(lines.length).toBe(2);
+    for (const l of lines) expect(l.trimEnd()).not.toContain('\n');
+    expect(lines.some((l) => /^\[observability\] sent error: Error: mirror-marker-exc second line\n$/.test(l))).toBe(true);
+    // An alert carries its stable fingerprint (captureMessage), and the line names it.
+    expect(lines.some((l) => /^\[observability\] sent warning fp=alert-cron\/k_mirror\/home alertKey=k_mirror: mirror-marker-alert\n$/.test(l))).toBe(true);
+    expect(parseItems().events).toHaveLength(2);           // and they were really sent
+  });
+
+  test('an alert groups by its key and region, not its message, whose numbers move', async () => {
+    reset();
+    await capture(() => {
+      obs.captureMessage('runner jobs wait 449s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90', region: 'eu-west' });
+      obs.captureMessage('runner jobs wait 461s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90', region: 'eu-west' });
+      obs.captureMessage('runner jobs wait 452s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90' });
+    });
+    const fps = parseItems().events.map((e) => e.raw.fingerprint);
+    expect(fps).toEqual([
+      ['alert-cron', 'runner_queue_p90', 'eu-west'],
+      ['alert-cron', 'runner_queue_p90', 'eu-west'],
+      ['alert-cron', 'runner_queue_p90', 'home'],
+    ]);
+  });
+
+  test('an ignored network error prints nothing (the mirror sees only what is sent)', async () => {
+    const lines = await capture(() => obs.captureException(new Error('dial failed: ECONNRESET')));
+    expect(lines).toHaveLength(0);
+    expect(parseItems().events).toHaveLength(0);
+  });
+
+  test('sentEventLine keeps the last exception and the stable fingerprint', () => {
+    expect(obs.sentEventLine({ level: 'warning', fingerprint: ['db-read-only'],
+      exception: { values: [{ type: 'Cause', value: 'inner' }, { type: 'PostgresError', value: 'read-only' }] } }))
+      .toBe('[observability] sent warning fp=db-read-only: PostgresError: read-only');
+  });
+});

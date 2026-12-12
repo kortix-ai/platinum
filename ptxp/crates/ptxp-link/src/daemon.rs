@@ -2328,7 +2328,12 @@ pub async fn run(ctx: &Ctx, b: DevBox) -> anyhow::Result<()> {
                         s.pause(backoff(tries, 1000, Duration::from_secs(30))).await;
                         continue;
                     }
-                    Ok(b) if b.state.is_dead() => return Ok(()),
+                    // Lost, never provisioned or deleted: no start brings it
+                    // back, so the link ends instead of polling it forever.
+                    Ok(b) if b.state.is_dead() => {
+                        log(&format!("{} is {}: the link ends", b.name, b.state.as_str()));
+                        return Ok(());
+                    }
                     Ok(b) if b.state != BoxState::Running => {
                         if waiting_for.as_ref() != Some(&b.state) {
                             log(&format!("{} is {}: the link resumes when it runs", b.name, b.state.as_str()));

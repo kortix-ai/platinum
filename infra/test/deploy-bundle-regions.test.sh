@@ -17,7 +17,14 @@
 #      region has migrated, and the migrated region must not swap,
 #   7. no region swaps until every region has migrated,
 #   8. a region with two nodes: its first node migrates in phase 1, the second
-#      rolls end to end after the first one swapped.
+#      rolls end to end after the first one swapped,
+#   9. a run that fails puts the proven tree back (infra/cp-tree.sh restore) on
+#      every node it prepared, after every region has ended; a green run asks
+#      no node to,
+#  10. each region's first node builds the release's browser templates
+#      (scripts/prebuild-browser-templates.ts) after every region migrated and
+#      before any swap; a prebuild that fails never stops the swap, and
+#      PT_DEPLOY_PREBUILD_TEMPLATES=0 skips it.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -27,7 +34,7 @@ fail() { echo "FAIL: $1"; [ -f "$TMP/out" ] && sed 's/^/    /' "$TMP/out"; exit 
 
 # A repo root the script can run from: the script itself and stub host binaries.
 mkdir -p "$TMP/repo/infra" "$TMP/repo/dist" "$TMP/bin" "$TMP/fix"
-cp "$root/infra/deploy-bundle.sh" "$TMP/repo/infra/"
+cp "$root/infra/deploy-bundle.sh" "$root/infra/cp-tree.sh" "$TMP/repo/infra/"
 for b in host-agent invm-agent pt-ka; do printf 'stub\n' > "$TMP/repo/dist/$b"; done
 
 # ssh <host> <cmd>: the region probe answers from $TMP/fix/regions
@@ -41,7 +48,9 @@ case "$body" in
   *'v PT_HOME_REGION'*) grep "^$host|" "$FIX/regions" | cut -d'|' -f2- ; exit 0 ;;
   *'applying DB migrations (expand-only)'*) phase=migrate ;;
   *'cp-swap.sh; then'*) phase=swap ;;
+  *'putting the proven tree back'*) phase=restore ;;
   *'installing control-plane dependencies'*) phase=install ;;
+  *'prebuild-browser-templates.ts'*) phase=prebuild ;;
   *) echo "stub ssh: unrecognised session for $host" >&2; exit 97 ;;
 esac
 echo "$host $phase start" >> "$EVENTS"
@@ -87,6 +96,7 @@ grep -q '^\[us-east\] .*deployed .* to us-node in ' "$TMP/out" || fail "us-node'
 grep -q '^\[eu-west\] .*deployed .* to eu-node in .*waited for subscribers' "$TMP/out" \
   || fail "eu-node's result line lacks its region prefix or its wait"
 grep -q 'migrate .*s, swap .*s)' "$TMP/out" || fail "per-phase timings missing"
+[ -z "$(grep ' restore ' "$TMP/events")" ] || fail "a green run must not restore any node's tree"
 
 echo "== 4. a subscriber that fails before migrating releases the home node; the run fails =="
 reset_fix
@@ -101,6 +111,8 @@ grep -q 'NO region was swapped' "$TMP/out" || fail "the run did not say that not
 grep -q 'WARNING: region us-east has not migrated' "$TMP/out" || fail "the home node did not say it migrated ahead of its subscriber"
 grep -q 'did not finish migrating within' "$TMP/out" && fail "the home node timed out instead of being released when the subscriber's roll ended"
 [ -z "$(at "us-node migrate start")" ] || fail "a node whose install failed must not migrate"
+before "eu-node migrate end" "eu-node restore start"
+before "us-node install fail" "us-node restore start"
 
 echo "== 5a. one region: sequential, CP_HOSTS order, no prefix =="
 printf 'eu-a|eu-west|\neu-b|eu-west|\n' > "$TMP/fix/regions"
@@ -166,4 +178,45 @@ before "eu-a swap end" "eu-b install start"
 [ -n "$(at "eu-b swap end")" ] || fail "the region's second node never swapped"
 grep -q 'waited for subscribers' <(grep 'deployed .* to eu-b in' "$TMP/out") && fail "the second home node must not wait for subscribers again"
 
-echo "deploy-bundle regions: every region migrates before any swaps, subscribers first, sequential fallback"
+echo "== 9. a swap that fails in one region: every prepared node is asked to restore, after both regions end =="
+printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+: > "$TMP/fix/us-node.swap.fail"
+echo 1.0 > "$TMP/fix/eu-node.swap.sleep"
+if run eu-node us-node; then fail "a failed swap must fail the run"; fi
+before "eu-node swap end" "eu-node restore start"
+before "eu-node swap end" "us-node restore start"
+grep -q "us-node: this run did not finish; putting back the tree" "$TMP/out" || fail "the restore was not announced"
+
+echo "== 10. the release's browser templates are built after every region migrated and before any swap =="
+printf 'eu-node|eu-west|\nus-node|us-east|eu-west\n' > "$TMP/fix/regions"
+reset_fix
+echo 1.0 > "$TMP/fix/eu-node.migrate.sleep"
+run eu-node us-node || fail "the two-region roll failed"
+for n in eu-node us-node; do
+  before "eu-node migrate end" "$n prebuild start"
+  before "us-node migrate end" "$n prebuild start"
+  before "$n prebuild end" "eu-node swap start"
+  before "$n prebuild end" "us-node swap start"
+done
+grep -q 'eu-node: browser template prebuild [0-9]*s' "$TMP/out" || fail "the prebuild's time was not reported"
+# One region, one node (Dev): migrate, prebuild, swap.
+printf 'one|eu-west|\n' > "$TMP/fix/regions"
+reset_fix
+run one || fail "the one-node roll failed"
+before "one migrate end" "one prebuild start"
+before "one prebuild end" "one swap start"
+# A prebuild that fails is a warning: the node still swaps and the run is green.
+reset_fix
+: > "$TMP/fix/one.prebuild.fail"
+run one || fail "a failed prebuild failed the deploy"
+before "one prebuild fail" "one swap start"
+[ -n "$(at "one swap end")" ] || fail "a failed prebuild stopped the swap"
+grep -q 'WARNING: one: the browser template prebuild could not run' "$TMP/out" || fail "the failed prebuild was not reported"
+# Skipped on request.
+reset_fix
+PT_DEPLOY_PREBUILD_TEMPLATES=0 run one || fail "the roll without prebuild failed"
+[ -z "$(at "one prebuild start")" ] || fail "PT_DEPLOY_PREBUILD_TEMPLATES=0 still ran the prebuild"
+[ -n "$(at "one swap end")" ] || fail "the roll without prebuild never swapped"
+
+echo "deploy-bundle regions: every region migrates before any swaps, subscribers first, sequential fallback, templates prebuilt before the swap"

@@ -1145,6 +1145,45 @@ func TestAdoptedProcHandlesAlreadyReaped(t *testing.T) {
 	}
 }
 
+// A record whose group cleanup already finished before the handover is done:
+// the new image must not run that cleanup again. Its pid may since belong to
+// an unrelated group (records are kept 600 s), which a second SIGKILL of -pid
+// would kill.
+func TestAdoptedFinishedProcNeverKillsItsPidAgain(t *testing.T) {
+	resetProcRegistry(t)
+	// Stands in for an unrelated group that reused the finished record's pid.
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }()
+	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); <-exited }()
+	adoptProc(handoffProc{
+		Handle:    "p_adopteddone1",
+		Pid:       cmd.Process.Pid,
+		Cmd:       []string{"true"},
+		StartedAt: time.Now().Add(-5 * time.Minute).Unix(),
+		ExitedAt:  time.Now().Add(-4 * time.Minute).Unix(),
+		Running:   false,
+		GroupDone: true,
+		StdinFD:   -1,
+		StdoutFD:  -1,
+		StderrFD:  -1,
+		PTYFD:     -1,
+	})
+	got := waitForExit(t, "p_adopteddone1", 5*time.Second)
+	if wireBool(t, got.Running, "running") {
+		t.Fatal("a finished record came back running")
+	}
+	select {
+	case <-exited:
+		t.Fatal("adopting a finished record killed the process group now holding its pid")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
 func TestAdoptedProcRearmsRemainingTimeout(t *testing.T) {
 	resetProcRegistry(t)
 	cmd := exec.Command("sleep", "30")

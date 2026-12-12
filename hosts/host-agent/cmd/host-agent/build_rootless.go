@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strconv"
@@ -37,9 +39,10 @@ import (
 // and IO limits apply, as for every other build process. from-image builds run
 // no RUN step and stay rootful.
 //
-// Unset is byte-for-byte today's argv. A host missing the user, its range, its
-// config or its store mount refuses the build (pt-builder-podman.sh exits 125);
-// the flag never falls back to building as root.
+// Unset is the rootful argv, with TMPDIR set to the build's cache scope
+// (build_cache.go). A host missing the user, its range, its config or its store
+// mount refuses the build (pt-builder-podman.sh exits 125); the flag never falls
+// back to building as root.
 const buildRootlessEnv = "PT_BUILD_ROOTLESS"
 
 // rootlessBuildUser owns the rootless store and every RUN step's host ids.
@@ -98,32 +101,79 @@ func buildWorkDir(pattern string) (string, error) {
 	return os.MkdirTemp("", pattern)
 }
 
-// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t, -f
-// and context arguments, and what to call once that command has exited. Off it
-// is today's rootful `podman build` with the per-build cgroupfs leaf (crun
-// removes that leaf itself). On it is the launcher, after ctxDir (the build's
-// whole work dir) has been handed to pt-builder; done removes the build's leaf,
-// or leaves it if anything still runs in it.
-func podmanBuildArgv(ctxDir string) (argv []string, done func(), err error) {
+// podmanBuildArgv is the command a Dockerfile build runs, up to its own -t and
+// context arguments, and what to call once that command has exited. Off it is
+// rootful `podman build` with the per-build cgroupfs leaf (crun removes that
+// leaf itself), run through `env TMPDIR=<data>/build-cache/s-<scope>`. On it is
+// the launcher with --cache-scope, after ctxDir (the build's whole work dir) has
+// been handed to pt-builder; done removes the build's leaf, or leaves it if
+// anything still runs in it.
+//
+// cacheScope is the command's, as the CP sent it: resolveBuildCacheScope
+// accepts it only when well formed and otherwise derives one from templateID,
+// so a build's RUN --mount=type=cache never lands in a directory another org's
+// build used (build_cache.go). TMPDIR rides the argv, not cmd.Env: sudo (a
+// non-root agent) resets the environment, and the launcher resets it again.
+//
+// Every Dockerfile build (spec, context, git) gets its argv here, after its
+// heredocs are expanded, so this is where a Containerfile buildah would
+// mishandle is refused (guardContainerfile in containerfile_guard.go; under
+// PT_BUILD_GUARD=observe it is only logged), before anything is chowned or
+// run. The argv ends in `-f containerfile`, the file just checked: callers do
+// not pass their own -f, so podman builds nothing the guard has not read.
+//
+// A file with cache mounts then claims its scope (claimBuildCache, waiting for
+// a running build of the same org whose cache ids nest with its own) and has
+// the links on its cache paths removed (sanitizeBuildCache,
+// build_cache_guard.go); done gives the claim back, so callers must call it
+// once podman has exited, on every path.
+func podmanBuildArgv(templateID, cacheScope, ctxDir, containerfile string) (argv []string, done func(), err error) {
 	done = func() {}
-	if !buildRootless() {
-		return append([]string{"podman", "build", "--network=host"}, podmanCgroupParentArgs()...), done, nil
-	}
-	launcher, err := rootlessLauncher()
+	scan, err := guardContainerfile(templateID, containerfile)
 	if err != nil {
 		return nil, done, err
 	}
-	if err := chownForRootlessBuild(ctxDir); err != nil {
-		return nil, done, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+	scope := resolveBuildCacheScope(cacheScope, templateID)
+	file := []string{"-f", containerfile}
+	rootless := buildRootless()
+	if !rootless {
+		tmp, err := rootfulBuildCacheDir(scope)
+		if err != nil {
+			return nil, done, fmt.Errorf("build cache dir: %w", err)
+		}
+		argv = append([]string{"env", "TMPDIR=" + tmp, "podman", "build", "--network=host"}, podmanCgroupParentArgs()...)
+		argv = append(argv, file...)
+	} else {
+		launcher, err := rootlessLauncher()
+		if err != nil {
+			return nil, done, err
+		}
+		if err := chownForRootlessBuild(ctxDir); err != nil {
+			return nil, done, fmt.Errorf("hand the build context to %s: %w", rootlessBuildUser, err)
+		}
+		argv = []string{"bash", launcher}
+		// Same condition as podmanCgroupParentArgs: no slice, no guard to stay under.
+		if useBuildSlice() {
+			leaf := rootlessBuildCgroup()
+			argv = append(argv, "--cgroup", leaf)
+			done = func() { _ = os.Remove(leaf) }
+		}
+		// The launcher re-checks the scope and runs podman with TMPDIR=$home/tmp/s-<scope>.
+		argv = append(argv, "--cache-scope", scope)
+		argv = append(append(argv, "build", "--network=host"), file...)
 	}
-	argv = []string{"bash", launcher}
-	// Same condition as podmanCgroupParentArgs: no slice, no guard to stay under.
-	if useBuildSlice() {
-		leaf := rootlessBuildCgroup()
-		argv = append(argv, "--cgroup", leaf)
-		done = func() { _ = os.Remove(leaf) }
+	if !scan.cacheMounts {
+		return argv, done, nil
 	}
-	return append(argv, "build", "--network=host"), done, nil
+	release := claimBuildCache(templateID, scope, scan)
+	base, rel := buildCacheScopeDir(rootless, scope)
+	if err := sanitizeBuildCache(templateID, base, rel, scan.ids); err != nil {
+		release()
+		done()
+		return nil, func() {}, fmt.Errorf("build cache: %w", err)
+	}
+	leafDone := done
+	return argv, func() { leafDone(); release() }, nil
 }
 
 // builderRootlessArgs is what a template-from-docker.sh argv gains after a
@@ -166,6 +216,67 @@ var lookupRootlessIDs = func() (int, int, error) {
 }
 
 var lchown = os.Lchown
+
+// rootlessHome is pt-builder's home, the bind mount of its store on the data
+// volume (ensure-build-rootless.sh). remountRootlessStore is a seam for tests.
+var (
+	rootlessHome         = "/var/lib/pt-builder"
+	remountRootlessStore = func() error {
+		return exec.Command("systemctl", "restart", `var-lib-pt\x2dbuilder.mount`).Run()
+	}
+)
+
+// sameDir reports whether two paths are the same directory. A bind mount of a
+// directory that was since removed or replaced is not.
+func sameDir(a, b string) bool {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	sb, err := os.Stat(b)
+	return err == nil && os.SameFile(sa, sb)
+}
+
+// ensureRootlessBuildDirs repairs what rootless podman needs at start
+// (ensure-build-rootless.sh creates the same): a store bind mount left pointing
+// at a removed directory, and the storage and tmp dirs inside it. On a healthy
+// host it changes nothing. Called at agent start; failures are logged and the
+// build then refuses in pt-builder-podman.sh.
+func ensureRootlessBuildDirs() {
+	if !buildRootless() {
+		return
+	}
+	store := filepath.Join(dataRoot, "pt-builder")
+	if !sameDir(rootlessHome, store) {
+		if _, herr := os.Stat(rootlessHome); herr != nil {
+			log.Printf("[host-agent] rootless build: %s: %v; builds will refuse until ensure-build-rootless.sh runs", rootlessHome, herr)
+			return
+		}
+		if err := remountRootlessStore(); err != nil || !sameDir(rootlessHome, store) {
+			log.Printf("[host-agent] rootless build: %s is not %s and a remount did not fix it (%v); builds will refuse", rootlessHome, store, err)
+			return
+		}
+		log.Printf("[host-agent] rootless build: remounted %s on %s", rootlessHome, store)
+	}
+	uid, gid, err := lookupRootlessIDs()
+	if err != nil {
+		log.Printf("[host-agent] rootless build: %s: %v", rootlessBuildUser, err)
+		return
+	}
+	for _, name := range []string{"storage", "tmp"} {
+		dir := filepath.Join(rootlessHome, name)
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			continue
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+			log.Printf("[host-agent] rootless build: mkdir %s: %v", dir, err)
+			continue
+		}
+		if err := lchown(dir, uid, gid); err != nil {
+			log.Printf("[host-agent] rootless build: chown %s: %v", dir, err)
+		}
+	}
+}
 
 // chownForRootlessBuild hands a build's work dir to pt-builder, which reads the
 // Dockerfile and the context as itself. WalkDir never descends a symlink and

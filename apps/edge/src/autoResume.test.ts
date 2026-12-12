@@ -2,18 +2,22 @@
 // clock. Both claims below were only comments (and later source pins) while
 // they failed live on dev, 2026-09-05.
 import { test, expect } from 'bun:test';
-import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, type ResumeRoute } from './autoResume';
+import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, REFUSED_COOLDOWN_MS, type ResumeRoute } from './autoResume';
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
 
-function harness(script: { resume: number; poll: Array<number | { running: true } | { deleted: true }> }, resumeMs = 30_000) {
+function harness(script: { resume: number; resumeBody?: unknown; poll: Array<number | { running: true } | { deleted: true } | { state: string }> }, resumeMs = 30_000) {
   const calls: string[] = []; const logs: string[] = []; let t = 0; let pollIdx = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = String(url);
-    if (u.endsWith('/resume')) { calls.push('POST resume'); return new Response(null, { status: script.resume }); }
+    if (u.endsWith('/resume')) {
+      calls.push('POST resume');
+      return new Response(script.resumeBody === undefined ? null : JSON.stringify(script.resumeBody), { status: script.resume });
+    }
     calls.push('GET state');
     const step = script.poll[Math.min(pollIdx++, script.poll.length - 1)];
     if (typeof step === 'number') return new Response('{}', { status: step });
+    if ('state' in step) return Response.json({ id: 'sbx_A', state: step.state, internal_ip: null, exposed_ports: [8080], org_id: 'org', metadata: {} });
     if ('deleted' in step) return Response.json({ id: 'sbx_A', state: 'stopped', internal_ip: null, exposed_ports: [8080], org_id: 'org', metadata: {}, deleted_at: '2026-09-05T13:00:00Z' });
     return Response.json({ id: 'sbx_A', state: 'running', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {} });
   }) as unknown as typeof fetch;
@@ -22,7 +26,7 @@ function harness(script: { resume: number; poll: Array<number | { running: true 
     cpBase: 'http://cp', cpToken: 't', resumeMs, pollMs: 500, fetchImpl,
     now: () => t, sleep: async (ms) => { t += ms; }, log: (l) => logs.push(l), onRunning: (id) => woke.push(id),
   });
-  return { ar, calls, logs, woke, clock: () => t };
+  return { ar, calls, logs, woke, clock: () => t, advance: (ms: number) => { t += ms; } };
 }
 
 test('a REFUSED resume (403) ends the wake at once — no state polls, no 30 s wait', async () => {
@@ -76,10 +80,12 @@ test('the wake returns the running route as soon as the poll sees running + an i
   expect(h.clock()).toBe(1000);                          // two refused ticks, then running
 });
 
-test('a running route needs no wake; provisioning/failed are not resumed; concurrent wakes of one sandbox share one resume', async () => {
+test('a running route needs no wake; dead states are not resumed or polled; concurrent wakes of one sandbox share one resume', async () => {
   const h = harness({ resume: 200, poll: [{ running: true }] });
   expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'running', internalIp: '10.0.0.1' })).toMatchObject({ state: 'running' });
-  expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: 'provisioning' })).toMatchObject({ state: 'provisioning' });
+  for (const dead of ['failed-start', 'failed-provision', 'lost', 'deleted']) {
+    expect(await h.ar.wakeIfNeeded('a', { ...stopped, state: dead })).toMatchObject({ state: dead });
+  }
   expect(h.calls).toEqual([]);
   const [x, y] = await Promise.all([h.ar.wakeIfNeeded('a', stopped), h.ar.wakeIfNeeded('a', stopped)]);
   expect(x?.state).toBe('running'); expect(y?.state).toBe('running');
@@ -125,4 +131,78 @@ test('the post-wake poll carries the owner\'s auto_resume setting through', asyn
   const h = harness({ resume: 200, poll: [{ running: true }] });
   const r = await h.ar.wakeIfNeeded('a', stopped);
   expect(r?.autoResume).toBe(true);
+});
+
+test('a box already coming up is joined — polled until running, never sent a second /resume', async () => {
+  for (const state of ['starting', 'resuming', 'provisioning', 'unarchiving', 'migrating']) {
+    const h = harness({ resume: 200, poll: [{ state }, { running: true }] });
+    const r = await h.ar.wakeIfNeeded('a', { ...stopped, state });
+    expect(r?.state, state).toBe('running');
+    expect(h.calls, state).toEqual(['GET state', 'GET state']);
+  }
+});
+
+test('a box stopping (its idle stop) is waited out, then resumed — not refused', async () => {
+  const h = harness({ resume: 200, poll: [{ state: 'stopping' }, { state: 'stopped' }, { running: true }] });
+  const r = await h.ar.wakeIfNeeded('a', { ...stopped, state: 'stopping' });
+  expect(r?.state).toBe('running');
+  expect(h.calls).toEqual(['GET state', 'GET state', 'POST resume', 'GET state']);
+});
+
+test('a resume that ends failed-start or lost ends the wake on that poll — not 30 s later', async () => {
+  for (const dead of ['failed-start', 'lost']) {
+    const h = harness({ resume: 200, poll: [{ state: 'starting' }, { state: dead }] });
+    const r = await h.ar.wakeIfNeeded('a', stopped);
+    expect(r?.state, dead).toBe(dead);
+    expect(h.calls.filter((c) => c === 'GET state').length, dead).toBe(2);
+    expect(h.clock(), dead).toBeLessThan(2_000);
+  }
+});
+
+test('a refused wake holds for the cooldown: repeat requests do not POST /resume again until it passes', async () => {
+  // Before: every request for a stopped preview whose wake was refused cost one POST /resume (and two log lines).
+  const h = harness({ resume: 402, poll: [200] });
+  for (let i = 0; i < 50; i++) expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.logs.filter((l) => l.includes('refused (402)')).length).toBe(1);
+  // Another sandbox is not held by it.
+  await h.ar.wakeIfNeeded('b', { ...stopped, fullId: 'sbx_B' });
+  expect(h.calls.length).toBe(2);
+  h.advance(REFUSED_COOLDOWN_MS);
+  await h.ar.wakeIfNeeded('a', stopped);
+  expect(h.calls.length).toBe(3);   // asked again once the cooldown passed (a top-up takes effect)
+});
+
+test("currentRoute (staleRoute.ts's question): the sandbox now, `gone` on a 404, null for any other refusal or no answer, bounded", async () => {
+  const signals: Array<AbortSignal | undefined> = [];
+  const answer = (status: number, body: unknown = {}) => makeAutoResume({
+    cpBase: 'http://cp', cpToken: 't', resumeMs: 1_000, log: () => {},
+    fetchImpl: (async (_url: string, init?: RequestInit) => { signals.push(init?.signal ?? undefined); return Response.json(body, { status }); }) as unknown as typeof fetch,
+  });
+  const row = { id: 'sbx_A', state: 'stopping', internal_ip: '10.42.1.9', exposed_ports: [8080], org_id: 'org', metadata: {}, auto_resume: false };
+  expect(await answer(200, row).currentRoute('sbx_A')).toEqual({
+    fullId: 'sbx_A', internalIp: '10.42.1.9', ports: [8080], orgId: 'org', state: 'stopping', deleted: false, exposures: {}, autoResume: false,
+  });
+  expect(await answer(404).currentRoute('sbx_A')).toBe('gone');
+  for (const status of [401, 403, 500, 503]) expect(await answer(status).currentRoute('sbx_A')).toBeNull();
+  const down = makeAutoResume({ cpBase: 'http://cp', cpToken: 't', resumeMs: 1_000, log: () => {},
+    fetchImpl: (async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch });
+  expect(await down.currentRoute('sbx_A')).toBeNull();
+  // Every question carries a deadline; the wake's own poll is unchanged.
+  expect(signals.every((s) => s instanceof AbortSignal)).toBe(true);
+  signals.length = 0;
+  await answer(200, row).routeViaCP('sbx_A');
+  expect(signals).toEqual([undefined]);
+});
+
+test('409 sandbox_deleting (the browsers expiry sweep is deleting the box) ends the wake and holds the cooldown; 409 in_progress still polls', async () => {
+  const h = harness({ resume: 409, resumeBody: { error: 'being deleted', code: 'sandbox_deleting' }, poll: [{ running: true }] });
+  expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();
+  expect(h.calls).toEqual(['POST resume']);
+  expect(h.clock()).toBe(0);
+  expect(h.logs.some((l) => l.includes('refused (409 sandbox_deleting)'))).toBe(true);
+  expect(await h.ar.wakeIfNeeded('a', stopped)).toBeNull();   // within the cooldown: no second POST
+  expect(h.calls).toEqual(['POST resume']);
+  const busy = harness({ resume: 409, resumeBody: { error: 'resume already in progress', code: 'in_progress' }, poll: [{ running: true }] });
+  expect((await busy.ar.wakeIfNeeded('a', stopped))?.state).toBe('running');
 });

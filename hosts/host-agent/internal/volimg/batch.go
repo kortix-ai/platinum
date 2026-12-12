@@ -201,6 +201,13 @@ var batchMem = newMemBudget(256 << 20)
 // chunks read and the blocks assembled, until they are handed on).
 func SetBatchMemory(bytes int64) { batchMem.resize(bytes) }
 
+// BatchMemory is the host's batch memory bound (SetBatchMemory).
+func BatchMemory() int64 {
+	batchMem.mu.Lock()
+	defer batchMem.mu.Unlock()
+	return batchMem.max
+}
+
 // memBudget is a byte budget acquired whole, with a waiting that ends with
 // the caller's context.
 type memBudget struct {

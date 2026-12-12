@@ -35,21 +35,23 @@
 // with it does not belong outside this transaction.
 
 import { db } from './db/client';
+import { pipelinedTransaction } from './db/pipeline';
 import { planSegments, settlementsFromRows, parseBoundaryText, type OpenSegment } from './billingSegments';
-import { applySegmentPlans, closeOpenSegments } from './billingSegmentWriter';
+import { applySegmentPlans, closeOpenSegments, closeOpenSegmentsQuery, guardedSegmentPlanQueries } from './billingSegmentWriter';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, K, lockBillingConfig } from './config';
-import { shipKeys, recordSettlementRows, nudgeSettlementShipper } from './billingSettlementShip';
+import { shipKeys, recordSettlementRows, settlementBatch, nudgeSettlementShipper } from './billingSettlementShip';
 import { ledgerDedupReady } from './billingGuard';
 import { deltaFor, periodDeltas, periodStartMs, ZERO_DELTA } from './billingAccumulator';
+import { BILLABLE_COMPUTE_STATES } from './sandboxState';
 import { billingEnforcedFor, type GateFlags } from './billingGate';
 
 // Re-exported so existing importers keep working; the definition lives in
 // billingMeter.ts, which is now the only place the metering arithmetic exists.
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
-import { MAX_SAMPLE_SECS, boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
+import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
          meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
@@ -96,7 +98,7 @@ export function writerBoundaryMs(raw: unknown): number | null {
 }
 
 /** Compute is billable only while the guest is actually up. */
-const COMPUTE_STATES = new Set(['running', 'stopping']);
+const COMPUTE_STATES: ReadonlySet<string> = new Set(BILLABLE_COMPUTE_STATES);
 
 // 'stopping' IS billed for compute, deliberately. The guest stays alive until the
 // host confirms the stop, a failed stop leaves it running and merely re-enqueues,
@@ -112,8 +114,6 @@ export function isComputeState(state: string | null | undefined): boolean {
 export type Executor = { execute: (q: any) => Promise<any> };
 /** An open transaction that can also open a SAVEPOINT under itself. */
 export type TxLike = Executor & { transaction: <T>(cb: (tx: any) => Promise<T>) => Promise<T> };
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── who actually gets charged ─────────────────────────────────────────────
@@ -199,9 +199,19 @@ export function livePrices(): SamplePrices {
   };
 }
 
-export type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+/**
+ * The prices a sandbox's running time is settled at, for a price quoted ahead
+ * of the usage (the runner label catalog): livePrices, with disk at 0 while
+ * flags.bill_storage is off, as the sampler and the flushes then bill none.
+ */
+export function quotedPrices(): SamplePrices {
+  const p = livePrices();
+  return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
+}
 
-export type BillRow = {
+type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+
+type BillRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
@@ -339,15 +349,21 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date, rowWrite: boolean)
  * source — the reconciler's repair sweep (cycle step 3.54) adopts orphans at
  * now(), which forfeits everything they ran before being adopted.
  */
-export async function ensureWatermark(sandboxId: string, at: Date = new Date(), ex: Executor = db): Promise<void> {
-  await ex.execute(sql`
-    INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
-    VALUES (${sandboxId}, ${at.toISOString()}::timestamptz, ${at.toISOString()}::timestamptz, now())
+/** Same anchor statement for a caller dispatching an ordered transaction batch. `held`: a starting
+ *  browser's sandbox, not sampled until its browser is handed out (billingHold.ts). */
+export function ensureWatermarkStatement(sandboxId: string, at: Date = new Date(), opts: { held?: boolean } = {}) {
+  return sql`
+    INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at${opts.held ? sql`, held` : sql``})
+    VALUES (${sandboxId}, ${at.toISOString()}::timestamptz, ${at.toISOString()}::timestamptz, now()${opts.held ? sql`, true` : sql``})
     ON CONFLICT (sandbox_id) DO NOTHING
-  `);
+  `;
 }
 
-export type FinalizeResult = {
+export async function ensureWatermark(sandboxId: string, at: Date = new Date(), ex: Executor = db, opts: { held?: boolean } = {}): Promise<void> {
+  await ex.execute(ensureWatermarkStatement(sandboxId, at, opts));
+}
+
+type FinalizeResult = {
   /** true when THIS call claimed and billed an interval. */
   billed: boolean;
   micros: number;
@@ -447,6 +463,94 @@ export function noteDeferredSettlement(sandboxId: string, label: string): void {
  */
 export function noteFailedSettlement(): void { failedSettlements++; }
 
+// All observations stay on the owner connection through settlement. DELETE
+// omits sandbox facts here: its separate post-tombstone statement supplies them.
+async function intervalReads(tx: any, sandboxId: string, orgId: string | null = null, preparedDelete = false) {
+  const initial = await Promise.allSettled([
+      lockBillingConfig(tx, 'try-shared'),
+      tx.execute(sql`
+        SELECT billed_through, storage_billed_through, finalized_at, open_ver,
+               billed_through::text         AS billed_txt,
+               storage_billed_through::text AS storage_txt
+          FROM sandbox_billing_watermark
+         WHERE sandbox_id = ${sandboxId}
+           ${preparedDelete ? sql`AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = sandbox_id AND s.org_id = ${orgId})` : sql``}
+         FOR UPDATE
+      `) as Promise<any[]>,
+      // root_volume: the sandbox boots from a root volume, whose bytes the
+      // volume meter bills, so its disk_gb is not billed here (see the sampler).
+      // Any root mount counts, ended or not: a delete may end the mount before
+      // this flush runs, and the disk was the volume's for the whole interval.
+      preparedDelete ? Promise.resolve([]) : tx.execute(sql`
+        SELECT 1 AS ok, billable_since,
+               EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
+          FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
+      // Separate statements on THIS connection, behind FOR UPDATE. READ
+      // COMMITTED snapshots when each executes, even if its request left
+      // before the lock's answer. A CTE joining the lock and reads would not.
+      tx.execute(sql`
+        SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as Promise<any[]>,
+      tx.execute(sql`
+        SELECT id, bill_state, cpu, ram_mb, disk_gb,
+               cpu_price_micros, ram_price_micros, storage_price_micros,
+               period_start::text AS period_start, settled_through::text AS settled_through
+          FROM billing_usage_segments
+         WHERE sandbox_id = ${sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
+    ]);
+  const failed = initial.find(r => r.status === 'rejected');
+  if (failed?.status === 'rejected') throw failed.reason;
+  return initial.map(r => (r as PromiseFulfilledResult<any>).value);
+}
+
+type IntervalArgs = Parameters<typeof finalizeInterval>[0];
+type OwnedDelete = { tx: any; initial: any[]; enforced: boolean; cachedSinks: ReturnType<typeof billingSinks>; alive: any[] };
+
+/** Start only AFTER acquiring DELETE's checkout. Never await ready inside its
+ * callback: even a one-connection pool must dispatch/release deletion first.
+ * No writes, including missing-watermark insertion, occur before finish(). */
+export function prepareDeleteInterval(sandboxId: string, orgId: string | null) {
+  let decide!: (v: { args: IntervalArgs; alive: any[] } | null) => void;
+  let markReady!: () => void;
+  const decision = new Promise<{ args: IntervalArgs; alive: any[] } | null>(r => { decide = r; });
+  const ready = new Promise<void>(r => { markReady = r; });
+  let used = false;
+  const cancelled = new Error('delete billing preparation cancelled');
+  // A lost handler cannot hold generation/watermark locks indefinitely.
+  const timer = setTimeout(() => decide(null), 30_000);
+  timer.unref?.();
+  const done = (async () => {
+    const enforced = await debitEnabledFor(orgId ?? '');
+    if (enforced && !(await ledgerDedupReady())) {
+      markReady();
+      const d = await decision;
+      return d ? DEFERRED : NONE;
+    }
+    return pipelinedTransaction(db, async tx => {
+      const cachedSinks = billingSinks();
+      const initial = await intervalReads(tx, sandboxId, orgId, true);
+      markReady();
+      const d = await decision;
+      if (!d) throw cancelled; // rollback, not a read-only COMMIT
+      return finalizeOwnedInterval(d.args, { tx, initial, enforced, cachedSinks, alive: d.alive });
+    });
+  })().finally(() => { clearTimeout(timer); markReady(); });
+  // Preparation failures surface only at finish; DELETE durability is independent.
+  done.catch(() => {});
+  return {
+    ready,
+    async cancel() { decide(null); await done.catch(() => {}); },
+    async finish(args: IntervalArgs, alive: any[]) {
+      if (used || args.spec.sandboxId !== sandboxId || args.spec.orgId !== orgId
+          || !args.terminal || args.tx || !args.shipLater) {
+        decide(null); await done.catch(() => {});
+        throw new Error('delete billing preparation identity or ownership mismatch');
+      }
+      used = true; decide({ args, alive });
+      return done;
+    },
+  };
+}
+
 /**
  * Bill one sandbox's outstanding interval and optionally close it out forever.
  *
@@ -513,6 +617,10 @@ export async function finalizeInterval(args: {
    */
   fromArchived?: { since: Date | null };
 }): Promise<FinalizeResult> {
+  return finalizeOwnedInterval(args);
+}
+
+async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const archive = !!args.archive && !terminal;
   const fromArchived = args.fromArchived ?? null;
@@ -526,7 +634,7 @@ export async function finalizeInterval(args: {
   if (!Number.isFinite(endMs)) return NONE;
 
   // Resolved BEFORE the transaction opens — see debitEnabledFor.
-  const enforced = await debitEnabledFor(spec.orgId, args.flags);
+  const enforced = owned ? owned.enforced : await debitEnabledFor(spec.orgId, args.flags);
 
   // REFUSE TO SETTLE WITHOUT REPLAY PROTECTION, the same way the Stripe webhook
   // does. The debit below claims its ledger row with a targetless ON CONFLICT DO
@@ -542,7 +650,7 @@ export async function finalizeInterval(args: {
   // or the reconciler's close-out sweep — bills it once the index is repaired.
   // Asked only when a debit is actually owed, so an unenforced org (most of the
   // fleet, and every dev database) still meters normally.
-  if (enforced && !(await ledgerDedupReady())) {
+  if (!owned && enforced && !(await ledgerDedupReady())) {
     console.error(`[billing] refusing to settle sandbox=${spec.sandboxId}: the ledger dedup guard is NOT ` +
                   'enforcing, so a replayed debit would charge twice; nothing is metered, the watermark is ' +
                   'NOT advanced and this interval remains billable. ' +
@@ -558,38 +666,19 @@ export async function finalizeInterval(args: {
     // writes -- and that interval advances the watermark while landing in
     // neither sink. billingWriteMode.test.ts asserts the call count for exactly
     // this reason, and caught it when the segment read added a second one.
-    const cachedSinks = billingSinks();
+    const cachedSinks = owned?.cachedSinks ?? billingSinks();
     // Take the shared generation lock before the watermark lock.  The resume
     // transition takes its exclusive counterpart first, so an old generation
     // cannot claim after the transition commits and the two paths cannot invert
     // their lock order.
-    // Three reads that used to be four sequential round trips: the advisory
-    // lock (inside lockBillingConfig, awaited first there), the watermark row
-    // under FOR UPDATE, and the liveness check. Started together they are
-    // pipelined on the transaction's connection in exactly this send order —
-    // lock first, then the two row reads, then lockBillingConfig's config
-    // reads once the lock resolves — so every read still executes after the
-    // lock is held. If the lock is not granted the two row reads were wasted
-    // and the transaction ends; nothing was written.
-    const [generation, wmRows, aliveRows] = await Promise.all([
-      lockBillingConfig(tx, 'try-shared'),
-      tx.execute(sql`
-        SELECT billed_through, storage_billed_through, finalized_at, open_ver,
-               billed_through::text         AS billed_txt,
-               storage_billed_through::text AS storage_txt
-          FROM sandbox_billing_watermark
-         WHERE sandbox_id = ${spec.sandboxId}
-         FOR UPDATE
-      `) as Promise<any[]>,
-      // root_volume: the sandbox boots from a root volume, whose bytes the
-      // volume meter bills, so its disk_gb is not billed here (see the sampler).
-      // Any root mount counts, ended or not: a delete may end the mount before
-      // this flush runs, and the disk was the volume's for the whole interval.
-      tx.execute(sql`
-        SELECT 1 AS ok, billable_since,
-               EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
-          FROM sandboxes WHERE id = ${spec.sandboxId}`) as Promise<any[]>,
-    ]);
+    // The advisory lock and its two config reads (lockBillingConfig's raw
+    // batch), then the watermark FOR UPDATE and liveness check share a flight
+    // on the transaction's one connection. The lock still executes first. If
+    // its try-lock is denied the reads were wasted and nothing is written.
+    // The boundary is re-read AGAIN behind the watermark lock in this batch:
+    // the earlier generation snapshot cannot replace that cutover fence.
+    const [generation, wmRows, readAlive, boundaryRows, rowsSeg] = owned?.initial ?? await intervalReads(tx, spec.sandboxId);
+    const aliveRows = owned ? owned.alive : readAlive;
     if (!generation) return DEFERRED;
     // A lifecycle flush can replan from the authoritative mode because it has
     // not yet read an anchor. Do not discard a stop interval merely because a
@@ -714,20 +803,10 @@ export async function finalizeInterval(args: {
       // boundary's lead time made that window unlikely, not impossible; holding
       // the same lock for the boundary and for the claim makes it unreachable.
       //
-      // The boundary and the open segments are sent together: two reads that need nothing from
-      // each other, after the same lock. On the transaction's one connection the server still
-      // runs them in this order, so nothing above changes but the wait (one round trip fewer on
-      // every stop and delete finalize, cp-roundtrips delete).
-      const [[b], rowsSeg] = await Promise.all([
-        tx.execute(sql`
-          SELECT value #>> '{}' AS txt FROM app_config WHERE key = ${K.COMPACT_READ_FROM}`) as Promise<any[]>,
-        tx.execute(sql`
-          SELECT id, bill_state, cpu, ram_mb, disk_gb,
-                 cpu_price_micros, ram_price_micros, storage_price_micros,
-                 period_start::text AS period_start, settled_through::text AS settled_through
-            FROM billing_usage_segments
-           WHERE sandbox_id = ${spec.sandboxId} AND ended_at IS NULL`) as Promise<any[]>,
-      ]);
+      // The reads were already sent behind the watermark lock above. Only
+      // decode them once the locked generation and live watermark require
+      // accumulators; denied/disabled/finalized paths discard their answers.
+      const [b] = boundaryRows;
       boundaryMs = writerBoundaryMs(b?.txt);
       for (const g of rowsSeg) {
         if (g.bill_state !== 'compute' && g.bill_state !== 'storage') continue;
@@ -857,7 +936,12 @@ export async function finalizeInterval(args: {
              -- settlement of one watermark in one transaction look exactly like
              -- a build that cannot stamp at all, and the fence refuses it.
              seg_writer_at         = clock_timestamp(),` : sql``;
-    const claimed = await tx.execute(sql`
+    // Only an owning accumulator-only flush can carry the claim with its
+    // terminal batch: no event INSERT or caller SAVEPOINT consumes its reply.
+    // The watermark lock above fixes the next version; a server-side assertion
+    // below MUST abort a refused/altered claim before any speculative plan runs.
+    const batchClaim = !args.tx && accWrite && !sinks.rows;
+    const claimQuery = sql`
       UPDATE sandbox_billing_watermark
          SET billed_through = GREATEST(billed_through, ${newCompute}::timestamptz),
              storage_billed_through = GREATEST(COALESCE(storage_billed_through, billed_through), ${newStorage}::timestamptz),${accSet}
@@ -871,9 +955,11 @@ export async function finalizeInterval(args: {
          AND billed_through = ${String(wm.billed_txt)}::timestamptz
          AND finalized_at IS NULL${accWrite ? sql` AND open_ver = ${observedOpenVer}` : sql``}
        RETURNING sandbox_id, open_ver
-    `) as any[];
-    // Lost the race. Roll back rather than write rows against a stale interval.
-    if (claimed.length === 0) return NONE;
+    `;
+    const claimed = batchClaim ? [] : await tx.execute(claimQuery) as any[];
+    // The batched path asserts its claim on the server before writes/COMMIT.
+    // All other callers retain their historical lost-race behavior.
+    if (!batchClaim && claimed.length === 0) return NONE;
 
     // An events-mode resume still has to close a segment opened by a prior dual
     // generation. The ordinary segment planner is inactive in events mode, and
@@ -890,6 +976,8 @@ export async function finalizeInterval(args: {
     await insertRows(tx, rows, endAt, sinks.rows);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
 
+    let closeKinds: string[] = [];
+    let terminalPlanQueries: ReturnType<typeof guardedSegmentPlanQueries> = [];
     if (accWrite) {
       // A terminal flush closes BOTH resources: after finalized_at is stamped no
       // further interval is ever billed for this sandbox, so a segment left open
@@ -931,7 +1019,7 @@ export async function finalizeInterval(args: {
           prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
         }),
         billable,
-        newOpenVer: Number(claimed[0]?.open_ver ?? 0),
+        newOpenVer: batchClaim ? observedOpenVer + 1 : Number(claimed[0]?.open_ver ?? 0),
         // Resolved once, from the same config generation as `sinks` above. A
         // delayed flush -- one whose endAt was captured before the cutover but
         // which settles after it -- must not extend a segment across the
@@ -944,7 +1032,13 @@ export async function finalizeInterval(args: {
       // accident of which resource stopped first and the question a reader
       // actually asks of a closed segment is whether the sandbox is gone.
       if (terminal) for (const c of plan.close) c.reason = 'delete';
-      await applySegmentPlans(tx, [plan]);
+      if (!args.tx && !sinks.rows) {
+        // The locked claim leads this same batch when batchClaim is set.
+        // Count/version and plan guards abort before its terminal COMMIT.
+        terminalPlanQueries = guardedSegmentPlanQueries([plan]);
+      } else {
+        await applySegmentPlans(tx, [plan]);
+      }
 
       // SETTLE, THEN CLOSE. The plan above folds this flush's final seconds into
       // the segment -- which is right, those seconds were billed -- but the
@@ -957,11 +1051,7 @@ export async function finalizeInterval(args: {
       //
       // Idempotent by construction: it closes only rows that are still open, so
       // when the planner already closed them this matches nothing.
-      const done = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
-      if (done.length > 0) {
-        await closeOpenSegments(tx, terminal ? 'delete' : 'stop',
-          { sandboxIds: [spec.sandboxId], kinds: done });
-      }
+      closeKinds = terminal ? ['compute', 'storage'] : (computeUntil ? ['compute'] : []);
     }
 
     // WHAT THIS FLUSH OWES, handed over rather than written here. The period
@@ -992,7 +1082,43 @@ export async function finalizeInterval(args: {
       ...(accWrite && spec.userId ? [{ key: `${key}#user`, kind: 'flush' as const, target: 'user' as const, orgId: spec.orgId, userId: spec.userId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, settles, metadata: meta }] : []),
       ...(enforced ? [{ key, kind: 'flush' as const, target: 'debit' as const, orgId: spec.orgId, sandboxId: spec.sandboxId, periodStart: period, micros: microsInt, bumpDebited: accWrite, metadata: meta }] : []),
     ] : [];
-    const keys = await recordSettlementRows(tx, owedRows);
+    // The plan has landed. Its final close and the outbox inserts consume no
+    // answers from each other: send the close first, then the outbox behind it
+    // on this transaction's connection, instead of paying a round trip between
+    // them. Both helpers are joined before returning (and committing).
+    // On any failure join both, then prefer the close's error over an aborted
+    // outbox statement, so a caller's SAVEPOINT can roll the whole flush back.
+    let keys: string[];
+    if (!args.tx) {
+      // Only the transaction OWNER may end it here. Claim and segment-plan
+      // checks have succeeded or run server-side before COMMIT. Prebuild the
+      // final SQL and carry COMMIT in its flight; send drains every answer and
+      // refuses an aborted COMMIT. No transaction work may follow this batch.
+      const close = closeKinds.length
+        ? closeOpenSegmentsQuery(terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: closeKinds }) : null;
+      const batch = settlementBatch(owedRows);
+      keys = batch.keys;
+      const guardedClaim = batchClaim ? [sql`
+        WITH changed AS (${claimQuery})
+        SELECT 1 / CASE WHEN count(*) = 1
+          AND coalesce(bool_and(open_ver = ${observedOpenVer + 1}), false)
+          THEN 1 ELSE 0 END AS checked FROM changed`] : [];
+      await tx.send([...guardedClaim, ...terminalPlanQueries, ...(close ? [close] : []), ...batch.queries], { commit: true });
+    } else {
+      // A caller retains its SAVEPOINT and owns the eventual outer COMMIT,
+      // even when its transaction happens to have a send method of its own.
+      const closing = closeKinds.length
+        ? closeOpenSegments(tx, terminal ? 'delete' : 'stop',
+          { sandboxIds: [spec.sandboxId], kinds: closeKinds })
+        : Promise.resolve(0);
+      const [closed, recorded] = await Promise.allSettled([
+        closing, recordSettlementRows(tx, owedRows),
+      ]);
+      if (closed.status === 'rejected') throw closed.reason;
+      if (recorded.status === 'rejected') throw recorded.reason;
+      keys = recorded.value;
+    }
     return {
       billed: rows.length > 0, micros, computeSecs, storageSecs,
       debitedMicros: 0, debited: false,
@@ -1003,7 +1129,7 @@ export async function finalizeInterval(args: {
   };
 
   // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
-  const result = await (args.tx ? args.tx.transaction(run) : db.transaction(run));
+  const result = await (owned ? run(owned.tx) : args.tx ? args.tx.transaction(run) : pipelinedTransaction(db, run));
   if (!result.settlement) return result;
   if (args.tx || args.shipLater) {
     // Inside a caller's transaction the outbox row is not visible until that

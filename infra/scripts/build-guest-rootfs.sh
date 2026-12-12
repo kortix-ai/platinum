@@ -24,9 +24,14 @@ curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-m
   | tar xz -C "$WORK"
 
 # Configure essentials
+# options: a lost UDP reply costs glibc its default 5 s timeout before it
+# asks again (prod 2026-11-29: 2 of 3,194 fresh API calls from a sandbox
+# stalled 5.03 s in name lookup, everything else ~4 ms). timeout:1 makes
+# that ~1 s; attempts:3 keeps the total before giving up near the default.
 cat > "$WORK/etc/resolv.conf" << 'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
+options timeout:1 attempts:3
 EOF
 echo "aec-sandbox" > "$WORK/etc/hostname"
 cat > "$WORK/etc/inittab" << 'EOF'
@@ -137,8 +142,20 @@ pt_tmp_sweep() {
 # mkfs 81 ms, loop mount 21 ms on a 10 GiB root, more on a larger one), so it
 # runs while the rest of boot does and is waited for just before invm-agent
 # starts -- the moment the sandbox can be reached at all (wait "$PT_TMP_PID").
-( pt_tmp_on_disk >/dev/null 2>&1 \
-  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null ) &
+#
+# What the image itself shipped in /tmp is hidden by that mount, so
+# template-from-docker.sh moves it to /var/lib/pt-image-tmp at build time and it
+# is copied into the fresh /tmp here, as Docker would show it. Only onto a fresh
+# mount, never into the rootfs's own /tmp directory.
+pt_tmp_seed=${PT_TMP_SEED:-/var/lib/pt-image-tmp}
+pt_tmp_seed() {
+  [ -d "$pt_tmp_seed" ] || return 0
+  awk '$2 == "/tmp" {f = 1} END {exit !f}' "${PT_TMP_MOUNTS:-/proc/mounts}" 2>/dev/null || return 0
+  cp -a "$pt_tmp_seed/." /tmp/ 2>/dev/null
+  chmod 1777 /tmp
+}
+( { pt_tmp_on_disk >/dev/null 2>&1 \
+  || mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null; }; pt_tmp_seed ) &
 PT_TMP_PID=$!
 ( while sleep 3600; do pt_tmp_sweep /tmp; done ) >/dev/null 2>&1 &
 # <<< pt-tmp

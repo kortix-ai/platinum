@@ -74,8 +74,9 @@ No other fields: free-form notes are where slop hides.
 
 ## The PR report
 
-After every Tests run, `.github/workflows/pr-report.yml` runs `evidence/pr_report.py` and keeps **one comment** on
-the PR up to date:
+At the end of every admitted Tests run, the `gate` job of `.github/workflows/tests.yml` runs `evidence/pr_report.py`
+(from the default branch) and keeps **one comment** on the PR up to date (`.github/workflows/pr-report.yml`
+re-renders it by hand):
 
 - every CI job's result, duration and the tests it really ran, counted from its own log (bun, unittest,
   pytest, shell suites, `go test -json`); a job whose log has no summary says so instead of counting;

@@ -224,8 +224,14 @@ log "$CP_HOST: stage ${T_STAGE}s"
 # nested Zod 4 while the application intentionally remains on Zod 3).
 log "installing on $CP_HOST"
 t=$(date +%s)
+# From here this node's disk may hold the new tree: a run that ends without
+# swapping it puts the proven one back (restore_unswapped, at exit).
+printf '%s\n' "$CP_HOST" > "$(node_state "$CP_HOST").prepared"
 ssh "$CP_HOST" "sudo -n bash -s" <<EOF
 set -e
+# Keep the tree the serving colour runs from before overwriting it, and mark
+# the new one unproven until a colour passes the gate on it (infra/cp-tree.sh).
+bash /tmp/platinum-deploy/infra/cp-tree.sh snapshot "$VERSION"
 mkdir -p /opt/platinum/dist
 # --filter 'protect node_modules' tells rsync NOT to delete node_modules
 # on the destination even though they're not in the source (we excluded
@@ -292,6 +298,13 @@ if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SB
   PT_E2B_DOMAIN="\$E2B_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
+fi
+# The API's Keep-Alive hint on HTTP/1.1 (Node's fetch drops an idle connection after 4 s
+# without one). Idempotent, validated before the reload, restored on failure; never fails the deploy.
+# PT_API_KEEPALIVE_S in the lane's profile overrides the 120 s; 0 takes the hint out at the next deploy.
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
+  KA_S=\$(grep -m1 '^PT_API_KEEPALIVE_S=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_API_KEEPALIVE_S="\${KA_S:-120}" bash /opt/platinum/infra/caddy/install-api-keepalive.sh || echo "  ✗ API keep-alive hint not installed (see above); the API deploy continues"
 fi
 echo "▶ installing control-plane Bun $PT_CP_BUN_VERSION runtime"
 PT_HOST_BUN_VERSION=$PT_CP_BUN_VERSION \
@@ -397,12 +410,28 @@ systemctl enable --now platinum-alert-cron.timer
 
 # CAS chunk GC runs as its own unit, not inside the control plane: in-process it
 # pinned the API event loop at prod size (2026-09-29). The CP's scheduler is off
-# unless PT_CAS_GC_IN_PROCESS=1; this timer is what runs the nightly sweep.
+# unless PT_CAS_GC_IN_PROCESS=1; this timer is what runs the nightly sweep, through
+# the hourly tick.
+#
+# A timer that fired a unit sits in running until that unit ends, and daemon-reload
+# restores that state. If the reload also changes the timer's Unit=, the old unit
+# ending no longer reaches it and it never arms again: 0 firings and no error,
+# measured on systemd 249 and 255. A restart re-arms it and leaves a sweep in
+# progress alone (same invocation, one start). Only when the file changed: on
+# systemd 249 a restart just after a slot opens lost that slot 6 times in 6, which
+# on every deploy would cost a night's sweep to one landing at 04:0x.
+if cmp -s /opt/platinum/infra/systemd/platinum-cas-gc.timer /etc/systemd/system/platinum-cas-gc.timer; then
+  cas_gc_timer_changed=0
+else
+  cas_gc_timer_changed=1
+fi
 install -m 0644 /opt/platinum/infra/systemd/platinum-cas-gc.service \
+  /opt/platinum/infra/systemd/platinum-cas-gc-tick.service \
   /opt/platinum/infra/systemd/platinum-cas-gc.timer \
   /opt/platinum/infra/systemd/platinum-cas-gc-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now platinum-cas-gc.timer
+if [ "\$cas_gc_timer_changed" = 1 ]; then systemctl restart platinum-cas-gc.timer; fi
 
 # The volume block sweep runs as its own unit too: a big org's run lasts days
 # and the control plane is redeployed many times a day (prod 2026-10-30), so
@@ -621,7 +650,9 @@ echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 # The running version is not a guess: each colour serves it on its private health
 # port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
 # only stops the FILE from disagreeing with it.
-if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
+# PT_SWAP_STAGED_TREE: this is the deploy that staged the unproven tree, the
+# one caller cp-swap lets start a colour on it.
+if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TREE=1 \
     bash /opt/platinum/infra/cp-swap.sh; then
   # ASK THE PROCESS, don't trust the file. Restoring PREV_SOURCE_VERSION alone
   # only preserves whatever the file already said — and if a PREVIOUS deploy was
@@ -644,6 +675,10 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
     echo "PT_SOURCE_VERSION=\$RUNNING_VERSION" >> /etc/platinum.env
   fi
   echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION set to \${RUNNING_VERSION:-<unset>} (what :\$live_hp reports serving)"
+  # And the CODE must match that label: put back the tree the serving colour
+  # came from now, not when the whole run ends, since another region may keep
+  # rolling for minutes and a crash restart here would boot the failed tree.
+  bash /opt/platinum/infra/cp-tree.sh restore || echo "✗ deploy: the proven tree could not be put back (see above)"
   exit 1
 fi
 EOF
@@ -697,6 +732,40 @@ deploy_node() { prepare_node "$@"; swap_node "$1"; }
 # fails), any two nodes may have different databases, so every node is prepared
 # and migrated, in CP_HOSTS order, before the first one swaps. One region with
 # known nodes is unchanged: its first node migrates, then the nodes roll in order.
+# ── This release's browser templates, before any swap ────────────────────────
+# A release that changed a browser recipe used to build its templates only once its
+# leader was up, and until they were ready every create that needs the current
+# recipe (a proxy, restricted CDP, request signing...) answered 503
+# browser_template_unavailable: Prod b3a3f49cb 2026-12-06, 22:54:46-22:56:17, right
+# after the 22:50 release. After every region migrated and before the first swap,
+# each region's first node runs scripts/prebuild-browser-templates.ts from the
+# staged tree with the control plane's own env (browsers/service.ts
+# prebuildBrowserTemplates): the home region builds the new templates while the old
+# release keeps serving on its own, and waits until they are ready; other regions
+# return at once. Never fatal and bounded: a refused or failed build, Browsers off,
+# or PT_PREBUILD_TIMEOUT_S (default 600) passed, and the release goes out as
+# before, its keeper building after the swap. PT_DEPLOY_PREBUILD_TEMPLATES=0 skips it.
+prebuild_browser_templates() {
+  local h="$1" t
+  [ "${PT_DEPLOY_PREBUILD_TEMPLATES:-1}" = "0" ] && { log "$h: browser template prebuild skipped (PT_DEPLOY_PREBUILD_TEMPLATES=0)"; return 0; }
+  t=$(date +%s)
+  log "$h: this release's browser templates, before the swap"
+  ssh "$h" "sudo -n bash -s -- ${PT_PREBUILD_TIMEOUT_S:-600}" <<'PREBUILD' \
+    || echo "WARNING: $h: the browser template prebuild could not run; the keeper builds after the swap"
+lim="$1"; case "$lim" in ''|*[!0-9]*) lim=600 ;; esac
+if ! command -v systemd-run >/dev/null 2>&1; then echo "[prebuild-browser-templates] no systemd-run here; skipped"; exit 0; fi
+if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then echo "[prebuild-browser-templates] not in this tree; skipped"; exit 0; fi
+timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
+  -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
+  -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" \
+  /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
+  || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
+exit 0
+PREBUILD
+  log "$h: browser template prebuild $(since "$t")s"
+}
+
 node_region() {   # prints "<PT_REGION>|<PT_HOME_REGION>" as the node resolves them
   ssh "$1" "sudo -n bash -s" <<'PROBE' 2>/dev/null || true
 v() { val=""; for f in /etc/platinum.env /etc/platinum/node.env; do [ -r "$f" ] || continue; x=$(grep "^$1=" "$f" | tail -1 | cut -d= -f2- | tr -d "\"'"); [ -n "$x" ] && val="$x"; done; printf '%s' "$val"; }
@@ -737,7 +806,27 @@ wait_for_subscribers() {
 
 STATE_DIR="$(mktemp -d)"
 BARRIER_DIR="$STATE_DIR"
-trap 'rm -rf "$STATE_DIR"' EXIT
+# A run that fails leaves every node it prepared but did not swap with the new
+# tree on disk under the old running process. Put the proven tree back on each
+# (cp-tree.sh restore is a no-op on a node whose swap passed its gate), so the
+# label, the code on disk and what a restart boots agree again. Runs after
+# every region's subshell has ended, so it never races a swap.
+restore_unswapped() {
+  local f h
+  for f in "$STATE_DIR"/*.prepared; do
+    [ -e "$f" ] || continue
+    h="$(cat "$f")"
+    log "$h: this run did not finish; putting back the tree its serving colour runs"
+    ssh "$h" "sudo -n bash -s restore" < "$REPO_ROOT/infra/cp-tree.sh" \
+      || echo "✗ $h: could not put the proven tree back; cp-swap there refuses to start a colour until a deploy swaps or cp-tree.sh restore succeeds" >&2
+  done
+}
+on_exit() {
+  local rc=$?
+  if [ "$rc" != 0 ]; then restore_unswapped; fi
+  rm -rf "$STATE_DIR"
+}
+trap on_exit EXIT
 
 REGIONS=""            # distinct regions, first-seen order
 N_REGIONS=0
@@ -816,6 +905,7 @@ if [ "$PARALLEL" = 1 ]; then
     exit 1
   fi
   ok "every region migrated ($REGIONS); swapping"
+  for r in $REGIONS; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$r")]}"; done
   log "phase 2: swap"
   pids=""
   for r in $REGIONS; do
@@ -844,6 +934,7 @@ else
   if [ "$(printf '%s\n' $GROUPS_ORDER | wc -l | tr -d ' ')" -gt 1 ]; then
     ok "every node's database migrated; swapping"
   fi
+  for g in $GROUPS_ORDER; do prebuild_browser_templates "${CP_HOSTS[$(group_leader "$g")]}"; done
   for g in $GROUPS_ORDER; do roll_group "$g"; done
 fi
 

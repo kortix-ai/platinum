@@ -579,9 +579,40 @@ func TestMaterializeChangedETagRefetches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sidecar after re-materialize: %v", err)
 	}
-	if string(side) != "etag-gen2" {
-		t.Errorf("sidecar = %q, want the ETag just materialized from", side)
+	if want := r.fake.etagOf(r.manifest); string(side) != want {
+		t.Errorf("sidecar = %q, want %q, the ETag of the GET just materialized from", side, want)
 	}
+}
+
+// The manifest is overwritten while a materialize runs: its GET returned the
+// old generation, and a HEAD now sees the new one. The sidecar must name the
+// bytes on disk (the GET's ETag), so the next call refetches. Recording the
+// HEAD's ETag labelled the old bytes fresh for good on unpinned paths.
+func TestMaterializeOverwriteDuringFetchIsNotLabelledFresh(t *testing.T) {
+	r := newRig(t, "tpl-overwritten")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen1)
+	got := r.fake.etagOf(r.manifest)
+	r.stub.fn = alwaysETag("etag-overwritten") // what any HEAD sees from now on
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen1, "gen1")
+	side, err := os.ReadFile(r.sidecar)
+	if err != nil {
+		t.Fatalf("sidecar: %v", err)
+	}
+	if string(side) != got {
+		t.Fatalf("sidecar = %q, want %q: the ETag of the bytes fetched, not of a later HEAD", side, got)
+	}
+
+	r.publish(gen2) // the overwrite, now visible to the GET too
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("second materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2 (the old bytes were trusted as fresh)")
 }
 
 func TestMaterializePinnedRejectsSameETagCacheWithoutMatchingManifestIdentity(t *testing.T) {
@@ -691,10 +722,10 @@ func TestMaterializeUnresolvedHeadRefetchesInsteadOfTrustingCache(t *testing.T) 
 	if n := r.stub.count(); n < manifestHeadTries {
 		t.Errorf("HEAD attempted %d times, want at least manifestHeadTries=%d", n, manifestHeadTries)
 	}
-	// No ETag was ever readable, so no sidecar may survive claiming to
-	// describe the bytes now on disk.
-	if _, err := os.Stat(r.sidecar); !os.IsNotExist(err) {
-		b, _ := os.ReadFile(r.sidecar)
+	// The old sidecar must not survive beside the new bytes: the only one
+	// allowed is the ETag of the GET that fetched them.
+	b, err := os.ReadFile(r.sidecar)
+	if err == nil && string(b) != r.fake.etagOf(r.manifest) {
 		t.Errorf("sidecar survived with %q; a stale ETag next to fresh bytes is how a false 'fresh' gets manufactured", b)
 	}
 }
@@ -751,8 +782,8 @@ func TestMaterializeHeadRecoveryTooLateStillRefetches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sidecar after re-materialize: %v", err)
 	}
-	if string(side) != "etag-gen2" {
-		t.Errorf("sidecar = %q, want etag-gen2", side)
+	if want := r.fake.etagOf(r.manifest); string(side) != want {
+		t.Errorf("sidecar = %q, want %q, the ETag of the GET just materialized from", side, want)
 	}
 }
 

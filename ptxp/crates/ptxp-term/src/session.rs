@@ -922,11 +922,11 @@ impl<R: Remote> Session<'_, R> {
                         self.trace("peek timed out");
                     }
                     if let Ok(Ok(nb)) = peeked {
-                        // Deleted or failed under the window: nothing to come back to.
+                        // Deleted, lost or failed under the window: nothing to come back to.
                         if nb.state.is_dead() {
                             return Err(self.lost());
                         }
-                        let asleep = matches!(nb.state, BoxState::Stopped | BoxState::Stopping | BoxState::Archived | BoxState::Paused);
+                        let asleep = nb.state.is_falling_asleep() || matches!(nb.state, BoxState::Stopped | BoxState::Archived | BoxState::Paused);
                         // Running, the platform answers, and still no terminal.
                         if nb.is_running() && self.down_since.is_some_and(|t| t.elapsed() >= self.tune.stuck_note) {
                             self.stuck_note(true);
@@ -1638,7 +1638,7 @@ impl<R: Remote> Session<'_, R> {
             // waits over the sleeping box instead of closing (prod 2026-10-28:
             // an idle-stopped box closed its window with no word).
             if let Ok(nb) = self.remote.peek(&self.b).await {
-                if matches!(nb.state, BoxState::Stopping | BoxState::Stopped | BoxState::Archived | BoxState::Paused) {
+                if nb.state.is_falling_asleep() || matches!(nb.state, BoxState::Stopped | BoxState::Archived | BoxState::Paused) {
                     self.ended = false;
                     self.went_down = true;
                     return End::Dropped;

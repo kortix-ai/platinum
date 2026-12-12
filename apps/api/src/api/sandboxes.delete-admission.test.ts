@@ -13,7 +13,13 @@ test('DELETE commits its tombstone before publishing sandbox.delete', () => {
   // before this write committed previously let the reconciler enqueue a backup
   // for the same sandbox, which made the host defer delete to avoid deleting a
   // live rootfs.  The command must therefore be inserted through the SAME tx.
-  expect(route).toMatch(/db\.transaction\(async \(tx\) => \{[\s\S]*deleted_at = now\(\)[\s\S]*await enqueueHostCommand\([\s\S]*\}, tx\);/);
+  // Optional post-COMMIT settlement/audit tails are registered before building
+  // the tombstone; the command is still published only by its terminal batch.
+  expect(route).toMatch(/pipelinedTransaction\(db, async \(tx\) => \{[\s\S]*?const tombstone = sqlExpr`[\s\S]*deleted_at = now\(\)[\s\S]*return enqueueDeleteWithTombstone\(/);
+  // Its returned promise IS the terminal work. No callback query or fallible
+  // work may follow the batch, because it carries COMMIT on the same wire.
+  // The only thing after it is the transaction's own option (answerAtCommit, delete_settle_after_answer).
+  expect(route).toMatch(/return enqueueDeleteWithTombstone\(\{[\s\S]*?op: 'sandbox.delete',[\s\S]*?\}, tx, tombstone\);\s*\}(?:, \{ answerAtCommit: settleLater \})?\);/);
   // And the wake stays OUTSIDE the transaction. A sandbox whose host was
   // removed has none to wake, so the id is read from the row the tombstone
   // returned rather than the possibly-cached sbx.

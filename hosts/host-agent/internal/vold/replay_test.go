@@ -263,10 +263,12 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 		t.Fatal("the lost generation acknowledged a flush after the replay sealed it")
 	}
 
-	// The seals do not pile up: once a commit of generation g1+3 is head,
-	// the two empty generations' chains are gone and g1's is down to its
-	// seal, which still refuses the lost host.
-	if want := []sealedChain{{Gen: g1 + 2}, {Gen: g1 + 1}}; len(m4.st.SealedChains) != 3 || m4.st.SealedChains[0] != want[0] || m4.st.SealedChains[1] != want[1] || m4.st.SealedChains[2].Gen != g1 {
+	// The chains do not pile up: once a commit of generation g1+3 is head,
+	// every chain walked past is down to its seal, which still refuses its
+	// writer. An empty chain keeps its seal too: the generation may be open
+	// on a lost host that simply never flushed, and its first flush must
+	// still fail.
+	if want := []sealedChain{{Gen: g1 + 2, Keep: 1}, {Gen: g1 + 1, Keep: 1}}; len(m4.st.SealedChains) != 3 || m4.st.SealedChains[0] != want[0] || m4.st.SealedChains[1] != want[1] || m4.st.SealedChains[2].Gen != g1 {
 		t.Fatalf("recorded sealed chains: %+v", m4.st.SealedChains)
 	}
 	keep := m4.st.SealedChains[2].Keep
@@ -288,8 +290,11 @@ func TestReplayAfterHostLossAndFailedStartsKeepsEveryAckedFlush(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for g := g1 + 1; g <= g1+2; g++ {
-		if seqs, _ := cs.ListFlushLinks(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g); len(seqs) != 0 {
-			t.Fatalf("generation %d still has links %v after the prune", g, seqs)
+		if seqs, _ := cs.ListFlushLinks(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g); len(seqs) != 1 || seqs[0] != 1 {
+			t.Fatalf("generation %d after the prune: links %v, want only its seal 1", g, seqs)
+		}
+		if err := cs.PutFlushLink(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g, 1, []byte(`{}`)); !errors.Is(err, volimg.ErrFlushLinkExists) {
+			t.Fatalf("generation %d lost its seal to the prune: a late flush link was accepted (%v)", g, err)
 		}
 	}
 	if seqs, _ := cs.ListFlushLinks(ctx, m1.org(), m1.st.VolumeID, m1.st.MountID, g1); len(seqs) != 1 || seqs[0] != keep {
@@ -349,6 +354,10 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 	}
 	head2 := m2.BaseRef()
 	m2.baseWG.Wait()
+	// The head commit set off the prune of the chain generation 2 sealed, in
+	// the background; it writes generation 2's state.json, so it must end
+	// before the test's directories are removed.
+	waitPruned(t, m2)
 	want := deviceImage(t, m2)
 	if err := cs.DeleteFlushChain(ctx, m2.org(), m2.st.VolumeID, m2.st.MountID, m2.st.Generation); err != nil {
 		t.Fatal(err)
@@ -363,6 +372,18 @@ func TestReplayWalkNeverReappliesACommittedChain(t *testing.T) {
 	sameImage(t, "after a committed chain was walked to", deviceImage(t, m4), want)
 	if a := m4.ls.Load().active; a != nil && len(a.bm.dirtyBlocks()) != 0 {
 		t.Fatalf("the replay laid %d blocks of a chain generation 2 had already committed", len(a.bm.dirtyBlocks()))
+	}
+}
+
+// waitPruned waits for m's background prune of its sealed chains to end.
+func waitPruned(t *testing.T, m *Mount) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for m.pruning.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the sealed chains' prune did not end")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

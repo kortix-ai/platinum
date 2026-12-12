@@ -10,7 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
-import { vsockCaPath, ensureVsockCaFile } from './vsockCa';
+import { vsockCaPath } from './vsockCa';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,10 @@ import {
   RESTART_RETRY_BUDGET_MS,
   RESTART_RETRY_DELAY_MS,
 } from "./hostAgentRestartRetry";
+import { acquireBodyBudget, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from "./bodyBudget";
+import { execOutputBusy, ExecOutputBusy, takeLargeStream } from "./execReplyBudget";
+import { EXEC_REPLY_MIN_BYTES_PER_S, EXEC_REPLY_RATE_WINDOW_MS } from "./execReplyLimits";
+import { ExecReplyCut, ExecReplyInvalid, ExecReplyScanner, type ExecReplyHead } from "./api/execLargeReply";
 
 const GUEST_PORT = 18047;
 // A local vsock session must not let Node's flowing-mode `data` listener turn
@@ -31,6 +35,234 @@ const GUEST_PORT = 18047;
 // the most that can remain after it pauses again.
 export const VSOCK_SESSION_BUFFER_BYTES = 256 * 1024;
 const MAX_STREAM_RPC_ACK_BYTES = 64 * 1024;
+/** A guest RPC reply this size or under takes no body budget (readRpcReply). */
+export const RPC_REPLY_FREE_BYTES = 1024 * 1024;
+/** The host agent's own frame cap, which keeps exec's 16 MiB output promise (docs/exec.md). */
+export const MAX_RPC_REPLY_BYTES = 16 * 1024 * 1024;
+
+/**
+ * A guest RPC reply over the frame cap every layer holds it to: the host
+ * agent's /v1/vsock-rpc (vsockrpc.go answers 502 "oversized framed reply N"),
+ * readRpcReply below, and a local session's readJSON. The guest DID answer, and
+ * its answer does not fit, so asking again gets the same answer: a caller must
+ * refuse it as too large for one call, never as "the host did not answer, retry"
+ * (prod 2026-11-16: GET /files/list of ~80k long names answered 503 unavailable
+ * on every try). `bytes` is the frame the guest sent, when it is known. The
+ * message is the text these sites always threw, so anything matching on it
+ * (pingInvm) reads it as before.
+ */
+export class RpcReplyTooLarge extends Error {
+  readonly code = 'reply_too_large';
+  constructor(message: string, public readonly bytes: number | null, public readonly maxBytes: number = MAX_RPC_REPLY_BYTES) {
+    super(message);
+    this.name = 'RpcReplyTooLarge';
+  }
+}
+
+/** The host agent's refusal of a guest frame over its cap, as vsockrpc.go's http.Error writes it.
+ *  A host asked for a larger cap (x-pt-max-reply-bytes) names the cap it held the frame to: " > <cap>". */
+const HOST_OVERSIZED_REPLY = /\boversized framed reply (\d+)(?: > (\d+))?/;
+/** The host agent's bound on large replies (vsockrpc_largereply.go), refused before its 200: "... N of M streaming ...; the command ran". */
+const HOST_LARGE_STREAMS_BUSY = /\blarge reply streams busy: (\d+) of (\d+)\b/;
+
+/**
+ * The most any layer returns for one exec, whatever an org asks for: config.ts
+ * EXEC_OUTPUT_MAX_MIB, the host agent's maxLargeReplyBytes and the guest's
+ * execOutputCeilingBytes hold the same number.
+ */
+export const EXEC_REPLY_CEILING_BYTES = 256 * 1024 * 1024;
+
+/**
+ * An exec reply over 16 MiB, for an org allowed one (execInvmLargeReply),
+ * passed through as it arrives: never held whole, never parsed into strings
+ * (that cost ~4x its size). `body` is the guest's JSON reply exactly as framed,
+ * chunk by chunk as it is read (pull it, and the host and the guest send
+ * more), validated as it goes (ExecReplyScanner): it errors with ExecReplyCut
+ * or ExecReplyInvalid when the reply is cut off or turns invalid. Cancelling it
+ * stops the host and the guest. `head` resolves to its `ok` and `error` once it
+ * has ended well. While it is open it holds one of its org's and this
+ * process's large-stream slots (execReplyBudget.ts).
+ */
+export type StreamedExecReply = {
+  kind: 'streamed-exec-reply';
+  /** The frame's length, in bytes. */
+  bytes: number;
+  body: ReadableStream<Uint8Array>;
+  head: Promise<ExecReplyHead>;
+};
+export function isStreamedExecReply(r: unknown): r is StreamedExecReply {
+  return (r as StreamedExecReply | null)?.kind === 'streamed-exec-reply';
+}
+/** Per call: the reply cap the host and guest are asked to hold this RPC to (over 16 MiB), and whose call it is (its slots are the org's). */
+type LargeRpc = { maxBytes: number; org: string };
+
+/** Validation runs in slices this size, the event loop let through between them. */
+const VALIDATE_SLICE_BYTES = 256 * 1024;
+const yieldToLoop = () => new Promise<void>((r) => setImmediate(r));
+
+const LARGE_CHUNK_BYTES = 1024 * 1024;
+const EMPTY = new Uint8Array(0);
+
+/**
+ * A large frame of `n` bytes as a StreamedExecReply. `read(max)` gives the
+ * frame's next bytes (null when its source has ended); `stop(reason)` ends the
+ * source (also once the frame is whole). `lead` is what was read past the
+ * frame's length already.
+ *
+ * Its stream slot (execReplyBudget.ts) is taken first, before anything past
+ * the length is read: at once, or never. With none free it throws
+ * ExecOutputBusy and stops the source, so the host and the guest stop sending
+ * and nothing waits. The first chunk is then read and validated before this
+ * returns (a reply invalid from its start is refused before any 200), and
+ * `started()` is called. Every read is bounded: no bytes for
+ * EXEC_REPLY_RATE_WINDOW_MS, or fewer than the floor over the time spent
+ * waiting on them, cuts the reply (ExecReplyCut). Validation runs in
+ * VALIDATE_SLICE_BYTES slices with the event loop let through between them.
+ */
+async function frameStream(
+  n: number, read: (max: number) => Promise<Uint8Array | null>, stop: (reason?: unknown) => void, lead: Uint8Array,
+  opts: { org: string; started?: () => void },
+): Promise<StreamedExecReply> {
+  const scan = new ExecReplyScanner();
+  let have = 0;
+  let pending = lead.subarray(0, Math.min(lead.length, n));
+  let settled = false;
+  let resolveHead!: (h: ExecReplyHead) => void;
+  let rejectHead!: (e: unknown) => void;
+  const head = new Promise<ExecReplyHead>((res, rej) => { resolveHead = res; rejectHead = rej; });
+  head.catch(() => {});
+  let release: () => void = () => {};
+  const asCut = (e: unknown) => (e instanceof ExecReplyCut || e instanceof ExecReplyInvalid || e instanceof ExecOutputBusy ? e
+    : new ExecReplyCut(`the command ran, but its reply was cut off after ${have} of ${n} bytes (${(e as Error)?.message ?? e})`));
+  /** Ends the stream once: the slot back, the source stopped, the head settled. */
+  const end = (err?: unknown) => {
+    if (settled) return;
+    settled = true;
+    release();
+    stop(err);
+    if (err) rejectHead(err);
+  };
+  // Time spent waiting on the source, and what it gave meanwhile (the floor).
+  let waited = 0;
+  let waitedFor = 0;
+  /** One read, never unbounded. */
+  const boundedRead = async (max: number): Promise<Uint8Array | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const t0 = Date.now();
+    try {
+      const stall = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new ExecReplyCut(
+          `the command ran, but its reply stopped after ${have} of ${n} bytes (nothing for ${EXEC_REPLY_RATE_WINDOW_MS} ms)`)), EXEC_REPLY_RATE_WINDOW_MS);
+      });
+      const chunk = await Promise.race([read(max), stall]);
+      waited += Date.now() - t0;
+      waitedFor += chunk?.length ?? 0;
+      const due = (EXEC_REPLY_MIN_BYTES_PER_S * waited) / 1000;
+      if (waited >= EXEC_REPLY_RATE_WINDOW_MS && waitedFor < due / 2) {
+        throw new ExecReplyCut(`the command ran, but its reply came at ${Math.round(waitedFor / (waited / 1000))} B/s after ${have} of ${n} bytes, below the floor`);
+      }
+      return chunk;
+    } finally { clearTimeout(timer); }
+  };
+  let sinceYield = 0;
+  const take = async (): Promise<Uint8Array> => {
+    let chunk: Uint8Array | null = pending;
+    pending = EMPTY;
+    while (!chunk?.length) {
+      chunk = await boundedRead(Math.min(LARGE_CHUNK_BYTES, n - have));
+      if (chunk === null) throw new ExecReplyCut(`the command ran, but its reply ended after ${have} of ${n} bytes`);
+    }
+    if (have + chunk.length > n) chunk = chunk.subarray(0, n - have); // bytes past the frame are never passed on
+    for (let o = 0; o < chunk.length; o += VALIDATE_SLICE_BYTES) {
+      const slice = chunk.subarray(o, Math.min(chunk.length, o + VALIDATE_SLICE_BYTES));
+      scan.push(slice);
+      scan.check();
+      sinceYield += slice.length;
+      if (sinceYield >= VALIDATE_SLICE_BYTES) { sinceYield = 0; await yieldToLoop(); }
+    }
+    have += chunk.length;
+    return chunk;
+  };
+  let first: Uint8Array | null;
+  try {
+    release = takeLargeStream(opts.org);
+    first = await take();
+  } catch (e) { const err = asCut(e); end(err); throw err; }
+  opts.started?.();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(c) {
+      if (settled) return;
+      try {
+        const chunk = first ?? await take();
+        first = null;
+        if (settled) return;
+        c.enqueue(chunk);
+        if (have >= n) {
+          const h = scan.finish();
+          c.close();
+          end();
+          resolveHead(h);
+        }
+      } catch (e) {
+        const err = asCut(e);
+        try { c.error(err); } catch { /* already over */ }
+        end(err);
+      }
+    },
+    cancel(reason) { end(reason instanceof Error ? reason : new ExecReplyCut('the client went away')); },
+  }, { highWaterMark: 0 });
+  return { kind: 'streamed-exec-reply', bytes: n, body, head };
+}
+
+/**
+ * How far a failed guest RPC got, set on the error it threw. The guest answers
+ * an `exec` only once the command has exited (invm-agent doExec, then the
+ * frame). The host agent's /v1/vsock-rpc handler (vsockrpc.go) dials the
+ * guest, writes the request, reads the reply's 4-byte header, then its body,
+ * and refuses each step with its own 502 text ("vsock dial:", "vsock write:",
+ * "vsock read header:", "vsock read body:"); it writes a 2xx only once it holds
+ * the whole frame.
+ *
+ * - rpcReplyStarted: the reply had begun. The proxy path after the host's 2xx
+ *   or its "vsock read body:" 502 (it had read the header), the same-box path
+ *   after the guest's first byte. The command ran.
+ * - rpcRequestDelivered: the request reached the guest and no reply byte came
+ *   back. The host's "vsock read header:" 502 (its write had succeeded), or the
+ *   same-box path once its send completed. The command may have run.
+ *
+ * Unmarked: the dial and the write, where nothing ran. The error is otherwise
+ * untouched (same object, name, message and code), so every caller that reads
+ * those reads what it always did; exec reads the marks and never sends a marked
+ * command again. Not set for the proxy path's own deadline (an abort), the reply
+ * cap (RpcReplyTooLarge) or the body budget's refusal (BodyBudgetExhausted). The
+ * same-box session's deadline ("idle timeout") may carry one; exec's classifier
+ * reads a timeout first, as it always has.
+ */
+const REPLY_STARTED = Symbol('rpcReplyStarted');
+const REQUEST_DELIVERED = Symbol('rpcRequestDelivered');
+const REQUEST_NOT_SENT = Symbol('rpcRequestNotSent');
+const hasMark = (e: unknown, mark: symbol): boolean =>
+  !!e && typeof e === 'object' && (e as Record<symbol, unknown>)[mark] === true;
+export function rpcReplyStarted(e: unknown): boolean { return hasMark(e, REPLY_STARTED); }
+export function rpcRequestDelivered(e: unknown): boolean { return hasMark(e, REQUEST_DELIVERED); }
+/** The request never left this process (its session to the guest could not be opened): it cannot have run. */
+export function rpcRequestNotSent(e: unknown): boolean { return hasMark(e, REQUEST_NOT_SENT); }
+function markRpcError(e: unknown, mark: symbol): unknown {
+  // Typed large-reply outcomes keep their own code (exec_output_busy / exec_reply_invalid / exec_reply_cut).
+  if (e instanceof RpcReplyTooLarge || e instanceof BodyBudgetExhausted || e instanceof ExecOutputBusy
+    || e instanceof ExecReplyInvalid || e instanceof ExecReplyCut) return e;
+  if (!e || typeof e !== 'object') return Object.defineProperty(new Error(String(e)), mark, { value: true });
+  try { Object.defineProperty(e, mark, { value: true }); } catch { /* a frozen error stays unmarked */ }
+  return e;
+}
+const markReplyStarted = (e: unknown) => markRpcError(e, REPLY_STARTED);
+const markRequestDelivered = (e: unknown) => markRpcError(e, REQUEST_DELIVERED);
+
+/** vsockrpc.go's 502 after its write to the guest succeeded, before any reply byte. */
+const HOST_READ_HEADER_FAILED = /^vsock read header: /;
+/** vsockrpc.go's 502 after it read the reply's header: the guest had begun answering. */
+const HOST_READ_BODY_FAILED = /^vsock read body: /;
+
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/platinum/data/vms. Single-host today.
 const vmDataRoot = () => process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
@@ -64,13 +296,42 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // longest gap a restart can open: the slowest of 72 measured prod restarts had
   // :18048 back in 11.5s and the heartbeat ticker is 5s (main.go 1309).
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip, h.internal_ip, h.region,
+    SELECT h.public_ip, h.internal_ip, h.region, h.proxy_via,
            (h.last_heartbeat > now() - interval '60 seconds') AS host_alive
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean }>;
+  `) as Array<ReadinessProxyRow>;
+  return cacheProxyRow(sandboxId, rows[0], now);
+}
+
+export type ReadinessProxyRow = {
+  public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean;
+  /** hosts.proxy_via: 'public' while the leader's probe reaches this host only on its public address. */
+  proxy_via?: string | null;
+};
+
+/** GET's org-scoped opening may carry the very same host inputs as the dial's
+ * lookup. Only the admitted handler supplies them, and normal region/private-IP/
+ * liveness checks still run. Never replace an unexpired routing cache entry. */
+export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | null): void {
+  const now = Date.now();
+  if (!row || (_proxyCache.get(sandboxId)?.until ?? 0) > now) return;
+  cacheProxyRow(sandboxId, row, now);
+}
+
+/** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
+export function forgetProxyRoute(sandboxId: string): void {
+  _proxyCache.delete(sandboxId);
+}
+
+/** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
+export function proxyRouteCached(sandboxId: string): boolean {
+  return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
+}
+
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -85,7 +346,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
   // set, so this cannot fire today.
   const dcs = myDatacenters();
-  const hostRegion = rows[0]?.region ?? null;
+  const hostRegion = row?.region ?? null;
   if (dcs && hostRegion && !dcs.includes(hostRegion)) {
     throw new CrossRegionDialError(
       `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
@@ -96,8 +357,12 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
-  const hostIp = rows[0]?.internal_ip || rows[0]?.public_ip;
-  if (rows.length === 0 || !hostIp) {
+  // ...unless the private path is down and the public one answers (see
+  // publicPathHosts below): then RPC follows the probe onto the public address.
+  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
+    && (row.proxy_via === 'public' || publicPathHosts.has(row.public_ip));
+  const hostIp = viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip);
+  if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
     if (VSOCK_PROXY_URL) return VSOCK_PROXY_URL;
@@ -107,7 +372,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: rows[0].host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -124,7 +389,6 @@ export async function vsockProxyHostFor(sandboxId: string): Promise<string | nul
   if (!url) return null;
   try { return new URL(url).hostname; } catch { return null; }
 }
-export const vsockProxyPort: () => number = () => PROXY_PORT;
 
 // Proxy-vs-local decision, per sandbox. PT_VSOCK_PROXY_URL still forces the
 // proxy (legacy single-host toggle). Without it, dial the local unix socket
@@ -139,7 +403,11 @@ function viaProxy(sandboxId: string): boolean {
   return !existsSync(join(vmDataRoot(), sandboxId, "vsock.sock"));
 }
 
-type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
+type ExecResult = {
+  ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string;
+  /** A guest asked for max_output_bytes answers this instead of output past it (invm-agent execCapped). */
+  output_too_large?: boolean; output_bytes?: number;
+};
 
 // In-flight exec counter per sandbox. The phantom-running reaper in
 // reconciler.ts skips sandboxes that are mid-call (e.g. long CUDA inference,
@@ -152,19 +420,19 @@ type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: n
 // column while it runs: the reaper's own query then excludes the sandbox no
 // matter which process holds the call. One write per EXEC_HEARTBEAT_MS per busy
 // sandbox, and none at all for calls that finish sooner.
-export const EXEC_HEARTBEAT_MS = 30_000;
+const EXEC_HEARTBEAT_MS = 30_000;
 const _inFlightExecs = new Map<string, number>();
 const _execHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
 export function hasInFlightExec(sandboxId: string): boolean {
   return (_inFlightExecs.get(sandboxId) ?? 0) > 0;
 }
 
-export function execHeartbeat(sandboxId: string): Promise<unknown> {
+function execHeartbeat(sandboxId: string): Promise<unknown> {
   return db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
     .catch((e: any) => console.warn(`[invm] exec heartbeat ${sandboxId} failed: ${e?.message ?? e}`));
 }
 
-export function beginExec(sandboxId: string): () => void {
+function beginExec(sandboxId: string): () => void {
   const n = (_inFlightExecs.get(sandboxId) ?? 0) + 1;
   _inFlightExecs.set(sandboxId, n);
   if (n === 1) {
@@ -188,6 +456,40 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
   const end = beginExec(sandboxId);
   try {
     return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+  } finally {
+    end();
+  }
+}
+
+/**
+ * execInvm for an org whose /exec may return up to `maxReplyBytes` (more than
+ * MAX_RPC_REPLY_BYTES, config.ts orgExecOutputMaxBytes). The cap goes down with
+ * the call: the host agent reads it from x-pt-max-reply-bytes and the guest from
+ * max_output_bytes, and each holds the reply to it or to its own ceiling,
+ * whichever is lower. A host or guest that predates them ignores both and holds
+ * the reply to 16 MiB, which comes back as the usual RpcReplyTooLarge.
+ *
+ * A reply at or under 16 MiB is parsed as execInvm's is. A larger one comes back
+ * as a StreamedExecReply, passed through as it arrives. Throws RpcReplyTooLarge
+ * with `maxBytes` the cap that refused the reply, ExecOutputBusy when a bound
+ * on large streams (the org's, this process's, the host's) refused the reply,
+ * ExecReplyInvalid and ExecReplyCut: all once the command has run (never to
+ * be sent again).
+ */
+export async function execInvmLargeReply(
+  sandboxId: string, cmd: string[], timeoutMs: number, maxReplyBytes: number, org: string,
+): Promise<ExecResult | StreamedExecReply> {
+  const cap = Math.min(maxReplyBytes, EXEC_REPLY_CEILING_BYTES);
+  if (cap <= MAX_RPC_REPLY_BYTES) return execInvm(sandboxId, cmd, timeoutMs);
+  const end = beginExec(sandboxId);
+  try {
+    const r = await rpcJSON<ExecResult | StreamedExecReply>(
+      sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, org });
+    if (!isStreamedExecReply(r) && r?.output_too_large === true) {
+      const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
+      throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
+    }
+    return r;
   } finally {
     end();
   }
@@ -246,18 +548,33 @@ export async function probeReadinessInvm(
   timeoutMs = 2500,
 ): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
   try {
-    const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
-      sandboxId, { op: 'ping' }, timeoutMs,
-    );
-    if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
-    return {
-      alive: true,
-      runtimeReady: typeof r.runtimeReady === 'boolean' ? r.runtimeReady : null,
-      runtimeReason: r.runtimeReason ?? null,
-    };
+    const r = await rpcJSON<PingReply>(sandboxId, { op: 'ping' }, timeoutMs);
+    return readinessFromPing(r);
   } catch {
     return null;
   }
+}
+
+type PingReply = { ok?: boolean; runtime_ready?: boolean; runtime_reason?: string; runtimeReady?: boolean; runtimeReason?: string };
+
+/**
+ * The readiness a guest's ping reply carries. The in-VM agent sends
+ * `runtime_ready` / `runtime_reason` (invm-agent main.go resp; the host's
+ * heartbeat probe reads the same names, vsockclient.go), and this read
+ * `runtimeReady`, which no agent sends: the on-demand probe above never
+ * reported a runtime ready, and a box's runtime_ready waited for the 30 s
+ * heartbeat after all. Dev 2026-11-10: a stand-in /kortix/health answering
+ * {"runtimeReady":true} was reached by every ping (reads fell 1.29 s -> 80 ms)
+ * and runtime_ready stayed null for 12 s of polls. camelCase is still read.
+ */
+export function readinessFromPing(r: PingReply | null | undefined): { alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } {
+  if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
+  const ready = r.runtime_ready ?? r.runtimeReady;
+  return {
+    alive: true,
+    runtimeReady: typeof ready === 'boolean' ? ready : null,
+    runtimeReason: r.runtime_reason ?? r.runtimeReason ?? null,
+  };
 }
 
 // FAA bias: when in doubt, return 'host-unreachable'. A false-negative on
@@ -292,19 +609,25 @@ export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<Pin
   }
 }
 
+// How long the in-VM agent holds a file request whose path is under a volume a
+// pull has unmounted, waiting for the remount (volhold.go volAwaitBound). The
+// file verbs' deadlines leave room for it, so the wait ends in an answer, not
+// a timeout.
+const GUEST_VOLUME_WAIT_MS = 10_000;
+
 export async function statFile(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; size?: number; mode?: number; is_dir?: boolean; mtime?: number; error?: string }>(
-    sandboxId, { op: "stat_file", path }, 5000);
+    sandboxId, { op: "stat_file", path }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function listDir(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; entries?: Array<{ name: string; size: number; mode: number; is_dir: boolean }>; error?: string }>(
-    sandboxId, { op: "list_dir", path }, 5000);
+    sandboxId, { op: "list_dir", path }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function deletePath(sandboxId: string, path: string, recurse = false) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "delete_path", path, recurse }, 10000);
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "delete_path", path, recurse }, 10000 + GUEST_VOLUME_WAIT_MS);
 }
 export async function mkdir(sandboxId: string, path: string, mode = 0o755) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000);
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000 + GUEST_VOLUME_WAIT_MS);
 }
 
 // Self-heal: invokes the invm-agent's free_temp_space sweep over vsock.
@@ -629,32 +952,30 @@ export async function agentUpgrade(
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * A guest file over the most one read returns (MAX_BUFFERED_FILE_BYTES for a
+ * whole-file GET /files). The guest found the file and said how big it is, so
+ * this is not a missing path: GET /files answered it 404 not_found, "file too
+ * large: 268435457 > 268435456" (docs verification on prod, 2026-11-16). The
+ * route answers 413 file_too_large with both numbers. The message is the text
+ * these sites always threw.
+ */
+export class FileTooLargeToRead extends Error {
+  readonly code = 'file_too_large';
+  constructor(public readonly size: number, public readonly maxBytes: number) {
+    super(`file too large: ${size} > ${maxBytes}`);
+    this.name = 'FileTooLargeToRead';
+  }
+}
 /**
  * `admit`, when given, is asked for the bytes ABOUT to be held in memory once
  * the guest has said how big the file is and before they are read - the
  * control plane's in-memory body budget (bodyBudget.ts). The returned release
  * is handed back to the caller, who owns the buffer's lifetime.
  */
-export type AdmitBytes = (bytes: number) => Promise<() => void>;
+type AdmitBytes = (bytes: number) => Promise<() => void>;
 
-export async function readFile(sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
-  if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs, admit);
-  const sess = await openSession(sandboxId, timeoutMs);
-  try {
-    await sess.send(jsonHeader({ op: "read_file", path }));
-    const ack = await sess.readJSON<{ ok: boolean; size?: number; mode: number; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
-    if (!ack.ok) throw new Error(ack.error || "read_file failed");
-    const size = checkedBodySize(ack.size, 'size');
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const release = admit ? await admit(size) : undefined;
-    try {
-      const data = size > 0 ? await sess.readBytes(size) : new Uint8Array(0);
-      return { size, mode: ack.mode, data, release };
-    } catch (e) { release?.(); throw e; }
-  } finally {
-    sess.close();
-  }
-}
 
 // readFile-via-proxy uses the host-agent's streaming endpoint at
 // /v1/vsock-rpc-stream/<sbx>. The proxy pipes the vsock socket directly to
@@ -710,7 +1031,7 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
   let size: number;
   try { size = checkedBodySize(bodyBytesOf(ack), 'ack'); }
   catch (e) { reader.cancel(e).catch(() => {}); throw e; }
-  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new Error(`file too large: ${size} > ${maxBytes}`); }
+  if (size > maxBytes) { reader.cancel().catch(() => {}); throw new FileTooLargeToRead(size, maxBytes); }
   let release: (() => void) | undefined;
   if (admit) {
     try { release = await admit(size); } catch (e) { reader.cancel().catch(() => {}); throw e; }
@@ -768,14 +1089,14 @@ export async function readProxyReply<A extends { ok: boolean; error?: string }>(
 // MiB of socket buffers, not the file, and charging the file size would only
 // refuse transfers the process can carry.
 export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
-export const STREAM_IDLE_MS = 60_000;
+const STREAM_IDLE_MS = 60_000;
 // The runtime drains a response into its own socket buffers, so a client on a
 // slow link can go minutes between pulls without being stalled. The host-agent's
 // read_file connection has a 300 s absolute deadline; match it.
-export const STREAM_CONSUMER_IDLE_MS = 300_000;
+const STREAM_CONSUMER_IDLE_MS = 300_000;
 const BODY_STREAM_CHUNK_BYTES = 64 * 1024;
 
-export type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
+type ProxyReplyStream<A> = { ack: A; size: number; stream: ReadableStream<Uint8Array>; release?: () => void };
 type PayloadStreamOpts = { idleMs?: number; consumerIdleMs?: number };
 
 const abortError = (message: string) => Object.assign(new Error(message), { name: 'AbortError' });
@@ -952,7 +1273,7 @@ export async function openProxyReplyStream<A extends { ok: boolean; error?: stri
   let size: number;
   try {
     size = checkedBodySize(bodyBytesOf(ack), 'ack');
-    if (size > maxBytes) throw new Error(`file too large: ${size} > ${maxBytes}`);
+    if (size > maxBytes) throw new FileTooLargeToRead(size, maxBytes);
     if (admit) release = onceFn(await admit(Math.min(size, windowBytes)));
   } catch (e) {
     reader.cancel(e).catch(() => {});
@@ -991,12 +1312,12 @@ type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: numbe
 function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) {
   const size = checkedBodySize(ack.size, 'size');
   if (!range) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     return { size, sourceBytes: size, skip: 0, returned: size, eof: true };
   }
   const legacy = ack.returned === undefined && ack.eof !== true;
   if (legacy) {
-    if (size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    if (size > MAX_BUFFERED_FILE_BYTES) throw new FileTooLargeToRead(size, MAX_BUFFERED_FILE_BYTES);
     const start = Math.min(range.offset, size);
     const returned = Math.max(0, Math.min(range.length, size - start));
     return { size, sourceBytes: size, skip: start, returned, eof: start + returned >= size };
@@ -1100,119 +1421,8 @@ async function readFileStreamViaProxy(
   }
 }
 
-async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number, admit?: AdmitBytes): Promise<{ size: number; mode: number; data: Uint8Array; release?: () => void }> {
-  const reqBody = jsonHeader({ op: 'read_file', path });
-  const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-        'content-type': 'application/octet-stream',
-      },
-      body: reqBody,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    const { ack, data, release } = await readProxyReply<{ ok: boolean; size: number; mode: number; error?: string }>(
-      r, (a) => a.size, admit);
-    return { size: ack.size, mode: ack.mode, data, release };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
-// readFileRange reads a byte window [offset, offset+length) from a guest file.
-// Additive sibling of readFile — the whole-file path above is untouched. It sends
-// offset/limit in the read_file RPC frame; the agent seeks and streams only the
-// ranged bytes. `totalBytes` is the full file size (independent of the window),
-// `returned` is how many bytes came back, `eof` marks the window reaching EOF.
-export async function readFileRange(
-  sandboxId: string,
-  path: string,
-  opts: { offset: number; length: number },
-  timeoutMs = 120000,
-  admit?: AdmitBytes,
-): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array ; release?: () => void }> {
-  const offset = Math.max(0, Math.floor(opts.offset));
-  const limit = Math.max(1, Math.floor(opts.length)); // the API route validates the real cap
-  if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs, admit);
-  const sess = await openSession(sandboxId, timeoutMs);
-  try {
-    await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
-    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
-    if (!ack.ok) throw new Error(ack.error || "read_file failed");
-    // Old-agent fallback: a guest agent without native ranged support ignores
-    // offset/limit, streams the WHOLE file, and omits `returned` from the ack.
-    // Detect that (no `returned`), read the full `size` bytes it is sending, and
-    // slice the window here so ranged reads stay correct (and stay in frame)
-    // until the in-VM agent is redeployed. No transfer win in this mode — the
-    // whole file is still buffered — but no desync and exact bytes.
-    // A current guest omits `returned` when it is 0 (`omitempty`) but then sends eof:true.
-    if (ack.returned === undefined && ack.eof === true) ack.returned = 0;
-    if (ack.returned === undefined) {
-      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
-      const release = admit ? await admit(ack.size) : undefined;
-      let full: Uint8Array;
-      try { full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
-      const start = Math.min(offset, full.length);
-      const end = Math.min(start + limit, full.length);
-      const data = full.subarray(start, end);
-      return { totalBytes: full.length, returned: data.length, eof: end >= full.length, mode: ack.mode, data, release };
-    }
-    const returned = ack.returned;
-    if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
-    const release = admit ? await admit(returned) : undefined;
-    let data: Uint8Array;
-    try { data = returned > 0 ? await sess.readBytes(returned) : new Uint8Array(0); } catch (e) { release?.(); throw e; }
-    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data, release };
-  } finally {
-    sess.close();
-  }
-}
 
-// readFileRange-via-proxy — same streaming endpoint as readFileViaProxy, but the
-// ack carries {returned,eof} and only `returned` bytes follow (not `size`).
-async function readFileRangeViaProxy(sandboxId: string, path: string, offset: number, limit: number, timeoutMs: number, admit?: AdmitBytes): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array; release?: () => void }> {
-  const reqBody = jsonHeader({ op: 'read_file', path, offset, limit });
-  const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-        'content-type': 'application/octet-stream',
-      },
-      body: reqBody,
-      signal: ctl.signal,
-      // @ts-ignore Bun pin
-      tls: tlsOpts,
-    });
-    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
-    type Ack = { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
-    // An older guest streams the WHOLE file and omits `returned`; the body is
-    // then `size` bytes and the window is cut here.
-    const legacy = (a: Ack) => a.returned === undefined && a.eof !== true;
-    const { ack, data: body, release } = await readProxyReply<Ack>(r, (a) => legacy(a) ? a.size : (a.returned ?? 0), admit);
-    if (legacy(ack)) {
-      const s = Math.min(offset, body.length);
-      const e = Math.min(s + limit, body.length);
-      const data = body.subarray(s, e);
-      return { totalBytes: body.length, returned: data.length, eof: e >= body.length, mode: ack.mode, data, release };
-    }
-    return { totalBytes: ack.size, returned: ack.returned ?? 0, eof: !!ack.eof, mode: ack.mode, data: body, release };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 function oneChunkStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({ start(controller) { if (bytes.byteLength) controller.enqueue(bytes); controller.close(); } });
@@ -1275,7 +1485,7 @@ function prefixedStream(
 const MAX_WRITE_FILE_ACK_BYTES = 64 * 1024;
 
 /** Read exactly one bounded framed acknowledgement without r.arrayBuffer(). */
-export async function readWriteFileProxyAck(response: Response): Promise<{ ok: boolean; error?: string }> {
+export async function readWriteFileProxyAck(response: Response): Promise<WriteFileAck> {
   if (!response.body) throw new Error('write_file: missing ack body');
   const reader = response.body.getReader();
   let buffered = new Uint8Array(0);
@@ -1306,11 +1516,11 @@ export async function readWriteFileProxyAck(response: Response): Promise<{ ok: b
       if (extra.done) break;
       if (extra.value?.length) throw new Error('write_file: extra ack bytes');
     }
-    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as { ok: boolean; error?: string };
+    return JSON.parse(new TextDecoder().decode(buffered.subarray(4))) as WriteFileAck;
   } finally { finalize(); }
 }
 
-async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, body: ReadableStream<Uint8Array>, size: number, mode: number, watch: WriteDeadline) {
+async function sendWriteFileSession(sess: Session, header: Uint8Array, body: ReadableStream<Uint8Array>, size: number, watch: WriteDeadline): Promise<WriteFileAck> {
   const reader = body.getReader();
   let remaining = size;
   // A source that stops producing must not outlive the session: its deadline,
@@ -1318,7 +1528,7 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
   const sessionEnded = sess.closed.then((e) => { throw e; });
   sessionEnded.catch(() => {});
   try {
-    await sess.send(jsonHeader({ op, path, size, mode }));
+    await sess.send(header);
     for (;;) {
       const next = await Promise.race([reader.read(), sessionEnded]);
       if (next.done) break;
@@ -1334,8 +1544,9 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
     }
     if (remaining !== 0) throw new Error(`write_file source truncated: ${size - remaining} < ${size}`);
     watch.payloadSent();
-    const ack = await sess.readJSON<{ ok: boolean; error?: string }>(MAX_STREAM_RPC_ACK_BYTES);
+    const ack = await sess.readJSON<WriteFileAck>(MAX_STREAM_RPC_ACK_BYTES);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (caught) {
     // A fired deadline closed the session; report it rather than the close.
     const error = watch.error() ?? caught;
@@ -1347,17 +1558,22 @@ async function sendWriteFileSession(sess: Session, op: WriteOp, path: string, bo
   }
 }
 
-// The host proxy's single-reply request cap. Until host-agent commit
-// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
-// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
-// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
-// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
-// once every host runs the higher limit (128 MiB + header room).
+// The host proxy's single-request cap. Before host-agent #1062 (2026-09-16)
+// the proxy silently TRUNCATED a body over 16 MiB (prod 2026-09-16: a 24 MiB
+// PUT hung 97 s, 500, and left 16,777,141 bytes on the guest), so this cap
+// defaulted to 16 MiB and Production raised it with
+// PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES=128 MiB once its hosts ran #1062. Every
+// host has run it since (vsockrpc.go vsockRPCMaxRequestBytes = 128 MiB +
+// 64 KiB, maxWriteFileBytes = 128 MiB), so the default is Production's value:
+// Development and Staging, which never set it, refused every write over
+// 16 MiB - 4 KiB, and the SDKs' 64 MiB parts there went up whole, were thrown
+// away and went up again in 16 MiB parts (Dev 2026-12-11: a 128 MiB write
+// 7.9 s). A body over it is still refused here, whole, with a 413.
 function parseBytesEnv(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
-export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 128 * 1024 * 1024);
 /** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
 export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
 export class WriteTooLargeForTransport extends Error {
@@ -1412,12 +1628,28 @@ export function assertWriteFitsTransport(payloadBytes: number): void {
  * Everything else about the exchange — the header shape, the payload framing,
  * the ack, the size cap and the deadlines — is identical.
  */
-export type WriteOp = 'write_file' | 'replace_file';
-export type WriteFileMode = { atomic?: boolean };
+type WriteOp = 'write_file' | 'replace_file';
+/**
+ * `setMode` asks the guest to apply `mode` to the file exactly, new or not
+ * (invm-agent `set_mode`). Without it `mode` is only the mode a NEW file is
+ * created with: an overwrite keeps the file's mode. Sent only when true, so
+ * every other write's header is byte-for-byte what it was; an agent that
+ * predates it ignores the key.
+ */
+type WriteFileMode = { atomic?: boolean; setMode?: boolean };
+/**
+ * The guest's write_file / replace_file ack. `mode` is the mode that was asked
+ * for. `file_mode` is the permission bits the written file has, read back from
+ * it; an agent that predates it leaves it out, and the caller has to read the
+ * mode back itself (PUT /files does, with a stat).
+ */
+export type WriteFileAck = { ok: boolean; error?: string; size?: number; mode?: number; file_mode?: number; atomic?: boolean };
 const writeOp = (opts: WriteFileMode | undefined): WriteOp => (opts?.atomic ? 'replace_file' : 'write_file');
+const writeHeader = (path: string, size: number, mode: number, opts: WriteFileMode | undefined): Uint8Array =>
+  jsonHeader({ op: writeOp(opts), path, size, mode, ...(opts?.setMode ? { set_mode: true } : {}) });
 
-export const WRITE_FILE_IDLE_MS = 120_000;
-export const WRITE_FILE_CEILING_MS = 300_000;
+const WRITE_FILE_IDLE_MS = 120_000;
+const WRITE_FILE_CEILING_MS = 300_000;
 export type WriteFileLimits = { idleMs?: number; ceilingMs?: number };
 
 type WriteDeadline = {
@@ -1484,7 +1716,7 @@ function absoluteWriteDeadline(timeoutMs: number): WriteDeadline {
  * check the payload against assertWriteFitsTransport first, so a host proxy
  * with a smaller cap refuses the write up front instead of receiving part of it.
  */
-async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<void> {
+async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStream<Uint8Array>, deadline: WriteDeadline, signal?: AbortSignal): Promise<WriteFileAck> {
   const ctl = new AbortController();
   const onAbort = () => ctl.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
@@ -1505,6 +1737,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
     if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
     const ack = await readWriteFileProxyAck(r);
     if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+    return ack;
   } catch (error) {
     ctl.abort();
     if (signal?.aborted) throw abortError('file write aborted');
@@ -1529,8 +1762,7 @@ async function postWriteFile(sandboxId: string, body: Uint8Array | ReadableStrea
  * file. The spool above is still what guarantees the guest receives a complete
  * body; atomicity is about what OTHER readers observe while it arrives.
  */
-export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<void> {
-  const op = writeOp(opts);
+export async function writeFileStream(sandboxId: string, path: string, body: ReadableStream<Uint8Array>, size: number, mode = 0o644, timeoutMs = 120000, signal?: AbortSignal, limits: WriteFileLimits = {}, opts: WriteFileMode = {}): Promise<WriteFileAck> {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BUFFERED_FILE_BYTES) {
     body.cancel().catch(() => {});
     throw new Error(`invalid write_file size ${size}`);
@@ -1543,14 +1775,13 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
     try { assertWriteFitsTransport(size); }
     catch (error) { body.cancel(error).catch(() => {}); throw error; }
     const deadline = streamedWriteDeadline(size, timeoutMs, limits);
-    const upload = prefixedStream(jsonHeader({ op, path, size, mode }), body, size, {
+    const upload = prefixedStream(writeHeader(path, size, mode, opts), body, size, {
       onBytes: (n) => deadline.progress(n),
       onEnd: () => deadline.payloadSent(),
     });
-    try { await postWriteFile(sandboxId, upload.stream, deadline, signal); }
+    try { return await postWriteFile(sandboxId, upload.stream, deadline, signal); }
     catch (error) { upload.abort(error); throw error; }
     finally { upload.abort(); }
-    return;
   }
   let sess: Session;
   try { sess = await openSession(sandboxId, timeoutMs, signal); }
@@ -1560,7 +1791,7 @@ export async function writeFileStream(sandboxId: string, path: string, body: Rea
   sess.clearDeadline();
   const deadline = streamedWriteDeadline(size, timeoutMs, limits);
   deadline.start(() => sess.close());
-  try { await sendWriteFileSession(sess, op, path, body, size, mode, deadline); }
+  try { return await sendWriteFileSession(sess, writeHeader(path, size, mode, opts), body, size, deadline); }
   finally { deadline.stop(); sess.close(); }
 }
 
@@ -1585,7 +1816,14 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
 type Session = {
   send(buf: Uint8Array): Promise<void>;
   readBytes(n: number): Promise<Uint8Array>;
-  readJSON<T>(maxBytes?: number): Promise<T>;
+  /** `admit`, when given, is asked for a frame over RPC_REPLY_FREE_BYTES before it is read, and released once it is parsed. */
+  readJSON<T>(maxBytes?: number, admit?: AdmitBytes): Promise<T>;
+  /**
+   * readJSON for a reply that may be over 16 MiB (execInvmLargeReply): a frame
+   * at or under it is parsed as readJSON does; a larger one, up to `maxBytes`, is
+   * returned as a stream of 1 MiB reads that owns the session from then on.
+   */
+  readFrameLarge<T>(maxBytes: number, admit: AdmitBytes, large: { org: string }): Promise<T | StreamedExecReply>;
   /** Settles (never rejects) with the terminal error once the socket has closed. */
   closed: Promise<Error>;
   /** Drop the session deadline; a streamed payload is paced by its consumer instead. */
@@ -1805,14 +2043,54 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     tryFulfill();
   });
 
-  const readJSON = async <T>(maxBytes = 16 * 1024 * 1024): Promise<T> => {
+  /** Up to `max` bytes: what has arrived (at least one), never waiting for all of them. */
+  const readUpTo = async (max: number): Promise<Uint8Array> => {
+    if (total === 0) {
+      const first = await readBytes(1);
+      const more = Math.min(max - 1, total);
+      if (more <= 0) return first;
+      const rest = await readBytes(more);
+      const out = new Uint8Array(1 + rest.length);
+      out.set(first, 0); out.set(rest, 1);
+      return out;
+    }
+    return readBytes(Math.min(max, total));
+  };
+
+  const readJSON = async <T>(maxBytes = MAX_RPC_REPLY_BYTES, admit?: AdmitBytes): Promise<T> => {
     const hdr = await readBytes(4);
     const dv = new DataView(hdr.buffer, hdr.byteOffset, 4);
     const n = dv.getUint32(0, false);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error(`invalid JSON cap ${maxBytes}`);
-    if (n > maxBytes) throw new Error(`oversized JSON ${n} > ${maxBytes}`);
-    const body = await readBytes(n);
-    return JSON.parse(new TextDecoder().decode(body)) as T;
+    if (n > maxBytes) throw new RpcReplyTooLarge(`oversized JSON ${n} > ${maxBytes}`, n, maxBytes);
+    const release = admit && n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined;
+    try {
+      const body = await readBytes(n);
+      return JSON.parse(new TextDecoder().decode(body)) as T;
+    } finally { release?.(); }
+  };
+
+  const readFrameLarge = async <T>(maxBytes: number, admit: AdmitBytes, large: { org: string }): Promise<T | StreamedExecReply> => {
+    const hdr = await readBytes(4);
+    const n = new DataView(hdr.buffer, hdr.byteOffset, 4).getUint32(0, false);
+    if (n > maxBytes) throw new RpcReplyTooLarge(`oversized JSON ${n} > ${maxBytes}`, n, maxBytes);
+    // The frame's length is in: the command has run. Whatever goes wrong from
+    // here is never a transport failure to send again (that ran it twice).
+    if (n <= MAX_RPC_REPLY_BYTES) {
+      const release = n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined;
+      try {
+        return JSON.parse(new TextDecoder().decode(await readBytes(n))) as T;
+      } catch (e) {
+        throw new ExecReplyCut(`the command ran, but its reply was cut off (${(e as Error)?.message ?? e})`);
+      } finally { release?.(); }
+    }
+    // Bounded by the RPC's deadline until its first chunk is in, and paced by
+    // the client after (a minimum read rate, api/execLargeReply.ts). Each read
+    // takes what has arrived, never waiting for a full chunk.
+    return frameStream(n, (max) => readUpTo(max), () => { try { activeSock.destroy(); } catch {} }, EMPTY, {
+      org: large.org,
+      started: () => clearTimeout(timer),
+    });
   };
 
   // Session deadline (absolute, from connect). A streamed read clears it once
@@ -1827,6 +2105,7 @@ async function openSession(sandboxId: string, timeoutMs: number, signal?: AbortS
     send,
     readBytes,
     readJSON,
+    readFrameLarge,
     closed,
     clearDeadline: () => clearTimeout(timer),
     buffered: () => ({ bytes: total, peak, largestChunk, socketQueued: activeSock.readableLength ?? 0 }),
@@ -1904,7 +2183,179 @@ export function reloadVsockProxyTLS(): void {
   _vsockProxyTLS = undefined;
 }
 
-async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
+// ── Guest RPC replies and the body budget ───────────────────────────────────
+//
+// A framed RPC reply (exec, run-code, files find/grep/watch, proc logs, ...)
+// was read with `await r.arrayBuffer()`: up to the host's 16 MiB frame
+// (vsockrpc.go "oversized framed reply"), then decoded and parsed, ~3x its size
+// on the CP thread, and never counted. File reads have been budgeted since
+// 2026-09-15 (readProxyReply above), and memoryAdmission.ts sheds only
+// POST/PUT/PATCH, so ~80 parallel GET files/grep answering a 15 MB line could
+// still carry the CP past its 6 GB cgroup.
+//
+// Now a reply over RPC_REPLY_FREE_BYTES is admitted by the in-memory body
+// budget (bodyBudget.ts) for its size BEFORE it is buffered, and the lease is
+// returned once the parse is done (parsed, failed, or aborted): exactly once.
+// The size is known before the bytes: a declared Content-Length, or else the
+// frame's own 4-byte length, read first. A reply the budget cannot admit within
+// its normal wait (or the RPC's own deadline) is refused with
+// BodyBudgetExhausted, the files path's refusal, holding no more than the
+// chunk that carried the length. Replies at or under 1 MiB, nearly all of
+// them, take no budget and read exactly as before.
+const declaredLength = (h: string | null): number | null => {
+  if (h === null || h.trim() === '') return null;
+  const n = Number(h);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+};
+
+/**
+ * Parse one /v1/vsock-rpc reply ([u32 BE len][JSON]), admitting a large one
+ * against the body budget first. `admit` defaults to acquireBodyBudget with its
+ * normal wait, cut short by `signal` (the RPC's deadline).
+ */
+export async function readRpcReply<T>(r: Response, opts: { admit?: AdmitBytes; signal?: AbortSignal } = {}): Promise<T> {
+  const admit: AdmitBytes = opts.admit ?? ((n) => acquireBodyBudget(n, BODY_BUDGET_WAIT_MS, opts.signal));
+  const declared = declaredLength(r.headers.get('content-length'));
+  if (declared !== null && declared <= RPC_REPLY_FREE_BYTES) {
+    // The common case, unchanged: one native read, no budget.
+    return parseRpcFrame<T>(new Uint8Array(await r.arrayBuffer()));
+  }
+  if (declared !== null && declared > 4 + MAX_RPC_REPLY_BYTES) {
+    r.body?.cancel().catch(() => {});
+    throw new RpcReplyTooLarge(`oversized proxy reply ${declared} > 4+${MAX_RPC_REPLY_BYTES}`, declared - 4);
+  }
+  if (declared !== null) {
+    // Admitted before a byte is read.
+    let release: () => void;
+    try { release = await admit(declared); } catch (e) { r.body?.cancel().catch(() => {}); throw e; }
+    try { return parseRpcFrame<T>(new Uint8Array(await r.arrayBuffer())); }
+    finally { release(); }
+  }
+  // No Content-Length (the host's large replies are chunked): the frame length first.
+  if (!r.body) throw new Error('short proxy reply (0B)');
+  const reader = r.body.getReader();
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  let head = new Uint8Array(0);
+  try {
+    while (head.length < 4) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      if (!head.length) { head = value; continue; }
+      const next = new Uint8Array(head.length + value.length);
+      next.set(head, 0); next.set(value, head.length);
+      head = next;
+    }
+  } catch (e) { cancel(); throw e; }
+  if (head.length < 4) throw new Error(`short proxy reply (${head.length}B)`);
+  const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
+  if (n > MAX_RPC_REPLY_BYTES) { cancel(); throw new RpcReplyTooLarge(`oversized proxy reply frame ${n} > ${MAX_RPC_REPLY_BYTES}`, n); }
+  let release: (() => void) | undefined;
+  if (n > RPC_REPLY_FREE_BYTES) {
+    try { release = await admit(n); } catch (e) { cancel(); throw e; }
+  }
+  try {
+    const json = new Uint8Array(n);
+    let have = Math.min(n, head.length - 4);
+    json.set(head.subarray(4, 4 + have), 0);
+    let seen = head.length;
+    head = new Uint8Array(0);
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      seen += value.length;
+      if (have < n) {
+        const take = Math.min(value.length, n - have);
+        json.set(value.subarray(0, take), have);
+        have += take;
+      } else if (seen > 4 + MAX_RPC_REPLY_BYTES) {
+        cancel(); break; // bytes past the frame are never held, and never read without end
+      }
+    }
+    if (have < n) throw new Error(`truncated proxy reply ${4 + have} < 4+${n}`);
+    return JSON.parse(new TextDecoder().decode(json)) as T;
+  } catch (e) { cancel(); throw e; }
+  finally { release?.(); }
+}
+
+/**
+ * readRpcReply for an exec allowed a reply over 16 MiB (execInvmLargeReply).
+ * The frame's own length is read first, whatever the headers say. A frame over
+ * `large.maxBytes` is refused unread. One at or under 16 MiB is admitted by the
+ * body budget and parsed, as readRpcReply does. A larger one is passed on as a
+ * StreamedExecReply over the response body: never held, never parsed here.
+ */
+export async function readRpcReplyLarge<T>(
+  r: Response, large: LargeRpc,
+  opts: { signal?: AbortSignal; admit?: AdmitBytes } = {},
+): Promise<T | StreamedExecReply> {
+  const admit: AdmitBytes = opts.admit ?? ((n) => acquireBodyBudget(n, BODY_BUDGET_WAIT_MS, opts.signal));
+  const declared = declaredLength(r.headers.get('content-length'));
+  if (declared !== null && declared > 4 + large.maxBytes) {
+    r.body?.cancel().catch(() => {});
+    throw new RpcReplyTooLarge(`oversized proxy reply ${declared} > 4+${large.maxBytes}`, declared - 4, large.maxBytes);
+  }
+  if (!r.body) throw new Error('short proxy reply (0B)');
+  const reader = r.body.getReader();
+  const cancel = (reason?: unknown) => { reader.cancel(reason).catch(() => {}); };
+  let head = new Uint8Array(0);
+  try {
+    while (head.length < 4) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      if (!head.length) { head = value; continue; }
+      const next = new Uint8Array(head.length + value.length);
+      next.set(head, 0); next.set(value, head.length);
+      head = next;
+    }
+  } catch (e) { cancel(); throw e; }
+  if (head.length < 4) throw new Error(`short proxy reply (${head.length}B)`);
+  const n = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, false);
+  if (n > large.maxBytes) { cancel(); throw new RpcReplyTooLarge(`oversized proxy reply frame ${n} > ${large.maxBytes}`, n, large.maxBytes); }
+  if (n > MAX_RPC_REPLY_BYTES) {
+    return frameStream(n, async () => { const { value, done } = await reader.read(); return done ? null : value; }, cancel, head.subarray(4),
+      { org: large.org });
+  }
+  let release: (() => void) | undefined;
+  try { release = n > RPC_REPLY_FREE_BYTES ? await admit(n) : undefined; }
+  catch (e) { cancel(); throw e; }
+  try {
+    const json = new Uint8Array(n);
+    let have = Math.min(n, head.length - 4);
+    json.set(head.subarray(4, 4 + have), 0);
+    let seen = head.length;
+    head = new Uint8Array(0);
+    // Read to the body's end, as readRpcReply does, so the connection goes back
+    // to the pool; bytes past the frame are never held, and never read without end.
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value?.length) continue;
+      seen += value.length;
+      if (have < n) {
+        const take = Math.min(value.length, n - have);
+        json.set(value.subarray(0, take), have);
+        have += take;
+      } else if (seen > 4 + n) {
+        cancel(); break;
+      }
+    }
+    if (have < n) throw new Error(`truncated proxy reply ${4 + have} < 4+${n}`);
+    return JSON.parse(new TextDecoder().decode(json)) as T;
+  } catch (e) { cancel(); throw e; }
+  finally { release?.(); }
+}
+
+function parseRpcFrame<T>(raw: Uint8Array): T {
+  if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
+  const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+  if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
+  return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+}
+
+async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
   const proxyURL = await vsockProxyURLFor(sandboxId);
@@ -1921,6 +2372,8 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
         headers: {
           authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
           'content-type': 'application/octet-stream',
+          // Only on an org's large exec: every other request is sent as before.
+          ...(large ? { 'x-pt-max-reply-bytes': String(large.maxBytes) } : {}),
         },
         body: buf,
         signal: ctl.signal,
@@ -1929,13 +2382,31 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
       });
       if (!r.ok) {
         const text = await r.text().catch(() => '');
-        throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        const over = r.status === 502 ? HOST_OVERSIZED_REPLY.exec(text) : null;
+        // A host that names no cap held the frame to 16 MiB: it predates
+        // x-pt-max-reply-bytes, or was not asked (RpcReplyTooLarge's default).
+        if (over) throw new RpcReplyTooLarge(`vsock-rpc proxy ${r.status}: ${text}`, Number(over[1]), ...(over[2] ? [Number(over[2])] : []));
+        // The host had no slot for the reply when it started, and said so before any 200.
+        const busy = large && r.status === 503 ? HOST_LARGE_STREAMS_BUSY.exec(text) : null;
+        if (busy) throw execOutputBusy('host', Number(busy[2]));
+        const failed = new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+        // The host says how far it got (rpcRequestDelivered / rpcReplyStarted).
+        if (r.status === 502 && HOST_READ_BODY_FAILED.test(text)) throw markReplyStarted(failed);
+        if (r.status === 502 && HOST_READ_HEADER_FAILED.test(text)) throw markRequestDelivered(failed);
+        throw failed;
       }
-      const raw = new Uint8Array(await r.arrayBuffer());
-      if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
-      const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-      if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
-      return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+      if (large) {
+        // The host answered: the command ran. Whatever goes wrong from here is
+        // never a transport failure to send again (that ran it twice).
+        try { return await readRpcReplyLarge<T>(r, large, { signal: ctl.signal }) as T; }
+        catch (e) {
+          if (e instanceof RpcReplyTooLarge || e instanceof ExecReplyInvalid || e instanceof ExecReplyCut || e instanceof ExecOutputBusy) throw e;
+          throw new ExecReplyCut(`the command ran, but its reply was cut off (${(e as Error)?.message ?? e})`);
+        }
+      }
+      // A 2xx: the host holds the guest's whole reply (rpcReplyStarted).
+      try { return await readRpcReply<T>(r, { signal: ctl.signal }); }
+      catch (e) { throw ctl.signal.aborted ? e : markReplyStarted(e); }
     } finally {
       clearTimeout(timer);
     }
@@ -1990,21 +2461,50 @@ function isLocalInterfaceAddr(ip: string | null | undefined): boolean {
  *  itself (FAA). Cleared on the next successful probe. */
 export const lastHostProbeError = new Map<string, string>();
 
-export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
-  // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
-  // the network even same-box, so the network path is always the one to probe.
-  if (!VSOCK_PROXY_URL) {
-    // Escape hatch for NAT'd single-box layouts where neither registered IP
-    // is bound to a local interface (the old unconditional fail-open).
-    if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
-    if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
+/**
+ * Hosts this CP currently reaches on their PUBLIC :18048 because the private path
+ * is down, keyed by public_ip. RPC (cacheProxyRow) follows it; the next probe that
+ * reaches the private address clears it.
+ *
+ * prod us-east 2026-11-19: a provider power cycle renamed the CP's private NIC,
+ * netplan (matched by name) left it with no address, and every RPC and probe
+ * dialled only internal_ip. A healthy host was "unreachable" and the region could
+ * place nothing for 3 h, while the host's public :18048 (TLS pinned to our CA,
+ * bearer-token gated, the path EU hosts already admit) was one firewall rule away.
+ * A host that does not admit the CP's public address fails the second dial and is
+ * excluded exactly as before. PT_VSOCK_PUBLIC_FALLBACK=0 turns the fallback off.
+ */
+const publicPathHosts = new Set<string>();
+const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
+
+/** Test-only. */
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+/** Is RPC to this host (by public_ip) currently on the public fallback path? */
+export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
+
+/**
+ * Which :18048 address answers. Private first (the path RPC prefers); the public
+ * address only when the private one fails and it is a different address.
+ * `dial` resolves null when the proxy answered, else the failure reason.
+ */
+export async function probeProxyAddresses(
+  publicIp: string | null, internalIp: string | null,
+  dial: (address: string) => Promise<string | null>,
+  allowPublicFallback: boolean = PUBLIC_FALLBACK,
+): Promise<{ ok: boolean; via: 'internal' | 'public' | null; reason: string | null }> {
+  const primary = internalIp || publicIp;
+  if (!primary) return { ok: false, via: null, reason: 'no address' };
+  const first = await dial(primary);
+  if (first === null) return { ok: true, via: internalIp ? 'internal' : 'public', reason: null };
+  if (!allowPublicFallback || !internalIp || !publicIp || internalIp === publicIp) {
+    return { ok: false, via: null, reason: first };
   }
-  // Probe the SAME path RPC uses (vsockProxyURLFor prefers internal_ip): when a
-  // private network is configured, the public IP may not even carry :18048, so
-  // probing it would wrongly exclude the host. If the private path is down the
-  // host is genuinely unreachable for exec/file RPC → excluding it is correct.
-  const target = internalIp || publicIp;
-  if (!target) return false;
+  const second = await dial(publicIp);
+  if (second === null) return { ok: true, via: 'public', reason: first };
+  return { ok: false, via: null, reason: `internal ${internalIp}: ${first}; public ${publicIp}: ${second}` };
+}
+
+async function dialProxyProbe(target: string, timeoutMs: number): Promise<string | null> {
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -2018,30 +2518,87 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
       tls: tlsOpts,
     });
     await r.arrayBuffer().catch(() => {});     // drain so the socket is released
-    lastHostProbeError.delete(publicIp);
-    return true;                               // proxy answered → path is reachable
+    return null;                               // proxy answered → path is reachable
   } catch (e: any) {
     // FAA: record WHY (cert verify / TLS handshake / refused / timeout) so a
     // silent scheduling-exclusion is diagnosable in seconds, not hours. waw-3
     // sat excluded for ~3 weeks because its :18048 served a CA:FALSE cert
     // (rejected by the CP's pinned CA as x509 'self-signed certificate') and
     // this catch logged nothing — looked identical to a network partition.
-    const reason = (e?.message ?? String(e)).slice(0, 200);
-    lastHostProbeError.set(publicIp, reason);
-    console.warn(`[host-health] CP->${publicIp}:${PROXY_PORT} probe failed: ${reason}`);
-    return false;                              // timeout / ECONNREFUSED / TLS / network — unreachable
+    return (e?.message ?? String(e)).slice(0, 200);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
-  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
-  const sess = await openSession(sandboxId, timeoutMs);
+function notePath(publicIp: string, internalIp: string | null, viaPublic: boolean, reason: string | null): void {
+  const had = publicPathHosts.has(publicIp);
+  if (viaPublic === had) return;
+  if (viaPublic) publicPathHosts.add(publicIp); else publicPathHosts.delete(publicIp);
+  _proxyCache.clear();                         // RPC re-resolves onto the path that answers
+  if (viaPublic) {
+    console.warn(`[host-health] CP->${internalIp}:${PROXY_PORT} (private) failed: ${reason}; RPC to ${publicIp} now uses its public address`);
+    void import('./capabilityLoss').then(({ capabilityLost }) => capabilityLost(
+      'host.proxy.private_path_down',
+      `the private path to host ${publicIp} (${internalIp}) does not answer on :${PROXY_PORT} (${reason}); the control ` +
+        `plane is using the host's public address instead, so sandboxes keep working. Check this CP's private ` +
+        `network interface and route.`,
+      { publicIp, internalIp, reason }, 'warning')).catch(() => {});
+  } else {
+    console.log(`[host-health] CP->${internalIp}:${PROXY_PORT} (private) answers again; RPC to ${publicIp} back on the private path`);
+  }
+}
+
+export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
+  // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
+  // the network even same-box, so the network path is always the one to probe.
+  if (!VSOCK_PROXY_URL) {
+    // Escape hatch for NAT'd single-box layouts where neither registered IP
+    // is bound to a local interface (the old unconditional fail-open).
+    if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
+    if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
+  }
+  // Probe the SAME path RPC uses (vsockProxyURLFor prefers internal_ip): when a
+  // private network is configured, the public IP may not even carry :18048. If
+  // the private path is down, the public address is tried before the host is
+  // called unreachable (publicPathHosts above).
+  const verdict = await probeProxyAddresses(publicIp || null, internalIp ?? null, (a) => dialProxyProbe(a, timeoutMs));
+  if (verdict.ok) {
+    lastHostProbeError.delete(publicIp);
+    notePath(publicIp, internalIp ?? null, verdict.via === 'public' && !!internalIp && internalIp !== publicIp, verdict.reason);
+    return true;
+  }
+  const reason = verdict.reason ?? 'unreachable';
+  lastHostProbeError.set(publicIp, reason);
+  console.warn(`[host-health] CP->${publicIp}:${PROXY_PORT} probe failed: ${reason}`);
+  return false;                                // timeout / ECONNREFUSED / TLS / network — unreachable
+}
+
+async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
+  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
+  let sess: Awaited<ReturnType<typeof openSession>>;
+  try { sess = await openSession(sandboxId, timeoutMs); }
+  catch (e) { throw markRpcError(e, REQUEST_NOT_SENT); }
+  let sent = false;
+  let handedOff = false;
   try {
     await sess.send(jsonHeader(body));
-    return await sess.readJSON<T>();
+    sent = true;
+    if (large) {
+      const out = await sess.readFrameLarge<T>(large.maxBytes, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)),
+        { org: large.org });
+      // A streamed reply owns the session now; it closes it when it ends.
+      handedOff = isStreamedExecReply(out);
+      return out as T;
+    }
+    // Same budget as the proxy path (readRpcReply), its wait bounded by this RPC's deadline.
+    return await sess.readJSON<T>(undefined, (n) => acquireBodyBudget(n, Math.min(BODY_BUDGET_WAIT_MS, timeoutMs)));
+  } catch (e) {
+    // Any byte from the guest is its reply to this request (rpcReplyStarted);
+    // a sent request with none back may have run (rpcRequestDelivered).
+    if (sess.buffered().peak > 0) throw markReplyStarted(e);
+    throw sent ? markRequestDelivered(e) : e;
   } finally {
-    sess.close();
+    if (!handedOff) sess.close();
   }
 }

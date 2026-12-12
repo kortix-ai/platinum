@@ -1,7 +1,162 @@
 @import "tailwindcss";
+@import "../components/ui/tokens.css";
+@import "../components/base/base.css";
+
+/* ─── Hit area: a bigger click and touch target with no layout shift ──────
+   An invisible ::before grows the element's target past its box
+   (https://bazza.dev/craft/2026/hit-area; the same utility as CompanyOS's
+   packages/ui theme.css). hit-area-3 adds 12px on every side, hit-area-y-3
+   only above and below, hit-area-[10px] an exact length; -x, -y, -t, -r, -b
+   and -l pick sides and combine. Aim for a 24px target at least (WCAG 2.5.8),
+   44px where there is room, and keep two neighbours' areas from overlapping.
+   The element's own ::before is taken, so do not use it on an element that
+   already draws one. Inputs have no ::before: a range input grows its own box
+   instead (.pt-range in app/_landing/landing.css). hit-area-debug shows it. */
+@utility hit-area-debug {
+  position: relative;
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+    border: 1px dashed var(--color-blue-500);
+    background: color-mix(in oklab, var(--color-blue-500) 10%, transparent);
+  }
+}
+
+@utility hit-area {
+  position: relative;
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-* {
+  position: relative;
+  --hit-area-t: --spacing(--value(number) * -1);
+  --hit-area-t: calc(--value([*]) * -1);
+  --hit-area-b: --spacing(--value(number) * -1);
+  --hit-area-b: calc(--value([*]) * -1);
+  --hit-area-l: --spacing(--value(number) * -1);
+  --hit-area-l: calc(--value([*]) * -1);
+  --hit-area-r: --spacing(--value(number) * -1);
+  --hit-area-r: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-x-* {
+  position: relative;
+  --hit-area-l: --spacing(--value(number) * -1);
+  --hit-area-l: calc(--value([*]) * -1);
+  --hit-area-r: --spacing(--value(number) * -1);
+  --hit-area-r: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-y-* {
+  position: relative;
+  --hit-area-t: --spacing(--value(number) * -1);
+  --hit-area-t: calc(--value([*]) * -1);
+  --hit-area-b: --spacing(--value(number) * -1);
+  --hit-area-b: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-t-* {
+  position: relative;
+  --hit-area-t: --spacing(--value(number) * -1);
+  --hit-area-t: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-r-* {
+  position: relative;
+  --hit-area-r: --spacing(--value(number) * -1);
+  --hit-area-r: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-b-* {
+  position: relative;
+  --hit-area-b: --spacing(--value(number) * -1);
+  --hit-area-b: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
+
+@utility hit-area-l-* {
+  position: relative;
+  --hit-area-l: --spacing(--value(number) * -1);
+  --hit-area-l: calc(--value([*]) * -1);
+  &::before {
+    content: '';
+    position: absolute;
+    top: var(--hit-area-t, 0px);
+    right: var(--hit-area-r, 0px);
+    bottom: var(--hit-area-b, 0px);
+    left: var(--hit-area-l, 0px);
+    pointer-events: inherit;
+  }
+}
 
 @theme {
-  --font-mono: var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace;
+  --font-mono: var(--font-obel), ui-monospace, Menlo, monospace;
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
 
   /* `brand-*` is the platinum ramp now, not purple. Used by the dashboard +
@@ -13,8 +168,56 @@
   --color-brand-700: #fafafb;
 }
 
-:root { color-scheme: dark; }
+/* ── shadows: the smooth scale ──────────────────────────────────────────────
+ * Tailwind's own names (shadow-xs … shadow-2xl) with layered "smooth" values: five or six stacked layers whose
+ * offset and blur grow together and whose opacity falls off, so the edge fades the way real light does instead of
+ * one hard drop. `static` emits every token on :root, so plain CSS reads them too (`box-shadow: var(--shadow-lg)`).
+ * `shadow-black/10` style tinting still works: Tailwind swaps each layer's colour for --tw-shadow-color.
+ *
+ * A floating layer never pairs a border with a shadow (two edges that fight). It takes a ring variant instead,
+ * `shadow-ring-*` (in plain CSS: `box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color)`; written out, never a
+ * composite var, so the ring colour resolves on the element and a light scope below <html> still recolours it): the same layers with a 1px hairline baked in as the last layer, in
+ * --shadow-ring-color (set per theme: :root below, the dashboard and ui light scopes override it). */
+@theme static {
+  --shadow-2xs: 0 0 2px color-mix(in srgb, black 4%, transparent);
+  --shadow-xs: 0 0 4px color-mix(in srgb, black 4%, transparent);
+  --shadow-sm:
+    0 18px 47px color-mix(in srgb, black 3%, transparent), 0 7.5px 19px color-mix(in srgb, black 2%, transparent),
+    0 4px 10.5px color-mix(in srgb, black 2%, transparent), 0 2.3px 5.8px color-mix(in srgb, black 1%, transparent),
+    0 1.2px 3.1px color-mix(in srgb, black 1%, transparent), 0 0.5px 1.3px color-mix(in srgb, black 1%, transparent);
+  --shadow-md:
+    0 17.54px 23.39px color-mix(in srgb, black 4%, transparent), 0 9.4px 12.5px color-mix(in srgb, black 3%, transparent),
+    0 5.25px 7px color-mix(in srgb, black 2%, transparent), 0 2.79px 3.72px -2px color-mix(in srgb, black 1%, transparent),
+    0 1.16px 1.5px color-mix(in srgb, black 1%, transparent);
+  --shadow-lg:
+    0 25px 50px color-mix(in srgb, black 5%, transparent), 0 12px 24px color-mix(in srgb, black 4%, transparent),
+    0 6px 12px color-mix(in srgb, black 3%, transparent), 0 3px 6px color-mix(in srgb, black 2%, transparent),
+    0 1.5px 3px color-mix(in srgb, black 2%, transparent);
+  --shadow-xl:
+    0 40px 80px color-mix(in srgb, black 6%, transparent), 0 20px 40px color-mix(in srgb, black 5%, transparent),
+    0 10px 20px color-mix(in srgb, black 4%, transparent), 0 5px 10px color-mix(in srgb, black 3%, transparent),
+    0 2px 4px color-mix(in srgb, black 2%, transparent);
+  --shadow-2xl:
+    0 60px 120px color-mix(in srgb, black 7%, transparent), 0 30px 60px color-mix(in srgb, black 6%, transparent),
+    0 15px 30px color-mix(in srgb, black 5%, transparent), 0 7.5px 15px color-mix(in srgb, black 4%, transparent),
+    0 3px 6px color-mix(in srgb, black 3%, transparent);
+}
 
+:root {
+  color-scheme: dark;
+  --shadow-ring-color: rgb(255 255 255 / .14);
+}
+html.pt-boot-light, .pt-light, html[data-pt-theme='light'] { --shadow-ring-color: rgb(0 0 0 / .05); }
+
+@utility shadow-ring-xs { box-shadow: var(--shadow-xs), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-sm { box-shadow: var(--shadow-sm), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-md { box-shadow: var(--shadow-md), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-lg { box-shadow: var(--shadow-lg), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-xl { box-shadow: var(--shadow-xl), 0 0 0 1px var(--shadow-ring-color); }
+@utility shadow-ring-2xl { box-shadow: var(--shadow-2xl), 0 0 0 1px var(--shadow-ring-color); }
+
+/* Element defaults sit in the base layer so component utilities (components/base) win over them. */
+@layer base {
 html, body {
   font-family: var(--font-mono);
   font-weight: 400;
@@ -25,6 +228,7 @@ body {
   background: #0a0a0c;
   color: #e8e8ec;
   -webkit-font-smoothing: antialiased;
+}
 }
 
 /* ── shared utilities (ported 1:1 from the static pages) ─────────────── */
@@ -59,8 +263,11 @@ body {
   color: #e8e8ec;
 }
 
+/* Element defaults sit in the base layer so component utilities (components/base) win over them. */
+@layer base {
 pre { font-family: inherit; }
 pre code { white-space: pre; display: block; overflow-x: auto; }
+}
 
 @media (min-width: 1024px) {
   .lg\:sticky-1 { position: sticky; top: 1.25rem; }
@@ -68,6 +275,8 @@ pre code { white-space: pre; display: block; overflow-x: auto; }
 
 /* ── tables / form chrome shared across dashboard + admin ───────────── */
 
+/* Element defaults sit in the base layer so component utilities (components/base) win over them. */
+@layer base {
 table { border-collapse: collapse; }
 th {
   font-weight: 500;
@@ -81,7 +290,7 @@ th {
   border-bottom: 1px solid #26262b;
 }
 .pt-light th {
-  color: #71717a;              /* zinc-500 */
+  color: #64646b;              /* the light ramp's zinc-600: 5.3:1 on the header (#71717a was 4.39:1) */
   background: #f4f4f5;         /* zinc-100 */
   border-bottom-color: #e4e4e7; /* zinc-200 */
 }
@@ -96,9 +305,16 @@ button:not(:disabled), [role="checkbox"], [role="button"]:not([aria-disabled="tr
 ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 0; }
 ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
 
+/* focus = the accent ring: border turns accent, plus a 3px halo of accent at 15%
+ * (`focus:border-ring focus:ring-3 focus:ring-ring/15 focus:outline-none`). */
 input:focus, select:focus, textarea:focus {
-  outline: 1px solid #e8e8ec;
-  outline-offset: -1px;
+  outline: none;
+  border-color: #a78bfa;
+  box-shadow: 0 0 0 3px rgb(167 139 250 / .15);
+}
+@media (forced-colors: active) {
+  input:focus, select:focus, textarea:focus, .btn-platinum:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}
 }
 
 .badge {
@@ -116,8 +332,23 @@ input:focus, select:focus, textarea:focus {
 .b-err  { color: #f87171; }
 .b-mut  { color: #71717a; }
 
+/* The signed-in dashboard in dark (html.pt-dash-dark, set by the SPA next to .pt-boot-light). Stock zinc-500
+ * (#71717b) is 4.1:1 on the #0a0a0c page and zinc-600 (#52525c) 2.6:1: together ~445 muted text runs (region,
+ * ids, "created … · never used", empty-state lines, section labels) failed WCAG AA on prod. Same move as the
+ * light ramp below: re-declare the two steps, keep their order, clamp both to AA, here also on a zinc-900 card.
+ * #8a8a93 is the grey the table header already uses. Their few border/bg uses (a selected option's border, a
+ * spinner track) get one step brighter. */
+html.pt-dash-dark {
+  --color-zinc-500: #8a8a93;
+  --color-zinc-600: #808089;
+}
+html.pt-dash-dark .b-mut { color: #8a8a93; }
+
+/* Element defaults sit in the base layer so component utilities (components/base) win over them. */
+@layer base {
 details > summary { cursor: pointer; list-style: none; }
 details > summary::-webkit-details-marker { display: none; }
+}
 
 /* ── form controls — every interactive control lines up on one baseline.
  *    --ctl-h is the single source of truth for height; everything that sits
@@ -184,8 +415,7 @@ details > summary::-webkit-details-marker { display: none; }
     0 4px 10px -4px rgba(0, 0, 0, .55),
     0 0 30px 2px rgba(228, 228, 236, .2);
 }
-.btn-platinum:active:not(:disabled) { transform: translateY(1px); }
-.btn-platinum:focus-visible { outline: 2px solid #e8e8ec; outline-offset: 2px; }
+.btn-platinum:focus-visible { outline: none; box-shadow: 0 0 0 1px #a78bfa, 0 0 0 4px rgb(167 139 250 / .15); }
 .btn-platinum:disabled {
   cursor: not-allowed; color: #52525b;
   background: linear-gradient(180deg, #2a2a30 0%, #1f1f23 100%);
@@ -246,6 +476,32 @@ details > summary::-webkit-details-marker { display: none; }
 .dlg-pop  { animation: dlgPop .14s cubic-bezier(.16,1,.3,1); }
 @media (prefers-reduced-motion: reduce) { .dlg-fade, .dlg-pop { animation: none; } }
 
+/* Inline action error (components/inline-error.tsx). The row grows through a
+ * 0fr -> 1fr grid track so the container eases open instead of snapping; the
+ * line drops in on the nt-rise curve and leaves on the contentIn fade. The
+ * clip holds the line's own margins, so a closed row takes no space. */
+@keyframes ierr-open { from { grid-template-rows: 0fr; } }
+@keyframes ierr-in { from { opacity: 0; transform: translateY(-4px); } }
+.ierr {
+  display: grid; grid-template-rows: 1fr;
+  animation: ierr-open .3s cubic-bezier(.2, .7, .2, 1);
+  transition: grid-template-rows .18s ease-out, opacity .18s ease-out;
+}
+.ierr-clip { min-height: 0; overflow: hidden; }
+.ierr-clip > * { animation: ierr-in .3s cubic-bezier(.2, .7, .2, 1); transition: opacity .18s ease-out; }
+.ierr-out { grid-template-rows: 0fr; opacity: 0; }
+/* Dims only once a retry has been in flight 150ms: a quick refusal never flickers. */
+.ierr-stale { opacity: .55; transition: opacity .18s ease-out .15s; }
+
+/* A busy/idle button label pair in one grid cell (components/busy-label.tsx):
+ * the button keeps the longer label's width, so a swap moves nothing. */
+.busy-label { display: inline-grid; }
+.busy-label > span, .busy-label::after { grid-area: 1 / 1; text-align: center; }
+.busy-label::after { content: attr(data-alt); content: attr(data-alt) / ""; visibility: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .ierr, .ierr-clip > * { animation: none; transition: none; }
+}
+
 .btn-ghost {
   color: #a1a1aa; padding: .35rem .55rem; font-size: 12px;
   cursor: pointer; background: transparent; border: 0; transition: color .12s;
@@ -259,7 +515,7 @@ details > summary::-webkit-details-marker { display: none; }
   padding: 0 .75rem; font-size: 13px; font-family: inherit; width: 100%;
   height: var(--ctl-h); line-height: calc(var(--ctl-h) - 2px); box-sizing: border-box;
 }
-.input:focus { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.input:focus { outline: none; border-color: #a78bfa; box-shadow: 0 0 0 3px rgb(167 139 250 / .15); }
 
 /* Suppress native <input type=number> spinners — the chrome arrows clash with
  * the mono/terminal aesthetic and crowd narrow inputs. Opt in per-field with
@@ -272,7 +528,7 @@ details > summary::-webkit-details-marker { display: none; }
  * tuned to the same red-900/red-700 palette as the inline error banners.
  * `.input.input-error` (two classes) outranks `.input` regardless of order. */
 .input.input-error { border-color: #7f1d1d; }
-.input.input-error:focus { outline-color: #b91c1c; }
+.input.input-error:focus { border-color: #ff9e9e; box-shadow: 0 0 0 3px rgb(255 158 158 / .15); }
 
 /* native select chrome ignores declared height — strip it and paint our own
  * caret so .input on a <select> is the same 36px tall as a <button>. */
@@ -586,7 +842,7 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light tbody tr:hover { background: rgba(0,0,0,0.03); }
 .pt-light ::-webkit-scrollbar-thumb { background: #d4d4d8; }
 .pt-light ::-webkit-scrollbar-thumb:hover { background: #a1a1aa; }
-.pt-light :is(input, select, textarea):focus { outline-color: #7c3aed; }
+.pt-light :is(input, select, textarea):focus { border-color: #6d4fd6; box-shadow: 0 0 0 3px rgb(109 79 214 / .15); }
 
 /* badge tones — hardcoded hex, darkened for contrast on white */
 .pt-light .b-run  { color: #047857; }
@@ -597,9 +853,9 @@ body:has(.pt-light) { background: #ffffff; }
 
 /* form controls */
 .pt-light .input, html.pt-boot-light .input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
-.pt-light .input:focus, html.pt-boot-light .input:focus { outline-color: #7c3aed; }
+.pt-light .input:focus, html.pt-boot-light .input:focus { border-color: #6d4fd6; box-shadow: 0 0 0 3px rgb(109 79 214 / .15); }
 .pt-light .input.input-error, html.pt-boot-light .input.input-error { border-color: #dc2626; }
-.pt-light .input.input-error:focus, html.pt-boot-light .input.input-error:focus { outline-color: #dc2626; }
+.pt-light .input.input-error:focus, html.pt-boot-light .input.input-error:focus { border-color: #992f42; box-shadow: 0 0 0 3px rgb(153 47 66 / .15); }
 .pt-light select.input, html.pt-boot-light select.input {
   /* `.pt-light .input { background:#fff }` is the `background` SHORTHAND, which
    * resets background-repeat→repeat and background-position→0 0 at specificity
@@ -642,7 +898,7 @@ body:has(.pt-light) { background: #ffffff; }
   background: linear-gradient(180deg, #f4f4f5 0%, #e4e4e7 100%);
   box-shadow: inset 0 0 0 1px #e4e4e7;
 }
-.pt-light .btn-platinum:focus-visible { outline-color: #18181b; }
+.pt-light .btn-platinum:focus-visible { box-shadow: 0 0 0 1px #6d4fd6, 0 0 0 4px rgb(109 79 214 / .15); }
 
 /* secondary / ghost / danger — neutral light */
 .pt-light .btn-secondary, html.pt-boot-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }
@@ -679,7 +935,6 @@ body:has(.pt-light) { background: #ffffff; }
 }
 button.invite-banner { cursor: pointer; }
 .invite-banner:hover { background: rgba(139, 92, 246, .14); }
-.invite-banner:active { transform: translateY(1px); }
 .invite-banner:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
 /* glowing = there are unseen invites */
 .invite-banner.is-new {
@@ -1138,21 +1393,22 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-select-trigger:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
 .pt-select-trigger:disabled { opacity: .4; cursor: not-allowed; }
 .pt-select-menu {
-  z-index: 200; min-width: var(--radix-select-trigger-width);
-  max-width: calc(100vw - 16px); max-height: min(320px, var(--radix-select-content-available-height));
+  z-index: 200; min-width: var(--anchor-width);
+  max-width: calc(100vw - 16px); max-height: min(320px, var(--available-height));
   background: #0a0a0a; border: 1px solid #3f3f46; color: #e8e8ec;
   font-family: var(--font-mono), monospace; font-size: 13px;
   box-shadow: 0 8px 24px #0005; overflow: hidden;
 }
-.pt-select-viewport { padding: 4px; }
+.pt-select-menu { position: relative; display: flex; flex-direction: column; }
+.pt-select-viewport { padding: 4px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
 .pt-select-option { position: relative; display: flex; align-items: center; min-height: 32px; padding: 6px 30px 6px 10px; line-height: 20px; cursor: pointer; outline: none; overflow-wrap: anywhere; user-select: none; }
-.pt-select-option[data-state='checked'] { background: #18181b; }
+.pt-select-option[data-selected] { background: #18181b; }
 .pt-select-option[data-highlighted] { background: #27272a; color: #fafafa; }
 .pt-select-option[data-disabled] { opacity: .4; cursor: not-allowed; }
 .pt-select-check { position: absolute; right: 9px; display: flex; }
 .pt-select-scroll { display: flex; justify-content: center; padding: 4px; color: #a1a1aa; }
 .pt-light .pt-select-menu, html.pt-boot-light .pt-select-menu { background: #fff; color: #18181b; border-color: #d4d4d8; box-shadow: 0 8px 24px #0001; }
-.pt-light .pt-select-option[data-state='checked'], html.pt-boot-light .pt-select-option[data-state='checked'] { background: #f4f4f5; }
+.pt-light .pt-select-option[data-selected], html.pt-boot-light .pt-select-option[data-selected] { background: #f4f4f5; }
 .pt-light .pt-select-option[data-highlighted], html.pt-boot-light .pt-select-option[data-highlighted] { background: #e4e4e7; color: #09090b; }
 .pt-light .pt-select-trigger:focus-visible, html.pt-boot-light .pt-select-trigger:focus-visible { outline-color: #52525b; }
 
@@ -1173,3 +1429,389 @@ html.pt-boot-light body { background: #ffffff; }
 .pt-light .billing-amount:hover { border-color: #71717a; }
 .pt-light .billing-amount[aria-pressed="true"] { border-color: #52525b; background: #f4f4f5; }
 .pt-light .billing-checkout:not(:disabled) { color: #18181b; border-color: #71717a; }
+
+/* ── Browsers: live screen, enlarged window, tabs, activity (BrowsersTab.tsx) ── */
+/* The browser UI's blue (owner, 12-07: no Platinum violet anywhere in it): the full-size view's frame blue, here keyed to
+ * the dashboard's theme. The Browsers drawer (the dashboard's Drawer around BrowsersTab.tsx BrowserDrawer, the only
+ * drawer that holds .brw-ids or .brw-view) takes it as its accent: Copy, the open-a-page button, focus rings. */
+:root { --brw-blue: #8ab4f8; --brw-on-blue: #202124; }
+.pt-light, html.pt-boot-light { --brw-blue: #1a73e8; --brw-on-blue: #ffffff; }
+.brw-view, .drawer-panel:has(.brw-ids, .brw-view) {
+  --ui-accent: var(--brw-blue); --ui-on-accent: var(--brw-on-blue); --ui-ring: color-mix(in srgb, var(--brw-blue) 18%, transparent); }
+.brw-trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brw-dot { display: inline-block; width: 7px; height: 7px; border-radius: 99px; flex-shrink: 0; }
+.brw-dot.on { background: #4ade80; animation: brw-pulse 1.8s infinite; }
+.brw-dot.wait { background: #fbbf24; }
+.brw-dot.off { background: #52525b; }
+@keyframes brw-pulse { 0% { box-shadow: 0 0 0 0 rgba(74,222,128,.55); } 70% { box-shadow: 0 0 0 7px rgba(74,222,128,0); } 100% { box-shadow: 0 0 0 0 rgba(74,222,128,0); } }
+.brw-fav { width: 16px; height: 16px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: #d4d4d8; color: #09090b; font-size: 9px; font-weight: 600; }
+.brw-view { border: 1px solid #27272a; background: #000; }
+.brw-bar { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid #18181b; background: #0a0a0a;
+  font-size: 11px; color: #a1a1aa; }
+.brw-bar .brw-fav { width: 14px; height: 14px; font-size: 8px; }
+.brw-live { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: #d4d4d8; }
+.brw-screen { position: relative; overflow: hidden; background: #000; }
+.brw-screen.is-live { cursor: zoom-in; }
+.brw-screen:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.brw-canvas { display: block; width: 100%; aspect-ratio: 16 / 9; height: auto; object-fit: contain; object-position: center; background: #000; }
+.brw-screen.is-dim .brw-canvas { filter: grayscale(1) brightness(.4); }
+.brw-hover { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; color: #fafafa; font-size: 12px;
+  background: rgba(0,0,0,.5); opacity: 0; transition: opacity .15s; }
+.brw-screen.is-live:hover .brw-hover, .brw-screen.is-live:focus-visible .brw-hover { opacity: 1; }
+.brw-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12px; color: #d4d4d8; }
+.brw-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 14px; font-size: 12px; color: #a1a1aa; }
+.brw-meta > span { display: inline-flex; align-items: center; gap: 7px; }
+.brw-meta svg { color: #71717a; }
+.brw-tab-row { width: 100%; display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-top: 1px solid #18181b;
+  font-family: inherit; font-size: 13px; color: #d4d4d8; background: none; border-left: 0; border-right: 0; border-bottom: 0; cursor: pointer; }
+.brw-tab-row:hover { color: #fafafa; }
+.brw-tab-row.on { color: #fafafa; background: #111113; box-shadow: inset 2px 0 0 #e8e8ec; padding-left: 10px; }
+.brw-follow { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; font-family: inherit; font-size: 11px; color: #71717a;
+  background: none; border: 0; cursor: pointer; }
+.brw-follow:hover { color: #d4d4d8; }
+.brw-follow.on { color: var(--brw-blue); }
+.brw-host { font-size: 11px; color: #71717a; flex-shrink: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brw-agent { flex-shrink: 0; font-size: 9px; letter-spacing: .14em; text-transform: uppercase; color: var(--brw-blue); border: 1px solid color-mix(in srgb, var(--brw-blue) 40%, transparent); padding: 2px 5px; }
+.brw-more { margin-top: 6px; padding: 4px 0; font-family: inherit; font-size: 11px; color: #71717a; background: none; border: 0; cursor: pointer; }
+.brw-more:hover { color: #fafafa; }
+.brw-tl { position: relative; }
+.brw-tl::before { content: ''; position: absolute; left: 9px; top: 12px; bottom: 12px; width: 1px; background: #27272a; }
+.brw-tl-row { position: relative; display: flex; align-items: center; gap: 12px; padding: 5px 0; font-size: 12px; }
+.brw-tl-row.first { animation: brw-in .35s cubic-bezier(.32,.72,0,1); }
+@keyframes brw-in { from { opacity: 0; transform: translateY(-4px); } }
+.brw-tl-ic { position: relative; z-index: 1; width: 19px; height: 19px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+  background: #0a0a0a; border: 1px solid #27272a; color: #71717a; }
+.brw-tl-row.first .brw-tl-ic { border-color: var(--brw-blue); color: var(--brw-blue); }
+.brw-tm { flex-shrink: 0; font-size: 11px; color: #52525b; }
+.brw-ids { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 22px; }
+.brw-ids button { display: inline-flex; align-items: center; gap: 8px; font-family: inherit; font-size: 12px; color: #71717a; background: none; border: 0; cursor: pointer; padding: 0; }
+.brw-ids button:hover { color: #fafafa; }
+/* the full view fades in (.bv) */
+@keyframes brw-fade { from { opacity: 0; } }
+/* No page to show (or a blank one): where to go, in the screen itself. */
+.brw-open { width: min(440px, calc(100% - 32px)); display: flex; flex-direction: column; gap: 6px; padding: 16px 18px; text-align: left;
+  background: #0a0a0a; border: 1px solid #27272a; box-shadow: 0 20px 60px rgba(0,0,0,.5); cursor: default; }
+.brw-open-title { font-size: 14px; font-weight: 500; color: #fafafa; }
+.brw-open-sub { font-size: 12px; color: #a1a1aa; }
+.brw-open-row { display: flex; gap: 8px; margin-top: 6px; }
+.brw-open-input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; background: #111113; border: 1px solid #3f3f46; outline: none;
+  color: #e4e4e7; font: inherit; font-size: 13px; }
+.brw-open-input::placeholder { color: #71717a; }
+.brw-open-input:focus { border-color: var(--brw-blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brw-blue) 25%, transparent); }
+.brw-open-err { font-size: 12px; color: #fca5a5; overflow-wrap: anywhere; }
+/* top toasts */
+.brw-toasts { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 90; display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; }
+.brw-toast { display: inline-flex; align-items: center; gap: 10px; padding: 10px 14px; background: #f4f4f5; color: #0a0a0a; font-size: 12px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.5); animation: brw-toast-in .32s cubic-bezier(.32,.72,0,1); }
+.brw-toast .sub { color: #71717a; }
+.brw-toast.out { animation: brw-toast-out .25s forwards; }
+@keyframes brw-toast-in { from { transform: translateY(-14px); opacity: 0; } }
+@keyframes brw-toast-out { to { transform: translateY(-10px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .brw-dot.on, .brw-tl-row.first, .brw-toast { animation: none; } }
+/* A tab's monogram tinted by its host (browser-view.ts hueOf). */
+.brw-fav.tinted { background: hsl(var(--fav-h) 45% 22%); color: hsl(var(--fav-h) 80% 82%); border-color: transparent; }
+html.pt-boot-light .brw-fav.tinted, .pt-light .brw-fav.tinted { background: hsl(var(--fav-h) 70% 92%); color: hsl(var(--fav-h) 55% 30%); }
+
+/* ── full-size browser view (BrowserView.tsx) ───────────────────────────────
+ * Over the whole dashboard (above the drawer, below dialogs and toasts), on the zinc ramp, so the light
+ * theme (html.pt-boot-light re-declares --color-zinc-*) reskins it too. Square corners, like the rest. */
+.bv { --bv-line: var(--color-zinc-800); --bv-strip: var(--color-zinc-900); --bv-bar: var(--color-zinc-950);
+  --bv-accent: var(--cr-blue); --bv-hover: color-mix(in oklab, var(--color-zinc-100) 7%, transparent);
+  /* the dashboard's accent inside the view (its cards' buttons, focus rings): the frame's blue, not Platinum violet */
+  --ui-accent: var(--cr-blue); --ui-on-accent: var(--cr-on-blue); --ui-ring: color-mix(in srgb, var(--cr-blue) 18%, transparent);
+  position: fixed; inset: 0; z-index: 64; display: flex; flex-direction: column; min-width: 0;
+  background: var(--bv-bar); color: var(--color-zinc-200); font-size: 13px; animation: brw-fade .16s; }
+.bv:fullscreen { width: 100vw; height: 100vh; }
+.bv .bv-wide { display: inline; }
+.bv-head { height: 48px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 10px 0 6px; border-bottom: 1px solid var(--bv-line); min-width: 0; }
+.bv-title { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 0 1 auto; }
+.bv-name { font-size: 14px; font-weight: 500; color: var(--color-zinc-50); max-width: 34vw; }
+.bv-facts { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 16px; overflow: hidden; white-space: nowrap; color: var(--color-zinc-400); font-size: 12px; }
+.bv-facts > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.bv-facts svg { color: var(--color-zinc-500); flex-shrink: 0; }
+.bv-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.bv-sep { width: 1px; height: 20px; margin: 0 6px; background: var(--bv-line); }
+.bv .bv-pressed { background: var(--bv-hover); color: var(--color-zinc-50); }
+.bv-menu-wrap { position: relative; }
+.bv-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 3; width: 280px; padding: 4px; background: var(--color-zinc-900);
+  border: 1px solid var(--bv-line); box-shadow: 0 18px 50px rgba(0,0,0,.35); }
+.bv-menu button { width: 100%; display: flex; align-items: flex-start; gap: 10px; padding: 9px 10px; text-align: left; font: inherit; color: var(--color-zinc-200);
+  background: none; border: 0; cursor: pointer; }
+.bv-menu button:hover, .bv-menu button:focus-visible { background: var(--bv-hover); outline: none; }
+.bv-menu button svg { margin-top: 2px; color: var(--color-zinc-400); flex-shrink: 0; }
+.bv-menu b { display: block; font-weight: 500; font-size: 13px; color: var(--color-zinc-50); }
+.bv-menu small { display: block; font-size: 12px; color: var(--color-zinc-500); margin-top: 2px; }
+.bv-body { flex: 1 1 auto; min-height: 0; display: flex; }
+.bv-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+
+/* the browser's own chrome, drawn as a default desktop Chrome window (owner, 12-06, 12-07): a tab strip over a toolbar,
+ * the shown tab joined to the toolbar by two inside curves, round back / forward / reload buttons and a pill address bar.
+ * The system font and Chrome's own default colours, light or dark by the system's colour scheme as Chrome's default
+ * theme is (not by the dashboard's theme), and none of Platinum's colours: the frame reads as a browser. Generic icons
+ * only, no logos. Its own tokens (--cr-*), so nothing in it follows the zinc ramp. They sit on the whole view (.bv).
+ * The colours and sizes are Chrome 159's, measured in pixels from Chrome for Testing 159.0.8154.6 on a 1440x900 X display
+ * (12-07): the tab strip 40 px, the shown tab 34 px with 8 px corners, the toolbar 46 px over a 1 px line, the address bar
+ * a 34 px pill. Blue only where Chrome uses it: a keyboard focus ring and the loading throbber (owner: no blue bars, no
+ * thick ring). --cr-chip is Chrome's tonal chip (its profile chip): the one text button in the toolbar. */
+.bv {
+  --cr-frame: #d3e3fd; --cr-toolbar: #ffffff; --cr-text: #1f1f1f; --cr-text-2: #474747; --cr-icon: #474747;
+  --cr-sep: #a8c7fa; --cr-tab-hover: #e4edfd; --cr-omni: #edf2fa; --cr-omni-hover: #e5eaf1; --cr-omni-focus: #ffffff;
+  --cr-hover: rgba(31, 31, 31, .08); --cr-press: rgba(31, 31, 31, .12); --cr-line: #e1e3e1; --cr-menu: #ffffff;
+  --cr-chip: #d3e3fd; --cr-chip-text: #041e49; --cr-chip-hover: #c2d7fa;
+  --cr-blue: #0b57d0; --cr-blue-text: #0b57d0; --cr-blue-soft: #d3e3fd; --cr-on-blue: #ffffff; --cr-amber: #b06000; --cr-red: #d93025;
+  --cr-green: #137333; --cr-green-soft: #e6f4ea;
+  --cr-lift: 0 1px 2px rgba(0, 0, 0, .3), 0 1px 3px 1px rgba(0, 0, 0, .15);
+  --cr-shadow: 0 4px 12px rgba(60, 64, 67, .18), 0 1px 3px rgba(60, 64, 67, .3);
+}
+@media (prefers-color-scheme: dark) {
+  .bv {
+    --cr-frame: #1c1e22; --cr-toolbar: #363840; --cr-text: #dadbe5; --cr-text-2: #c2c3cc; --cr-icon: #c2c3cc;
+    --cr-sep: #44474e; --cr-tab-hover: #262830; --cr-omni: #22242a; --cr-omni-hover: #2a2c33; --cr-omni-focus: #363840;
+    --cr-hover: rgba(218, 219, 229, .08); --cr-press: rgba(218, 219, 229, .12); --cr-line: #44474e; --cr-menu: #2b2d34;
+    --cr-chip: #004a77; --cr-chip-text: #c2e7ff; --cr-chip-hover: #0d5784;
+    --cr-blue: #a8c7fa; --cr-blue-text: #a8c7fa; --cr-blue-soft: #004a77; --cr-on-blue: #062e6f; --cr-amber: #fdd663; --cr-red: #f28b82;
+    --cr-green: #81c995; --cr-green-soft: #2a3d30;
+    --cr-lift: 0 1px 2px rgba(0, 0, 0, .6), 0 1px 3px 1px rgba(0, 0, 0, .3);
+    --cr-shadow: 0 4px 12px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .5);
+  }
+}
+.bv-chrome {
+  flex-shrink: 0; background: var(--cr-frame); color: var(--cr-text); color-scheme: light;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) { .bv-chrome { color-scheme: dark; } }
+.bv-tabs { height: 40px; display: flex; align-items: flex-end; padding: 0 8px 0 10px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.bv-tabs::-webkit-scrollbar { display: none; }
+.bv-tab { position: relative; flex: 0 1 240px; min-width: 56px; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px;
+  color: var(--cr-text-2); border-radius: 8px 8px 0 0; cursor: default; user-select: none; container-type: inline-size; }
+/* the hairline between two tabs: none beside the shown tab or the one under the pointer */
+.bv-tab:not(.on)::before { content: ''; position: absolute; left: 0; top: 10px; bottom: 10px; width: 1px; background: var(--cr-sep); }
+.bv-tabs > .bv-tab:first-child::before, .bv-tab.on + .bv-tab::before, .bv-tab:not(.on):hover::before, .bv-tab:hover + .bv-tab:not(.on)::before { opacity: 0; }
+.bv-tab:not(.on):hover { background: var(--cr-tab-hover); color: var(--cr-text); }
+.bv-tab.on { z-index: 1; background: var(--cr-toolbar); color: var(--cr-text); }
+/* the shown tab's feet: two inside curves that join it to the toolbar */
+.bv-tab.on::before, .bv-tab.on::after { content: ''; position: absolute; bottom: 0; width: 8px; height: 8px; pointer-events: none; }
+.bv-tab.on::before { left: -8px; background: radial-gradient(circle at 0 0, transparent 7.5px, var(--cr-toolbar) 8px); }
+.bv-tab.on::after { right: -8px; background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--cr-toolbar) 8px); }
+.bv-tab:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: -2px; }
+.bv-tab-name { flex: 1 1 auto; font-size: 12px; line-height: 16px; text-overflow: clip;
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 18px), transparent); }
+/* the agent's tab: no bar and no glyph (owner, 12-07), a small dot at its favicon's corner, as Chrome marks a tab that
+ * wants attention, ringed in the tab's own colour; the tab's tooltip says what it means */
+.bv-tab-ic { position: relative; display: inline-flex; flex-shrink: 0; }
+.bv-tab-mark { position: absolute; right: -3px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%; background: var(--cr-text-2);
+  box-shadow: 0 0 0 2px var(--cr-frame); pointer-events: none; }
+.bv-tab.on .bv-tab-mark { box-shadow: 0 0 0 2px var(--cr-toolbar); }
+.bv-tab:not(.on):hover .bv-tab-mark { box-shadow: 0 0 0 2px var(--cr-tab-hover); }
+/* the favicon: the host's letter on a round tile (browser-parts.tsx Fav), tinted by host, in the frame's own scheme */
+.bv-chrome .bv-tab .brw-fav { border-radius: 50%; font-family: inherit; font-size: 9px; font-weight: 600; background: var(--cr-omni-hover); color: var(--cr-text-2); }
+.bv-chrome .bv-tab .brw-fav.tinted { background: hsl(var(--fav-h) 70% 92%); color: hsl(var(--fav-h) 55% 30%); }
+@media (prefers-color-scheme: dark) { .bv-chrome .bv-tab .brw-fav.tinted { background: hsl(var(--fav-h) 45% 22%); color: hsl(var(--fav-h) 80% 82%); } }
+/* loading: the favicon turns into a spinning ring, as Chrome's throbber */
+.bv-chrome .bv-tab.loading .brw-fav { background: transparent; color: transparent; border: 2px solid var(--cr-blue); border-right-color: transparent; animation: bv-spin .8s linear infinite; }
+@keyframes bv-spin { to { transform: rotate(360deg); } }
+@keyframes bv-blink { 50% { opacity: .35; } }
+.bv-tab-off { width: 16px; height: 16px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--cr-text-2);
+  border: 1px dashed var(--cr-sep); border-radius: 50%; }
+.bv-tab.off .bv-tab-name { color: var(--cr-text-2); }
+.bv-tab-x { width: 20px; height: 20px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  background: none; border: 0; border-radius: 50%; color: var(--cr-text-2); cursor: default; }
+.bv-tab-x:hover:not(:disabled) { color: var(--cr-text); background: var(--cr-hover); }
+.bv-tab-x:active:not(:disabled) { background: var(--cr-press); }
+/* a narrow tab in the background shows its favicon and title only, as Chrome's do */
+@container (max-width: 84px) { .bv-tab:not(.on) .bv-tab-x { display: none; } }
+.bv-newtab { flex-shrink: 0; align-self: center; width: 28px; height: 28px; margin: 5px 0 0 6px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; background: none; border: 0; border-radius: 50%; color: var(--cr-icon); cursor: default; }
+.bv-newtab svg { width: 16px; height: 16px; }
+.bv-newtab:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-newtab:active:not(:disabled) { background: var(--cr-press); }
+.bv-newtab:disabled, .bv-tab-x:disabled { opacity: .38; cursor: default; }
+.bv-toolbar { height: 46px; display: flex; align-items: center; gap: 2px; padding: 0 8px 0 6px; background: var(--cr-toolbar); border-bottom: 1px solid var(--cr-line); }
+.bv-nav { width: 34px; height: 34px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  background: none; border: 0; border-radius: 50%; color: var(--cr-icon); cursor: default; }
+.bv-nav svg { width: 18px; height: 18px; }
+.bv-nav:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-nav:active:not(:disabled) { background: var(--cr-press); }
+.bv-nav:disabled { opacity: .38; }
+.bv-chrome :is(.bv-nav, .bv-newtab, .bv-follow, .bv-tab-x):focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 0; }
+/* the address bar: a tinted pill; focused, it lifts to the toolbar's colour with the elevation of Chrome's suggestion
+ * popup, as a click on Chrome's own bar looks (owner, 12-07: no thick ring). Its input draws nothing of its own: the
+ * site-wide input:focus halo (globals.css, the dashboard accent at 3 px, and .pt-light's) drew two bars inside the pill;
+ * the reset is scoped to .bv so it outweighs .pt-light :is(input, select, textarea):focus. */
+.bv-omni { position: relative; flex: 1 1 auto; min-width: 120px; height: 34px; margin: 0 6px; display: flex; align-items: center; gap: 10px; padding: 0 16px 0 13px;
+  background: var(--cr-omni); border: 0; border-radius: 17px; transition: background-color .12s; }
+.bv-omni:hover { background: var(--cr-omni-hover); }
+.bv-omni.refused { box-shadow: 0 0 0 1px var(--cr-red); }
+.bv-omni.focus { background: var(--cr-omni-focus); box-shadow: var(--cr-lift); }
+.bv-omni-ic { display: inline-flex; color: var(--cr-icon); flex-shrink: 0; }
+.bv-omni-ic svg { width: 15px; height: 15px; }
+.bv-omni-input, .bv .bv-omni-input:focus { flex: 1; min-width: 0; height: 100%; padding: 0; background: transparent; border: 0; outline: none; box-shadow: none;
+  font: inherit; font-size: 14px; color: var(--cr-text); }
+.bv-omni-input::placeholder { color: var(--cr-text-2); }
+.bv-omni-input:disabled { cursor: default; color: var(--cr-text-2); }
+.bv-omni-err { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 3; display: flex; align-items: flex-start; gap: 8px;
+  padding: 10px 14px; font-size: 13px; line-height: 1.45; color: var(--cr-text); background: var(--cr-menu); border-radius: 8px; box-shadow: var(--cr-shadow); }
+.bv-omni-err svg { color: var(--cr-red); flex-shrink: 0; margin-top: 2px; }
+/* the CAPTCHA chip at the bar's right end (BrowserView.tsx CaptchaChip), as Chrome's page chips: a small pill,
+ * grey with a spinner while solving, green once solved, blue (a button that takes control) when it needs you */
+/* a real box (display: contents can take a live region out of the accessibility tree); empty, it gives back the gap */
+.bv-chips { flex-shrink: 0; display: inline-flex; align-items: center; margin-right: -8px; }
+.bv-chips:empty { margin-left: -10px; margin-right: 0; }
+.bv-chip { flex-shrink: 0; height: 24px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 0; border-radius: 12px;
+  font: inherit; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; background: var(--cr-hover); color: var(--cr-text-2);
+  animation: bv-chip-in .18s ease-out; }
+.bv-chip.solved { color: var(--cr-green); background: var(--cr-green-soft); }
+.bv-chip.needs { color: var(--cr-blue-text); background: var(--cr-blue-soft); cursor: default; }
+.bv-chip.needs:hover:not(:disabled) { background: color-mix(in srgb, var(--cr-blue-soft) 86%, var(--cr-blue)); }
+.bv-chip.needs:disabled { opacity: .6; }
+.bv-chip.needs:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 1px; }
+.bv-chip-spin { width: 12px; height: 12px; flex-shrink: 0; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: bv-spin .8s linear infinite; }
+@keyframes bv-chip-in { from { opacity: 0; transform: scale(.92); } }
+/* the toolbar's right end, as Chrome's: icon buttons with tooltips and one text chip (owner, 12-07). Follow agent is an
+ * icon toggle (pressed: Chrome's tonal circle). The chip is the one action (Take control, Release or End it): its three
+ * labels sit in one grid cell and only the current one is visible, so it is as wide in every state and the address bar
+ * never moves when control changes hands. Who is in control is said by the info bar under the toolbar. */
+.bv-follow { width: 34px; height: 34px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0;
+  color: var(--cr-icon); background: none; border: 0; border-radius: 50%; cursor: default; }
+.bv-follow svg { width: 18px; height: 18px; }
+.bv-follow:hover:not(:disabled) { background: var(--cr-hover); }
+.bv-follow:active:not(:disabled) { background: var(--cr-press); }
+.bv-follow.on { color: var(--cr-chip-text); background: var(--cr-chip); }
+.bv-follow.on:hover:not(:disabled) { background: var(--cr-chip-hover); }
+.bv-follow:disabled { opacity: .38; }
+.bv-take { flex-shrink: 0; height: 32px; margin-left: 6px; display: inline-grid; align-items: center; padding: 0 14px; border: 0; border-radius: 16px;
+  font: inherit; font-size: 13px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--cr-chip-text); background: var(--cr-chip); cursor: default; }
+.bv-take > span { grid-area: 1 / 1; text-align: center; }
+.bv-take > span[aria-hidden='true'] { visibility: hidden; }
+.bv-take:hover:not(:disabled) { background: var(--cr-chip-hover); }
+.bv-take:disabled { opacity: .38; }
+.bv-take:focus-visible { outline: 2px solid var(--cr-blue); outline-offset: 2px; }
+/* who is in control, as Chrome's "controlled by automated test software" bar: under the toolbar, in the toolbar's colour,
+ * the same height in every state (so the page never moves when control changes hands); a note takes its line for a while */
+.bv-info { height: 36px; flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 0 16px; font-size: 13px; color: var(--cr-text);
+  background: var(--cr-toolbar); border-bottom: 1px solid var(--cr-line); white-space: nowrap; min-width: 0; }
+.bv-info svg { color: var(--cr-icon); flex-shrink: 0; }
+.bv-info-t { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bv-info-time { color: var(--cr-text-2); font-variant-numeric: tabular-nums; }
+.bv-info.other .bv-info-who { color: var(--cr-amber); }
+.bv-chrome.off .bv-tabs { opacity: .55; }
+/* a note (BrowserView.tsx: a notice, a slow read, the socket's note) takes the info bar's line; .bv-note marks it */
+.bv-info.bv-note svg { color: var(--cr-blue); }
+
+/* the page: fitted to the stage in whole pixels, so frames never move the layout, from the toolbar down as Chrome draws
+ * it. Where the page's shape leaves room, the stage is the window's colour (Chrome's, light or dark), never black, and
+ * the page has no ring, line or shadow around it: Chrome draws none (owner, 12-07). */
+.bv-stage { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; background: var(--cr-toolbar); }
+.bv-frame { position: absolute; background: var(--cr-toolbar); }
+.bv-frame.dim .bv-canvas { filter: grayscale(.6) brightness(.55); }
+.bv-frame.hidden { visibility: hidden; }
+.bv-canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+.bv-takehint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; padding: 7px 12px;
+  background: rgba(9,9,11,.84); color: #fafafa; font-size: 12px; pointer-events: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--bv-accent) 60%, transparent);
+  opacity: 0; transition: opacity .15s; }
+.bv-frame:hover .bv-takehint { opacity: 1; }
+.bv-overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.bv-card { width: min(440px, 100%); display: flex; flex-direction: column; gap: 8px; padding: 20px 22px; background: var(--color-zinc-950);
+  border: 1px solid var(--bv-line); box-shadow: 0 24px 70px rgba(0,0,0,.35); }
+.bv-card-icon { width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; color: var(--color-zinc-300); border: 1px solid var(--bv-line); margin-bottom: 4px; }
+.bv-card-icon.err { color: var(--color-red-400); border-color: color-mix(in oklab, var(--color-red-400) 45%, transparent); }
+.bv-card-title { font-size: 15px; font-weight: 500; color: var(--color-zinc-50); }
+.bv-card-sub { font-size: 12.5px; line-height: 1.5; color: var(--color-zinc-400); }
+.bv-card-why { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; color: var(--color-red-300); overflow-wrap: anywhere; }
+.bv-card-actions { display: flex; gap: 8px; margin-top: 8px; }
+/* Chromium's New Tab page, never shown: an empty New Tab with a quiet note (BrowserView.tsx NewTabSurface). */
+/* an empty tab: a neutral start page, as Chrome's New Tab without anyone's logo (owner, 12-07: neutral, not Platinum's):
+ * the window's colour, light or dark by the system, and one search box in the address bar's tint, a little above the
+ * middle. No wordmark, no tiles, no colour of ours. Enter opens what is typed, as the address bar does. */
+.bv-ntp { position: absolute; inset: 0; display: flex; justify-content: center; padding: 0 24px; background: var(--cr-toolbar); cursor: text;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif; }
+.bv-ntp-box { position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); width: min(584px, calc(100% - 48px)); height: 48px;
+  display: flex; align-items: center; gap: 12px; padding: 0 20px 0 16px; border-radius: 24px; background: var(--cr-omni); color: var(--cr-text);
+  transition: background-color .12s, box-shadow .12s; }
+.bv-ntp-box:hover { background: var(--cr-omni-hover); }
+.bv-ntp-box:focus-within { background: var(--cr-omni-focus); box-shadow: var(--cr-lift); }
+.bv-ntp-box svg { width: 20px; height: 20px; flex-shrink: 0; color: var(--cr-icon); }
+.bv-ntp-input, .bv .bv-ntp-input:focus { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: none; box-shadow: none; background: transparent;
+  font: inherit; font-size: 16px; color: var(--cr-text); }
+.bv-ntp-input::placeholder { color: var(--cr-text-2); }
+.bv-ntp-input:disabled { color: var(--cr-text-2); }
+/* read by a screen reader, not drawn (the agent's tab) */
+.bv-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+/* forced colours drop shadows: a focused address bar or start-page box keeps an outline there */
+@media (forced-colors: active) { .bv-omni.focus, .bv-ntp-box:focus-within { outline: 2px solid CanvasText; } }
+.bv-progress { position: relative; height: 2px; margin-top: 10px; overflow: hidden; background: var(--bv-line); }
+.bv-progress::after { content: ''; position: absolute; top: 0; bottom: 0; width: 34%; background: var(--bv-accent); animation: bv-slide 1.1s cubic-bezier(.45,0,.25,1) infinite; }
+@keyframes bv-slide { from { left: -34%; } to { left: 100%; } }
+.bv-banner { position: absolute; left: 50%; top: 16px; transform: translateX(-50%); z-index: 2; max-width: calc(100% - 32px); display: flex; align-items: center; gap: 10px;
+  padding: 8px 8px 8px 12px; background: var(--color-zinc-950); border: 1px solid var(--bv-line); box-shadow: 0 14px 40px rgba(0,0,0,.35); font-size: 12.5px; color: var(--color-zinc-200); }
+.bv-banner-why { color: var(--color-zinc-500); }
+/* the open-a-page card (browser-parts.tsx OpenPage) on the theme's surfaces here */
+.bv .brw-open { background: var(--color-zinc-950); border-color: var(--bv-line); box-shadow: 0 24px 70px rgba(0,0,0,.35); }
+.bv .brw-open-title { color: var(--color-zinc-50); }
+.bv .brw-open-sub { color: var(--color-zinc-400); }
+.bv .brw-open-input { background: var(--bv-strip); border-color: var(--color-zinc-700); color: var(--color-zinc-100); }
+.bv .brw-open-input:focus { border-color: var(--bv-accent); }
+.bv .brw-open-err { color: var(--color-red-400); }
+
+/* status bar */
+.bv-status { height: 28px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; padding: 0 12px; border-top: 1px solid var(--bv-line);
+  font-size: 11.5px; color: var(--color-zinc-500); min-width: 0; white-space: nowrap; }
+.bv-status-phase { color: var(--color-zinc-300); }
+.bv-status-url { max-width: 40%; }
+.bv-status-hint { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bv-dot { width: 7px; height: 7px; flex-shrink: 0; background: var(--color-zinc-600); }
+.bv-dot.on { background: #22c55e; }
+.bv-dot.wait { background: #f59e0b; animation: bv-blink 1.2s ease-in-out infinite; }
+.bv-dot.err { background: var(--color-red-500); }
+
+/* details and activity */
+.bv-panel { width: 320px; flex-shrink: 0; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; border-left: 1px solid var(--bv-line); background: var(--bv-bar); }
+.bv-panel-head { height: 40px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 16px;
+  font-size: 12px; font-weight: 500; color: var(--color-zinc-200); border-bottom: 1px solid var(--bv-line); }
+.bv-panel-x { width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center; background: none; border: 0; color: var(--color-zinc-500); cursor: pointer; }
+.bv-panel-x:hover { color: var(--color-zinc-50); background: var(--bv-hover); }
+.bv-panel-sec { padding: 18px 16px 8px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-zinc-500); }
+.bv-facts-list { padding: 10px 16px 0; }
+.bv-fact { display: flex; align-items: baseline; gap: 12px; padding: 6px 0; font-size: 12.5px; border-bottom: 1px solid color-mix(in oklab, var(--bv-line) 60%, transparent); min-width: 0; }
+.bv-fact-k { width: 78px; flex-shrink: 0; color: var(--color-zinc-500); }
+.bv-fact-v { flex: 1 1 auto; min-width: 0; color: var(--color-zinc-200); overflow-wrap: anywhere; }
+.bv-id { max-width: 100%; display: inline-flex; align-items: center; gap: 6px; padding: 0; font: inherit; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px;
+  color: var(--color-zinc-300); background: none; border: 0; cursor: pointer; }
+.bv-id:hover { color: var(--color-zinc-50); }
+.bv-connect { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
+.bv-activity { padding: 0 16px 20px; }
+.bv .brw-tl::before { background: var(--bv-line); }
+.bv .brw-tl-ic { background: var(--bv-bar); border-color: var(--bv-line); color: var(--color-zinc-500); }
+.bv .brw-tl-row.first .brw-tl-ic { border-color: var(--bv-accent); color: var(--bv-accent); }
+.bv .brw-tm { color: var(--color-zinc-500); }
+
+/* a laptop: the details fold over the page instead of beside it; a phone: only what fits */
+@media (max-width: 1100px) {
+  .bv-facts > span:nth-child(n+3) { display: none; }
+  .bv-panel { position: absolute; top: 48px; right: 0; bottom: 0; z-index: 4; box-shadow: -24px 0 60px rgba(0,0,0,.35); }
+}
+@media (max-width: 760px) {
+  .bv .bv-wide, .bv-facts, .bv-status-url { display: none; }
+  .bv-head { gap: 6px; }
+  .bv-name { max-width: 40vw; }
+  .bv-tab { flex-basis: 150px; }
+  .bv-panel { width: 100%; }
+}
+@media (max-width: 520px) {
+  /* a phone: pause, delete and the screenshot live in the details panel ("Manage") */
+  .bv-actions > :nth-child(n+3):not(:nth-last-child(-n+2)) { display: none; }
+  .bv-omni { margin: 0 4px; min-width: 80px; padding: 0 12px 0 11px; gap: 8px; }
+  .bv-nav[aria-label='Forward'] { display: none; }
+  .bv-take { padding: 0 10px; margin-left: 2px; }
+  .bv-info { padding: 0 10px; }
+  /* a phone: the CAPTCHA chip is its icon (the button keeps its name) */
+  .bv-chip-t { display: none; }
+  .bv-chip { padding: 0 6px; }
+  .bv-chips { margin-right: -6px; }
+  .bv-chips:empty { margin-left: -8px; margin-right: 0; }
+  .bv-toolbar { padding: 0 6px 0 4px; gap: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .bv, .bv-progress::after, .bv-dot.wait, .bv-chrome .bv-tab.loading .brw-fav { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .bv-chip, .bv-chip-spin { animation: none; } }
+

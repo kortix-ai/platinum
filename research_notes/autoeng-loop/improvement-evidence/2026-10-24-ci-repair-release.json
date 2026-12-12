@@ -670,8 +670,8 @@
       "legacyDispatchVariablePresent": false,
       "legacyReceiptVariablePresent": false,
       "runnerLabels": {
-        "CI_RUNNER_DEPLOY": "vulcan-4vcpu-ubuntu-2404",
-        "CI_RUNNER_M": "vulcan-4vcpu-ubuntu-2404",
+        "CI_RUNNER_DEPLOY": "platinum-4vcpu-ubuntu-2404",
+        "CI_RUNNER_M": "platinum-4vcpu-ubuntu-2404",
         "CI_RUNNER_S": "ubuntu-24.04"
       },
       "nativeDeploymentWorkflowsActive": true

@@ -429,6 +429,39 @@ func TestHandoffWaitsForALateIndexReport(t *testing.T) {
 	}
 }
 
+// The handoff RPC and SIGTERM can both hand off: the second waits for the
+// first instead of running its own. Two at once each took a subset of the
+// commit locks, so neither could hold them all; the loser drained to the
+// total and cancelled tries the winner was waiting for, then blocked on
+// the freeze locks the winner's Shutdown held.
+func TestConcurrentHandoffsRunOnce(t *testing.T) {
+	prevTotal, prevAbort := handoffTotal, handoffAbortWait
+	handoffTotal, handoffAbortWait = 2*time.Second, 500*time.Millisecond
+	t.Cleanup(func() { handoffTotal, handoffAbortWait = prevTotal, prevAbort })
+	m, _, _ := newFastMount(t, 4*BlockSize, false)
+	d := m.d
+	d.mu.Lock()
+	d.mounts[m.key()] = m
+	d.mu.Unlock()
+	m.commitMu.Lock() // a commit in flight
+	done := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			d.Handoff(time.Second)
+			done <- struct{}{}
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	m.commitMu.Unlock() // it finishes; one handoff takes the lock for good
+	for i := range 2 {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("handoff %d of 2 never returned", i+1)
+		}
+	}
+}
+
 // A quick handoff (a faulted mount's) asks for no drain.
 func TestQuickHandoffSkipsTheDrain(t *testing.T) {
 	m0, _, _ := newFastMount(t, 4*BlockSize, false)

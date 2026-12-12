@@ -1,7 +1,7 @@
 // A SANDBOX PREVIEW IS NEVER A TRUSTED AUTH ORIGIN (M4, 2026-10-22).
 //
-// TRUSTED_ORIGINS carries `https://*.platinum.dev` so the dashboard on every
-// lane and its Vercel preview deployments can sign in (www, app, dev, preview,
+// The hosted lanes' PT_AUTH_TRUSTED_ORIGINS carries `https://*.platinum.dev` so
+// the dashboard on every lane and its Vercel preview deployments can sign in (www, app, dev, preview,
 // staging, platinum-git-<branch>…; trusted-origins.test.ts). better-auth's `*`
 // matches across dots, so the same entry also trusted every sandbox preview:
 // `<port>-<id>.<region>.sbx.platinum.dev`, `<slug>.apps.sbx.platinum.dev` and
@@ -85,8 +85,29 @@ export function trustedOriginsFor(
 }
 
 /** The URL-valued fields better-auth validates against trustedOrigins. */
-export const AUTH_CALLBACK_FIELDS = ['callbackURL', 'redirectTo', 'errorCallbackURL', 'newUserCallbackURL'] as const;
-export type AuthCallbackField = typeof AUTH_CALLBACK_FIELDS[number];
+const AUTH_CALLBACK_FIELDS = ['callbackURL', 'redirectTo', 'errorCallbackURL', 'newUserCallbackURL'] as const;
+type AuthCallbackField = typeof AUTH_CALLBACK_FIELDS[number];
+
+/**
+ * Longest value a callback field may carry. better-auth stores callbackURL,
+ * errorCallbackURL and newUserCallbackURL of a social sign-in in its
+ * verification row (the OAuth state) and puts callbackURL and redirectTo into
+ * mailed links; none of them was bounded below the 1 MiB /api/auth body cap.
+ * Every URL our clients send is a few dozen characters.
+ */
+export const AUTH_CALLBACK_MAX_CHARS = 2048;
+
+/** The first callback field in `body` or `query` longer than AUTH_CALLBACK_MAX_CHARS, or null. */
+export function oversizeCallbackField(body: unknown, query: unknown): AuthCallbackField | null {
+  for (const src of [body, query]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const f of AUTH_CALLBACK_FIELDS) {
+      const v = (src as Record<string, unknown>)[f];
+      if (typeof v === 'string' && v.length > AUTH_CALLBACK_MAX_CHARS) return f;
+    }
+  }
+  return null;
+}
 
 /** The first callback field in `body` or `query` that names a sandbox preview, or null. */
 export function sandboxCallbackField(

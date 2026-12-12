@@ -155,6 +155,50 @@ func TestHandleSurvivesUnmappedEpoch(t *testing.T) {
 	}
 }
 
+// On a root disk the request whose fault fenced the mount is held too, not
+// answered EIO (which can abort the guest's ext4 journal or SIGBUS its
+// init): the next daemon gets it reissued. A device that stops ends it.
+func TestRootRequestThatFaultsIsHeld(t *testing.T) {
+	m := newTestMount(t, 4*BlockSize)
+	m.st.MountPath = "/"
+	ctx := context.Background()
+	w := &ublk.Request{Ctx: ctx, Op: ublk.OpWrite, Off: 0, Len: UnitSize, Buf: bytes.Repeat([]byte{7}, UnitSize)}
+	if got := m.handle(w); got != int32(UnitSize) {
+		t.Fatalf("write = %d", got)
+	}
+	bm := m.ls.Load().active.bm
+	n := len(bm.mem)
+	if err := syscall.Munmap(bm.mem); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// The cleanup unmaps a replacement, never the unmapped range.
+		if fresh, err := syscall.Mmap(-1, 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE); err == nil {
+			bm.mem = fresh
+		}
+	})
+	dev, stop := context.WithCancel(ctx)
+	got := make(chan int32, 1)
+	go func() {
+		got <- m.handle(&ublk.Request{Ctx: dev, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)})
+	}()
+	eventually(t, "the fault fenced the root mount", m.faulted.Load)
+	select {
+	case r := <-got:
+		t.Fatalf("the faulting root request answered %d; want it held", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	stop()
+	select {
+	case r := <-got:
+		if r != -int32(syscall.EIO) {
+			t.Fatalf("a stopped device's held request = %d, want -EIO", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held request outlived its device")
+	}
+}
+
 // A fault outside the mount's live epochs (a stale reader of a retired one)
 // fails only its own work: the mount keeps serving. The same fault anywhere
 // safely runs (prefetch, the commit's helpers) is an error, not a crash.

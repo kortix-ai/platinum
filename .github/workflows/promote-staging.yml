@@ -22,11 +22,18 @@ permissions:
 jobs:
   promote:
     runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
-    timeout-minutes: 40
+    # Two waits for the deploy (a test-only failure is retried once), the web deploy's wait and the
+    # steps around them, so a CI backlog cannot cancel this job after the branch moved
+    # (infra/test/promote-timeout.test.sh).
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          # Blobless: every commit and tree (the ancestry checks and the fast-forward need history), file
+          # contents fetched only for the checked-out tree. The full clone took 3.3 of this job's 9.8 min
+          # (promote-prod 47513417188, 2026-12-05).
+          filter: blob:none
           ref: staging
       - name: Fast-forward staging → main
         env:
@@ -64,7 +71,9 @@ jobs:
           set -euo pipefail
           # GITHUB_TOKEN pushes do not recursively trigger push workflows.
           target="$(git rev-parse HEAD)"
-          dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          # Look back 60 s: createdAt has 1 s resolution and this runner's clock can run ahead of
+          # the API's, which hid the run it had just dispatched (2 Dec staging 46933964468, prod 46941268833).
+          dispatched_at="$(date -u -d '60 seconds ago' +'%Y-%m-%dT%H:%M:%SZ')"
           gh workflow run deploy-cp.yml --ref staging
 
           # Find the exact workflow_dispatch run for the SHA we just promoted.
@@ -85,7 +94,7 @@ jobs:
             sleep 2
           done
           [ -n "$run_id" ] || {
-            echo "::error::could not find the staging deploy run for ${target:0:12}"
+            echo "::error::could not find the staging deploy run for ${target:0:12} (later steps, including the web app deploy, did NOT run)"
             exit 1
           }
 
@@ -104,13 +113,13 @@ jobs:
           # promoted-but-unverified, which is the state the operator must see.
           wait_run() {
             local status="" last="" attempt
-            for attempt in $(seq 1 240); do   # 240 x 15 s = 60 min, > deploy-cp's own budget
+            for attempt in $(seq 1 480); do   # 480 x 15 s = 120 min: deploy-cp's own budget plus a queue for runners
               status="$(gh run view "$run_id" --json status --jq .status)"
               [ "$status" != "$last" ] && { echo "deploy staging run $run_id: $status"; last="$status"; }
               [ "$status" = completed ] && return 0
               sleep 15
             done
-            echo "::error::staging deploy run $run_id did not complete within 60 minutes (status=$status)"
+            echo "::error::staging deploy run $run_id did not complete within 120 minutes (status=$status)"
             exit 1
           }
           wait_run
@@ -146,3 +155,20 @@ jobs:
             echo "- staging: \`${target:0:12}\`"
             echo "- deploy: $deploy_url"
           } >> "$GITHUB_STEP_SUMMARY"
+      # The web app follows its API. deploy-web.yml builds apps/web on a runner
+      # and uploads it to Vercel, or skips when staging already serves a CI build of
+      # the same web inputs. Waiting makes a red web deploy a red promotion.
+      - name: Deploy and verify the staging web app on Platinum
+        if: vars.PLATINUM_CI_URL != ''
+        env:
+          PLATINUM_CI_URL: ${{ vars.PLATINUM_CI_URL }}
+          PLATINUM_CI_TOKEN: ${{ secrets.PLATINUM_CI_TOKEN }}
+        run: node infra/ci/dispatch.mjs --workflow deploy-web.yml --ref staging --sha "$(git rev-parse HEAD)" --wait
+      - name: Deploy and verify the staging web app
+        if: vars.PLATINUM_CI_URL == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url="$(bash infra/scripts/dispatch-and-wait.sh deploy-web.yml staging "$(git rev-parse HEAD)" 45)"
+          echo "- web: $url" >> "$GITHUB_STEP_SUMMARY"

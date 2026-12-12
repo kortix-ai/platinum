@@ -49,6 +49,16 @@ const create = (body: Record<string, unknown>) => app.request('/v1/sandboxes', {
   body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, ...body }),
 });
 
+// The per-host diagnosis of an org's latest create refusal. It is not in the
+// 503 body (host IDs and counters are operator-only); the audit record keeps it.
+async function lastRefusalExclusions(orgId: string): Promise<any[]> {
+  await flushAudit();
+  const [event] = await pg!`SELECT metadata FROM audit_events
+    WHERE org_id = ${orgId} AND action = 'sandbox.create.no_capacity'
+    ORDER BY created_at DESC, id DESC LIMIT 1`;
+  return event?.metadata?.excluded_hosts ?? [];
+}
+
 // A legacy host-local template: its rootfs is on ONE host (no manifest), so a
 // create from it is pinned there rather than placed by schedule().
 async function pinnedTemplate(hostId: string): Promise<string> {
@@ -143,13 +153,16 @@ describe('POST /v1/sandboxes with a host pool', () => {
       const strict = await create({ pool: FAST, pool_fallback: 'none' });
       expect(strict.status, await strict.clone().text()).toBe(503);
       const r = await strict.json() as any;
-      expect(r.error).toBe('no capacity');
+      expect(r.code).toBe('capacity');
+      expect(r.resource).toBe('ram');
       expect(r.pool).toBe(FAST);
       expect(r.pool_fallback).toBe('none');
-      const mine = (r.excluded_hosts ?? []).find((e: any) => e.host_id === FAST_HOST);
+      expect(r.excluded_hosts).toBeUndefined();
+      const excluded = await lastRefusalExclusions(ORG);
+      const mine = excluded.find((e: any) => e.host_id === FAST_HOST);
       expect(mine?.reason).toBe('ram_allocation_limit');
       expect(mine?.pool).toBe(FAST);
-      const gen = (r.excluded_hosts ?? []).find((e: any) => e.host_id === GENERAL_HOST);
+      const gen = excluded.find((e: any) => e.host_id === GENERAL_HOST);
       expect(gen?.reason).toBe('pool_not_requested:general');
     } finally {
       await pg!`UPDATE hosts SET ram_total_mb = 65536 WHERE id = ${FAST_HOST}`;
@@ -179,9 +192,13 @@ describe('POST /v1/sandboxes with a host pool', () => {
       const res = await create({ template: t });
       expect(res.status, await res.clone().text()).toBe(503);
       const r = await res.json() as any;
+      // Fenced out by pool, not short of anything: no resource is named.
+      expect(r.code).toBe('capacity');
+      expect(r.resource).toBeUndefined();
       expect(r.error).toBe('no capacity');
       expect(r.pinned_host).toBe(FAST_HOST);
-      const mine = (r.excluded_hosts ?? []).find((e: any) => e.host_id === FAST_HOST);
+      expect(r.excluded_hosts).toBeUndefined();
+      const mine = (await lastRefusalExclusions(OTHER)).find((e: any) => e.host_id === FAST_HOST);
       expect(mine?.reason).toBe(`pool_dedicated:${FAST}`);
     } finally { actingOrg = ORG; }
     // Granted, but did not name the pool: still the general fleet only.
@@ -199,11 +216,14 @@ describe('POST /v1/sandboxes with a host pool', () => {
     const strict = await create({ template: t, pool: FAST, pool_fallback: 'none' });
     expect(strict.status, await strict.clone().text()).toBe(503);
     const r = await strict.json() as any;
+    expect(r.code).toBe('capacity');
+    expect(r.resource).toBeUndefined();
     expect(r.error).toBe('no capacity');
     expect(r.pool).toBe(FAST);
     expect(r.pool_fallback).toBe('none');
     expect(r.pinned_host).toBe(GENERAL_HOST);
-    const gen = (r.excluded_hosts ?? []).find((e: any) => e.host_id === GENERAL_HOST);
+    expect(r.excluded_hosts).toBeUndefined();
+    const gen = (await lastRefusalExclusions(ORG)).find((e: any) => e.host_id === GENERAL_HOST);
     expect(gen?.reason).toBe('pool_not_requested:general');
     // 'any' may spill to general, exactly as it does for a free-choice create.
     const spill = await create({ template: t, pool: FAST });
@@ -260,5 +280,61 @@ describe('enrolling and moving hosts between pools', () => {
     const [h] = await pg!`SELECT pool, state FROM hosts WHERE id = ${hostId}`;
     expect(h.pool).toBe(FAST);
     expect(h.state).toBe('verifying');
+  });
+});
+
+describe("an org's default pool (limits.org_overrides[org].defaultPool)", () => {
+  const withOverrides = async (entries: Record<string, unknown>, fn: () => Promise<void>) => {
+    const base = (cfgJson<unknown>(K.ORG_OVERRIDES) ?? {}) as Record<string, unknown>;
+    await setConfig(K.ORG_OVERRIDES, { ...base, ...entries }, 'test');
+    try { await fn(); } finally { await setConfig(K.ORG_OVERRIDES, base, 'test'); }
+  };
+
+  dbTest('a create that names no pool goes to the granted default pool and says so; naming general keeps general', async () => {
+    await withOverrides({ [ORG]: { pools: [FAST], defaultPool: FAST, spawnBurst: 100, spawnRatePerS: 50, inflight: 100 } }, async () => {
+      const res = await create({});
+      expect(res.status, await res.clone().text()).toBe(201);
+      const j = await res.json() as any;
+      expect(j.pool).toBe(FAST);
+      expect(j.pool_fallback).toBe('any');
+      expect(j.placed_pool).toBe(FAST);   // a host in the pool (earlier tests may have enrolled more than FAST_HOST)
+      const general = await create({ pool: 'general' });
+      expect(general.status, await general.clone().text()).toBe(201);
+      const g = await general.json() as any;
+      expect(g.pool).toBeNull();
+      expect(g.placed_pool).toBe('general');
+    });
+  });
+
+  dbTest('a full default pool never refuses: the create spills to the general fleet', async () => {
+    await withOverrides({ [ORG]: { pools: [FAST], defaultPool: FAST, spawnBurst: 100, spawnRatePerS: 50, inflight: 100 } }, async () => {
+      // Every host in the pool too small for a 512 MB box (earlier tests may have enrolled more than FAST_HOST).
+      const inPool = await pg!`SELECT id, ram_total_mb FROM hosts WHERE pool = ${FAST}` as unknown as Array<{ id: string; ram_total_mb: number }>;
+      await pg!`UPDATE hosts SET ram_total_mb = 256 WHERE pool = ${FAST}`;
+      try {
+        const res = await create({});
+        expect(res.status, await res.clone().text()).toBe(201);
+        const j = await res.json() as any;
+        expect(j.pool).toBe(FAST);
+        expect(j.placed_pool).toBe('general');
+      } finally {
+        for (const h of inPool) await pg!`UPDATE hosts SET ram_total_mb = ${h.ram_total_mb} WHERE id = ${h.id}`;
+      }
+    });
+  });
+
+  dbTest('a default pool the org is not granted places nothing there', async () => {
+    await withOverrides({ [OTHER]: { defaultPool: FAST, spawnBurst: 100, spawnRatePerS: 50, inflight: 100 } }, async () => {
+      actingOrg = OTHER;
+      try {
+        for (let i = 0; i < 3; i++) {
+          const res = await create({});
+          expect(res.status, await res.clone().text()).toBe(201);
+          const j = await res.json() as any;
+          expect(j.placed_pool).toBe('general');
+          expect(j.pool).toBeNull();
+        }
+      } finally { actingOrg = ORG; }
+    });
   });
 });

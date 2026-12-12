@@ -1,0 +1,93 @@
+// A session's image: the agent's own sandbox image with the worker added. A
+// session's differences are its agent version (fetched at boot) and its state
+// volume; its image depends only on the agent's `sandbox.image` and `setup`.
+// The spec is content-addressed (inline image specs dedupe to one template per
+// hash, docs/declarative-builder), so each distinct image is built once per
+// worker release and every later session boots the cached template.
+
+import { WORKER_BUNDLE_DIGEST, WORKER_JS_B64, WORKER_PACKAGE_JSON_B64 } from './workerImage.generated';
+
+export const WORKER_PORT = 7700;
+export const WORKER_STATE_DIR = '/state';
+export const WORKER_DIR = '/opt/pi-worker';
+/** The unprivileged user the agent's tools run as. */
+export const AGENT_USER = 'agent';
+const AGENT_UID = 1100;
+// Pinned: the template build refuses floating tags.
+export const BUN_VERSION = '1.3.14';
+/** The default image: Debian with Bun, plus what a coding agent reaches for. */
+export const DEFAULT_AGENT_BASE_IMAGE = `oven/bun:${BUN_VERSION}`;
+const DEFAULT_PACKAGES = [
+  'git', 'curl', 'ca-certificates', 'openssh-client', 'ripgrep', 'fd-find', 'jq', 'unzip', 'zip', 'procps', 'less', 'file',
+  'build-essential', 'python3', 'python3-pip', 'python3-venv', 'nodejs', 'npm',
+];
+
+/**
+ * Bumped when the spec changes in a field its content hash leaves out (sizes,
+ * which become the template's minimums), so no session boots a template cached
+ * from the old spec.
+ */
+const IMAGE_LAYOUT = '2';
+
+/** A session's sandbox size when the agent names none: big enough to build and test a real project. */
+export const DEFAULT_SIZE = { cpu: 2, ram_mb: 4096, disk_gb: 10 };
+
+const HEALTH = `bun -e "fetch('http://127.0.0.1:${WORKER_PORT}/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"`;
+
+// An image that has no Bun gets it from the official installer. apt or apk
+// brings what the installer needs; an image with neither must already have
+// Bun on its PATH.
+const ENSURE_BUN = [
+  'set -e',
+  'if ! command -v bun >/dev/null 2>&1; then',
+  '  if command -v apt-get >/dev/null 2>&1; then apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl unzip ca-certificates bash && rm -rf /var/lib/apt/lists/*;',
+  '  elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl unzip ca-certificates bash libstdc++ libgcc;',
+  '  fi',
+  `  curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local bash -s "bun-v${BUN_VERSION}"`,
+  'fi',
+  'bun --version',
+].join('\n');
+
+// The user the tools run as, and its working directory. setpriv (util-linux)
+// drops to it; useradd on Debian-like images, adduser on Alpine.
+function agentUser(cwd: string) {
+  return [
+    'set -e',
+    `if ! id -u ${AGENT_USER} >/dev/null 2>&1; then`,
+    `  if command -v useradd >/dev/null 2>&1; then useradd -m -u ${AGENT_UID} -s /bin/bash ${AGENT_USER} 2>/dev/null || useradd -m -s /bin/sh ${AGENT_USER};`,
+    `  else adduser -D -u ${AGENT_UID} -s /bin/sh ${AGENT_USER}; fi`,
+    'fi',
+    'command -v setpriv >/dev/null 2>&1 || { command -v apk >/dev/null 2>&1 && apk add --no-cache setpriv; } || { echo "the image needs setpriv (util-linux)" >&2; exit 1; }',
+    `mkdir -p '${cwd}' && chown ${AGENT_USER}: '${cwd}'`,
+  ].join('\n');
+}
+
+export interface SessionImage {
+  /** An OCI image; absent for the default agent image. */
+  image?: string;
+  setup: string[];
+  cwd: string;
+}
+
+export function sessionImageSpec(s: SessionImage) {
+  const base = s.image
+    ? [{ op: 'run', cmd: ENSURE_BUN }]
+    : [{ op: 'run', cmd: `apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${DEFAULT_PACKAGES.join(' ')} && ln -sf /usr/bin/fdfind /usr/local/bin/fd && rm -rf /var/lib/apt/lists/*` }];
+  return {
+    base_image: s.image ?? DEFAULT_AGENT_BASE_IMAGE,
+    steps: [
+      ...base,
+      ...s.setup.map((cmd) => ({ op: 'run', cmd })),
+      { op: 'run', cmd: agentUser(s.cwd) },
+      { op: 'env', key: 'PI_WORKER_IMAGE_LAYOUT', value: IMAGE_LAYOUT },
+      { op: 'env', key: 'PI_WORKER_BUNDLE', value: WORKER_BUNDLE_DIGEST },
+      { op: 'copy', content_b64: WORKER_PACKAGE_JSON_B64, dst: `${WORKER_DIR}/package.json` },
+      { op: 'run', cmd: `cd ${WORKER_DIR} && bun install --production` },
+      { op: 'copy', content_b64: WORKER_JS_B64, dst: `${WORKER_DIR}/worker.js` },
+    ],
+    entrypoint: `cd ${WORKER_DIR} && PI_WORKER_STATE_DIR=${WORKER_STATE_DIR} PI_WORKER_PORT=${WORKER_PORT} PI_WORKER_RUN_AS=${AGENT_USER} exec bun worker.js`,
+    ready_cmd: HEALTH,
+    // No default_cpu / default_ram_mb: a template's defaults are also its
+    // minimums, and each session passes its own size (sessionSize).
+  };
+}

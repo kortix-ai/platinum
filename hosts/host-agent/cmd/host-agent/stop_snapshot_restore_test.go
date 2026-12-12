@@ -534,21 +534,6 @@ func TestStartRefetchesIncompleteLocalMemorySnapshot(t *testing.T) {
 	}
 }
 
-func TestCaptureMarkerFailureResumesPausedGuest(t *testing.T) {
-	snapDir := t.TempDir()
-	if err := os.Mkdir(snapshotIncarnationPath(snapDir), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var resumes atomic.Int32
-	err := persistFullStopCapture(snapDir, "capture-1", func() error {
-		resumes.Add(1)
-		return nil
-	})
-	if err == nil || resumes.Load() != 1 {
-		t.Fatalf("marker failure err=%v resume calls=%d", err, resumes.Load())
-	}
-}
-
 func TestLocalDiskOnlySnapshotUsesActualStopOutputShape(t *testing.T) {
 	refs := SnapRefs{CaptureToken: "capture-1"}
 	setupDiskOnly := func(t *testing.T) string {

@@ -33,6 +33,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/monoclock"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -50,7 +51,6 @@ var (
 	volClientV  *vold.Client
 
 	volCapable    atomic.Bool  // heartbeat volV
-	volReplicaOK  atomic.Bool  // the daemon set node replicas up (volV 8)
 	volL1Bytes    atomic.Int64 // heartbeat volL1Bytes, refreshed by the supervisor
 	volL1MaxBytes atomic.Int64 // the L1 limit: disk the cache may still take
 	volOverlay    atomic.Int64 // bytes in the overlays of read/write mounts
@@ -65,7 +65,7 @@ var (
 	// policy asks for it the age of their oldest unsaved write (ptxp-v2 P1,
 	// the work RPO).
 	volSaveWire atomic.Pointer[[]volSaveMount]
-	// volSaveAt is when volSaveWire was last refreshed (unix nanoseconds).
+	// volSaveAt is when volSaveWire was last refreshed (a monoclock stamp).
 	volSaveAt atomic.Int64
 )
 
@@ -76,6 +76,13 @@ var (
 // a mount opened since.
 const volSaveFresh = time.Minute
 
+// volSaveListFresh reports whether volSaveWire was refreshed within
+// volSaveFresh.
+func volSaveListFresh() bool { return monoclock.Since(volSaveAt.Load()) < volSaveFresh }
+
+// noteVolSaveFresh marks volSaveWire refreshed now.
+func noteVolSaveFresh() { volSaveAt.Store(monoclock.Now()) }
+
 // volSaveMount is one entry of the heartbeat's volSave.
 type volSaveMount struct {
 	MountID      string `json:"mountId"`
@@ -85,6 +92,10 @@ type volSaveMount struct {
 	LastCommitAt string `json:"lastCommitAt,omitempty"`
 	Backpressure bool   `json:"backpressure,omitempty"`
 	Error        string `json:"error,omitempty"`
+	// SaveSeq (vold MountStats.SaveSeq) orders this sample against the
+	// figure a commit sent with its submit: the control plane keeps the
+	// newer of the two.
+	SaveSeq int64 `json:"saveSeq,omitempty"`
 }
 
 // volSaveList is the heartbeat's volSave: every writable mount the daemon
@@ -100,7 +111,7 @@ func volSaveList(mounts []vold.MountInfo) []volSaveMount {
 		if m.ReadOnly || m.VolumeDeleted {
 			continue // a deleted volume has nothing left to save
 		}
-		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes}
+		e := volSaveMount{MountID: m.MountID, Generation: m.Generation, DirtyBytes: m.DirtyBytes, SaveSeq: m.SaveSeq}
 		if !m.LastCommitAt.IsZero() {
 			e.LastCommitAt = m.LastCommitAt.UTC().Format(time.RFC3339Nano)
 		}
@@ -139,6 +150,27 @@ type volUnflushedMount struct {
 	PendingJobs int    `json:"pendingJobs"`
 	Closed      bool   `json:"closed"`
 	Error       string `json:"error,omitempty"`
+	// Fenced: the mount's I/O fails, its state lock held for minutes (vold
+	// Mount.Wedge); Error says why. Listed whatever it holds, so the
+	// control plane never reads its sandbox as healthy with a dead disk.
+	Fenced bool `json:"fenced,omitempty"`
+}
+
+// volReportUnflushed: m goes in the heartbeat's volUnflushed list.
+func volReportUnflushed(m vold.MountInfo) bool {
+	if m.VolumeDeleted {
+		return false // nothing left to save: its volume was deleted
+	}
+	// A fenced mount, or a root disk stuck as long as one is fenced after
+	// (it never is: volFenceStuckMounts), is reported whatever it holds.
+	if m.Wedged || (volIsRootMount(m) && m.Stale && time.Duration(m.StaleMs)*time.Millisecond >= volMountLockedMax) {
+		return true
+	}
+	if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
+		return false
+	}
+	// A live mount with fresh writes is left out: its commit is on its way.
+	return m.Unflushed || m.Closed || len(m.PendingJobIDs) > 0
 }
 
 // voldEnvKey carries the spawning agent's env fingerprint into the daemon,
@@ -185,22 +217,6 @@ func volMetaDiskBytes() int64 {
 		}
 	}
 	return 16 << 30
-}
-
-// volReplicaDir holds each node replica's pseudo-jail (device node and state).
-func volReplicaDir() string { return filepath.Join(dataRoot, "vol-replicas") }
-
-// volReplicaMntRoot is where node replicas' filesystems are mounted on the
-// host: outside the data root, so nothing that walks the data root (disk
-// accounting, sweeps, jail binds) ever descends into a volume.
-func volReplicaMntRoot() string {
-	if v := os.Getenv("PT_VOL_REPLICA_MNT_ROOT"); v != "" {
-		return v
-	}
-	if dataRoot == "/var/platinum/data" {
-		return "/var/platinum/vol-replicas"
-	}
-	return dataRoot + "-vol-replicas"
 }
 
 // volRunDir holds the daemon's socket and lock. It is on tmpfs, not the data
@@ -358,7 +374,11 @@ func runVoldChild() {
 		DataDir: volDataDir(),
 		// Backpressure's usable floor is a quarter of the guest disk's rate
 		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
-		GuestDiskBps:     int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		GuestDiskBps: int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		// A sandbox whose org has its own disk limits (vm_disklimits.go): this
+		// is the vold child, so it reads them from the agent's store
+		// (<data>/disk-limits/<id>.json, outside every jail).
+		GuestDiskBpsFor:  voldGuestDiskBps,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,
 		L1MaxFn:          l1Derive,
@@ -375,6 +395,12 @@ func runVoldChild() {
 			}
 			captureErr(err, where, tags)
 		},
+		// The RPO's at-risk and backpressure states: the brake working on
+		// a guest that writes faster than its saves drain. A journal line
+		// (and the control plane's aec_vol_rpo_* metrics), not a report.
+		Warn: func(err error, tags map[string]string) {
+			logWarn(err, tags["where"], tags)
+		},
 		Lane: volimg.WithLane,
 		// Format 2 volumes read recipes first (volimg/chunkstore.go).
 		Format: volimg.WithFormat,
@@ -384,7 +410,7 @@ func runVoldChild() {
 		Progress: volimg.WithProgress,
 		// A commit's index and chunk write share the index walks' pool.
 		Hold: func(ctx context.Context, r vold.HoldReq) (context.Context, func() int64, error) {
-			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks, r.Whole)
+			return volimg.WithCommitHold(ctx, r.Since, r.Need, r.Blocks)
 		},
 		JournalMemory: func(ctx context.Context, n int64) error {
 			if n < 0 {
@@ -433,12 +459,12 @@ func runVoldChild() {
 				batchMem = 512 << 20
 			}
 			volimg.SetBatchMemory(batchMem)
+			// A full index spills its ino rows to the data disk (fullstream.go).
+			volimg.SetSpillDir(filepath.Join(volDataDir(), "index-spill"))
 			cfg.Store, cfg.Objects, cfg.Index = st, volObjects{st}, volIndexer{st}
 			// Format 2 commits (Policy.Format): recipes of chunks, deduplicated
 			// through the control plane's chunk catalog.
 			cfg.Chunks = volChunker{st: st, cat: func(volumeID string) volimg.ChunkCatalog { return volCatalog{volumeID: volumeID} }}
-			// Format 3: locators and pack reads (packed blocks).
-			cfg.Packs = volPacks{st}
 		}
 	}
 	cfg.Journal = volJournal{}
@@ -453,7 +479,7 @@ func runVoldChild() {
 			regionalCacheHTTPConfig = hc
 		}
 	}
-	cfg.DeviceLost = voldFailVM
+	cfg.RootLost = voldFailRootVM
 	// A ublk device no mount serves is stopped and deleted (on), only
 	// reported (report), or left alone (off).
 	cfg.UblkReap = vold.ParseReapMode(os.Getenv("PT_VOLD_UBLK_REAP"))
@@ -524,13 +550,6 @@ func runVoldChild() {
 		log.Printf("[vold] recover: %v", err)
 	}
 	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
-	// Node replicas, after Recover brought their devices back: the replicas
-	// an earlier daemon mounted are still mounted, and are re-adopted.
-	if os.Getenv("PT_VOL_REPLICAS") != "0" {
-		if err := d.EnableReplicas(vold.ReplicaConfig{Dir: volReplicaDir(), MntRoot: volReplicaMntRoot()}); err != nil {
-			log.Printf("[vold] node replicas disabled: %v", err)
-		}
-	}
 	// Every device of this daemon is registered now: one that is not is
 	// an orphan (an earlier daemon's that would not delete), and its opener
 	// may be stuck on I/O it holds.
@@ -539,22 +558,23 @@ func runVoldChild() {
 	select {}
 }
 
-// voldFailVM kills the hypervisor of a sandbox whose volume device did not
-// come back after a daemon restart (vold.Config.DeviceLost). The guest's disk
-// would never answer again: the VM fails, and the host-agent reports its death
-// as for any hypervisor that dies, instead of the sandbox reading as running
-// on a disk that hangs.
-func voldFailVM(sandboxID string) {
+// voldFailRootVM kills the hypervisor of a sandbox whose root disk is a
+// volume whose device did not come back after a daemon restart
+// (vold.Config.RootLost). With "/" failing its I/O the guest is gone in all but
+// name: the VM fails, and the host-agent reports its death as for any
+// hypervisor that dies, so its next start recovers it. A volume that is not
+// the root disk only fails its own I/O; its sandbox runs on.
+func voldFailRootVM(sandboxID string) {
 	procs, ok := scanCHProcs()
 	if !ok {
-		log.Printf("[vold] %s: its volume device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
+		log.Printf("[vold] %s: its root disk's device is gone, but the hypervisors could not be listed; not failing the VM", sandboxID)
 		return
 	}
 	pid := procs[filepath.Join(jailDirFor(sandboxID), "api.sock")]
 	if pid <= 0 {
 		return
 	}
-	log.Printf("[vold] %s: its volume device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
+	log.Printf("[vold] %s: its root disk's device is gone; failing the VM (hypervisor pid %d)", sandboxID, pid)
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 		log.Printf("[vold] %s: kill hypervisor pid %d: %v", sandboxID, pid, err)
 	}
@@ -600,6 +620,9 @@ func startVolSupervisor(ctx context.Context) {
 		defer t.Stop()
 		fails, tick, checks := 0, 0, 0
 		var keptPush, faultHandoff time.Time
+		// rootBypassed: the faulted root mounts a handoff skipped the
+		// throttle for (volFaultedRoot), once each.
+		rootBypassed := map[string]bool{}
 		// restart replaces a daemon judged wedged.
 		restart := func(why string) {
 			log.Printf("[host-agent] volumes: %s; restarting the daemon", why)
@@ -677,14 +700,31 @@ func startVolSupervisor(ctx context.Context) {
 			}
 			fails = 0
 			volLive.answered()
-			if why, stuck := volStuckMount(st.Mounts); stuck {
-				restart(why)
-				continue
+			// A mount stuck on its state lock is fenced alone: its I/O fails
+			// and every other mount is served on. Only one the daemon cannot
+			// fence (a build that predates the call), or one still stuck long
+			// after its fence, hands it off, as a faulted mount does, and as
+			// rarely.
+			why, replace := volFenceStuckMounts(ctx, st.Mounts, c.Wedge)
+			if !replace {
+				why, replace = volFaultedMount(st.Mounts)
 			}
-			if why, faulted := volFaultedMount(st.Mounts); faulted && time.Since(faultHandoff) >= volFaultHandoffEvery {
-				// Its overlay files were unmapped under it: only a new daemon,
-				// mapping them afresh, can serve it again. Handed off, not
-				// killed: every other device stalls for one recovery.
+			// A faulted root disk holds its guest's I/O until the handoff:
+			// it skips the throttle once, so a handoff just made for
+			// another mount does not leave its guest hung for minutes.
+			rootKey, rootWhy, rootFaulted := volFaultedRoot(st.Mounts)
+			bypass := rootFaulted && !rootBypassed[rootKey]
+			if bypass {
+				why, replace = rootWhy, true
+			}
+			if replace && (bypass || time.Since(faultHandoff) >= volFaultHandoffEvery) {
+				if bypass {
+					rootBypassed[rootKey] = true
+				}
+				// A faulted mount's overlay files were unmapped under it: only
+				// a new daemon, mapping them afresh, can serve it again.
+				// Handed off, not killed: every other device stalls for one
+				// recovery.
 				faultHandoff = time.Now()
 				log.Printf("[host-agent] volumes: %s; handing the daemon off so the next one reopens it", why)
 				// Quick: every volume call of the host waits on it, so only
@@ -708,18 +748,15 @@ func startVolSupervisor(ctx context.Context) {
 				if m.VolumeDeleted {
 					continue // nothing left to save: its volume was deleted
 				}
-				if m.ReadOnly || (m.Clean && len(m.PendingJobIDs) == 0) {
+				if !volReportUnflushed(m) {
 					continue
 				}
-				if !m.Unflushed && !m.Closed && len(m.PendingJobIDs) == 0 {
-					continue // a live mount with fresh writes: its commit is on its way
-				}
 				unflushed = append(unflushed, volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: m.SandboxID,
-					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError})
+					DirtyBytes: m.DirtyBytes, PendingJobs: len(m.PendingJobIDs), Closed: m.Closed, Error: m.LastError, Fenced: m.Wedged})
 			}
 			volUnflushedWire.Store(&unflushed)
 			volSaveWire.Store(&save)
-			volSaveAt.Store(time.Now().UnixNano())
+			noteVolSaveFresh()
 			if tick++; tick%30 == 0 {
 				_ = volPushConfig(ctx) // the host credential can be re-minted
 				// A grant push that failed (the daemon was busy) is repaired
@@ -765,16 +802,7 @@ func volSetClient(c *vold.Client) {
 	if c != nil {
 		volWaitsReset()
 	}
-	volReplicaOK.Store(c != nil && volProbeReplicas(c))
 	volCapable.Store(c != nil && volCapabilityOK())
-}
-
-// volProbeReplicas reports whether the daemon serves node replicas.
-func volProbeReplicas(c *vold.Client) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_, err := c.Replicas(ctx)
-	return err == nil
 }
 
 // volEnsureDaemon adopts a running daemon of this build, replaces one of
@@ -1245,16 +1273,30 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	// Not a volume field, but it rides with volV on purpose: the control plane
+	// drops templatePageCacheV from a beat that carries volV without it
+	// (api/hosts.ts), so every beat that sends volV must send it too.
+	body["templatePageCacheV"] = templatePageCacheV
+	// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Here, not in the main loop
+	// only: every beat that carries volV must carry it, or the control plane reads a short beat
+	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.
+	// The giga check reads it to tell an old host from a fork stop that degraded.
+	body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
+	// sandbox.delete keeps durable snapshots (snapshot_durable.go). The same rule: on every beat
+	// that carries volV, so the CP marks a snapshot durable only on a host that will keep it.
+	body["durableSnapshotsV"] = durableSnapshotsWireVersion
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
 		body["volConvertV"] = volConvertV
+		body["volRedactV"] = volRedactV
 		body["volRecipeSpansV"] = vold.VolRecipeSpansV
 	} else {
 		body["volRecipeSpansV"] = 0
 		body["volPrewarmV"] = 0
 		body["volChunkV"] = 0
 		body["volConvertV"] = 0
+		body["volRedactV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp
@@ -1278,8 +1320,9 @@ func volBeatFields(body map[string]any) {
 		// not find in it has nothing unsaved here. Only while it is fresh:
 		// one left over from before the daemon stopped answering is a
 		// figure, not the list of what the daemon holds.
-		body["volSaveAll"] = time.Since(time.Unix(0, volSaveAt.Load())) < volSaveFresh
+		body["volSaveAll"] = volSaveListFresh()
 	}
+	sharedfsBeatFields(body)
 }
 
 // volDiskReserveBytes is data-disk space the volume daemon holds or may take
@@ -1340,10 +1383,7 @@ func volAdvertisedV() int {
 	if !volCapable.Load() {
 		return 0
 	}
-	if volReplicaOK.Load() {
-		return vold.VolCapability
-	}
-	return vold.VolCapabilityNoReplica
+	return vold.VolCapability
 }
 
 // volConfigFingerprint is sha256(endpoint|region|bucket|P/vol/), or "" when S3

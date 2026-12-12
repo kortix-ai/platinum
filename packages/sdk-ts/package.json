@@ -1,8 +1,9 @@
 {
   "name": "@platinum-dev/sdk",
   "publishConfig": { "access": "public" },
-  "version": "0.9.0",
+  "version": "0.13.3",
   "description": "Platinum TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
+  "homepage": "https://www.platinum.dev/docs/sdk/typescript",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",

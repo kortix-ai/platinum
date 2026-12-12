@@ -100,8 +100,9 @@ func lockSnapLifecycleLogged(sandboxID, what string) func() {
 	start := time.Now()
 	log.Printf("[host-agent] sandbox %s: %s waits for the snapshot lifecycle fence (another stop, upload or restore of this sandbox holds it)", sandboxID, what)
 	acquired := make(chan struct{})
+	every := snapLifecycleWaitLogEvery // read here: a test restores it when it ends
 	go func() {
-		t := time.NewTicker(snapLifecycleWaitLogEvery)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			select {
@@ -267,16 +268,6 @@ func writeLocalStopCapture(snapDir, captureToken string) error {
 	return writeJSONDurable(snapshotIncarnationPath(snapDir), stopSnapIncarnation{
 		Version: stopSnapRestoreVersion, CaptureToken: captureToken,
 	})
-}
-
-func persistFullStopCapture(snapDir, captureToken string, resume func() error) error {
-	if err := writeLocalStopCapture(snapDir, captureToken); err != nil {
-		if resumeErr := resume(); resumeErr != nil {
-			return fmt.Errorf("write stop capture identity: %w (resume failed: %v)", err, resumeErr)
-		}
-		return fmt.Errorf("write stop capture identity: %w", err)
-	}
-	return nil
 }
 
 func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {

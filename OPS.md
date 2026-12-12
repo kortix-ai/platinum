@@ -234,13 +234,47 @@ and no minted credential.
 | `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
 | `PT_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
-| `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
+| `EDGE_HINT_SECRET` | derived | signs CP→edge route hints. Unset, both ends derive the key from `EDGE_HMAC_SECRET` (`apps/edge/src/routeHint.ts` `resolveRouteHintSecret`), so hints are on wherever the preview secret is real. Do not set it on a running CP to turn hints on: it also roots every app's git webhook secret (`bootSecrets.ts` `resolveAppsRootSecret`). `PT_EDGE_ROUTE_HINTS=off` on the CP stops signing. |
+| `EDGE_DB_LOOKUP_TIMEOUT_MS` / `EDGE_DB_BREAKER_MS` | 1500 / 5000 | host edge: the longest a database route lookup may take, then how long every lookup answers `503 route-lookup-unavailable` at once while a fresh pool replaces the old one (`apps/edge/src/routeLookup.ts`, #3249) |
+| `EDGE_GUEST_RECHECK_MS` | 1000 | host edge: a guest that has not sent a response head after this long (then 3, 7 and 15 s), or refused, makes the edge ask the CP (`GET /v1/sandboxes/:id`, one read per sandbox at a time) whether the sandbox still runs at that address. Stopped, stopping, deleted or moved: the request is judged again (`404 auto-resume-disabled`, or the wake) instead of waiting out the 36 s idle timeout. Still running: it keeps waiting. `0` = off (`apps/edge/src/staleRoute.ts`). |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
 ### host edge (`/etc/platinum/edge-proxy.env`)
 
 `render-edge-env.sh` keeps keys it does not own, so a value set here survives
 every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
+
+**Edge watchdog (`platinum-edge-watchdog.timer`).** Every 20 s the host asks
+its own edge, on loopback, to route a sandbox that can never exist
+(`Host: 8000-00000000000000000000000000.…`). That request goes through the
+whole route path: peer gate, Host parse, hint, lookup. Any HTTP answer is
+healthy (`404 no-such-sandbox`, or `503 route-lookup-unavailable` while the
+database is down). No answer within 3 s counts as a failed sample.
+- 3 consecutive failed samples: `infra/scripts/edge-watchdog.sh` restarts
+  `platinum-edge-proxy`. It logs `[edge-watchdog] … restarting`, with the count
+  of established database connections on the host, and alerts through
+  `onfailure-alert.sh` (Better Stack / `PT_ONFAILURE_URL`) as
+  `platinum-edge-watchdog`.
+- It skips an edge unit that is not active (stopped on purpose, or a roll is
+  restarting it) and one that started less than 60 s ago.
+- It restarts at most 3 times in 30 min. Past that it only alerts, every
+  10 min: a fault a restart does not clear needs a person, and a restart loop
+  would hide it.
+
+No control plane and no database are involved, so it still works when both
+are the problem. Every roll, `host-install.sh` and the one-command installer
+install the units and arm the timer.
+
+Why it exists: on 2026-11-11 (#3249) the edge on two eu-west hosts hung every
+routed request for 15 min while its unit stayed active and `GET /` still
+answered. Nothing restarted it until a person did.
+
+Read it with `journalctl -u platinum-edge-watchdog`. A healthy run writes
+nothing (`LogLevelMax=notice`). To pause it during hands-on edge work, run
+`systemctl stop platinum-edge-watchdog.timer`; the next roll re-arms it.
+`host-diagnostics.yml` collects the edge's journal and the watchdog's: the unit
+state, forwarded requests per minute (a hang shows as a gap) and every
+non-request line, redacted.
 
 | Env | Default | What |
 |---|---|---|
@@ -252,6 +286,8 @@ every roll. Restart the edge after a change (`infra/restart-edge-proxy.sh`).
 | `EDGE_TRUSTED_PEERS` | empty | The lane's CP addresses, as the host sees them (commas or spaces; addresses or CIDRs). Loopback is always trusted. Dev `151.115.144.133`, EU prod `51.158.243.127`, US prod `23.227.187.215` (2026-10-23: `ss` on every Dev/EU/US host and 15 min of request capture on every EU/US prod host saw no other legitimate peer, only scanners). A new or moved CP must be added here before it serves previews. |
 | `EDGE_HOST_ID` | written by `render-edge-env.sh` | This host's id. A route the edge reads from its own database for a sandbox placed on another host is refused (404 `sandbox-not-on-this-host`): guest addresses repeat across hosts (`apps/edge/src/hostBinding.ts`). Without it the edge logs `host check OFF` at start and routes as before. |
 | `EDGE_HOST_CHECK` | unset (enforce) | Break-glass for the above: `audit` logs and serves, `off` skips it. |
+| `EDGE_CP_TLS_PORT` | unset (off) | The CP's preview leg over TLS (`apps/edge/src/cpTls.ts`, `apps/api/src/edgeTls.ts`). The edge serves its `:80` handlers on this port too (suggested `18443`), with a P-256 key it makes in `/var/lib/platinum-edge/cp-tls` (never leaves the host) and a self-signed certificate for `cp.edge.pt.invalid`, which it publishes to its CP once bound (`POST /internal/hosts/self/edge-tls`, the per-host key). The CP pins exactly that certificate for this host. A roll runs `infra/scripts/ensure-edge-cp-tls-firewall.sh`, which sends the port to the `vsock_rpc` chain (the CP's addresses only) before the edge restarts. The CP uses it only with `flags.edge_tls` = `prefer` or `require` (default `off`). |
+| `EDGE_CP_TLS_DIR` | `/var/lib/platinum-edge/cp-tls` | Where that key and certificate live. |
 
 **Turning on `EDGE_PEER_GATE`, per lane.** Nothing on the CP changes, so
 there is no deploy order, but a wrong address refuses the CP and takes every
@@ -308,11 +344,13 @@ unit env and restarting the CP. No DB migration, no schema.
 | `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
 | `PT_INTERNAL_BURST` | 600 | internal tier burst |
 | `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
-| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
-| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*` — every write EXCEPT process I/O (below); `0` disables. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
+| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` from any hop. Unset, it is trusted only when the hop our proxy saw is in Cloudflare's published ranges; otherwise the header is client-controlled. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*` — every write EXCEPT process I/O (below) and expose/unexpose (`POST /v1/sandboxes/:id/expose`, `DELETE …/expose/:port`), which draw from their own per-org bucket at this same rate and burst (429 body `bucket: "org_expose"`) so a burst of exposes cannot starve stops; `0` disables both. Admins exempt. Read per call; a value that will not parse keeps the default rather than disabling the limiter. |
 | `PT_ORG_MUT_BURST` | 60 | per-org write burst |
 | `PT_ORG_PROC_IO_RATE` | 1000 | per-org process I/O req/s: `POST /v1/sandboxes/:id/processes/:handle/{stdin,resize,signal}`. Its own budget so keystrokes do not compete with creates for the 20 write tokens (99.3% of a week's prod refusals were stdin, 2026-10-17; org peak 79/s, so 200 was 2.5x headroom; raised to 1000 on 2026-10-18 after one org reached 213/s and the per-call audit row that made stdin expensive was folded per process). `0` disables. Admins exempt. 429 body `bucket: "org_proc_io"`. Gauges `platinum_org_proc_io_rate_per_s` / `_burst`. |
 | `PT_ORG_PROC_IO_BURST` | 2000 | per-org process I/O burst |
+| `PT_ORG_S3_WRITE_RATE` | 200 | per-org S3 object writes/s on the volume S3 API: each PutObject, CopyObject, DeleteObject and multipart call (a part's own bytes are free; UploadPartCopy is charged), and each 10 keys of a DeleteObjects or a lifecycle sweep. Its own budget, so an app storing small objects neither spends the `PT_ORG_MUT_RATE` tokens a sandbox create needs nor is held to 20 objects/s. Per org: `limits.org_overrides["<org>"].s3MutRatePerS` / `.s3MutBurst` (org admin patch fields; same maxima as `mutRatePerS` / `mutBurst`, 1000 and 10000; never from a tier). `0` disables. Refusal is S3 `503 SlowDown` with `Retry-After`. Gauges `platinum_org_s3_write_rate_per_s` / `_burst` (platform values); `/metrics` reason `org_s3_write`. |
+| `PT_ORG_S3_WRITE_BURST` | 400 | per-org S3 object write burst |
 | `PT_SBX_RPC_RATE` | 50 | per-sandbox guest-RPC req/s, shared by `/exec`, `/run-code`, `/logs` and every `/processes` route (one vsock channel; one bucket so alternating verbs cannot double the budget). `0` disables. Admins exempt. 429 body `bucket: "sandbox_rpc"`. The busiest prod sandbox peaked at 54 stdin writes in one second over a week, inside the burst. |
 | `PT_SBX_RPC_BURST` | 100 | per-sandbox guest-RPC burst |
 | `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
@@ -350,9 +388,10 @@ compat service hosts (tenant application traffic), `/health`, `/status`,
 does not make it a free way to drain the connection pool.
 
 **What this is and is not.** The per-IP buckets are a courtesy limiter against
-accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
-is loopback and the forwarded chain is client-suppliable, so a determined
-attacker can rotate the bucket key at will. The load-bearing defences are the
+accidents and unsophisticated floods: the key is the client IP (a forwarded
+header is trusted only from our own proxy layers and Cloudflare, never the
+leftmost `X-Forwarded-For` entry), but an attacker who owns many addresses
+still rotates it. The load-bearing defences are the
 reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
 concurrency lanes, which shed as `503` + `Retry-After` instead of queueing on
 the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard
@@ -415,7 +454,7 @@ which lanes are braked.
 
 ## 5. Daily-ops cheat sheet
 
-**Host pools.** Every host is in a pool (`hosts.pool`, default `general`). Any pool other than `general` is DEDICATED: only `POST /v1/sandboxes` bodies that name it (`"pool":"fast"`) are placed there, and a create without a pool never lands on it. A pooled create tries its pool first, then (default `pool_fallback: "any"`) the general fleet; `"none"` makes it a `503 no capacity` with `excluded_hosts` reasons `pool_dedicated:<pool>` / `pool_not_requested:general`. Region, family, health and capacity gates still apply inside the pool. Re-placements of an existing sandbox (start/resume relocation, unarchive, failover, phantom restore, boot retry) reuse the sandbox's stored `pool`/`pool_fallback`; pinned paths (`/start` on its own host, `/resize`, clone/fork) ignore pools, so moving a host between pools never strands a resident box. Drain, rebalance and operator migrate stay within a pool (`migrationCompatReason` refuses cross-pool; rebalance levels the general fleet only). `sandboxes.placed_pool` is stamped by a trigger from the host the box lands on. Enrol into a pool with `"pool":"fast"` on `POST /v1/admin/hosts/bootstrap-tokens` (the token, not the host, decides — applied at first register); move an existing host with `PATCH /v1/admin/hosts/:id/pool {"pool":"fast"}` or Cluster → host → POOL. A dedicated pool needs a per-org grant: `limits.org_overrides["<org>"].pools = ["fast"]` (org admin patch field `pools`); super-admin callers bypass it.
+**Host pools.** Every host is in a pool (`hosts.pool`, default `general`). Any pool other than `general` is DEDICATED: only `POST /v1/sandboxes` bodies that name it (`"pool":"fast"`) are placed there, and a create without a pool never lands on it. A pooled create tries its pool first, then (default `pool_fallback: "any"`) the general fleet; `"none"` makes it a `503 no capacity` whose audit record (`sandbox.create.no_capacity`, shown in the admin capacity view) lists `excluded_hosts` reasons `pool_dedicated:<pool>` / `pool_not_requested:general`; the caller's body carries only `code`, `resource`, `region` and the pool fields, never per-host detail. Region, family, health and capacity gates still apply inside the pool. Re-placements of an existing sandbox (start/resume relocation, unarchive, failover, phantom restore, boot retry) reuse the sandbox's stored `pool`/`pool_fallback`; pinned paths (`/start` on its own host, `/resize`, clone/fork) ignore pools, so moving a host between pools never strands a resident box. Drain, rebalance and operator migrate stay within a pool (`migrationCompatReason` refuses cross-pool; rebalance levels the general fleet only). `sandboxes.placed_pool` is stamped by a trigger from the host the box lands on. Enrol into a pool with `"pool":"fast"` on `POST /v1/admin/hosts/bootstrap-tokens` (the token, not the host, decides — applied at first register); move an existing host with `PATCH /v1/admin/hosts/:id/pool {"pool":"fast"}` or Cluster → host → POOL. A dedicated pool needs a per-org grant: `limits.org_overrides["<org>"].pools = ["fast"]` (org admin patch field `pools`); super-admin callers bypass it.
 
 **Per-pool RAM ratio.** A dedicated pool can be packed tighter (or looser) than the shared fleet: `PUT /internal/admin/config/overcommit.ram_alloc_ratio_by_pool {"value":{"fast":2.5}}` makes every `fast` host admit new placement up to `ram_total_mb × 2.5` instead of `× overcommit.ram_alloc_ratio`. Values 0.5-4.0; `general` cannot be listed (it keeps `overcommit.ram_alloc_ratio`); pools not listed use the global; `{}` (default) is the pre-existing behaviour. Placement, the resident-start admission (`reserveCapacity`/`residentStartFits`), `excluded_hosts`, status/public/admin capacity numbers and alert-cron `fleetSlots` all read the same per-pool value. The safety net is unchanged: `overcommit.host_ram_refuse_pct` refuses placement on any host whose MEASURED memory is high, whatever its ratio. `DELETE /internal/admin/config/overcommit.ram_alloc_ratio_by_pool` reverts.
 
@@ -647,13 +686,186 @@ Watch for:
 
 ---
 
-## 6c. Residential proxy traffic (IPRoyal)
+## 6c. Residential proxy providers and traffic
 
 A residential sandbox (`network.residential_proxy`, `docs/networking.md`) exits
-through IPRoyal with this deployment's credential. That credential is an IPRoyal
-**sub-user**, one per environment (`IPROYAL_PROXY_USERNAME` /
-`IPROYAL_PROXY_PASSWORD`, dotenvx in `apps/api/.env.<env>`). A sub-user with no
-traffic left answers `407`, and every residential connection fails closed.
+through a residential proxy provider with this deployment's credential. The host
+only ever gets an `http://user:pass@host:port` CONNECT URL for one sandbox
+(`POST /internal/hosts/:id/residential-proxy`), so a provider is a control-plane
+setting; hosts do not change.
+
+| Provider | Env keys (dotenvx in `apps/api/.env.<env>`) | Endpoint | Session |
+|---|---|---|---|
+| `iproyal` | `IPROYAL_PROXY_USERNAME`, `IPROYAL_PROXY_PASSWORD` (a sub-user); `IPROYAL_API_TOKEN` for the refill below | `geo.iproyal.com:12321` | 8 characters, 7 days |
+| `brightdata` | `BRIGHTDATA_CUSTOMER_ID` (after `brd-customer-`), `BRIGHTDATA_ZONE`, `BRIGHTDATA_ZONE_PASSWORD` | `brd.superproxy.io:44445` | `-session-glob_<key>`; a new peer after 5 idle minutes |
+| `massive` | `MASSIVE_PROXY_USERNAME`, `MASSIVE_API_KEY` | `network.joinmassive.com:65534` | `-session-<key>`, flex mode, 24 hours at most |
+
+**Targeting beyond the country** (`state`, `city`, `asn`, `network: mobile`;
+`apps/api/src/residentialTargeting.ts`). IPRoyal: US state (by name) or city,
+not both; no ASN; no mobile pool. Bright Data residential zone: state, city,
+ASN (ASN not with a state or city); no mobile pool. Massive: state
+(subdivision), city, ASN up to 65536, and the mobile pool (`-type-mobile`).
+A request no listed provider serves is refused with 400
+`residential_targeting_unsupported`; a grant only ever goes to a provider that
+serves its session's targeting, so removing Massive from the list refuses the
+grants of running mobile sessions (fail closed) rather than moving them.
+
+`residential.targeting_enabled` (off by default) gates NEW targeted requests.
+One org's `limits.org_overrides[org].residentialTargeting` (true or false)
+decides for that org alone: `PATCH /internal/admin/org-overrides/<org>`
+`{"set":{"residentialTargeting":true}}`, and `{"unset":["residentialTargeting"]}`
+to hand it back to the flag. Turn the flag on only after the deploy that ships
+targeting has reached every control-plane node (an older node builds a grant
+from the country alone, so a targeted sandbox it served would leave
+untargeted), AND after the giga check `browsers.proxy_targeting` has passed on
+that deployment: it turns targeting on for its own org through the override,
+never the flag, and asserts `exit_in_target` per provider for a city, a state
+and an ASN. Not before.
+
+Rolling back past that release: turn the flag off first (and unset any org's
+`residentialTargeting`), then keep every targeted sandbox off the older
+release, STOPPED ONES INCLUDED: a browser's sandbox has `auto_resume` on, so a
+stopped one resumes on the older release with an untargeted exit at its next
+request. Take `auto_resume` away from all of them, which lists them:
+
+    UPDATE sandboxes SET auto_resume = false
+     WHERE deleted_at IS NULL
+       AND metadata->'network'->'residential' ?| array['state','city','asn','network']
+    RETURNING id, org_id, state;
+
+then stop the ones it lists as running. A resume asked for by hand on the older
+release still leaves untargeted: where that is not acceptable, delete the listed
+sandboxes through the API instead (`DELETE /v1/sandboxes/<id>`; a browser's
+through `DELETE /v1/browsers/<id>`). `residentialTargeting.int.test.ts` runs
+this statement against Postgres with a stopped targeted sandbox.
+Sandboxes created while the flag was on keep their targeting on this release
+whatever the flag says.
+
+**Exit checks.** A managed browser looks its exit up in its guest; a sandbox's
+targeted `network.residential_proxy` is looked up by the control plane, through
+the sandbox's own session, before the create or `POST /network` applies it
+(`apps/api/src/residentialExit.ts`: one ~2 KB request to ipinfo.io through the
+platform's provider account, not metered to the org; up to 8 s on a targeted
+create). An exit in another AS than asked is refused with 502
+`proxy_exit_asn_mismatch`; with `strict_target`, one placed outside the state or
+city with 502 `proxy_exit_outside_target`; otherwise a city or state is
+reported (`exit_in_target`, `residential_exit`), not enforced.
+IPRoyal's city names of more than one word: its docs give single-word examples
+only (`_city-berlin`); a multi-word name is sent with spaces and punctuation
+removed, and lands (Dev 2026-12-06, IPRoyal alone: "Los Angeles" as
+`_city-losangeles`, exit_in_target true). Its list names some cities otherwise
+than people do: New York is "New York City", and `_city-newyork` is refused
+with 503 on every session (0/10 creates), so "New York" is sent as
+`_city-newyorkcity` (`residentialTargeting.ts` IPROYAL_CITY_CODES). A city
+whose every race try the provider refuses at once is reported as such in the
+create's error. Bright Data and Massive document multi-word names.
+
+Bright Data residential is for KYC-verified companies only. Port 44445 goes
+with Bright Data's current certificate; 22225 and 33335 went with the
+certificates that expired on 2026-09-25. Sources and the username grammar of
+each provider: the comments in `apps/api/src/residentialProxy.ts`.
+
+**Where each credential goes.** A grant URL carries the provider's proxy
+credential to the host of every sandbox it serves. For IPRoyal and Bright Data
+that is a proxy-only credential (a sub-user, a zone password). For Massive it is
+`MASSIVE_API_KEY` itself: Massive's residential docs use the account API key as
+the proxy password and document no proxy-only credential (its subaccounts are a
+username suffix on the same key, for invoicing). So listing `massive` puts the
+account API key on every host that runs a Massive session. Rotate it at Massive
+after any host compromise, not only the env profile.
+
+**Which providers.** `RESIDENTIAL_PROXY_PROVIDERS=brightdata,iproyal` lists
+them in order of preference. `RESIDENTIAL_PROXY_PROVIDER=<one>` is the older
+spelling of a list of one; with neither set the list is `iproyal`. A listed
+provider without all of its keys is skipped, so a provider can be added by
+setting its keys and its name in the same deploy. Adding or reordering
+providers changes where new sessions go; a session that already has a provider
+keeps it. Removing a provider from the list moves its sessions on their next
+grant.
+
+**Which provider serves a session** (`residentialGrants.ts`, every grant, so
+within 5 minutes of a change). A session is one exit IP: a browser started from
+a saved profile shares the profile's session (org, profile, country); any other
+sandbox is its own session.
+
+1. A session that has a provider keeps it. A grant refresh never moves it, and
+   neither a provider that recovers nor the org's override pulls it back: a new
+   provider is a new exit IP. It moves only when its provider is **down** on the
+   node serving the grant (failing on probe passes at least a minute apart with
+   no success between, not one bad pass), and not within 10 minutes of its last
+   move, to the first provider in the list that is healthy and not exhausted.
+2. A session's first grant: `limits.org_overrides[orgId].residentialProvider`,
+   while it is configured and healthy (set it with
+   `PATCH /internal/admin/org-overrides/<orgId> {"set":{"residentialProvider":"brightdata"}}`;
+   a name this deployment does not configure is ignored), else the first
+   healthy provider in the list, else the first in the list.
+3. An **exhausted** provider (below) refuses instead: a session on it, or a
+   first grant whose turn lands on it, gets no grant
+   (`residential_provider_exhausted`) and the host fails its connections closed.
+   It never moves to the next provider unless
+   `residential.failover_past_cap` is on.
+
+The record: a profile's session in `region_state` under
+`residential.session.<key>` (value `{provider, movedAt, orgId}`, written with a
+compare-and-set, touched daily while in use, pruned 30 days idle by the region
+leader); a sandbox's own session in `sandboxes.metadata.residentialProvider` and
+`residentialProviderMovedAt`. Every residential sandbox row also carries
+`residentialProvider` for attribution. `region_state` is per region, so a profile
+used in two regions has a record in each; they differ only after one region
+failed over alone. A running sandbox with no record that already sent
+residential traffic (one granted before the provider list existed) is recorded
+on IPRoyal, where it already is.
+
+**Spend ceiling and refusals.** `residential.monthly_cap_gb` (default 100) is
+the GB (10^9 bytes) this deployment may move through residential providers in
+the current UTC month, **every provider together**, from the bytes the hosts
+metered (`sandbox_egress_hourly.residential_bytes`, `residentialBudget.ts`, read
+at most once a minute per node). At the cap every grant is refused and a new
+residential request answers `503`. Each control-plane database counts its own
+sandboxes, so a region with its own database has its own ceiling; with
+`billing.mode` disabled nothing is metered and the ceiling sees nothing.
+
+| Refusal code | When | Lifted by |
+|---|---|---|
+| `residential_proxy_budget_exhausted` | This month's metered residential bytes reached `residential.monthly_cap_gb` | `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}` (or `0`, no cap), or the next month |
+| `residential_provider_exhausted` | The session's provider is out of traffic: the IPRoyal sub-user is empty because its refill hit the cap or the pool is empty | Refill traffic (raise the cap, fix the auto top-up), or `PUT /internal/admin/config/residential.failover_past_cap {"value":true}` to move those sessions to the next provider, each with a new IP |
+
+The host is told only "no grant"; the code is in the control-plane log
+(`grep 'grant refused'`) and in the pages below.
+
+**Health.** While two or more providers are configured, every control-plane
+node sends one CONNECT through each provider every minute
+(`residentialHealth.ts`). Anything but `200`, twice in a row (a `407`, a
+`5xx`/`47x`, a refused dial), skips that provider for NEW sessions for 10
+minutes on that node, and each later failure restarts the 10 minutes; a failure
+that persists to the next pass makes it down, which moves sessions. A `407` from
+IPRoyal whose sub-user holds no traffic (read with `IPROYAL_API_TOKEN`) is not a
+failure: it marks IPRoyal **exhausted**, which refuses its sessions, and the
+next `200` clears it. Without the token the probe cannot tell, and the `407`
+counts as a failure. The probe needs the provider to accept the control plane's
+address; a provider zone limited to host IPs reads as unhealthy.
+
+Pages (`alertKey`), once per incident:
+
+| `alertKey` | Meaning |
+|---|---|
+| `residential.provider_unhealthy.<name>` | A healthy provider failed two probes in a row |
+| `residential.provider_exhausted.<name>` | The provider is out of traffic; its sessions are refused, not moved |
+| `residential.budget_exhausted` | The month's metered residential bytes reached `residential.monthly_cap_gb`; every grant is refused |
+
+```bash
+journalctl -u platinum-control-plane | grep residential-health
+# Which provider serves which sandboxes (attribution):
+psql "$DATABASE_URL" -c "SELECT metadata->>'residentialProvider' AS provider, count(*) FROM sandboxes WHERE state = 'running' AND metadata->'network' ? 'residential' GROUP BY 1"
+# Residential GB metered this UTC month, against residential.monthly_cap_gb:
+psql "$DATABASE_URL" -c "SELECT round(sum(residential_bytes) / 1e9, 3) AS gb FROM sandbox_egress_hourly WHERE hour >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
+```
+
+### IPRoyal traffic
+
+The IPRoyal credential is an IPRoyal **sub-user**, one per environment. A
+sub-user with no traffic left answers `407`, and every residential connection
+that uses it fails closed. The refill runs whenever `iproyal` is in the list.
 
 Traffic is bought on demand and moved where it is used:
 
@@ -666,14 +878,17 @@ Traffic is bought on demand and moved where it is used:
    nothing.
 3. **The cap.** Once the account's orders this UTC month (every environment
    together) reach `residential.monthly_cap_gb` (default 100), the leader stops
-   moving traffic. The most a month can spend is the cap plus one top-up.
+   moving traffic. The most a month can spend is the cap plus one top-up. The
+   sub-user then drains, and IPRoyal turns exhausted: its sessions are refused
+   (`residential_provider_exhausted`), not moved to another provider. The same
+   number is also the ceiling on every provider together (above).
 
 Pages (`alertKey`), once per condition until it clears:
 
 | `alertKey` | Meaning | Action |
 |---|---|---|
 | `residential.pool_empty` | The pool is empty and the sub-user is below `keep_gb` | Check the auto top-up switch and its card in the IPRoyal dashboard |
-| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month |
+| `residential.capped` | The month's orders reached `monthly_cap_gb` | Raise the cap: `PUT /internal/admin/config/residential.monthly_cap_gb {"value":200}`, or wait for the month. Until then IPRoyal sessions are refused once the sub-user is empty |
 | `residential.failing` | Three passes in a row failed (token revoked, API down) | `journalctl -u platinum-control-plane \| grep residential-refill` |
 
 ```bash
@@ -681,6 +896,58 @@ Pages (`alertKey`), once per condition until it clears:
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" https://resi-api.iproyal.com/v1/me
 curl -s -H "Authorization: Bearer $IPROYAL_API_TOKEN" "https://resi-api.iproyal.com/v1/residential-subusers?per_page=50"
 ```
+
+## 6d. Restricted CDP after a deploy
+
+A restricted browser's guest runs the CDP filter and managed policy its create wrote, and its CDP
+proxy keeps the filter it loaded for its life. When a deploy raises the filter generation
+(`apps/api/src/browsers/guest/cdp-filter.cjs` `GENERATION`), browsers created before it still run
+the older rules until each is brought up to date: the next CDP URL, live link or resume does that
+in place (`browsers/service.ts keepRestrictedCurrent`), and a stale browser is never woken by a
+connection (`browsers/restrictedGate.ts wakeRefused`). CDP URLs and live links minted before the
+deploy (up to 24 hours) would still reach the older guest. So, once such a deploy is done, in each
+region, run the sweep below.
+
+Only after `deploy-cp` is green on EVERY control-plane node of the region: a node still on the
+older code mints a CDP URL without the check and exposes the port again, undoing the sweep for that
+browser. Run it again if a node was rolled after it.
+
+```bash
+# Count first: restricted browsers not recorded at this generation, running and not.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale"
+# Then act: their CDP ports are unexposed (every earlier URL and live link stops working; nothing
+# is resumed or billed), and running ones restart their CDP proxy, so open WebSockets drop.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$PT_API_URL/internal/admin/browsers/restricted-revoke-stale?dry_run=false"
+```
+
+The answer counts `stale`, `running`, `not_running`, `revoked`, `proxies_restarted` and
+`proxies_upgrading` (an upgrade held that guest's lock, and restarts its proxy itself), and lists
+any that `failed`. Run it again until `failed` is empty. Owners get their browsers back with a new
+CDP URL or a resume, which upgrades them first. An upgrade that fails answers 503 (ask for the CDP
+URL again); three failures within an hour answer `409 browser_cdp_restrict_stale`, and the
+browser has to be recreated. An upgrade that waited too long for another one's lock, or whose exec
+never answered, is not counted.
+
+**Generation 5 (#4281, 2026-12-07).** The restricted policy stops filling saved passwords, addresses
+and cards into pages (`PasswordManagerBlocklist`), and blocks the File System Access API. Every
+restricted browser created before it moves to generation 5 once:
+
+- **Running:** at its next CDP URL, live link or resume, or at the sweep. Its Chromium restarts
+  once, so its open tabs close and its CDP connections drop. The client connects again with the new
+  URL.
+- **Paused:** it is never woken by a connection while stale. Its owner resumes it explicitly
+  (`POST /v1/browsers/{id}/resume`, which upgrades it), then asks for a CDP URL. A `cdp-url` for it
+  answers 409 `browser_not_running` until then.
+- **Active hand-offs:** roll it, and run the sweep, outside them. The restart takes the page the
+  person is on, and the hand-off's links stop working with the sweep.
+
+Then run the sweep above in each region (dry run first).
+
+**Sealed browsers with full CDP (#4282).** A browser that holds a sealed profile's state but whose
+CDP is not restricted gets no new CDP URL, live link or resume. `POST
+/internal/admin/browsers/sealed-full-cdp-revoke` (a dry run unless `?dry_run=false`) cuts off the
+URLs of the ones still live and restarts a running one's CDP proxy. Production had none on
+2026-12-07.
 
 ---
 

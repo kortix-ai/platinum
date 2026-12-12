@@ -21,13 +21,14 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { billingMode, cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, browserAccountsEnabled, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
-import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getOrgUsageFromRollup, getOrgUsageBySandbox, getOrgUsageSeries, countSandboxesCreated } from '../billing';
+import { usageReadDb } from '../usageReadDb';
 import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
@@ -42,9 +43,10 @@ import { autoTopupStatus, recoverAutoTopup, topupBoundsUsd } from '../autoTopup'
 import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
 import { audit } from '../audit';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
+import { refuseOAuth } from './_helpers';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -289,7 +291,25 @@ export async function pendingTrialUsd(orgId: string): Promise<number> {
   }
 }
 
+// Methods that only read. Every other method on this router changes money or
+// policy: cards, checkout, auto-topup, spend limits, promo redemption.
+const BILLING_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // An OAuth app's token never changes billing. A `*` grant comes from a consent
+  // screen any anonymously registered client can show (oauth.ts), and with an
+  // owner's consent canManageBilling() let it buy credits on the saved card,
+  // switch auto-topup on, lift the spend limits and remove cards. Refused by
+  // METHOD here rather than route by route, so a mutation added later is covered
+  // too; reads stay open to it exactly as before. No MCP tool calls billing.
+  .use('*', async (c, next) => {
+    if (!BILLING_READ_METHODS.has(c.req.method)) {
+      const no = refuseOAuth(c as any, 'changing billing');
+      if (no) return no;
+    }
+    await next();
+  })
 
   .get('/account', async (c) => {
     const auth = c.get('auth');
@@ -1108,8 +1128,20 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
     // An explicit enable is the customer saying "I fixed it" — clear the circuit
     // breaker and release any attempt stuck in requires_action, which would
-    // otherwise hold the org's one in-flight slot forever.
-    if (body.enabled && acct.autoTopupSuspendedAt) await recoverAutoTopup(auth.orgId);
+    // otherwise hold the org's one in-flight slot forever. The check above read
+    // the account before this; a hold that landed since is refused in SQL, and a
+    // stuck charge Stripe would not let us close keeps the breaker tripped.
+    if (body.enabled && acct.autoTopupSuspendedAt) {
+      const rec = await recoverAutoTopup(auth.orgId);
+      if (!rec.cleared && rec.reason === 'hold') {
+        return err(c, 409, 'auto_topup_on_hold',
+          'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+      }
+      if (!rec.cleared) {
+        return err(c, 502, 'upstream_error',
+          'Could not cancel the previous top-up charge with the payment processor. Try again in a minute.');
+      }
+    }
 
     const after = await getAccount(auth.orgId);
     const card = after.autoTopupPaymentMethodId
@@ -1397,13 +1429,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Anti-enumeration throttle: per-org AND per-IP, ~5/min each. A genuine user
     // redeems once; a scanner trips this fast. (In-memory per process; that is
     // fine for a throttle, it is not a hard security boundary.)
-    // clientIpFromHeaders, NOT a raw x-forwarded-for read: the raw header is
-    // fully attacker-controlled, so rotating it reset this bucket every request
-    // and the throttle may as well not have existed. The helper prefers the
-    // x-pt-peer-ip the server stamps from the real TCP peer. Behind a reverse
-    // proxy the chain is still client-supplied (see rateLimit.ts:211) — which is
-    // why the actual farming defence is the (promotion, user) unique, not this.
-    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    // clientIp, NOT a raw x-forwarded-for read: the raw header is fully
+    // attacker-controlled, so rotating it reset this bucket every request and
+    // the throttle may as well not have existed. clientIp trusts a forwarded
+    // hop only from a known proxy layer (rateLimit.ts). A caller with many real
+    // addresses still rotates it, which is why the actual farming defence is
+    // the (promotion, user) unique, not this.
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`promo:org:${auth.orgId}`, 5 / 60, 5) || !rateAllow(`promo:ip:${ip}`, 5 / 60, 5)) {
       return err(c, 429, 'rate_limited', 'too many attempts — try again shortly');
     }
@@ -1421,6 +1453,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
+      // Re-read the org's tier on the way out. A claimer who never deposited is a
+      // free org, whatever tier it held before t1 needed a deposit (reclaim lowers it).
+      void import('../tierUpgrade').then((m) => m.maybeEvaluateOrg(auth.orgId)).catch(() => {});
       void audit(c, 'promotion.redeemed', {
         resourceType: 'promotion', resourceId: res.promotionCode,
         metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000,
@@ -1435,10 +1470,29 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     } catch (e: any) {
       if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
-      if (e instanceof PromotionRefusedError) return err(c, e.code === 'email_unverified' || e.code === 'sign_in_required' ? 403 : 409, e.code, e.message);
+      if (e instanceof PromotionRefusedError) {
+        const status = e.code === 'busy' ? 429
+          : (e.code === 'email_unverified' || e.code === 'email_not_eligible' || e.code === 'sign_in_required') ? 403 : 409;
+        return err(c, status, e.code, e.message);
+      }
       if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
       throw e;
     }
+  })
+
+  // Has the caller already claimed this printed offer (promotions.ts
+  // promotionClaimStatus)? The claim page asks before it draws the Claim button.
+  // Public codes only: any other code is the preview's 404, so this finds
+  // nothing the signed-out preview does not already show. Any member may ask:
+  // it reads only their own org, user and mailbox.
+  .get('/promotions/:code/claim-status', async (c) => {
+    const auth = c.get('auth');
+    if (!cfgBool(K.PROMOTIONS)) return err(c, 404, 'not_found', 'not found');
+    const { promotionClaimStatus } = await import('../promotions');
+    const s = await promotionClaimStatus({ code: c.req.param('code'), orgId: auth.orgId, userId: auth.userId ?? null });
+    if (!s) return err(c, 404, 'not_found', 'not found');
+    c.header('cache-control', 'no-store');
+    return c.json(s);
   })
 
   .get('/promotions/redemptions', async (c) => {
@@ -1463,23 +1517,33 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   .get('/usage', async (c) => {
     const auth = c.get('auth');
+    const series = c.req.query('series');
     // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and
     // throw `RangeError: Invalid time value` → 500. Clamped to [0, now].
-    const since = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    // And not older than 93 days for ?series=hour, 400 days otherwise: since_ms=1
+    // read an org's whole usage history (hourly: one point per hour of it).
+    // Clamped silently; 0 and absent still mean the reader's default window.
+    // The dashboard asks for at most 30 days.
+    const sinceRaw = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    const sinceFloor = Date.now() - (series === 'hour' ? 93 : 400) * 86_400_000;
+    const since = sinceRaw ? Math.max(sinceRaw, sinceFloor) : sinceRaw;
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
-    const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
-      return c.json(await getOrgUsageSeries(orgId, since, series));
+      return c.json(await getOrgUsageSeries(orgId, since, series, usageReadDb()));
     }
     if (c.req.query('group') === 'sandbox') {
       const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
-      return c.json(await getOrgUsageBySandbox(orgId, since, limit));
+      return c.json(await getOrgUsageBySandbox(orgId, since, limit, usageReadDb()));
     }
     // The roll-up reads this region's database. Money settled in another region
     // is only in the global period rows, so it is added as its own line rather
     // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
-    const usage = await getOrgUsage(orgId, since);
-    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since));
+    // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
+    const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
+    usage.sandboxes_created = await countSandboxesCreated(orgId, Date.parse(usage.since), usageReadDb());
+    // On this route's own client like every other read here: it is an exact
+    // month-to-date aggregate per period, seconds of IO for a heavy org.
+    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since), usageReadDb());
     if (other > 0) {
       usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
       usage.total_micros += other;
@@ -1508,7 +1572,14 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const raw = c.req.query('cursor');
     const after = raw ? decodeEventCursor(raw) : null;
     if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
-    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after }));
+    // include=browser: each event names the browser its sandbox runs. Browser profile accounts
+    // (limits.org_overrides[org].browserAccounts); refused without the grant.
+    const include = c.req.query('include');
+    if (include !== undefined && include !== 'browser') return err(c, 400, 'bad_request', 'include takes browser');
+    if (include === 'browser' && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+      return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
+    }
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser: include === 'browser' }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

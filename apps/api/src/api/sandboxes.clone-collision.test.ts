@@ -129,13 +129,24 @@ test('the clone row records its region: the source host\'s, the source row as fa
 });
 
 test('every sandbox row insert names its region', () => {
-  // Create, clone and fork are the only inserts; the fork path is not driven
-  // here (it waits on a host snapshot), so pin all three at the source.
+  // Create, clone, fork and the memory fork are the only inserts; the fork paths
+  // are not driven here (they wait on the host), so pin all four at the source.
   const { readFileSync } = require('fs') as typeof import('fs');
   const { join } = require('path') as typeof import('path');
   const src = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
   const inserts = [...src.matchAll(/insert\(sandboxes\)\.values\(\{([\s\S]*?)\n\s*\}\)/g)].map((m) => m[1]);
-  expect(inserts.length).toBe(3);
-  for (const body of inserts) expect(body).toMatch(/\bregion: /);
+  // Clone and fork build their row once (cloneRow / forkRow) for both of their
+  // insert transactions (the ordinary one and copyInsertPipelined).
+  const builders = [...src.matchAll(/const (cloneRow|forkRow) = \(cid: number\) => \(\{([\s\S]*?)\n\s*\}\);/g)].map((m) => m[2]);
+  expect(inserts.length).toBe(2);
+  expect(builders.length).toBe(2);
+  for (const body of [...inserts, ...builders]) expect(body).toMatch(/\bregion: /);
+  // Every other insert takes one of those builders' rows.
+  const all = (src.match(/insert\(sandboxes\)\.values\(/g) ?? []).length;
+  const viaBuilder = (src.match(/insert\(sandboxes\)\.values\((cloneRow\(cid\)|forkRow\(cid\)|values as typeof sandboxes\.\$inferInsert)\)/g) ?? []).length;
+  expect(all).toBe(inserts.length + viaBuilder);
+  expect(viaBuilder).toBe(3);
+  expect(src).toContain('copyInsertPipelined(sbx, cloneRow, clonePayload)');
+  expect(src).toContain('copyInsertPipelined(sbx, forkRow, forkPayload)');
 });
 

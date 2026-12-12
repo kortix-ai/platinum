@@ -23,7 +23,48 @@
 //      prod and Dev CP and host NTP-synchronised, measured 2026-10-23), and a
 //      hint is read once, on arrival, even when the edge then waits for a wake.
 
+import { createHmac } from 'node:crypto';
+import { PUBLISHED_DEV_PREVIEW_SECRET } from './previewToken';
+
 export const HINT_MAX_AGE_MS_DEFAULT = 30 * 1000;
+
+/** Domain-separation label: what EDGE_HMAC_SECRET signs to derive the route-hint key. Public by design. */
+export const ROUTE_HINT_LABEL = 'platinum-route-hint-v1';
+
+/**
+ * The key both ends use for route hints. The CP signs with it (sandboxProxy.ts
+ * buildRouteHint) and the host edge verifies with it (server.ts routeFromHint).
+ * One function for both sides, so they cannot drift.
+ *
+ *   1. EDGE_HINT_SECRET when it is set (Dev, Staging and self-host set it).
+ *   2. Else a key derived from EDGE_HMAC_SECRET:
+ *      HMAC-SHA256 over ROUTE_HINT_LABEL, keyed by the preview secret, hex.
+ *      The CP and every host already hold EDGE_HMAC_SECRET, and the two must be
+ *      equal (render-edge-env.sh refuses a host without it). So no new secret
+ *      has to reach a host. The label keeps this key distinct from the
+ *      preview-token key.
+ *   3. Else '' (hints off: the CP signs nothing, the edge accepts nothing).
+ *      Nothing is derived from an empty value or from the published dev
+ *      default: a hint key anyone can compute would let anyone forge a route.
+ *
+ * Why step 2 exists (kortix-ai/platinum#3249, 2026-11-11). Prod never set
+ * EDGE_HINT_SECRET, on the CP or on any host. So the CP sent no hint, and every
+ * preview request on every prod host was a Postgres query from the host. When
+ * PlanetScale reset connections at 18:37 UTC, two hosts' queries hung for 490 s
+ * and every preview on those hosts hung with them. With the derived key, the
+ * route comes from the CP's signed hint and the host's database is a fallback.
+ *
+ * EDGE_HINT_SECRET does not move: resolveAppsRootSecret (apps/api bootSecrets.ts)
+ * roots every app's git webhook secret in it. Setting it on prod would change
+ * those secrets and break every GitHub push-to-deploy.
+ */
+export function resolveRouteHintSecret(env: Record<string, string | undefined>): string {
+  const explicit = (env.EDGE_HINT_SECRET ?? '').trim();
+  if (explicit) return explicit;
+  const preview = (env.EDGE_HMAC_SECRET ?? '').trim();
+  if (!preview || preview === PUBLISHED_DEV_PREVIEW_SECRET) return '';
+  return createHmac('sha256', preview).update(ROUTE_HINT_LABEL).digest('hex');
+}
 
 /** A max-age knob from the environment: a positive number of ms, or the
  *  default. Never NaN: `age > NaN` is false, which would accept any age. */
@@ -92,4 +133,20 @@ export async function decodeRouteHint(
   //    cost of a coordinated CP + host change.
   if (opts.requireIat && typeof j.iat !== 'number') return null;
   return j;
+}
+
+/**
+ * Sign a hint payload exactly as the CP's request path does (sandboxProxy.ts
+ * buildRouteHint): HMAC-SHA256 over the base64 JSON, base64url signature. For
+ * callers off the request path: the CP's edge probe (hostHealth.ts) signs one
+ * for a sandbox that does not exist, so the probe travels the same verify path
+ * a real preview does.
+ */
+export async function signRouteHint(payload: HintPayload, secret: string): Promise<{ payload: string; sig: string }> {
+  const b64 = btoa(JSON.stringify(payload));
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(b64)));
+  let s = ''; for (const b of sig) s += String.fromCharCode(b);
+  return { payload: b64, sig: btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') };
 }

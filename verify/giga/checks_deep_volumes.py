@@ -16,6 +16,8 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
+import shlex
 import threading
 import time
 import uuid
@@ -35,9 +37,13 @@ class Vols:
         self.ctx, self.names = ctx, []
         g.sweep_stale_volumes(ctx)  # made under _VOL: a leaked giga volume must not eat the quota
 
-    def make(self, tag, **body):
+    def make(self, tag, type="block", **body):
+        """A volume of `type`: "block" unless a check asks otherwise. Every check here but the shared-volume
+        one tests block semantics (commits, history, fork, exclusive, the upload protocol, vold and node
+        share), and a create without a type makes a shared volume wherever a host serves them.
+        type=None leaves the type to the API's default."""
         name = f"giga-{tag}-{uuid.uuid4().hex[:8]}"
-        code, b, _ = self.ctx.req("POST", "/v1/volumes", {"name": name, **body})
+        code, b, _ = self.ctx.req("POST", "/v1/volumes", {"name": name, **({"type": type} if type else {}), **body})
         if code == 404:
             raise Skip(f"volumes are not enabled for this org on {self.ctx.t.name}")
         if code != 201 or not isinstance(b, dict) or b.get("name") != name:
@@ -138,7 +144,7 @@ def pull(ctx, sid, mid):
 
 # ---- no sandbox -------------------------------------------------------------------------------
 
-@check("volume.deep.crud_contract_quota_errors", "volume")
+@check("volume.deep.crud_contract_quota_errors", "volume", needs=("fleet",))
 def crud(ctx):
     """limits contract; create (201 contract) / case-insensitive duplicate 409 volume_exists / open
     existing 200 same id / open new 201 / get by name and id / list + paging / rename (old name
@@ -262,7 +268,85 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
-@check("volume.deep.files_api_matrix", "volume")
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
+def create_refused_leaves_nothing(ctx):
+    """A refused create leaves no volume behind. Always: a create onto a name the org already uses
+    is refused 409 volume_exists, alone and ten at once, and used_volumes does not move. When the
+    org is within 3 volumes of its limit, also: a create past max_volumes is refused 403
+    quota_exceeded (limit volumes), alone and ten at once, with no volume left behind. Metric
+    quota_path_exercised says whether the quota half ran (1) or the org was too far from its limit
+    (0); the check never skips on it. Times a create that lands and each refusal."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _create_refused(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _create_refused(ctx, vols):
+    bad = []
+
+    def limits():
+        code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+        if code != 200:
+            raise Fail(f"GET /v1/volumes/limits -> {code}: {str(lim)[:120]}")
+        return (lim or {}).get("max_volumes"), (lim or {}).get("used_volumes")
+
+    def create(name):
+        t = clock()
+        c, body, _ = ctx.req("POST", "/v1/volumes", {"name": name}, retry_503=False)
+        return c, body, (clock() - t) * 1000
+
+    t0 = clock()
+    taken, _ = vols.make("cr")
+    ctx.time("volume_create_landed", (clock() - t0) * 1000)
+    mx, used = limits()
+    code, b, ms = create(taken)
+    ctx.time("volume_create_refused_taken_name", ms)
+    err_ok(bad, "create onto a taken name", code, b, {409}, {"volume_exists"})
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(create, [taken] * 10):
+            ctx.time("volume_create_refused_taken_name_parallel", ms)
+            err_ok(bad, "one of ten parallel creates onto a taken name", code, b, {409}, {"volume_exists"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    if limits()[1] != used:
+        bad.append(f"used_volumes moved from {used} after creates onto a taken name were refused")
+
+    if not (isinstance(mx, int) and isinstance(used, int)) or not 0 <= mx - used <= 3:
+        ctx.metric("quota_path_exercised", 0)
+        ctx.note(f"quota path not exercised: the org is not within 3 volumes of its limit (max {mx}, used {used})")
+        raise_bad(bad)
+        return
+    ctx.metric("quota_path_exercised", 1)
+    for _ in range(mx - used):
+        vols.make("cr-fill")
+    over = [f"giga-cr-over-{i}-{uuid.uuid4().hex[:6]}" for i in range(11)]
+    code, b, ms = create(over[0])
+    ctx.time("volume_create_refused_quota", ms)
+    err_ok(bad, f"create past max_volumes={mx}", code, b, {403}, {"quota_exceeded"})
+    if code == 403 and (b or {}).get("limit") != "volumes":
+        bad.append(f"quota_exceeded names limit={(b or {}).get('limit')!r}, not 'volumes'")
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(create, over[1:]):
+            ctx.time("volume_create_refused_quota_parallel", ms)
+            err_ok(bad, "one of ten parallel creates past the limit", code, b, {403}, {"quota_exceeded"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+    left = [x.get("name") for x in (page or {}).get("volumes") or [] if str(x.get("name", "")).startswith("giga-cr-over-")]
+    if left:
+        bad.append(f"refused creates left volumes behind: {left[:3]}")
+    if limits()[1] != mx:
+        bad.append(f"used_volumes is not {mx} after the refusals past the limit")
+    raise_bad(bad)
+
+
+@check("volume.deep.files_api_matrix", "volume", needs=("fleet",))
 def files_api(ctx):
     """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,
     416), stat, unicode + spaces, empty file, overwrite=false 409 path_exists, If-Match 412, list
@@ -364,7 +448,7 @@ def _files(ctx, v):
     raise_bad(bad)
 
 
-@check("volume.deep.listing_carries_mode_owner", "volume")
+@check("volume.deep.listing_carries_mode_owner", "volume", needs=("fleet",))
 def listing_mode_owner(ctx):
     """A recursive listing carries each entry's permission bits and owner, so a mount from outside
     a sandbox (clients/ptfs, docs/internal/shared-volumes.md B1) shows an executable as 0755 and a
@@ -396,7 +480,7 @@ def listing_mode_owner(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.durability_fsync_setting", "volume")
+@check("volume.deep.durability_fsync_setting", "volume", needs=("fleet",))
 def durability_setting(ctx):
     """A volume says what an acknowledged fsync survives: `async` by default, `fsync` after a PATCH
     (docs/internal/shared-volumes.md milestone A), read back on GET and in the list; any other value
@@ -423,7 +507,7 @@ def durability_setting(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.single_write_cap_413", "volume")
+@check("volume.deep.single_write_cap_413", "volume", needs=("fleet",))
 def single_write_cap(ctx):
     """A single files-API write of 64 MiB + 1 is refused with 413 payload_too_large, as a plain
     client that sends its whole body sees it (Python urllib), and exactly 64 MiB is accepted."""
@@ -445,7 +529,7 @@ def single_write_cap(ctx):
             vols.cleanup()
 
 
-@check("volume.deep.upload_protocol_100mib", "volume", cost="heavy")
+@check("volume.deep.upload_protocol_100mib", "volume", cost="heavy", needs=("fleet",))
 def upload_100(ctx):
     """Block upload of a 100 MiB file: plan (every block missing), list in-progress uploads, PUT the
     blocks (MB/s), commit, download (MB/s) byte-exact; a second plan of the same bytes is fully
@@ -513,8 +597,10 @@ def _upload(ctx, v):
         bad.append(f"re-planning stored bytes is not deduped: {code} missing={len((p2 or {}).get('missing') or [])}")
     else:
         code, c, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload/{p2['upload_id']}/commit", {}, timeout=180)
-        if code != 200 or sha(get(ctx, v, "/big/copy.bin")[1]) != sha(data):
-            bad.append(f"deduped commit -> {code}")
+        rc, got, _ = get(ctx, v, "/big/copy.bin") if code == 200 else (None, b"", None)
+        if code != 200 or sha(got or b"") != sha(data):
+            bad.append(f"deduped commit -> {code} {str(c)[:120]}; /big/copy.bin reads HTTP {rc}, {len(got or b'')} bytes, "
+                       f"sha match={sha(got or b'') == sha(data)}")
     one = os.urandom(1000)
     code, p3, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"files": [{"path": "/c.bin", "size": 1000, "blocks": [sha(one)]}]})
     u3 = (p3 or {}).get("upload_id")
@@ -542,7 +628,7 @@ def _upload(ctx, v):
     raise_bad(bad)
 
 
-@check("volume.deep.history_tags_restore_fork", "volume")
+@check("volume.deep.history_tags_restore_fork", "volume", needs=("fleet",))
 def history(ctx):
     """commits (newest first, contract), commit by id / head / unknown 404 commit_not_found, reads
     at a commit and at a tag, tag create / move / list / delete (400 bad name, 404 twice), restore
@@ -649,9 +735,95 @@ def _history(ctx, vols, v):
     raise_bad(bad)
 
 
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
+def fork_refused_leaves_nothing(ctx):
+    """A refused fork leaves no volume behind and is answered without the fork's copies. Always:
+    a fork onto a name the org already uses is refused 409 volume_exists, alone and ten at once,
+    and used_volumes does not move. When the org is within 3 volumes of its limit, also: a fork past
+    max_volumes is refused 403 quota_exceeded (limit volumes, max, used, requested 1), alone and ten
+    at once, with no volume left behind. Metric quota_path_exercised says whether the quota half ran
+    (1) or the org was too far from its limit (0); the check never skips on it. Times a fork that
+    lands and each refusal."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _fork_refused(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _used_volumes(ctx):
+    code, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+    if code != 200:
+        raise Fail(f"GET /v1/volumes/limits -> {code}: {str(lim)[:120]}")
+    return (lim or {}).get("max_volumes"), (lim or {}).get("used_volumes")
+
+
+def _fork_refused(ctx, vols):
+    bad = []
+    v, _ = vols.make("fr")
+    at = must_put(ctx, v, "/f.txt", b"fork-refused")["commit_id"]
+    t0 = clock()
+    code, f, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": f"giga-fr-ok-{uuid.uuid4().hex[:8]}", "at": at})
+    ctx.time("volume_fork_landed", (clock() - t0) * 1000)
+    if code != 201:
+        raise Fail(f"fork within the limit -> {code} {str(f)[:120]}")
+    vols.names.append(f["id"])
+    taken = f["name"]
+    mx, used = _used_volumes(ctx)
+
+    def fork(name):
+        t = clock()
+        c, body, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": name, "at": at}, retry_503=False)
+        return c, body, (clock() - t) * 1000
+
+    code, b, ms = fork(taken)
+    ctx.time("volume_fork_refused_taken_name", ms)
+    err_ok(bad, "fork onto a taken name", code, b, {409}, {"volume_exists"})
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(fork, [taken] * 10):
+            ctx.time("volume_fork_refused_taken_name_parallel", ms)
+            err_ok(bad, "one of ten parallel forks onto a taken name", code, b, {409}, {"volume_exists"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    if _used_volumes(ctx)[1] != used:
+        bad.append(f"used_volumes moved from {used} after forks onto a taken name were refused")
+
+    if not (isinstance(mx, int) and isinstance(used, int)) or not 0 <= mx - used <= 3:
+        ctx.metric("quota_path_exercised", 0)
+        ctx.note(f"quota path not exercised: the org is not within 3 volumes of its limit (max {mx}, used {used})")
+        raise_bad(bad)
+        return
+    ctx.metric("quota_path_exercised", 1)
+    for _ in range(mx - used):
+        vols.make("fr-fill")
+    over = [f"giga-fr-over-{i}-{uuid.uuid4().hex[:6]}" for i in range(11)]
+    code, b, ms = fork(over[0])
+    ctx.time("volume_fork_refused_quota", ms)
+    err_ok(bad, f"fork past max_volumes={mx}", code, b, {403}, {"quota_exceeded"})
+    if code == 403 and {k: (b or {}).get(k) for k in ("limit", "max", "used", "requested")} != {"limit": "volumes", "max": mx, "used": mx, "requested": 1}:
+        bad.append(f"quota_exceeded body {str(b)[:160]}")
+    with cf.ThreadPoolExecutor(10) as ex:
+        for code, b, ms in ex.map(fork, over[1:]):
+            ctx.time("volume_fork_refused_quota_parallel", ms)
+            err_ok(bad, "one of ten parallel forks past the limit", code, b, {403}, {"quota_exceeded"})
+            if code == 201:
+                vols.names.append((b or {}).get("id"))
+    code, page, _ = ctx.req("GET", "/v1/volumes?limit=200")
+    left = [x.get("name") for x in (page or {}).get("volumes") or [] if str(x.get("name", "")).startswith("giga-fr-over-")]
+    if left:
+        bad.append(f"refused forks left volumes behind: {left[:3]}")
+    if _used_volumes(ctx)[1] != mx:
+        bad.append(f"used_volumes is not {mx} after the refusals past the limit")
+    raise_bad(bad)
+
+
 # ---- with sandboxes ---------------------------------------------------------------------------
 
-@check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy")
+@check("volume.deep.mounts_rw_ro_two_sandboxes", "volume", cost="heavy", needs=("fleet",))
 def rw_ro(ctx):
     """A mounts the volume read/write at create, B attaches it read-only: A sees files-API data,
     A's 16 MiB write + commit reaches B by pull and the files API byte-exact; B cannot write or
@@ -693,8 +865,8 @@ def _rw_ro(ctx, v, tpl):
     if gsha(ctx, b, "/ro/a/w.bin") != want:
         bad.append(f"B does not see A's committed write after pull (mounted {pr.get('mounted_commit_id')})")
     code, body, _ = get(ctx, v, "/a/w.bin")
-    if sha(body) != want:
-        bad.append("the files API does not return A's committed bytes")
+    if sha(body or b"") != want:
+        bad.append(f"the files API does not return A's committed bytes: HTTP {code}, {len(body or b'')} bytes")
     out, rc, _ = ctx.exec(b, "echo nope > /ro/b.txt", check_rc=False)
     if rc == 0:
         bad.append("B wrote to a read-only mount")
@@ -756,7 +928,55 @@ def _rw_ro(ctx, v, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy")
+@check("volume.deep.shared_mounts_beside_each_other", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def shared_mounts_beside_each_other(ctx):
+    """Three sandboxes mount one volume shared, at create and by attach: none is refused by the
+    others, and each reads the volume's file. Where exclusive mounts are on for the org, an
+    exclusive request beside them is 409 volume_in_use naming the 3 live mounts. A new mount asks
+    only for the volume's root and exclusive holders (mountLiveCheckScale.int.test.ts holds the
+    row count at 10,000 live mounts); this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("beside")
+            _shared_beside(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _shared_beside(ctx, v, tpl):
+    bad = []
+    seed = os.urandom(MIB)
+    must_put(ctx, v, "/seed.bin", seed)
+    boxes = []
+    for _ in range(2):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        m = mount_of(ctx, sid, "/data")
+        if not m:
+            raise Fail(f"{sid} has no /data mount")
+        wait_mounted(ctx, sid, m["id"])
+        boxes.append(sid)
+    c, _ = ctx.create(template=tpl)
+    attach(ctx, c, v, "/data")
+    boxes.append(c)
+    for sid in boxes:
+        if gsha(ctx, sid, "/data/seed.bin") != sha(seed):
+            bad.append(f"{sid} does not read the volume's file beside the other mounts")
+    code, r, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, root_volume=True,
+                         volumes={"/work": {"volume": v, "exclusive": True}}), timeout=180, retry_503=False)
+    if code in (200, 201, 202) and isinstance(r, dict) and r.get("id"):
+        ctx.sandboxes.append(r["id"])
+        bad.append("an exclusive mount was accepted beside 3 live mounts")
+    elif code == 409:
+        if not isinstance(r, dict) or r.get("code") != "volume_in_use" or r.get("mounts") != 3:
+            bad.append(f"exclusive beside 3 mounts -> 409 {str(r)[:200]}, wanted volume_in_use with mounts 3")
+    else:
+        ctx.note(f"exclusive mounts not on here: an exclusive create -> {code} {str(r)[:120]}")
+    raise_bad(bad)
+
+
+@check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy", needs=("fleet",))
 def persists(ctx):
     """A writes 32 MiB + a unicode file to its mount; stop commits it (the files API sees it while
     A is stopped, and attach to a stopped sandbox is 409 sandbox_not_running); a files-API write
@@ -783,15 +1003,21 @@ def _persists(ctx, v, tpl):
     g.stop(ctx, a)
     code, body, _ = get(ctx, v, "/big.bin")
     if sha(body) != want:
-        bad.append(f"after stop the files API has {len(body)} bytes of big.bin, not A's (stop did not commit?)")
+        bad.append(f"after stop the files API answers HTTP {code} with {len(body)} bytes of big.bin, not A's "
+                   f"(stop did not commit?): {bytes(body[:120]) if code != 200 else b''!r}")
     code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/_", {"volume": v, "mount_path": "/other"}, retry_503=False)
     err_ok(bad, "attach to a stopped sandbox", code, r, {409}, {"sandbox_not_running"})
     must_put(ctx, v, "/while-stopped.txt", b"api-write")
     g.start(ctx, a)
     g.until(lambda: (mount_of(ctx, a, "/data") or {}).get("state") == "mounted", 90, 2, "A's mount back after start")
-    out, rc, _ = ctx.exec(a, "cd /data && sha256sum -c --quiet /root/vol.sha && cat /data/while-stopped.txt", check_rc=False)
-    if rc != 0 or "api-write" not in out:
-        bad.append(f"after stop->start the mount lacks A's data or the newer API write: rc={rc} {out[-120:]!r}")
+    out, rc, _ = ctx.exec(a, "cd /data && sha256sum -c --quiet /root/vol.sha", check_rc=False)
+    if rc != 0:
+        bad.append(f"after stop->start the mount lacks A's data: rc={rc} {out[-120:]!r}")
+    # A memory resume keeps the VM's filesystem, so a write made while stopped comes in through the
+    # mount's drive sync, just after the box is running. Lane 2026-11-06 23:13:58 UTC: running at
+    # .293, a read here at about .499, the sync applied at .708.
+    g.until(lambda: "api-write" in ctx.exec(a, "cat /data/while-stopped.txt", check_rc=False)[0], 15, 0.25,
+            "the API write made while A was stopped reaching its mount")
     ctx.delete(a)
     g.until(lambda: g.state_of(ctx, a) in (None, "deleted"), 120, 2, "A deleted")
     code, vb, _ = ctx.req("GET", f"/v1/volumes/{v}")
@@ -813,7 +1039,158 @@ def _persists(ctx, v, tpl):
     raise_bad(bad)
 
 
-@check("volume.deep.two_writers_merge", "volume", cost="heavy")
+@check("volume.deep.large_save_many_paths_reads_back", "volume", cost="heavy", needs=("fleet",))
+def large_save_many_paths(ctx):
+    """A mount saves thousands of changed paths and tens of MiB of new data, twice. Each commit
+    lands, and the volume then reads back byte for byte from another sandbox and the files API."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("largesave")
+            _large_save(ctx, v)
+        finally:
+            vols.cleanup()
+
+
+def _large_save(ctx, v):
+    bad = []
+    a, _ = ctx.create(volumes={"/data": {"volume": v}})
+    ma = mount_of(ctx, a, "/data")
+    wait_mounted(ctx, a, ma["id"])
+    want1 = ctx.exec(a, "cd /data && mkdir -p t && i=0; while [ $i -lt 4000 ]; do echo v1-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big.bin && sha256sum big.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    want2 = ctx.exec(a, "cd /data && i=0; while [ $i -lt 3000 ]; do echo v2-$i > t/f$i; i=$((i+1)); done; "
+                        "head -c 64M /dev/urandom > big2.bin && sha256sum big2.bin | cut -d' ' -f1", timeout_ms=240000)[0].strip()
+    sandbox_commit(ctx, a, ma["id"])
+    for path, want in (("/big.bin", want1), ("/big2.bin", want2)):
+        if sha(get(ctx, v, path)[1]) != want:
+            bad.append(f"the files API has other bytes for {path} after the save")
+    for path, want in (("/t/f17", b"v2-17\n"), ("/t/f3500", b"v1-3500\n")):
+        got = get(ctx, v, path)[1]
+        if got != want:
+            bad.append(f"{path} reads {got[:20]!r}, wanted {want!r}")
+    b, _ = ctx.create(volumes={"/data": {"volume": v}})
+    mb = mount_of(ctx, b, "/data")
+    wait_mounted(ctx, b, mb["id"])
+    out = ctx.exec(b, "ls /data/t | wc -l; cat /data/t/f2999; sha256sum /data/big2.bin | cut -d' ' -f1", timeout_ms=120000)[0].split()
+    if out != ["4000", "v2-2999", want2]:
+        bad.append(f"a second sandbox sees {out!r}")
+    raise_bad(bad)
+
+
+# The host's stored line for one mount commit: vold logs "commit vc_... behind: ... new=N (B) dedup=M" for a
+# save stored after its ack (chunkbehind.go) and "commit vc_... chunked: ... new=N (B) dedup=M" for one
+# stored before it (commit.go).
+STORED_LINE = re.compile(r"commit (vc_\w+) (?:behind|chunked): .*? new=(\d+) \(\d+ B\) dedup=(\d+)")
+# The host's chunk-catalog cache, once a minute while claims run (host-agent vol_chunks.go).
+CACHE_LINE = re.compile(r"vol chunk catalog cache: last minute (\d+) chunks answered here, (\d+) asked of the catalog")
+
+
+def _host_log(ctx, sid, since, grep):
+    return g.host_ssh(f"sudo -n journalctl -u platinum-host-agent --since {shlex.quote(since)} --no-pager -o cat | grep -F -- {shlex.quote(grep)}",
+                      timeout=90, ctx=ctx, sid=sid)
+
+
+def stored_by_commit(log_text):
+    """{commit: (new, dedup)} from the host's stored lines in log_text (the last line per commit wins)."""
+    out = {}
+    for line in (log_text or "").splitlines():
+        m = STORED_LINE.search(line)
+        if m:
+            out[m.group(1)] = (int(m.group(2)), int(m.group(3)))
+    return out
+
+
+def _stored(ctx, sid, since, commit, timeout=240):
+    """(new chunks, deduped chunks) of one mount commit, from the host's stored line."""
+    seen = {}
+
+    def ok():
+        for line in _host_log(ctx, sid, since, f"commit {commit} ").splitlines():
+            m = STORED_LINE.search(line)
+            if m and m.group(1) == commit:
+                seen["v"] = (int(m.group(2)), int(m.group(3)))
+                return True
+        return False
+    g.until(ok, timeout, 3, f"the host's stored line for {commit} (a format 2 volume's chunked save)")
+    return seen["v"]
+
+
+@check("volume.deep.catalog_cache_same_bytes_two_volumes", "volume", cost="heavy", needs=("fleet",))
+def catalog_cache_same_bytes(ctx):
+    """One sandbox mounts two volumes and saves the same 24 MiB of random bytes to each, one after the
+    other. The first save stores them; the second's chunks are answered by the host's chunk-catalog
+    cache (the first save's stored chunks, same org, same host), not asked of the control plane's
+    catalog, and it stores at most a fifth of what the first stored (block edges and file system
+    metadata differ between the two volumes; a missed dedup stores about as much as the first). Both
+    volumes read back byte for byte through the files API and from the guest: a cached chunk ref that
+    pointed anywhere wrong would corrupt the second."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            va, _ = vols.make("ccache-a")
+            vb, _ = vols.make("ccache-b")
+            _catalog_cache_same_bytes(ctx, va, vb, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _catalog_cache_same_bytes(ctx, va, vb, tpl):
+    bad = []
+    sid, _ = ctx.create(template=tpl, volumes={"/a": {"volume": va}, "/b": {"volume": vb}})
+    ma, mb = mount_of(ctx, sid, "/a"), mount_of(ctx, sid, "/b")
+    if not ma or not mb:
+        raise Fail(f"mounts at create: /a {ma}, /b {mb}")
+    wait_mounted(ctx, sid, ma["id"])
+    wait_mounted(ctx, sid, mb["id"])
+    since = g.host_ssh("date -u '+%Y-%m-%d %H:%M:%S UTC'", timeout=30, ctx=ctx, sid=sid).strip()
+    if not since:
+        raise Fail("the sandbox's host did not answer its clock")
+    want = ctx.exec(sid, "head -c 24M /dev/urandom > /a/blob && sha256sum /a/blob | cut -d' ' -f1", timeout_ms=120000)[0].strip()
+    ca = sandbox_commit(ctx, sid, ma["id"])["commit_id"]
+    new_a, dedup_a = _stored(ctx, sid, since, ca)
+    if new_a < 64:
+        # A sync of the mount between the write and this save can store most of the bytes itself, leaving this
+        # save little that is new (37c92f358 gate 2026-11-14: new=41 dedup=41 here, then 680 deduped by the
+        # second save). Every save of the fresh volume since the write counts as the first save's chunks.
+        hist = (ctx.req("GET", f"/v1/volumes/{va}/commits?limit=20")[1] or {}).get("commits") or []
+        ids = {c.get("id") for c in hist} - {ca}
+        earlier = {c: v for c, v in stored_by_commit(_host_log(ctx, sid, since, "commit vc_")).items() if c in ids}
+        if earlier:
+            ctx.note(f"earlier saves of /a since the write: {earlier}")
+            new_a += sum(n for n, _ in earlier.values())
+            dedup_a += sum(d for _, d in earlier.values())
+    time.sleep(3)  # the save's reports to the catalog (which fill the host's cache) run just behind its stored line
+    ctx.exec(sid, "cp /a/blob /b/blob && sync", timeout_ms=120000)
+    cb = sandbox_commit(ctx, sid, mb["id"])["commit_id"]
+    new_b, dedup_b = _stored(ctx, sid, since, cb)
+    ctx.note(f"first save {ca}: new={new_a} dedup={dedup_a}; second save {cb}: new={new_b} dedup={dedup_b}")
+    if new_a < 64:
+        bad.append(f"the first save stored {new_a} new chunks for 24 MiB of random bytes: they did not go through the chunk writer")
+    if new_b > max(32, new_a // 5):
+        bad.append(f"the second save stored {new_b} new chunks of the {new_a} the first stored on the same host (dedup {dedup_b})")
+    got = {}
+
+    def cached():
+        got["n"] = sum(int(m.group(1)) for m in map(CACHE_LINE.search, _host_log(ctx, sid, since, "vol chunk catalog cache:").splitlines()) if m)
+        return got["n"] >= new_a // 2
+    try:
+        g.until(cached, 100, 5, "the host's catalog cache answering the second save")  # its line comes once a minute
+    except Fail:
+        bad.append(f"the host's chunk-catalog cache answered {got.get('n', 0)} chunks since {since}; the second save alone "
+                   f"asks about ~{new_a} the first stored (wanted >= {new_a // 2})")
+    for v in (va, vb):
+        code, body, _ = get(ctx, v, "/blob")
+        if code != 200 or sha(body or b"") != want:
+            bad.append(f"files API {v} /blob -> {code}, sha {sha(body or b'')[:12]}, wanted {want[:12]}")
+    if gsha(ctx, sid, "/b/blob") != want:
+        bad.append("the guest reads other bytes at /b/blob")
+    raise_bad(bad)
+
+
+@check("volume.deep.two_writers_merge", "volume", cost="heavy", needs=("fleet",))
 def two_writers(ctx):
     """Two read/write mounts: different files from each both survive the two commits (each sees
     both after pull); the same file written by both ends as the LATER commit's bytes everywhere."""
@@ -866,4 +1243,751 @@ def _two_writers(ctx, v, tpl):
     pull(ctx, a, ma)
     if ctx.exec(a, "cat /data/same.txt")[0].strip() != "same-from-b":
         bad.append("A does not converge on the merged file after pull")
+    raise_bad(bad)
+
+
+@check("volume.deep.retention_reads_only_what_changed", "volume", needs=("fleet",))
+def retention_reads_only_what_changed(ctx):
+    """One volume's turn of the hourly retention pass (POST /internal/admin/vol/gc/run with
+    retain_volume): a volume nothing touched since its last read is not read again, the daily
+    re-read still reaches it, a commit made after a skip is seen on the next turn, and the file
+    in that commit reads back. Needs the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("retain")
+            vid = made.get("id") or v
+
+            def read(now_ms=None):
+                body = {"retain_volume": vid, **({"now_ms": now_ms} if now_ms else {})}
+                r = admin_req(ctx, "POST", "/internal/admin/vol/gc/run", body)
+                got = (r or {}).get("retention") if isinstance(r, dict) else None
+                if not isinstance(got, dict) or got.get("volumes") not in (0, 1):
+                    raise Fail(f"gc/run retain_volume -> {str(r)[:200]}")
+                return got["volumes"]
+
+            bad = []
+            read()  # the first read: the hourly pass may already have made it
+            if read() != 0:
+                bad.append("a volume nothing changed on was read again")
+            if read(int((time.time() + 25 * 3600) * 1000)) != 1:
+                bad.append("the daily re-read did not reach an idle volume")
+            if read() != 0:
+                bad.append("the volume stayed due after its daily re-read")
+            must_put(ctx, v, "/kept.txt", b"after a skip")
+            if read() != 1:
+                bad.append("a commit made after a skip was not read")
+            if get(ctx, v, "/kept.txt")[1] != b"after a skip":
+                bad.append("the committed file did not read back")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.stored_budget_alert_levels", "volume", needs=("fleet",))
+def stored_budget_alert_levels(ctx):
+    """The stored-bytes alert decision on a live control plane (GET
+    /internal/admin/vol/stored-budget-alerts/preview, which sends and records nothing): an org
+    that stores real bytes reads as no mail at 50% of a budget, a mail at the 70% level at 75%,
+    and a mail at the 90% level at 95%. Needs the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    org = ctx.req("GET", "/v1/me")[1].get("orgId")
+
+    def preview(budget=None):
+        extra = f"&budget_gib={budget!r}" if budget else ""
+        r = admin_req(ctx, "GET", f"/internal/admin/vol/stored-budget-alerts/preview?org_id={g.q(org)}{extra}")
+        if not isinstance(r, dict) or "pct" not in r:
+            raise Fail(f"preview -> {str(r)[:200]}")
+        return r
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("budget")
+            must_put(ctx, v, "/blob.bin", os.urandom(MIB))
+            end = time.time() + 60
+            used = 0
+            while time.time() < end and used <= 0:
+                used = preview(1024)["used_bytes"]
+                time.sleep(2 if used <= 0 else 0)
+            if used <= 0:
+                raise Fail("the org's stored bytes stayed 0 after a 1 MiB write")
+            bad = []
+            for share, level, mail in ((0.50, 0, False), (0.75, 70, True), (0.95, 90, True)):
+                r = preview(used / (1024 ** 3) / share)
+                if r.get("level") != level or r.get("mail") is not mail:
+                    bad.append(f"at {share:.0%} of a budget: {str(r)[:160]}")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+def _convert_route_gone(ctx) -> bool:
+    """Whether the target's build has no format 1 converter: an empty POST to its admin route
+    misses the router (404 "no such route", the server's notFound). A build that has the route
+    answers its own 400 for the missing volume, so the check runs there exactly as before."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(ctx.t.api + "/internal/admin/vol/convert", data=b"{}", method="POST",
+                                 headers={"Authorization": f"Bearer {g.admin_token(ctx)}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            return False
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            return False
+        try:
+            body = json.loads(e.read() or b"{}")
+        except ValueError:
+            return False
+        return body.get("code") == "not_found" and body.get("error") == "no such route"
+
+
+@check("volume.deep.live_convert_finish_beside_writer", "volume", cost="heavy", needs=("fleet",))
+def live_convert_finish(ctx):
+    """The last step of a live format conversion (POST /internal/admin/vol/convert finish=true)
+    runs while a sandbox writes to the volume: the host converts the head again, leaves the
+    recipes the mount stored as they are and verifies every block; the guest keeps writing
+    through it (no write stalls past 2 s) and its files read back byte-exact afterwards. Needs
+    the target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    if _convert_route_gone(ctx):
+        raise Skip("format-1 converter retired: this build has no POST /internal/admin/vol/convert")
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("livecv")
+            sid, _ = ctx.create(volumes={"/data": {"volume": v}})
+            ctx.exec(sid, "mkdir -p /data/w && for i in $(seq 1 200); do head -c 65536 /dev/urandom > /data/w/s$i.bin; done; sync")
+            # A writer that times each write+fsync while the finish runs. A managed process, not
+            # `nohup ... &` inside an exec: an exec's children end when it returns, so that writer
+            # never wrote a line and the check read no /root/lat (f4e7c6088 gate, 2026-11-08).
+            writer = ("i=0; while [ ! -e /root/stop ]; do i=$((i+1)); t0=$(date +%s%N); "
+                      "head -c 65536 /dev/urandom > /data/w/l$i.bin; sync /data/w/l$i.bin; "
+                      "echo $(( ($(date +%s%N) - t0) / 1000000 )) >> /root/lat; sleep 0.2; done")
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/processes", {"cmd": ["sh", "-c", writer]}, timeout=60)
+            if code not in (200, 201):
+                raise Fail(f"start the writer -> {code}: {str(b)[:160]}")
+            for _ in range(50):   # it is writing before the finish starts
+                if ctx.exec(sid, "test -s /root/lat && echo ok || true")[0].strip() == "ok":
+                    break
+                time.sleep(0.2)
+            else:
+                raise Fail("the writer never logged a write")
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                raise Fail(f"commit -> {code}: {str(b)[:160]}")
+            org = ctx.req("GET", "/v1/me")[1].get("orgId")
+            r = admin_req(ctx, "POST", "/internal/admin/vol/convert", {"volume": made.get("id") or v, "org_id": org, "finish": True, "wait": True})
+            bad = []
+            if not isinstance(r, dict) or r.get("state") != "done":
+                bad.append(f"finish -> {str(r)[:200]}")
+            elif (r.get("result") or {}).get("verified") is not True or r.get("vol_format") != 2:
+                bad.append(f"finish did not verify: {str(r)[:200]}")
+            ctx.exec(sid, "touch /root/stop; sleep 1; sync")
+            worst = max([int(x) for x in ctx.exec(sid, "cat /root/lat")[0].split() if x.isdigit()] or [0])
+            ctx.metric("live_finish_write_max_ms", worst)
+            if worst > 2000:
+                bad.append(f"a guest write took {worst} ms while the finish ran")
+            want = ctx.exec(sid, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                bad.append(f"final commit -> {code}")
+            ctx.delete(sid)
+            rd, _ = ctx.create(volumes={"/data": {"volume": v, "read_only": True}})
+            got = ctx.exec(rd, "cd /data/w && ls | sort | xargs sha256sum | sha256sum | cut -d' ' -f1")[0].strip()
+            if got != want:
+                bad.append(f"files read back from the saved head differ (guest {want[:12]}, head {got[:12]})")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.mount_waits_for_a_deleted_writer", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def mount_waits_for_a_deleted_writer(ctx):
+    """A writer leaves without committing: A writes 8 MiB to its read/write mount and is deleted at
+    once, beside a read-only reader R. A mount made right after the delete returns (B) waits for A's
+    final save, or is refused 409 volume_flushing and retried, and then reads A's bytes: a new
+    mount never opens at the head from before a departing writer's last data. The check reads the
+    volume's writers only (departingWriterCases / departingWriterScale int tests); this is what a
+    caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("departing")
+            _mount_waits_for_deleted_writer(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _mount_waits_for_deleted_writer(ctx, v, tpl):
+    must_put(ctx, v, "/seed.txt", b"seed")
+    r, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v, "read_only": True}})
+    wait_mounted(ctx, r, mount_of(ctx, r, "/data")["id"])
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    wait_mounted(ctx, a, mount_of(ctx, a, "/data")["id"])
+    want = ctx.exec(a, "head -c 8M /dev/urandom > /data/last.bin && sha256sum /data/last.bin | cut -d' ' -f1")[0].strip()
+    t0 = clock()
+    if ctx.delete(a) not in (200, 202, 204):
+        raise Fail("delete of the writer did not answer")
+    end, refused, b = time.time() + 120, 0, None
+    while b is None:
+        code, body, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes={"/data": {"volume": v}}),
+                                timeout=180, retry_503=False)
+        if code in (200, 201, 202) and isinstance(body, dict) and body.get("id"):
+            ctx.adopt(body["id"])
+            b = body["id"]
+        elif code == 409 and isinstance(body, dict) and body.get("code") == "volume_flushing":
+            refused += 1
+            if time.time() > end:
+                raise Fail(f"a mount was refused volume_flushing for 120 s after the writer's delete: {str(body)[:160]}")
+            time.sleep(float(body.get("retry_after") or 5))
+        else:
+            raise Fail(f"a mount after the writer's delete -> {code}: {str(body)[:200]}")
+    if code == 202 or body.get("wait_timed_out"):
+        ctx.wait_state(b, {"running"}, timeout=180)
+    wait_mounted(ctx, b, mount_of(ctx, b, "/data")["id"])
+    ctx.time("mount_after_writer_delete", (clock() - t0) * 1000)
+    ctx.metric("volume_flushing_refusals", refused)
+    got = gsha(ctx, b, "/data/last.bin")
+    if got != want:
+        raise Fail(f"the mount made after the writer's delete does not hold its last write (sha {got}, wanted {want})")
+
+
+@check("volume.deep.root_disk_restart_keeps_files_with_no_hold", "volume", cost="heavy", needs=("fleet",))
+def root_disk_restart_no_hold(ctx):
+    """A sandbox whose root disk is a volume is stopped and started: files written before the stop
+    are there after the start, and the start, with no conversion asked of it, is not held. The
+    start's hold only runs for a root disk with a verified no-flip conversion (vol/convert.ts)."""
+    sid, _ = ctx.create(root_volume=True, shape=(2, 2048, 20))
+    ctx.exec(sid, "head -c 8388608 /dev/urandom > /root/keep.bin; sha256sum /root/keep.bin > /root/keep.sum; sync")
+    want = ctx.exec(sid, "cat /root/keep.sum")[0].split()[0]
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop", {}, timeout=120)
+    if code != 200:
+        raise Fail(f"stop -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=120)
+    t0 = time.time()
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start", {}, timeout=120)
+    if code not in (200, 202):
+        raise Fail(f"start -> {code}: {str(b)[:160]}")
+    ctx.wait_state(sid, {"running"}, timeout=120)
+    took = time.time() - t0
+    if took > 40:
+        raise Fail(f"the start took {took:.0f} s with nothing to convert: it held")
+    got = ctx.exec(sid, "sha256sum /root/keep.bin")[0].split()[0]
+    if got != want:
+        raise Fail(f"the file changed across the restart: {want} -> {got}")
+    ctx.metric("root_restart_s", round(took, 2))
+
+
+@check("volume.deep.folder_cap_limits_the_file_api", "volume", kind="correctness", cost="light", needs=("fleet",))
+def folder_cap_limits_the_file_api(ctx):
+    """The folder cap (sub_path_max_bytes) limits the file API, not a mount: an upload plan past it
+    into a folder a sandbox mounts is 422 sub_path_too_large with its numbers, the same plan into a
+    folder nobody mounts is accepted, and the folder reports mountable."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+            cap, top = int(lim["sub_path_max_bytes"]), int(lim["max_bytes_per_volume"])
+            if cap >= top:
+                raise Skip(f"this org's folder cap {cap} is its volume size {top}: no plan fits between them")
+            v, _ = vols.make("foldercap", size_gb=top // (1 << 30))
+            _folder_cap(ctx, v, cap)
+        finally:
+            vols.cleanup()
+
+
+def _folder_cap(ctx, v, cap):
+    must_put(ctx, v, "/held/readme.txt", b"held")
+    a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
+    # Whole 1 MiB blocks that each really hash to their name. The org's store is shared by every
+    # check, and a sha it holds must be planned at its stored length: a made-up name such as
+    # sha256(b"x") is refused 400 once any check has stored the 1-byte file "x".
+    n = (cap >> 20) * MIB + (1 << 30) + MIB
+    blocks = [hashlib.sha256(b"\x01" * MIB).hexdigest()] * (n // MIB)
+    plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
+    code, b, _ = plan("/held/huge.bin")
+    if code != 422 or not isinstance(b, dict) or b.get("code") != "sub_path_too_large" or int(b.get("max", -1)) != cap or b.get("path") != "/held":
+        raise Fail(f"a plan past the cap into a mounted folder -> {code}: {str(b)[:200]}")
+    code, b, _ = plan("/open/huge.bin")
+    if code != 200 or not isinstance(b, dict) or not b.get("upload_id"):
+        raise Fail(f"the same plan into a folder nobody mounts -> {code}: {str(b)[:200]}")
+    ctx.req("DELETE", f"/v1/volumes/{v}/files/upload/{b['upload_id']}", timeout=30)
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/files/usage?path=/held")
+    if code != 200 or b.get("mountable") is not True:
+        raise Fail(f"files/usage of a folder -> {code}: {str(b)[:200]}")
+
+
+@check("volume.deep.many_writers_one_file_keep_every_version", "volume", kind="correctness", cost="heavy")
+def many_writers_one_file(ctx):
+    """Six read/write mounts of one drive-mode volume each replace the same file with their own bytes
+    and commit at once. After the merges settle, every writer's bytes are on the volume exactly once,
+    at the file's name or one conflict copy beside it, and GET /v1/volumes/{v}/conflicts lists each
+    copy once. A path used to keep at most 3 copies: from the fifth writer on, versions vanished with
+    no copy and no conflict entry (hosts/host-agent/internal/volimg/merge.go)."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("writers", sync_mode="drive")
+            _many_writers(ctx, v, tpl, 6)
+        finally:
+            vols.cleanup()
+
+
+def _many_writers(ctx, v, tpl, n):
+    must_put(ctx, v, "/contested.txt", b"base\n")
+    boxes = []
+    for _ in range(n):
+        sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+        boxes.append((sid, mount_of(ctx, sid, "/data")["id"]))
+    for sid, mid in boxes:
+        wait_mounted(ctx, sid, mid)
+    want = {}
+    for i, (sid, _) in enumerate(boxes):
+        want[sha(f"writer {i} {sid}\n".encode())] = i
+
+    def write(i):
+        sid, mid = boxes[i]
+        ctx.exec(sid, f"printf 'writer {i} {sid}\\n' > /data/.w && mv /data/.w /data/contested.txt")
+        sandbox_commit(ctx, sid, mid)
+
+    with cf.ThreadPoolExecutor(n) as ex:
+        list(ex.map(write, range(n)))
+    copy_name = re.compile(r"^/contested \(conflict [^()]*\)\.txt$")
+    t0, seen = clock(), {}
+    while True:
+        code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/")
+        if code != 200:
+            raise Fail(f"list the volume -> {code}: {str(ls)[:160]}")
+        paths = [e.get("path") for e in (ls or {}).get("entries") or []
+                 if e.get("path") == "/contested.txt" or copy_name.match(e.get("path") or "")]
+        seen = {}
+        for p in paths:
+            seen.setdefault(sha(get(ctx, v, p)[1]), []).append(p)
+        if all(len(seen.get(s, [])) >= 1 for s in want) or clock() - t0 > 240:
+            break
+        time.sleep(5)
+    ctx.metric("all_versions_settled_s", round(clock() - t0, 1))
+    bad = []
+    for s, i in want.items():
+        if len(seen.get(s, [])) != 1:
+            bad.append(f"writer {i}'s bytes are at {seen.get(s, [])}, want exactly one path")
+    copies = [p for ps in seen.values() for p in ps if p != "/contested.txt"]
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}/conflicts?limit=500")
+    listed = [c.get("path") for c in (b or {}).get("conflicts") or [] if copy_name.match(c.get("path") or "")]
+    if code != 200 or sorted(set(listed)) != sorted(copies) or len(listed) != len(set(listed)):
+        bad.append(f"conflicts lists {listed}, want each copy on the volume once: {copies}")
+    ctx.metric("conflict_copies", len(copies))
+    raise_bad(bad)
+
+
+@check("volume.deep.exclusive_template_one_writer", "volume", cost="heavy")
+def exclusive_template_one_writer(ctx):
+    """A sandbox that boots from its template mounts a volume exclusively (docs/volumes.md,
+    Exclusive mounts). While it exists, a second create on the volume answers 409 volume_in_use
+    naming it (holder_deleted false, no retry_after), and a memory snapshot of it answers 409
+    exclusive_volume. Once it is deleted, the next create is told to retry (volume_in_use with
+    holder_deleted true and retry_after, or volume_flushing) until the volume is released, and
+    then mounts it exclusively: never two writers at once. Skipped where the org's
+    exclusive-mount gate is off (the create answers 404 not_found)."""
+    _tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("excl")
+            _exclusive_template(ctx, v, tpl)
+        finally:
+            vols.cleanup()
+
+
+def _exclusive_template(ctx, v, tpl):
+    bad = []
+    spec = {"/workspace": {"volume": v, "exclusive": True, "share": "private"}}
+    ctx.reserve()
+    code, a, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec), timeout=180, retry_503=False)
+    if code == 404 and isinstance(a, dict) and a.get("code") == "not_found":
+        raise Skip(f"exclusive mounts are not enabled for this org on {ctx.t.name}")
+    if code not in (200, 201, 202) or not isinstance(a, dict) or not a.get("id"):
+        raise Fail(f"create A with an exclusive mount -> {code}: {str(a)[:200]}")
+    aid = a["id"]
+    ctx.adopt(aid)
+    ctx.wait_state(aid, {"running"}, timeout=180)
+    ma = mount_of(ctx, aid, "/workspace")
+    if not ma or ma.get("exclusive") is not True:
+        bad.append(f"A's /workspace mount is not exclusive: {str(ma)[:160]}")
+    else:
+        wait_mounted(ctx, aid, ma["id"])
+
+    ctx.reserve()
+    made = []
+
+    def create_b():
+        code, b, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(template=tpl, volumes=spec, wait=False),
+                             timeout=180, retry_503=False)
+        b = b if isinstance(b, dict) else {}
+        if code in (200, 201, 202) and b.get("id"):
+            made.append(b["id"])
+            ctx.adopt(b["id"])
+        return code, b
+
+    code, b = create_b()
+    if made:
+        raise Fail(f"B was created on the volume A holds exclusively: {made[0]}")
+    err_ok(bad, "create B while A holds the volume", code, b, {409}, {"volume_in_use"})
+    if code == 409 and (b.get("sandbox_id") != aid or b.get("holder_deleted") is not False or "retry_after" in b):
+        bad.append(f"B's refusal while A lives: sandbox_id {b.get('sandbox_id')}, holder_deleted {b.get('holder_deleted')}, "
+                   f"retry_after {b.get('retry_after')}")
+    code, s, _ = ctx.req("POST", f"/v1/sandboxes/{aid}/snapshot", {}, retry_503=False)
+    err_ok(bad, "memory snapshot of A", code, s, {409}, {"exclusive_volume"})
+
+    status = ctx.delete(aid)
+    if status not in (200, 202, 204, 404):
+        raise Fail(f"delete A -> {status}")
+    end = time.time() + 240
+    refusals = []
+    while time.time() < end and not made:
+        code, b = create_b()
+        if made:
+            break
+        retryable = code == 409 and bool(b.get("retry_after")) and (
+            (b.get("code") == "volume_in_use" and b.get("holder_deleted") is True) or b.get("code") == "volume_flushing")
+        if not retryable:
+            bad.append(f"create B after A's delete -> {code} {str(b)[:160]} (wanted 201, or a 409 with retry_after)")
+            break
+        refusals.append(b.get("code"))
+        time.sleep(min(float(b.get("retry_after") or 5), 10))
+    if not made:
+        bad.append(f"B was never created after A's delete ({len(refusals)} refusals: {sorted(set(refusals))})")
+    else:
+        ctx.wait_state(made[0], {"running"}, timeout=180)
+        mb = mount_of(ctx, made[0], "/workspace")
+        if not mb or mb.get("exclusive") is not True:
+            bad.append(f"B's /workspace mount is not exclusive: {str(mb)[:160]}")
+    raise_bad(bad, "exclusive mount on a template sandbox: ")
+
+
+@check("volume.deep.root_volume_goes_with_its_sandbox", "volume", kind="correctness", cost="heavy")
+def root_volume_goes_with_its_sandbox(ctx):
+    """A sandbox whose root disk is a volume is deleted: its root volume reads back while the box
+    lives and is gone (404) within three minutes of the delete, by the delete's own reap or the
+    minute reaper's pass over live sandbox-owned volumes (vol/rootVolume.ts reapRootVolumes). The
+    plan that pass reads with is asserted by stallReadIndexes.int.test.ts; this is what a caller sees."""
+    sid, _ = ctx.create(root_volume=True)
+    code, b, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+    roots = [m for m in (b.get("volume_mounts") or []) if m.get("mount_path") == "/"] if code == 200 and isinstance(b, dict) else []
+    if not roots or not roots[0].get("volume_id"):
+        raise Fail(f"no root mount on a root_volume sandbox: HTTP {code} {str(b)[:200]}")
+    vid = roots[0]["volume_id"]
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{vid}", timeout=30)
+    if code != 200:
+        raise Fail(f"the live sandbox's root volume -> {code}: {str(b)[:160]}")
+    t0 = time.time()
+    if ctx.delete(sid) not in (200, 202, 204, 404):
+        raise Fail("delete of the root_volume sandbox did not answer")
+    while True:
+        code, b, _ = ctx.req("GET", f"/v1/volumes/{vid}", timeout=30)
+        if code == 404:
+            break
+        if code != 200:
+            raise Fail(f"root volume read after delete -> {code}: {str(b)[:160]}")
+        if time.time() - t0 > 180:
+            raise Fail(f"the root volume {vid} outlived its deleted sandbox by 180 s")
+        time.sleep(5)
+    ctx.metric("root_volume_reaped_s", round(time.time() - t0, 1))
+
+
+@check("volume.deep.head_move_syncs_every_mount", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def head_move_syncs_every_mount(ctx):
+    """A drive volume mounted read/write in several sandboxes: a file written through the files API
+    (a head move, with no writer mount of its own) shows in every mount on its own, with no pull,
+    within 90 s. The head move's volume.sync commands go in one statement for all of them
+    (vol/driveSync.ts queueSyncs); the statement count is asserted by driveSyncBatched.int.test.ts,
+    this is what a caller sees."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("headsync", sync_mode="drive")
+            boxes = []
+            for _ in range(4):
+                sid, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+                m = mount_of(ctx, sid, "/data")
+                if not m:
+                    raise Fail(f"no /data mount on {sid}")
+                wait_mounted(ctx, sid, m["id"])
+                boxes.append(sid)
+            token = uuid.uuid4().hex.encode()
+            t0 = clock()
+            must_put(ctx, v, "/headsync.txt", token)
+            waiting = set(boxes)
+            while waiting:
+                for sid in list(waiting):
+                    out, rc, _ = ctx.exec(sid, "cat /data/headsync.txt 2>/dev/null", check_rc=False)
+                    if rc == 0 and out.strip().encode() == token:
+                        waiting.discard(sid)
+                if waiting and clock() - t0 > 90:
+                    raise Fail(f"{len(waiting)} of {len(boxes)} mounts never showed the head's new file in 90 s: {sorted(waiting)}")
+                if waiting:
+                    time.sleep(1)
+            ctx.metric("head_move_last_mount_s", round(clock() - t0, 1))
+        finally:
+            vols.cleanup()
+
+
+@check("volume.deep.override_size_class_1tib", "volume", kind="correctness", cost="heavy")
+def override_size_class_1tib(ctx):
+    """An org override raises the per-volume size to the 1024 GiB class (PATCH
+    /internal/admin/org-overrides/:org): on a tier whose ceiling is below 1 TiB (its stored budget is
+    derived from count x size, config.ts patchOrgOverride) it is refused without its own stored budget,
+    while a tier that already reaches 1 TiB names its budget and takes it without one; past 1 TiB a size that is not a class is refused, and with a budget it lands; GET /v1/volumes/limits then
+    reports 1 TiB per volume, a new volume's size_limit_bytes is a size class within that ceiling
+    and the guest mounts a filesystem of that size, and a file written there commits and reads
+    back. The org's override is put back as it was. Needs the
+    target's admin token (skipped without one)."""
+    from checks_load_cp import admin_req
+    if not g.admin_token(ctx):
+        raise Skip("no admin token for this target")
+    org = ctx.req("GET", "/v1/me")[1].get("orgId")
+    fields = ("volMaxGiB", "volMaxStoredGiB")
+
+    def patch(body):
+        r = admin_req(ctx, "PATCH", f"/internal/admin/org-overrides/{g.q(org)}", body)
+        return isinstance(r, dict) and r.get("ok") is True, r
+
+    with _VOL:
+        # Read the override under the lock: volume.big_class_mount_commit_cold_read holds it while
+        # the org is at the 10 PiB class, and a value read then would be put back as the org's own.
+        detail = admin_req(ctx, "GET", f"/internal/admin/orgs/{g.q(org)}/volume-limits")
+        if not isinstance(detail, dict) or "effective" not in detail:
+            raise Fail(f"volume-limits -> {str(detail)[:200]}")
+        was = {f: (detail.get("override") or {}).get(f) for f in fields}
+        # The org's budget now, written explicitly (0 = unlimited): the check raises the size, never the budget.
+        stored = detail["effective"].get("volMaxStoredGiB") or 0
+        vols = Vols(ctx)
+        try:
+            bad = []
+            ok, r = patch({"set": {"volMaxGiB": 1024}, "unset": ["volMaxStoredGiB"]})
+            tier_gib = int((detail.get("tier_defaults") or {}).get("volMaxGiB") or 0)
+            if tier_gib < 1024 and ok:
+                bad.append(f"volMaxGiB 1024 without a stored budget was accepted on tier {detail.get('tier')} "
+                           f"(ceiling {tier_gib} GiB): {str(r)[:160]}")
+            elif tier_gib >= 1024 and not ok:
+                bad.append(f"volMaxGiB 1024 on tier {detail.get('tier')}, whose own ceiling it is, was refused: {str(r)[:160]}")
+            ok, r = patch({"set": {"volMaxGiB": 2000, "volMaxStoredGiB": stored}})
+            if ok:
+                bad.append(f"volMaxGiB 2000, past the largest class, was accepted: {str(r)[:160]}")
+            ok, r = patch({"set": {"volMaxStoredGiB": stored, "volMaxGiB": 1024}})
+            if not ok:
+                raise Fail(f"volMaxGiB 1024 with a stored budget -> {str(r)[:200]}")
+            _, lim, _ = ctx.req("GET", "/v1/volumes/limits")
+            if int(lim.get("max_bytes_per_volume") or 0) != 1024 << 30:
+                bad.append(f"limits report {lim.get('max_bytes_per_volume')} bytes per volume, not 1 TiB")
+            # The 1024 GiB empty image may still be building on this object store: a create 503s until it is.
+            end = time.time() + 300
+            while True:
+                try:
+                    v, made = vols.make("tib")
+                    break
+                except Fail as e:
+                    if "503" not in str(e) or time.time() > end:
+                        raise
+                    time.sleep(10)
+            # A new volume may start below the ceiling and grow on demand, so its own size is the
+            # measure: a size class, at most the org's ceiling, and what the guest mounts.
+            limit = int(made.get("size_limit_bytes") or 0)
+            if limit not in [c << 30 for c in (10, 50, 100, 250, 500, 1024)] or limit > 1024 << 30:
+                bad.append(f"the new volume's size_limit_bytes {limit} is not a size class within the 1024 GiB ceiling")
+            sid, _ = ctx.create(volumes={"/data": {"volume": v}})
+            # statfs leaves out ext4's metadata (inode tables are 1/64 of the disk at -i 16384, plus
+            # the journal), so it reads 96-99% of the device: 1007 GiB at 1024, 97.9 GiB at 100.
+            size = int(ctx.exec(sid, "df -B1 --output=size /data | tail -1")[0].strip() or 0)
+            ctx.metric("new_volume_statfs_gib", round(size / (1 << 30), 1))
+            if not limit * 95 // 100 <= size <= limit:
+                bad.append(f"the mounted volume is {size} bytes, not its size_limit_bytes {limit} less ext4's metadata")
+            ctx.exec(sid, "head -c 8388608 /dev/urandom > /data/tib.bin && sha256sum /data/tib.bin > /root/tib.sum && sync")
+            want = ctx.exec(sid, "cut -d' ' -f1 /root/tib.sum")[0].strip()
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/volumes/%2Fdata/commit", {"wait": True}, timeout=120)
+            if code != 200:
+                bad.append(f"commit -> {code}: {str(b)[:160]}")
+            elif hashlib.sha256(get(ctx, v, "/tib.bin")[1]).hexdigest() != want:
+                bad.append("the file written on the 1 TiB volume did not read back")
+            raise_bad(bad)
+        finally:
+            vols.cleanup()
+            back = {"set": {f: x for f, x in was.items() if x is not None},
+                    "unset": [f for f, x in was.items() if x is None]}
+            if not back["set"]:
+                back.pop("set")
+            ok, r = patch(back)
+            if not ok:
+                ctx.note(f"the org override could not be put back ({str(r)[:160]}): {was}")
+
+
+@check("volume.deep.shared_volume_default_live_files_and_mounts", "volume", needs=("fleet",))
+def shared_volume_default(ctx):
+    """Where a host serves shared volumes, a create with no type makes a shared volume (vol/sharedfs.ts
+    createFsType); where none does it makes a block one and an explicit "sharedfs" answers 503
+    sharedfs_unavailable, a skip here. "type": "sharedfs" with a
+    sync_mode is refused. Its files API writes live (a
+    stamp, no commit): write, read, stat, list, If-Match, move, delete (copy is block only). Two read/write mounts
+    see each other's writes with no commit or pull. History works (vol/sharedfsHistory.ts): a commit,
+    of the volume or a mount, snapshots it as it is now; a tag names that commit, a restore to the tag
+    brings its content back, a fork at it reads it. A mount pull answers 422 sharedfs_unsupported, as
+    does the upload protocol; an exclusive mount is refused."""
+    tid, tpl = shared_template(ctx)
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            try:
+                v, made = vols.make("shared", type=None)
+            except Fail as e:
+                if "sharedfs_unavailable" in str(e):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes: {e}")
+                raise
+            if made.get("type") != "sharedfs":
+                # Where no host serves shared volumes a create with no type is block (api/volumes.ts
+                # createFsType); an explicit "sharedfs" then answers 503 sharedfs_unavailable.
+                code, b, _ = ctx.req("POST", "/v1/volumes", {"name": f"giga-sfs-probe-{uuid.uuid4().hex[:8]}", "type": "sharedfs"},
+                                     retry_503=False)
+                if code in (200, 201):
+                    ctx.req("DELETE", f"/v1/volumes/{(b or {}).get('id')}?missing_ok=true")
+                if code == 503 and "sharedfs_unavailable" in str(b):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes; a create with no type made a {made.get('type')} volume")
+                raise Fail(f"a create with no type made a {made.get('type')} volume, not sharedfs, "
+                           f"though an explicit sharedfs create answered {code}")
+            _shared_volume(ctx, v, tpl, vols)
+        finally:
+            vols.cleanup()
+
+
+def _shared_history(ctx, v, data, vols, bad):
+    """A shared volume's history (vol/sharedfsHistory.ts) on /data/bin.dat, which holds `data`: commit,
+    tag the commit, overwrite the file, restore to the tag, fork at the commit."""
+    code, cm, _ = ctx.req("POST", f"/v1/volumes/{v}/commit", {}, retry_503=False)
+    cid = cm.get("commit_id") if isinstance(cm, dict) else None
+    if code != 200 or not cid:
+        bad.append(f"a volume commit on a shared volume -> {code} {str(cm)[:160]}, not 200 with a commit_id")
+        return
+    code, one, _ = ctx.req("GET", f"/v1/volumes/{v}/commits/{g.q(cid)}")
+    if code != 200 or (one or {}).get("id") != cid:
+        bad.append(f"GET the commit {cid} -> {code} {str(one)[:160]}: the commit made no snapshot")
+    code, page, _ = ctx.req("GET", f"/v1/volumes/{v}/commits")
+    if code != 200 or cid not in {x.get("id") for x in (page or {}).get("commits") or []}:
+        bad.append(f"the commit {cid} is not in GET /commits ({code} {str(page)[:160]})")
+    if get(ctx, v, "/data/bin.dat", at=cid)[1] != data:
+        bad.append(f"/data/bin.dat as of the commit {cid} does not read back")
+    code, tg, _ = ctx.req("PUT", f"/v1/volumes/{v}/tags/t1", {"commit": cid}, retry_503=False)
+    if code != 200 or (tg or {}).get("commit_id") != cid:
+        bad.append(f"a tag of the commit -> {code} {str(tg)[:160]}, not 200 naming {cid}")
+    code, tags, _ = ctx.req("GET", f"/v1/volumes/{v}/tags")
+    if code != 200 or not any(x.get("name") == "t1" and x.get("commit_id") == cid for x in (tags or {}).get("tags") or []):
+        bad.append(f"GET /tags -> {code} {str(tags)[:160]}, no t1 at {cid}")
+    code, w, _ = put(ctx, v, "/data/bin.dat", b"overwritten")
+    if code != 201:
+        bad.append(f"overwriting /data/bin.dat before the restore -> {code} {str(w)[:120]}")
+    code, rs, _ = ctx.req("POST", f"/v1/volumes/{v}/restore", {"to": "t1"}, retry_503=False)
+    if code != 200 or not (rs or {}).get("id"):
+        bad.append(f"a restore to the tag -> {code} {str(rs)[:160]}, not 200 with a commit")
+    elif get(ctx, v, "/data/bin.dat")[1] != data:
+        bad.append("after a restore to the tag /data/bin.dat is not the tagged content")
+    name = f"giga-sfs-fork-{uuid.uuid4().hex[:8]}"
+    code, fk, _ = ctx.req("POST", f"/v1/volumes/{v}/fork", {"name": name, "at": cid}, retry_503=False)
+    if code in (200, 201):
+        vols.names.append((fk or {}).get("id") or name)
+    if code != 201 or (fk or {}).get("type") != "sharedfs":
+        bad.append(f"a fork of the shared volume -> {code} {str(fk)[:160]}, not 201 with a shared volume")
+    elif get(ctx, (fk or {}).get("id") or name, "/data/bin.dat")[1] != data:
+        bad.append("the fork at the commit does not read /data/bin.dat as it was")
+
+
+def _shared_volume(ctx, v, tpl, vols):
+    bad = []
+    code, b, _ = ctx.req("GET", f"/v1/volumes/{v}")
+    if code != 200 or b.get("type") != "sharedfs":
+        bad.append(f"GET the shared volume -> {code} type {(b or {}).get('type')}")
+    code, b, _ = ctx.req("POST", "/v1/volumes", {"name": f"giga-sfs-git-{uuid.uuid4().hex[:8]}", "type": "sharedfs", "sync_mode": "git"},
+                         retry_503=False)
+    if code == 201:
+        ctx.req("DELETE", f"/v1/volumes/{b.get('id')}?missing_ok=true")
+    err_ok(bad, "a sharedfs create with a sync_mode", code, b, {400}, {"bad_request"})
+    # Files API: live writes; the answer names the point it landed at as both
+    # its stamp and its commit_id (the id a read at= and a restore accept).
+    data = os.urandom(MIB) + b"tail"
+    code, w, h = put(ctx, v, "/data/bin.dat", data)
+    if code != 201 or not isinstance(w, dict) or not w.get("stamp") or w.get("commit_id") != w.get("stamp"):
+        raise Fail(f"PUT /data/bin.dat -> {code}: {str(w)[:160]}")
+    code, body, gh = get(ctx, v, "/data/bin.dat")
+    if code != 200 or body != data:
+        bad.append(f"GET /data/bin.dat -> {code}, {len(body or b'')} bytes, not what was written")
+    code, st, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path={g.q('/data/bin.dat')}")
+    if code != 200 or int((st or {}).get("size") or -1) != len(data):
+        bad.append(f"stat /data/bin.dat -> {code} {str(st)[:120]}")
+    code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/data")
+    names = {e.get("name") or (e.get("path") or "").rsplit("/", 1)[-1] for e in (ls or {}).get("entries") or (ls or {}).get("files") or []}
+    if code != 200 or "bin.dat" not in names:
+        bad.append(f"list /data -> {code} {str(ls)[:160]}")
+    # If-Match: the first write's ETag is stale once the file is written again.
+    first = next((x for k, x in (h or {}).items() if k.lower() == "etag"), None) or w.get("version")
+    code, w2, _ = put(ctx, v, "/data/bin.dat", data)
+    if code != 201 or not first or (w2 or {}).get("version") == first.strip('"'):
+        bad.append(f"a second write -> {code} {str(w2)[:120]}, version unchanged or no ETag on the first ({first!r})")
+    else:
+        code, r, _ = put(ctx, v, "/data/bin.dat", b"stale", if_match=first if first.startswith('"') else f'"{first}"')
+        err_ok(bad, "PUT with a stale If-Match", code, r, {412}, {"precondition_failed"})
+    # Copy is block only (api/volumes.ts SHAREDFS_BLOCK_ONLY); move and delete are not.
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/copy", {"src": "/data/bin.dat", "dst": "/copy/bin.dat"}, retry_503=False)
+    err_ok(bad, "a copy on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    put(ctx, v, "/tmp/m.bin", data)
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/move", {"src": "/tmp/m.bin", "dst": "/moved/bin.dat"})
+    if code not in (200, 201) or get(ctx, v, "/moved/bin.dat")[1] != data or get(ctx, v, "/tmp/m.bin")[0] != 404:
+        bad.append(f"move -> {code} {str(r)[:120]}, or the files are not where a move leaves them")
+    code, r, _ = ctx.req("DELETE", f"/v1/volumes/{v}/files?path={g.q('/moved')}&recursive=true")
+    if code not in (200, 204) or get(ctx, v, "/moved/bin.dat")[0] != 404:
+        bad.append(f"delete /moved -> {code} {str(r)[:120]}")
+    plan = {"path": "/up.bin", "size": 4 * MIB, "blocks": [hashlib.sha256(b"x").hexdigest()]}
+    code, r, _ = ctx.req("POST", f"/v1/volumes/{v}/files/upload", plan, retry_503=False)
+    err_ok(bad, "an upload plan on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    _shared_history(ctx, v, data, vols, bad)
+    # Two read/write mounts: each sees the other's writes, and the files API sees both, with no commit.
+    a, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    b, _ = ctx.create(template=tpl, volumes={"/data": {"volume": v}})
+    ma, mb = mount_of(ctx, a, "/data"), mount_of(ctx, b, "/data")
+    if not ma or not mb:
+        raise Fail(f"mounts at create: A {ma}, B {mb}")
+    wait_mounted(ctx, a, ma["id"])
+    wait_mounted(ctx, b, mb["id"])
+    if gsha(ctx, a, "/data/data/bin.dat") != sha(data):
+        bad.append("A does not see the files-API write at /data/data/bin.dat")
+    ctx.exec(a, "echo from-a > /data/a.txt")
+    ctx.exec(b, "echo from-b > /data/b.txt")
+    seen = {}
+
+    def both():
+        seen["a"] = ctx.exec(a, "cat /data/b.txt 2>/dev/null", check_rc=False)[0].strip()
+        seen["b"] = ctx.exec(b, "cat /data/a.txt 2>/dev/null", check_rc=False)[0].strip()
+        return seen["a"] == "from-b" and seen["b"] == "from-a"
+    try:
+        g.until(both, 30, 1, "each mount seeing the other's write")
+    except Fail:
+        bad.append(f"after 30 s A reads b.txt {seen.get('a')!r}, B reads a.txt {seen.get('b')!r}: writes are not live across mounts")
+    if get(ctx, v, "/a.txt")[1] != b"from-a\n" or get(ctx, v, "/b.txt")[1] != b"from-b\n":
+        bad.append("the files API does not see both mounts' writes")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{a}/volumes/{ma['id']}/commit", {}, retry_503=False)
+    if code != 200 or not (r or {}).get("commit_id"):
+        bad.append(f"a mount commit on a shared volume -> {code} {str(r)[:160]}, not 200 with a commit_id")
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{b}/volumes/{mb['id']}/pull", {}, retry_503=False)
+    err_ok(bad, "a mount pull on a shared volume", code, r, {422}, {"sharedfs_unsupported"})
+    c, _ = ctx.create(template=tpl)
+    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{c}/volumes/_", {"volume": v, "mount_path": "/x", "exclusive": True}, retry_503=False)
+    err_ok(bad, "an exclusive mount of a shared volume", code, r, {400}, {"bad_request"})
     raise_bad(bad)

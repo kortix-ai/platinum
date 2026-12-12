@@ -192,7 +192,7 @@ dbTest('the dedup ratio counts head bytes once, leaves out history, compression,
   console.log(`[dedup fixture] old ${Number(old!.ratio).toFixed(2)}x -> new ${v.dedup_ratio}x (with forks ${(d.all.logical / d.all.raw).toFixed(2)}x)`);
   expect(v.dedup_ratio).toBe(1.72);
   // File bytes of every head, forks at full size, over their stored bytes: compression included.
-  expect(v.storage_ratio).toBe(Math.round((20 * MiB / stored(40)) * 100) / 100);
+  expect(d.all.logical / d.all.stored).toBeCloseTo(20 * MiB / stored(40), 2);
   // The old figure fell under the new one: C's history and format 1 drag it down.
   expect(Number(old!.ratio)).toBeLessThan(1.2);
 
@@ -255,17 +255,9 @@ dbTest('an org past the slice threshold is measured across slices, and its censu
   expect(c.heads).toEqual({ measured: 3, of: 6 });
   expect(kinds.every(([, k]) => k.held === 0 && k.unreferenced === 0)).toBe(true);
 
-  // The status page's two ratios, side by side.
-  const { queryVolumes } = await import('../status');
-  const v = await queryVolumes();
-  // Other suites' orgs may have left figures: the ratios are over all of them.
-  const [agg] = await pg`SELECT sum((value->'all'->>'logical')::float8) FILTER (WHERE value->'all'->>'stored' IS NOT NULL) AS sl,
-      sum((value->'all'->>'stored')::float8) AS ss,
-      sum((value->'census'->>'logical')::float8) FILTER (WHERE (value->'census'->>'billed')::float8 > 0) AS bl,
-      sum((value->'census'->>'billed')::float8) AS bb
+  // Other suites' orgs may have left figures: the total is over all of them.
+  const [agg] = await pg`SELECT sum((value->'all'->>'stored')::float8) AS ss
     FROM region_state WHERE key LIKE 'vol.gc.dedup.org.%' AND updated_at > now() - interval '14 days'`;
-  expect(v.storage_ratio).toBe(Math.round((Number(agg!.sl) / Number(agg!.ss)) * 100) / 100);
-  expect(v.bill_ratio).toBe(Math.round((Number(agg!.bl) / Number(agg!.bb)) * 100) / 100);
   expect(Number(agg!.ss)).toBeGreaterThanOrEqual(stored);
 
   // A call that is not sliced measures every head, and the sample goes.

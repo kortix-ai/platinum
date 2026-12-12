@@ -1,0 +1,115 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-solver-hop",
+ "pr": 4270,
+ "commit": "94916088ea98e85fb58aff3ae7283712b60859ee",
+ "claim": "The control plane sees a CAPTCHA solve the moment the solver has it: Turnstile solve time p50 2108 to 662 ms on Dev.",
+ "metrics": [
+  {
+   "name": "Turnstile (real solver): control plane, solve row created to solved, p50",
+   "unit": "ms",
+   "before": 2108.0,
+   "after": 662.0,
+   "n_before": 8,
+   "n_after": 8,
+   "where": "dev",
+   "source": "scratch ab-hop.sh (TYPE=turnstile N=8 IDLE=5): e2e.ts MODE=local, Dev browsers (managed US exit, headless), the same agent (#4264's), the real solver, gh/main's or this commit's control plane run locally on one database, two processes side by side; browser_captcha_solves.latency_ms (ab-hop2-turnstile.jsonl). p90 5535 vs 4815 ms; an earlier run of the same A/B on this branch before its last pace change: 1482 vs 1048 ms (ab-hop-turnstile.jsonl)"
+  },
+  {
+   "name": "Turnstile (real solver): first getTaskResult after createTask",
+   "unit": "ms",
+   "before": 1004.0,
+   "after": 3.0,
+   "n_before": 8,
+   "n_after": 8,
+   "where": "dev",
+   "source": "the same runs: each solver call timed by the harness's fetch wrapper (start, duration, answer); medians of 1003-1008 vs 2-5 ms"
+  },
+  {
+   "name": "Turnstile (scrapingcourse.com sign-in): widget visible to the site accepting the token, p50",
+   "unit": "ms",
+   "before": 3002.0,
+   "after": 1572.0,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "the same runs (e2e_ms: in-page timestamps on the guest clock); in the other 3 runs of each arm the token was in the page before the widget drew; sitekey in the page to accepted, n=8 each: 4098 vs 2782 ms"
+  },
+  {
+   "name": "Lane stub solver (ready at 1.5 s, never holding): control plane, solve row created to solved, p50",
+   "unit": "ms",
+   "before": 2014.0,
+   "after": 1512.0,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "local",
+   "source": "scratch stub-latency.ts: lane-solver-stub.py (the lane's own file) on 127.0.0.1:18090, POST /v1/browser-captcha/solves through each tree's captchaGuestRoute on a migrated local database, n=10 each: gh/main 2012-2063 ms, this commit 1507-1524 ms (stub-latency.jsonl)"
+  },
+  {
+   "name": "reCAPTCHA v2 (real solver): idle time before each getTaskResult, mean",
+   "unit": "ms",
+   "before": 1002.0,
+   "after": 108.0,
+   "n_before": 16,
+   "n_after": 19,
+   "where": "dev",
+   "source": "scratch ab-hop.sh TYPE=recaptcha_v2 N=6 IDLE=5 (ab-hop-recaptcha_v2.jsonl): the gap from one solver call's answer to the next ask, over all asks of 6 solves per arm; this branch's 108 is one 1 s wait at a continuation (kept for the ask budget) over 19 asks. Solves took 4.4-36.6 s, so e2e at n=6 is inside that spread (p50 16399 vs 11609 ms)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (asking the solver: it holds an ask until the task is ready, 3 cases)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (a database with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha.ts all 3 fail: the first ask came 1009 ms after the task (bound 900), asks to a solver that answers at once came 1002 ms apart (bound 900), the continuation case took 3025 ms (bound 3000)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-speed.test.ts (the pace of asks, at most 120 in 5 minutes)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-speed.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha.ts the pace case fails: pollDelayMs(0) is 1000, not 500"
+  },
+  {
+   "id": "apps/api/src/browsers/auto.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/auto.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_solver.py::browsers.captcha_solve_seen_at_once",
+   "kind": "giga",
+   "command": "GIGA_MODULE=checks_browsers_captcha_solver python3 -I giga_flow.py .worktrees/captcha-solver-hop browsers_captcha_solve_seen_at_once agent-main.cjs '{}' 2: the check's own code on Dev through giga's Ctx: PASS 2/2 (real solver: the test sitekey refused free, answered to the agent). Its timed bound runs on the lanes only, at the pre-prod gate (PR lane runs are off)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "94916088ea98e85fb58aff3ae7283712b60859ee",
+   "detail": "This commit's control plane (run locally) with Dev browsers and the real solver: Turnstile solved 8 of 8 and accepted by the site 8 of 8, solve p50 662 ms; reCAPTCHA v2 solved 6 of 6",
+   "source": "ab-hop2-turnstile.jsonl and ab-hop-recaptcha_v2.jsonl (scratch e2e.ts MODE=local)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane runs it from the bench queue; Dev runs gh/main's control plane, so this one ran locally against Dev browsers and the real solver"
+  },
+  {
+   "what": "the check's timed assertion on the lane before merge",
+   "why": "only the lanes have the stub it times and PR lane runs are off; stub-latency.ts ran the same control-plane path against the lane's own stub file: 1507-1524 ms at this commit, 2012-2063 ms on gh/main, bound 1800"
+  }
+ ],
+ "rollback": "Revert the PR. No migration, no config.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4270",
+  "https://github.com/kortix-ai/platinum/pull/4264"
+ ]
+}

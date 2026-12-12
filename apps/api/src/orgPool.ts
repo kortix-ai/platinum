@@ -32,9 +32,31 @@ type Exec = { execute: (q: any) => Promise<any> };
 const SUPPLY_TTL_MS = 30_000;
 let supplyCache: { at: number; value: Supply | null } | null = null;
 
-/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios. */
-export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Supply | null> {
-  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) return supplyCache.value;
+/** A background read of the supply (regionSupply `ahead`) in flight. */
+let supplyAhead: Promise<unknown> | null = null;
+
+/** Placeable supply of this region: ready, uncordoned, heartbeating hosts × the allocation ratios.
+ *  `ahead` (a fast warm-pool claim, browsers/warmPool.ts; a create, api/sandboxes.ts createSupply): an entry at least half its TTL old is
+ *  answered as it is and read again in the background, so steady callers never wait for the read; no
+ *  entry is ever served past the TTL. */
+export async function regionSupply(ex: Exec = db, now = Date.now(), ahead = false): Promise<Supply | null> {
+  if (supplyCache && now - supplyCache.at < SUPPLY_TTL_MS) {
+    if (ahead && !supplyAhead && now - supplyCache.at >= SUPPLY_TTL_MS / 2) {
+      const sent = Date.now();
+      // A background read that failed keeps the entry it was refreshing: storing its null
+      // would drop the share ceiling for a whole TTL on one dropped connection. The entry
+      // still expires at its own TTL, and the next foreground read answers then.
+      supplyAhead = readSupply(ex).then((value) => { if (value) supplyCache = { at: sent, value }; }).finally(() => { supplyAhead = null; });
+    }
+    return supplyCache.value;
+  }
+  const value = await readSupply(ex);
+  supplyCache = { at: now, value };
+  return value;
+}
+
+/** One read of the region's supply; null when it fails (logged). */
+async function readSupply(ex: Exec): Promise<Supply | null> {
   let value: Supply | null = null;
   try {
     const rows = await ex.execute(sql`
@@ -56,7 +78,6 @@ export async function regionSupply(ex: Exec = db, now = Date.now()): Promise<Sup
     console.warn(`[org-pool] region supply unavailable, share ceiling not applied: ${e?.message ?? e}`);
     value = null;
   }
-  supplyCache = { at: now, value };
   return value;
 }
 
@@ -99,15 +120,36 @@ export async function orgPoolViolation(
   ex: Exec, orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeId?: string,
 ): Promise<PoolRefusal | null> {
   const pool = effectiveOrgPool(orgId, await regionSupply());
-  const rows = await ex.execute(sql`
+  return poolViolationForUsage(pool, await orgPoolUsage(ex, orgId, excludeId), addCpu, addRamMb, addDiskGb);
+}
+
+/** What the org holds allocated here now: the sum orgPoolViolation checks, minus `excludeId`. */
+export async function orgPoolUsage(ex: Exec, orgId: string, excludeId?: string): Promise<{ cpu: number; ramMb: number; diskGb: number }> {
+  return orgPoolUsageOf(await ex.execute(orgPoolUsageStatement(orgId, excludeId)));
+}
+
+/** orgPoolUsage's statement, for a caller that sends it in a pipelined batch. */
+export function orgPoolUsageStatement(orgId: string, excludeId?: string) {
+  return sql`
     SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::bigint AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-       AND id <> COALESCE(${excludeId ?? null}, '__none__')`) as any;
+       -- A warm-pool browser (browsers/warmPool.ts) is platform inventory until a create claims it
+       -- (sandbox_spawn_check_pool, migration 0239, reads the same).
+       AND (metadata->>'pool') IS DISTINCT FROM 'true'
+       AND id <> COALESCE(${excludeId ?? null}, '__none__')`;
+}
+
+/** orgPoolUsage's answer from its statement's rows. */
+export function orgPoolUsageOf(rows: any): { cpu: number; ramMb: number; diskGb: number } {
   const u = (Array.isArray(rows) ? rows : rows?.rows ?? [])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
-  const used = { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) };
+  return { cpu: Number(u.cpu), ramMb: Number(u.ram_mb), diskGb: Number(u.disk_gb) };
+}
+
+/** Evaluate an authoritative post-commit usage snapshot with the SAME policy. */
+export function poolViolationForUsage(pool: ReturnType<typeof effectiveOrgPool>, used: { cpu: number; ramMb: number; diskGb: number }, addCpu: number, addRamMb: number, addDiskGb: number): PoolRefusal | null {
   const check = (resource: PoolResource, usedV: number, add: number, cap: number, configured: number, ceiling: number | null): PoolRefusal | null =>
     usedV + add > cap ? { resource, used: usedV, adding: add, cap, configured, share_ceiling: ceiling } : null;
   return check('cpu', used.cpu, addCpu, pool.maxTotalCpu, pool.configured.maxTotalCpu, pool.ceiling.cpu)

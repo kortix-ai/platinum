@@ -30,7 +30,7 @@
 // Setup, fixtures and the fake host run outside any context and are not counted.
 //
 // Sequencing is a virtual clock. Every counted statement's reply is held back by
-// the same latency (CPRT_LATENCY_MS, default 25; prod is ~14), so the run behaves
+// the same latency (CPRT_LATENCY_MS, default 60; prod is ~14), so the run behaves
 // like prod: the database is the slow part and CPU is free. A statement's depth
 // is 1 + the highest depth among the request's statements that had COMPLETED
 // when it was issued:
@@ -39,11 +39,16 @@
 //   an early read awaited later    overlaps whatever ran beside it
 //   BEGIN + first statement        same depth (BEGIN is pipelined); COMMIT is +1
 // <s>_db_rt is the clock (highest completed depth) when the response returns.
-// Fire-and-forget work cannot inflate it: at a fixed latency a detached chain
-// cannot complete a deeper statement before the awaited chain gets that deep.
 // The count depends only on the order of events, as long as the CPU between two
-// statements stays well under the injected latency; every scenario runs several
-// times and the run fails (exit 3) if they disagree.
+// statements stays well under the injected latency. Past it, detached work CAN
+// inflate the count: a subpath-mount create issues two volume_subimages touches
+// it never awaits, and when the work before its next read ran past 25 ms the
+// touches completed first and that read counted one level deeper. On the busy
+// bench CP create_mounts_subpath and create_named_idem_mounts came back 8/9 in
+// 31 of 117 runs at 25 ms; at 60 ms 12 of 12 iterations agreed, and every
+// scenario's totals are the same at 25 and 60 ms (2026-11-09). Hence 60, which
+// costs nothing (the gaps between iterations dominate the run). Every scenario
+// runs several times and the run fails (exit 3) if their totals disagree.
 //
 // One statement is one round trip. A cold prepared statement costs a second one
 // on the wire (Parse/Describe); prod's warm-on-open pool hides most of those, and
@@ -76,18 +81,44 @@
 //        cold boot of an uploaded public template, no volumes, secrets or network
 //        policy. Checked: 201, one sandbox.create on the host, one audit row;
 //        the fake host then reports it running.
+// Real traffic shapes (operator's Nov 7 sample) are included by default:
+// create_named             named, unkeyed, no mounts (the CI-runner org)
+// create_named_idem        named AND keyed, no mounts
+// create_named_idem_mounts named AND keyed, optional folder drives (Kortix)
+//                         Both named creates and mounted creates resolve the
+//                         template by NAME, never a tpl_ id.
+// start_mounts            resident memory resume with two parked held optional
+//                         folder drives, as on stopped Kortix boxes.
+// create_wait, create_named_wait, create_named_idem_mounts_wait
+//                         the same creates with ?wait_for_state=running, the SDK
+//                         and CLI default (sdk-py create, `pt sandbox create`).
+//                         The host is slow, as for start: the count is round trips
+//                         to the spawn commit + round trips after the host's report.
+//                         2026-11-15: all 1,583 prod creates in 6 h used a template
+//                         with a region and no GPU, so those branches stay uncounted.
+// create_kortix_shape      named, keyed, waited; one drive mounted twice using
+//                         legacy array volume_id/mount_path/subpath entries with
+//                         omitted share/required (required, private, read/write).
+//                         The optional node-share fixtures above remain controls.
+// from_snapshot_wait       POST /v1/sandboxes/from-snapshot?wait_for_state=running, a
+//                         new sandbox from a user snapshot on the host that holds it
+//                         (the snapshot benchmarks' restore). Slow host as above. Also
+//                         prints <s>_complete_db_rt / _stmts: the host report's own
+//                         round trips before the waiting request answered, which run in
+//                         the host's request and stand between its report and the answer.
+// Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
 // The /v1 middleware is server.ts's, rebuilt from the same exported functions in
 // the same order (server.ts starts its loops and listener at import): keep
-// v1Middleware below in step with it. Not exercised: warm-pool claims, volume
-// mounts, relocation/unarchive, multi-host placement, cross-region forwarding.
+// v1Middleware below in step with it. Not exercised: warm-pool claims,
+// relocation/unarchive, multi-host placement, cross-region forwarding.
 //
 //   scripts/cp-roundtrips.sh   brings its own Postgres 16, migrates it, runs this
 //   cd apps/api && DATABASE_URL=postgres://u:p@127.0.0.1:PORT/db bun scripts/cp-roundtrips.ts
 //     (a loopback, migrated database with no live hosts but this script's own)
 //
-// Env: CPRT_LATENCY_MS (25), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
+// Env: CPRT_LATENCY_MS (60), CPRT_ITERATIONS (3), CPRT_GAP_S (10),
 // CPRT_TRACE=1 (every statement with its depth and phase, to stderr),
 // CPRT_ONLY=create_mounts_subpath,... (count only these scenarios).
 
@@ -98,7 +129,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 const API_DIR = join(import.meta.dir, '..');
-const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 25));
+const LATENCY_MS = Math.max(1, Number(process.env.CPRT_LATENCY_MS ?? 60));
 const ITERATIONS = Math.max(1, Number(process.env.CPRT_ITERATIONS ?? 3));
 const GAP_MS = Math.max(0, Number(process.env.CPRT_GAP_S ?? 10)) * 1000;
 const TRACE = process.env.CPRT_TRACE === '1';
@@ -123,6 +154,21 @@ const url = process.env.DATABASE_URL ?? '';
 // sandbox's host region; a single-region CP skips that).
 process.env.PT_REGION ??= 'eu-west';
 process.env.PT_DB_POOL_MONITOR ??= '0';
+// The request pool recycles a connection after 120-150 s (db/poolSize.ts
+// requestLifetimeS). A full run lasts longer, and with replies held back a
+// recycle landed inside a transaction: `write CONNECTION_CLOSED`, HTTP 500, on
+// two of three full runs at 60 ms on the bench (2026-11-09). Recycling guards
+// prod's plan cache and write-dead backends; a count needs neither.
+process.env.PT_DB_REQUEST_LIFETIME_S ??= '3600';
+// Volumes follow object storage, as on prod. A placeholder bucket: the counted
+// routes make no object call, and a stray one fails at once.
+process.env.PT_S3_BUCKET ??= 'cprt';
+process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:1';
+process.env.PT_S3_ACCESS_KEY ??= 'cprt';
+process.env.PT_S3_SECRET_KEY ??= 'cprt';
+// Throwaway keyring for the secret-bearing fixture only, never a deployed key.
+process.env.PT_SECRETS_ACTIVE_KID ??= 'CPRT';
+process.env.PT_SECRETS_KEY_CPRT ??= '41'.repeat(32);
 const HOST_DC = process.env.CPRT_HOST_DC ?? 'fr-par';
 
 // A stand-in volume gateway for sub_path mounts. A create stats each mount's
@@ -304,6 +350,7 @@ const { hostsRoute } = await import('../src/api/hosts');
 const { sha256Hex } = await import('../src/crypto');
 const { makeOrg, makeCreditAccount, makeSandbox } = await import('../src/test/factories');
 const { newCommitId, newVolumeId } = await import('../src/vol/paths');
+const { sealSecret } = await import('../src/orgSecrets/crypto');
 
 // server.ts, in order: request start, authMiddleware, auditSafetyNet, the write
 // gate (suspension and tombstone together, then the spend caps),
@@ -379,8 +426,6 @@ const PROD_APP_CONFIG: Record<string, unknown> = {
   'flags.webhook_secret_aad': true,
   'flags.cell_runtime_enabled': true,
   'flags.tier_auto_upgrade': true,
-  'flags.volumes_enabled': true,
-  'flags.vol_v1_enabled': true,
   'flags.vol_root_volume_enabled': true,
   'flags.shared_volumes_enabled': true,
   'flags.shared_volume_creation_enabled': true,
@@ -404,6 +449,8 @@ await loadConfig(); // as server.ts does at boot: app_config, not the code defau
 const RUN = `${process.pid.toString(36)}${realNow().toString(36)}`;
 const HOST = `host_cprt_${RUN}`;
 const TPL = `tpl_cprt_${RUN}`;
+// Distinct from the id so name-based creates cannot enter mountReadId.
+const TPL_NAME = `cprt-template-${RUN}`;
 const CAPTURE_TOKEN = 'cmd_01KZQFF8GS00000000000000T2';
 const GENERATION = '1786663000123-0123456789abcdef0123456789abcdef';
 let seq = 0;
@@ -434,7 +481,7 @@ const resetHost = () => pg`
   WHERE id = ${HOST}`;
 await resetHost();
 await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, region, manifest_s3_key, created_at)
-         VALUES (${TPL}, ${TPL}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, 'ready', ${HOST_DC}, ${`templates/${TPL}/manifest.json`}, now())`;
+         VALUES (${TPL}, ${TPL_NAME}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, 'ready', ${HOST_DC}, ${`templates/${TPL}/manifest.json`}, now())`;
 
 type Tenant = { orgId: string; userId: string; token: string };
 /** A new org with credit, an owner, and a user-minted '*' API key. */
@@ -491,18 +538,20 @@ async function mountedVolume(t: Tenant): Promise<string> {
  * head is already derived, as in steady state, so no derivation is waited for.
  */
 const SUBPATHS = ['Company', 'Users/cprt'];
-async function subpathVolume(t: Tenant): Promise<string> {
+async function subpathVolume(t: Tenant, subpaths = SUBPATHS): Promise<string> {
   const vol = await mountedVolume(t);
   const [v] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${vol}` as any[];
-  for (const [i, sp] of SUBPATHS.entries()) {
+  for (const [i, sp] of subpaths.entries()) {
     await pg`INSERT INTO volume_subimages (volume_id, commit_id, sub_path, image_sha, index_sha, size_bytes)
              VALUES (${vol}, ${v.head_commit_id}, ${sp}, ${String(i + 1).repeat(64)}, ${String(i + 3).repeat(64)}, 1073741824)`;
   }
   return vol;
 }
 
-/** The host agent: claim the sandbox's pending command and report it running. */
-async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<boolean> {
+/** The host agent: claim the sandbox's pending command and report it running. `completion`, when given, counts
+ *  the report's own round trips (POST /internal/hosts/:id/commands/complete): they stand between the host's
+ *  report and the waiting request's answer, but run in the host's request, not in the counted one. */
+async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: Trace): Promise<boolean> {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     const [cmd] = await pg`SELECT id, op FROM host_commands
@@ -511,9 +560,17 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
       await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now(), attempts = attempts + 1 WHERE id = ${cmd.id}`;
       const [row] = await pg`SELECT internal_ip FROM sandboxes WHERE id = ${sandboxId}` as any[];
       hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
-      const res = await hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
+      const report = () => hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
+        body: JSON.stringify(cmd.op === 'sandbox.stop' ? {
+          // What a current agent reports for a stop that saved memory
+          // (host-agent main.go sandbox.stop + stopCompletionResult): the
+          // stopped state, the stop's own id as the snapshot capture token, and
+          // memorySaved in the result.
+          commandId: cmd.id, status: 'done',
+          result: { ok: true, memorySaved: true },
+          sandboxStateUpdate: { sandboxId, state: 'stopped', snapCaptureToken: cmd.id },
+        } : {
           // What a current agent reports for a start it resumed from memory
           // (host-agent snapshotStartCompletionResult): the restore it did.
           commandId: cmd.id, status: 'done',
@@ -521,6 +578,8 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
+      const res = completion ? await als.run(completion, report) : await report();
+      completion?.end();
       if (res.status !== 200) log(`fake host: completing ${cmd.op} answered ${res.status}: ${await res.text()}`);
       return res.status === 200;
     }
@@ -538,11 +597,27 @@ async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
     if (cmd) break;
     await Bun.sleep(1);
   }
+  await reportWhenParked(t, sandboxId);
+}
+
+/** The same for a waited create, whose sandbox id exists only once the request made it:
+ *  the org's pending sandbox.create names it. */
+async function slowHostCompletesCreate(t: Trace, orgId: string): Promise<void> {
+  let sandboxId = '';
+  while (!t.ended && !sandboxId) {
+    const [cmd] = await pg`SELECT hc.sandbox_id FROM host_commands hc JOIN sandboxes s ON s.id = hc.sandbox_id
+      WHERE s.org_id = ${orgId} AND hc.op = 'sandbox.create' AND hc.status = 'pending' LIMIT 1` as any[];
+    if (cmd) sandboxId = cmd.sandbox_id; else await Bun.sleep(1);
+  }
+  if (sandboxId) await reportWhenParked(t, sandboxId);
+}
+
+async function reportWhenParked(t: Trace, sandboxId: string, completion?: Trace): Promise<void> {
   while (!t.ended && (t.inflight > 0 || performance.now() - t.lastActivity < 3 * LATENCY_MS)) await Bun.sleep(2);
   if (t.ended) return;
   const visible = t.visibility();
   if (visible && visible.depth < t.clock) t.clock = visible.depth;
-  await hostCompletes(sandboxId);
+  await hostCompletes(sandboxId, undefined, completion);
 }
 
 // ── one request ──────────────────────────────────────────────────────────────
@@ -550,6 +625,8 @@ async function slowHostCompletes(t: Trace, sandboxId: string): Promise<void> {
 type Result = {
   label: string; status: number; body: any;
   rt: number; stmts: number; tx: number; bgStmts: number; preRt: number; preStmts: number;
+  /** from_snapshot_wait: the host report's own round trips and statements (hostCompletes' `completion`). */
+  completeRt?: number; completeStmts?: number;
   phases: Map<string, { rt: number; stmts: number }>;
 };
 
@@ -596,13 +673,13 @@ const fail = (label: string, problems: string[]) => {
   if (problems.length) throw new Error(`${label}: the request did not do its work, so its count means nothing: ${problems.join('; ')}`);
 };
 
-async function startOnce(label: string, t: Tenant, id: string): Promise<Result> {
+async function startOnce(label: string, t: Tenant, id: string, mounted = false): Promise<Result> {
   await resetHost();
   const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/start?wait_for_state=running&wait_timeout_ms=10000`, {
     method: 'POST', headers: headers(t),
   }), (trace) => slowHostCompletes(trace, id));
   const [row] = await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[];
-  const cmds = await pg`SELECT op, status, payload FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  const cmds = await pg`SELECT op, status, payload, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[];
   await flushAudit();
   const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.start' AND resource_id = ${id}` as any[];
   const problems: string[] = [];
@@ -612,6 +689,18 @@ async function startOnce(label: string, t: Tenant, id: string): Promise<Result> 
   if (row?.state !== 'running') problems.push(`row state ${row?.state}`);
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.start' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
   else if (!cmds[0].payload?.snapRefs) problems.push('the start carried no snapRefs (not the resident start path)');
+  if (mounted) {
+    if (cmds[0]?.host_id !== HOST) problems.push(`not resident: start on ${cmds[0]?.host_id}`);
+    const rows = await pg`SELECT state, host_id, retry_at, required, share_requested, share_effective
+      FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL` as any[];
+    // Real stopped Kortix boxes have parked held optional drives. The start
+    // makes both due again, without assigning them devices until retry attaches.
+    if (rows.length !== 2 || rows.some((m: any) => m.state !== 'pending' || m.host_id !== HOST || !m.retry_at
+      || m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private')) {
+      problems.push(`held start mount rows ${JSON.stringify(rows)}`);
+    }
+    if (cmds[0]?.payload?.volMounts?.length) problems.push('held optional drives unexpectedly received boot devices');
+  }
   if (aud.n !== 1) problems.push(`sandbox.start audit rows: ${aud.n}`);
   fail(label, problems);
   return r;
@@ -667,14 +756,69 @@ async function deleteOnce(label: string, t: Tenant, id: string): Promise<Result>
   return r;
 }
 
-async function createOnce(label: string, t: Tenant): Promise<Result> {
+/** POST /v1/sandboxes/:id/stop, waited the way a user waits for a stopped box
+ *  (prod probe 2026-11-22: stop p50 ~470 ms, the slowest lifecycle call after
+ *  create). The host reports only once the request is parked, as on a real
+ *  stop, so what is counted is the request's own work: claim + enqueue, the
+ *  wait, and reading back the stop record. */
+async function stopOnce(label: string, t: Tenant, id: string): Promise<Result> {
   await resetHost();
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
-    method: 'POST', headers: headers(t), body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2 }),
-  }));
+  const r = await traced(label, () => api.request(`/v1/sandboxes/${id}/stop?wait_for_state=stopped&wait_timeout_ms=10000`, {
+    method: 'POST', headers: headers(t),
+  }), (trace) => slowHostCompletes(trace, id));
+  const [row] = await pg`SELECT state, snap_capture_token FROM sandboxes WHERE id = ${id}` as any[];
+  const cmds = await pg`SELECT id, op, status FROM host_commands WHERE sandbox_id = ${id}` as any[];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.stop' AND resource_id = ${id}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 200) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (r.body?.state !== 'stopped') problems.push(`answered state ${r.body?.state}`);
+  if (r.body?.memory_saved !== true) problems.push(`answered memory_saved ${r.body?.memory_saved}, not true`);
+  if (row?.state !== 'stopped') problems.push(`row state ${row?.state}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.stop' || cmds[0].status !== 'done') problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status]))}`);
+  else if (row?.snap_capture_token !== cmds[0].id) problems.push('the stop\'s capture token was not recorded');
+  if (aud.n !== 1) problems.push(`sandbox.stop audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
+// A waited create: the fake host reported it during the request, so the request
+// answered 201 with the box running and its one command is done.
+const WAITED = '?wait_for_state=running&wait_timeout_ms=10000';
+const waitedRunning = (r: Result, cmds: any[]) =>
+  r.status === 201 && r.body?.state === 'running' && cmds.length === 1 && cmds[0].status === 'done';
+
+// create_named_secrets exercises the same named/keyed first-create contract
+// with two bound credentials. No observed production share is claimed.
+// Both rules must already carry persisted placeholders when boot is enqueued.
+// Legacy unnamed creates remain controls. Nov 7 traffic is named: the CI-runner org
+// unkeyed, Kortix keyed AND named (almost always mounted).
+async function createOnce(label: string, t: Tenant, idem = false, named = false, wait = false, secrets = false): Promise<Result> {
+  await resetHost();
+  const secretIds: string[] = [];
+  if (secrets) {
+    await pg`UPDATE hosts SET secret_policy_v = 2, metadata = metadata || ${pg.json({ netPolicyV: 2 })}::jsonb WHERE id = ${HOST}`;
+    for (const [i, host] of ['api.cprt.invalid', 'other.cprt.invalid'].entries()) {
+      const id = `sec_${String(++seq).padStart(26, '0')}`;
+      const name = `cprt-secret-${RUN}-${seq}`;
+      const ctx = { purpose: 'org_secret.value' as const, orgId: t.orgId, secretId: id, gen: 1,
+        allow: [host], headers: ['authorization'], onEcho: 'block' as const };
+      const enc = sealSecret(`cprt-throwaway-value-${i}`, ctx);
+      await pg`INSERT INTO org_secrets (id, org_id, name, allow, headers, current_gen, on_echo)
+        VALUES (${id}, ${t.orgId}, ${name}, ${pg.json(ctx.allow)}, ${pg.json(ctx.headers)}, 1, 'block')`;
+      await pg`INSERT INTO org_secret_versions (secret_id, gen, value_enc) VALUES (${id}, 1, ${pg.json(enc)})`;
+      secretIds.push(id);
+    }
+  }
+  const key = idem ? `cprt-${label}-${++seq}` : undefined;
+  const name = named ? `cprt-named-${RUN}-${++seq}` : undefined;
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
+    method: 'POST', headers: { ...headers(t), ...(key ? { 'idempotency-key': key } : {}) },
+    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, ...(secrets ? { secrets: secretIds } : {}) }),
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, status, host_id FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   await flushAudit();
   const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
@@ -683,6 +827,19 @@ async function createOnce(label: string, t: Tenant): Promise<Result> {
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || cmds[0].host_id !== HOST) problems.push(`commands ${JSON.stringify(cmds)}`);
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
   if (aud.n !== 1) problems.push(`sandbox.create audit rows: ${aud.n}`);
+  if (secrets && id) {
+    const bindings = await pg`SELECT id, secret_id, placeholder, revoked_at FROM sandbox_secret_bindings WHERE sandbox_id = ${id} ORDER BY id`;
+    const rules = cmds[0]?.payload?.egress?.rules;
+    if (bindings.length !== 2 || bindings.some(b => b.revoked_at || !secretIds.includes(b.secret_id))) problems.push('missing live credential bindings');
+    for (const [i, host] of ['api.cprt.invalid', 'other.cprt.invalid'].entries()) {
+      const binding = bindings.find(b => b.secret_id === secretIds[i]);
+      const rule = Array.isArray(rules) ? rules.find((rule: any) => rule.host === host) : null;
+      if (!binding || !/^pt_secret_/.test(binding.placeholder) || rule?.headers?.authorization !== binding.placeholder) problems.push(`boot credential rule missing for ${host}`);
+    }
+    if (cmds[0]?.payload?.egress?.domains?.length !== 0 || cmds[0]?.payload?.egress?.proxy !== true) problems.push('default-open credential egress changed');
+    if (JSON.stringify(r.body).includes('pt_secret_') || JSON.stringify(cmds[0]?.payload).includes('cprt-throwaway-value-')) problems.push('credential or placeholder leaked');
+  }
+  if (named && id) await checkNamedCreate(t, id, name!, key, r.body, problems);
   fail(label, problems);
   return r;
 }
@@ -693,9 +850,16 @@ async function createOnce(label: string, t: Tenant): Promise<Result> {
 //   HOST, and the host's report.
 //
 // create_mounts_opt  the same two mounts as Kortix sends them: each asks for
-//   share "node" and is optional (required: false). Node share is off, as on
-//   prod, so both run private with share_fallback_reason flag_off. Like
-//   Kortix's, the request carries an Idempotency-Key (a fresh one: no replay).
+//   share "node" and is optional (required: false). Both run private: a block
+//   volume never runs node share (#3585, share_fallback_reason block_private),
+//   and with node share off the reason is flag_off. Like Kortix's, the request
+//   carries an Idempotency-Key (a fresh one: no replay).
+/** The two reasons an optional node-share mount runs private on this fixture:
+ *  node share switched off (flag_off), or a block volume, which since #3585
+ *  never runs node share (block_private). Either is the request having done its
+ *  work; anything else is not. */
+const PRIVATE_FALLBACK = new Set(['flag_off', 'block_private']);
+
 async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<Result> {
   await resetHost();
   const [a, b] = [await mountedVolume(t), await mountedVolume(t)];
@@ -714,7 +878,7 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
   if (rows.length !== 2 || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
-  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || m.share_fallback_reason !== 'flag_off')) {
+  if (opt && rows.some((m: any) => m.required !== false || m.share_requested !== 'node' || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
     problems.push(`optional node-share rows ${JSON.stringify(rows)}`);
   }
   if (!ran || row?.state !== 'running') problems.push(`after the host's report: ${row?.state}`);
@@ -725,30 +889,64 @@ async function createMountsOnce(label: string, t: Tenant, opt = false): Promise<
 // create_mounts_subpath: Kortix's own shape. One drive mounted twice, at
 // /drives/company (Company) and /drives/me (Users/<name>), both optional node
 // shares like create_mounts_opt, with an Idempotency-Key.
-async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result> {
+async function createSubpathMountsOnce(label: string, t: Tenant, named = false, wait = false, legacyRequired = false): Promise<Result> {
   await resetHost();
-  const drive = await subpathVolume(t);
+  const subpaths = legacyRequired ? ['Company', 'Users/probe'] : SUBPATHS;
+  const drive = await subpathVolume(t, subpaths);
   const extra = { share: 'node', required: false };
   const calls0 = gatewayCalls.length;
-  const r = await traced(label, () => api.request('/v1/sandboxes', {
-    method: 'POST', headers: { ...headers(t), 'idempotency-key': `cprt-${label}-${Math.random().toString(36).slice(2)}` },
-    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: {
+  const key = `cprt-${label}-${++seq}`;
+  const name = named ? `cprt-named-mount-${RUN}-${++seq}` : undefined;
+  const r = await traced(label, () => api.request(`/v1/sandboxes${wait ? WAITED : ''}`, {
+    method: 'POST', headers: { ...headers(t), 'idempotency-key': key },
+    body: JSON.stringify({ template: named ? TPL_NAME : TPL, name, cpu: 1, ram_mb: 512, disk_gb: 2, volumes: legacyRequired ? [
+      // Deliberately omit share, required and mode: exercise the actual legacy
+      // defaults, not the optional node-share fast path under another name.
+      { volume_id: drive, mount_path: '/drive/company', subpath: `/${subpaths[0]}` },
+      { volume_id: drive, mount_path: '/drive/me', subpath: `/${subpaths[1]}` },
+    ] : {
       '/drives/company': { volume: drive, subdir: `/${SUBPATHS[0]}`, ...extra },
       '/drives/me': { volume: drive, subdir: `/${SUBPATHS[1]}`, ...extra },
     } }),
-  }));
+  }), wait ? (trace) => slowHostCompletesCreate(trace, t.orgId) : undefined);
   const id = r.body?.id;
-  const cmds = id ? await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
-  const rows = id ? await pg`SELECT sub_path, host_id, mounted_commit_id FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
-  const ran = id ? await hostCompletes(id) : false;
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const rows = id ? await pg`SELECT id, volume_id, mount_path, sub_path, read_only, host_id, mounted_commit_id, required, retry_at, share_requested, share_effective, share_fallback_reason FROM volume_mounts WHERE sandbox_id = ${id} AND unmounted_at IS NULL ORDER BY sub_path` as any[] : [];
+  const ran = id ? (wait ? waitedRunning(r, cmds) : await hostCompletes(id)) : false;
   const [row] = id ? await pg`SELECT state FROM sandboxes WHERE id = ${id}` as any[] : [];
   const problems: string[] = [];
   if (r.status !== 201) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
   const mounts = cmds[0]?.payload?.volMounts;
   if (cmds.length !== 1 || cmds[0].op !== 'sandbox.create' || !Array.isArray(mounts) || mounts.length !== 2) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => ({ op: c.op, volMounts: c.payload?.volMounts?.length })))}`);
-  if (rows.length !== 2 || rows.map((m: any) => m.sub_path).join(',') !== [...SUBPATHS].sort().join(',') || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  if (rows.length !== 2 || rows.map((m: any) => m.sub_path).join(',') !== [...subpaths].sort().join(',') || rows.some((m: any) => m.host_id !== HOST)) problems.push(`mount rows ${JSON.stringify(rows)}`);
+  if (named && id) {
+    await checkNamedCreate(t, id, name!, key, r.body, problems);
+    if (!legacyRequired && rows.some((m: any) => m.required !== false || m.share_requested !== 'node'
+      || m.share_effective !== 'private' || !PRIVATE_FALLBACK.has(m.share_fallback_reason))) {
+      problems.push(`named optional node-share rows ${JSON.stringify(rows)}`);
+    }
+  }
+  if (legacyRequired) {
+    if (cmds[0]?.host_id !== HOST) problems.push(`command host ${cmds[0]?.host_id}`);
+    if (rows.some((m: any) => m.volume_id !== drive || m.required !== true || m.read_only !== false
+      || m.retry_at !== null || m.share_requested !== null || m.share_effective !== null || m.share_fallback_reason !== null)) {
+      problems.push(`legacy required/private defaults ${JSON.stringify(rows)}`);
+    }
+    for (const [i, sp] of subpaths.entries()) {
+      const expectedPath = i === 0 ? '/drive/company' : '/drive/me';
+      const row = rows.find((m: any) => m.sub_path === sp);
+      const mount = Array.isArray(mounts) ? mounts.find((m: any) => m.subPath === sp) : null;
+      if (row?.mount_path !== expectedPath || !row?.mounted_commit_id || !mount || mount.mountId !== row?.id
+        || mount.volumeId !== drive || mount.mountPath !== expectedPath || mount.readOnly !== false || mount.optional !== undefined) {
+        problems.push(`legacy mount identity/path/required for ${sp}: ${JSON.stringify({ row, mount })}`);
+      }
+    }
+    await flushAudit();
+    const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.create' AND resource_id = ${id ?? ''}` as any[];
+    if (aud.n !== 1) problems.push(`sandbox.create audit rows: ${aud.n}`);
+  }
   // Each mount opens its own folder's image (subpathVolume's fixture shas).
-  for (const [i, sp] of SUBPATHS.entries()) {
+  for (const [i, sp] of subpaths.entries()) {
     const m = Array.isArray(mounts) ? mounts.find((x: any) => x.subPath === sp) : null;
     if (m?.commit?.imageSha !== String(i + 1).repeat(64) || m?.commit?.subPath !== sp) problems.push(`volMount for ${sp} opens ${JSON.stringify(m?.commit ?? null)}`);
   }
@@ -758,16 +956,105 @@ async function createSubpathMountsOnce(label: string, t: Tenant): Promise<Result
   return r;
 }
 
-type Kind = 'start' | 'get' | 'list' | 'delete' | 'create' | 'create_mounts' | 'create_mounts_opt' | 'create_mounts_subpath';
+// Verify the request's name, name-based template resolution and key committed.
+async function checkNamedCreate(t: Tenant, id: string, name: string, key: string | undefined, body: any, problems: string[]) {
+  const [row] = await pg`SELECT name, template_id FROM sandboxes WHERE id = ${id} AND org_id = ${t.orgId}` as any[];
+  if (body?.name !== name || row?.name !== name || row?.template_id !== TPL) problems.push(`named template resolution ${JSON.stringify(row)}/${body?.name}`);
+  const keys = await pg`SELECT key FROM sandbox_idempotency_keys WHERE sandbox_id = ${id} AND org_id = ${t.orgId}` as any[];
+  if (key ? keys.length !== 1 || keys[0].key !== key : keys.length !== 0) problems.push(`idempotency rows ${JSON.stringify(keys)}`);
+}
+
+/** A running sandbox on HOST with one user snapshot of it, held on HOST: what POST /v1/sandboxes/from-snapshot restores. */
+async function snapshottedSandbox(t: Tenant): Promise<string> {
+  const id = await runningSandbox(t);
+  const snapId = `snap_cprt_${RUN}_${++seq}`;
+  await pg`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes, kind, host_id, created_at)
+           VALUES (${snapId}, ${id}, ${`snapshots/${id}/${snapId}`}, 'cprt', 4096, 4096, 'user', ${HOST}, now())`;
+  return snapId;
+}
+
+/** The same slow host for a waited from-snapshot, whose new sandbox exists only once the request made it:
+ *  the org's pending sandbox.clone names it. */
+async function slowHostCompletesClone(t: Trace, orgId: string, completion: Trace): Promise<void> {
+  let sandboxId = '';
+  while (!t.ended && !sandboxId) {
+    const [cmd] = await pg`SELECT hc.sandbox_id FROM host_commands hc JOIN sandboxes s ON s.id = hc.sandbox_id
+      WHERE s.org_id = ${orgId} AND hc.op = 'sandbox.clone' AND hc.status = 'pending' LIMIT 1` as any[];
+    if (cmd) sandboxId = cmd.sandbox_id; else await Bun.sleep(1);
+  }
+  if (sandboxId) await reportWhenParked(t, sandboxId, completion);
+}
+
+/** POST /v1/sandboxes/from-snapshot?wait_for_state=running: a new sandbox from one of the org's user
+ *  snapshots, on the host that holds it, waited the way the SDKs and the snapshot benchmarks wait. The host
+ *  is slow, as for start: round trips to the clone's enqueue + round trips after the host's report.
+ *  Checked: 201 running, one sandbox.clone done on HOST naming the snapshot, row running, one audit row. */
+async function fromSnapshotOnce(label: string, t: Tenant, snapId: string): Promise<Result> {
+  await resetHost();
+  const completion = new Trace(`${label}/complete`);
+  // The report's round trips that had completed when the waiting request answered: the ones between the host's
+  // report and the caller's answer (the report goes on after its COMMIT wakes the waiter; that tail is not counted).
+  let woke = { rt: -1, stmts: -1 };
+  const r = await traced(label, () => api.request(`/v1/sandboxes/from-snapshot${WAITED}`, {
+    method: 'POST', headers: headers(t), body: JSON.stringify({ snapshot_id: snapId }),
+  }).then((res) => { woke = { rt: completion.clock, stmts: completion.stmts.filter((x) => x.done).length }; return res; }),
+  (trace) => slowHostCompletesClone(trace, t.orgId, completion));
+  r.completeRt = woke.rt;
+  r.completeStmts = woke.stmts;
+  if (TRACE) for (const x of completion.stmts) log(`  complete #${String(x.n).padStart(2)} d=${String(x.depth).padStart(2)} ${x.beforeEnd ? '  ' : 'BG'} ${x.sql}`);
+  const id = r.body?.id;
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const [row] = id ? await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}` as any[] : [];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.clone' AND resource_id = ${id ?? ''}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 201 || r.body?.state !== 'running' || r.body?.snapshot_id !== snapId) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.clone' || cmds[0].status !== 'done' || cmds[0].host_id !== HOST
+    || cmds[0].payload?.snapshotId !== snapId) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status, c.host_id, c.payload?.snapshotId]))}`);
+  if (row?.state !== 'running' || row?.host_id !== HOST) problems.push(`row ${JSON.stringify(row)}`);
+  if (aud.n !== 1) problems.push(`sandbox.clone audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
+async function stoppedMountedSandbox(t: Tenant): Promise<string> {
+  const id = await stoppedSandbox(t);
+  const drive = await subpathVolume(t);
+  const [vol] = await pg`SELECT head_commit_id FROM volumes WHERE id = ${drive}` as any[];
+  for (const [i, sp] of SUBPATHS.entries()) {
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, sub_path, state, generation,
+      base_commit_id, mounted_commit_id, share_requested, share_effective, share_fallback_reason, required, retry_at, updated_at)
+      VALUES (${`vm_cprt_${RUN}_${++seq}`}, ${drive}, ${t.orgId}, ${id}, ${HOST}, ${i === 0 ? '/drives/company' : '/drives/me'}, ${sp},
+        'parked', 1, ${vol.head_commit_id}, ${vol.head_commit_id}, 'node', 'private', 'flag_off', false, ${jsNow()}, ${jsNow()})`;
+  }
+  return id;
+}
+
+const KINDS = ['start', 'stop', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
+  'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets',
+  'from_snapshot_wait'] as const;
+type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'start' ? startOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'list' ? listOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+  kind === 'from_snapshot_wait' ? fromSnapshotOnce(label, t, sbx)
+    : kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
+    : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
+    : kind === 'create_kortix_shape' ? createSubpathMountsOnce(label, t, true, true, true)
+    : kind === 'create_wait' ? createOnce(label, t, false, false, true)
+    : kind === 'create_named_wait' ? createOnce(label, t, false, true, true)
+    : kind === 'create_named_idem_mounts_wait' ? createSubpathMountsOnce(label, t, true, true)
+    : kind === 'create_named' ? createOnce(label, t, false, true)
+    : kind === 'create_named_idem' ? createOnce(label, t, true, true)
+    : kind === 'create_named_idem_mounts' ? createSubpathMountsOnce(label, t, true)
+    : kind === 'start' ? startOnce(label, t, sbx) : kind === 'stop' ? stopOnce(label, t, sbx) : kind === 'get' ? getOnce(label, t, sbx) : kind === 'list' ? listOnce(label, t, sbx) : kind === 'delete' ? deleteOnce(label, t, sbx) : kind === 'create' ? createOnce(label, t)
+    : kind === 'create_idem' ? createOnce(label, t, true)
     : kind === 'create_mounts_subpath' ? createSubpathMountsOnce(label, t)
     : createMountsOnce(label, t, kind === 'create_mounts_opt');
 
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'start' ? stoppedSandbox(t) : kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
@@ -775,7 +1062,14 @@ async function iteration(kind: Kind, label: string): Promise<Result> {
   clockShift += GAP_MS;
   // Somebody else's identical request in between: process-wide caches are warm.
   const other = await freshTenant();
-  await once(kind, `${label}/other-org`, other, await fixture(other));
+  const otherSbx = await fixture(other);
+  const warmedAt = Date.now();
+  await once(kind, `${label}/other-org`, other, otherSbx);
+  // The measured request starts at the clock that one started at, so a process-wide TTL it found
+  // alive cannot run out before this one reads it. Otherwise the 60 s billing guard probes landed
+  // on 2 of 40 measured deletes, a statement no request of its own causes, and a run failed with
+  // "iterations disagree" whenever the timing lined up.
+  clockShift -= Date.now() - warmedAt;
   return once(kind, label, me, sbx);
 }
 
@@ -789,6 +1083,7 @@ const lines = (scenario: string, r: Result): string[] => {
     `${scenario}_pre_enqueue_db_rt=${r.preRt}`,
     `${scenario}_pre_enqueue_db_stmts=${r.preStmts}`,
     `${scenario}_bg_db_stmts=${r.bgStmts}`,
+    ...(r.completeRt !== undefined ? [`${scenario}_complete_db_rt=${r.completeRt}`, `${scenario}_complete_db_stmts=${r.completeStmts}`] : []),
   ];
   for (const [p, v] of r.phases) {
     if (p === '_tail' && v.rt === 0 && v.stmts === 0) continue;
@@ -803,14 +1098,24 @@ try {
   const t0 = performance.now();
   const out: string[] = [];
   const only = (process.env.CPRT_ONLY ?? '').split(',').filter(Boolean);
-  for (const kind of (['start', 'get', 'list', 'delete', 'create', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath'] as const).filter((k) => !only.length || only.includes(k))) {
+  const unknown = only.filter(k => !(KINDS as readonly string[]).includes(k));
+  if (unknown.length) throw new Error(`unknown CPRT_ONLY scenarios: ${unknown.join(', ')}`);
+  for (const kind of KINDS.filter((k) => !only.length || only.includes(k))) {
     await iteration(kind, `${kind}/warmup`); // module loads, JIT, pool connections
     const runs: string[][] = [];
     for (let i = 1; i <= ITERATIONS; i++) runs.push(lines(kind, await iteration(kind, `${kind}#${i}`)));
-    if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+    // The count is the totals: round trips, statements, transactions, pre-enqueue and background. They must
+    // agree. Per-phase attribution (<s>_phase_<p>_*) is reported but not required to: since the request
+    // openings (#3062, #3072) overlap reads with auth, a few statements land in p_body or p_template by
+    // timing (2026-11-09: p_body 3/0/0 vs p_template 0/3/3 with every total equal), and that made honest
+    // counts exit 3 and blocked a real DELETE 7 -> 6 win on the bench.
+    const totals = (r: string[]) => r.filter((l) => !l.includes('_phase_')).join('\n');
+    if (runs.some((r) => totals(r) !== totals(runs[0]))) {
       log(`${kind}: iterations disagree, so this count is not deterministic at CPRT_LATENCY_MS=${LATENCY_MS}:`);
       runs.forEach((r, i) => log(`  #${i + 1}: ${r.join(' ')}`));
       exit = 3;
+    } else if (runs.some((r) => r.join('\n') !== runs[0].join('\n'))) {
+      log(`${kind}: totals agree; per-phase attribution varies between iterations (timing), reporting #1`);
     }
     out.push(...runs[0]);
   }

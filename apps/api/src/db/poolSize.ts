@@ -50,6 +50,23 @@ export const STATUS_DB_MAX = 2;
 export const BILLING_READ_DB_MAX = 2;
 
 /**
+ * Connections of the usage read client (usageReadDb.ts): GET /v1/billing/usage
+ * reads there, never on the request pool. Two, so one org's month-long scan does
+ * not hold up another org's page. Counted in the server budget like the others.
+ */
+export const USAGE_READ_DB_MAX = 2;
+
+/**
+ * Connections of the spend guard's read client (spendGuardReadDb.ts): the
+ * month-to-date local sums behind spend caps (spendLocalCache.ts) read there,
+ * one at a time, never on a pool a request or another loop queues on. One:
+ * nobody waits on a guard read past its budget, and the billing loops' client
+ * carries the settlement scan the fresh record depends on. Counted in the
+ * server budget like the others.
+ */
+export const SPEND_GUARD_DB_MAX = 1;
+
+/**
  * Connections of the admin panel's analytics client (adminReadDb.ts): the
  * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
  * and billing.json are read there, never on the request pool. One: they
@@ -59,7 +76,68 @@ export const BILLING_READ_DB_MAX = 2;
  */
 export const ADMIN_READ_DB_MAX = 1;
 
+/**
+ * Connections of the template prewarm pass's read client (templatePrewarmReadDb.ts):
+ * its selector runs there, never on the request pool. One: the pass runs one
+ * selector at a time. Counted in the server budget like the others.
+ */
+export const PREWARM_READ_DB_MAX = 1;
+
+/**
+ * Connections of the audit retention client (retentionDb.ts): the reconciler's
+ * per-org audit retention (auditRetention.ts) runs there, never on the request
+ * pool. Its hourly over-cap scan is 24-29 s of cold reads; on a request
+ * connection the statements queued behind it waited for the 5 s hedge, and the
+ * hedge ran the scan a second time (prod 2026-11-09 02:07: two copies at once,
+ * SELECT 1 at 1.8 s, six GET /v1/sandboxes/:id at 7.9-8.3 s). One connection: a
+ * hedge on it cannot win (makeClient turns it off), and a trim waits for the
+ * scan. Counted in the server budget like the others.
+ */
+export const RETENTION_DB_MAX = 1;
+
+/**
+ * Connections of the live relay's own two clients (browsers/liveRelay.ts), one each,
+ * never on the request pool, so a request flood or a slow request cannot hold up the
+ * reads that keep the handoff lock current (a process with no read landed for 8 s holds
+ * every agent connection, liveRelay.ts fenced). One: each second a process that holds a
+ * CDP connection reads the active handoffs there and acks the read, nothing else. The
+ * other: while a person's input waits for a handoff, its process reads the acks there,
+ * and what a poll does after its ack (expiry, ends, revokes, the GC) runs there, so
+ * neither queues behind the other. Counted in the server budget like the others.
+ */
+export const LIVE_POLL_DB_MAX = 2;
+
+/**
+ * Connections of the chunk catalog's client (vol/catalogDb.ts): claims and reports
+ * run there, never on the request pool. Six: at the 2026-11-06 peak the catalog
+ * held the equivalent of 12, in cold reads, half the request pool. Counted in the
+ * server budget like the others. PT_DB_CATALOG_MAX=0 shares the request pool.
+ */
+export const CATALOG_DB_MAX = (() => {
+  const n = parseInt(process.env.PT_DB_CATALOG_MAX ?? '6', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 6;
+})();
+
+/**
+ * Connections of the volume reapers' client (vol/gc.ts volLoopDb): the minute
+ * reapers run there, never on the request pool. On prod, during a database
+ * stall, they held request connections for 40-48 s and user requests queued
+ * behind them. Two: the reapers run one step at a time, and a step's
+ * unawaited follow-ups (a merge dispatch, a drive sync) may run beside it.
+ * Counted in the server budget like the others.
+ */
+export const VOL_LOOP_DB_MAX = 2;
+
 /** Called once by db/client.ts with the CLAMPED size. */
+/**
+ * The default background lane's pool (db/lane.ts setBackgroundLane, db/client.ts
+ * syncBackgroundPool): what timers, sweepers and leader loops send from outside
+ * any request, when db.background_pool is on. Small on purpose: background work
+ * queues behind itself here instead of in front of users on the request pool.
+ * Created only when the flag is on; counted in the server budget like the others.
+ */
+export const BACKGROUND_DB_MAX = 4;
+
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
 }
@@ -67,4 +145,46 @@ export function publishRequestPoolMax(n: number): void {
 /** The request pool's real size. */
 export function requestPoolMax(): number {
   return poolMax;
+}
+
+/**
+ * How long a request-pool connection lives, in seconds: retired by this client,
+ * before the database's edge ends most of them.
+ *
+ * PlanetScale's edge closes connections: a SYN/FIN capture on pt-cp over 7 minutes
+ * of 2026-11-06 saw 53 closes from its three addresses, and the 27 whose birth was
+ * in the window were 91-253 s old, p50 205 s. 24 of those 27 were past 150 s. Why it
+ * closes them is not known. Those closes catch statements on the wire, 164-280 an
+ * hour that day ([db.dropped], [db.unsent]), and a statement queued on a connection
+ * that has gone silent waits for the 5 s hedge: 52% of that day's 173 hedges
+ * answered within 100 ms of firing. A connection this client ends is taken out of
+ * the pool first and finishes what it has in flight, so nothing is lost
+ * (db/lifetimeRetire.int.test.ts).
+ *
+ * The edge closes busy connections SOONER now, and sooner the busier they are:
+ * on 2026-11-11 the connections under the 1,215 statements it caught in 6 hours
+ * ([db.dropped]/[db.unsent] age_s) were p10 68 s, p50 97 s, p90 124 s old, 85%
+ * of them before this client's old 120-150 s retirement, and by hour p50 fell
+ * from 114-119 s at night to 90-93 s at the 10-11Z peak (373 caught an hour).
+ * A volume limit, not an age: a retirement must come before most busy
+ * connections reach it. 42-70 s puts 87% of those closes past it.
+ *
+ * Each slot draws its own value, so a pool born in one burst does not retire in
+ * one burst (a 28 s spread). PT_DB_REQUEST_LIFETIME_S sets the top of the range;
+ * 0 turns it off. This churn replaces the edge's: 120 s across every pool
+ * fragmented the allocator in August (client.ts), but on 2026-11-06 rss peaked at
+ * 0.92 GB with these connections already living about 200 s and the driver
+ * opening 16 a minute, and on 2026-11-11 the edge's own closes already added
+ * 10-20 opens a minute at the peak: retiring first changes how they end, abruptly
+ * with statements on the wire or after draining, more than how many there are.
+ */
+export const REQUEST_LIFETIME_TOP_S = 70;
+export function requestLifetimeS(
+  env: Record<string, string | undefined> = process.env,
+  random: () => number = Math.random,
+): number | null {
+  const raw = env.PT_DB_REQUEST_LIFETIME_S;
+  const top = raw === undefined || raw.trim() === '' ? REQUEST_LIFETIME_TOP_S : Number(raw);
+  if (!Number.isFinite(top) || top <= 0) return null;
+  return top * (0.6 + 0.4 * random());
 }

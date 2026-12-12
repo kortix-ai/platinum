@@ -9,6 +9,7 @@ import base64
 import inspect
 import json
 import os
+import re
 import time
 
 import httpx
@@ -110,6 +111,31 @@ def test_resource_ids_preserve_valid_routes_and_low_level_escape_hatch():
         dn.sandboxes.delete("sbx_valid-1")
         dn.request("GET", "/v1/templates/by-name", query={"name": "x"})
     assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/templates/by-name"]
+
+
+def test_events_sends_limit_and_before_and_omits_them_when_unset():
+    seen = []
+    page = {"events": [], "next_cursor": None}
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=page)
+
+    with make_client(handler) as dn:
+        sbx = Sandbox(dn, "sbx_1")
+        assert sbx.events(limit=2, before="evt_9") == page
+        sbx.events()
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").events(limit=3) == page
+
+    run(scenario())
+    assert seen == [
+        ("/v1/sandboxes/sbx_1/events", {"limit": "2", "before": "evt_9"}),
+        ("/v1/sandboxes/sbx_1/events", {}),
+        ("/v1/sandboxes/sbx_1/events", {"limit": "3"}),
+    ]
 
 
 def test_async_resource_id_rejects_before_http():
@@ -334,6 +360,56 @@ def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
     assert r.timeout_ms_clamped is None
     Sandbox(dn, "sbx_1").exec("true")
     assert bodies[1]["timeout_ms"] == 30_000
+
+
+# Since 2026-12-05 the API answers an exec whose timeout_ms is over
+# MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+# command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+# leading whitespace, so the SDK reads it like any other answer; pinned here so
+# a stricter parser cannot creep in.
+_STREAMED_HEADERS = {"content-type": "application/json", "x-pt-exec-streamed": "1"}
+_STREAMED_BODY = json.dumps({"result": {"ok": True, "stdout": "done\n", "exit_code": 0}}).encode()
+
+
+def test_streamed_exec_answer_parses_as_the_result():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", b" ", b" ", _STREAMED_BODY]))
+
+    r = Sandbox(make_client(handler), "sbx_1").sh("sleep 100; echo done", timeout_ms=150_000)
+    assert bodies[0]["timeout_ms"] == 150_000
+    assert r.stdout == "done\n"
+    assert r.exit_code == 0
+    assert r.timeout_ms_clamped is None
+
+
+def test_streamed_exec_error_body_raises_with_the_body():
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", json.dumps(
+            {"error": "the command ran, but its output is larger", "code": "output_too_large", "max_bytes": 16777216}).encode()]))
+
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "yes"], timeout_ms=150_000)
+    assert ei.value.code == "exec_failed"
+    assert ei.value.body["code"] == "output_too_large"
+
+
+def test_async_streamed_exec_answer_parses_as_the_result():
+    async def chunks():
+        for c in (b" ", b" ", _STREAMED_BODY):
+            yield c
+
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=chunks())
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sh", "-c", "sleep 100; echo done"], timeout_ms=150_000)
+            assert r.stdout == "done\n"
+            assert r.exit_code == 0
+    run(go())
 
 
 # ── waits ──────────────────────────────────────────────────────────────────
@@ -734,6 +810,84 @@ def test_template_specs_never_emit_none():
     with_ep = Template.from_alpine_image("3.20").entrypoint("sleep inf")
     assert with_ep.to_image_spec()["entrypoint"] == "sleep inf"
     assert "ready_cmd" not in with_ep.to_image_spec()
+
+
+def test_run_code_context_sends_context_and_reads_results():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "stderr": "", "exit_code": 1, "lang": "python", "context": "main",
+            "context_started": True, "results": [{"type": "text/plain", "data": "42"}],
+            "exception": {"name": "NameError", "value": "y", "traceback": "tb"}})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    r = sbx.run_code("x + 1", context="main", reset=True)
+    assert seen[0] == {"code": "x + 1", "timeout_ms": 30000, "context": "main", "reset": True}
+    assert r.results == [{"type": "text/plain", "data": "42"}]
+    assert r.exception["name"] == "NameError"
+    assert r.context_started is True
+    sbx.run_code("print(1)")
+    assert seen[1] == {"code": "print(1)", "timeout_ms": 30000}
+
+
+def test_sandbox_keys_routes():
+    import datetime as _dt
+    seen = []
+    key = {"id": "key_1", "name": "child", "prefix": "pt_live_ab", "scopes": ["sandbox:sbx_1"],
+           "sandbox_id": "sbx_1", "parent_key_id": "key_0",
+           "created_at": "2026-11-28T00:00:00Z", "expires_at": "2026-11-29T00:00:00Z"}
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "POST":
+            return httpx.Response(201, json={**key, "token": "pt_live_ab_cd"})
+        if req.method == "GET":
+            return httpx.Response(200, json={"keys": [key]})
+        return httpx.Response(200, json={"id": "key_1", "revoked": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    when = _dt.datetime(2026, 11, 29, tzinfo=_dt.timezone.utc)
+    assert sbx.create_key("child", expires_at=when)["token"] == "pt_live_ab_cd"
+    assert seen[0] == ("POST", "/v1/sandboxes/sbx_1/keys", {"name": "child", "expires_at": "2026-11-29T00:00:00+00:00"})
+    sbx.create_key()
+    assert seen[1][2] == {}
+    assert [k["id"] for k in sbx.list_keys()] == ["key_1"]
+    assert sbx.revoke_key("key_1") == {"id": "key_1", "revoked": True}
+    assert seen[3][:2] == ("DELETE", "/v1/sandboxes/sbx_1/keys/key_1")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sbx.create_key(expires_at=_dt.datetime(2026, 11, 29))
+
+
+def test_template_stateful_sends_capture_fields():
+    plain = Template.from_alpine_image("3.20").to_spec("plain")
+    assert "capture" not in plain and "capture_condition" not in plain
+    spec = (Template.from_alpine_image("3.20")
+            .entrypoint("sh /app/serve.sh")
+            .stateful({"cmd": "test -f /tmp/ready", "timeoutSec": 300}, {"PROJECT": "p1"})
+            .to_spec("warm"))
+    assert spec["capture"] == "stateful"
+    assert spec["capture_condition"] == {"cmd": "test -f /tmp/ready", "timeoutSec": 300}
+    assert spec["capture_env"] == {"PROJECT": "p1"}
+    bare = Template.from_alpine_image("3.20").stateful().to_spec("warm-now")
+    assert bare["capture"] == "stateful" and "capture_condition" not in bare
+
+    seen = {}
+    def handler(req):
+        if req.method == "POST":
+            seen["path"] = req.url.path
+            seen["body"] = json.loads(req.content)
+            return httpx.Response(202, json={"id": "tpl_w"})
+        if req.url.path == "/v1/templates/tpl_w":
+            return httpx.Response(200, json={"id": "tpl_w", "state": "ready"})
+        return httpx.Response(200, json=[{"id": "tpl_w", "state": "ready"}])
+    (Template.from_alpine_image("3.20")
+     .stateful({"http": {"port": 8000, "path": "/health"}})
+     .build(make_client(handler), "warm-http", wait_ms=60_000))
+    assert seen["path"] == "/v1/templates/from-spec"
+    assert seen["body"]["capture_condition"] == {"http": {"port": 8000, "path": "/health"}}
+
+
+def test_template_stateful_refuses_inline_image():
+    with pytest.raises(ValueError, match="inline image cannot be captured"):
+        Template.from_alpine_image("3.20").stateful().to_image_spec()
 
 
 def test_template_container_runtime_emits_kernel_module_capability():
@@ -1974,9 +2128,10 @@ def test_async_process_stream_stops_when_the_caller_stops():
     assert len(calls) == 1
 
 
-def test_process_stream_gives_up_after_the_reconnect_budget():
-    """The control plane's `error` frame is a lost-contact report, so it is
-    retried like a dropped socket — but not forever."""
+def test_process_stream_raises_the_servers_error_frame():
+    """The control plane's `error` frame comes after it retried the guest
+    itself: raised at once (`process_stream_error`), as in the TS SDK, never
+    retried and never a quiet end."""
     calls = []
 
     def handler(req):
@@ -1984,9 +2139,24 @@ def test_process_stream_gives_up_after_the_reconnect_budget():
         return httpx.Response(200, content=sse(
             ("error", {"type": "error", "error": "lost contact with the in-VM agent"})))
 
+    with pytest.raises(PlatinumError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=5))
+    assert ei.value.code == "process_stream_error"
+    assert "lost contact" in str(ei.value)
+    assert len(calls) == 1
+
+
+def test_process_stream_gives_up_after_the_reconnect_budget():
+    """A stream that keeps dropping empty raises once the budget is spent."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse())
+
     with pytest.raises(PlatinumConnectionError) as ei:
         list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
-    assert "lost contact" in str(ei.value)
+    assert "kept dropping" in str(ei.value)
     assert len(calls) == 1
 
 
@@ -2357,3 +2527,762 @@ def test_serialize_network_residential_proxy():
     assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
     assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
     assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
+
+
+def test_browser_create_pause_resume_wait_out_the_server():
+    # The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+    # 255 s request cap; a client deadline under that turns a slow success into an error.
+    for client_s, want in ((60.0, 260.0), (600.0, 600.0)):
+        dn = Platinum(token="tok", api_url="http://t", timeout=client_s,
+                      transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+        seen = []
+        real = dn.request
+
+        def spy(method, path, *a, timeout=None, **kw):
+            seen.append(timeout)
+            return {}
+
+        dn.request = spy
+        dn.browsers.create()
+        dn.browsers.pause("brw_1")
+        dn.browsers.resume("brw_1")
+        dn.request = real
+        assert seen == [want, want, want]
+
+
+def test_browsers_namespace_routes_and_idempotency_header():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content, req.headers.get("idempotency-key")))
+        return httpx.Response(200, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.list(limit=2, offset=4)
+    dn.browsers.get("brw_1")
+    dn.browsers.pause("brw_1")
+    dn.browsers.resume("brw_1")
+    dn.browsers.cdp_url("brw_1", ttl_seconds=120, rotate=True)
+    dn.browsers.delete("brw_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("GET", "/v1/browsers/brw_1"),
+        ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
+        ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert seen[0][4] == "key-12345"
+    assert seen[1][2] == "limit=2&offset=4"
+    assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}
+
+
+def test_browser_profiles_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    state = {"cookies": [{"name": "a", "value": "b", "domain": "x.test"}], "origins": []}
+    dn.browsers.profiles.create("work")
+    dn.browsers.profiles.list(limit=3)
+    dn.browsers.profiles.get("bpf_1")
+    dn.browsers.profiles.upload("bpf_1", state)
+    dn.browsers.profiles.download("bpf_1")
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    dn.browsers.create(profile_id="bpf_1", headful=True)
+    dn.browsers.profiles.delete("bpf_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "work"}
+    assert seen[1][2] == "limit=3"
+    assert json.loads(seen[3][3]) == state
+    assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1", "headful": True}
+    with pytest.raises(ValidationError) as error:
+        dn.browsers.profiles.get("../x")
+    assert error.value.code == "invalid_resource_id"
+    assert len(seen) == 8
+
+
+def test_browser_start_url_and_guarded_save():
+    seen = []
+    refuse = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        if refuse:
+            return httpx.Response(409, json={"code": "profile_save_refused", "error": "save refused",
+                                             "missing_origins": ["https://app.example.com"], "cookie_count": 0})
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(profile_id="bpf_1", start_url="https://app.example.com/login")
+    dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"], min_cookies=2)
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    assert seen[0][2] == {"profile_id": "bpf_1", "start_url": "https://app.example.com/login"}
+    assert seen[1][2] == {"profile_id": "bpf_1", "require_origins": ["https://app.example.com"], "min_cookies": 2}
+    assert seen[2][2] == {"profile_id": "bpf_1"}
+    refuse.append(1)
+    with pytest.raises(ConflictError) as error:
+        dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"])
+    assert error.value.code == "profile_save_refused"
+    assert error.value.body["missing_origins"] == ["https://app.example.com"]
+
+
+def test_full_browser_profiles_sync_and_async():
+    archive = bytes([0x28, 0xB5, 0x2F, 0xFD, 1, 2, 3])
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.headers.get("content-type"), req.content))
+        if req.method == "GET" and req.url.path.endswith("/archive"):
+            return httpx.Response(200, content=archive, headers={"content-type": "application/zstd"})
+        return httpx.Response(200, json={"id": "bpf_1", "format": "full", "current": None, "versions": []})
+
+    def check(down):
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers/profiles"), ("POST", "/v1/browsers/brw_1/save-profile"),
+            ("PUT", "/v1/browsers/profiles/bpf_1/archive"), ("GET", "/v1/browsers/profiles/bpf_1/archive"),
+            ("GET", "/v1/browsers/profiles/bpf_1/versions"), ("POST", "/v1/browsers/profiles/bpf_1/rollback"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "work", "format": "full"}
+        assert json.loads(seen[1][3]) == {"profile_id": "bpf_1", "format": "full", "service_worker_cache": True}
+        assert seen[2][2] == "application/zstd" and seen[2][3] == archive
+        assert down == archive
+        assert json.loads(seen[5][3]) == {"version": 2}
+
+    dn = make_client(handler)
+    dn.browsers.profiles.create("work", format="full")
+    dn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+    dn.browsers.profiles.upload_archive("bpf_1", archive)
+    down = dn.browsers.profiles.download_archive("bpf_1")
+    dn.browsers.profiles.versions("bpf_1")
+    dn.browsers.profiles.rollback("bpf_1", 2)
+    check(down)
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.profiles.create("work", format="full")
+            await adn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+            await adn.browsers.profiles.upload_archive("bpf_1", archive)
+            d = await adn.browsers.profiles.download_archive("bpf_1")
+            await adn.browsers.profiles.versions("bpf_1")
+            await adn.browsers.profiles.rollback("bpf_1", 2)
+            return d
+
+    check(run(go()))
+
+
+def test_browser_persist_and_load_profile_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "brw_1", "chromium_restarted": False})
+
+    def check():
+        assert [(m, p) for m, p, _ in seen] == [
+            ("POST", "/v1/browsers"), ("POST", "/v1/browsers/brw_1/load-profile"), ("DELETE", "/v1/browsers/brw_1"),
+            ("DELETE", "/v1/browsers/profiles/bpf_1/lease"),
+        ]
+        assert json.loads(seen[0][2]) == {"profile_id": "bpf_1", "persist": True}
+        assert json.loads(seen[1][2]) == {"profile_id": "bpf_2"}
+
+    dn = make_client(handler)
+    dn.browsers.create(profile_id="bpf_1", persist=True)
+    assert dn.browsers.load_profile("brw_1", "bpf_2")["chromium_restarted"] is False
+    dn.browsers.delete("brw_1")
+    dn.browsers.profiles.release_lease("bpf_1")
+    check()
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(profile_id="bpf_1", persist=True)
+            await adn.browsers.load_profile("brw_1", "bpf_2")
+            await adn.browsers.delete("brw_1")
+            await adn.browsers.profiles.release_lease("bpf_1")
+
+    run(go())
+    check()
+    with pytest.raises(ValidationError):
+        dn.browsers.load_profile("../x", "bpf_1")
+
+
+def test_browser_create_sends_proxy():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(proxy={"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"})
+    dn.browsers.create(proxy={"type": "managed", "country": "US"})
+    dn.browsers.create(name="n")
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(proxy={"type": "managed", "country": "US"})
+
+    run(go())
+    assert seen == [
+        {"proxy": {"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"}},
+        {"proxy": {"type": "managed", "country": "US"}},
+        {"name": "n"},
+        {"proxy": {"type": "managed", "country": "US"}},
+    ]
+
+
+KID = "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U"
+
+
+def _signing_key_calls(seen):
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/signing-keys"), ("POST", "/v1/browsers/signing-keys"), ("GET", "/v1/browsers/signing-keys"),
+        ("GET", f"/v1/browsers/signing-keys/{KID}"), ("POST", f"/v1/browsers/signing-keys/{KID}/rotate"),
+        ("POST", "/v1/browsers"), ("DELETE", f"/v1/browsers/signing-keys/{KID}"),
+    ]
+    assert json.loads(seen[0][2]) == {}
+    assert json.loads(seen[1][2]) == {"name": "agent", "signature_agent": "https://bots.example", "private_key": {"kty": "OKP", "crv": "Ed25519", "d": "dd"}}
+    assert json.loads(seen[4][2]) == {"overlap_seconds": 3600}
+    assert json.loads(seen[5][2]) == {"web_bot_auth": {"key_id": KID}}
+
+
+def test_browser_signing_keys_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    with make_client(handler) as dn:
+        dn.browsers.signing_keys.create()
+        dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                        private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+        dn.browsers.signing_keys.list()
+        dn.browsers.signing_keys.get(KID)
+        dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+        dn.browsers.create(web_bot_auth={"key_id": KID})
+        dn.browsers.signing_keys.delete(KID)
+        with pytest.raises(ValidationError):
+            dn.browsers.signing_keys.get("../x")
+    _signing_key_calls(seen)
+
+
+def test_async_browser_signing_keys_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.signing_keys.create()
+            await dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                                  private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+            await dn.browsers.signing_keys.list()
+            await dn.browsers.signing_keys.get(KID)
+            await dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+            await dn.browsers.create(web_bot_auth={"key_id": KID})
+            await dn.browsers.signing_keys.delete(KID)
+
+    run(go())
+    _signing_key_calls(seen)
+
+
+def test_async_browser_profiles_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.profiles.create("work")
+            await dn.browsers.profiles.list()
+            await dn.browsers.profiles.get("bpf_1")
+            await dn.browsers.profiles.upload("bpf_1", {"cookies": [], "origins": []})
+            await dn.browsers.profiles.download("bpf_1")
+            await dn.browsers.save_profile("brw_1", "bpf_1")
+            await dn.browsers.create(profile_id="bpf_1")
+            await dn.browsers.profiles.delete("bpf_1")
+
+    run(go())
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def _files_handler(seen):
+    def handler(req):
+        seen.append((req.method, req.url.raw_path.decode(), req.content, req.headers.get("content-type")))
+        if req.method == "GET" and "/downloads/" in req.url.path:
+            return httpx.Response(200, content=b"%PDF\x00\xff", headers={"content-type": "application/pdf"})
+        return httpx.Response(200, json={"name": "x", "deleted": True, "downloads": [], "uploads": [],
+                                         "path": "/var/lib/pt-browser-files/uploads/cv.pdf"})
+    return handler
+
+
+_FILES_CALLS = [
+    ("GET", "/v1/browsers/brw_1/downloads"), ("GET", "/v1/browsers/brw_1/downloads/Q3%20report%20%281%29.pdf"),
+    ("DELETE", "/v1/browsers/brw_1/downloads/r%C3%A9sum%C3%A9.pdf"), ("POST", "/v1/browsers/brw_1/uploads?name=cv+2026.pdf"),
+    ("GET", "/v1/browsers/brw_1/uploads"), ("DELETE", "/v1/browsers/brw_1/uploads/cv%202026.pdf"),
+]
+_BAD_NAMES = ["../x", ".bashrc", "a/b", "", "a\nb", "a" * 256]
+
+
+class _FakeCdp:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, method, params=None):
+        self.sent.append((method, params))
+        if method == "DOM.getDocument":
+            return {"root": {"nodeId": 1}}
+        if method == "DOM.querySelector":
+            return {"nodeId": 7 if params["selector"] == "#cv" else 0}
+        return {}
+
+
+class _AsyncFakeCdp(_FakeCdp):
+    async def send(self, method, params=None):  # type: ignore[override]
+        return _FakeCdp.send(self, method, params)
+
+
+def test_browser_files_and_set_file_input():
+    seen = []
+    dn = make_client(_files_handler(seen))
+    dn.browsers.downloads.list("brw_1")
+    assert dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+    dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+    assert dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")["path"] == "/var/lib/pt-browser-files/uploads/cv.pdf"
+    dn.browsers.uploads.list("brw_1")
+    dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert seen[3][2:] == (b"%PDF", "application/octet-stream")
+    for bad in _BAD_NAMES:
+        for call in (lambda: dn.browsers.downloads.read("brw_1", bad), lambda: dn.browsers.downloads.delete("brw_1", bad),
+                     lambda: dn.browsers.uploads.create("brw_1", bad, b"x"), lambda: dn.browsers.uploads.delete("brw_1", bad)):
+            with pytest.raises(ValidationError) as error:
+                call()
+            assert error.value.code == "invalid_file_name"
+    assert len(seen) == 6
+    cdp = _FakeCdp()
+    dn.browsers.set_file_input(cdp, "#cv", "/var/lib/pt-browser-files/uploads/cv.pdf")
+    assert cdp.sent == [("DOM.getDocument", {"depth": 0}), ("DOM.querySelector", {"nodeId": 1, "selector": "#cv"}),
+                        ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})]
+    with pytest.raises(ValueError):
+        dn.browsers.set_file_input(cdp, "#nope", ["/x"])
+
+
+def test_async_browser_files_and_set_file_input():
+    seen = []
+    cdp = _AsyncFakeCdp()
+
+    async def go():
+        async with make_async_client(_files_handler(seen)) as dn:
+            await dn.browsers.downloads.list("brw_1")
+            assert await dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+            await dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+            await dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")
+            await dn.browsers.uploads.list("brw_1")
+            await dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+            await dn.browsers.set_file_input(cdp, "#cv", ["/var/lib/pt-browser-files/uploads/cv.pdf"])
+
+    run(go())
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert cdp.sent[-1] == ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})
+
+
+def test_browser_metadata_and_sealed_profiles_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.params, req.content))
+        return httpx.Response(200, json={"id": "bpf_1", "rows": [], "total": 0, "has_more": False})
+
+    def calls(dn):
+        dn.browsers.create(name="x", metadata={"owner": "u1"})
+        dn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+        dn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+        dn.browsers.profiles.list(metadata={"owner": "u1"})
+        dn.browsers.profiles.update("bpf_1", exportable=False)
+        dn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    def check():
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("POST", "/v1/browsers/profiles"),
+            ("GET", "/v1/browsers/profiles"), ("PATCH", "/v1/browsers/profiles/bpf_1"), ("PATCH", "/v1/browsers/profiles/bpf_1"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "x", "metadata": {"owner": "u1"}}
+        assert dict(seen[1][2]) == {"limit": "5", "metadata[owner]": "u 1&x", "metadata[team]": "t"}
+        assert json.loads(seen[2][3]) == {"name": "work", "exportable": False, "metadata": {"owner": "u1"}}
+        assert dict(seen[3][2]) == {"metadata[owner]": "u1"}
+        assert json.loads(seen[4][3]) == {"exportable": False}
+        assert json.loads(seen[5][3]) == {"metadata": {"owner": "u2"}}
+
+    calls(make_client(handler))
+    check()
+    # An empty value would be dropped from the query and the list would answer with every row.
+    with pytest.raises(ValueError):
+        make_client(handler).browsers.list(metadata={"owner": ""})
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(name="x", metadata={"owner": "u1"})
+            await adn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+            await adn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+            await adn.browsers.profiles.list(metadata={"owner": "u1"})
+            await adn.browsers.profiles.update("bpf_1", exportable=False)
+            await adn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    run(go())
+    check()
+
+
+def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
+    seen = []
+    body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,
+            "entries": [{"destination": "example.org", "port": 443, "protocol": "tcp", "via": "proxy",
+                         "count": 1, "first_seen": "2026-11-30T00:00:00.000Z", "last_seen": "2026-11-30T00:00:00.000Z"}]}
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as dn:
+        assert Sandbox(dn, "sbx_1").get_blocked_connections() == body
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").get_blocked_connections() == body
+
+    run(scenario())
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+def _from_snapshot_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_new", "snapshot_id": "snap_1", "snapshot_of": "sbx_gone", "state": "resuming"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_new", "state": "resuming" if gets < 2 else "running"})
+    return handler
+
+
+def test_from_snapshot_posts_the_id_waits_and_polls_until_running():
+    seen = []
+    sbx = make_client(_from_snapshot_handler(seen)).sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+    assert sbx.id == "sbx_new"
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/from-snapshot"
+    assert json.loads(post.content) == {"snapshot_id": "snap_1"}
+    assert post.url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_from_snapshot_and_snapshots_by_id():
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/from-snapshot"):
+            return _from_snapshot_handler(seen)(request)
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "snap_1", "deleted": True})
+        if "/snapshots/" in request.url.path:
+            return httpx.Response(200, json={"id": "snap_1", "durable": True, "sandbox_deleted": True})
+        return _from_snapshot_handler(seen)(request)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            sbx = await adn.sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+            got = await adn.snapshots.get("snap_1")
+            gone = await adn.snapshots.delete("snap_1")
+            return sbx.id, got["durable"], gone["deleted"]
+    assert run(go()) == ("sbx_new", True, True)
+    paths = [f"{r.method} {r.url.path}" for r in seen if "/snapshots/" in r.url.path]
+    assert paths == ["GET /v1/sandboxes/snapshots/snap_1", "DELETE /v1/sandboxes/snapshots/snap_1"]
+
+
+def test_snapshots_by_id_refuse_a_path_in_the_id():
+    seen = []
+    dn = make_client(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    with pytest.raises(ValidationError):
+        dn.snapshots.delete("../sbx_x")
+    with pytest.raises(ValidationError):
+        dn.snapshots.get("a/b")
+    assert seen == []
+
+
+def _resume_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "sbx_1", "state": "starting"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_1", "state": "starting" if gets < 2 else "running"})
+    return handler
+
+
+def test_resume_waits_for_running_like_pause_waits_for_stopped():
+    # resume() used to return on the POST's `starting`, so a command sent right
+    # after it got 409 sandbox_not_running.
+    seen = []
+    dn = make_client(_resume_handler(seen))
+    platinum.Sandbox(dn, "sbx_1").resume()
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/sbx_1/resume"
+    assert post.url.params["wait_for_state"] == "running"
+    assert post.url.params["wait_timeout_ms"] == "30000"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_resume_waits_for_running():
+    seen = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_resume_handler(seen))) as adn:
+            await AsyncSandbox(adn, "sbx_1").resume()
+    run(go())
+    assert seen[0].url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+# files.write of any size: the edge refuses a request body over 100 MB before it
+# reaches the API, and a control plane may state a lower per-write limit.
+def _parts_fake(put=None, exit_code=0):
+    seen = []
+
+    def handler(req):
+        body = req.read()
+        seen.append((req.method, req.url.params.get("path"), body))
+        if req.method == "PUT":
+            r = put(req) if put else None
+            return r or httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"result": {"stdout": "", "stderr": "cat: write error" if exit_code else "",
+                                                   "exit_code": exit_code}})
+    return seen, handler
+
+
+def _part_puts(seen):
+    return sorted((p, b) for m, p, b in seen if m == "PUT" and ".pt-part-" in p)
+
+
+def _execs(seen):
+    return [json.loads(b)["cmd"] for m, _, b in seen if m == "POST"]
+
+
+def test_files_write_413_with_max_bytes_resends_in_parts_joined_in_place():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+    Sandbox(make_client(handler), "sbx_1").files.write("/w/out.txt", "abcdefghij")
+    parts = _part_puts(seen)
+    assert [b for _, b in parts] == [b"abcd", b"efgh", b"ij"]
+    for i, (p, _) in enumerate(parts):
+        assert re.fullmatch(rf"/w/\.pt-part-[0-9a-f]{{12}}-{i}", p)
+    [join] = _execs(seen)
+    assert join[:2] == ["sh", "-c"] and 'cat -- "$@" > "$d"' in join[2]
+    assert join[3:] == ["sh", "/w/out.txt", *[p for p, _ in parts]]
+
+
+def test_files_write_over_one_part_skips_the_single_request_and_atomic_renames():
+    seen, handler = _parts_fake()
+    Sandbox(make_client(handler), "sbx_1").files.write("/big.bin", bytes(platinum.FILE_WRITE_PART_BYTES + 5), atomic=True)
+    assert not any(p == "/big.bin" for m, p, _ in seen if m == "PUT")
+    assert sorted(len(b) for _, b in _part_puts(seen)) == [5, platinum.FILE_WRITE_PART_BYTES]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/big.bin"
+    assert re.fullmatch(r"/\.pt-part-[0-9a-f]{12}-all", join[5])
+    assert join[6:] == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_failed_part_removes_the_parts_and_raises():
+    seen, handler = _parts_fake(lambda req: httpx.Response(500, json={"error": "boom"})
+                                if req.url.params.get("path", "").endswith("-1") else None)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").files.write("rel.bin", bytes(platinum.FILE_WRITE_PART_BYTES * 2 + 1))
+    [rm] = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    # Every part is removed, whether or not its upload started (the first failure stops the rest).
+    assert sorted(int(p.rsplit("-", 1)[1]) for p in rm[3:] if not p.endswith("-all")) == [0, 1, 2]
+    assert {p for m, p, _ in seen if m == "PUT"} <= set(rm[3:])
+    assert all(re.fullmatch(r"\.pt-part-[0-9a-f]{12}-([0-2]|all)", p) for p in rm[3:])
+
+
+def test_files_write_join_failure_raises_file_write_join_failed():
+    seen, handler = _parts_fake(exit_code=1)
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(platinum.FILE_WRITE_PART_BYTES + 1))
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert join[0] == "sh" and rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_over_the_part_cap_is_refused_before_more_requests():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 1024}))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(1024 * 257))
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_join_failure_removes_the_parts():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+                                if req.url.params.get("path") == "/x" else None, exit_code=1)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/x", b"abcdefghij")
+    with pytest.raises(PlatinumError) as e:
+        run(go())
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_edge_html_413_is_raised_as_before():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, text="<html>413 Payload Too Large</html>"))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", b"hi")
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_resends_in_parts_after_a_413_with_max_bytes():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/w/out.txt", b"abcdefghij", atomic=True)
+    run(go())
+    assert [b for _, b in _part_puts(seen)] == [b"abcd", b"efgh", b"ij"]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/w/out.txt"
+
+
+# ── exec_reply_cut: the command ran, so it is never sent again ─────────────
+# The API answers 500 exec_reply_cut when the command ran and its reply was cut
+# on the way back. Sending the call again runs the command again, so
+# ``command_ran: True`` wins over any other retry signal (_retry.should_retry).
+
+_REPLY_CUT = {
+    "error": "the command ran in the sandbox, but its reply was cut off on the way back",
+    "code": "exec_reply_cut", "retryable": False, "command_ran": True,
+}
+
+
+def test_exec_reply_cut_is_raised_after_one_request():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json=_REPLY_CUT)
+    with pytest.raises(ServerError) as ei:
+        Sandbox(make_client(handler), "sbx_1").sh("echo run >> /tmp/runs")
+    assert len(calls) == 1
+    assert ei.value.code == "exec_reply_cut"
+    assert ei.value.body["command_ran"] is True
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (503, {"code": "exec_reply_cut", "command_ran": True}, {}),
+    (500, _REPLY_CUT, {"should-retry": "true"}),
+    (500, {**_REPLY_CUT, "retryable": True}, {}),
+])
+def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as c:
+            await AsyncSandbox(c, "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    calls.clear()
+    with pytest.raises(PlatinumError):
+        run(go())
+    assert len(calls) == 1
+
+
+_TRANSPORT_LOST = {
+    "error": "exec lost its connection to the sandbox after the command was sent",
+    "code": "exec_transport", "retryable": False, "command_ran": None,
+}
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (500, _TRANSPORT_LOST, {}),
+    (503, {"code": "exec_transport", "command_ran": None}, {}),
+    (500, _TRANSPORT_LOST, {"should-retry": "true"}),
+])
+def test_exec_transport_command_ran_null_is_sent_once(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+    assert ei.value.code == "exec_transport"
+
+
+def test_a_500_on_post_exec_is_never_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json={"error": "internal error", "code": "internal"})
+    with pytest.raises(ServerError):
+        Sandbox(make_client(handler), "sbx_1").exec("true")
+    assert len(calls) == 1
+
+
+def test_command_ran_true_on_an_idempotent_502_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(502, json=_REPLY_CUT)
+    with pytest.raises(ServerError):
+        make_client(handler).request("GET", "/v1/sandboxes/sbx_1")
+    assert len(calls) == 1
+
+
+def test_command_ran_false_keeps_its_retry():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"code": "exec_output_budget_exhausted", "retryable": True, "command_ran": False},
+                                  headers={"retry-after": "0"})
+        return httpx.Response(200, json={"result": {"ok": True, "stdout": "once\n", "exit_code": 0}})
+    assert Sandbox(make_client(handler), "sbx_1").exec("true").stdout == "once\n"
+    assert len(calls) == 2

@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pool-claim-settings",
+  "pr": 4209,
+  "commit": "f105655d8cba",
+  "claim": "A create with captcha settings or a fingerprint naming the pool's platform is now served from the warm pool: on Dev both went cold every time (0 of 9), p50 1,228-2,746 ms.",
+  "rollback": "Revert the PR: captcha and fingerprint creates take the regular path again. Or unset limits.org_overrides[org].browserWarmPool (or browsers.warm_pool_size 0) to stop every claim.",
+  "metrics": [
+    {
+      "name": "headless, fingerprint {platform: linux}: POST /v1/browsers to its answer, p50",
+      "unit": "ms",
+      "before": 1228,
+      "after": 58,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "dev",
+      "source": "before: the fingerprint body, cold 4 of 4. after: emulated, the plain body's claims in the same run (p50 of the 5 of 6 served), the path this body now takes with nothing added at the claim. ~/.cache/browser-warm-pool/claimset.mjs on Dev main e314e579b, our org, pool size 2, 2026-12-06 22:40-22:52 UTC, 8 rounds x 3 bodies one at a time, served = sandbox made before the browser, all deleted; data-claimset-before.jsonl"
+    },
+    {
+      "name": "headless, captcha {solve: auto}: POST /v1/browsers to its answer, p50 (cold, never served from the pool)",
+      "unit": "ms",
+      "before": 2746,
+      "after": null,
+      "n_before": 5,
+      "where": "dev",
+      "source": "0 of 5 served from the pool; p90 9,225 ms. ~/.cache/browser-warm-pool/claimset.mjs against https://api-dev.platinum.dev (Dev main e314e579b, our org, browserWarmPool on, browsers.warm_pool_size 2, buckets headless,headless:US,headful,headful:US), 2026-12-06 22:40-22:52 UTC: 8 rounds of three bodies ({}, {captcha:{solve:auto}}, {fingerprint:{platform:linux}}) one at a time, served-from-pool = sandbox created before the browser, every browser deleted; data-claimset-before.jsonl"
+    },
+    {
+      "name": "creates of these two bodies served from the warm pool",
+      "unit": "count",
+      "before": 0,
+      "after": null,
+      "n_before": 9,
+      "where": "dev",
+      "source": "4 fingerprint and 5 captcha creates (7 more of the 24 answered 429 no capacity on a full Dev). ~/.cache/browser-warm-pool/claimset.mjs against https://api-dev.platinum.dev (Dev main e314e579b, our org, browserWarmPool on, browsers.warm_pool_size 2, buckets headless,headless:US,headful,headful:US), 2026-12-06 22:40-22:52 UTC: 8 rounds of three bodies ({}, {captcha:{solve:auto}}, {fingerprint:{platform:linux}}) one at a time, served-from-pool = sandbox created before the browser, every browser deleted; data-claimset-before.jsonl"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/warmPool.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.test.ts (15 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main's warmPool.ts the new cases fail: poolBucketOf answers null for {captcha:{solve:auto}} and {fingerprint:{platform:linux}}, which are served now."
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/restrictedCdp.int.test.ts (23 pass, 0 fail): a real fill, then captcha+platform claims it with the agent installed at the claim; an agent failing at the claim deletes the browser unbilled; a same-key retry mid-install answers 409",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's warmPool.ts and service.ts the captcha claim test fails (the create goes cold, another browser and sandbox); at 6861a3a10 the failure and retry tests fail (the browser stays ready and billed; the retry gets it)."
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/warmPool.int.test.ts (10 pass, 0 fail): a claim with captcha leaves the row unready and its billing held",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_warm_pool.py::browsers.warm_pool_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.warm_pool_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261206T225817-94141e",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e314e579b113",
+      "result": "pass",
+      "detail": "Dev main, our org with the pool on (size 2): 24 creates of three bodies, one at a time; the plain body was served 5 of 6 times, the captcha and fingerprint bodies 0 of 9. Every browser was deleted.",
+      "source": "~/.cache/browser-warm-pool/claimset.mjs, data-claimset-before.jsonl, 2026-12-06 22:40-22:52 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.warm_pool (heavy: real fills, the operator credential) with the new fingerprint and captcha claims, on the load lane",
+      "why": "It needs browser hosts and a deployed build, and Dev runs main. It runs on this PR's lane pass (timings warm_pool_claim_create_fingerprint and warm_pool_claim_create_captcha)."
+    },
+    {
+      "what": "a real captcha or fingerprint claim on a deployed build (the fingerprint after is an emulated claim)",
+      "why": "Dev deploys main only. Once this is on Dev the same claimset.mjs run is repeated and posted on the PR."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4209",
+    "evidence/4124-browser-warm-pool.json"
+  ]
+}

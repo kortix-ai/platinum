@@ -30,17 +30,25 @@ mock.module('../hostCommandPolicy', () => ({
   stageCloneBudgetS: () => 0,
 }));
 mock.module('../audit', () => ({
+  deleteAuditTail: () => ({ token: 'delete-audit-test', query: {} as any, finish: async () => {} }),
   auditRaw: async () => undefined,
   ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
   audit: async () => undefined,
 }));
 mock.module('drizzle-orm', () => ({
+  notInArray: () => ({}),
+  isNotNull: () => ({}),
   sql: Object.assign((strings: TemplateStringsArray, ...values: any[]) => {
     let out = strings[0] ?? '';
     for (let i = 0; i < values.length; i++) out += String(values[i]) + (strings[i + 1] ?? '');
     return out;
   }, { raw: (s: string) => s, join: () => '' }),
   eq: () => ({}), asc: () => ({}), and: () => ({}), gt: () => ({}), lt: () => ({}), ne: () => ({}), or: () => ({}), inArray: () => ({}), isNull: () => ({}),
+  desc: () => ({}),
+  // billingFinalize reaches db/pipeline through adminRoute's import graph.
+  is: () => false,
+  SQL: class {},
+  fillPlaceholders: (params: unknown[]) => params,
 }));
 
 const { adminRoute } = await import('./admin');
@@ -88,17 +96,21 @@ test('top-orgs attributes lifecycle, logical storage, and safe inactive template
     { region: 'eu-west', running: 2, cpu: 4, ram: 2048 },
   ]);
 
-  expect(renderedSql).toContain("s.state = 'failed-start'");
-  expect(renderedSql).toContain("s.state != 'archived'");
+  expect(renderedSql).toContain("x.state = 'failed-start'");
+  // Two index ranges, never `!=`: that reads every live row from the heap.
+  expect(renderedSql).toContain("s.state < 'archived'");
+  expect(renderedSql).toContain("s.state > 'archived'");
+  expect(renderedSql).not.toContain("!= 'archived'");
   expect(renderedSql).toContain('snap_refs_rootfs_size');
   expect(renderedSql).toContain('snap_refs_mem_size');
   expect(renderedSql).toContain("NOW() - INTERVAL '7 days'");
   expect(renderedSql).toContain("NOW() - INTERVAL '30 days'");
   expect(renderedSql).toContain('ref.template_id = t.id AND ref.deleted_at IS NULL');
-  // Three warm-pool guards now: sandbox_activity, template_activity, region_breakdown.
-  expect(renderedSql.match(/org_pool_warm_internal/g)?.length).toBe(3);
-  expect(renderedSql).toContain('FULL OUTER JOIN template_activity');
+  // One warm-pool guard per source: live, archived, created, template_activity, region_breakdown.
+  expect(renderedSql.match(/org_pool_warm_internal/g)?.length).toBe(5);
+  expect(renderedSql).toContain('LEFT JOIN template_activity');
   expect(renderedSql).toContain('region_breakdown');
   expect(renderedSql).toContain("GROUP BY s.org_id, COALESCE(s.region, 'unknown')");
+  expect(renderedSql).toContain('org_tombstones');
   expect(renderedSql).toContain('jsonb_agg');
 });

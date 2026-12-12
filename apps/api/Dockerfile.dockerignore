@@ -9,6 +9,9 @@
 !hosts/pt-ka
 !packages/sdk-ts
 !packages/mcp
+!packages/captcha-turnstile
+# Managed PI: the worker's pure modules the control plane shares (history.ts).
+!packages/pi-worker/src
 !infra
 
 **/node_modules

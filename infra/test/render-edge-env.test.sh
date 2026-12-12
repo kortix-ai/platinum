@@ -112,6 +112,21 @@ order_ok "$HERE/scripts/host-install.sh" 'cat > /etc/platinum/edge-proxy.env' 'r
   && order_ok "$HERE/deploy-hosts.sh" 'bun install' 'render-edge-env.sh' 'systemctl restart platinum-edge-proxy' \
   && pass "host-install.sh, the CP one-command installer and the deploy-hosts roll all render before starting the edge" \
   || fail "an edge-env writer starts the edge without rendering first"
-EXPECTED_PASSES=27
+# The listen port the installer chose survives a render (a host beside the Compose
+# control plane listens on PT_EDGE_PORT, not :80); EDGE_PORT in the environment
+# still wins, and a value that is not a port is 80.
+port_after() { # existing EDGE_PORT line (or empty), env EDGE_PORT (or empty)
+  printf 'DATABASE_URL=postgres://edge:pw@127.0.0.1/db\nEDGE_HMAC_SECRET=abc\n%s' "${1:+$1
+}" > "$T/port.env"
+  if [ -n "$2" ]; then EDGE_PORT="$2" bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/port.env" "$T/does-not-exist" >/dev/null 2>&1
+  else env -u EDGE_PORT bash "$HERE/scripts/render-edge-env.sh" "$T/host.env" "$T/port.env" "$T/does-not-exist" >/dev/null 2>&1; fi
+  printf '%s' "$(grep '^EDGE_PORT=' "$T/port.env" | tr '\n' ' ')"
+}
+[ "$(port_after EDGE_PORT=8080 '')" = "EDGE_PORT=8080 " ] && pass "a non-80 port the installer wrote is kept" || fail "8080 became: $(port_after EDGE_PORT=8080 '')"
+[ "$(port_after EDGE_PORT=80 '')" = "EDGE_PORT=80 " ] && [ "$(port_after '' '')" = "EDGE_PORT=80 " ] \
+  && pass "a fleet edge env (EDGE_PORT=80, or none) still renders EDGE_PORT=80" || fail "fleet port changed"
+[ "$(port_after EDGE_PORT=8080 9090)" = "EDGE_PORT=9090 " ] && [ "$(port_after 'EDGE_PORT=80;x' '')" = "EDGE_PORT=80 " ] \
+  && pass "EDGE_PORT in the environment wins; a value that is not a port renders 80" || fail "override/garbage port"
+EXPECTED_PASSES=30
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  render-edge-env: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

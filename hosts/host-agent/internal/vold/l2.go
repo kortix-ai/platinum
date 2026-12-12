@@ -192,6 +192,19 @@ func (t *l2Tier) getAt(ctx context.Context, org, sha, node string) ([]byte, erro
 
 // get reads one block from the L2 and returns its verified raw bytes.
 func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
+	raw, err := t.getObject(ctx, org, sha)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != BlockSize {
+		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
+	}
+	return raw, nil
+}
+
+// getObject reads one object of any size from the L2 (a peer flush's
+// manifest is smaller than a block) and returns its verified raw bytes.
+func (t *l2Tier) getObject(ctx context.Context, org, sha string) ([]byte, error) {
 	if t.c == nil {
 		return nil, ErrStoreDisabled
 	}
@@ -212,16 +225,50 @@ func (t *l2Tier) get(ctx context.Context, org, sha string) ([]byte, error) {
 		}
 	}
 	// The client's verifier proves the frame matches the key; the key already
-	// names org and sha, so the bytes are this org's block.
-	if len(raw) != BlockSize {
-		return nil, fmt.Errorf("l2 block %s: %d bytes", sha, len(raw))
-	}
+	// names org and sha, so the bytes are this org's object.
 	return raw, nil
 }
 
-// readThrough is a demand fault: L2 first, S3 hedged in behind it.
-func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, error) {
+// holding is which of shas the regional cache holds, as far as it can say
+// quickly: an answer is a hint for the prefetch, and none costs an S3 read.
+func (t *l2Tier) holding(ctx context.Context, org string, shas []Sha) map[Sha]bool {
+	hc, ok := t.c.(interface {
+		HasAny(ctx context.Context, shas []string) ([]string, error)
+	})
+	if !ok || len(shas) == 0 {
+		return nil
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]Sha, len(shas))
+	for i, s := range shas {
+		keys[i] = regionalcache.VolKey(org, s.String())
+		byKey[keys[i]] = s
+	}
+	ctx, cancel := context.WithTimeout(ctx, l2HoldingTimeout)
+	defer cancel()
+	found, _ := hc.HasAny(ctx, keys)
+	held := make(map[Sha]bool, len(found))
+	for _, k := range found {
+		if s, ok := byKey[k]; ok {
+			held[s] = true
+		}
+	}
+	return held
+}
+
+// l2HoldingTimeout bounds asking the regional cache what it holds.
+const l2HoldingTimeout = 500 * time.Millisecond
+
+// readThrough is a demand fault: L2 first, S3 hedged in behind it. Once one
+// side returns a verified block the other is canceled: an L2 hit slower than
+// the hedge delay must not still run a whole S3 GET, with its retries, for a
+// block it already has. The bool says the L2 served the block.
+func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(context.Context) ([]byte, error)) ([]byte, bool, error) {
 	t.gets.Add(1)
+	// The caller's ctx is often detached from the guest read (L1 fetches
+	// under WithoutCancel), so returning alone would leave the loser running.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	type res struct {
 		raw  []byte
 		err  error
@@ -261,7 +308,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				case r.err == nil:
 					t.hits.Add(1)
 					t.bytesHit.Add(uint64(len(r.raw)))
-					return r.raw, nil
+					return r.raw, true, nil
 				case errors.Is(r.err, fs.ErrNotExist):
 					t.misses.Add(1)
 					l2Missed = true
@@ -288,7 +335,7 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 			if l2Missed {
 				t.fill(org, sha, r.raw)
 			}
-			return r.raw, nil
+			return r.raw, false, nil
 		case <-timer.C:
 			if !s3Started {
 				hedged = true
@@ -296,19 +343,23 @@ func (t *l2Tier) readThrough(ctx context.Context, org, sha string, s3 func(conte
 				startS3()
 			}
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, false, ctx.Err()
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("block %s: not found in the L2 or the store", sha)
 	}
-	return nil, lastErr
+	return nil, false, lastErr
 }
 
 // fill queues a background write of one block. It never blocks: when the
-// queue is at its byte bound the fill is dropped and counted.
+// queue is at its byte bound the fill is dropped and counted. An L2 that says
+// it has no ring gets no fill: it would refuse the write anyway.
 func (t *l2Tier) fill(org, sha string, raw []byte) {
 	if t.c == nil {
+		return
+	}
+	if r, ok := t.c.(L2Ready); ok && !r.Ready() {
 		return
 	}
 	t.fillsIn.Add(1)
@@ -500,6 +551,37 @@ func (t *l2Tier) extendPin(ctx context.Context, org, sha string, until time.Time
 	return c.ExtendPin(ctx, regionalcache.VolKey(org, sha), until)
 }
 
+// extendPins is extendPin for many blocks of an org: the result holds the
+// blocks not extended, each with why (regionalcache.ErrMiss: the node does
+// not have it; regionalcache.ErrUnsupported: it cannot extend). A node that
+// takes batches gets one request per batch, an older one a request per
+// block (the client's choice, from what the node said).
+func (t *l2Tier) extendPins(ctx context.Context, org string, shas []string, until time.Time) map[string]error {
+	c, ok := t.c.(interface {
+		ExtendPins(ctx context.Context, keys []string, until time.Time) map[string]error
+	})
+	if !ok {
+		failed := map[string]error{}
+		for _, sha := range shas {
+			if err := t.extendPin(ctx, org, sha, until); err != nil {
+				failed[sha] = err
+			}
+		}
+		return failed
+	}
+	keys := make([]string, len(shas))
+	byKey := make(map[string]string, len(shas))
+	for i, sha := range shas {
+		keys[i] = regionalcache.VolKey(org, sha)
+		byKey[keys[i]] = sha
+	}
+	failed := map[string]error{}
+	for key, err := range c.ExtendPins(ctx, keys, until) {
+		failed[byKey[key]] = err
+	}
+	return failed
+}
+
 // unpin lets go of one hold of a pinned block: stored, its copy is in S3
 // (or stored as a recipe); else its holder gave up on it. The node is asked
 // to unpin only when no other holder on this host is left. A node without
@@ -607,7 +689,13 @@ func (d *Daemon) fetch(ctx context.Context, org, sha string, useL2 bool) ([]byte
 	}
 	get := s3
 	if useL2 && d.l2.c != nil {
-		get = func(c context.Context) ([]byte, error) { return d.l2.readThrough(c, org, sha, s3) }
+		get = func(c context.Context) ([]byte, error) {
+			b, fromL2, err := d.l2.readThrough(c, org, sha, s3)
+			if fromL2 {
+				d.l1.markFromL2(org, sha)
+			}
+			return b, err
+		}
 	}
 	b, err := get(ctx)
 	if err == nil || !errors.Is(err, fs.ErrNotExist) || !useL2 {

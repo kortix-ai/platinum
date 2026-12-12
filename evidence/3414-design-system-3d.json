@@ -1,0 +1,128 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "design-system-3d",
+ "pr": 3414,
+ "commit": "5e835247722d33495a81ad42f9f283555eb446e9",
+ "claim": "/design-system shows all 3D assets: 13 voxel pieces with SVG downloads, 8 scene renders with 1920x1200 downloads, and a live viewer that loads three.js only when turned on.",
+ "metrics": [
+  {
+   "name": "3D scene renders /design-system offers for download",
+   "unit": "files",
+   "before": 0,
+   "after": 8,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: curl of https://www.platinum.dev/design-system (prod, 2026-11-15) links 0 files under /brand/3d/; after: giga web.design_system metric design_system_3d_renders, lanesim run 20261115T133758-4ca504 (next start of this head): 8, each HEAD-checked 200 image/jpeg"
+  },
+  {
+   "name": "voxel SVGs /design-system offers for download",
+   "unit": "files",
+   "before": 0,
+   "after": 26,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: curl of https://www.platinum.dev/design-system (prod, 2026-11-15) links 0 files under /brand/voxel/; after: giga web.design_system metric design_system_voxel_files, lanesim run 20261115T133758-4ca504 (next start of this head): 26, each HEAD-checked 200 image/svg+xml"
+  },
+  {
+   "name": "three.js fetched by /design-system before Turn on 3D",
+   "unit": "chunks",
+   "after": 0,
+   "n": 3,
+   "where": "local",
+   "source": "Playwright Chromium (SwiftShader), /design-system at 1440 dark, 1440 light and 390, every script response scanned for WebGLRenderer while scrolling the 3D section: none; after Turn on 3D (1440): fetched, 2 canvases"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_brand.py::web.design_system",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target lanesim --check web.design_system, where lanesim has no public web (api http://127.0.0.1:9) so the check builds and serves this checkout; --target prodweb reads platinum.dev",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against platinum.dev the check fails: /design-system: missing section #three-d"
+  },
+  {
+   "id": "apps/web/test/scene-viewer.test.mjs",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/scene-viewer.test.mjs (3 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "scene-viewer.tsx does not exist on main: the import fails"
+  },
+  {
+   "id": "apps/web/test/brand-voxels.test.tsx",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/brand-voxels.test.tsx (6 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main app/design-system/voxels.tsx and public/brand/voxel do not exist: the import fails; with one tone changed in landing.css and the files not rebuilt, the regenerate-and-compare test names the stale file"
+  },
+  {
+   "id": "apps/web/test/brand-3d.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/brand-3d.test.ts (4 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the landing defines ANCHORS and LINES itself and bands.ts does not exist: the band data test cannot import, and the 'reads them from bands.ts' test fails on scale-hud.tsx"
+  },
+  {
+   "id": "apps/web/test/brand-kit.test.ts::every 3D render and its preview exists at the stated size, one per still in bands.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/brand-kit.test.ts (21 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without public/brand/3d the dimensions read fails on the first render"
+  },
+  {
+   "id": "verify/giga/test_web_brand.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_brand.py (15 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "a page with 7 renders fails ('offers 7 3D renders'), one with 25 voxel SVGs fails ('offers 25 voxel SVGs'), and one without the viewer fails ('no live 3D viewer')"
+  },
+  {
+   "id": "headless render of /design-system 3D at 1440 dark, 1440 light and 390 @2x",
+   "kind": "visual",
+   "command": "bun run build && next start; Playwright Chromium screenshots of the section, the viewer on satellite, quark and launch in both themes; axe-core 4.10 on /design-system",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "Save PNG of the live viewer, 1440 @2x",
+   "kind": "visual",
+   "command": "bun run build && next start; Playwright Chromium: Turn on 3D, Scene = quark, Save PNG, the download read with sharp",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "5e835247722d33495a81ad42f9f283555eb446e9",
+   "result": "pass",
+   "detail": "lanesim run 20261115T133758-4ca504 at this commit: web.design_system PASS, 38 colours, 68 files, 8 3D renders, 26 voxel SVGs; prodweb run 20261115T114121-6d0746 on platinum.dev: FAIL, missing section #three-d",
+   "source": "verify/giga/giga.py run on the PTXP box, worktree kubet/ds-3d"
+  },
+  {
+   "kind": "ci",
+   "commit": "871c029acf24c092b69b5c37f7b9e804611e5b31",
+   "result": "pass",
+   "detail": "apps/web bun test test 350 pass; typecheck 0 errors; eslint clean on the changed files; bun run build pass; axe 0 violations on /design-system dark and light",
+   "source": "worktree kubet/ds-3d on the PTXP box, bun 1.3"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "visits to /design-system#three-d and Turn on 3D clicks",
+   "why": "the section is not live yet; Vercel Analytics counts the route once it is"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: the 3D section and public/brand/3d go, the landing's HUD, quote and field read their own copies of the band data again, and web.design_system stops asking for the section.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3414",
+  "https://github.com/kortix-ai/platinum/pull/3376"
+ ]
+}

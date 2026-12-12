@@ -12,16 +12,18 @@
 // Invariants between them, and how each is kept:
 //   1. A folder cap never exceeds its volume's size cap (resolveVolLimits and
 //      subPathMaxBytes clamp it): a folder cannot hold more than its volume.
-//   2. Data accepted into a mounted folder stays mountable: a file-API write
-//      that would take a folder some sandbox mounts (sub_path) past the
-//      folder cap is refused with the downstream code, sub_path_too_large
-//      (folderUsage.ts). A folder nobody mounts is not capped at write time;
-//      mounting it later answers the same 422 with its size in it.
+//   2. The folder cap limits the file API, never a mount: a write that would
+//      take a mounted folder (sub_path) past it is refused with the downstream
+//      code, sub_path_too_large (folderUsage.ts), and a folder that is past it
+//      anyway (a guest wrote there, or nobody had mounted it yet) still
+//      mounts, since a derivation takes what its volume can hold
+//      (subPathImageMaxBytes).
 //   3. One file never exceeds its volume (upload plans refuse file_too_large).
 //   4. Every refusal names the limit and its numbers: {code, limit, max,
 //      used, requested}, never a bare message (limitRefusal).
 import { VolConflict, type VolumeRecord } from './commits';
 import { volLimits } from '../config';
+import { neverExpireStoredCeiling } from './retention';
 
 const GIB = 1024 ** 3;
 
@@ -31,7 +33,7 @@ export const SINGLE_PUT_MAX_BYTES = 64 * 1024 * 1024;
 export const BLOCK_MAX_BYTES = 1024 * 1024;
 
 /** Names of the limits a refusal can carry in `limit`. Stable: clients match on them. */
-export type LimitName =
+type LimitName =
   | 'volumes' | 'bytes' | 'stored_bytes' | 'mounts' | 'total_mounts' | 'tags'
   | 'sub_path_bytes' | 'file_bytes' | 'transfer_bytes';
 
@@ -57,12 +59,39 @@ export function subPathMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'si
   return size > 0 ? Math.min(cap, size) : cap;
 }
 
+/** The most a sub_path derivation takes: whatever its volume can hold. The folder cap is the file API's limit, not a mount's. */
+export function subPathImageMaxBytes(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>): number {
+  return Math.max(volumeSizeCap(v), subPathMaxBytes(v));
+}
+
+/**
+ * A volume's stored-bytes budget (service.ts assertStoredBudget), history and
+ * pending uploads included:
+ *   - no retention, or a window: its size cap x vol.stored_bytes_factor;
+ *   - never_expire: the larger of limits.vol_never_expire_stored_bytes and
+ *     size cap x factor, so keeping every commit never lowers a large
+ *     volume's budget;
+ *   - never_expire with retention.max_stored_bytes: the smaller of that value
+ *     and the budget without it. A client's value only lowers its own
+ *     volume's budget, never raises it past the platform's.
+ * So an operator who lowers limits.vol_never_expire_stored_bytes lowers at
+ * once every never_expire volume whose budget comes from it, never below size
+ * cap x factor. The org's budget applies on top of each.
+ */
+export function volumeStoredBudget(v: Pick<VolumeRecord, 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number): number {
+  const sized = volumeSizeCap(v) * storedFactor;
+  const r = v.retention;
+  if (r?.mode !== 'never_expire') return sized;
+  const without = Math.max(neverExpireStoredCeiling(), sized);
+  return r.max_stored_bytes != null ? Math.min(Number(r.max_stored_bytes), without) : without;
+}
+
 /** The per-volume limits a client needs before it writes (GET /v1/volumes/:v `limits`). */
-export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb'>, storedFactor: number) {
+export function volumeLimitsOf(v: Pick<VolumeRecord, 'orgId' | 'maxBytes' | 'sizeGb' | 'retention'>, storedFactor: number) {
   const size = volumeSizeCap(v);
   return {
     size_bytes: size,
-    stored_bytes: size * storedFactor,
+    stored_bytes: volumeStoredBudget(v, storedFactor),
     sub_path_max_bytes: subPathMaxBytes(v),
     max_file_bytes: size,
     single_put_max_bytes: SINGLE_PUT_MAX_BYTES,

@@ -351,7 +351,15 @@ func arenaFreeScratch(i int) {
 //
 // So the control plane refuses to place a credential on any host advertising
 // less than its own SECRETS_WIRE_VERSION, and a MISSING value is 0.
-const secretsWireVersion = 2
+//
+// v3 adds placeholder mode: a rule's `substitute` header names, the lease's
+// per-binding `mode`, and the request pass that resolves a placeholder the
+// GUEST wrote (egresssecrets.go, substituteGuestRequest). A v2 binary drops a
+// substitute-only rule and then rejects the policy's proxy flag, so the CP
+// places a placeholder-mode binding only on a host advertising >= 3
+// (SECRETS_PLACEHOLDER_WIRE_VERSION). Header-mode bindings still need only 2,
+// which is why advertising 3 is safe against any CP.
+const secretsWireVersion = 3
 
 // secretsDatapathUp is set once the credential path is actually running:
 // hardening passed, a sealing identity exists, and the lease loop is starting.
@@ -485,7 +493,19 @@ type SecretBindingView struct {
 	// OnEcho — "block" | "redact". What to do when the value appears in a
 	// response on the way back to the guest.
 	OnEcho string
+	// Mode — secretModeHeader (the proxy Sets the value into one of Headers,
+	// via a transform rule that carries this placeholder) or
+	// secretModePlaceholder (the guest holds the placeholder in its env and
+	// writes it into one of Headers itself; the proxy swaps it in place).
+	// Normalized: an absent wire field is secretModeHeader, which is what
+	// every CP before placeholder mode meant.
+	Mode string
 }
+
+const (
+	secretModeHeader      = "header"
+	secretModePlaceholder = "placeholder"
+)
 
 type secretBinding struct {
 	view SecretBindingView
@@ -643,7 +663,7 @@ func secretsBlocked(sandboxID string, carriesPlaceholder bool) (bool, string) {
 	}
 	if !secretsArmed(sandboxID) {
 		if carriesPlaceholder {
-			return true, "the applied policy still carries a placeholder in a transform rule but no credential is armed"
+			return true, "the request would carry a credential (a placeholder in a transform rule, or one the guest wrote into a granted header) but none is armed"
 		}
 		return false, ""
 	}
@@ -731,10 +751,11 @@ func secretsHealthy(sandboxID string) (bool, string) {
 // antispoofEnforcing reads l2iso.go's state under its own lock. Both halves
 // matter: an installed rule set running in `audit` mode is counters only, which
 // is indistinguishable from no rules at all as far as a forged source address
-// is concerned.
+// is concerned. An exempt port (a guest with no binding) counts as not
+// enforcing: it can forge a credential-bearing neighbour's address.
 func antispoofEnforcing() bool {
 	l2Mu.Lock()
-	installed := antispoofInstalled
+	installed := antispoofInstalled && len(antispoofExempt) == 0
 	l2Mu.Unlock()
 	return installed && l2Mode() == l2iso.ModeEnforce
 }
@@ -940,6 +961,7 @@ type leasePayloadBind struct {
 	Allow       []string        `json:"allow"`
 	Headers     []string        `json:"headers"`
 	OnEcho      string          `json:"onEcho"`
+	Mode        string          `json:"mode,omitempty"`
 	Value       json.RawMessage `json:"value"`
 }
 
@@ -1141,6 +1163,17 @@ func viewFromPayload(pb *leasePayloadBind) (SecretBindingView, error) {
 	}
 	if v.OnEcho != "block" && v.OnEcho != "redact" {
 		return v, fmt.Errorf("binding onEcho %q is not block|redact", v.OnEcho)
+	}
+	switch pb.Mode {
+	case "", secretModeHeader:
+		v.Mode = secretModeHeader
+	case secretModePlaceholder:
+		v.Mode = secretModePlaceholder
+	default:
+		// An unknown mode is a contract this binary does not implement. Refusing
+		// it refuses the lease, which is loud; guessing "header" would arm a
+		// binding against a datapath that does not express what the CP meant.
+		return v, fmt.Errorf("binding mode %q is not header|placeholder", pb.Mode)
 	}
 	if len(pb.Allow) == 0 {
 		return v, errors.New("binding has an empty allow list")

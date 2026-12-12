@@ -6,7 +6,7 @@
 //   try { await sbx.exec(['...']) }
 //   catch (e) {
 //     if (e instanceof NotFoundError)  ...   // sandbox gone
-//     if (e instanceof RateLimitError) ...   // back off (the SDK never retries)
+//     if (e instanceof RateLimitError) ...   // still limited after the client's retries
 //     if (e instanceof ConflictError)  ...   // e.g. sandbox_not_running
 //   }
 //
@@ -74,8 +74,8 @@ export class ConflictError extends PlatinumError {
   }
 }
 
-/** 429 — rate limited. The SDK never auto-retries (by contract); back off
- *  using `retryAfterSeconds` when the server provided it. */
+/** 429 — rate limited, still, after the client's retries (`retries`, default 3);
+ *  back off using `retryAfterSeconds` when the server provided it. */
 export class RateLimitError extends PlatinumError {
   constructor(status: number, body: unknown, message: string, code?: string,
               public readonly retryAfterSeconds?: number) {
@@ -182,11 +182,16 @@ export class VolumeBusyError extends ConflictError {
 export class QuotaExceededError extends ForbiddenError {
   readonly limit?: string;
   readonly max?: number;
+  /** On a `stored_bytes` refusal of a `never_expire` volume whose `retention.max_stored_bytes` holds its budget down,
+   *  when the budget without that value takes the refused write: that budget (the body's `max_without_max_stored_bytes`).
+   *  A `PATCH` that removes `max_stored_bytes` gives it. Undefined when no such `PATCH` lets the write pass. */
+  readonly maxWithoutMaxStoredBytes?: number;
   constructor(status: number, body: unknown, message: string, code = 'quota_exceeded') {
     super(status, body, message, code);
     this.name = 'QuotaExceededError';
     this.limit = bodyField<string>(body, 'limit');
     this.max = bodyField<number>(body, 'max');
+    this.maxWithoutMaxStoredBytes = bodyField<number>(body, 'max_without_max_stored_bytes');
   }
 }
 

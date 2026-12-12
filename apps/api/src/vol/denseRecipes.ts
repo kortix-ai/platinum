@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { myDatacenters } from '../regions';
 
 /** The volRecipeSpansV a host advertises once it reads recipes of up to 32768 spans. */
-export const VOL_RECIPE_SPANS_V = 1;
+const VOL_RECIPE_SPANS_V = 1;
 
 /** The heartbeat's volRecipeSpansV of a host row (hosts.metadata), 0 when absent. */
 export function hostRecipeSpansV(host: { metadata?: unknown } | null | undefined): number {
@@ -39,10 +39,19 @@ export function denseRecipesAllowed(): boolean { return allowed; }
 /** Tests: set the answer without the database. */
 export function setDenseRecipesAllowed(v: boolean): void { allowed = v; }
 
+/**
+ * The gate reads one heartbeat key of each host. It used to read the whole
+ * hosts.metadata (~110 KB per prod host, mostly templatePresence) every 15 s:
+ * ~740 KB a refresh, ~50 KB/s of billed PlanetScale egress, 9% of the control
+ * plane's (prod 2026-11-05, [db.egress]). The row keeps the shape
+ * hostRecipeSpansV reads, with that key alone in it.
+ */
 export async function refreshDenseRecipes(): Promise<boolean> {
   const dcs = myDatacenters();
   const rows = await db.execute(sql`
-    SELECT h.state, h.vol_v AS "volV", h.metadata FROM hosts h
+    SELECT h.state, h.vol_v AS "volV",
+           jsonb_build_object('volRecipeSpansV', h.metadata->'volRecipeSpansV') AS metadata
+      FROM hosts h
      WHERE h.state NOT IN ('removed', 'disabled')
        AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
   `) as GateHost[];

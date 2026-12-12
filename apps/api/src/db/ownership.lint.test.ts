@@ -64,10 +64,11 @@ const RAW_ALLOWLIST = new Set<string>([
 const ALLOWLIST = new Set<string>([
   // settlement + money paths: regional and global writes in one transaction today (split in the billing PR)
   'api/hosts.ts:orgSecrets',
-  'api/apps.ts:apps', 'apps/rollout.ts:apps', 'api/providers.ts:cloudProviders',
+  'api/apps.ts:apps', 'api/providers.ts:cloudProviders',
   // Admin maintenance is home-region work (see RAW_ALLOWLIST): the admin
-  // invite flow creating an org + owner seat, and an admin invite revoke.
-  'api/admin.ts:bauthOrganization', 'api/admin.ts:bauthMember', 'api/admin.ts:bauthInvitation',
+  // invite flow creating an org + owner seat. (The admin invite revoke now
+  // writes through dbGlobal, inviteState.ts.)
+  'api/admin.ts:bauthOrganization', 'api/admin.ts:bauthMember',
   // config.ts:appConfig is GONE from this list on purpose: setConfig,
   // editConfigDoc and resetConfig now write through dbGlobal, so a regional
   // control plane can edit a flag, a limit or the region map. What is left on

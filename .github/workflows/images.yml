@@ -3,7 +3,8 @@
 #   ghcr.io/kortix-ai/platinum-web   web console
 #
 # Pull request -> build both, run infra/compose/smoke.sh against them. Never pushes.
-# Push to main -> the same build and smoke, then push :sha-<12 hex> and :edge.
+# Push to main -> the same build and smoke, then push :sha-<12 hex> for every
+#                 commit, and move :edge if the commit is still main's head.
 # Tag vX.Y.Z   -> no rebuild: the tag's commit must be on main and its :sha-<12 hex>
 #                 images (pushed only after their smoke passed) must exist; those
 #                 same digests get :X.Y.Z, and :latest when X.Y.Z is the highest
@@ -37,8 +38,11 @@ on:
 permissions:
   contents: read
 
+# Pull requests: one run per PR, the newest wins. Pushes: one group per commit,
+# so every main commit gets its own :sha- images (a release can only tag a commit
+# that has them) instead of only the newest of a burst of merges.
 concurrency:
-  group: images-${{ github.ref }}
+  group: images-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -48,7 +52,7 @@ env:
 jobs:
   build:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -66,7 +70,23 @@ jobs:
           if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then publish=true; fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
+      # The builder, and where the layer cache lives (infra/ci/image-builder.sh
+      # says why): on a Platinum runner with a sticky disk, dockerd's own
+      # BuildKit with its cache on the disk, plus the GitHub Actions cache for a
+      # job whose copy of the disk is discarded (a pull request), so its next
+      # revision still finds its layers. Anywhere else: a docker-container
+      # builder and the GitHub Actions cache.
+      - name: Builder
+        id: builder
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash infra/ci/image-builder.sh
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          driver: ${{ steps.builder.outputs.driver }}
 
       - name: Metadata (api)
         id: meta_api
@@ -75,7 +95,6 @@ jobs:
           images: ${{ env.API_IMAGE }}
           tags: |
             type=raw,value=sha-${{ steps.v.outputs.short }}
-            type=raw,value=edge
           labels: |
             org.opencontainers.image.title=platinum-api
             org.opencontainers.image.description=Platinum control plane: API server, migrations and the sandbox-host install bundle
@@ -89,7 +108,6 @@ jobs:
           images: ${{ env.WEB_IMAGE }}
           tags: |
             type=raw,value=sha-${{ steps.v.outputs.short }}
-            type=raw,value=edge
           labels: |
             org.opencontainers.image.title=platinum-web
             org.opencontainers.image.description=Platinum web console
@@ -108,8 +126,8 @@ jobs:
           load: true
           tags: platinum-api:ci
           labels: ${{ steps.meta_api.outputs.labels }}
-          cache-from: type=gha,scope=platinum-api
-          cache-to: type=gha,scope=platinum-api,mode=max
+          cache-from: ${{ steps.builder.outputs.from_api }}
+          cache-to: ${{ steps.builder.outputs.to_api }}
 
       - name: Build web
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -120,8 +138,8 @@ jobs:
           load: true
           tags: platinum-web:ci
           labels: ${{ steps.meta_web.outputs.labels }}
-          cache-from: type=gha,scope=platinum-web
-          cache-to: type=gha,scope=platinum-web,mode=max
+          cache-from: ${{ steps.builder.outputs.from_web }}
+          cache-to: ${{ steps.builder.outputs.to_web }}
 
       - name: Smoke test (stack from the built images)
         env:
@@ -153,7 +171,7 @@ jobs:
           tags: ${{ steps.meta_api.outputs.tags }}
           labels: ${{ steps.meta_api.outputs.labels }}
           annotations: ${{ steps.meta_api.outputs.annotations }}
-          cache-from: type=gha,scope=platinum-api
+          cache-from: ${{ steps.builder.outputs.from_api }}
 
       - name: Publish web
         id: push_web
@@ -169,7 +187,23 @@ jobs:
           tags: ${{ steps.meta_web.outputs.tags }}
           labels: ${{ steps.meta_web.outputs.labels }}
           annotations: ${{ steps.meta_web.outputs.annotations }}
-          cache-from: type=gha,scope=platinum-web
+          cache-from: ${{ steps.builder.outputs.from_web }}
+
+      # Builds of consecutive main commits can finish out of order, so :edge only
+      # moves when this commit is still the head of main, and then to the exact
+      # digests just pushed.
+      - name: Move :edge
+        id: edge
+        if: steps.v.outputs.publish == 'true'
+        run: |
+          head="$(git ls-remote origin refs/heads/main | cut -c1-12)"
+          if [ "$head" != "${{ steps.v.outputs.short }}" ]; then
+            echo "main is at $head now; leaving :edge where it is"; echo "moved=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for img in "$API_IMAGE" "$WEB_IMAGE"; do
+            docker buildx imagetools create -t "$img:edge" "$img:sha-${{ steps.v.outputs.short }}"
+          done
+          echo "moved=true" >> "$GITHUB_OUTPUT"
 
       - name: Summary
         if: steps.v.outputs.publish == 'true'
@@ -180,12 +214,12 @@ jobs:
             echo "${API_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_api.outputs.digest }}"
             echo "${WEB_IMAGE}:sha-${{ steps.v.outputs.short }}  ${{ steps.push_web.outputs.digest }}"
             echo '```'
-            echo "Also tagged :edge."
+            [ "${{ steps.edge.outputs.moved }}" = true ] && echo "Also tagged :edge." || echo ":edge not moved (main has moved on)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read

@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.6.0"
+version = "0.11.1"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -23,9 +23,28 @@ classifiers = [
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
+# platinum.openai_agents — the OpenAI Agents SDK sandbox provider. Optional:
+# `import platinum` never imports it. openai-agents itself needs Python 3.10+.
+openai-agents = ["openai-agents>=0.25,<0.26"]  # the provider subclasses the SDK's sandbox base classes, which change between 0.x minors
+# platinum.deepagents — the LangChain Deep Agents sandbox backend. Optional:
+# `import platinum` never imports it. deepagents itself needs Python 3.11+.
+deepagents = ["deepagents>=0.7.40,<0.8"]  # the backend subclasses BaseSandbox, which changes between 0.x minors
+# platinum.pydantic_ai — the Pydantic AI workspace backend and capability. Optional:
+# `import platinum` never imports it. pydantic-ai itself needs Python 3.11+.
+pydantic-ai = ["pydantic-ai-slim>=2.71,<3"]  # tested against 2.71; the workspace protocol is stable within 2.x and pydantic-ai ships a minor every few days
+# platinum.adk — Google Agent Development Kit (ADK) plugin, tools and environment. Optional:
+# `import platinum` never imports it. google-adk itself needs Python 3.11+.
+adk = ["google-adk>=2.14,<3"]  # PlatinumEnvironment implements BaseEnvironment, experimental until 2.14; ADK breaks only on majors
+# platinum.browser_use — browser-use 1.0 on a Platinum browser. Optional:
+# `import platinum` never imports it. browser-use itself needs Python 3.11+.
+# Pinned to the tested release: browser-use pins each of its own dependencies exactly and changes its
+# Browser options between 1.0.x releases. Its pydantic-ai-slim==2.66.0 pin cannot share an environment
+# with the pydantic-ai extra. websockets (browser-use installs it too) waits for a new browser's CDP URL.
+browser-use = ["browser-use==1.0.9", "websockets>=15"]
 
 [project.urls]
-Homepage = "https://github.com/kortix-ai/platinum"
+Homepage = "https://www.platinum.dev"
+Documentation = "https://www.platinum.dev/docs/sdk/python"
 Repository = "https://github.com/kortix-ai/platinum"
 
 [build-system]
@@ -51,3 +70,13 @@ platinum = ["py.typed"]
 strict = true
 files = ["platinum/__init__.py", "platinum/aio.py"]
 exclude = "platinum/_generated"
+
+[tool.uv]
+# The lockfile resolves for Python 3.10+ only. The newest anyio that installs
+# on 3.9 (4.12.x) carries GHSA-82r6-8w77-94w6 and no fixed release supports
+# 3.9, so a 3.9 fork in the lock pins the vulnerable version. The published
+# package's requires-python is unchanged.
+environments = ["python_version >= '3.10'"]
+# browser-use pins pydantic-ai-slim==2.66.0; the pydantic-ai extra needs >=2.71. They resolve apart
+# (CI installs each in its own venv), so the lock must never put both in one environment.
+conflicts = [[{ extra = "browser-use" }, { extra = "pydantic-ai" }]]

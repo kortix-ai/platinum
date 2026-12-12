@@ -9,6 +9,7 @@
 // Claude session.
 
 import React, { useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import type { Tab } from './lib';
 
 export function TabSwitcher({
@@ -41,7 +42,7 @@ export function TabSwitcher({
       style={{ paddingBottom: 'env(safe-area-inset-bottom)', paddingTop: 'env(safe-area-inset-top)' }}>
       <div className="flex h-12 shrink-0 items-center justify-between px-3">
         <span className="text-[11px] uppercase tracking-[0.2em] text-[var(--tb-mut,#6b6b72)]">{tabs.length} tab{tabs.length === 1 ? '' : 's'}</span>
-        <button className="btn-secondary h-8 px-3 text-[12px]" onClick={onDismiss}>Done</button>
+        <Button variant="secondary" onClick={onDismiss}>Done</Button>
       </div>
       <div className="grid min-h-0 flex-1 grid-cols-2 content-start gap-3 overflow-y-auto p-3">
         {tabs.map((t) => (

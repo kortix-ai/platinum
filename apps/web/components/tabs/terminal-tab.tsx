@@ -13,7 +13,9 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
+import { Eraser } from '@phosphor-icons/react';
+import { Button } from '@/components/ui/button';
+import { sandboxWsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, clearPane, IMG_EXT, registerTerm, unregisterTerm, safeUser, tmuxAs } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Mouse-tracking DECSET/DECRST params. When an app (Claude Code does) enables mouse
@@ -25,11 +27,11 @@ import { getPrefs, usePrefs, xtermTheme } from './prefs';
 // affect selection.
 const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
 
-// next/font only exposes JetBrains Mono through a CSS var — xterm's renderer needs a
+// next/font only exposes Obel Mono through a CSS var — xterm's renderer needs a
 // concrete font-family list or it silently falls back to the default mono.
 function monoFamily(): string {
   let v = '';
-  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim(); } catch {}
+  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-obel').trim(); } catch {}
   return (v ? v + ', ' : '') + 'ui-monospace, Menlo, monospace';
 }
 
@@ -63,6 +65,8 @@ function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   }
   return -1;
 }
+
+const CORNER_BTN = 'border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]';
 
 export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone, user }: Props) {
   const asUser = safeUser(user);
@@ -525,6 +529,16 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     }
   }, [textView]);
 
+  // Clear = screen + scrollback, prompt kept (Cmd+K in a desktop terminal). Under tmux
+  // the screen and its history live in the box, so the clear happens there; a plain
+  // shell (no tmux) has only xterm's own buffer to drop.
+  const clearTerm = () => {
+    const t = termRef.current; if (!t) return;
+    if (sessRef.current && t.buffer?.active?.type === 'alternate') clearPane(sandboxId, sessRef.current, asUser);
+    else { try { t.clear(); } catch {} }
+    t.focus();
+  };
+
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
@@ -549,7 +563,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       // has the mode on (Claude Code does), so a multi-line clipboard doesn't submit
       // the prompt at the first newline.
       paste: (s: string) => { try { termRef.current?.paste(s); } catch { send(s); } },
-      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(), openText,
+      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(), openText, clear: clearTerm,
     });
     return () => unregisterTerm(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -574,7 +588,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
         <div className="absolute inset-0 z-40 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
           <div className="border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-5 py-4 text-center">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">session ended on another device</div>
-            <button onClick={() => onSessionGone(session)} className="btn-secondary mt-3 h-8 px-3 text-[12px]">Close tab</button>
+            <Button variant="secondary" onClick={() => onSessionGone(session)} className="mt-3">Close tab</Button>
           </div>
         </div>
       )}
@@ -586,7 +600,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-4 py-3 text-center shadow-lg">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">sandbox isn’t running</div>
             <div className="mt-0.5 text-[11px] text-[var(--tb-mut,#6b6b72)]">the screen below is frozen — it reconnects on start</div>
-            <button onClick={onStart} className="btn-secondary mt-2 h-8 px-3 text-[12px]">▶ Start sandbox</button>
+            <Button variant="secondary" onClick={onStart} className="mt-2">▶ Start sandbox</Button>
           </div>
         </div>
       )}
@@ -596,13 +610,15 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>
       )}
-      {/* selectable scrollback — one quiet corner affordance (image attach is DnD/⌘V
-          on desktop and the keybar on mobile; a second corner button was clutter) */}
+      {/* two quiet corner affordances: clear, and the selectable scrollback (image
+          attach is DnD/⌘V on desktop and the keybar on mobile) */}
       {ready && textView === null && (
-        <button onClick={openText} title="Scrollback as selectable text — read history, select & copy"
-          className="absolute bottom-2 right-2 z-10 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] opacity-40 transition-opacity hover:opacity-100 hover:text-[var(--tb-fg,#e4e4e7)]">
-          ⌗ text
-        </button>
+        <div className="absolute bottom-2 right-2 z-10 flex gap-1 opacity-40 transition-opacity hover:opacity-100">
+          {status === 'open' && (
+            <button onClick={clearTerm} title="Clear terminal — screen and scrollback (⌥K)" className={CORNER_BTN + ' flex items-center gap-1'}><Eraser size={11} aria-hidden /> clear</button>
+          )}
+          <button onClick={openText} title="Scrollback as selectable text — read history, select & copy" className={CORNER_BTN}>⌗ text</button>
+        </div>
       )}
       {/* text view — native selection on any device; ESC or ✕ closes. Takes FOCUS on
           open so keystrokes (and Esc) can't leak into the live PTY underneath. */}
@@ -612,11 +628,11 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           <div className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--tb-border,#212126)] px-3">
             <span className="text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">scrollback — select &amp; copy</span>
             <div className="flex-1" />
-            <button className="icon-btn w-auto px-2 text-[10px] uppercase tracking-wider" title="copy everything"
+            <Button variant="ghost" size="sm" className="uppercase tracking-wider" title="copy everything"
               onClick={() => { navigator.clipboard.writeText(textView).then(() => setCopied('copied ✓')).catch(() => setCopied('clipboard blocked')); setTimeout(() => setCopied(null), 1500); }}>
               {copied || '⎘ copy all'}
-            </button>
-            <button className="icon-btn" title="close (Esc)" onClick={() => { setTextView(null); termRef.current?.focus(); }}>✕</button>
+            </Button>
+            <Button variant="ghost" size="sm" icon aria-label="close (Esc)" title="close (Esc)" onClick={() => { setTextView(null); termRef.current?.focus(); }}>✕</Button>
           </div>
           <pre ref={textRef} tabIndex={0}
             className="min-h-0 flex-1 select-text overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.35] text-[var(--tb-fg,#e4e4e7)] focus:outline-none"

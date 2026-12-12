@@ -417,6 +417,9 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 		classBytes[chunkclass.Index(chunkclass.SnapRootfs)]>>20, classBytes[0]>>20,
 		(localBytes-orphanBytes-classBytes[0]-classBytes[chunkclass.Index(chunkclass.Template)]-
 			classBytes[chunkclass.Index(chunkclass.SnapMem)]-classBytes[chunkclass.Index(chunkclass.SnapRootfs)])>>20)
+	if !dryRun && freedBytes > 0 {
+		kickDataRootTrim("cas-gc") // hand the freed chunks back to a loop-backed data root's disk (datadisk_trim.go)
+	}
 	return casGCStats{
 		DryRun:           dryRun,
 		LiveManifests:    len(resp.Manifests),

@@ -54,6 +54,14 @@ describe('a prefetch and the router', () => {
     expect(executeCalls).toBe(1);
   });
 
+  test('a sandbox itself, no sub-path: the router decides it too, so the read starts early', async () => {
+    prefetchSandboxRegion(req('/v1/sandboxes/sbx_1'));
+    await settle();
+    expect(executeCalls).toBe(1);
+    release?.();
+    await settle();
+  });
+
   test('two concurrent router calls share one query too', async () => {
     const a = decideProxy('sbx_1', false);
     const b = decideProxy('sbx_1', false);
@@ -83,7 +91,6 @@ describe('the prefetch never reads for a request the router does not decide', ()
   for (const [what, r] of [
     ['the sandbox list', req('/v1/sandboxes')],
     ['a create', req('/v1/sandboxes/')],
-    ['a sandbox itself (no sub-path)', req('/v1/sandboxes/sbx_1')],
     ['a non-sandbox id', req('/v1/sandboxes/tpl_1/start')],
     ['another resource', req('/v1/volumes/sbx_1/files')],
     ['a WebSocket upgrade', req('/v1/sandboxes/sbx_1/terminal', { upgrade: 'websocket' })],

@@ -396,39 +396,86 @@ describe('the ledger the exemption is keyed on', () => {
 });
 
 describe('rows a RESTRICT reference holds', () => {
-  dbTest('a sandbox a JuiceFS lifecycle record still references is skipped, and the rest of its batch purges', async () => {
+  dbTest('a sandbox only dead JuiceFS records reference is purged, with those records, children first', async () => {
     // Prod 2026-10-31, the first pass after #2384: 27 overdue sandboxes had
     // volume_attachments that a juicefs_volume_operations row references ON
-    // DELETE RESTRICT. Oldest first put them in every first batch, so every
-    // batch failed and nothing purged. The record is durable on purpose; the
-    // purge leaves it, and its sandbox, alone.
+    // DELETE RESTRICT. Those tables have had no writer since #1268, so the
+    // rows can never move again; skipping their sandboxes kept them, and their
+    // S3 objects, forever. The purge now deletes the legacy rows with the
+    // sandbox, including the records that hang off them (usage evidence, a
+    // recovery handoff, a git workspace's checkpoint and its operations), and
+    // needs the 0177 trigger retirement to do it: the handoff's immutability
+    // trigger refused DELETE.
     const held = await tombstoned({ ageDays: 400, cause: null });
+    const viaGit = await tombstoned({ ageDays: 400, cause: null });
     const others = [await tombstoned({ ageDays: 399, cause: null }), await tombstoned({ ageDays: 398, cause: null })];
     const tag = `${process.pid}_${Date.now().toString(36)}`;
-    const vol = `vol_purge_${tag}`, att = `va_purge_${tag}`, op = `jvo_purge_${tag}`;
+    const vol = `vol_purge_${tag}`, att = `va_purge_${tag}`, op = `jvo_purge_${tag}`, op2 = `jvo2_purge_${tag}`;
+    const gop = `jvog_purge_${tag}`, proj = `jfgp_purge_${tag}`, ws = `jfgw_purge_${tag}`, cp = `jfgc_purge_${tag}`;
+    const sample = `jues_purge_${tag}`, outbox = `jueo_purge_${tag}`, handoff = `jrh_purge_${tag}`;
     await pg!`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
                 gateway_host_id, vol_format, commit_seq, mount_path)
               VALUES (${vol}, ${orgId}, ${vol}, 'shared', 'juicefs', 'volume', 'available', 1, 1073741824, ${'f'.repeat(64)},
                 ${hostId}, NULL, 1, '/')`;
     await pg!`INSERT INTO volume_attachments (id, volume_id, sandbox_id, mount_path, driver)
               VALUES (${att}, ${vol}, ${held}, '/mnt/purge', 'juicefs')`;
-    await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, kind, idempotency_key, request_hash)
-              VALUES (${op}, ${orgId}, ${vol}, ${att}, 'attach', ${op}, ${'a'.repeat(64)})`;
+    for (const id of [op, op2]) {
+      await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, attachment_id, kind, idempotency_key, request_hash)
+                VALUES (${id}, ${orgId}, ${vol}, ${att}, 'attach', ${id}, ${'a'.repeat(64)})`;
+    }
+    await pg!`INSERT INTO juicefs_usage_evidence_samples (id, org_id, volume_id, source_operation_id, volume_generation,
+                reconciliation_generation, observed_at, live_logical_bytes, live_logical_inodes, snapshot_logical_bytes,
+                snapshot_logical_inodes, declared_quota_bytes, declared_quota_inodes, usage_drift_bytes, usage_drift_inodes,
+                quota_drift_bytes, quota_drift_inodes)
+              VALUES (${sample}, ${orgId}, ${vol}, ${op}, 1, 1, now(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)`;
+    await pg!`INSERT INTO juicefs_usage_evidence_outbox (id, sample_id, org_id, volume_id)
+              VALUES (${outbox}, ${sample}, ${orgId}, ${vol})`;
+    await pg!`INSERT INTO juicefs_recovery_handoffs (id, org_id, volume_id, previous_operation_id, successor_operation_id,
+                next_lease_id, identity)
+              VALUES (${handoff}, ${orgId}, ${vol}, ${op}, ${op2}, ${handoff}, '{}'::jsonb)`;
+    // The git path: a workspace held directly by sandbox_id, its checkpoint, and
+    // an operation that references the workspace rather than an attachment.
+    await pg!`INSERT INTO juicefs_git_projects (id, org_id, project_key, quota_bytes, inode_quota, state)
+              VALUES (${proj}, ${orgId}, ${proj}, 1073741824, 100000, 'ready')`;
+    await pg!`INSERT INTO juicefs_git_workspaces (id, org_id, project_id, sandbox_id, volume_id, branch)
+              VALUES (${ws}, ${orgId}, ${proj}, ${viaGit}, ${vol}, 'main')`;
+    await pg!`INSERT INTO juicefs_volume_operations (id, org_id, volume_id, git_workspace_id, kind, idempotency_key, request_hash)
+              VALUES (${gop}, ${orgId}, ${vol}, ${ws}, 'attach', ${gop}, ${'b'.repeat(64)})`;
+    await pg!`INSERT INTO juicefs_git_checkpoints (id, org_id, project_id, workspace_id, operation_id, branch, actor_type)
+              VALUES (${cp}, ${orgId}, ${proj}, ${ws}, ${gop}, 'main', 'system')`;
+    const count = async (table: string, ids: string[]) =>
+      Number(((await pg!.unsafe(`SELECT count(*)::int AS n FROM ${table} WHERE id = ANY($1)`, [ids])) as any[])[0].n);
     try {
       const warns: string[] = [];
       const warn = console.warn;
       console.warn = (...a: any[]) => { warns.push(a.join(' ')); };
       let r: Awaited<ReturnType<typeof purgeSoftDeletedSandboxes>>;
       try { r = await purgeSoftDeletedSandboxes({ batch: 2, budgetMs: 60_000 }); } finally { console.warn = warn; }
-      // Excluded up front by PURGE_RESTRICTED, not found by failing a batch:
-      // the fallback is for holders nobody has named yet, and it costs a
-      // failed statement plus a row-by-row retry on every pass.
-      expect(warns.filter((w) => w.includes(held)), 'a known holder never reaches the fallback').toEqual([]);
-      expect(await alive(held), 'a RESTRICT record holds it').toBe(true);
+      // Cleared up front, not found by failing a batch: the fallback is for
+      // holders nobody has named yet, and it costs a row-by-row retry.
+      expect(warns.filter((w) => w.includes(held) || w.includes(viaGit)), 'a known holder never reaches the fallback').toEqual([]);
+      expect(await alive(held), 'dead JuiceFS records no longer pin their sandbox').toBe(false);
+      expect(await alive(viaGit), 'nor does a dead git workspace').toBe(false);
       for (const id of others) expect(await alive(id), `${id} is not held by anything`).toBe(false);
-      expect(r.restricted, 'and the held row is counted, not silent').toBeGreaterThanOrEqual(1);
+      expect(r.restricted, 'nothing is left held').toBe(0);
+      expect(await count('juicefs_volume_operations', [op, op2, gop])).toBe(0);
+      expect(await count('juicefs_usage_evidence_samples', [sample])).toBe(0);
+      expect(await count('juicefs_usage_evidence_outbox', [outbox])).toBe(0);
+      expect(await count('juicefs_recovery_handoffs', [handoff])).toBe(0);
+      expect(await count('juicefs_git_workspaces', [ws])).toBe(0);
+      expect(await count('juicefs_git_checkpoints', [cp])).toBe(0);
+      expect(await count('volume_attachments', [att]), 'the attachment cascades with its sandbox').toBe(0);
+      // Only what pinned the sandbox goes: the volume and the git project stay.
+      expect(await count('volumes', [vol])).toBe(1);
+      expect(await count('juicefs_git_projects', [proj])).toBe(1);
     } finally {
-      await pg!`DELETE FROM juicefs_volume_operations WHERE id = ${op}`;
+      await pg!`DELETE FROM juicefs_recovery_handoffs WHERE id = ${handoff}`;
+      await pg!`DELETE FROM juicefs_usage_evidence_outbox WHERE id = ${outbox}`;
+      await pg!`DELETE FROM juicefs_usage_evidence_samples WHERE id = ${sample}`;
+      await pg!`DELETE FROM juicefs_git_checkpoints WHERE id = ${cp}`;
+      await pg!`DELETE FROM juicefs_volume_operations WHERE id IN (${op}, ${op2}, ${gop})`;
+      await pg!`DELETE FROM juicefs_git_workspaces WHERE id = ${ws}`;
+      await pg!`DELETE FROM juicefs_git_projects WHERE id = ${proj}`;
       await pg!`DELETE FROM volume_attachments WHERE id = ${att}`;
       await pg!`DELETE FROM volumes WHERE id = ${vol}`;
     }

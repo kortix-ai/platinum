@@ -258,6 +258,10 @@ type proxyEntry struct {
 	// for the whole keepalive lifetime. Every re-apply closes these connections;
 	// the guest reconnects and is dispatched against the replacement entry.
 	active *liveSplices
+	// retired is set when the entry leaves the registry: proxyUnregister (before
+	// it finalizes the residential counter) or a proxyRegister that replaces it.
+	// A handler holding it may still be dialing; dialForEntry refuses it.
+	retired atomic.Bool
 	// live tracks the connections this sandbox currently holds OPAQUE, so a
 	// re-apply has something to tear down. Only spliced connections are in it —
 	// plus a :443 connection that upgraded to 101, which is a splice by another
@@ -402,6 +406,9 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	ent.spliceGen.Store(live.gen0())
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
+	if prev != nil {
+		prev.retired.Store(true)
+	}
 	proxyReg.Unlock()
 	if closedSplices+closedParsed > 0 {
 		secretLog("closed %d spliced and %d parsed connection(s) for %s: egress policy generation changed",
@@ -473,6 +480,8 @@ func proxyUnregister(ip string) {
 		ent = e
 		delete(proxyReg.byTap, e.tap)
 		sandboxID = e.sandboxID
+		// Before finalizeResidential below: see residentialCounterFor.
+		e.retired.Store(true)
 	}
 	delete(proxyReg.byIP, ip)
 	proxyReg.Unlock()
@@ -487,6 +496,7 @@ func proxyUnregister(ip string) {
 	if sandboxID != "" {
 		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
 		finalizeResidential(sandboxID)
+		proxyNoisyLogForget(sandboxID)
 	}
 }
 
@@ -704,15 +714,20 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	}
 	_ = c.SetReadDeadline(time.Time{})
 
-	verdict := ent.policy.Decide(sni, dst.Addr())
+	// dst is replaced only when a refused name resolves to an allowed address;
+	// everything below then dials that address (decideConn).
+	var verdict egresspolicy.Verdict
+	verdict, dst = decideConn(ent, sni, dst)
 	if verdict == egresspolicy.VerdictDeny {
 		proxyLog(ent, "deny", sni, dst, "")
 		return
 	}
 
 	headers := map[string]string(nil)
+	var substitute []string
 	if sni != "" {
 		headers = ent.policy.RuleFor(sni)
+		substitute = ent.policy.ExactSubstituteFor(sni)
 	}
 
 	armed := armedFor(ent.sandboxID)
@@ -738,7 +753,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	// simply read off-box), so terminating every host bought a guarantee we did
 	// not have at a cost the header spells out. This is deliberate. Do not
 	// "fix" it by widening the gate back to the sandbox.
-	mustTerminate := credentialDest(transformCarriesPlaceholder(headers), armed, sni, 443)
+	mustTerminate := credentialDest(hostCarriesCredential(headers, substitute), armed, sni, 443)
 	// Fail closed: with no authority there is no leaf, so there is nothing to
 	// terminate a credential destination with, and splicing it is precisely what
 	// must not happen.
@@ -759,7 +774,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// disagree, and the only other symptom is a request that quietly
 		// carries no credential.
 		if len(headers) > 0 {
-			proxyLog(ent, "splice-with-headers", sni, dst, fmt.Sprintf("%d header(s), armed=%v ca=%v", len(headers), armed, ent.ca != nil))
+			proxyLog(ent, "splice-with-headers", sni, dst, fmt.Sprintf("%d header(s), armed=%t ca=%t", len(headers), armed != nil, ent.ca != nil))
 		}
 		// Through the same seam pumpHTTP uses. It defaults to dialUpstream and
 		// only a test reassigns it; the splice branch calling the function
@@ -827,7 +842,7 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 	_ = client.SetDeadline(time.Time{})
 	defer client.Close()
 
-	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) credential=%v", len(headers), mustTerminate))
+	proxyLog(ent, "transform", sni, dst, fmt.Sprintf("%d header(s) %d substitute credential=%v", len(headers), len(substitute), mustTerminate))
 	pumpHTTP(client, ent, verdict, sni, dst, 443, headers)
 }
 
@@ -897,7 +912,9 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	}
 	defer active.remove(activeID)
 
-	br := bufio.NewReader(client)
+	// Request heads are bounded (egresshead.go); bodies are not.
+	clientHead := newHeadCapReader(client)
+	br := bufio.NewReader(clientHead)
 	bw := bufio.NewWriter(client)
 
 	var (
@@ -909,34 +926,43 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// is why one wrapper is used instead of a SetDeadline at each of those
 		// call sites (three of which are inside net/http, where there is no
 		// call site to reach).
-		upDL  *deadlineConn
-		upBr  *bufio.Reader
-		upKey string
-		// sticky is the last armed credential set seen on this connection. It
-		// is never cleared: revoking a lease mid-connection must stop INJECTION
+		upDL *deadlineConn
+		upBr *bufio.Reader
+		// upHead bounds each response head read through upBr (egresshead.go).
+		upHead *headCapReader
+		upKey  string
+		// sticky is every armed credential set seen on this connection, merged
+		// (keepScrubbing). It is never cleared and never loses a value:
+		// revoking or rotating a lease mid-connection must stop INJECTION
 		// (which reads the registry fresh, below) without ever turning the
-		// response scrubber off, because the responses still in flight are
-		// exactly the ones that might carry what was already injected.
+		// response scrubber off for what was already injected, because the
+		// responses still in flight are exactly the ones that might carry it.
 		sticky *armedSet
 		// forcedByName pins this connection to resolve-the-name dialing once
 		// any request on it has substituted a credential. Monotonic on purpose:
 		// a key that flipped with each request would tear down and re-handshake
 		// the upstream TLS session on every alternation.
 		forcedByName bool
+		// basicScrub collects the exact encoded Basic credentials written on
+		// this connection (substituteGuestRequest), so a verbatim echo of the
+		// Authorization header is redacted like a raw value would be.
+		basicScrub []scrubExtra
 	)
 	closeUp := func() {
 		if up != nil {
 			up.Close()
-			up, upDL, upBr, upKey = nil, nil, nil, ""
+			up, upDL, upBr, upHead, upKey = nil, nil, nil, nil, ""
 		}
 	}
 	defer closeUp()
 
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
+		clientHead.arm(maxProxyRequestHead)
 		req, err := http.ReadRequest(br)
+		clientHead.disarm()
 		if err != nil {
-			return // EOF, idle timeout, or a malformed request head
+			return // EOF, idle timeout, a malformed request head, or one over maxProxyRequestHead
 		}
 		// The head is in. Everything left in this iteration is bounded from
 		// here: req.Write below READS the guest's body, and resp.Write WRITES
@@ -975,27 +1001,43 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 
 		host := egresspolicy.RequestHost(req)
+		// label names the destination in log lines and refusal text: the
+		// hostname, or the address of a request made by IP. For the latter,
+		// host stays "". An address names nothing a domain grant or transform
+		// rule could match, so the request is decided by the address the guest
+		// dialed, the same as a TLS connection with no server name. This used
+		// to be a 400 "missing Host header", which refused `curl
+		// http://<allowed address>/` on every sandbox whose policy arms this
+		// proxy.
+		label := host
 		if host == "" {
-			writeProxyError(bw, http.StatusBadRequest, "missing Host header")
-			return
+			addr, ok := egresspolicy.RequestAddress(req)
+			if !ok {
+				writeProxyError(bw, http.StatusBadRequest, "missing Host header")
+				return
+			}
+			label = addr.String()
 		}
 		if pinnedHost != "" && host != pinnedHost {
 			// TLS said one host, HTTP says another. Refuse: the certificate and
 			// the allow decision were both for the SNI.
-			proxyLog(ent, "host-sni-mismatch", host, dst, "sni="+pinnedHost)
+			proxyLog(ent, "host-sni-mismatch", label, dst, "sni="+pinnedHost)
 			writeProxyError(bw, http.StatusMisdirectedRequest,
-				fmt.Sprintf("Host %q does not match the TLS server name %q", host, pinnedHost))
+				fmt.Sprintf("Host %q does not match the TLS server name %q", label, pinnedHost))
 			return
 		}
 
-		verdict := sniVerdict
+		// reqDst is the address THIS request dials. A parsed :80 connection can
+		// carry a different Host on every request, so the rescue in decideConn
+		// is per request and must not leak into the next one through dst.
+		verdict, reqDst := sniVerdict, dst
 		if pinnedHost == "" {
-			verdict = ent.policy.Decide(host, dst.Addr())
+			verdict, reqDst = decideConn(ent, host, dst)
 		}
 		if verdict == egresspolicy.VerdictDeny {
-			proxyLog(ent, "deny", host, dst, req.Method+" "+req.URL.Path)
+			proxyLog(ent, "deny", label, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusForbidden,
-				fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
+				fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label))
 			// Keep the connection open: the next request may target an allowed
 			// host, and E2B's contract is that a blocked destination still looks
 			// like a working socket from inside the sandbox.
@@ -1009,12 +1051,24 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if pinnedHost == "" {
 			headers = ent.policy.RuleFor(host)
 		}
+		// Placeholder mode's grant for this host: header names in which a
+		// placeholder the GUEST wrote may be resolved. Read per request, like
+		// `headers` on :80; on a terminated :443 connection host is pinned to
+		// the SNI, so it is fixed for the connection exactly as `headers` is.
+		var substitute []string
+		if host != "" {
+			substitute = ent.policy.ExactSubstituteFor(host)
+		}
 		// headerCarries is the marker for "a credential would go out on this
 		// request". Hoisted above the plaintext guard because that guard is the
 		// first of the three decisions taken off it — the 426 here, the health
 		// gate below, and hygiene — and all three have to read the same bit from
 		// the same rule.
 		headerCarries := transformCarriesPlaceholder(headers)
+		// credentialHost is the static bit the plaintext guard and hygiene read:
+		// a transform that writes a placeholder, OR a substitution grant. Both
+		// are properties of the applied policy, so both hold before arming.
+		credentialHost := headerCarries || len(substitute) > 0
 		// A transform rule is written onto the connection to the ORIGIN, and on
 		// :80 that connection is plaintext: anything Set here leaves the header
 		// value in the clear. What must not leave that way is a CREDENTIAL, and
@@ -1051,8 +1105,15 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// while every other host is spliced — a far louder signal than a 426.
 		// Naming it is worth more to the tenant debugging a rule than the bit is
 		// worth to a guest that already has it.
-		if headerCarries && port != 443 {
-			proxyLog(ent, "transform-refused-plaintext", host, dst, req.Method+" "+req.URL.Path)
+		//
+		// A substitution grant is refused on :80 the same way, and statically
+		// rather than only when this request happens to carry a placeholder: the
+		// grant says a credential may go to this host, a credential never goes
+		// out in the clear, and an answer that varied with the request's bytes
+		// would be one more thing for a tenant to puzzle over. The guest's
+		// placeholder stays off the clear wire as a side effect.
+		if credentialHost && port != 443 {
+			proxyLog(ent, "transform-refused-plaintext", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusUpgradeRequired,
 				fmt.Sprintf("egress to %q is blocked: this sandbox's policy puts a secret in a request header for this host, and that requires HTTPS", host))
 			// Keep the connection open, same as a policy deny: a later request on
@@ -1087,12 +1148,19 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// `why` is for THIS host's log only. "your lease expired" and "your host
 		// is still rehydrating" are different facts about the platform, and a
 		// guest that can tell them apart can time an attack against the window.
-		if headerCarries || secretsArmed(ent.sandboxID) {
-			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries); blocked {
-				secretLog("refusing %s %s: %s", ent.sandboxID, host, why)
-				proxyLog(ent, "secret-unavailable", host, dst, req.Method+" "+req.URL.Path)
+		//
+		// In placeholder mode "this request would carry a credential" is a fact
+		// about the REQUEST, not the rule: the guest decides whether to send its
+		// placeholder. guestCarriesPlaceholder reads only the shape of the
+		// guest's own headers, never the lease, so the gate it opens is not an
+		// oracle for whether any particular token is live.
+		guestCarries := len(substitute) > 0 && guestCarriesPlaceholder(req.Header, substitute)
+		if headerCarries || guestCarries || secretsArmed(ent.sandboxID) {
+			if blocked, why := secretsBlocked(ent.sandboxID, headerCarries || guestCarries); blocked {
+				secretLog("refusing %s %s: %s", ent.sandboxID, label, why)
+				proxyLog(ent, "secret-unavailable", label, dst, proxyLogRequest(req))
 				writeProxyError(bw, http.StatusServiceUnavailable,
-					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
+					fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", label))
 				if !drainAndContinue(req) {
 					return
 				}
@@ -1101,7 +1169,12 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		}
 		cur := armedFor(ent.sandboxID)
 		if cur != nil {
-			sticky = cur
+			// basicScrub: the encoded Basic credentials this connection has
+			// written so far, carried into every later exchange on it, the same
+			// way sticky itself never turns scrubbing off mid-connection. It was
+			// replaced by this request's set, so a value injected before a
+			// rotation stopped being scrubbed on the same connection.
+			sticky = cur.withExtra(basicScrub).keepScrubbing(sticky)
 		}
 		// ── request/response hygiene ────────────────────────────────────────
 		//
@@ -1128,12 +1201,31 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// is never cleared. So hygiene can only ever turn ON mid-connection,
 		// never off — which matters because the responses still in flight when a
 		// lease is revoked are exactly the ones that may carry what was injected.
-		hygiene := credentialDest(headerCarries, sticky, host, port)
+		hygiene := credentialDest(credentialHost, sticky, host, port)
 		wantsContinue := false
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
 		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
+		guestSubstituted, extra := cur.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
+		substituted += guestSubstituted
+		if len(extra) > 0 {
+			if room := maxBasicScrubPerConn - len(basicScrub); room > 0 {
+				if len(extra) > room {
+					extra = extra[:room]
+				}
+				basicScrub = append(basicScrub, extra...)
+			}
+			sticky = sticky.withExtra(extra)
+		}
+		if guestCarries && guestSubstituted == 0 {
+			// Forwarded verbatim (see substituteGuestRequest for why it is not
+			// refused). Logged on the HOST only, by shape: the most common cause
+			// is a client that read the variable before the binding existed, or a
+			// fork running a process restored from its parent's memory, and the
+			// guest's own symptom — a 401 from the origin — names neither.
+			proxyLog(ent, "secret-placeholder-unresolved", host, dst, proxyLogRequest(req))
+		}
 		if substituted > 0 {
 			// Dial the NAME from here on, whatever verdict admitted this
 			// connection. A guest that points an allow-listed hostname at an
@@ -1161,7 +1253,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if unresolved > 0 || (headerCarries && cur == nil) {
 			secretLog("refusing %s %s: %d placeholder(s) in the transform rule could not be resolved",
 				ent.sandboxID, host, unresolved)
-			proxyLog(ent, "secret-unsubstituted", host, dst, req.Method+" "+req.URL.Path)
+			proxyLog(ent, "secret-unsubstituted", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusServiceUnavailable,
 				fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
 			if !drainAndContinue(req) {
@@ -1184,19 +1276,19 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// errors quote gets it back through a body that is written INSTEAD OF
 		// the response, and so never passes the scrubber. The host log keeps
 		// the detail, run through the armed set first for the same reason.
-		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
+		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, reqDst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialForEntry(ent, dialVerdict, host, dst, port)
+			nc, err := dialForEntry(ent, dialVerdict, host, reqDst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
 				if errors.Is(err, errEgressPolicyBlocked) {
-					proxyLog(ent, "deny-resolved", host, dst, detail)
+					proxyLog(ent, "deny-resolved", label, dst, detail)
 					writeProxyError(bw, http.StatusForbidden,
-						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
+						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label))
 					return
 				}
-				proxyLog(ent, "dial-fail", host, dst, detail)
+				proxyLog(ent, "dial-fail", label, reqDst, detail)
 				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed")
 				return
 			}
@@ -1215,7 +1307,8 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				}
 				nc = tc
 			}
-			up, upDL, upBr, upKey = nc, dl, bufio.NewReader(nc), key
+			hc := newHeadCapReader(nc)
+			up, upDL, upBr, upHead, upKey = nc, dl, bufio.NewReader(hc), hc, key
 		}
 		// Re-armed for every exchange, on a fresh connection and a reused one
 		// alike: the ceiling is per request/response, not per connection, so a
@@ -1254,7 +1347,9 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			proxyLog(ent, "upstream-write-fail", host, dst, detail)
 			return
 		}
+		upHead.arm(maxProxyResponseHead)
 		resp, err := readFinalResponse(bw, upBr, req, hygiene)
+		upHead.disarm()
 		if err != nil {
 			closeUp()
 			// Fixed text, for the reason above the dial: http.ReadResponse
@@ -1563,10 +1658,48 @@ var (
 
 var errEgressPolicyBlocked = errors.New("egress blocked by sandbox policy")
 
+// decideConn applies the policy to one proxied destination, a :443 connection
+// (handleTLS) or one request on a parsed connection (pumpHTTP), and returns the
+// verdict with the address a CIDR verdict dials.
+//
+// Policy.Decide judges the address the guest dialed. A refused NAMED
+// destination gets one more chance when the policy lists an address allow: the
+// name is resolved here, and when an answer falls inside an allow, the
+// connection is dialed at that literal address instead. Policy.AllowedAddress
+// has the failure this ends (dns.google under allow ["8.8.8.8"] refused
+// whenever the guest's resolver put 8.8.4.4 first) and why it widens nothing.
+//
+// The lookup uses the same seam and FilterDialable as every other proxy dial,
+// and the dial still passes controlDialable on the real sockaddr. It runs only
+// when Policy.ResolvesRefusedNames: there is an address allow to match, and
+// the guest already has DNS of its own, so the host's lookup is no new channel.
+func decideConn(ent *proxyEntry, host string, dst netip.AddrPort) (egresspolicy.Verdict, netip.AddrPort) {
+	p := ent.policy
+	v := p.Decide(host, dst.Addr())
+	if v != egresspolicy.VerdictDeny || host == "" || !p.ResolvesRefusedNames() {
+		return v, dst
+	}
+	ips, err := lookupUpstreamIPsFn(host)
+	if err != nil {
+		return v, dst
+	}
+	a, ok := p.AllowedAddress(egresspolicy.FilterDialable(ips))
+	if !ok {
+		return v, dst
+	}
+	to := netip.AddrPortFrom(a, dst.Port())
+	proxyLog(ent, "allow-resolved-address", host, dst, "dialing "+to.String())
+	return egresspolicy.VerdictAllowByCIDR, to
+}
+
+// lookupUpstreamIPs resolves through the cache the host resolver answers
+// guests from (egressdns.go), so a name's answer and its dial agree.
 func lookupUpstreamIPs(host string) ([]netip.Addr, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	defer cancel()
-	return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	return cachedLookup(egresspolicy.NormalizeHost(host), func(h string) ([]netip.Addr, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+		defer cancel()
+		return net.DefaultResolver.LookupNetIP(ctx, "ip4", h)
+	})
 }
 
 // dialUpstreamForPolicy closes the second half of explicit-deny precedence for
@@ -1593,7 +1726,7 @@ func dialUpstreamForPolicy(p *egresspolicy.Policy, v egresspolicy.Verdict, host 
 	ips = egresspolicy.FilterDialable(ips)
 	var lastErr error
 	for _, ip := range ips {
-		if !p.AllowsDomainAddress(ip) {
+		if !p.DomainAddressOK(ip) {
 			continue
 		}
 		candidate := netip.AddrPortFrom(ip, uint16(port))
@@ -1629,7 +1762,21 @@ func dialUpstream(v egresspolicy.Verdict, host string, dst netip.AddrPort, port 
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", host, err)
 		}
+		// A domain verdict exists only under default-deny (Parse refuses
+		// domains without it), where the guest reaches no private address it
+		// was not explicitly allowed. An allow-listed name whose DNS points at
+		// private, CGNAT, loopback or link-local space is a rebinding attempt:
+		// only public answers are dialed, the same ones the host resolver gives
+		// the guest (Policy.DomainAddressOK). A private address the tenant
+		// allowed by CIDR is reached by that address, which Decide admits.
 		ips = egresspolicy.FilterDialable(ips)
+		pub := ips[:0:0]
+		for _, ip := range ips {
+			if egresspolicy.IsPublicAddr(ip) {
+				pub = append(pub, ip)
+			}
+		}
+		ips = pub
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("%s resolves only to addresses a sandbox may not reach", host)
 		}
@@ -1832,9 +1979,33 @@ func scrubIfArmed(a *armedSet, resp *http.Response, req *http.Request) error {
 }
 
 func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail string) {
+	// A refusal by name is a blocked-log entry, recorded before the line
+	// itself is rate-limited: the log aggregates, it cannot flood.
 	switch event {
-	case "splice", "transform", "secret-substituted":
+	case "deny", "deny-resolved", "connect-refused", "host-sni-mismatch":
+		dest := egresspolicy.NormalizeHost(host)
+		if h, _, err := net.SplitHostPort(dest); err == nil {
+			dest = h // a CONNECT names host:port
+		}
+		if dest == "" {
+			dest = dst.Addr().String()
+		}
+		recordBlocked(ent.sandboxID, dest, int(dst.Port()), "tcp", egresspolicy.ViaProxy)
+	}
+	suppressed := 0
+	switch event {
+	case "splice", "transform", "secret-substituted", "allow-resolved-address":
 		if !proxyVerbose {
+			return
+		}
+	case "deny", "deny-resolved", "dial-fail",
+		"transform-refused-plaintext", "secret-unavailable", "secret-unsubstituted",
+		"secret-placeholder-unresolved":
+		// The guest chooses how often these happen: a denied or refused request
+		// keeps its connection alive for the next one, and a dial to a dead
+		// address fails as fast as it can be retried.
+		var ok bool
+		if ok, suppressed = proxyNoisyLogAdmit(ent.sandboxID); !ok {
 			return
 		}
 	}
@@ -1842,7 +2013,95 @@ func proxyLog(ent *proxyEntry, event, host string, dst netip.AddrPort, detail st
 	// from a credential. armedResponseGuard and the secret code paths are
 	// written to that rule; see egresssecrets.go.
 	if detail != "" {
-		detail = " " + detail
+		detail = " " + proxyLogClip(detail, proxyLogDetailMax)
 	}
-	log.Printf("[egress-proxy] %s %s host=%q dst=%s%s", ent.sandboxID, event, host, dst, detail)
+	if suppressed > 0 {
+		detail += fmt.Sprintf(" (%d deny/dial-fail lines suppressed before this one)", suppressed)
+	}
+	log.Printf("[egress-proxy] %s %s host=%q dst=%s%s", ent.sandboxID, event, proxyLogClip(host, proxyLogFieldMax), dst, detail)
+}
+
+// proxyLogFieldMax bounds the host and the path a log line quotes, and
+// proxyLogDetailMax the whole detail (an error can quote the host again). Both
+// are the guest's to choose, up to the 64 KiB request head.
+const (
+	proxyLogFieldMax  = 256
+	proxyLogDetailMax = 1024
+)
+
+func proxyLogClip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return fmt.Sprintf("%s...(+%d bytes)", s[:n], len(s)-n)
+}
+
+// proxyLogRequest is a request's method and path as a log line quotes them.
+func proxyLogRequest(req *http.Request) string {
+	return proxyLogClip(req.Method, proxyLogFieldMax) + " " + proxyLogClip(req.URL.Path, proxyLogFieldMax)
+}
+
+// proxyNoisyLogBurst and proxyNoisyLogEvery are each sandbox's token bucket for
+// the deny and dial-fail lines (proxyConnLogEvery's job, for the lines a guest
+// can repeat at will): a burst of proxyNoisyLogBurst, then one line per
+// proxyNoisyLogEvery. The first line after a dry spell says how many it
+// dropped.
+const (
+	proxyNoisyLogBurst = 20
+	proxyNoisyLogEvery = time.Second
+)
+
+type proxyLogBucket struct {
+	tokens     float64
+	at         time.Time
+	suppressed int
+}
+
+// proxyNoisyLog is keyed by sandbox, like proxyConns, so a policy re-apply does
+// not refill it; proxyUnregister drops the sandbox's bucket.
+var proxyNoisyLog = struct {
+	sync.Mutex
+	b map[string]*proxyLogBucket
+}{b: map[string]*proxyLogBucket{}}
+
+// proxyLogNow is time.Now; a test moves it.
+var proxyLogNow = time.Now
+
+// proxyNoisyLogAdmit takes one token from sandboxID's bucket. ok false means
+// the line is dropped (and counted); a line that is admitted after drops gets
+// their count.
+func proxyNoisyLogAdmit(sandboxID string) (ok bool, suppressed int) {
+	now := proxyLogNow()
+	proxyNoisyLog.Lock()
+	defer proxyNoisyLog.Unlock()
+	b := proxyNoisyLog.b[sandboxID]
+	if b == nil {
+		b = &proxyLogBucket{tokens: proxyNoisyLogBurst, at: now}
+		proxyNoisyLog.b[sandboxID] = b
+	}
+	if el := now.Sub(b.at); el > 0 {
+		// Not the builtin min: a test file in this package defines its own.
+		if b.tokens += float64(el) / float64(proxyNoisyLogEvery); b.tokens > proxyNoisyLogBurst {
+			b.tokens = proxyNoisyLogBurst
+		}
+	}
+	b.at = now
+	if b.tokens < 1 {
+		b.suppressed++
+		return false, 0
+	}
+	b.tokens--
+	suppressed, b.suppressed = b.suppressed, 0
+	return true, suppressed
+}
+
+// proxyNoisyLogForget drops sandboxID's bucket, saying what it still held.
+func proxyNoisyLogForget(sandboxID string) {
+	proxyNoisyLog.Lock()
+	b := proxyNoisyLog.b[sandboxID]
+	delete(proxyNoisyLog.b, sandboxID)
+	proxyNoisyLog.Unlock()
+	if b != nil && b.suppressed > 0 {
+		log.Printf("[egress-proxy] %s %d deny/dial-fail lines suppressed before the proxy entry was removed", sandboxID, b.suppressed)
+	}
 }

@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { AppendTooLarge, DRIVE_LOG_MAX_PATH_KEYS, appendGeneration, fenceDecision, parseAppend, planAppend, replicaLogApplyPayload, validLogPath, type DriveLogEntryIn, type PathState } from './driveLog';
-import { VOL_V_REPLICA_SYNC } from './meta';
+import { AppendTooLarge, DRIVE_LOG_MAX_PATH_KEYS, appendGeneration, fenceDecision, parseAppend, planAppend, validLogPath, type DriveLogEntryIn, type PathState } from './driveLog';
 
 const put = (path: string, vid: string, baseVid = ''): DriveLogEntryIn => ({ path, op: 'put', vid, baseVid, size: 1 });
 
@@ -150,33 +149,20 @@ describe('drive log append plan', () => {
   });
 });
 
-describe('drive log append fence (P2)', () => {
-  const rep = (generation: number, closed = false) => ({ replica: true, generation, closed });
-  const mnt = (generation: number, closed = false) => ({ replica: false, generation, closed });
-  test('a replica appends only at its live epoch', () => {
-    expect(fenceDecision(rep(3), 3, VOL_V_REPLICA_SYNC)).toBeNull();
-    expect(fenceDecision(rep(3), 2, VOL_V_REPLICA_SYNC)).toContain('epoch 2 is not 3');
-    expect(fenceDecision(rep(3), 4, VOL_V_REPLICA_SYNC)).toContain('epoch 4 is not 3');
-    expect(fenceDecision(rep(3, true), 3, VOL_V_REPLICA_SYNC)).toContain('closed');
-    expect(fenceDecision(null, 3, VOL_V_REPLICA_SYNC)).toContain('gone');
-  });
-  test('a replica host at VOL_V_REPLICA_SYNC must name its epoch; an older one is let through', () => {
-    expect(fenceDecision(rep(1), null, VOL_V_REPLICA_SYNC)).toContain('no epoch');
-    expect(fenceDecision(rep(1), null, VOL_V_REPLICA_SYNC - 1)).toBeNull();
+describe('drive log append fence', () => {
+  const mnt = (generation: number, closed = false) => ({ generation, closed });
+  test('a gone mount is fenced', () => {
+    expect(fenceDecision(null, 3)).toContain('gone');
   });
   test('a mount is fenced only once it moved past the generation the append names', () => {
-    expect(fenceDecision(mnt(2), 2, VOL_V_REPLICA_SYNC)).toBeNull();
-    expect(fenceDecision(mnt(2), 1, VOL_V_REPLICA_SYNC)).toContain('older than 2');
-    expect(fenceDecision(mnt(2), null, VOL_V_REPLICA_SYNC)).toBeNull();
+    expect(fenceDecision(mnt(2), 2)).toBeNull();
+    expect(fenceDecision(mnt(2), 1)).toContain('older than 2');
+    expect(fenceDecision(mnt(2), null)).toBeNull();
   });
   test('the generation is read from the body, positive integers only', () => {
     expect(appendGeneration({ generation: 4 })).toBe(4);
     for (const g of [0, -1, 1.5, '4', null, undefined]) expect(appendGeneration({ generation: g })).toBeNull();
     expect(appendGeneration(null)).toBeNull();
-  });
-  test('a replica logapply names its replica, epoch and last applied seq', () => {
-    expect(replicaLogApplyPayload({ id: 'vnr_1', epoch: 2, appliedSeq: 40 }, 41)).toEqual({ replicaId: 'vnr_1', mountId: 'vnr_1', epoch: 2, from: 41, cursor: 40 });
-    expect(replicaLogApplyPayload({ id: 'vnr_1', epoch: 2, appliedSeq: null }, 41)).toEqual({ replicaId: 'vnr_1', mountId: 'vnr_1', epoch: 2, from: 41 });
   });
 });
 

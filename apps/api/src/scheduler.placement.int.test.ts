@@ -34,14 +34,14 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio, per host pool (new placement only)'],
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
-    [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    [/COALESCE\(\((?:metadata|\$\{md\})->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
     // The MEASURED RAM backstop — the twin ram_alloc_ratio never had, and the
     // reason the ratio could not be raised. Fail-OPEN (0) on purpose, unlike
     // cpu%: the CP ships before the agents report the field, so a fail-closed
     // default would refuse the entire fleet on deploy. Its behavioral proof runs
     // the REAL rendered fragment in statusPlaceable.int.test.ts rather than the
     // hand replica below, which deliberately has no second copy to drift.
-    [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
+    [/COALESCE\(\((?:metadata|\$\{md\})->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     // ::float8: an untyped bind of a fractional ratio (1.3) is inferred as the
     // integer column's type and 500s every create (cpuAllocRatio.float8.test.ts).
@@ -167,20 +167,8 @@ dbTest('template-locality outranks an equally-idle host (deterministic boost bea
   });
 });
 
-// ── OVER-PROVISION GUARD (thin-provision ENOSPC fix) ─────────────────────────
-// Behavioral proof of the diskOverProvisionGate projection against real Postgres.
-//
-// This used to re-type the formula as a local `sql` literal. That copy is exactly
-// how the guard's own tests drifted: when the gate moved from count(*) × a flat
-// 40 GiB to SUM(GREATEST(template size, disk_gb)), the copy kept asserting the
-// deleted arithmetic and kept passing, while the unit fence went red.
-//
-// So we now execute THE REAL FRAGMENT: render diskOverProvisionGate() and re-point
-// its table names at throwaway tables. There is no second copy of the formula to
-// drift, and every assertion below is a property the gate must hold no matter how
-// it is written.
-const WORST = 40 * 1024 * 1024 * 1024;   // WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
-const FRAC = 0.85;                        // DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
+// WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
+// DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
 const GIB = 1024 * 1024 * 1024;
 
 // (1) SOURCE: the constants in scheduler.ts must match what this replica asserts,

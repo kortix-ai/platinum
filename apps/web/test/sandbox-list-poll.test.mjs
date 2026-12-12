@@ -10,10 +10,15 @@ const src = readFileSync(new URL('../app/dashboard/page.tsx', import.meta.url), 
 const start = src.indexOf('function Sandboxes(');
 const sandboxes = src.slice(start, src.indexOf('const onSpawnCreated', start));
 
-test('the list poll interval follows whether any row is in motion', () => {
-  assert.ok(sandboxes.includes('usePolling(refresh, listPollMs, [refresh, listPollMs])'));
+test('the list asks every 4 s while a row is in motion and at most every 15 s once all have settled, on one fixed tick', () => {
+  assert.ok(sandboxes.includes('usePolling(listTick, 4000, [listTick])'));
   assert.ok(!sandboxes.includes('usePolling(refresh, 4000, [refresh])'));
-  assert.match(sandboxes, /SETTLED_SANDBOX_STATES\.has\(s\?\.state\)\) \? 4000 : 15000/);
+  // The interval never follows the rows: a restart per flip would ask again at once.
+  assert.ok(!/usePolling\([^)]*listPollMs/.test(sandboxes));
+  assert.match(sandboxes, /if \(Date\.now\(\) - listAskedAt\.current < \(listSettled\.current \? 15_000 : 3_500\)\) return;/);
+  // A filter, page or org change still asks at once.
+  assert.ok(sandboxes.includes("useEffect(() => { if (document.visibilityState === 'visible') refresh(); }, [refresh]);"));
+  assert.match(sandboxes, /listSettled\.current = rows\.every\(\(s\) => SETTLED_SANDBOX_STATES\.has\(s\?\.state\)\)/);
 });
 
 test('the settled states are the resting ones; a transition keeps the fast poll', () => {

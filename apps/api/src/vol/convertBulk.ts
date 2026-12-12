@@ -3,9 +3,11 @@
 // startConversion converts one volume. This walks every eligible format 1
 // volume in scope and feeds them to it a few at a time:
 //
-//   - eligibility: not mounted (no live mount or node replica), head durable,
-//     not a root disk unless allowed, not in flight, not failing repeatedly.
-//   - priority: Vulcan sticky-disk sources (non-fork volumes of the Vulcan
+//   - eligibility: no writer (vol/convert.ts writers(): a mount row parked or
+//     lost by a stop or archive holds nothing; its next start mounts the
+//     flipped format), head durable, not a root disk unless allowed, not in flight, not
+//     failing repeatedly, not aborted by an operator in the last 24 h.
+//   - priority: CI-runner sticky-disk sources (non-fork volumes of the CI-runner
 //     orgs) first, then Kortix drive-mode volumes; every other class is opt-in.
 //   - limits: per-host and global in-flight counts, and a byte budget per
 //     rolling hour. All three are read from host_commands, so a second runner
@@ -13,6 +15,7 @@
 //   - failures: a volume whose conversions failed (or never verified)
 //     `maxAttempts` times in 24 h is skipped and reported; refusals that clear
 //     by themselves (mounted, head not durable) are skipped for this run only.
+//   - abort: abortBulk ends a volume's conversion before its flip.
 //   - resume: nothing here needs a state file to be correct (candidates are
 //     "still format 1", load and attempts come from host_commands); the optional
 //     progress file is for the operator.
@@ -22,19 +25,21 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { resolveVolume } from './service';
-import { startConversion, VOL_CONVERT_OP, VOL_CONVERT_V } from './convert';
+import { abortConversion, passAccepted, preconvertRoot, ROOT_PRECONVERT_MISSES_KEY, startConversion, VOL_CONVERT_OP, VOL_CONVERT_V, writersSql } from './convert';
 import { ROOT_MOUNT_PATH } from './rootVolume';
 
-export type BulkClass = 'vulcan_source' | 'kortix_drive' | 'vulcan_fork' | 'kortix_other' | 'other';
+export type BulkClass = 'ci_source' | 'kortix_drive' | 'ci_fork' | 'kortix_other' | 'other';
 /** Priority order: earlier converts first. */
-export const BULK_CLASS_ORDER: BulkClass[] = ['vulcan_source', 'kortix_drive', 'vulcan_fork', 'kortix_other', 'other'];
-export const BULK_DEFAULT_INCLUDE: BulkClass[] = ['vulcan_source', 'kortix_drive'];
+export const BULK_CLASS_ORDER: BulkClass[] = ['ci_source', 'kortix_drive', 'ci_fork', 'kortix_other', 'other'];
+const BULK_DEFAULT_INCLUDE: BulkClass[] = ['ci_source', 'kortix_drive'];
 
 export type BulkOpts = {
   /** Org ids or slugs. */
-  vulcanOrgs: string[];
+  ciOrgs: string[];
   kortixOrgs: string[];
   include: BulkClass[];
+  /** Only these volume ids (a hand-picked batch); empty = every volume in scope. */
+  only?: string[];
   allowRoot: boolean;
   maxPerHost: number;
   maxInFlight: number;
@@ -51,22 +56,24 @@ export type BulkOpts = {
 };
 
 export const bulkDefaults = (o: Partial<BulkOpts> = {}): BulkOpts => ({
-  vulcanOrgs: [], kortixOrgs: [], include: BULK_DEFAULT_INCLUDE, allowRoot: false, maxPerHost: 2, maxInFlight: 4,
+  ciOrgs: [], kortixOrgs: [], include: BULK_DEFAULT_INCLUDE, allowRoot: false, maxPerHost: 2, maxInFlight: 4,
   budgetBytesPerHour: 200 * 2 ** 30, maxAttempts: 2, maxVolumes: 0, pollMs: 10_000, stuckAfterMs: 5 * 3600_000, ...o,
 });
 
-export type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'out_of_scope';
+type SkipReason = 'mounted' | 'root_disk' | 'head_not_durable' | 'no_head' | 'retry_limit' | 'in_flight' | 'aborted' | 'out_of_scope';
 
-export type BulkRow = {
+type BulkRow = {
   volumeId: string; orgId: string; name: string; cls: BulkClass; mountPath: string | null; syncMode: string;
   /** Estimated bytes to read: the volume's logical bytes, else its image size. */
   bytes: number; imageBytes: number; attempts: number; skip: SkipReason | null;
+  /** Mount rows parked or lost (no writer): their next attach takes the flipped format. */
+  idleRows: number;
 };
 
 const arr = (xs: string[]) => sql`ARRAY[${xs.length ? sql.join(xs.map((x) => sql`${x}`), sql`, `) : sql`''`}]::text[]`;
 
 /** Org ids for a mix of ids and slugs. An unknown name is an error: a typo must not silently empty or widen the scope. */
-export async function resolveOrgs(names: string[]): Promise<string[]> {
+async function resolveOrgs(names: string[]): Promise<string[]> {
   if (!names.length) return [];
   const rows = await db.execute(sql`SELECT id, slug FROM bauth_organization WHERE id = ANY(${arr(names)}) OR slug = ANY(${arr(names)})`) as Array<{ id: string; slug: string | null }>;
   const known = new Set(rows.flatMap((r) => [r.id, r.slug ?? '']));
@@ -75,19 +82,21 @@ export async function resolveOrgs(names: string[]): Promise<string[]> {
   return [...new Set(rows.map((r) => r.id))];
 }
 
-export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string[]; kortix: string[] }): Promise<BulkRow[]> {
-  const vulcan = orgs?.vulcan ?? await resolveOrgs(opts.vulcanOrgs);
+export async function listBulkCandidates(opts: BulkOpts, orgs?: { ci: string[]; kortix: string[] }): Promise<BulkRow[]> {
+  const ci = orgs?.ci ?? await resolveOrgs(opts.ciOrgs);
   const kortix = orgs?.kortix ?? await resolveOrgs(opts.kortixOrgs);
   const rows = await db.execute(sql`
     SELECT v.id, v.org_id, v.name, v.mount_path, v.sync_mode, v.head_commit_id, v.durable_seq, v.commit_seq,
            c.size_bytes AS image_bytes, v.logical_bytes,
-           CASE WHEN v.org_id = ANY(${arr(vulcan)}) AND v.forked_from_volume_id IS NULL THEN 'vulcan_source'
-                WHEN v.org_id = ANY(${arr(vulcan)}) THEN 'vulcan_fork'
+           CASE WHEN v.org_id = ANY(${arr(ci)}) AND v.forked_from_volume_id IS NULL THEN 'ci_source'
+                WHEN v.org_id = ANY(${arr(ci)}) THEN 'ci_fork'
                 WHEN v.org_id = ANY(${arr(kortix)}) AND v.sync_mode = 'drive' THEN 'kortix_drive'
                 WHEN v.org_id = ANY(${arr(kortix)}) THEN 'kortix_other'
                 ELSE 'other' END AS cls,
-           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL)
-             + (SELECT count(*) FROM volume_node_replicas r WHERE r.volume_id = v.id AND r.closed_at IS NULL) AS holders,
+           ${writersSql('v.id')} AS writers,
+           (SELECT count(*) FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL AND m.state IN ('parked', 'lost')) AS idle_rows,
+           EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.payload->>'aborted' = 'true' AND h.payload->>'volumeId' = v.id
+                    AND h.created_at > now() - interval '24 hours') AS aborted,
            EXISTS (SELECT 1 FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.status IN ('pending', 'in_progress')
                     AND h.payload->>'volumeId' = v.id AND COALESCE((h.payload->>'verifyOnly')::boolean, false) = false) AS in_flight,
            (SELECT count(*) FROM host_commands h WHERE h.op = ${VOL_CONVERT_OP} AND h.payload->>'volumeId' = v.id
@@ -95,6 +104,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
                AND (h.status = 'failed' OR (h.status = 'done' AND COALESCE(h.result->>'verified', '') <> 'true'))) AS attempts
       FROM volumes v LEFT JOIN volume_commits c ON c.id = v.head_commit_id
      WHERE v.deleted_at IS NULL AND v.driver = 'vold' AND COALESCE(v.vol_format, 1) = 1
+       AND ${opts.only?.length ? sql`v.id = ANY(${arr(opts.only)})` : sql`true`}
   `) as Array<any>;
   const include = new Set(opts.include);
   const out: BulkRow[] = rows.map((r) => {
@@ -105,10 +115,11 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
     else if (!r.head_commit_id || !(imageBytes > 0)) skip = 'no_head';
     else if (r.mount_path === ROOT_MOUNT_PATH && !opts.allowRoot) skip = 'root_disk';
     else if (r.in_flight) skip = 'in_flight';
+    else if (r.aborted) skip = 'aborted';
     else if (Number(r.attempts) >= opts.maxAttempts) skip = 'retry_limit';
-    else if (Number(r.holders) > 0) skip = 'mounted';
+    else if (Number(r.writers) > 0) skip = 'mounted';
     else if (Number(r.durable_seq) < Number(r.commit_seq)) skip = 'head_not_durable';
-    return { volumeId: r.id, orgId: r.org_id, name: r.name, cls: r.cls, mountPath: r.mount_path, syncMode: r.sync_mode, bytes, imageBytes, attempts: Number(r.attempts), skip };
+    return { volumeId: r.id, orgId: r.org_id, name: r.name, cls: r.cls, mountPath: r.mount_path, syncMode: r.sync_mode, bytes, imageBytes, attempts: Number(r.attempts), skip, idleRows: Number(r.idle_rows) };
   });
   // Class priority, then smallest first: the quick ones bank progress while the
   // big ones wait for budget.
@@ -116,8 +127,10 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { vulcan: string
   return out;
 }
 
-export type BulkPlan = {
+type BulkPlan = {
   eligible: BulkRow[];
+  /** Every skipped volume in scope, with its reason. */
+  skippedRows: BulkRow[];
   skipped: Record<string, number>;
   /** Eligible volumes and bytes per class. */
   perClass: Record<string, { volumes: number; bytes: number }>;
@@ -147,10 +160,26 @@ export function buildPlan(rows: BulkRow[], opts: Pick<BulkOpts, 'budgetBytesPerH
     slot.volumes++; slot.bytes += r.bytes; used += r.bytes;
   }
   const totalBytes = eligible.reduce((a, r) => a + r.bytes, 0);
-  return { eligible, skipped, perClass, totalBytes, hours: opts.budgetBytesPerHour > 0 ? schedule.length : null, schedule };
+  return { eligible, skippedRows: rows.filter((r) => r.skip && r.skip !== 'out_of_scope'), skipped, perClass, totalBytes, hours: opts.budgetBytesPerHour > 0 ? schedule.length : null, schedule };
 }
 
 export const gib = (n: number) => `${(n / 2 ** 30).toFixed(2)} GiB`;
+
+/** What the runner does with an eligible volume, in words. */
+const actionOf = (r: BulkRow): string => `convert, flip${r.idleRows ? ` (${r.idleRows} parked/lost rows take format 2 at their next start)` : ''}`;
+
+/**
+ * Ends the conversions of these volumes before their flips (abortConversion):
+ * each stays format 1, and the runner skips it for 24 h.
+ */
+export async function abortBulk(volumeIds: string[], log: (s: string) => void = console.log): Promise<void> {
+  for (const id of volumeIds) {
+    const r = await abortConversion(id);
+    if (r.volFormat === null) log(`[bulk] abort ${id}: no such volume`);
+    else if (r.volFormat >= 2) log(`[bulk] abort ${id}: already format 2 (a flip is not taken back)`);
+    else log(`[bulk] abort ${id}: ${r.cancelled ? `aborted ${r.cancelled} conversion(s); stays format 1 (one a host runs finishes there, counted, and flips nothing)` : 'no conversion in flight; stays format 1'}`);
+  }
+}
 
 export function renderPlan(plan: BulkPlan, opts: BulkOpts, rowLimit = 50): string {
   const L: string[] = [];
@@ -160,10 +189,17 @@ export function renderPlan(plan: BulkPlan, opts: BulkOpts, rowLimit = 50): strin
   L.push(`  skipped: ${sk || 'none'}`);
   L.push(`  limits: ${opts.maxInFlight} in flight, ${opts.maxPerHost} per host, budget ${opts.budgetBytesPerHour > 0 ? `${gib(opts.budgetBytesPerHour)}/h` : 'unlimited'}`);
   if (plan.hours !== null && plan.schedule.length) L.push(`  at the budget: ${plan.hours} hour(s) (hour 1: ${plan.schedule[0].volumes} volumes, ${gib(plan.schedule[0].bytes)})`);
-  L.push('', 'order  class           volume                              org                             size');
+  const idle = plan.eligible.filter((r) => r.idleRows > 0);
+  L.push(`  ${idle.length} of them have parked/lost mount rows (${idle.reduce((a, r) => a + r.idleRows, 0)} rows): those sandboxes stay down and mount format 2 at their next start`);
+  L.push('', 'order  class           volume                              org                             size         action');
   plan.eligible.slice(0, rowLimit).forEach((r, i) =>
-    L.push(`${String(i + 1).padStart(5)}  ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}`));
+    L.push(`${String(i + 1).padStart(5)}  ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}  ${actionOf(r)}`));
   if (plan.eligible.length > rowLimit) L.push(`  ... ${plan.eligible.length - rowLimit} more`);
+  if (plan.skippedRows.length) {
+    L.push('', 'skipped (in scope)');
+    plan.skippedRows.slice(0, rowLimit).forEach((r) => L.push(`       ${r.cls.padEnd(14)}  ${r.volumeId.padEnd(34)}  ${r.orgId.slice(0, 30).padEnd(30)}  ${gib(r.bytes).padStart(11)}  ${r.skip}`));
+    if (plan.skippedRows.length > rowLimit) L.push(`  ... ${plan.skippedRows.length - rowLimit} more`);
+  }
   return L.join('\n');
 }
 
@@ -199,8 +235,8 @@ async function convertHosts(): Promise<string[]> {
   return rows.map((r) => r.id);
 }
 
-export type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
-export type BulkProgress = {
+type BulkFailure = { volumeId: string; orgId: string; code: string; error: string };
+type BulkProgress = {
   startedAt: string; updatedAt: string; started: number; converted: number; failed: BulkFailure[];
   /** Refusals that clear on their own, counted once per volume. */
   deferred: Record<string, number>; startedBytes: number; convertedBytes: number; inFlight: number; remaining: number; done: boolean; stopped?: string;
@@ -219,7 +255,7 @@ export async function runBulkConvert(
   const sleep = hooks.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const log = hooks.log ?? ((s: string) => console.log(s));
   const settleMs = hooks.settleMs ?? 15_000;
-  const vulcan = await resolveOrgs(opts.vulcanOrgs);
+  const ci = await resolveOrgs(opts.ciOrgs);
   const kortix = await resolveOrgs(opts.kortixOrgs);
   const prog: BulkProgress = { startedAt: new Date().toISOString(), updatedAt: '', started: 0, converted: 0, failed: [], deferred: {}, startedBytes: 0, convertedBytes: 0, inFlight: 0, remaining: 0, done: false };
   const tracked = new Map<string, Tracked>();
@@ -235,7 +271,7 @@ export async function runBulkConvert(
     tracked.delete(t.row.volumeId); prog.converted++; prog.convertedBytes += t.row.bytes;
     log(`[bulk] converted ${t.row.volumeId} (${gib(t.row.bytes)})`);
   };
-  const open = async () => (await listBulkCandidates(opts, { vulcan, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId) && !tracked.has(r.volumeId));
+  const open = async () => (await listBulkCandidates(opts, { ci, kortix })).filter((r) => !r.skip && !deferred.has(r.volumeId) && !failedIds.has(r.volumeId) && !tracked.has(r.volumeId));
 
   // What became of the volumes this run started.
   const reconcile = async () => {
@@ -253,12 +289,13 @@ export async function runBulkConvert(
       }
       // No command left and still format 1: failed, never verified, or verified but not flipped.
       const [last] = await db.execute(sql`
-        SELECT status, error_message, result, finished_at FROM host_commands
+        SELECT status, error_message, result, finished_at, payload FROM host_commands
          WHERE op = ${VOL_CONVERT_OP} AND payload->>'volumeId' = ${t.row.volumeId} AND COALESCE((payload->>'verifyOnly')::boolean, false) = false
          ORDER BY created_at DESC LIMIT 1
-      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null }>;
+      `) as Array<{ status: string; error_message: string | null; result: any; finished_at: Date | null; payload: any }>;
       // The control plane runs the flip and any next round as it records the answer; give it a moment.
       if (last?.finished_at && Date.now() - new Date(last.finished_at).getTime() < settleMs) continue;
+      if (last?.payload?.aborted === true) { fail(t, 'aborted', last.error_message ?? 'aborted by an operator'); continue; }
       if (last?.status === 'failed') { fail(t, 'host_failed', last.error_message ?? 'host command failed'); continue; }
       if (last?.status === 'done' && last.result?.verified !== true) { fail(t, 'not_verified', `${last.result?.failed ?? '?'} blocks failed verification`); continue; }
       if (t.resumes >= 2) { fail(t, 'not_flipped', 'verified, but the head kept moving or the volume was mounted'); continue; }
@@ -328,4 +365,64 @@ export async function runBulkConvert(
     }
     await sleep(opts.pollMs);
   }
+}
+
+type PreconvertOutcome = { volumeId: string; state: 'flipped' | 'gone' | 'not_root'; passes: number };
+
+/**
+ * Keeps each root disk's newest durable commit converted (no flip) until its
+ * sandbox's next natural start flips it (vol/convert.ts convertRootAtStart):
+ * a pass, then `intervalMs`, then a pass of what changed. A root disk that
+ * stops being one, or is flipped or deleted, leaves the loop. The sandbox is
+ * never touched: a pass reads committed images only.
+ */
+export async function keepRootPreconverted(
+  volumeIds: string[], o: { intervalMs: number; hostId?: string | null; batchBlocks?: number; parallel?: number; pollMs?: number },
+  hooks: { sleep?: (ms: number) => Promise<void>; log?: (s: string) => void; shouldStop?: () => boolean } = {},
+): Promise<PreconvertOutcome[]> {
+  const sleep = hooks.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const log = hooks.log ?? ((s: string) => console.log(s));
+  const done: PreconvertOutcome[] = [];
+  const passes = new Map(volumeIds.map((id) => [id, 0]));
+  const full = new Set<string>();
+  // A new run is a new try: holds missed by an earlier one no longer count.
+  for (const id of volumeIds) {
+    await db.execute(sql`UPDATE sandboxes SET metadata = metadata - ${ROOT_PRECONVERT_MISSES_KEY}::text
+       WHERE id = (SELECT sandbox_id FROM volume_mounts WHERE volume_id = ${id} AND mount_path = ${ROOT_MOUNT_PATH} AND unmounted_at IS NULL LIMIT 1)`);
+  }
+  while (passes.size && !hooks.shouldStop?.()) {
+    for (const id of [...passes.keys()]) {
+      const [row] = await db.execute(sql`SELECT org_id, deleted_at, COALESCE(vol_format, 1) AS f, mount_path FROM volumes WHERE id = ${id}`) as Array<{ org_id: string; deleted_at: unknown; f: number; mount_path: string | null }>;
+      const ended = !row || row.deleted_at ? 'gone' as const : Number(row.f) >= 2 ? 'flipped' as const : row.mount_path !== ROOT_MOUNT_PATH ? 'not_root' as const : null;
+      if (ended) {
+        log(`[preconvert] ${id}: ${ended} after ${passes.get(id)} pass(es)`);
+        done.push({ volumeId: id, state: ended, passes: passes.get(id)! });
+        passes.delete(id);
+        continue;
+      }
+      const vol = await resolveVolume(row.org_id, id);
+      const started = vol ? await preconvertRoot(vol, { hostId: o.hostId, batchBlocks: o.batchBlocks, parallel: o.parallel, full: full.has(id) }) : null;
+      if (!started || !started.ok) { log(`[preconvert] ${id}: not started: ${started && !started.ok ? started.refusal.code : 'no volume'}`); continue; }
+      if (started.state === 'converted' || started.state === 'flipped') continue;
+      passes.set(id, passes.get(id)! + 1);
+      for (;;) {
+        const [c] = await db.execute(sql`SELECT status, result, error_message, COALESCE((payload->>'aborted')::boolean, false) AS aborted FROM host_commands WHERE id = ${started.commandId}`) as Array<{ status: string; result: any; error_message: string | null; aborted: boolean }>;
+        if (!c || !['pending', 'in_progress'].includes(c.status)) {
+          if (passAccepted(c)) {
+            full.delete(id);
+            log(`[preconvert] ${id}: ${started.commitId} verified: ${c!.result.converted} blocks converted, ${c!.result.baseDistinct ?? 0} already held, ${c!.result.elapsedMs} ms`);
+          } else {
+            // The base is gone (retention, a failed load), or a verify failed: start over.
+            if (/base_unavailable|load base/.test(c?.error_message ?? '') || c?.result?.verified === false) full.add(id);
+            log(`[preconvert] ${id}: pass ended ${c?.status ?? 'missing'}: ${c?.error_message ?? `failed=${c?.result?.failed}`}`);
+          }
+          break;
+        }
+        if (hooks.shouldStop?.()) break;
+        await sleep(o.pollMs ?? 5000);
+      }
+    }
+    if (passes.size && !hooks.shouldStop?.()) await sleep(o.intervalMs);
+  }
+  return done;
 }

@@ -11,7 +11,15 @@
 //    location makes a different hash, and the order is refused.
 // 3. Credentials come from the environment only and never enter the hash, the
 //    printed plan or a log line.
+// 4. An approval token sends at most ONE real order. Before the POST, the
+//    order is claimed in a local ledger (one file per token, created
+//    exclusively); a token already in the ledger is refused, whatever became of
+//    its order, because a timed-out or failed POST may still have been placed.
+//    A ledger that cannot be written refuses the order (fail closed).
 
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Offer } from './types';
 
@@ -121,7 +129,7 @@ export function approvalHash(p: OrderPlan): string {
 
 export type Creds = { robotUser?: string; robotPassword?: string; scwSecretKey?: string };
 export type SendResult = { sent: boolean; mode: OrderMode; status?: number; response?: unknown; reason?: string; request: { url: string; body: Record<string, string | string[]> };
-  // Scaleway: servers that exist after a non-2xx answer (see scwPending).
+  // Scaleway: servers that exist after a non-2xx answer (see scwExisting).
   createdDespiteError?: string[] };
 
 function formEncode(body: Record<string, string | string[]>): string {
@@ -130,11 +138,49 @@ function formEncode(body: Record<string, string | string[]>): string {
   return u.toString();
 }
 
+// Where real orders are recorded: CM_ORDER_LEDGER, else
+// ~/.config/platinum/compute-market/orders. One `<approval hash>.json` per
+// order ever sent from this computer.
+export function defaultLedgerDir(): string {
+  return process.env.CM_ORDER_LEDGER || join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'platinum', 'compute-market', 'orders');
+}
+
+export type LedgerRecord = { hash: string; state: 'sending' | 'answered' | 'unknown'; at: string; source: string; offerId: string; summary: string; url: string; status?: number; error?: string };
+
+// Claim `hash` in the ledger: an exclusive create, so two runs (or a re-run
+// after a timeout) cannot both send. Returns the record path, or the reason
+// it is refused.
+function claim(dir: string, hash: string, plan: OrderPlan): { path: string } | { refused: string } {
+  const path = join(dir, `${hash}.json`);
+  const rec: LedgerRecord = { hash, state: 'sending', at: new Date().toISOString(), source: plan.source, offerId: plan.offerId, summary: plan.summary, url: plan.url };
+  let fd: number;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fd = openSync(path, 'wx', 0o600);
+  } catch (e: any) {
+    if (e?.code === 'EEXIST') {
+      let prev = '';
+      try { const r = JSON.parse(readFileSync(path, 'utf8')) as LedgerRecord; prev = ` (${r.state}${r.status ? `, HTTP ${r.status}` : ''}${r.error ? `, ${r.error}` : ''}, ${r.at})`; } catch { /* unreadable: still refused */ }
+      return { refused: `refused: approval ${hash} was already used for a real order from this computer${prev}. Check the vendor's console: the order may have been placed. Never re-send; if it was not placed, remove ${path} by hand.` };
+    }
+    return { refused: `refused: the order ledger ${dir} cannot be written (${e?.code ?? e}), so a re-send could not be stopped. Fix it (or set CM_ORDER_LEDGER), then retry.` };
+  }
+  try { writeSync(fd, JSON.stringify(rec, null, 2)); } finally { closeSync(fd); }
+  return { path };
+}
+
+function settle(path: string, patch: Partial<LedgerRecord>) {
+  try {
+    const rec = JSON.parse(readFileSync(path, 'utf8')) as LedgerRecord;
+    writeFileSync(path, JSON.stringify({ ...rec, ...patch }, null, 2), { mode: 0o600 });
+  } catch { /* the claim itself stays: the token is still refused */ }
+}
+
 // The one function that talks to a vendor's order endpoint. `fetchImpl` is
 // injectable so the tests can prove what would be sent.
 export async function sendOrder(
   plan: OrderPlan,
-  opts: { mode: OrderMode; approve?: string },
+  opts: { mode: OrderMode; approve?: string; ledgerDir?: string },
   creds: Creds,
   fetchImpl: typeof fetch = fetch,
 ): Promise<SendResult> {
@@ -166,33 +212,54 @@ export async function sendOrder(
     // Scaleway answers `400 No server available` and STILL creates a server in
     // `delivering`, which the API cannot delete ("Server is not delivered") and
     // Scaleway may deliver and bill once stock arrives. 2026-11-04: a 5-min retry
-    // loop left 80 such orders (quota 80/80). Refuse while one of this name waits.
-    const waiting = await scwPending(plan, creds.scwSecretKey, fetchImpl);
-    if (waiting.length) return { sent: false, mode: opts.mode, request, createdDespiteError: waiting,
-      reason: `refused: ${waiting.length} Scaleway order(s) named ${String(body.name)} already wait in 'delivering' (${waiting.slice(0, 3).join(', ')}${waiting.length > 3 ? ', …' : ''}). Only Scaleway support can cancel them; never re-send.` };
+    // loop left 80 such orders (quota 80/80). Refuse while ANY server of this
+    // name exists in the project, whatever its status: Scaleway has several
+    // pre-delivery statuses (ordered, out_of_stock, delivering, …), and a
+    // delivered one of the same name is the order already placed.
+    const existing = await scwExisting(plan, creds.scwSecretKey, fetchImpl);
+    if (existing.length) {
+      const list = existing.slice(0, 3).map((x) => `${x.id}: ${x.status}`).join(', ') + (existing.length > 3 ? ', …' : '');
+      return { sent: false, mode: opts.mode, request, createdDespiteError: existing.map((x) => x.id),
+        reason: `refused: ${existing.length} Scaleway server(s) named ${String(body.name)} already exist (${list}). One still delivering can only be cancelled by Scaleway support; never re-send. To order another host, pass a new --hostname.` };
+    }
     const json: Record<string, unknown> = { ...body };
     if (typeof json.install === 'string') json.install = JSON.parse(json.install);
     payload = JSON.stringify(json);
   } else {
     return { sent: false, mode: opts.mode, reason: plan.blocker ?? 'unsupported', request };
   }
+  // A real order is claimed in the ledger first; a test order (Robot
+  // test=true) places nothing and needs no claim.
+  let ledger: string | null = null;
+  if (opts.mode === 'real') {
+    const c = claim(opts.ledgerDir ?? defaultLedgerDir(), hash, plan);
+    if ('refused' in c) return { sent: false, mode: opts.mode, reason: c.refused, request };
+    ledger = c.path;
+  }
   // No retry: a timed-out order POST may still have been placed.
-  const r = await fetchImpl(plan.url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(60_000) });
+  let r: Response;
+  try {
+    r = await fetchImpl(plan.url, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(60_000) });
+  } catch (e: any) {
+    if (ledger) settle(ledger, { state: 'unknown', error: String(e?.message ?? e).slice(0, 200) });
+    throw e;
+  }
+  if (ledger) settle(ledger, { state: 'answered', status: r.status });
   const text = await r.text();
   let response: unknown = text;
   try { response = JSON.parse(text); } catch { /* keep text */ }
   const createdDespiteError = plan.source === 'scaleway' && !r.ok && creds.scwSecretKey
-    ? await scwPending(plan, creds.scwSecretKey, fetchImpl).catch(() => []) : undefined;
+    ? await scwExisting(plan, creds.scwSecretKey, fetchImpl).then((xs) => xs.map((x) => x.id)).catch(() => []) : undefined;
   return { sent: true, mode: opts.mode, status: r.status, response, request, ...(createdDespiteError?.length ? { createdDespiteError } : {}) };
 }
 
-// Ids of servers with this plan's name and project that Scaleway has not delivered yet.
-async function scwPending(plan: OrderPlan, token: string, fetchImpl: typeof fetch): Promise<string[]> {
+// Servers with this plan's name and project, in any status.
+async function scwExisting(plan: OrderPlan, token: string, fetchImpl: typeof fetch): Promise<Array<{ id: string; status: string }>> {
   const name = String(plan.body.name ?? '');
   const project = String(plan.body.project_id ?? '');
   const u = `${plan.url}?page_size=100&name=${encodeURIComponent(name)}&project_id=${encodeURIComponent(project)}`;
   const r = await fetchImpl(u, { method: 'GET', headers: { 'X-Auth-Token': token }, signal: AbortSignal.timeout(30_000) });
   if (!r.ok) throw new Error(`could not list Scaleway servers (HTTP ${r.status}): refusing to order blind`);
   const j = await r.json() as { servers?: Array<{ id: string; name: string; status: string; project_id?: string }> };
-  return (j.servers ?? []).filter((x) => x.name === name && x.status === 'delivering' && (!project || x.project_id === project)).map((x) => x.id);
+  return (j.servers ?? []).filter((x) => x.name === name && (!project || x.project_id === project)).map((x) => ({ id: x.id, status: x.status }));
 }

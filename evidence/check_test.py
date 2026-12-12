@@ -1,6 +1,7 @@
 """Tests for evidence/check.py and evidence/gate_eval.py: every rule rejects the slop it names, a real
 document passes, and the git check runs against a real repository."""
-import copy, glob, json, os, shutil, subprocess, sys, tempfile, unittest
+import copy, glob, io, json, os, shutil, subprocess, sys, tempfile, unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check  # noqa: E402
@@ -133,6 +134,50 @@ class DynamicTestRuleTests(unittest.TestCase):
     def test_older_evidence_is_grandfathered(self):
         self.assertEqual([e for e in errors(copy.deepcopy(BASE)) if "dynamic test" in e], [])
 
+    def strict(self):
+        d = copy.deepcopy(BASE)
+        d["pr"] = check.STRICT_FROM_PR
+        d["tests"].append({"id": "verify/giga/checks_expose.py::expose.noop_writes_no_audit_row", "kind": "giga",
+                           "command": "python3 verify/giga/giga.py run --target lane --check expose.noop_writes_no_audit_row", "result": "pass",
+                           "fails_without_change": True, "without_change": "the lane wrote 6 extra audit rows"})
+        return d
+
+    def test_from_strict_on_no_waiver_replaces_the_dynamic_test(self):
+        d = self.strict()
+        d["tests"] = [t for t in d["tests"] if t["kind"] != "giga"]
+        d["not_measured"] = [{"what": "dynamic test of the billing cutover",
+                              "why": "the lane has no Stripe account, so the cutover cannot run there"}]
+        errs = [e for e in errors(d) if "dynamic test" in e]
+        self.assertTrue(errs)
+        self.assertNotIn("not_measured", errs[0])   # the message no longer offers the waiver
+
+    def test_from_strict_on_one_metric_shows_before_and_after(self):
+        d = self.strict()
+        d["metrics"] = [{**m, "after": None} if "after" in m else m for m in d["metrics"]]
+        for m in d["metrics"]:
+            m.pop("after", None)
+        self.assertTrue(any("both before and after" in e for e in errors(d)))
+        d = self.strict()
+        self.assertEqual([e for e in errors(d) if "both before and after" in e or "dynamic test" in e], [])
+
+
+    def test_the_pr_being_merged_is_strict_whatever_its_number(self):
+        # #3047: opened before STRICT_FROM_PR, merged after it with a waiver (2026-11-08). As the PR
+        # under check (--pr) it merges now: no waiver, a dynamic test and a before/after metric.
+        d = copy.deepcopy(BASE)
+        d["pr"] = check.DYNAMIC_FROM_PR
+        d["not_measured"] = [{"what": "dynamic test of the billing cutover",
+                              "why": "the lane has no Stripe account, so the cutover cannot run there"}]
+        self.assertEqual([e for e in errors(d) if "dynamic test" in e], [])   # history: waived
+        try:
+            check.MERGING_PR = d["pr"]
+            self.assertTrue(any("dynamic test" in e for e in errors(d)))     # merging now: refused
+            old = copy.deepcopy(BASE)                                         # below DYNAMIC_FROM_PR too
+            check.MERGING_PR = old["pr"]
+            self.assertTrue(any("dynamic test" in e for e in errors(old)))
+        finally:
+            check.MERGING_PR = None
+
 
 class GateEvalTests(unittest.TestCase):
     def doc_with(self, m):
@@ -168,7 +213,11 @@ class GitAndCliTests(unittest.TestCase):
         run = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout.strip()
         run("init", "-q"); run("config", "user.email", "t@example.com"); run("config", "user.name", "t")
         put(os.path.join(self.repo, "a"), "a")
-        run("add", "a"); run("commit", "-qm", "a")
+        # The doc's dynamic test, registered in HEAD as a merging PR's must be (check_git).
+        os.makedirs(os.path.join(self.repo, "verify", "giga"))
+        put(os.path.join(self.repo, "verify", "giga", "checks_expose.py"),
+            '@check("expose.noop_writes_no_audit_row", "expose", kind="correctness", cost="light")\ndef c(ctx): pass\n')
+        run("add", "a", "verify"); run("commit", "-qm", "a")
         self.inside = run("rev-parse", "HEAD")
         run("checkout", "-qb", "side"); put(os.path.join(self.repo, "b"), "b")
         run("add", "b"); run("commit", "-qm", "b")
@@ -179,8 +228,13 @@ class GitAndCliTests(unittest.TestCase):
         self.addCleanup(lambda: setattr(check, "HERE", self.old))
 
     def doc(self, sha):
+        # Strict-compliant (a dynamic test and a before/after metric): these tests are about git and the
+        # CLI, and the PR they pass with --pr is checked as a PR merging now.
         d = copy.deepcopy(BASE)
         d["commit"] = d["eval"][0]["commit"] = sha
+        d["tests"].append({"id": "verify/giga/checks_expose.py::expose.noop_writes_no_audit_row", "kind": "giga",
+                           "command": "python3 verify/giga/giga.py run --target lane --check expose.noop_writes_no_audit_row",
+                           "result": "pass", "fails_without_change": True, "without_change": "the lane wrote 6 extra audit rows"})
         return d
 
     def test_commit_must_be_in_head_history(self):
@@ -198,9 +252,23 @@ class GitAndCliTests(unittest.TestCase):
         other = dict(self.doc(self.side), pr=2483)
         self.assertTrue(any("not in HEAD's history" in e for e in errors(other, git=True)))  # another PR's squash proves nothing
 
+    def test_the_default_branch_checker_reads_the_prs_checkout(self):
+        # CI runs main's check.py (trusted/evidence) against the PR's tree: --repo points the git
+        # checks there, while the checker itself lives elsewhere.
+        check.HERE = self.old
+        self.addCleanup(lambda: setattr(check, "REPO", None))
+        path = os.path.join(self.repo, "2482-expose-noop-no-audit.json")
+        put(path, json.dumps(self.doc(self.inside)))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(check.main(["--pr", "2482", "--git", "--repo", self.repo, path]), 0, out.getvalue())
+        put(path, json.dumps(self.doc(self.side)))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check.main(["--pr", "2482", "--git", "--repo", self.repo, path]), 1)
+
     def test_a_dynamic_test_must_be_a_registered_check_in_head(self):
         run = lambda *a: subprocess.run(["git", "-C", self.repo, *a], check=True, capture_output=True, text=True).stdout.strip()
-        os.makedirs(os.path.join(self.repo, "verify", "giga"))
+        os.makedirs(os.path.join(self.repo, "verify", "giga"), exist_ok=True)
         put(os.path.join(self.repo, "verify", "giga", "checks_expose.py"),
             'from core import check\n\n@check("expose.noop_writes_no_audit_row", "flows", cost="light")\ndef f(t):\n    pass\n')
         run("add", "verify"); run("commit", "-qm", "giga check")

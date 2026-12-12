@@ -36,6 +36,7 @@ from urllib.parse import quote
 
 from . import (
     CommitFailedError,
+    ConflictError,
     NotFoundError,
     PlatinumConnectionError,
     PlatinumError,
@@ -74,6 +75,8 @@ _LONG_CALL_S = 180.0
 _COMMIT_WAIT_BUDGET_S = 15 * 60.0
 #: Seconds one commit request asks the server to wait before it answers 202 (the server caps it).
 _COMMIT_POLL_WAIT_S = 20
+#: One publish request: a server that does not answer 202 holds it up to 55 s.
+_PUBLISH_CALL_S = 70.0
 
 _VOLUME_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _VOLUME_ID = re.compile(r"^vol_[0-9A-HJKMNP-TV-Z]{26}$")
@@ -102,6 +105,16 @@ def _bad(message: str, field: str) -> ValidationError:
 
 def _wait_path(base: str, mount_id: Optional[str]) -> str:
     return f"{base}/mounts/{_resource_id_segment(mount_id, 'mount id')}/wait" if mount_id else f"{base}/wait"
+
+
+def _s3_credential_body(volume: Optional[str], prefix: Optional[str], access: Optional[str], ttl_seconds: Optional[int],
+                        max_object_bytes: Optional[int], content_types: Optional[List[str]]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    for k, v in (("volume", volume), ("prefix", prefix), ("access", access), ("ttl_seconds", ttl_seconds),
+                 ("max_object_bytes", max_object_bytes), ("content_types", content_types)):
+        if v is not None:
+            body[k] = v
+    return body
 
 
 def _volume_segment(name_or_id: str) -> str:
@@ -219,17 +232,12 @@ class VolumeMountSpec:
         return VolumeMountSpec(self.volume, self.subdir_path, True, self.share_mode, self.share_fallback, self.is_required)
 
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
-        """Ask for a share mode (preview, off unless enabled for the
-        organization). ``"node"`` asks for a mount served from one shared copy
-        of the volume per compute node; ``"private"`` (the default) is the
-        mount's own disk (see the mount's ``share_effective``).
-
-        ``fallback`` is what a ``"node"`` request does when node share cannot
-        serve it: ``"refuse"`` (the API answers 409 ``share_unavailable`` and
-        mounts nothing) or ``"private"`` (a private copy, with
-        ``share_fallback_reason``). ``None``: ``"refuse"`` when the volume is
-        node-shared anywhere now, else ``"private"`` (always ``"private"``
-        while node share is switched off or draining)."""
+        """Name a share mode: ``"node"`` or ``"private"``. Accepted for
+        compatibility and ignored, as is ``fallback`` (``"refuse"`` or
+        ``"private"``): a block volume mount is always private (its own disk)
+        and counts toward ``max_mounts_per_sandbox``, ``"node"`` included; a
+        sharedfs volume mount is always shared (see the mount's
+        ``share_effective``)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
 
@@ -320,6 +328,8 @@ class VolumeUploader:
     def __init__(self) -> None:
         self._files: List[_Planned] = []
         self._dirs: List[str] = []
+        self._removes: List[str] = []
+        self._base_id: Optional[str] = None
 
     def file(self, src: Union[str, "os.PathLike[str]", bytes, bytearray, memoryview], dst: str, *,
              mode: Optional[int] = None, mtime: Optional[int] = None) -> "VolumeUploader":
@@ -364,6 +374,16 @@ class VolumeUploader:
     def mkdir(self, dst: str) -> "VolumeUploader":
         """Create an empty directory (and its parents) at ``dst``."""
         self._dirs.append(_abs_path(dst, "dst"))
+        return self
+
+    def remove(self, path: str) -> "VolumeUploader":
+        """Remove ``path`` in the same commit as this upload's files and folders.
+        Removes run first, so removing ``/a`` and writing ``/b`` is a rename; a
+        folder is removed with its contents. A path the volume does not hold
+        refuses the whole commit (409 ``path_not_found``) and nothing changes.
+        The removes go with the first 10,000 files: an upload that fits one
+        plan is one commit."""
+        self._removes.append(_abs_path(path, "path"))
         return self
 
 
@@ -430,7 +450,7 @@ _Where = Dict[str, Tuple[_Planned, int, int]]
 
 
 def _plan_body(batch: List[_Planned], hashes: List[List[str]], dirs: List[str],
-               overwrite: bool) -> Tuple[Dict[str, Any], _Where]:
+               overwrite: bool, removes: Optional[List[str]] = None) -> Tuple[Dict[str, Any], _Where]:
     where: _Where = {}
     files = []
     for f, shas in zip(batch, hashes):
@@ -439,7 +459,50 @@ def _plan_body(batch: List[_Planned], hashes: List[List[str]], dirs: List[str],
                 off = i * VOLUME_BLOCK_SIZE
                 where[sha] = (f, off, min(VOLUME_BLOCK_SIZE, f.size - off))
         files.append({"path": f.path, "size": f.size, "mode": f.mode, "mtime": f.mtime, "blocks": shas})
-    return {"overwrite": overwrite, "files": files, "dirs": dirs}, where
+    body: Dict[str, Any] = {"overwrite": overwrite, "files": files, "dirs": dirs}
+    if removes:
+        body["removes"] = removes
+    return body, where
+
+
+def _confirm_removes(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """An API that predates removes plans the files alone and does not count
+    the removes it took: refuse it, so the plan is cancelled, never committed."""
+    n = len(body.get("removes") or [])
+    if n and plan.get("removes") != n:
+        raise ConflictError(409, {"code": "removes_unsupported", "removes": n},
+                            "this API does not take removes in an upload; nothing was planned or changed",
+                            "removes_unsupported")
+
+
+def _upload_batches(up: "VolumeUploader") -> List[List[_Planned]]:
+    """The upload's plans. base_id needs one: a second plan would be built
+    on the first one's commit, not on base_id."""
+    out = _batches(up._files)
+    b = up._base_id
+    if b is not None:
+        if not isinstance(b, str) or not b:
+            raise _bad("base_id must be a commit id", "base_id")
+        if len(out) > 1:
+            raise _bad(f"base_id needs an upload that is one commit: at most {_PLAN_MAX_FILES} files", "base_id")
+    return out
+
+
+def _with_base_id(up: "VolumeUploader", body: Dict[str, Any]) -> Dict[str, Any]:
+    if up._base_id is not None:
+        body["base_id"] = up._base_id
+    return body
+
+
+def _confirm_base_id(body: Dict[str, Any], plan: Dict[str, Any]) -> None:
+    """An API that does not echo base_id did not check it, and its commit could
+    merge with another write: refuse it, so the plan is cancelled, never
+    committed."""
+    b = body.get("base_id")
+    if b is not None and plan.get("base_id") != b:
+        raise ConflictError(409, {"code": "base_id_unsupported", "base_id": b},
+                            "this API does not check base_id on an upload; nothing was planned or changed",
+                            "base_id_unsupported")
 
 
 def _missing_from(e: PlatinumError) -> List[str]:
@@ -626,6 +689,18 @@ class _VolumeBase:
         return self._data.get("sync_mode") or "git"
 
     @property
+    def type(self) -> str:
+        """``"sharedfs"`` or ``"block"``, fixed at create (an older control plane names none: block)."""
+        return self._data.get("type") or "block"
+
+    @property
+    def retention(self) -> Optional[Dict[str, Any]]:
+        """The block volume's own history retention: ``{"mode": "never_expire"}`` (optionally with
+        ``max_stored_bytes``) or ``{"mode": "window", "days": D, "keep_last": K}``. ``None``: the
+        default policy (also from an older control plane, which names none)."""
+        return self._data.get("retention")
+
+    @property
     def file_count(self) -> Optional[int]:
         return self._data.get("file_count")
 
@@ -663,6 +738,15 @@ class _VolumeBase:
 
 
 # ───────────────────────── sync ─────────────────────────
+
+
+def _redact_body(commits: List[str], reason: str, dry_run: bool, confirm_data_loss: bool) -> Dict[str, Any]:
+    body: Dict[str, Any] = {"commits": list(commits), "reason": reason}
+    if dry_run:
+        body["dry_run"] = True
+    if confirm_data_loss:
+        body["confirm_data_loss"] = True
+    return body
 
 
 class Volume(_VolumeBase):
@@ -739,6 +823,24 @@ class Volume(_VolumeBase):
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
 
+    def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+               confirm_data_loss: bool = False) -> Dict[str, Any]:
+        """Remove the content the versions ``commits`` added or changed, for good.
+        Every other version reads as before. ``dry_run=True`` returns the plan and
+        changes nothing; otherwise ``confirm_data_loss=True`` is required. Refusals
+        raise with their code: 409 ``content_still_live`` (a kept version serves the
+        content), ``content_in_fork``, ``redaction_blocked``, ``redaction_in_progress``,
+        ``volume_changed``, 410 ``version_redacted``, 422 ``not_redactable``,
+        ``nothing_to_redact`` (a named version changed only content its base already
+        serves: add its ``added_by`` to ``commits``), ``redaction_too_large``. A
+        redaction still running after 10 minutes comes back with
+        ``state == "running"``: poll ``redaction(id)``."""
+        return dict(self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        """A redaction of this volume by id."""
+        return dict(self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
+
     def fork(self, name: str, *, at: Optional[str] = None) -> "Volume":
         """A new volume starting at ``at`` (default head). Zero bytes are copied."""
         _volume_segment(name)
@@ -759,12 +861,28 @@ class Volume(_VolumeBase):
         return dict(self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
     # ── publish and wait (handoffs between sandboxes) ──
-    def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
+    def commit(self, *, mount_id: Optional[str] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit every read/write mount of this volume in a running sandbox (or
         only ``mount_id``) and wait for the merges. ``commit_id`` in the answer is
-        the head that holds them all: a reader passes it to :meth:`wait_for`."""
-        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+        the head that holds them all: a reader passes it to :meth:`wait_for`. A
+        commit still running is polled until it lands, for up to ``timeout``
+        seconds (default 15 min) in all; past that a :class:`PlatinumTimeoutError`
+        names its ``command_ids``, and the commits carry on. ``commit_failed`` is
+        retried a few times first."""
+        path = f"{self._base}/commit"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_ids: Optional[List[str]] = None
+            while True:
+                body, headers = _publish_poll(deadline, command_ids, mount_id, path)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_ids = out.get("command_ids") or command_ids
+
+        r = dict(_sync_commit_retry(attempt))
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)
@@ -777,7 +895,7 @@ class Volume(_VolumeBase):
         while True:
             left = max(0.0, min(50.0, end - time.monotonic()))
             try:
-                return dict(self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+                return dict(self._c._request_once("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
             except PlatinumError as e:
                 if e.status != 408:
                     raise
@@ -888,7 +1006,7 @@ class _VolumeFiles:
              length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
         """A file's bytes, or the window ``[offset, offset+length)``. Symlinks
         are never followed (``not_a_file``)."""
-        return _read_whole(lambda: self._c.request(
+        return _read_whole(lambda: self._c._request_once(
             "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
             headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
@@ -933,7 +1051,7 @@ class _VolumeFiles:
             timeout=timeout if timeout is not None else _LONG_CALL_S))
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> Any:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> Any:
         """Upload many files, one commit per 10,000, sending only the 1 MiB
         blocks the org does not already hold::
 
@@ -950,10 +1068,20 @@ class _VolumeFiles:
         and 5xx), and fewer go at once on a slow link. A plan refused because
         the org's upload slots are all taken waits for one (up to 10 minutes).
         If the upload fails or is interrupted (Ctrl-C), its plan is cancelled
-        so it holds no slot and reserves no bytes."""
+        so it holds no slot and reserves no bytes.
+
+        ``base_id`` (a commit id): the upload lands only with that commit as its
+        parent, on the volume's head, never merged with another write. When the
+        head is another commit it raises ``ConflictError`` with code
+        ``head_moved`` and nothing changes: read the head and upload again. An
+        API that does not check it raises ``base_id_unsupported`` and its plan
+        is cancelled. It needs an upload that fits one plan (10,000 files)."""
         if fill is None:
-            return _VolumeUpload(self, overwrite, concurrency)
+            u = _VolumeUpload(self, overwrite, concurrency)
+            u._base_id = base_id
+            return u
         up = VolumeUploader()
+        up._base_id = base_id
         fill(up)
         return self._run_upload(up, overwrite, concurrency)
 
@@ -967,9 +1095,11 @@ class _VolumeFiles:
         pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
         interrupted = False
         try:
-            for i, batch in enumerate(_batches(up._files)):
+            for i, batch in enumerate(_upload_batches(up)):
                 hashes = list(pool.map(_hash_blocks, batch))
-                body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite)
+                body, where = _plan_body(batch, hashes, up._dirs if i == 0 else [], overwrite,
+                                         up._removes if i == 0 else [])
+                _with_base_id(up, body)
 
                 def put(uid: str, sha: str) -> None:
                     if sha not in where:
@@ -983,7 +1113,7 @@ class _VolumeFiles:
                             raise PlatinumConnectionError(None, "upload stopped")
                         pacer.acquire()
                         try:
-                            self._c.request("PUT", route, content=_read_slice(f, off, n),
+                            self._c._request_once("PUT", route, content=_read_slice(f, off, n),
                                             headers={"content-type": "application/octet-stream"},
                                             timeout=pacer.timeout(n))
                             with pacer.cv:
@@ -1026,18 +1156,21 @@ class _VolumeFiles:
                 # before, and three times without that.
                 stale, left = 0, -1
                 while True:
-                    plan = _sync_while_refused(lambda: self._c.request(
+                    plan = _sync_while_refused(lambda: self._c._request_once(
                         "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                     uid = _resource_id_segment(plan["upload_id"], "upload id")
                     n_left = len(plan.get("missing") or [])
                     stale = 0 if left < 0 or n_left < left else stale + 1
                     left = n_left
                     try:
+                        _confirm_removes(body, plan)
+                        _confirm_base_id(body, plan)
                         put_all(uid, plan.get("missing") or [])
                         attempt = 0
                         while True:
                             try:
-                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit"))
+                                commits.append(self._commit_upload(f"{base}/files/upload/{uid}/commit",
+                                                                   _with_base_id(up, {})))
                                 break
                             except PlatinumError as e:
                                 missing = _missing_from(e)
@@ -1076,9 +1209,9 @@ class _VolumeFiles:
         except Exception:
             pass
 
-    def _commit_upload(self, route: str) -> Dict[str, Any]:
+    def _commit_upload(self, route: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return dict(_sync_commit_retry(lambda: _sync_while_refused(
-            lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+            lambda: self._c._request_once("POST", route, json=body or {}, timeout=_LONG_CALL_S),
             _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
 
     def copy(self, src: str, dst: str, *, recursive: bool = False, overwrite: bool = False) -> Dict[str, Any]:
@@ -1138,6 +1271,37 @@ def _commit_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple
     return body, {"prefer": f"respond-async, wait={wait_s}"}
 
 
+def _pull_poll(deadline: float, command_id: Optional[str], path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next pull request: its body and its ``Prefer`` header. A 202 is the
+    pull still running, asked about again by its id; a retry after a
+    ``commit_failed`` starts over without one (the server joins a pull still
+    running on the mount)."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_id": command_id},
+            f"POST {path}: the pull is still running after the caller's timeout "
+            f"(command {command_id}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"command_id": command_id} if command_id else {}
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
+def _publish_poll(deadline: float, command_ids: Optional[List[str]], mount_id: Optional[str],
+                  path: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """The next publish request: its body and its ``Prefer`` header. A 202 is a
+    commit still running, asked about again by the ids it named."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PlatinumTimeoutError(
+            {"command_ids": command_ids},
+            f"POST {path}: a commit is still running after the caller's timeout "
+            f"(commands {', '.join(command_ids or [])}); it continues on the host")
+    wait_s = max(1, min(_COMMIT_POLL_WAIT_S, int(left)))
+    body: Dict[str, Any] = {"command_ids": command_ids} if command_ids else ({"mount_id": mount_id} if mount_id else {})
+    return body, {"prefer": f"respond-async, wait={wait_s}"}
+
+
 def _sync_commit_retry(fn: Callable[[], Any]) -> Any:
     attempt = 0
     while True:
@@ -1175,24 +1339,66 @@ def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
     # The server validates the value (a bad one is a ValidationError, as in TS).
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
+
+def _retention_body(retention: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    # The server validates the shape and bounds (a bad one is a ValidationError).
+    return {} if retention is None else {"retention": retention}
+
+
+def _type_body(type: Optional[str], sync_mode: Optional[str]) -> Dict[str, Any]:
+    return {**({} if type is None else {"type": type}), **_sync_body(sync_mode)}
+
+
+def _create_body(name: str, type: Optional[str], sync_mode: Optional[str], retention: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    return {"name": name, **_type_body(type, sync_mode), **_retention_body(retention)}
+
 class _Volumes:
     def __init__(self, client: Any):
         self._c = client
 
-    def open(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """The volume called ``name``, created (in ``"drive"`` mode unless ``sync_mode`` says otherwise) if it does not exist. With ``sync_mode``, an existing volume in the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`."""
+    def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
+        """The volume called ``name``, created if it does not exist.
+
+        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"`` or ``sync_mode`` is ``"git"``
+        (``"drive"`` alone does not ask for block here); with no ``type`` and no host serving shared
+        volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
+        ``sharedfs_unavailable``, and with ``sync_mode="git"`` a 400.
+
+        An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
+        back without an error (check :attr:`Volume.type`). With ``sync_mode``, an existing volume in
+        the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where
+        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored.
+
+        ``retention`` is the new volume's history retention (see :meth:`create`), for a ``"block"``
+        volume: with no ``type`` it makes the new volume ``"block"``, and with ``type="sharedfs"`` it is a
+        400. An open never changes it: it compares the mode, a window's ``days`` and ``keep_last``, and
+        ``max_stored_bytes`` only when you name it. Another setting is a 409 ``retention_mismatch``
+        (change it with :meth:`set_retention`); an existing shared volume is a 400."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
-        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
-    def create(self, name: str, *, sync_mode: Optional[str] = None) -> Volume:
-        """Create a volume (``sync_mode`` ``"drive"`` by default, or ``"git"``). Raises :class:`VolumeExistsError` when the name is taken."""
+    def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
+        """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
+        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
+        or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
+        operator has turned on one sync mode for your organization, its value is ignored.
+        ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
+        block volume. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
-        return Volume(self._c, self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+        return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
-        """Switch a volume between ``"drive"`` and ``"git"``."""
+        """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:
+        """Change a block volume's history retention; ``None`` goes back to the default policy (the
+        newest 50 commits and every commit of the last 7 days). ``{"mode": "never_expire"}`` keeps every
+        commit (optional ``max_stored_bytes``); ``{"mode": "window", "days": D, "keep_last": K}`` keeps
+        the newest ``K`` and every commit of the last ``D`` days. It applies at the next retention run
+        (hourly): from ``never_expire`` to a window, that run expires the history outside it."""
+        return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     def get(self, name_or_id: str) -> Volume:
         return Volume(self._c, self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
@@ -1229,6 +1435,25 @@ class _Volumes:
         """This org's volume limits and current usage."""
         return dict(self._c.request("GET", "/v1/volumes/limits"))
 
+    def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                       access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                       max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Credentials for the volume S3 API (volumes are buckets, file paths are keys). With no
+        arguments: this API key's own credential. With ``volume``: a scoped credential for that one
+        bucket, keys under ``prefix``, ``access`` ``"read"`` (default) or ``"read-write"``, expiring
+        after ``ttl_seconds`` (default 3600, at most 604800), and optionally the largest object and
+        the Content-Types a write may have. It dies with this key, its expiry, or the volume."""
+        return dict(self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        """A volume's S3 bucket configuration: ``cors``, ``lifecycle`` and ``upload`` limits (``{}`` for none)."""
+        return dict(self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Replace a volume's S3 bucket configuration; ``None`` or ``{}`` clears it."""
+        return dict(self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
+
 
 class SandboxVolume:
     """One mount on one sandbox, addressed by mount path (or ``vm_…`` id).
@@ -1258,7 +1483,7 @@ class SandboxVolume:
         mount raises :class:`ReadOnlyMountError`."""
         path = f"{self._base}/commit"
         if not wait:
-            return dict(_sync_commit_retry(lambda: self._c.request(
+            return dict(_sync_commit_retry(lambda: self._c._request_once(
                 "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
 
@@ -1266,7 +1491,7 @@ class SandboxVolume:
             command_id: Optional[str] = None
             while True:
                 body, headers = _commit_poll(deadline, command_id, path)
-                r = self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1274,12 +1499,27 @@ class SandboxVolume:
 
         return dict(_sync_commit_retry(attempt))
 
-    def pull(self) -> Dict[str, Any]:
+    def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:
         """Commit pending changes, then switch the mount to the latest head.
-        Raises :class:`VolumeBusyError` (with ``holders``) while a process holds
-        a file open on it."""
-        return dict(_sync_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+        A pull still running is polled until it lands, for up to ``timeout``
+        seconds (default 15 min) in all; past that a
+        :class:`PlatinumTimeoutError` names its ``command_id``, and the pull
+        carries on. Raises :class:`VolumeBusyError` (with ``holders``) while a
+        process holds a file open on it."""
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(_sync_commit_retry(attempt))
 
     def detach(self, *, commit: bool = True) -> Dict[str, Any]:
         """Unmount, committing first unless ``commit=False``."""
@@ -1303,14 +1543,15 @@ class _SandboxVolumes:
         A refused (429/503) or dropped request is sent again: the API answers
         an identical attach with the mount it already made.
 
-        ``share`` (preview): ``"node"`` or ``"private"``; ``share_fallback``:
-        ``"refuse"`` or ``"private"``; see :meth:`VolumeMountSpec.share`.
+        ``share`` (``"node"`` or ``"private"``) and ``share_fallback``
+        (``"refuse"`` or ``"private"``) are accepted and ignored; see
+        :meth:`VolumeMountSpec.share`.
 
         ``required=False``: an attach that cannot be prepared answers with the
         mount held (``state`` ``"pending"`` or ``"failed"`` with a ``code``)
         instead of an error; the platform attaches it once it can."""
         body = _attach_body(path, volume, share, share_fallback, required)
-        return dict(_sync_while_refused(lambda: self._c.request(
+        return dict(_sync_while_refused(lambda: self._c._request_once(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 
@@ -1422,6 +1663,13 @@ class AsyncVolume(_VolumeBase):
         self._data["head_commit_id"] = c.get("id", self.head_commit_id)
         return dict(c)
 
+    async def redact(self, commits: List[str], *, reason: str, dry_run: bool = False,
+                     confirm_data_loss: bool = False) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", f"{self._base}/redactions", json=_redact_body(commits, reason, dry_run, confirm_data_loss)))
+
+    async def redaction(self, redaction_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"{self._base}/redactions/{quote(redaction_id, safe='')}"))
+
     async def fork(self, name: str, *, at: Optional[str] = None) -> "AsyncVolume":
         _volume_segment(name)
         body: Dict[str, Any] = {"name": name}
@@ -1435,9 +1683,21 @@ class AsyncVolume(_VolumeBase):
     async def health(self, *, probe: bool = True) -> Dict[str, Any]:
         return dict(await self._c.request("GET", f"{self._base}/health", query=None if probe else {"probe": "false"}))
 
-    async def commit(self, *, mount_id: Optional[str] = None) -> Dict[str, Any]:
-        body: Dict[str, Any] = {"mount_id": mount_id} if mount_id else {}
-        r = await self._c.request("POST", f"{self._base}/commit", json=body, timeout=70.0)
+    async def commit(self, *, mount_id: Optional[str] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+        path = f"{self._base}/commit"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_ids: Optional[List[str]] = None
+            while True:
+                body, headers = _publish_poll(deadline, command_ids, mount_id, path)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_PUBLISH_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_ids = out.get("command_ids") or command_ids
+
+        r = dict(await _async_commit_retry(attempt))
         if r.get("head_commit_id"):
             self._data["head_commit_id"] = r["head_commit_id"]
         return dict(r)
@@ -1447,7 +1707,7 @@ class AsyncVolume(_VolumeBase):
         while True:
             left = max(0.0, min(50.0, end - time.monotonic()))
             try:
-                return dict(await self._c.request("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
+                return dict(await self._c._request_once("GET", path, query={"commit": commit_id, "timeout": f"{left:.1f}"}, timeout=left + 15))
             except PlatinumError as e:
                 if e.status != 408:
                     raise
@@ -1559,7 +1819,7 @@ class _AsyncVolumeFiles:
 
     async def read(self, path: str, *, at: Optional[str] = None, offset: Optional[int] = None,
                    length: Optional[int] = None, timeout: Optional[float] = None) -> bytes:
-        return await _aread_whole(lambda: self._c.request(
+        return await _aread_whole(lambda: self._c._request_once(
             "GET", f"{self._v._base}/files/content", query={"path": _abs_path(path), "at": at},
             headers=_range_header(offset, length), raw_response=True, timeout=timeout), path)
 
@@ -1611,14 +1871,19 @@ class _AsyncVolumeFiles:
             pass
 
     def upload(self, fill: Optional[Callable[[VolumeUploader], Any]] = None, *, overwrite: bool = False,
-               concurrency: int = _BLOCK_PUT_CONCURRENCY) -> _AsyncVolumeUpload:
+               concurrency: int = _BLOCK_PUT_CONCURRENCY, base_id: Optional[str] = None) -> _AsyncVolumeUpload:
         """``await vol.files.upload(lambda up: up.dir("./d", "/d"))``, or::
 
             async with vol.files.upload(overwrite=True) as up:
                 up.file("./a.bin", "/a.bin")
             print(up.result)
+
+        ``base_id``: as for the sync client, the upload lands only on that
+        commit, on the head, or raises ``head_moved``.
         """
-        return _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u = _AsyncVolumeUpload(self, fill, overwrite, concurrency)
+        u._base_id = base_id
+        return u
 
     async def _run_upload(self, up: VolumeUploader, overwrite: bool, concurrency: int) -> Dict[str, Any]:
         base = self._v._base
@@ -1626,9 +1891,11 @@ class _AsyncVolumeFiles:
         counts = [0, 0]
         pacer = _AsyncPacer(concurrency)
         width = asyncio.Semaphore(max(1, concurrency))
-        for i, batch in enumerate(_batches(up._files)):
+        for i, batch in enumerate(_upload_batches(up)):
             hashes = await asyncio.gather(*(asyncio.to_thread(_hash_blocks, f) for f in batch))
-            body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite)
+            body, where = _plan_body(batch, list(hashes), up._dirs if i == 0 else [], overwrite,
+                                     up._removes if i == 0 else [])
+            _with_base_id(up, body)
             failed: List[BaseException] = []
 
             async def put(uid: str, sha: str, where: _Where = where, failed: List[BaseException] = failed) -> None:
@@ -1645,7 +1912,7 @@ class _AsyncVolumeFiles:
                         await pacer.acquire()
                         try:
                             chunk = await asyncio.to_thread(_read_slice, f, off, n)
-                            await self._c.request("PUT", route, content=chunk,
+                            await self._c._request_once("PUT", route, content=chunk,
                                                   headers={"content-type": "application/octet-stream"},
                                                   timeout=pacer.timeout(n))
                             pacer.landed(n)
@@ -1679,7 +1946,7 @@ class _AsyncVolumeFiles:
             # before, and three times without that.
             stale, left = 0, -1
             while True:
-                plan = await _async_while_refused(lambda: self._c.request(
+                plan = await _async_while_refused(lambda: self._c._request_once(
                     "POST", f"{base}/files/upload", json=body, timeout=_LONG_CALL_S), _PLAN_WAIT_BUDGET_S, 3)
                 uid = _resource_id_segment(plan["upload_id"], "upload id")
                 route = f"{base}/files/upload/{uid}/commit"
@@ -1687,12 +1954,14 @@ class _AsyncVolumeFiles:
                 stale = 0 if left < 0 or n_left < left else stale + 1
                 left = n_left
                 try:
+                    _confirm_removes(body, plan)
+                    _confirm_base_id(body, plan)
                     await put_all(uid, plan.get("missing") or [])
                     attempt = 0
                     while True:
                         try:
                             commits.append(await _async_commit_retry(lambda: _async_while_refused(
-                                lambda: self._c.request("POST", route, json={}, timeout=_LONG_CALL_S),
+                                lambda: self._c._request_once("POST", route, json=_with_base_id(up, {}), timeout=_LONG_CALL_S),
                                 _RETRY_WAIT_CAP_S * _UPLOAD_RETRIES)))
                             break
                         except PlatinumError as e:
@@ -1782,17 +2051,20 @@ class _AsyncVolumes:
     def __init__(self, client: Any):
         self._c = client
 
-    async def open(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         if _VOLUME_ID.match(str(name or "")):
             return await self.get(name)
-        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json=_sync_body(sync_mode)))
+        return AsyncVolume(self._c, await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
-    async def create(self, name: str, *, sync_mode: Optional[str] = None) -> AsyncVolume:
+    async def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> AsyncVolume:
         _volume_segment(name)
-        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json={"name": name, **_sync_body(sync_mode)}))
+        return AsyncVolume(self._c, await self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     async def set_sync_mode(self, name_or_id: str, sync_mode: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
+
+    async def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> AsyncVolume:
+        return AsyncVolume(self._c, await self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"retention": retention}))
 
     async def get(self, name_or_id: str) -> AsyncVolume:
         return AsyncVolume(self._c, await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}"))
@@ -1820,6 +2092,18 @@ class _AsyncVolumes:
     async def limits(self) -> Dict[str, Any]:
         return dict(await self._c.request("GET", "/v1/volumes/limits"))
 
+    async def s3_credentials(self, *, volume: Optional[str] = None, prefix: Optional[str] = None,
+                             access: Optional[str] = None, ttl_seconds: Optional[int] = None,
+                             max_object_bytes: Optional[int] = None, content_types: Optional[List[str]] = None) -> Dict[str, Any]:
+        return dict(await self._c.request("POST", "/v1/volumes/s3-credentials", json=_s3_credential_body(
+            volume, prefix, access, ttl_seconds, max_object_bytes, content_types)))
+
+    async def s3_config(self, name_or_id: str) -> Dict[str, Any]:
+        return dict(await self._c.request("GET", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config"))
+
+    async def set_s3_config(self, name_or_id: str, config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return dict(await self._c.request("PUT", f"/v1/volumes/{_volume_segment(name_or_id)}/s3-config", json=config or {}))
+
 
 class AsyncSandboxVolume(SandboxVolume):
     """Async twin of :class:`SandboxVolume`."""
@@ -1830,7 +2114,7 @@ class AsyncSandboxVolume(SandboxVolume):
     async def commit(self, *, wait: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
         path = f"{self._base}/commit"
         if not wait:
-            return dict(await _async_commit_retry(lambda: self._c.request(
+            return dict(await _async_commit_retry(lambda: self._c._request_once(
                 "POST", path, json={"wait": False}, timeout=_LONG_CALL_S)))
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
 
@@ -1838,7 +2122,7 @@ class AsyncSandboxVolume(SandboxVolume):
             command_id: Optional[str] = None
             while True:
                 body, headers = _commit_poll(deadline, command_id, path)
-                r = await self._c.request("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
                 out = r.json()
                 if r.status_code != 202:
                     return out
@@ -1846,9 +2130,21 @@ class AsyncSandboxVolume(SandboxVolume):
 
         return dict(await _async_commit_retry(attempt))
 
-    async def pull(self) -> Dict[str, Any]:  # type: ignore[override]
-        return dict(await _async_commit_retry(lambda: self._c.request(
-            "POST", f"{self._base}/pull", json={}, timeout=_LONG_CALL_S)))
+    async def pull(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
+        path = f"{self._base}/pull"
+        deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
+
+        async def attempt() -> Any:
+            command_id: Optional[str] = None
+            while True:
+                body, headers = _pull_poll(deadline, command_id, path)
+                r = await self._c._request_once("POST", path, json=body, headers=headers, raw_response=True, timeout=_LONG_CALL_S)
+                out = r.json()
+                if r.status_code != 202:
+                    return out
+                command_id = out.get("command_id") or command_id
+
+        return dict(await _async_commit_retry(attempt))
 
     async def detach(self, *, commit: bool = True) -> Dict[str, Any]:  # type: ignore[override]
         return dict(await self._c.request("DELETE", self._base, query={"commit": "true" if commit else "false"},
@@ -1863,7 +2159,7 @@ class _AsyncSandboxVolumes:
     async def attach(self, path: str, volume: Any, *, share: Optional[str] = None, share_fallback: Optional[str] = None,
                      required: Optional[bool] = None) -> Dict[str, Any]:
         body = _attach_body(path, volume, share, share_fallback, required)
-        return dict(await _async_while_refused(lambda: self._c.request(
+        return dict(await _async_while_refused(lambda: self._c._request_once(
             "POST", f"/v1/sandboxes/{_resource_id_segment(self._id, 'sandbox id')}/volumes/{_ATTACH_SEGMENT}",
             json=body, timeout=60.0), _ATTACH_RETRY_BUDGET_S, dropped=3))
 

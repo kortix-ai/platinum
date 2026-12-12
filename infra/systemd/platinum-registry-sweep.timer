@@ -1,0 +1,10 @@
+[Unit]
+Description=Platinum Docker Hub mirror: dangling layer link sweep every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+RandomizedDelaySec=1min
+
+[Install]
+WantedBy=timers.target

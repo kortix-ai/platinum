@@ -19,6 +19,11 @@ WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/vol-sweep.ts
 Nice=10
 CPUQuota=100%
+# /var/lib/platinum, the control plane's own state directory (shared, not
+# templated). The spill goes to whichever of it and TMPDIR has the most free
+# space (spillCandidates, src/vol/sweep.ts). To give a big org's walk a bigger
+# disk, mount it at /var/lib/platinum or set TMPDIR to it for this unit.
+StateDirectory=platinum
 # The engine holds a fixed working set (spill files on local disk, bounded map
 # cache and pools; src/vol/sweep.ts), well under this.
 MemoryMax=4G

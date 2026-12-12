@@ -3,6 +3,7 @@ package nodefs
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -36,6 +37,11 @@ import (
 //   - notifications (unique 0) carry Seq 0 and are never kept: they only
 //     speed up cache expiry, and a disconnected guest misses them.
 //
+// The reply cache is bounded: past Config.MaxRetained bytes of replies the
+// guest has not acknowledged, its session ends (a correct relay
+// acknowledges within a millisecond). Only that guest's mount fails; the
+// server, which every volume of the host shares, keeps its memory.
+//
 // Fairness: at most Config.MaxInFlight requests of a session are with
 // go-fuse at once, the rest wait in the session's queue (up to MaxQueued
 // bytes, after which the guest's connection is not read). One guest cannot
@@ -63,9 +69,17 @@ type channel struct {
 	wmu     sync.Mutex
 	sendSeq uint64
 
-	// rmu guards replies the guest has not acknowledged.
-	rmu      sync.Mutex
-	retained []retainedReply
+	// rmu guards replies the guest has not acknowledged and the bytes of
+	// pooled buffer they hold (bounded by Config.MaxRetained).
+	rmu           sync.Mutex
+	retained      []retainedReply
+	retainedBytes int
+	overRetained  atomic.Bool // the session is ending for MaxRetained
+	// peerRetained counts retainedBytes in the peer's account too
+	// (MaxRetainedPerPeer); released: the session was torn down and keeps
+	// no more (its bytes left the account).
+	peerRetained *peerRetained
+	released     bool
 
 	// qmu guards the request queue, the in-flight set and recvSeq.
 	qmu         sync.Mutex
@@ -77,6 +91,14 @@ type channel struct {
 	recvSeq     uint64
 	peak        int
 	qclosed     bool // the session ended: nothing more is queued or dispatched
+
+	// FLUSHes the relay answered itself (nodefswire.FeatureFlushBehind)
+	// that go-fuse has not answered yet, by unique. A later request that
+	// must come after them waits in the queue (behindFence), and a recall
+	// waits for them (waitBehind).
+	behind    map[uint64]behindReq
+	behindN   atomic.Uint64 // taken
+	behindErr atomic.Uint64 // answered with an error the guest never saw
 
 	recvSeqA  atomic.Uint64 // copy of recvSeq for writers
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
@@ -95,14 +117,60 @@ type retainedReply struct {
 
 type queuedReq struct {
 	unique uint64
+	seq    uint64
 	msg    []byte // a bufPool buffer, sliced
 }
 
-var bufPool = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
+// behindReq is a FLUSH the relay answered itself: its Seq and its file's
+// node id.
+type behindReq struct{ seq, node uint64 }
+
+// Message buffers come in two sizes: bufSize, which holds any message of a
+// MaxWrite session and every small message of a big-I/O one, and
+// bigBufSize, for the WRITEs and READ replies of a big-I/O session. A small
+// message read into a big buffer is copied out (smallCopy), so the replies
+// and requests kept for a resume hold no more than they need.
+var (
+	bufPool    = sync.Pool{New: func() any { b := make([]byte, bufSize); return &b }}
+	bigBufPool = sync.Pool{New: func() any { b := make([]byte, bigBufSize); return &b }}
+)
+
+// getBuf returns a pooled buffer of at least n bytes (n <= bigBufSize).
+func getBuf(n int) []byte {
+	if n <= bufSize {
+		return *bufPool.Get().(*[]byte)
+	}
+	return *bigBufPool.Get().(*[]byte)
+}
+
+// maxMsg is the largest FUSE message of the session either way.
+func (c *channel) maxMsg() int {
+	if c.s.maxIO > MaxWrite {
+		return bigBufSize
+	}
+	return bufSize
+}
 
 func putBuf(b []byte) {
 	b = b[:cap(b)]
-	bufPool.Put(&b)
+	switch len(b) {
+	case bufSize:
+		bufPool.Put(&b)
+	case bigBufSize:
+		bigBufPool.Put(&b)
+	}
+}
+
+// smallCopy moves msg, read into a big buffer, into a small one when it
+// fits, returning the big buffer to its pool.
+func smallCopy(msg []byte) []byte {
+	if cap(msg) != bigBufSize || len(msg) > bufSize {
+		return msg
+	}
+	b := getBuf(len(msg))[:len(msg)]
+	copy(b, msg)
+	putBuf(msg)
+	return b
 }
 
 func (c *channel) init(s *Session, fuseFd, pumpFd int) {
@@ -111,6 +179,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.qcond = sync.NewCond(&c.qmu)
 	c.queued = make(map[uint64]bool)
 	c.inflight = make(map[uint64]bool)
+	c.behind = make(map[uint64]behindReq)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -174,7 +243,7 @@ func (s *Session) attach(conn net.Conn, relayRecv uint64, resumed bool) error {
 	c.trim(relayRecv)
 	c.wmu.Lock()
 	recv := c.recvSeqA.Load()
-	w := nodefswire.WelcomeMsg{Session: s.id, Token: s.token, Epoch: gen, Resumed: resumed}
+	w := nodefswire.WelcomeMsg{Session: s.id, Token: s.token, Epoch: gen, Resumed: resumed, FlushBehind: true}
 	err := writeFrame(conn, nodefswire.Welcome, 0, recv, w.Encode())
 	if err == nil {
 		c.rmu.Lock()
@@ -356,12 +425,6 @@ func (c *channel) wake() {
 	c.qmu.Unlock()
 }
 
-func (c *channel) isClosed() bool {
-	c.cmu.Lock()
-	defer c.cmu.Unlock()
-	return c.closed
-}
-
 // reader reads frames from conn until it fails. A frame no correct relay
 // sends ends the session.
 func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {
@@ -381,13 +444,11 @@ func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {
 			return
 		}
 		// Read the payload straight into a pooled buffer the queue keeps.
-		bp := bufPool.Get().(*[]byte)
-		buf := *bp
-		if int(h.Len) > len(buf) {
-			putBuf(buf)
+		if int(h.Len) > c.maxMsg() {
 			c.s.end(nodefswire.RejectMalformed, "frame too large")
 			return
 		}
+		buf := getBuf(int(h.Len))
 		p := buf[:h.Len]
 		if _, err := io.ReadFull(br, p); err != nil {
 			putBuf(buf)
@@ -406,6 +467,9 @@ func (c *channel) reader(conn net.Conn, gen uint64, done chan struct{}) {
 			}
 			c.kickAck()
 		case nodefswire.Ack:
+			putBuf(buf)
+		case nodefswire.Note:
+			c.s.onNote(p)
 			putBuf(buf)
 		case nodefswire.Bye:
 			putBuf(buf)
@@ -437,7 +501,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, "FUSE request without unique"
 	}
-	if bad := checkRequest(p); bad != "" {
+	if bad := checkRequest(p, c.s.maxIO); bad != "" {
 		putBuf(p)
 		return false, bad
 	}
@@ -484,6 +548,29 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, "duplicate FUSE unique"
 	}
+	if op == nodefswire.OpFlush && c.s.behindOK.Load() && flushBehind(p) {
+		// The guest already has its answer: straight to go-fuse, past the
+		// queue and the in-flight bound (nothing it does waits for a later
+		// request), and every later request that may change anything
+		// waits for it. At most maxBehind at once: past that, the guest's
+		// connection is not read.
+		for len(c.behind) >= maxBehind && !c.qclosed && c.attachedGen.Load() == gen {
+			c.qcond.Wait()
+		}
+		if c.qclosed || c.attachedGen.Load() != gen {
+			c.qmu.Unlock()
+			putBuf(p)
+			return false, ""
+		}
+		c.behind[unique] = behindReq{seq: seq, node: binary.LittleEndian.Uint64(p[16:])}
+		c.behindN.Add(1)
+		c.inflight[unique] = true
+		c.received(seq)
+		c.qmu.Unlock()
+		c.toFuse(p)
+		putBuf(p)
+		return true, ""
+	}
 	for c.queuedBytes > 0 && c.queuedBytes+len(p) > c.s.hub.cfg.MaxQueued && !c.qclosed && c.attachedGen.Load() == gen {
 		c.qcond.Wait()
 	}
@@ -492,7 +579,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return false, ""
 	}
-	if len(c.queue) == 0 && len(c.inflight) < c.s.hub.cfg.MaxInFlight {
+	if len(c.inflight) < c.s.hub.cfg.MaxInFlight && !c.behindFence(p, seq) && !c.ready() {
 		// Fast path: a free slot and nobody waiting, so straight to go-fuse
 		// from here, without a hand-off to the dispatcher.
 		c.inflight[unique] = true
@@ -505,7 +592,7 @@ func (c *channel) enqueue(gen, seq uint64, p []byte) (ok bool, bad string) {
 		putBuf(p)
 		return true, ""
 	}
-	c.queue = append(c.queue, queuedReq{unique: unique, msg: p})
+	c.queue = append(c.queue, queuedReq{unique: unique, seq: seq, msg: p})
 	c.queued[unique] = true
 	c.queuedBytes += len(p)
 	c.received(seq)
@@ -535,20 +622,73 @@ func (c *channel) removeQueued(unique uint64) {
 }
 
 func errReply(unique uint64, errno syscall.Errno) []byte {
-	b := (*bufPool.Get().(*[]byte))[:nodefswire.FuseOutHeaderLen]
+	b := getBuf(nodefswire.FuseOutHeaderLen)[:nodefswire.FuseOutHeaderLen]
 	binary.LittleEndian.PutUint32(b[0:], nodefswire.FuseOutHeaderLen)
 	binary.LittleEndian.PutUint32(b[4:], uint32(-int32(errno)))
 	binary.LittleEndian.PutUint64(b[8:], unique)
 	return b
 }
 
-// toFuse hands one request to go-fuse.
+// replyProblem says why the guest kernel would refuse reply msg before
+// matching it to its request (fuse_dev_do_write: a length that is not the
+// message's, an errno outside (-512, 0]), which would leave that request
+// waiting forever; "" if it would take it. A host error number of 512 or
+// more (ENOTSUPP, 524, leaks from some host file systems) passed through
+// is how a correct server makes one.
+func replyProblem(msg []byte) string {
+	if int(binary.LittleEndian.Uint32(msg[0:])) != len(msg) {
+		return "length"
+	}
+	if e := int32(binary.LittleEndian.Uint32(msg[4:])); e > 0 || e <= -512 {
+		return fmt.Sprintf("errno %d", -e)
+	}
+	return ""
+}
+
+// testMangleReply, when set (tests), changes each reply go-fuse makes
+// before it is checked; testMangleWire changes each reply after the check,
+// as it goes out to the guest. Atomic: the sessions of earlier tests
+// still pump replies while a test sets them.
+var testMangleReply, testMangleWire atomic.Pointer[func(msg []byte)]
+
+// pumpWrite writes one message on the pump end of the pair (a test
+// replaces it).
+var pumpWrite = unix.Write
+
+// toFuse hands one request to go-fuse. The request is already acknowledged
+// (the relay has let go of it), so it must not be lost here: a write the
+// kernel refuses for want of buffer memory (a host under memory pressure)
+// is retried, and any other failure ends the session, so the guest's
+// request fails with ENOTCONN instead of waiting forever for a reply no one
+// will send.
 func (c *channel) toFuse(p []byte) {
+	backoff := time.Millisecond
 	for {
-		_, err := unix.Write(c.pumpFd, p)
-		if err != unix.EINTR {
-			return // an error means the session is ending
+		_, err := pumpWrite(c.pumpFd, p)
+		switch err {
+		case nil:
+			return
+		case unix.EINTR:
+			continue
+		case unix.ENOBUFS, unix.ENOMEM, unix.EAGAIN:
+			select {
+			case <-c.s.teardown:
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
+			continue
 		}
+		select {
+		case <-c.s.teardown:
+			// ending already: the pair is shut down
+		default:
+			c.s.opts.Logger.Printf("nodefs: session %x: request lost handing it to go-fuse: %v; ending the session", c.s.id, err)
+			c.s.end(nodefswire.RejectClosed, "request lost")
+		}
+		return
 	}
 }
 
@@ -558,7 +698,13 @@ func (c *channel) dispatcher() {
 	max := c.s.hub.cfg.MaxInFlight
 	for {
 		c.qmu.Lock()
-		for !c.qclosed && (len(c.queue) == 0 || len(c.inflight) >= max) {
+		i := -1
+		for !c.qclosed {
+			if len(c.inflight) < max {
+				if i = c.next(); i >= 0 {
+					break
+				}
+			}
 			c.qcond.Wait()
 		}
 		if c.qclosed {
@@ -569,9 +715,8 @@ func (c *channel) dispatcher() {
 			c.qmu.Unlock()
 			return
 		}
-		q := c.queue[0]
-		c.queue[0] = queuedReq{}
-		c.queue = c.queue[1:]
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
 		delete(c.queued, q.unique)
 		c.queuedBytes -= len(q.msg)
 		c.inflight[q.unique] = true
@@ -589,15 +734,14 @@ func (c *channel) dispatcher() {
 func (c *channel) pump() {
 	defer c.wg.Done()
 	for {
-		bp := bufPool.Get().(*[]byte)
-		buf := *bp
+		buf := getBuf(c.maxMsg())
 		n, err := unix.Read(c.pumpFd, buf)
 		if err == unix.EINTR {
-			bufPool.Put(bp)
+			putBuf(buf)
 			continue
 		}
 		if err != nil || n == 0 {
-			bufPool.Put(bp)
+			putBuf(buf)
 			c.qmu.Lock()
 			c.qclosed = true // go-fuse is gone: nothing more to dispatch
 			c.qcond.Broadcast()
@@ -605,24 +749,73 @@ func (c *channel) pump() {
 			return
 		}
 		if n < nodefswire.FuseOutHeaderLen {
-			bufPool.Put(bp)
+			putBuf(buf)
 			continue
 		}
-		msg := buf[:n]
+		msg := smallCopy(buf[:n])
 		unique := binary.LittleEndian.Uint64(msg[8:])
 		if unique == 0 {
 			c.notification(msg)
-			bufPool.Put(bp)
+			putBuf(msg)
 			continue
+		}
+		if m := testMangleReply.Load(); m != nil {
+			(*m)(msg)
+		}
+		if why := replyProblem(msg); why != "" {
+			c.s.opts.Logger.Printf("nodefs: session %x: reply to request %d the guest kernel would refuse (%s): answered EIO", c.s.id, unique, why)
+			putBuf(msg)
+			msg = errReply(unique, syscall.EIO)
 		}
 		c.qmu.Lock()
 		if c.inflight[unique] {
 			delete(c.inflight, unique)
 			c.qcond.Broadcast()
 		}
+		var freed []queuedReq
+		if _, ok := c.behind[unique]; ok {
+			delete(c.behind, unique)
+			if e := int32(binary.LittleEndian.Uint32(msg[4:])); e != 0 {
+				c.behindErr.Add(1)
+				c.s.opts.Logger.Printf("nodefs: session %x: a FLUSH the relay answered failed here: errno %d; closes wait for the host for %v", c.s.id, -e, behindOff)
+				go c.s.behindFailed()
+			}
+			// What waited for it goes to go-fuse from here, without a
+			// hand-off to the dispatcher: it is what the guest waits on.
+			freed = c.takeReady()
+		}
 		c.qmu.Unlock()
+		for _, q := range freed {
+			c.toFuse(q.msg)
+			putBuf(q.msg)
+		}
 		c.s.emit(msg)
 	}
+}
+
+// takeReady takes the queued requests that may go to go-fuse now, within
+// the in-flight bound. qmu held.
+func (c *channel) takeReady() []queuedReq {
+	var out []queuedReq
+	for len(c.inflight) < c.s.hub.cfg.MaxInFlight {
+		i := c.next()
+		if i < 0 {
+			break
+		}
+		q := c.queue[i]
+		c.queue = append(c.queue[:i], c.queue[i+1:]...)
+		delete(c.queued, q.unique)
+		c.queuedBytes -= len(q.msg)
+		c.inflight[q.unique] = true
+		if len(c.inflight) > c.peak {
+			c.peak = len(c.inflight)
+		}
+		out = append(out, q)
+	}
+	if len(out) > 0 {
+		c.qcond.Broadcast()
+	}
+	return out
 }
 
 // emit numbers a reply, keeps it until the guest acknowledges it and sends
@@ -630,13 +823,43 @@ func (c *channel) pump() {
 func (s *Session) emit(msg []byte) {
 	c := &s.ch
 	c.wmu.Lock()
-	defer c.wmu.Unlock()
 	c.sendSeq++
 	seq := c.sendSeq
 	c.rmu.Lock()
-	c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+	over, peerOver := false, false
+	if !c.released {
+		c.retained = append(c.retained, retainedReply{seq: seq, msg: msg})
+		c.retainedBytes += cap(msg)
+		over = c.retainedBytes > s.hub.cfg.MaxRetained
+		peerOver = c.peerRetained.add(cap(msg)) > int64(s.hub.cfg.MaxRetainedPerPeer)
+	}
 	c.rmu.Unlock()
 	c.write(nodefswire.Reply, seq, msg)
+	c.wmu.Unlock()
+	// Off this goroutine: end takes wmu and waits for the session's
+	// leases, and this is the pump or the reader.
+	if over && c.overRetained.CompareAndSwap(false, true) {
+		s.opts.Logger.Printf("nodefs: session %x: guest left more than %d bytes of replies unacknowledged; ending the session", s.id, s.hub.cfg.MaxRetained)
+		go s.end(nodefswire.RejectClosed, "too many unacknowledged replies")
+	} else if peerOver && c.peerRetained.ending.CompareAndSwap(false, true) {
+		go func() {
+			defer c.peerRetained.ending.Store(false)
+			s.hub.endBiggestRetainer(s.peer)
+		}()
+	}
+}
+
+// releaseRetained drops the replies of a torn-down session, and their
+// bytes from its peer's account; it keeps none after.
+func (c *channel) releaseRetained() {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+	if c.released {
+		return
+	}
+	c.released = true
+	c.peerRetained.add(-c.retainedBytes)
+	c.retained, c.retainedBytes = nil, 0
 }
 
 // notification sends a notification if connected, never keeping it.
@@ -657,6 +880,9 @@ func (c *channel) write(typ uint8, seq uint64, msg []byte) {
 		return
 	}
 	ack := c.recvSeqA.Load()
+	if m := testMangleWire.Load(); m != nil && seq != 0 {
+		(*m)(msg)
+	}
 	if err := writeFrame(conn, typ, seq, ack, msg); err != nil {
 		conn.Close() // the reader sees it and detaches
 		c.detach(gen)
@@ -670,6 +896,8 @@ func (c *channel) trim(ack uint64) {
 	c.rmu.Lock()
 	i := 0
 	for i < len(c.retained) && c.retained[i].seq <= ack {
+		c.retainedBytes -= cap(c.retained[i].msg)
+		c.peerRetained.add(-cap(c.retained[i].msg))
 		putBuf(c.retained[i].msg)
 		c.retained[i] = retainedReply{}
 		i++
@@ -708,5 +936,102 @@ func (c *channel) acker() {
 			}
 			c.wmu.Unlock()
 		}
+	}
+}
+
+// maxBehind bounds the FLUSHes a session has with go-fuse past its
+// queue (enqueue).
+const maxBehind = 256
+
+// flushBehind: FLUSH request p is one the relay answered itself
+// (nodefswire.FlushBehindMark).
+func flushBehind(p []byte) bool {
+	return len(p) >= nodefswire.FuseInHeaderLen+24 &&
+		binary.LittleEndian.Uint32(p[nodefswire.FuseInHeaderLen+8:]) == nodefswire.FlushBehindMark
+}
+
+// behindFence: request p (Seq seq) must wait, because a FLUSH the relay
+// answered itself before it is still with go-fuse.
+//
+//   - an fsync of anything waits for every such FLUSH: the host client
+//     commits in order, so it covers their publishes, as it did when the
+//     guest waited for each close;
+//   - so does a change of names or attributes (rename, link, unlink,
+//     setattr, xattrs): no state the host client commits shows it
+//     without the publishes before it (a file renamed into place with
+//     its old bytes);
+//   - a RELEASE or another FLUSH of the same file waits for that file's
+//     FLUSH (the handle must outlive it);
+//   - the rest (lookups, stats, opens, creates, writes, reads, locks) go
+//     on while the publish is made: a burst of creates is not held up.
+//
+// qmu held.
+func (c *channel) behindFence(p []byte, seq uint64) bool {
+	if len(c.behind) == 0 {
+		return false
+	}
+	var node uint64
+	switch binary.LittleEndian.Uint32(p[4:]) {
+	case 20, 30, 50, // FSYNC FSYNCDIR SYNCFS
+		4, 10, 11, 12, 13, 21, 24, 43, 45, 47: // SETATTR UNLINK RMDIR RENAME LINK SETXATTR REMOVEXATTR FALLOCATE RENAME2 COPY_FILE_RANGE
+	case 18, 25: // RELEASE FLUSH
+		node = binary.LittleEndian.Uint64(p[16:])
+	default:
+		return false
+	}
+	for _, b := range c.behind {
+		if b.seq < seq && (node == 0 || b.node == node) {
+			return true
+		}
+	}
+	return false
+}
+
+// next is the index of the first queued request that may go to go-fuse
+// now, or -1. qmu held.
+func (c *channel) next() int {
+	for i, q := range c.queue {
+		if !c.behindFence(q.msg, q.seq) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ready: a queued request may go to go-fuse now (it goes first). qmu held.
+func (c *channel) ready() bool {
+	if len(c.behind) == 0 {
+		return len(c.queue) > 0
+	}
+	return c.next() >= 0
+}
+
+// waitBehind waits until the session holds every request up to Seq upTo
+// and no FLUSH the relay answered itself among them is left with go-fuse,
+// or until deadline. It reports whether that happened.
+func (c *channel) waitBehind(upTo uint64, deadline time.Time) bool {
+	stop := time.AfterFunc(time.Until(deadline), func() {
+		c.qmu.Lock()
+		c.qcond.Broadcast()
+		c.qmu.Unlock()
+	})
+	defer stop.Stop()
+	c.qmu.Lock()
+	defer c.qmu.Unlock()
+	for {
+		left := c.recvSeq < upTo
+		for _, b := range c.behind {
+			if b.seq <= upTo {
+				left = true
+				break
+			}
+		}
+		if !left {
+			return true
+		}
+		if c.qclosed || !time.Now().Before(deadline) {
+			return false
+		}
+		c.qcond.Wait()
 	}
 }

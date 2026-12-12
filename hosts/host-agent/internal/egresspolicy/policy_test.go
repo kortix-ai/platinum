@@ -304,6 +304,29 @@ func TestDecideUnmapsV4In6(t *testing.T) {
 	}
 }
 
+// An exact rule wins whenever there is one, even one that sets no header (a
+// placeholder-substitution grant): the wildcard's static header would otherwise
+// overwrite the header the guest put its placeholder in for that host.
+func TestRuleForPrefersAnExactRuleWithNoHeaders(t *testing.T) {
+	for _, order := range [][]Rule{
+		{{Host: "*.example.com", Headers: map[string]string{"Authorization": "Bearer tenant-static"}},
+			{Host: "api.example.com", Substitute: []string{"authorization"}}},
+		{{Host: "api.example.com", Substitute: []string{"authorization"}},
+			{Host: "*.example.com", Headers: map[string]string{"Authorization": "Bearer tenant-static"}}},
+	} {
+		p := mustParse(t, Wire{V: 2, Proxy: true, Rules: order})
+		if got := p.RuleFor("api.example.com"); len(got) != 0 {
+			t.Fatalf("RuleFor(api.example.com) = %v: the wildcard's header would overwrite the guest's placeholder", got)
+		}
+		if got := p.ExactSubstituteFor("api.example.com"); len(got) != 1 || got[0] != "authorization" {
+			t.Fatalf("substitute = %v", got)
+		}
+		if got := p.RuleFor("other.example.com")["Authorization"]; got != "Bearer tenant-static" {
+			t.Fatalf("the wildcard no longer applies to other hosts: %q", got)
+		}
+	}
+}
+
 func TestRuleForPrefersExactOverWildcard(t *testing.T) {
 	p := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{
 		{Host: "*.example.com", Headers: map[string]string{"X-Which": "wild"}},
@@ -337,12 +360,13 @@ func TestFilterRulesOrderIsTheSemantics(t *testing.T) {
 	p := mustParse(t, Wire{V: 2, Proxy: true,
 		Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"},
 		AllowDNS: []string{"8.8.8.8/32"}, Domains: []string{"ok.com"}})
-	got := joined(p.FilterRules())
+	got := joined(p.FilterRulesLogged("egress_pt_tap_7"))
 	want := []string{
-		"ip daddr 10.42.0.0/16 drop",              // cross-tenant, never overridable
-		"ip daddr 8.8.8.8/32 udp dport 53 accept", // resolver, :53 only
-		"ip daddr 8.8.8.8/32 tcp dport 53 accept",
+		"ip daddr 10.42.0.0/16 drop", // cross-tenant, never overridable
+		// No resolver accept: under default-deny :53 is redirected to the host
+		// resolver, so an accept would only reopen 8.8.8.8 as a DNS tunnel.
 		"ip daddr 1.1.1.1/32 accept", // allow before deny → allow wins
+		`ip daddr 0.0.0.0/0 limit rate 10/second burst 20 packets log group 4210 prefix "egress_pt_tap_7"`,
 		"ip daddr 0.0.0.0/0 drop",
 		"accept",
 	}
@@ -384,6 +408,51 @@ func TestRedirectRulesExcludeTheBridgeSubnet(t *testing.T) {
 	}
 	if !strings.Contains(got[0], "ip saddr 10.42.1.5") || !strings.Contains(got[0], "redirect to :18050") {
 		t.Fatalf("bad redirect rule: %q", got[0])
+	}
+}
+
+func TestDNSIsRedirectedOnlyUnderDefaultDeny(t *testing.T) {
+	deny := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"}})
+	got := joined(deny.DNSRedirectRules("10.42.1.5", 18053))
+	if len(got) != 2 || got[0] != "ip saddr 10.42.1.5 udp dport 53 redirect to :18053" ||
+		got[1] != "ip saddr 10.42.1.5 tcp dport 53 redirect to :18053" {
+		t.Fatalf("default-deny must send every :53 query to the host resolver: %v", got)
+	}
+	// A deny-list policy restricts no name; a resolver accept stays where the
+	// CP sent one, and DNS is not intercepted.
+	list := mustParse(t, Wire{V: 2, Deny: []string{"8.8.4.4/32"}, AllowDNS: []string{"8.8.8.8/32"}})
+	if r := list.DNSRedirectRules("10.42.1.5", 18053); r != nil {
+		t.Fatalf("a deny-list policy must leave DNS alone: %v", r)
+	}
+	if !strings.Contains(strings.Join(joined(list.FilterRules()), "|"), "ip daddr 8.8.8.8/32 udp dport 53 accept") {
+		t.Fatal("a policy that is not default-deny keeps its resolver accept")
+	}
+	if strings.Contains(strings.Join(joined(list.FilterRules()), "|"), "log group") {
+		t.Fatal("FilterRules (no prefix) must add no log rule")
+	}
+}
+
+func TestDomainAddressOKRefusesRebindingUnderDefaultDeny(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Allow: []string{"192.168.7.0/24"}, Domains: []string{"ok.example"}})
+	for a, want := range map[string]bool{
+		"93.184.215.14":   true,  // public
+		"10.1.2.3":        false, // RFC 1918
+		"172.16.0.9":      false,
+		"192.168.7.4":     true, // inside an explicit address allow
+		"192.168.8.4":     false,
+		"127.0.0.1":       false,
+		"169.254.169.254": false,
+		"100.100.1.1":     false, // CGNAT
+		"10.42.0.9":       false, // a neighbour
+		"0.0.0.0":         false,
+	} {
+		if got := p.DomainAddressOK(addr(a)); got != want {
+			t.Errorf("DomainAddressOK(%s) = %v, want %v", a, got, want)
+		}
+	}
+	open := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "api.example.com", Headers: map[string]string{"X-A": "b"}}}})
+	if !open.DomainAddressOK(addr("10.1.2.3")) || open.DomainAddressOK(addr("127.0.0.1")) {
+		t.Fatal("a default-open policy keeps CheckDialable's parity with the forward path")
 	}
 }
 
@@ -499,5 +568,271 @@ func TestUpstreamPolicy(t *testing.T) {
 	q, _ := Parse(Wire{V: 2, Proxy: true, Upstream: true})
 	if p.Fingerprint() == q.Fingerprint() || q.Fingerprint() == open.Fingerprint() {
 		t.Fatal("fingerprint ignores upstream or bypass, so a change would be skipped as redundant")
+	}
+}
+
+// A managed-proxy browser's policy (apps/api/src/api/network.ts
+// browserResidential): upstream with no bypass, DNS to the image's resolvers,
+// and webOnly. Measured on Dev 2026-12-03 before it: Chromium loaded
+// http://portquiz.net:8080 from the host's address while :443 left residential,
+// held Google's GCM connection on :5228 from it, and resolved over 1.1.1.1 and
+// 8.8.8.8 from it.
+func browserWire() Wire {
+	return Wire{V: 2, Proxy: true, Upstream: true, WebOnly: true, AllowDNS: []string{"1.1.1.1/32", "8.8.8.8/32"}}
+}
+
+func TestWebOnlyDropsEverythingButDNSAndTheProxy(t *testing.T) {
+	p := mustParse(t, browserWire())
+	got := joined(p.FilterRulesLogged("egress_pt_tap_7"))
+	want := []string{
+		"ip daddr 10.42.0.0/16 drop",
+		"udp dport != 53 drop",
+		"ip daddr 1.1.1.1/32 udp dport 53 accept",
+		"ip daddr 1.1.1.1/32 tcp dport 53 accept",
+		"ip daddr 8.8.8.8/32 udp dport 53 accept",
+		"ip daddr 8.8.8.8/32 tcp dport 53 accept",
+		// What is left (TCP to :8080 or :5228, ICMP, DNS to another resolver) is
+		// recorded for GET /network/blocked, then dropped.
+		`limit rate 10/second burst 20 packets log group 4210 prefix "egress_pt_tap_7"`,
+		"drop",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("rules:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// No listener: no log rule, the same drop.
+	if last := joined(p.FilterRules()); last[len(last)-1] != "drop" || strings.Contains(strings.Join(last, "\n"), "log group") {
+		t.Fatalf("unlogged rules = %v", last)
+	}
+	// :80/:443 still go to the proxy, and through the upstream with nothing bypassed.
+	if r := joined(p.RedirectRules("10.42.0.9", 18050)); len(r) != 1 || !strings.Contains(r[0], "tcp dport { 80, 443 }") {
+		t.Fatalf("redirect = %v", r)
+	}
+	for _, host := range []string{"github.com", "registry.npmjs.org", "x.platinum.dev", ""} {
+		if !p.ViaUpstream(host) {
+			t.Errorf("ViaUpstream(%q) = false with an empty bypass list", host)
+		}
+	}
+	// Not default-deny: the proxy admits every name, and DNS is not redirected.
+	if p.DefaultDeny() || p.Decide("example.com", netip.MustParseAddr("93.184.216.34")) == VerdictDeny {
+		t.Fatal("webOnly must not refuse names: only the ports outside the proxy close")
+	}
+	if p.DNSRedirectRules("10.42.0.9", 18053) != nil {
+		t.Fatal("webOnly redirected DNS to the host resolver, which refuses names not on an allow-list")
+	}
+}
+
+func TestWebOnlyWithoutItIsTheUpstreamAsBefore(t *testing.T) {
+	w := browserWire()
+	w.WebOnly = false
+	got := joined(mustParse(t, w).FilterRules())
+	if got[len(got)-1] != "accept" {
+		t.Fatalf("a policy without webOnly must still end in accept, got %v", got)
+	}
+}
+
+func TestWebOnlyParse(t *testing.T) {
+	mustReject(t, Wire{V: 2, WebOnly: true}, "webOnly without upstream")
+	mustReject(t, Wire{V: 2, Proxy: true, Domains: []string{"a.com"}, Deny: []string{AllTraffic}, WebOnly: true}, "webOnly without upstream, proxy armed by domains")
+	allow := browserWire()
+	allow.Allow = []string{"203.0.113.0/24"}
+	mustReject(t, allow, "webOnly with an address allow, which the terminal drop would contradict")
+	// A v1 replay never carries it, whatever the payload says.
+	v1 := mustParse(t, Wire{V: 1, Mode: "allow", WebOnly: true, Upstream: true, Proxy: true})
+	if v1.WebOnly {
+		t.Fatal("a v1 payload smuggled webOnly")
+	}
+	// An explicit deny keeps working beside it (the proxy refuses those addresses).
+	deny := browserWire()
+	deny.Deny = []string{"198.51.100.0/24"}
+	mustParse(t, deny)
+}
+
+// A policy without webOnly fingerprints exactly as before the field existed,
+// and one with it differs. Nothing in the agent compares fingerprints today
+// (Fingerprint and FingerprintHash have no production caller); this keeps the
+// function an exact identity of the policy for whatever does next.
+func TestFingerprintUnchangedWithoutWebOnly(t *testing.T) {
+	w := browserWire()
+	w.WebOnly = false
+	without := mustParse(t, w)
+	if fp := without.Fingerprint(); strings.Contains(fp, "w=") || !strings.HasSuffix(fp, "u=true;p=true") {
+		t.Fatalf("fingerprint without webOnly changed shape: %q", fp)
+	}
+	if with := mustParse(t, browserWire()); with.Fingerprint() == without.Fingerprint() {
+		t.Fatal("turning webOnly on must change the fingerprint")
+	}
+}
+
+// ── docs verification, prod 2026-11-16 ──────────────────────────────────────
+//
+// The verification reported three hostname policies as refusing names they
+// allow. These pin what the policy itself decides for every connection those
+// probes made. The probes followed redirects (Python urllib and fetch do by
+// default), and a live re-run on one sandbox showed the first hop admitted
+// every time: s3.amazonaws.com/ answered 307, raw.githubusercontent.com/ 301
+// and avatars.githubusercontent.com/ 302. What was refused was the hop AFTER
+// the redirect, to aws.amazon.com and github.com, which the policies do not
+// list. objects.githubusercontent.com/ answers 404 with no redirect, which is
+// why it was the one that "worked".
+
+// evidencePolicy is the prod policy shape: the three allow_out entries plus
+// the depth case, under the documented catch-all deny, with the resolvers the
+// control plane adds to every hostname allow-list (GUEST_RESOLVERS).
+func evidencePolicy(t *testing.T) *Policy {
+	t.Helper()
+	return mustParse(t, Wire{V: 2, Proxy: true,
+		Allow:    []string{"8.8.8.8/32"},
+		Deny:     []string{AllTraffic},
+		Domains:  []string{"s3.amazonaws.com", "*.githubusercontent.com", "*.github.com", "*.ubuntu.com"},
+		AllowDNS: []string{"1.1.1.1/32", "8.8.8.8/32"},
+	})
+}
+
+func TestEvidenceHostnameRulesDecideByNameNotByAddress(t *testing.T) {
+	p := evidencePolicy(t)
+	// Addresses are the ones the names resolved to on 2026-11-16. The four
+	// githubusercontent names share Fastly's 185.199.108-111.133, and
+	// s3.amazonaws.com answers eight rotating A records with a 2 s TTL. Neither
+	// matters: no hostname rule is ever turned into an address allow.
+	for _, tc := range []struct {
+		host, dst string
+		want      Verdict
+		why       string
+	}{
+		{"s3.amazonaws.com", "16.182.73.0", VerdictAllowByDomain, "exact entry, one rotating A record"},
+		{"s3.amazonaws.com", "52.216.8.1", VerdictAllowByDomain, "exact entry, an address the guest cached earlier"},
+		{"raw.githubusercontent.com", "185.199.108.133", VerdictAllowByDomain, "wildcard, CDN address"},
+		{"avatars.githubusercontent.com", "185.199.109.133", VerdictAllowByDomain, "wildcard, CDN address"},
+		{"objects.githubusercontent.com", "185.199.108.133", VerdictAllowByDomain, "wildcard, same CDN address"},
+		{"github.com", "185.199.108.133", VerdictDeny, "same CDN address as the allowed names: the name decides"},
+		{"github.com", "140.82.121.4", VerdictDeny, "where raw/avatars root redirects; *.github.com excludes github.com"},
+		{"aws.amazon.com", "18.239.36.84", VerdictDeny, "where s3.amazonaws.com/ redirects; not listed"},
+		{"us.archive.ubuntu.com", "91.189.91.81", VerdictAllowByDomain, "*.ubuntu.com at depth two"},
+		{"", "8.8.8.8", VerdictAllowByCIDR, "https://8.8.8.8/ sends no server name"},
+		{"dns.google", "8.8.8.8", VerdictAllowByCIDR, "where https://8.8.8.8/ redirects, guest picked 8.8.8.8"},
+		{"dns.google", "8.8.4.4", VerdictDeny, "the same redirect when the guest picked 8.8.4.4 (see AllowedAddress)"},
+	} {
+		if got := p.Decide(tc.host, addr(tc.dst)); got != tc.want {
+			t.Errorf("Decide(%q, %s) = %v, want %v: %s", tc.host, tc.dst, got, tc.want, tc.why)
+		}
+	}
+}
+
+func TestAllowedAddressPicksOnlyAnExplicitAllow(t *testing.T) {
+	p := evidencePolicy(t)
+	// Default-deny: the guest's DNS answers only allow-listed names, so a host
+	// lookup of a refused server name would be a DNS channel out.
+	if p.ResolvesRefusedNames() {
+		t.Fatal("a default-deny policy resolves guest-chosen names on the host")
+	}
+	// dns.google answers both orders; either must land on 8.8.8.8.
+	for _, answer := range [][]netip.Addr{
+		{addr("8.8.4.4"), addr("8.8.8.8")},
+		{addr("8.8.8.8"), addr("8.8.4.4")},
+		{addr("::ffff:8.8.4.4"), addr("::ffff:8.8.8.8")},
+	} {
+		got, ok := p.AllowedAddress(answer)
+		if !ok || got != addr("8.8.8.8") {
+			t.Errorf("AllowedAddress(%v) = %v %v, want 8.8.8.8", answer, got, ok)
+		}
+	}
+	// The catch-all deny and the domain list grant no address.
+	if got, ok := p.AllowedAddress([]netip.Addr{addr("8.8.4.4"), addr("185.199.108.133")}); ok {
+		t.Fatalf("AllowedAddress admitted %v, which no address allow covers", got)
+	}
+	// An explicit deny does not beat an explicit allow, same as Decide.
+	q := mustParse(t, Wire{V: 2, Allow: []string{"203.0.113.0/24"}, Deny: []string{"203.0.113.7/32", AllTraffic}})
+	if got, ok := q.AllowedAddress([]netip.Addr{addr("203.0.113.7")}); !ok || got != addr("203.0.113.7") {
+		t.Fatalf("AllowedAddress = %v %v; an explicit allow must keep its precedence over a narrower deny", got, ok)
+	}
+	if v := q.Decide("", addr("203.0.113.7")); v != VerdictAllowByCIDR {
+		t.Fatalf("Decide disagrees with AllowedAddress: %v", v)
+	}
+	names := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Domains: []string{"ok.example"},
+		AllowDNS: []string{"1.1.1.1/32"}})
+	if names.ResolvesRefusedNames() {
+		t.Fatal("a hostname-only policy resolves refused names, so every refusal would pay a lookup")
+	}
+	// Default-deny, an address allow, a transform rule and no hostname rule:
+	// the proxy is armed and the guest has no DNS. Resolving its server names
+	// on the host would hand it a DNS channel the policy never granted.
+	noDNS := mustParse(t, Wire{V: 2, Proxy: true, Allow: []string{"8.8.8.8/32"}, Deny: []string{AllTraffic},
+		Rules: []Rule{{Host: "api.example.com", Headers: map[string]string{"X-Tenant": "acme"}}}})
+	if noDNS.ResolvesRefusedNames() {
+		t.Fatal("a policy that grants no DNS lets the proxy resolve guest-chosen names")
+	}
+	// Default-open with an address allow: the guest resolves anything already.
+	open := mustParse(t, Wire{V: 2, Proxy: true, Allow: []string{"8.8.8.8/32"}, Deny: []string{"8.8.4.4/32"},
+		Rules: []Rule{{Host: "api.example.com", Headers: map[string]string{"X-Tenant": "acme"}}}})
+	if !open.ResolvesRefusedNames() {
+		t.Fatal("a default-open policy with an address allow does not resolve refused names")
+	}
+	var nilPolicy *Policy
+	if _, ok := nilPolicy.AllowedAddress([]netip.Addr{addr("8.8.8.8")}); ok || nilPolicy.ResolvesRefusedNames() {
+		t.Fatal("a nil policy admitted an address")
+	}
+}
+
+// ── placeholder-mode substitution grants ────────────────────────────────────
+
+func TestParseSubstitute(t *testing.T) {
+	p, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{
+		{Host: "API.Example.com", Substitute: []string{"X-Api-Key", "authorization", "x-api-key"}},
+	}})
+	if err != nil {
+		t.Fatalf("a substitute-only rule must parse: %v", err)
+	}
+	if got := p.ExactSubstituteFor("api.example.com"); strings.Join(got, ",") != "authorization,x-api-key" {
+		t.Fatalf("substitute = %v, want lowercased, deduplicated, sorted", got)
+	}
+	if !p.NeedsCA() {
+		t.Fatal("a substitute-only rule terminates TLS, so it needs the CA")
+	}
+	if got := p.RuleFor("api.example.com"); len(got) != 0 {
+		t.Fatalf("a substitute-only rule must set no headers, got %v", got)
+	}
+	if got := p.ExactSubstituteFor("other.example.com"); got != nil {
+		t.Fatalf("an unrelated host got a grant: %v", got)
+	}
+
+	// The proxy flag must agree: a substitute-only rule is a rule.
+	if _, err := Parse(Wire{V: 2, Proxy: false, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"authorization"}}}}); err == nil {
+		t.Fatal("proxy=false with a substitute rule must be refused")
+	}
+	for name, w := range map[string]Wire{
+		"wildcard host":    {V: 2, Proxy: true, Rules: []Rule{{Host: "*.example.com", Substitute: []string{"authorization"}}}},
+		"forbidden header": {V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"host"}}}},
+		"bad header name":  {V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: []string{"x api key"}}}},
+	} {
+		if _, err := Parse(w); err == nil {
+			t.Fatalf("%s: must be refused", name)
+		}
+	}
+	many := make([]string, maxHeadersPerHost+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("x-h%d", i)
+	}
+	if _, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Substitute: many}}}); err == nil {
+		t.Fatal("more substitute headers than the per-host cap must be refused")
+	}
+}
+
+// A rule without substitute must fingerprint exactly as before the field
+// existed: a changed fingerprint re-applies the policy, and a re-apply tears
+// down the sandbox's live connections — on every host roll, for every sandbox.
+func TestFingerprintUnchangedWithoutSubstitute(t *testing.T) {
+	p, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Headers: map[string]string{"X-K": "v"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp := p.Fingerprint(); strings.Contains(fp, "{") {
+		t.Fatalf("fingerprint of a rule without substitute changed shape: %q", fp)
+	}
+	q, err := Parse(Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "a.example.com", Headers: map[string]string{"X-K": "v"}, Substitute: []string{"authorization"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Fingerprint() == q.Fingerprint() {
+		t.Fatal("adding a substitution grant must change the fingerprint, or it would never be applied")
 	}
 }

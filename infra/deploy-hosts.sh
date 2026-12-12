@@ -21,6 +21,7 @@
 #   infra/deploy-hosts.sh                    # the configured fleet (see below)
 #   infra/deploy-hosts.sh host-a host-b      # explicit subset (ssh aliases verbatim)
 #   PT_HOST_FLEET="host-a host-b" infra/deploy-hosts.sh   # override the fleet
+#   PT_ROLL_PARALLEL=4 infra/deploy-hosts.sh h1 h2 h3 h4 h5   # opt-in: h1 alone (canary), then 4 at a time
 #
 # Fleet resolution (no-arg case), first match wins:
 #   1. $PT_HOST_FLEET            — space-separated ssh aliases
@@ -36,6 +37,20 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+
+# The protected-secret capability (secretsV) the agent being rolled advertises,
+# read from the tree it is built from so the secret-carrier capability gate
+# below cannot drift from the binary. It was a literal 2 until placeholder mode
+# raised it to 3; a literal would have failed every host roll of the new agent
+# with exit 21. Needed only when that gate runs.
+SECRETS_WIRE_V=""
+if [ "${PT_PROMOTE_SECRET_CARRIER:-0}" = "1" ]; then
+  SECRETS_WIRE_V="$(sed -n 's/^const secretsWireVersion = \([0-9][0-9]*\)$/\1/p' hosts/host-agent/cmd/host-agent/secretlease.go 2>/dev/null || true)"
+  if [ -z "$SECRETS_WIRE_V" ]; then
+    echo "cannot read secretsWireVersion from hosts/host-agent/cmd/host-agent/secretlease.go" >&2
+    exit 2
+  fi
+fi
 
 log() { printf "\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
@@ -74,6 +89,16 @@ case "$LEGACY_VOLUME_CLEANUP" in
   *) echo "PT_LEGACY_VOLUME_CLEANUP must be 0 or 1"; exit 2 ;;
 esac
 [ "$LEGACY_VOLUME_CLEANUP" = 1 ] && log "legacy volume unit cleanup enabled for this roll"
+
+# How many hosts roll at once. 1 (the default) is the one-host-at-a-time loop
+# below, unchanged. N>1 (opt-in, 2..8) rolls the first host alone as a canary,
+# then the rest N at a time (infra/scripts/roll-batches.sh). Anything else is
+# refused before a host is touched.
+ROLL_PARALLEL="${PT_ROLL_PARALLEL:-1}"
+case "$ROLL_PARALLEL" in
+  1|2|3|4|5|6|7|8) ;;
+  *) echo "PT_ROLL_PARALLEL must be a whole number from 1 to 8 (got '$ROLL_PARALLEL'); nothing was rolled"; exit 2 ;;
+esac
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
@@ -152,7 +177,7 @@ fleet_profile() {  # → KEY=value lines of host-install.sh's fleet_default
   ( eval "$fn"; for k in $keys; do printf '%s=%s\n' "$k" "$(PT_FLEET_PROFILE=1 fleet_default "$k")"; done )
 }
 fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
-  local h ip want keys got exc missing k kver kknown
+  local h ip want keys got exc missing k kver kknown edge_gate
   h=$1; ip=${h##*@}
   want=$(fleet_profile) || { warn "$h: fleet profile gate: no fleet_default in infra/scripts/host-install.sh"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
   keys=$(printf '%s\n' "$want" | cut -d= -f1 | paste -sd'|' -)
@@ -160,6 +185,14 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
     warn "$h: fleet profile gate: could not read its host.env"; [ "$FLEET_PROFILE_GATE" = enforce ] && return 1; return 0; }
   exc=$(sed -e 's/#.*//' "$REPO_ROOT/infra/fleet-profile-exceptions" 2>/dev/null | awk -v ip="$ip" '$1 == ip { print $2 }' | tr ',' ' ')
   missing=""
+  # The edge's peer gate lives in edge-proxy.env, not host.env. Off, anyone can
+  # send a preview straight to this host and skip the CP's metering and
+  # admission: node-7 and the fast host ran that way until 2026-11-06. Only this
+  # one key is read from that file: the rest of it is secrets.
+  edge_gate=$(ssh -o BatchMode=yes -o ConnectTimeout=20 "$h" "sudo -n sed -n 's/^EDGE_PEER_GATE=//p' /etc/platinum/edge-proxy.env | tail -1" || true)
+  if [ "$edge_gate" != enforce ]; then
+    case " $exc " in *" EDGE_PEER_GATE "*) ;; *) missing="$missing EDGE_PEER_GATE" ;; esac
+  fi
   for k in $(printf '%s\n' "$want" | cut -d= -f1); do
     grep -q "^$k=" <<<"$got" && continue
     case " $exc " in *" $k "*) continue ;; esac
@@ -176,11 +209,26 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
     return 0
   fi
   warn "$h lacks fleet-profile keys:$missing"
-  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default), or name them in infra/fleet-profile-exceptions with the reason"
+  warn "  set them in its /etc/platinum/host.env (values: host-install.sh fleet_default; EDGE_PEER_GATE=enforce + EDGE_TRUSTED_PEERS go in edge-proxy.env), or name them in infra/fleet-profile-exceptions with the reason"
   [ "$FLEET_PROFILE_GATE" = enforce ] && return 1
   return 0
 }
 # ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
+# ── canary, then batches (PT_ROLL_PARALLEL=N>1, opt-in) ─────────────────────
+# Each host is rolled by THIS script run again with that one host: the same
+# fleet profile gate, rsync, drain, restart, health gate, version proof and
+# soak as the loop below, in a process of its own, so concurrent hosts share no
+# shell state. The child sees one host and takes the loop below. The first host
+# rolls and soaks alone; the rest go N at a time, and a batch must pass on every
+# host before the next starts. A failure exits 1 naming the host(s).
+if [ "$ROLL_PARALLEL" -gt 1 ] && [ "${#HOSTS[@]}" -gt 1 ]; then
+  # shellcheck source=infra/scripts/roll-batches.sh
+  . "$REPO_ROOT/infra/scripts/roll-batches.sh"
+  roll_canary_then_batches "$ROLL_PARALLEL" "$REPO_ROOT/infra/$(basename "$0")" "${HOSTS[@]}"
+  ok "deploy-hosts.sh complete — all hosts rolled and passed the health gate"
+  exit 0
+fi
 
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
@@ -222,6 +270,29 @@ for H in "${HOSTS[@]}"; do
       fi
       echo \"    host control-plane gate: \$actual_cp\"
     fi
+    # The host's inbound fence: :18048 (vsock-rpc) only from the control plane,
+    # new connections dropped. host-install.sh writes it once and nothing
+    # re-asserts it; a Development host had lost it on 2026-11-16 and served
+    # :18048 to the internet. Checked before anything changes, from staging, so a
+    # host that fails is left exactly as it was.
+    # Captured, not piped: this shell has no pipefail, so a pipe into sed would
+    # take sed's status and the gate could never fail.
+    if ! fw_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-host-input-firewall.sh 2>&1); then
+      echo \"    \$fw_out\"
+      echo \"    GATE FAIL: host inbound firewall (re-apply infra/scripts/setup-vsock-rpc.sh)\"; exit 33
+    fi
+    echo \"    \$fw_out\"
+    # Every NIC the host's netplan addresses is matched by MAC, not by its kernel
+    # name: a renamed NIC (provider migration, firmware, kernel naming) would come
+    # back unconfigured on the next boot. prod us-east 2026-11-19: the CP's
+    # private NIC came back as ens4 instead of ens8 and the region could place
+    # nothing for three hours. Read-only (renders into a scratch root), before
+    # anything changes.
+    if ! nic_out=\$(sudo bash /tmp/pt-staging/infra/scripts/verify-nic-pinned.sh 2>&1); then
+      echo \"    \$nic_out\"
+      echo \"    GATE FAIL: a NIC is matched by kernel name (pin it by MAC: see the message above)\"; exit 34
+    fi
+    echo \"    \$nic_out\"
     # Install the Bun the synced apps require BEFORE the synced source lands in
     # /opt/platinum. Every gate below can exit the roll; anything that restarts
     # the edge afterwards (reboot, restart-edge-proxy.sh, a crash) must find a
@@ -273,6 +344,22 @@ for H in "${HOSTS[@]}"; do
     # volV=1 capability. Optional: older bundles don't carry it.
     if [ -s /tmp/pt-staging/dist/pt-volfs ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/pt-volfs /usr/local/bin/pt-volfs
+    fi
+    # Shared-volume client: staged here beside PT_SHAREDFS_BIN under a name the
+    # agent never runs, and swapped in only after the agent restart is gated
+    # (below). It must run on this host before it is staged: a binary that
+    # cannot would fail every handover. Identical bytes are not staged.
+    sfs_bin=\$(sudo sed -n 's/^PT_SHAREDFS_BIN=//p' /etc/platinum/host.env 2>/dev/null | tail -1)
+    sfs_bin=\${sfs_bin:-/usr/local/bin/pt-sharedfs}
+    sfs_new=\$(dirname \"\$sfs_bin\")/.pt-sharedfs.new
+    sudo rm -f \"\$sfs_new\"
+    if [ -s /tmp/pt-staging/dist/pt-sharedfs ] && ! sudo cmp -s /tmp/pt-staging/dist/pt-sharedfs \"\$sfs_bin\"; then
+      sudo install -m 0755 /tmp/pt-staging/dist/pt-sharedfs \"\$sfs_new\"
+      if ! sfs_ver=\$(sudo \"\$sfs_new\" version 2>&1); then
+        sudo rm -f \"\$sfs_new\"
+        echo \"    GATE FAIL: the new pt-sharedfs does not run on this host: \$sfs_ver\"; exit 38
+      fi
+      echo \"    pt-sharedfs \$sfs_ver staged; swapped in after the agent gate\"
     fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the
@@ -353,9 +440,29 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent.service \
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.timer \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.service \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.timer \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
       /etc/systemd/system/
     sudo systemctl daemon-reload
+    # Boot links. Restarting a unit proves it runs, not that it starts at boot,
+    # so a host whose link went missing passes every roll and loses the unit on
+    # its next reboot (prod pt-host-ams-3 2026-11-20: the edge proxy ran for days
+    # while disabled; a reboot would have 502'd every preview on it). Re-assert
+    # the links of the units this roll installs (enable starts nothing), then
+    # gate on every unit the host needs after a reboot.
+    { sudo systemctl enable platinum-host-agent.service platinum-edge-proxy.service 2>&1 || true; } | sed 's/^/    /'
+    if ! boot_out=\$(sudo bash /opt/platinum/infra/scripts/verify-boot-units.sh 2>&1); then
+      echo \"    \$boot_out\"
+      echo \"    GATE FAIL: a unit this host needs would not start after a reboot (see the message above)\"; exit 35
+    fi
+    echo \"    \$boot_out\"
     # Migration rsync forced-command guard. SAME class of gap as the systemd
     # units above: host-install.sh writes root's authorized_keys once at
     # bring-up, so a hardened forced command shipped in git never reaches an
@@ -390,9 +497,26 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # The direct TLS listener's per-source connection cap (apps/edge/src/directListener.ts), in
+    # place before an operator turns the listener on for this host.
+    sudo bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
+    # The edge's control-plane TLS port (apps/edge/src/cpTls.ts, EDGE_CP_TLS_PORT in edge-proxy.env)
+    # to the control plane's addresses only, before the edge restarts and publishes it: a host
+    # without the control plane's chain fails its roll here instead of publishing a port the
+    # control plane cannot reach. No port set: removes any rule, changes nothing else.
+    sudo bash /opt/platinum/infra/scripts/ensure-edge-cp-tls-firewall.sh
+    # The fleet addresses' timer (ensure-direct-fleet-set.sh) is linked under the direct listener
+    # (WantedBy= it, BindsTo= it): it runs only where the listener runs, which fills the set itself
+    # before it starts (ExecStartPre). Enabling it here starts nothing.
+    sudo systemctl enable platinum-direct-fleet.timer 2>/dev/null \
+      || echo \"    WARN: platinum-direct-fleet.timer not linked under the direct listener\"
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # The CPU governor the host's host.env asks for (PT_CPU_GOVERNOR; unset = the kernel's, nothing changes),
+    # now and at each boot: a host installed before pin-cpu-performance.sh gets the boot unit here. Changes no
+    # running VM; never fails the roll.
+    { sudo sh /opt/platinum/infra/scripts/pin-cpu-performance.sh 2>&1 || echo 'cpu governor pin skipped on this host (see above)'; } | sed 's/^/    /'
     # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
     # reruns host-install.sh, so hosts installed before it get the range here.
     # Inert until the flag is set; a flag-on build refuses a host without it.
@@ -423,6 +547,46 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The direct listener (apps/edge/src/directListener.ts): the same edge code in its own process,
+    # the one tenants reach with no control plane in front, so it must run what this roll ships.
+    # Only on a host that runs it (enabled or active). PartOf= restarted it with the proxy if it
+    # was running; one that did not restart then (down, failed) is restarted now, and the roll gates
+    # on its close socket answering, as :80's gate above.
+    if sudo systemctl is-enabled --quiet platinum-edge-direct 2>/dev/null || sudo systemctl is-active --quiet platinum-edge-direct; then
+      proxy_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-proxy 2>/dev/null)
+      direct_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-direct 2>/dev/null)
+      if ! sudo systemctl is-active --quiet platinum-edge-direct || [ \"\${direct_t:-0}\" -lt \"\${proxy_t:-0}\" ]; then
+        sudo systemctl reset-failed platinum-edge-direct || true
+        sudo systemctl restart platinum-edge-direct
+      fi
+      direct_sock=\$(sudo sed -n 's/^EDGE_DIRECT_CONTROL_SOCKET=//p' /etc/platinum/edge-proxy.env 2>/dev/null | tail -1)
+      direct_sock=\${direct_sock:-/var/lib/platinum-edge/direct-control.sock}
+      direct_ok=0
+      for i in \$(seq 1 20); do
+        if sudo curl -fsS --max-time 2 --unix-socket \"\$direct_sock\" http://direct-control.pt.invalid/health >/dev/null 2>&1; then direct_ok=1; break; fi
+        sleep 1
+      done
+      if [ \"\$direct_ok\" != 1 ]; then
+        sudo systemctl status platinum-edge-direct --no-pager --full || true
+        echo \"    GATE FAIL: the direct listener is enabled but its close socket does not answer\"; exit 39
+      fi
+      echo \"    direct listener gate: restarted with this roll, close socket answering\"
+    fi
+    # Its watchdog (infra/scripts/edge-watchdog.sh, as the proxy's): idle on a host without it.
+    sudo systemctl enable --now platinum-edge-direct-watchdog.timer \
+      || echo \"    WARN: platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener on this host will not be restarted\"
+    # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
+    # that stops answering routed requests. Armed only after the gate above, so
+    # a roll never points it at an edge that did not come up.
+    sudo systemctl enable --now platinum-edge-watchdog.timer \
+      || echo \"    WARN: platinum-edge-watchdog.timer not enabled: a hung edge on this host will not be restarted\"
+    # The runner cache (apps/runner-cache), only on a host that runs it
+    # (install-runner-cache.sh enabled it): the source just synced, so refresh
+    # its lockfile-pinned deps and its unit and restart it. Never fails the
+    # roll: a runner job without the cache still runs.
+    if sudo systemctl is-enabled --quiet platinum-runner-cache.service 2>/dev/null; then
+      { sudo bash /opt/platinum/infra/scripts/install-runner-cache.sh --refresh 2>&1 || echo 'WARN: runner cache refresh failed (see above)'; } | sed 's/^/    /'
+    fi
 
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
@@ -572,12 +736,76 @@ for H in "${HOSTS[@]}"; do
     # killed (pt-host-ams-5 2026-11-04: an archived box's VMM, exiting since
     # 17:37, aborted the 20:03 roll). /proc/PID/stat is read without the mmap lock.
     exiting_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ \"\${3:-}\" = Z ] || [ \$(( \${9:-0} & 4 )) -ne 0 ]; }
-    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
+    # A VMM younger than 120 s is a boot in progress, not a session VM: a start whose guest has not
+    # answered yet, which can still fail and take its VMM with it. Counted as live, node-4's five
+    # boxes stuck in disk-only failed starts (each retried every 15 min, 64 s to give up) read as
+    # VMs the restart killed and aborted the 2026-11-08 17:35 prod roll (17 -> 12). A restart that
+    # kills session VMs (KillMode) kills the older ones too, so the gate keeps that catch.
+    young_pid() { set -- \$(cat /proc/\$1/stat 2>/dev/null); [ -n \"\${22:-}\" ] || return 1; up=\$(cut -d. -f1 /proc/uptime); [ \$(( up - \${22} / \$(getconf CLK_TCK 2>/dev/null || echo 100) )) -lt 120 ]; }
+    live_vms() { for p in \$(ch_pids); do exiting_pid \$p && continue; young_pid \$p && continue; sed -n 's#.*\\(sbx_[A-Za-z0-9]*\\).*#\\1#p' /proc/\$p/cgroup 2>/dev/null | head -1; done | sort -u; }
     # vm_lost PRE POST JOURNAL: of the session VMs in PRE that are gone from
     # POST, how many ended by a stop/delete/archive/transfer command for that
     # very sandbox in JOURNAL (excused) and how many did not (lost, lost_ids).
     vm_lost() { lost=0; excused=0; lost_ids=''; for s in \$1; do printf '%s\n' \"\$2\" | grep -qxF \"\$s\" && continue; why=''; for op in stop delete archive transfer; do if printf '%s\n' \"\$3\" | grep -qF \"op=sandbox.\$op sbx=\$s\"; then why=\$op; break; fi; done; if [ -n \"\$why\" ]; then excused=\$((excused + 1)); else lost=\$((lost + 1)); lost_ids=\"\$lost_ids \$s\"; fi; done; }
+    # ── writeback guard (2026-11-18, node-4) ──────────────────────────────
+    # On kernel 6.8.0-88 a restart's cgroup teardown hands the agent cgroup's
+    # inodes to the parent writeback domain (inode_switch_wbs_work_fn). On
+    # node-4 that work spun in _raw_spin_lock from 3 min after its 18:12 roll
+    # until 18:30: 119 soft lockups, sshd dead at the banner, ~21 sandboxes
+    # unreachable. Before the restart: flush dirty pages and wait (bounded)
+    # for the dirty+writeback backlog to drain, then reclaim the agent
+    # cgroup's page cache, so fewer inodes switch domains at teardown. A
+    # backlog that will not drain refuses the restart: nothing was touched.
+    # The dying-memcg count is logged, not gated: no measured threshold yet
+    # (the first guarded rolls record it per host).
+    wbg_max_kb=${PT_ROLL_MAX_DIRTY_KB:-1048576}
+    wbg_dying=\$(awk '/^nr_dying_descendants/ {print \$2}' /sys/fs/cgroup/cgroup.stat 2>/dev/null)
+    # sync itself can hang on a host already in this state: bounded, and a
+    # sync that does not finish refuses the restart.
+    wbg_sync() { sudo timeout 120 sync || { echo \"    GATE FAIL: sync did not finish in 120 s: the writeback backlog is stuck\"; exit 27; }; }
+    wbg_sync
+    for wbg_i in \$(seq 1 30); do
+      wbg_kb=\$(awk '/^(Dirty|Writeback):/ {s+=\$2} END {print s+0}' /proc/meminfo)
+      [ \"\$wbg_kb\" -le \"\$wbg_max_kb\" ] && break
+      if [ \"\$wbg_i\" -eq 30 ]; then
+        echo \"    GATE FAIL: dirty+writeback still \${wbg_kb} kB after 5 min (limit \${wbg_max_kb} kB): a restart now risks the 6.8.0-88 writeback soft lockup\"; exit 27
+      fi
+      echo \"    writeback guard: waiting, dirty+writeback \${wbg_kb} kB > \${wbg_max_kb} kB\"
+      wbg_sync; sleep 10
+    done
+    # Reclaim only a cgroup the restart actually tears down. With pt-vms.slice
+    # unloaded, the old agent's cloud-hypervisor children stay in its cgroup:
+    # that cgroup never goes dying, and reclaiming it would only evict live
+    # guests' pages.
+    # Bounded and best-effort: reclaim only shrinks the inode-switch work, it
+    # is not a gate. Unbounded, a write that cannot free its 1G keeps retrying:
+    # Dev roll 44846798137 (2026-11-21) sat silent on 62.210.94.136 from 01:08
+    # to 02:14 in this write, while the other two hosts took ~3 min each. The
+    # kernel's reclaim loop stops on a pending signal, so timeout ends it. The
+    # elapsed time is logged either way, so the rolls show what is normal.
+    wbg_reclaim=skipped
+    if [ -n \"\$agent_cg\" ] && [ -e \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" ]; then
+      wbg_vm_in_cg=0
+      for p in \$(ch_pids); do grep -qx \"\$p\" \"/sys/fs/cgroup\$agent_cg/cgroup.procs\" 2>/dev/null && { wbg_vm_in_cg=1; break; }; done
+      if [ \"\$wbg_vm_in_cg\" = 0 ]; then
+        wbg_t0=\$(date +%s)
+        wbg_rc=0
+        echo 1G | sudo timeout -k 5 30 tee \"/sys/fs/cgroup\$agent_cg/memory.reclaim\" >/dev/null 2>&1 || wbg_rc=\$?
+        wbg_s=\$(( \$(date +%s) - wbg_t0 ))
+        case \"\$wbg_rc\" in
+          0) wbg_reclaim=\"done in \${wbg_s} s\" ;;
+          124|137) wbg_reclaim=\"timed out after \${wbg_s} s (best effort, rolling on)\" ;;
+          *) wbg_reclaim=\"partial in \${wbg_s} s (could not free 1G; best effort)\" ;;
+        esac
+      else
+        wbg_reclaim='skipped (VMs in the agent cgroup)'
+      fi
+    fi
+    echo \"    writeback guard: dirty+writeback \${wbg_kb} kB, dying memcgs \${wbg_dying:-?}, agent cgroup reclaim \${wbg_reclaim}\"
     restart_epoch=\$(date +%s)
+    # The post-roll soak reads the kernel log from here, so a lockup during the
+    # gate's own recovery wait is seen too.
+    echo \"\$restart_epoch\" | sudo tee /run/pt-roll-restart-epoch >/dev/null 2>&1 || true
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
     sudo systemctl restart platinum-host-agent
@@ -740,12 +968,14 @@ for H in "${HOSTS[@]}"; do
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
       carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
-      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
+      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop( comment \"[^\"]*\")?$' || true)
       # Every anti-spoof rule must be enforcing: IPv4, ARP and MAC, plus the
-      # IPv6 source and neighbour-advert rules the agent always installs now.
+      # IPv6 source and neighbour-advert rules the agent always installs now,
+      # and the EtherType allowlist (VLAN-tagged frames) that runs first. That
+      # one carries a comment after its verdict, hence the optional tail.
       carrier_missing=''
-      for carrier_counter in c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
-        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop$' | grep -qw \"\$carrier_counter\" \
+      for carrier_counter in c_spoof_etype c_spoof_ip c_spoof_arp c_spoof_mac c_spoof_ip6 c_spoof_nd; do
+        printf '%s\n' \"\$carrier_chain\" | grep -E ' drop( comment \"[^\"]*\")?$' | grep -qw \"\$carrier_counter\" \
           || carrier_missing=\"\$carrier_missing \$carrier_counter\"
       done
       if [ -z \"\$carrier_rec_line\" ]; then
@@ -775,23 +1005,23 @@ for H in "${HOSTS[@]}"; do
       fi
       # Wait through one regular heartbeat after the synchronous startup beat.
       # The nft read-back above proves kernel state. This line proves the host
-      # process combined that state with its hardening result, sent secretsV=2,
+      # process combined that state with its hardening result, sent the tree's secretsV,
       # and received a successful response from the authoritative CP writer.
       sleep 6
       carrier_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep '\[secrets\] capability heartbeat accepted: secretsV=' | tail -1)
-      if ! printf '%s\n' \"\$carrier_cap_line\" | grep -q 'secretsV=2\$'; then
+      if ! printf '%s\n' \"\$carrier_cap_line\" | grep -q 'secretsV=$SECRETS_WIRE_V\$'; then
         printf '%s\n' \"\$carrier_cap_line\"
         echo \"    capability diagnostics: recent secret and l2iso transitions\"
         journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
           | grep -E '\[secrets\]|l2iso:' | tail -30 || true
-        echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=2\"; exit 21
+        echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=$SECRETS_WIRE_V\"; exit 21
       fi
-      echo \"    secret capability gate: control plane accepted secretsV=2\"
+      echo \"    secret capability gate: control plane accepted secretsV=$SECRETS_WIRE_V\"
 
       # A startup-only success is insufficient. ensureAntispoof performs its
       # authoritative TAP/set reconciliation every 60 seconds. A host can
-      # advertise secretsV=2 during boot, lose an uncovered TAP on the first
+      # advertise its secretsV during boot, lose an uncovered TAP on the first
       # reconciliation, and reject every protected binding seconds after this
       # rollout reports success. Wait through one complete cycle and fail on
       # any accepted downgrade. The override exists for the shell test harness;
@@ -810,12 +1040,65 @@ for H in "${HOSTS[@]}"; do
         printf '%s\n' \"\$carrier_stability_journal\" | grep -E '\[secrets\]|l2iso:' | tail -40 || true
         echo \"    GATE FAIL: protected-secret capability dropped during the first anti-spoof reconciliation\"; exit 22
       fi
-      echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
+      echo \"    secret capability stability gate: secretsV=$SECRETS_WIRE_V survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed \$carrier_rule_count drop rules; \$carrier_post_ch CH proc(s) intact\"
+    fi
+    # Swap the staged shared-volume client in, by rename: the agent compares
+    # the bytes at PT_SHAREDFS_BIN with what each running client runs, and on
+    # a change hands each volume over to a client of the new binary in the
+    # volume's other slot while its sandboxes keep using it
+    # (sharedfs_handover.go). It does this after the restarts above, so the
+    # agent handing over is the new one. Running clients keep their old inode;
+    # nothing here stops one. A handover that fails leaves the old client
+    # serving and is retried by the agent, so it never fails the roll.
+    if sudo test -s \"\$sfs_new\"; then
+      sfs_epoch=\$(date +%s)
+      sfs_clients=\$(pgrep -xc pt-sharedfs 2>/dev/null || true)
+      sudo mv -f \"\$sfs_new\" \"\$sfs_bin\"
+      echo \"    pt-sharedfs: \$sfs_bin replaced; \${sfs_clients:-0} running client(s) hand over to it\"
+      if [ \"\${sfs_clients:-0}\" -gt 0 ]; then
+        for i in \$(seq 1 \${PT_SHAREDFS_HANDOVER_WAIT_SECONDS:-60}); do
+          sfs_log=\$(journalctl -u platinum-host-agent --since \"@\$sfs_epoch\" --no-pager 2>/dev/null | grep 'sharedfs: handover of ' || true)
+          sfs_done=\$(printf '%s\n' \"\$sfs_log\" | grep -c ' serves; moved ' || true)
+          [ \"\$sfs_done\" -ge \"\$sfs_clients\" ] && break
+          sleep 1
+        done
+        sfs_failed=\$(printf '%s\n' \"\$sfs_log\" | grep -v ' serves; moved \| waits: \| taking over ' | grep -c . || true)
+        echo \"    pt-sharedfs handover: \$sfs_done of \$sfs_clients volume(s) moved to the new client\"
+        if [ \"\$sfs_failed\" -gt 0 ]; then
+          printf '%s\n' \"\$sfs_log\" | grep -v ' serves; moved \| waits: \| taking over ' | tail -5 | sed 's/^/      /'
+          echo \"    WARN: \$sfs_failed handover(s) failed; those volumes keep their old client (retried by the agent)\"
+        fi
+      fi
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"
+  # ── post-roll soak (2026-11-18, node-4) ──────────────────────────────────
+  # node-4 gated healthy at 18:12 and locked up at 18:15 (kernel soft lockups
+  # in inode_switch_wbs_work_fn), after the roll had moved on. A lockup after
+  # the gate must stop the roll at that host, not spread to the fleet.
+  # PT_ROLL_SOAK_S (Production: 300 from deploy-hosts.yml; 0 = off) watches
+  # the kernel log for a soft lockup and the agent for staying active. An ssh
+  # that hangs counts as a lockup: sshd dies at the banner in this failure.
+  soak_s=${PT_ROLL_SOAK_S:-0}
+  if [ "$soak_s" -gt 0 ]; then
+    log "$H: post-roll soak ${soak_s}s (kernel soft lockup watch)"
+    timeout $((soak_s + 120)) ssh -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$H" "
+      end=\$((\$(date +%s) + $soak_s))
+      t0=\$(cat /run/pt-roll-restart-epoch 2>/dev/null || date +%s)
+      while [ \$(date +%s) -lt \$end ]; do
+        if sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -qE 'soft lockup|blocked for more than'; then
+          sudo journalctl -k --since \"@\$t0\" --no-pager -o cat 2>/dev/null | grep -E 'soft lockup|blocked for more than' | head -3
+          echo '    SOAK FAIL: kernel soft lockup / hung task after the roll'; exit 31
+        fi
+        sudo systemctl is-active --quiet platinum-host-agent || { echo '    SOAK FAIL: platinum-host-agent not active'; exit 32; }
+        sleep 15
+      done
+      echo '    soak: no soft lockup, agent active'
+    " || abort "$H: soft lockup, agent down or lost contact during the ${soak_s}s post-roll soak - roll stopped at this host"
+    ok "$H soak clean"
+  fi
   echo
 done
 

@@ -15,14 +15,16 @@
 // source books nothing, the target is booked exactly once, and an early source
 // booking is given back on every early return.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { K, resetConfig, setConfig } from '../config';
+import { K, patchOrgOverride, resetConfig, setConfig } from '../config';
 import { newCommitId, newMountId, newVolumeId } from '../vol/paths';
 import { sandboxesRoute } from './sandboxes';
+import * as pinReads from '../vol/startPins';
+import * as resident from '../startAdmission';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -126,12 +128,18 @@ beforeAll(async () => {
   pg = intPg(8);
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
+  // Cells are started here: since 2026-11-18 that answers to the org's Workers
+  // switch, as create does.
+  await patchOrgOverride(ORG, { set: { cell: true } }, BY);
 });
 
 afterAll(async () => {
   if (!pg) return;
   await resetConfig(K.START_RELOCATE_ON_CAPACITY, BY).catch(() => {});
   await resetConfig(K.ORG_MAX_TOTAL_CPU, BY).catch(() => {});
+  // Starting a mounted box can open a volume billing interval asynchronously.
+  // Remove this suite's intervals before their volumes/org, not ambient data.
+  if (ORG) await pg`DELETE FROM volume_billing_intervals WHERE org_id = ${ORG}`;
   for (const v of volIds) {
     await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
     await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
@@ -148,6 +156,7 @@ afterAll(async () => {
     await pg`DELETE FROM hosts WHERE id = ${id}`;
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  if (ORG) await patchOrgOverride(ORG, { unset: ['cell'] }, BY).catch(() => {});
   if (ORG) await cleanupOrg(pg, ORG);
   await pg.end();
 });
@@ -259,6 +268,22 @@ describe('/start when the source host is full', () => {
     } finally { await finish(); }
   });
 
+  dbTest('a relocation never reuses reads prepared for the source, however quick it is', async () => {
+    // A real fetch outlasts the freshness window, which would hide this. With the
+    // clock held inside it, only rowMoved keeps the start off the host it left.
+    const fam = family();
+    const src = await host(fam, { full: true });
+    const tgt = await host(fam);
+    const id = await stopped(src);
+    const finish = fakeFetch(tgt);
+    const clock = spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      expect((await start(id)).status).toBe(200);
+      expect(await ops(tgt)).toContain('sandbox.start');
+      expect(await ops(src)).not.toContain('sandbox.start');
+    } finally { clock.mockRestore(); await finish(); }
+  });
+
   dbTest('a source WITH room keeps the resume local and books it exactly once', async () => {
     const fam = family();
     const src = await host(fam);
@@ -311,7 +336,7 @@ describe('/start when the source host is full', () => {
   });
 
   // A private mount pins the box only while its data may live on the source
-  // alone (vol/nodeShareMove.ts privateMountsPinningSource). Prod 2026-11-02:
+  // alone (vol/startPins.ts privateMountsPinningSource). Prod 2026-11-02:
   // 258 starts refused on full hosts in one day, 0 relocated, while every live
   // private mount of every stopped box (1,176 on 816 boxes) was parked clean.
   const volFp = (fam: string) => Bun.hash(fam).toString(16).padStart(16, '0').repeat(4).slice(0, 64);   // 64 hex
@@ -338,6 +363,113 @@ describe('/start when the source host is full', () => {
     ? pg!`UPDATE hosts SET last_heartbeat = now(), metadata = metadata - 'volUnflushed' WHERE id = ${hostId}`
     : pg!`UPDATE hosts SET last_heartbeat = now(), metadata = metadata || jsonb_build_object('volUnflushed', ${pg!.json(unflushed as any)}::jsonb) WHERE id = ${hostId}`;
   const mountRow = async (mid: string) => (await pg!`SELECT state, host_id FROM volume_mounts WHERE id = ${mid}`)[0] as any;
+
+  dbTest('mounted resident booking finishes while fresh pins are pending, and is consumed once', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp); await heartbeat(src, []);
+    const realPins = pinReads.startMountPins, realReserve = resident.reserveResidentStart;
+    let release!: () => void, booked!: () => void;
+    const gate = new Promise<void>(r => { release = r; }), booking = new Promise<void>(r => { booked = r; });
+    let calls = 0;
+    const pins = spyOn(pinReads, 'startMountPins').mockImplementation(async (...a) => { await gate; return realPins(...a); });
+    const reserve = spyOn(resident, 'reserveResidentStart').mockImplementation(async (...a) => { calls++; const got = await realReserve(...a); booked(); return got; });
+    const request = start(id);
+    try {
+      await Promise.race([booking, Bun.sleep(1500).then(() => { throw new Error('booking waited for pins'); })]);
+      expect(await alloc(src)).toMatchObject({ cpu: 2, ram: 1024, disk: 4 });
+      expect(await ops(src)).not.toContain('sandbox.start');
+      release(); expect((await request).status).toBe(200); expect(calls).toBe(1);
+      expect(await alloc(src)).toMatchObject({ cpu: 2, ram: 1024, disk: 4 });
+    } finally { release(); await request; pins.mockRestore(); reserve.mockRestore(); }
+  });
+
+  dbTest('a dirty private mount still starts locally and consumes the joined booking once', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp, { dirty: 4096 }); await heartbeat(src, []);
+    const realReserve = resident.reserveResidentStart; let calls = 0;
+    const reserve = spyOn(resident, 'reserveResidentStart').mockImplementation(async (...a) => { calls++; return realReserve(...a); });
+    try {
+      expect((await start(id)).status).toBe(200); expect(calls).toBe(1);
+      expect(await row(id)).toMatchObject({ host_id: src });
+      expect(await alloc(src)).toMatchObject({ cpu: 2, ram: 1024, disk: 4 });
+      expect(await ops(src)).toContain('sandbox.start');
+      expect(await ops(src)).not.toContain('sandbox.fetch_snap');
+    } finally { reserve.mockRestore(); }
+  });
+
+  dbTest('pin failure drains a delayed successful booking and gives every resource back', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp); await heartbeat(src, []);
+    const realReserve = resident.reserveResidentStart;
+    let done = false;
+    const pins = spyOn(pinReads, 'startMountPins').mockRejectedValue(new Error('pins unavailable'));
+    const reserve = spyOn(resident, 'reserveResidentStart').mockImplementation(async (...a) => { await Bun.sleep(40); const got = await realReserve(...a); done = true; return got; });
+    try {
+      expect((await start(id)).status).toBe(500); expect(done).toBe(true);
+      expect(await alloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+      expect(await ops(src)).not.toContain('sandbox.start');
+    } finally { pins.mockRestore(); reserve.mockRestore(); }
+  });
+
+  dbTest('a booking error drains the fresh pin read without enqueueing or allocating', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp); await heartbeat(src, []);
+    const realPins = pinReads.startMountPins;
+    let done = false;
+    const pins = spyOn(pinReads, 'startMountPins').mockImplementation(async (...a) => {
+      await Bun.sleep(40); const got = await realPins(...a); done = true; return got;
+    });
+    const reserve = spyOn(resident, 'reserveResidentStart').mockRejectedValue(new Error('booking unavailable'));
+    try {
+      expect((await start(id)).status).toBe(500); expect(done).toBe(true);
+      expect(await alloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+      expect(await ops(src)).not.toContain('sandbox.start');
+    } finally { pins.mockRestore(); reserve.mockRestore(); }
+  });
+
+  dbTest('losing the claim during the joined booking gives capacity back without enqueue', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp); await heartbeat(src, []);
+    const realReserve = resident.reserveResidentStart;
+    const reserve = spyOn(resident, 'reserveResidentStart').mockImplementation(async (...a) => {
+      const got = await realReserve(...a);
+      await pg!`UPDATE sandboxes SET state = 'stopped', lifecycle_claimed_at = NULL WHERE id = ${id}`;
+      return got;
+    });
+    try {
+      expect((await start(id)).status).toBe(404);
+      expect(await alloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+      expect(await ops(src)).not.toContain('sandbox.start');
+      expect(await row(id)).toMatchObject({ state: 'stopped' });
+    } finally { reserve.mockRestore(); }
+  });
+
+  dbTest('a refused booking refreshes zero pins before relocation and observes a new dirty report', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { full: true, volFp: fp }), tgt = await host(fam, { volFp: fp });
+    const id = await stopped(src), mid = await privateMount(src, id, fp); await heartbeat(src, []);
+    const realPins = pinReads.startMountPins, realReserve = resident.reserveResidentStart;
+    let first!: () => void; const firstRead = new Promise<void>(r => { first = r; }); let calls = 0;
+    const pins = spyOn(pinReads, 'startMountPins').mockImplementation(async (...a) => { calls++; const got = await realPins(...a); first(); return got; });
+    const reserve = spyOn(resident, 'reserveResidentStart').mockImplementation(async (...a) => {
+      await firstRead; await pg!`UPDATE volume_mounts SET dirty_bytes = 4096 WHERE id = ${mid}`;
+      return realReserve(...a);
+    });
+    try {
+      const before = { [src]: await alloc(src), [tgt]: await alloc(tgt) };
+      await expectPlainCapacity503(await start(id), id, src, [tgt], before); expect(calls).toBe(2);
+    } finally { pins.mockRestore(); reserve.mockRestore(); }
+  });
+
+  dbTest('mounted org-pool refusal returns the joined source booking without enqueue', async () => {
+    const fam = family(), fp = volFp(fam), src = await host(fam, { volFp: fp });
+    const id = await stopped(src); await privateMount(src, id, fp); await heartbeat(src, []);
+    await setConfig(K.ORG_MAX_TOTAL_CPU, 1, BY);
+    try {
+      expect((await start(id)).status).toBe(429);
+      expect(await alloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
+      expect(await row(id)).toMatchObject({ state: 'stopped' }); expect(await ops(src)).not.toContain('sandbox.start');
+    } finally { await resetConfig(K.ORG_MAX_TOTAL_CPU, BY); }
+  });
 
   dbTest('a private mount parked clean and reported saved relocates with its box; the mount follows to the target', async () => {
     const fam = family();

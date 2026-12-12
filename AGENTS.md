@@ -3,6 +3,14 @@
 These instructions apply to the entire repository. A more specific `AGENTS.md`
 may add rules for its subtree.
 
+## North star
+
+Storage is the product and compute is disposable. Platinum separates compute
+from a distributed, versioned (copy-on-write) storage layer whose source of
+truth is object storage. Compute is elastic both ways and always safe. Read
+[`docs/internal/north-star.md`](docs/internal/north-star.md) before designing
+anything in storage, volumes, scheduling, hosts, PTXP or the agent sandbox.
+
 ## Read before changing environments or releases
 
 - Read [`docs/development-release-runbook.md`](docs/development-release-runbook.md).
@@ -27,8 +35,16 @@ feature branch -> pull request -> main -> staging -> prod
 - Promotions are fast-forward only. Do not force-push or rewrite release lines.
 - Roll back with a new revert on `main`, then promote that revert through both
   downstream lanes.
+- A commit reaches `prod` only with its release proof, on that exact commit:
+  the pre-prod gate's commit status `preprod-gate` is `success` (the dynamic
+  tests and latency on the load lane) and its staging `deploy-cp` run succeeded
+  (the blocking test suite). `promote-prod.yml` refuses anything else. Do not
+  try to get around a refusal; gate the commit.
 - A green promotion means its exact downstream deployment passed. Do not claim
   an environment is live from branch state alone.
+- The bench's load lane gates prod, not main: a PR merges on CI and its rules,
+  and the pre-prod gate runs the light suite and every feature's dynamic tests
+  on the lane against staging's head, all merged changes together.
 
 | Lane | Branch | GitHub Environment | API | Web | dotenvx profile |
 | --- | --- | --- | --- | --- | --- |
@@ -73,11 +89,18 @@ The GitHub Environment owns its lane-specific:
 Do not hardcode control-plane hosts or private keys in workflows. Inspect the
 GitHub Environment when infrastructure changes.
 
-The web deployment is branch-bound in Vercel:
+`.github/workflows/deploy-web.yml` is the web deployment source of truth. It
+builds `apps/web` on a CI runner and uploads it to Vercel with
+`vercel deploy --prebuilt`; Vercel only hosts it. `main` deploys on push, and
+the promotions dispatch `staging` and `prod` after their API deploy:
 
-- `main` -> `dev.platinum.dev`
+- `main` -> `dev.platinum.dev`, `preview.platinum.dev`
 - `staging` -> `staging.platinum.dev`
-- `prod` -> `platinum.dev`
+- `prod` -> `platinum.dev`, `www.platinum.dev`
+
+Each GitHub Environment holds a `VERCEL_TOKEN` secret. Keep the Vercel git
+builds on until CI has deployed all three lanes (see the runbook's Web, DNS, and
+TLS section).
 
 Cloudflare owns API and sandbox DNS. The current staging wildcard is
 `*.sbx-staging.platinum.dev`. Keep sandbox wildcards DNS-only because Caddy on
@@ -91,7 +114,8 @@ For a release or infrastructure change, report these states separately:
 2. branch promotion state;
 3. deployment workflow result for the exact SHA;
 4. live public API health, manifest, auth-gate, and authenticated smoke;
-5. web deployment readiness when the web app changed;
+5. web deployment readiness when the web app changed:
+   `bash infra/scripts/web-deploy-status.sh <main|staging|prod>` exits 0;
 6. DNS and TLS proof when routing changed.
 
 Preserve unrelated local edits. Use a clean worktree from current `origin/main`
@@ -130,5 +154,35 @@ refuses it without valid evidence.
 - No placeholders, no hedges ("should work", "probably"), and no "faster" or
   "improved" without the number. `check.py` rejects them.
 - Report the evidence file in the PR body. A claim not in the file is not made.
-- Read the PR report comment (`.github/workflows/pr-report.yml`, `evidence/pr_report.py`) before calling a
+- Read the PR report comment (posted by `tests.yml`'s `gate` job, `evidence/pr_report.py`) before calling a
   PR done: every CI job, the tests each really ran, the evidence and the gate, in one table.
+
+
+## Agentic PR ownership
+
+Canonical skills live in `.agents/skills/<name>/SKILL.md`; `.claude/skills/<name>`
+and `.opencode/skills/<name>` link there. `CLAUDE.md` links to this contract.
+Load create-pr for delivery, worktree for setup, testing for CI parity, agent-browser
+for media, learnings for incident recall; contributing links the loop. Preserve the
+existing platinum-flow-testing skill in `.opencode/skills/` for product journeys.
+
+Agents own an approved task to MERGED with its merge SHA, or CLOSED with a one-line
+reason comment (superseded, obsolete, wrong approach, fails the charter). No drafts,
+parked PRs or required human review. Respect a person's explicit hold. Decide by
+Secure > Reliable > Users happy > Scalable > Profitable; on a tie choose the smaller,
+easier-to-undo change. Critical work (Production infrastructure, secrets, access,
+money, public wording, irreversible actions) gets no PR: ask first.
+
+Use a feature worktree from origin/main, CI-pinned tools, real test output and an
+independent fresh-context review before opening ready into main. Follow the PR template:
+Review in 60 seconds first, video and step screenshots for user-visible changes
+(including CLI, SDK and API behavior), or `No demo video: code-only change` with commands
+and real output. Synthetic media only, frame-checked, uploaded as GitHub attachments.
+Behavior ships off by default behind a flag/per-org grant; name its exact Kortix-org
+enable call. Existing feature evidence requirements above still apply.
+
+Admit with ready-for-test, enable squash auto-merge (`gh pr merge <pr> --auto --squash`),
+watch until merged and fix every failing job. Never bypass gate, force-push, edit the
+bench queue or add bench-priority. Managed agents use `$PDEV pr` and the approved
+agent-kortix identity helper. No deployment/promotion workflow dispatches or Staging/
+Production writes by development agents. Merged is Dev integration, not release proof.

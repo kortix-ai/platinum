@@ -1,0 +1,112 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "live-volume-conversion",
+  "pr": 3079,
+  "commit": "e60c39a1e9bef79223fa45c43fc5dff0c97d1eec",
+  "claim": "A format 1 volume written by a running sandbox now converts to format 2 live: on the rig the guest's write latency peaked at 14 ms around the move (23 ms baseline), 0 sandboxes restarted.",
+  "metrics": [
+    {
+      "name": "rig: guest 64 KiB write+fsync latency, max, 10 s either side of the live move",
+      "unit": "ms",
+      "after": 14,
+      "n": 99,
+      "where": "dev",
+      "source": "rig CP :3192 + jang on e12 build 19e60ef02 host code; guest loop /root/writer.sh (64 KiB file + fsync every 0.2 s) logging per-write ms to /tmp/lat.log; awk over the window around volume.format finished_at for vol_01M6X1V4H6WZYPVYXQ5E33NRM5. Whole 3 min run: max 23 ms, p50 1 ms, p99 8 ms, n 892. Second volume: max 17 ms, n 98."
+    },
+    {
+      "name": "rig: host time of volume.format (picked to finished, includes the wait for the commit in flight)",
+      "unit": "ms",
+      "after": 167,
+      "n": 1,
+      "where": "dev",
+      "source": "SELECT finished_at - picked_at FROM host_commands WHERE op = 'volume.format' AND payload->>'volumeId' = 'vol_01M6X1V4H6WZYPVYXQ5E33NRM5' (rig DB pt_gv_volrepro); second volume 200 ms."
+    },
+    {
+      "name": "prod: format 1 volumes with a running writer that the converter could flip",
+      "unit": "volumes",
+      "before": 0,
+      "after": 8,
+      "n": 11,
+      "where": "prod",
+      "source": "Read-only prod SQL 2026-11-08 07:25 UTC: format 1 vold volumes with a mounted read/write row (11: 10 data, 1 root disk); 8 data volumes have that row as their only open row (eligible here once hosts report volConvertV 2); 2 drives also have parked rows (need the parked-row rule of #3078); the root disk is never moved live. Before: flipVolumeFormat refused any open mount row."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.live_convert_finish_beside_writer",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig3197 --check volume.deep.live_convert_finish_beside_writer",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the change the admin route has no finish option (zod strips it) and a format 2 volume answers state=converted, so the check's 'state == done' assertion fails."
+    },
+    {
+      "id": "apps/api/src/vol/convert.int.test.ts::a live writer: converted while it writes, flipped behind its moving head, and sent volume.format in the flip",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_e12_test bun test src/vol/convert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/vol/convert.ts from origin/main the test fails at startConversion: received refusal code volume_mounted (expected state queued)."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/chunked_test.go::TestSetFormatBesideReadsAndCommits",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -run TestSetFormat ./internal/vold/ (linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With mount.go's read path back on m.st.Policy.Format, go test -race reports WARNING: DATA RACE at mount.go readAt and fails."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/chunked_test.go::TestSetFormatBetweenCommits",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -run TestSetFormat ./internal/vold/ (linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/convert_test.go::TestConvertSkipStoredWritesNoRecipeOver",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=/usr/local/bin/pt-volfs go test -run TestConvert ./internal/volgw/ (linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/convert.int.test.ts::live writer + parked rows + a lost row of a running sandbox: the lost row blocks; once it is gone the flip moves only the live writer",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/pt_e12_test bun test src/vol/convert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "29aeb8d93647328c29d481f62a3fb97126cab576",
+      "result": "pass",
+      "detail": "Rig, jang on this host build: 2 drive volumes in running sandboxes writing every 0.2 s converted live; guest write max 14/17 ms around the move; checksums of 3,997/3,792 files identical from a fresh read-only mount; kill -9 of host-agent+vold mid-conversion left the volume format 1, rerun resumed (225/380 skipped) and finished.",
+      "source": "/Users/allenabraham999/platinum/.worktrees/ops/results/E12.md"
+    },
+    {
+      "kind": "giga",
+      "commit": "e60c39a1e9bef79223fa45c43fc5dff0c97d1eec",
+      "result": "pass",
+      "detail": "volume.deep.live_convert_finish_beside_writer against a CP on this commit (rig DB, hosts on main): finish done and verified while the guest wrote, worst guest write 1 ms, files byte-exact from a fresh read-only mount.",
+      "source": "giga run 20261108T081904-2afcfe (target rig3197)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Format 2 save cost on prod's write-heavy convex volumes (8,203 commits and 90 GB a day on one)",
+      "why": "Only measurable in prod after a switch; the run order converts quiet volumes first and checks commit p50/p99 and catalog growth before the heavy ones."
+    },
+    {
+      "what": "Rig run of the later commits (published-view policy reads, skipStored finish)",
+      "why": "Covered by the race test and the converter test on linux; the rig window had ended."
+    },
+    {
+      "what": "dynamic giga check",
+      "why": "Needs a format 1 volume, which no API can create (every new volume is format 2); the rig proof sets vol_format by SQL."
+    }
+  ],
+  "rollback": "Revert the PR. Volumes already flipped stay format 2 (a flip is one way and correct: whole blocks read on a format 2 row); a mount moved live keeps format 2 until it reopens, which reads vol_format again."
+}

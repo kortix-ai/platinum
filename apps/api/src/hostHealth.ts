@@ -12,10 +12,13 @@
 import { dbControl as db } from './db/client';
 import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
-import { probeHostProxy, lastHostProbeError } from './invmAgent';
+import { probeHostProxy, lastHostProbeError, usingPublicPath } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
 import { isKnownDatacenter } from './regions';
 import { regionScope } from './regionSql';
+import { edgeAuthority } from './edgePort';
+import { resolveRouteHintSecret } from '../../edge/src/routeHint';
+import { edgeProbeHeaders, edgeRouteSourceOf } from '../../edge/src/edgeProbe';
 
 // Warn ONCE per unmapped datacenter: a host whose region isn't in the public
 // region registry (src/regions.ts) is invisible to public-region placement.
@@ -151,6 +154,7 @@ export function __resetProxyDebounce(): void {
  * Safe to stop, because probing is NOT how a host comes back. Recovery is
  * heartbeat-driven: POST /internal/hosts/:id/heartbeat writes
  *   state = CASE WHEN state = 'lost' THEN 'ready' ELSE state END
+ *   (or the operator state the demotion displaced: hostState.ts stateOnHeartbeat)
  * (api/hosts.ts), so a machine that returns from the dead re-registers itself
  * and lands back in this query on the very next cycle. An hour is far longer
  * than any real blip — the demotion threshold is five minutes — so this only
@@ -208,8 +212,9 @@ function reprobeSoon(h: { id: string; public_ip: string; internal_ip: string | n
         await Bun.sleep(REPROBE_EVERY_MS);
         // Every re-probe follows a failed sample, so a failure here is a consecutive one.
         const ok = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
-        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = ${ok}, proxy_checked_at = now()
-          WHERE id = ${h.id} AND COALESCE(proxy_reachable, true) <> ${ok}`);
+        const via = ok && usingPublicPath(h.public_ip) ? 'public' : null;
+        await db.execute(sql`UPDATE ${hosts} SET proxy_reachable = ${ok}, proxy_checked_at = now(), proxy_via = ${via}
+          WHERE id = ${h.id} AND (COALESCE(proxy_reachable, true) <> ${ok} OR proxy_via IS DISTINCT FROM ${via}::text)`);
         if (ok) return;
       }
     } catch (e: any) {
@@ -296,6 +301,38 @@ async function reconcileEdgeHealth(
   });
 }
 
+// Record where a host's edge takes its routes from, and speak on a transition.
+// Durable in hosts.metadata.edgeRouteSource, so a CP restart does not re-announce.
+// alert-cron pages on it (edge_routes_from_database).
+async function reconcileEdgeRouteSource(
+  h: { id: string; state: string },
+  source: 'hint' | 'db' | 'db-unavailable',
+): Promise<void> {
+  const [row] = (await db.execute(sql`
+    SELECT COALESCE(metadata->>'edgeRouteSource', '') AS prev FROM ${hosts} WHERE id = ${h.id}
+  `).catch(() => [])) as Array<{ prev: string }>;
+  const prev = row?.prev ?? '';
+  if (prev === source) return;
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('edgeRouteSource', ${source}::text)
+     WHERE id = ${h.id}
+  `).catch((e: any) => console.warn(`[host-health] edge route source ${h.id}: ${e?.message ?? e}`));
+  const fromHint = source === 'hint';
+  if (fromHint && prev === '') return;   // first sighting of a healthy edge: nothing to say
+  recordHostEvent({
+    hostId: h.id,
+    kind: fromHint ? 'edge_hints_accepted' : 'edge_hints_refused',
+    severity: fromHint ? 'info' : h.state === 'quarantined' ? 'info' : source === 'db-unavailable' ? 'error' : 'warn',
+    message: fromHint
+      ? 'host edge accepts this control plane\'s route hints again: previews no longer wait on its database'
+      : source === 'db-unavailable'
+        ? 'host edge refused this control plane\'s route hint AND its database lookup gave no answer: every preview on this host is failing (503 route-lookup-unavailable)'
+        : 'host edge refused this control plane\'s route hint and asked its own database: every preview on this host waits on that database (kortix-ai/platinum#3249); EDGE_HINT_SECRET / EDGE_HMAC_SECRET differ between this CP and the host',
+    context: { source, prev: prev || null },
+  });
+}
+
 // Does the host's EDGE proxy answer on :80?
 //
 // The :18048 probe above covers exec/files. NOTHING covered the edge, which is
@@ -323,17 +360,30 @@ export function edgeAnswerIsAlive(status: number, verdict: string | null): boole
   return status > 0 && verdict !== 'peer-not-trusted';
 }
 
+// THE PROBE ASKS FOR A SANDBOX, THE WAY A PREVIEW DOES (kortix-ai/platinum#3249):
+// apps/edge/src/edgeProbe.ts has the request, the reasons and the verdicts.
+// A hung edge times out, and that is what cordons and pages now. The key is
+// the one this CP signs real hints with (sandboxProxy.ts).
+const EDGE_PROBE_HINT_SECRET = process.env.PT_EDGE_ROUTE_HINTS === 'off' ? '' : resolveRouteHintSecret(process.env);
+
+// The verdict each address last gave, read by probeAllHosts for the route-source
+// transition (a host whose edge stopped accepting this CP's hints).
+const lastEdgeVerdict = new Map<string, string | null>();
+
 async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolean> {
   try {
-    const res = await fetch(`http://${address}/`, {
+    // On PT_EDGE_PORT, the port the previews are dialled on (edgePort.ts).
+    const res = await fetch(`http://${edgeAuthority(address)}/`, {
       method: 'GET',
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
-      headers: { 'user-agent': 'platinum-cp-edge-probe' },
+      headers: await edgeProbeHeaders(EDGE_PROBE_HINT_SECRET),
     });
+    await res.arrayBuffer().catch(() => {});
     // The literal, not sandboxProxy's EDGE_VERDICT_HEADER: that module is the
     // whole request path and this one runs in the reconciler.
     const verdict = res.headers.get('x-pt-edge-verdict');
+    lastEdgeVerdict.set(address, verdict);
     const alive = typeof res.status === 'number' && edgeAnswerIsAlive(res.status, verdict);
     if (!alive && verdict === 'peer-not-trusted') {
       console.warn(`[host-health] edge at ${address} refuses this control plane (peer-not-trusted): ` +
@@ -341,6 +391,7 @@ async function edgeAnswersAt(address: string, timeoutMs: number): Promise<boolea
     }
     return alive;
   } catch {
+    lastEdgeVerdict.set(address, null);
     return false;
   }
 }
@@ -433,6 +484,18 @@ async function probeAllHosts(): Promise<void> {
     }
   }));
   const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);
+  // Where each live edge took the probe's route from (edgeRouteSourceOf). Only
+  // meaningful when this CP signs hints: then `db` means the edge refused the
+  // hint, the drift that put Postgres on every prod preview until #3249.
+  if (EDGE_PROBE_HINT_SECRET) {
+    await Promise.all(rows.map(async (h) => {
+      if (!edgeOk.get(h.id)) return;
+      const via = edgeVia.get(h.id);
+      const addr = via === 'internal' ? h.internal_ip : h.public_ip;
+      const source = addr ? edgeRouteSourceOf(lastEdgeVerdict.get(addr) ?? null) : null;
+      if (source) await reconcileEdgeRouteSource(h, source);
+    }));
+  }
 
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
@@ -440,9 +503,12 @@ async function probeAllHosts(): Promise<void> {
     const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
     // A re-probe still running means the sample before this one failed.
     const write = proxyReachableWrite(reachable, h.prev, reprobing.has(h.id));
+    // Which address answered, for every CP process's RPC lookup (invmAgent
+    // cacheProxyRow): 'public' only while the private path is down.
+    const via = reachable && usingPublicPath(h.public_ip) ? 'public' : null;
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
-      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now() WHERE id = ${h.id}
+      UPDATE ${hosts} SET ${write === null ? sql`` : sql`proxy_reachable = ${write}, `}proxy_checked_at = now(), proxy_via = ${via} WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     if (!reachable) reprobeSoon(h);
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed

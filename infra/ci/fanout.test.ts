@@ -210,7 +210,7 @@ test('a deploying push spreads phase 1 over three guests and deploys from the fi
   // Phase 2 runs once, on the first guest, with the receipt; never on another guest.
   const p2 = r.starts.filter(s => s.cmd.includes('/work/ci/p2-'));
   expect(p2.map(s => s.sbx)).toEqual(['sbx_0']);
-  expect(r.files.get('sbx_0')!.get('/work/ci/vars.env')).toBe(`OTHER="kept"\nPT_TESTS_RECEIPT="${'f'.repeat(32)}"\n`);
+  expect(r.files.get('sbx_0')!.get('/work/ci/vars.env')).toBe(`OTHER="kept"\nPT_TESTS_RECEIPT="${'f'.repeat(32)}"\nPT_TESTS_RECEIPT_SHA="${'a'.repeat(40)}"\n`);
   expect(out.jobs.map(j => j.job).sort()).toEqual(['api-int', 'api-unit', 'deploy', 'gitleaks', 'go', 'go', 'tests']);
   expect(out.guests).toEqual([
     { sandboxId: 'sbx_0', units: ['tests.yml:api-int'] },

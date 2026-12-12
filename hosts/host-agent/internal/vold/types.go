@@ -10,6 +10,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Wire constants shared with the control plane, the gateway and the guest.
@@ -59,6 +61,28 @@ type CommitRef struct {
 	IndexSha  string `json:"indexSha"`
 	SizeBytes int64  `json:"sizeBytes"`
 	SubPath   string `json:"subPath,omitempty"`
+}
+
+// cpTakesReports is what the newest commit answer said of POST vol/reports
+// (AckPolicy.Reports). Until a commit is answered, and after an answer
+// without it (a control plane rolled back), every report goes on its own
+// route, as before vol_v 17.
+var cpTakesReports atomic.Bool
+
+// CPTakesReports reports whether the host's reports may go batched.
+func CPTakesReports() bool { return cpTakesReports.Load() }
+
+// SetCPLacksReports records that the control plane answered the batched
+// route as unknown (404): the reports go one route each until a commit
+// answer says it takes them. It reports whether this call cleared it.
+func SetCPLacksReports() bool { return cpTakesReports.CompareAndSwap(true, false) }
+
+// NoteAckPolicy records what a commit answer's ack policy says of the
+// control plane (nil: an answer that carried none, which says nothing).
+func NoteAckPolicy(p *AckPolicy) {
+	if p != nil {
+		cpTakesReports.Store(p.Reports)
+	}
 }
 
 // cpRefusesZstd is set once the control plane has refused a zstd commit body
@@ -211,6 +235,12 @@ func (p Policy) rpoTargetWith(def int64) int64 {
 	return max(def, 0)
 }
 
+// recordsFirstWrite reports whether a mount of this policy keeps its epochs'
+// first writes in state.json as they happen.
+func (p Policy) recordsFirstWrite() bool {
+	return p.rpoTarget() > 0 || p.RpoAlertS > 0 || p.BackpressureS > 0 || p.BackpressureBytes > 0 || p.ReportSave
+}
+
 // Flush durability levels (Policy.Durability).
 const (
 	DurabilityCommit = "commit"
@@ -264,7 +294,18 @@ const (
 // with a commit marker before each submit, and a fresh open replays the
 // generation VolMount.Replay names (flushchain.go, replay.go); the control
 // plane sends durability peer and Replay only to hosts at 15 (VOL_V_FSYNC).
-const VolCapability = 15
+// 16: a format 2 save is acknowledged ahead of its chunk write at every size
+// (chunkbehind.go, stagebehind.go: the unsaved bound follows L1's size, a
+// commit past it puts what fits behind the ack, idle blocks are staged ahead);
+// the control plane sends a fork's explicit-commit mount the format 2 policy,
+// where it sends whole blocks to a host below 16 (VOL_V_CHUNK_BEHIND).
+// 17: once a commit answer says the control plane takes them
+// (AckPolicy.Reports), the host's blocks-flushed, meta-flushed and chunk
+// stored reports go together in one POST vol/reports per send (every commit
+// and upload on the host, cmd/host-agent vol_reports.go), each item answered
+// as its own route answers it; the old routes stay for hosts below 17 and for
+// a control plane without the batched one.
+const VolCapability = 17
 
 // VolChunkV is the heartbeat's volChunkV, volume format 2's own capability
 // ladder (beside vol_v, so it never races other volume work for a step).
@@ -273,10 +314,9 @@ const VolCapability = 15
 // blocks (mounts, the gateway, prewarm). The control plane places format 2
 // volumes only on such hosts. 2: a format 2 mount (Policy.Format) commits its
 // changed blocks as recipes (Config.Chunks), deduplicated through the chunk
-// catalog. 3: format 3 (packed blocks, volimg/locator.go): a format 3 mount
-// reads its blocks through the segment locators, a pack range at a time, and
-// commits its changed blocks whole into packs, with a locator per changed
-// segment.
+// catalog. 3 is the highest step any host has reported: its meaning (a format
+// that is gone) is retired, and the number stays so the ladder never steps
+// back during a host roll.
 const VolChunkV = 3
 
 // VolRecipeSpansV is the heartbeat's volRecipeSpansV: 1 once the host reads
@@ -284,10 +324,6 @@ const VolChunkV = 3
 // Policy.DenseRecipes only while every host that can mount volumes advertises
 // it, so no host is handed a recipe it would reject.
 const VolRecipeSpansV = 1
-
-// VolCapabilityNoReplica is what a host whose daemon could not set node
-// replicas up advertises: everything VolCapability holds but them.
-const VolCapabilityNoReplica = 7
 
 // Inline metadata bounds (the control plane's META_INLINE_MAX_*): a commit
 // whose metadata is larger (or has more objects) uploads it in the commit's
@@ -510,6 +546,10 @@ type CommitReq struct {
 	// the cache node the first of them went to.
 	PendingBlocks []string `json:"pendingBlocks,omitempty"`
 	L2Node        string   `json:"l2Node,omitempty"`
+	// SaveAfter: what the mount holds unsaved once this commit lands
+	// (Mount.saveAfter); the control plane writes it on the mount row
+	// with the commit.
+	SaveAfter *SaveFigure `json:"saveAfter,omitempty"`
 	// PendingNodes[i] is the L2 node PendingBlocks[i] was written to.
 	PendingNodes []string `json:"pendingNodes,omitempty"`
 	// ForeignOnly (IndexResult.ForeignOnly): the control plane records the
@@ -574,6 +614,29 @@ type CommitResp struct {
 	// CommandsFinished: the ids of CommitReq.Command finished with this
 	// commit as their answer (CommitReq.Command's result).
 	CommandsFinished []string `json:"commandsFinished,omitempty"`
+	// AckPolicy: the operator's L2 and fast-ack flags as they are now. Absent
+	// from an older control plane.
+	AckPolicy *AckPolicy `json:"ackPolicy,omitempty"`
+}
+
+// AckPolicy is the part of a mount's Policy the operator's flags decide, sent
+// with each commit's answer: a mount's Policy is otherwise fixed when it opens,
+// and a sandbox can run for weeks after a flag changes.
+type AckPolicy struct {
+	L2      bool `json:"l2"`
+	FastAck bool `json:"fastAck"`
+	// Reports: the control plane takes POST vol/reports, the flushed,
+	// meta-flushed and stored reports of every commit on the host in one
+	// request (CPTakesReports). Absent from one that does not.
+	Reports bool `json:"reports,omitempty"`
+}
+
+// SupersededBy is the resubmission that carries a superseded job's changes:
+// its commit, and its merge job ("" when it landed on head at once).
+type SupersededBy struct {
+	JobID    string `json:"jobId"`
+	CommitID string `json:"commitId"`
+	ImageSha string `json:"imageSha"`
 }
 
 type HeadResp struct {
@@ -581,6 +644,16 @@ type HeadResp struct {
 	JobState  string        `json:"jobState,omitempty"`
 	JobResult *CommitResult `json:"jobResult,omitempty"`
 	JobError  string        `json:"jobError,omitempty"`
+	// JobGivenUp: a failed job the control plane gave up (an operator
+	// abandoned it, the fast-acked blocks it needed were lost, or its volume
+	// was deleted). It is never retried and never lands: the mount stops
+	// following it.
+	JobGivenUp bool `json:"jobGivenUp,omitempty"`
+	// JobSupersededBy: a failed job a resubmission of the mount replaced
+	// (the same changes committed again on its base). The mount follows
+	// that commit's job instead; it is here when the answer to the
+	// resubmission never reached the mount.
+	JobSupersededBy *SupersededBy `json:"jobSupersededBy,omitempty"`
 	// Unsettled (settled heads only): a merge of the mount's own commits was
 	// still waiting when the wait ran out, so head may not contain them.
 	Unsettled bool `json:"unsettled,omitempty"`
@@ -592,6 +665,12 @@ type HeadResp struct {
 	Behind       bool   `json:"behind,omitempty"`
 	Deriving     bool   `json:"deriving,omitempty"`
 	HeadCommitID string `json:"headCommitId,omitempty"`
+	// FromLanded (a read that asked for it, fromLanded=1, of a mount without
+	// a sub_path): whether the commit named by from is on Head, as a head
+	// commit at or before it or a side commit whose merge landed at or
+	// before it. Ordered by the control plane's head sequence, never by
+	// commit ids. nil: the control plane did not say (one that predates it).
+	FromLanded *bool `json:"fromLanded,omitempty"`
 }
 
 type MountReport struct {
@@ -600,11 +679,14 @@ type MountReport struct {
 	Code string `json:"code,omitempty"`
 	// GuestCaps are the guest agent's capabilities, sent with a refusal for
 	// lack of support so the CP can mark the template.
-	GuestCaps    []string `json:"guestCaps,omitempty"`
-	DirtyBytes   int64    `json:"dirtyBytes"`
-	LastCommitID string   `json:"lastCommitId,omitempty"`
-	LastCommitAt string   `json:"lastCommitAt,omitempty"`
-	Error        string   `json:"error,omitempty"`
+	GuestCaps  []string `json:"guestCaps,omitempty"`
+	DirtyBytes int64    `json:"dirtyBytes"`
+	// DroppedBlocks: with code mount_fenced, the 1 MiB blocks DirtyBytes
+	// (the unsaved bytes the fenced generation dropped) lie in.
+	DroppedBlocks int64  `json:"droppedBlocks,omitempty"`
+	LastCommitID  string `json:"lastCommitId,omitempty"`
+	LastCommitAt  string `json:"lastCommitAt,omitempty"`
+	Error         string `json:"error,omitempty"`
 	// What the device now serves, sent with "mounted". A memory resume
 	// reopens the generation its snapshot recorded, which is not the one the
 	// start command asked for, so the host is the authority here.
@@ -647,6 +729,20 @@ type CommitLookupCP interface {
 type BlocksCP interface {
 	// BlocksFlushed reports blocks of one commit ("" when not known).
 	BlocksFlushed(ctx context.Context, commitID string, shas []string) error
+}
+
+// FlushedReport is one commit's blocks in a batched blocks-flushed report
+// (CommitID "" for blocks whose commit is not known).
+type FlushedReport struct {
+	CommitID string
+	Shas     []string
+}
+
+// BlocksBatchCP reports the flushed blocks of several commits in one request
+// (vol_v 17, CPTakesReports). errs[i] is reports[i]'s answer, as BlocksFlushed
+// would have answered it; err (errs nil) when none was recorded.
+type BlocksBatchCP interface {
+	BlocksFlushedBatch(ctx context.Context, reports []FlushedReport) (errs []error, err error)
 }
 
 // ErrMetaNotFound: the control plane holds no such metadata object.
@@ -712,6 +808,13 @@ type L2 interface {
 	Get(ctx context.Context, sha string) ([]byte, error)
 	Put(ctx context.Context, sha string, encoded []byte) error
 	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
+// L2Ready is the optional side of an L2 that says whether it can take a write
+// now (regionalcache.Manager: a ring is selected). An L2 without it is taken
+// as always ready.
+type L2Ready interface {
+	Ready() bool
 }
 
 // ImageView is a read-only view of an image at a point in time.
@@ -962,9 +1065,6 @@ type ChunkedReq struct {
 	Files []FileExtents
 	// Known looks up a chunk an earlier try of this commit stored.
 	Known func(Sha) (ChunkRef, bool)
-	// Whole (format 3): each block is stored whole, one chunk, packed in
-	// block order; Files is not needed.
-	Whole bool
 	// DenseRecipes (Policy.DenseRecipes): the write may produce recipes above
 	// 4096 spans. False: it plans within that bound.
 	DenseRecipes bool
@@ -1005,8 +1105,10 @@ type ChunkedResult struct {
 	NewChunks, DedupChunks, WaitedChunks, CatalogErrors int
 	NewBytes, UploadedBytes                             int64
 	PlanMs, WaitMs                                      int64
-	// Placed (Whole): each block stored as one whole-block chunk, by block.
-	Placed map[int64]ChunkRef
+	// PlanMs split: blocked handing batches off, draining them at the end;
+	// catalog wall time per lane and the summed reports.
+	PlanBlockedMs, PlanDrainMs          int64
+	ClaimsMs, RegMs, PollsMs, ReportsMs int64
 	// Seeded (Seed): each checked recipe, encoded, by block.
 	Seeded map[int64][]byte
 	// Prepared: the blocks stored from ChunkedReq.Prepared.
@@ -1030,6 +1132,13 @@ type IndexBuilder interface {
 // scratch overlay (the image it reads is the scratch's own).
 type JournalReplayer interface {
 	Replay(ctx context.Context, into *Scratch, helper string) error
+}
+
+// JournalMarker is a JournalReplayer that replays from a mark (replaymark.go):
+// from nil replays the whole log. The outcome is nil from a helper too old
+// for marks (it replayed the whole log).
+type JournalMarker interface {
+	ReplayFrom(ctx context.Context, into *Scratch, helper string, from *volimg.JournalMark) (*volimg.ReplayOutcome, error)
 }
 
 // Errors with a code the control plane maps to an API error.

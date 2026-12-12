@@ -15,6 +15,8 @@
 // The status→code map is intentionally MESSAGE-INDEPENDENT: a code that changed
 // when someone reworded a message would defeat the entire point of having codes.
 
+import { noteReqErr } from './reqErrLog';
+
 // Stable HTTP-status → machine code. Matches the codes app.onError already
 // emits (bad_request/unauthorized/internal) so the whole surface is uniform.
 const STATUS_CODE: Record<number, string> = {
@@ -95,7 +97,7 @@ export const ErrorCodes = {
   INVALID_API_KEY: 'invalid_api_key',
 } as const;
 
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
+type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
 
 // err(c, status, code, message, extra?) — the explicit-code helper. Returns the
 // canonical envelope. Prefer this at call sites over a bare c.json({error}).
@@ -116,11 +118,13 @@ export async function ensureErrorCode(c: any, next: any) {
     if (!ct.includes('application/json')) return;
     const body = await c.res.clone().json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return;
-    if (body.code != null) return;                 // explicit code wins
-    if (typeof body.error !== 'string') return;     // only our {error} envelope
+    if (body.code != null) { noteReqErr(c, body); return; }   // explicit code wins
+    if (typeof body.error !== 'string') { noteReqErr(c, body); return; }   // only our {error} envelope
     const headers = new Headers(c.res.headers);
     headers.delete('content-length');               // body grows; let it recompute
-    c.res = new Response(JSON.stringify({ ...body, code: deriveErrorCode(status) }), { status, headers });
+    const coded = { ...body, code: deriveErrorCode(status) };
+    noteReqErr(c, coded);                           // the access log's [req-err] line (reqErrLog.ts)
+    c.res = new Response(JSON.stringify(coded), { status, headers });
   } catch {
     /* never let the safety net break a response */
   }

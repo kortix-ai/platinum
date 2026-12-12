@@ -1,0 +1,70 @@
+name: PR dynamic test controller
+
+# Drives the bench's load lane for releases: the pre-prod gate on staging's head (all merged changes
+# together) and the release train. Since 2026-12-06 (owner: "benchmaxx is only to prod merge, not dev")
+# the lane does not gate PRs: test_lanes.py pr_verdict no longer reads a PR's `Benchmaxxer / dynamic`
+# status, and PR_DYNAMIC_CONTROLLER is off, so PR heads are no longer handed to the lane worker. With it
+# on, the controller still hands PR heads to the worker and posts that status, as information only.
+#
+# It runs main's controller only (infra/ci/pr_dynamic_controller.py): it never checks out
+# or runs PR code, and it sends the bench nothing but a PR number and a 40-hex commit, over
+# a key the bench confines to `submit` and `status` (/opt/pr-dynamic-bridge/bridge.sh).
+# The bench worker fetches that head itself and reads its evidence as data.
+#
+# Each part runs only while its repo variable is 'on': PR_DYNAMIC_CONTROLLER (PR heads),
+# RELEASE_GATE_CONTROLLER (the pre-prod gate), RELEASE_TRAIN_CONTROLLER (the release train).
+#
+# The same job drives the release gate on staging's head (RELEASE_GATE_CONTROLLER) and the
+# release train (RELEASE_TRAIN_CONTROLLER): on the schedule it dispatches promote-prod.yml,
+# deploy-hosts.yml (Production) or promote-staging.yml, at most one per pass, so promotions
+# no longer need the owner's laptop. See docs/development-release-runbook.md.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+  schedule:
+    - cron: '*/5 * * * *' # GitHub's shortest; each run also sweeps every eligible PR
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize: one pass at a time posts statuses and submits heads.
+concurrency:
+  group: pr-dynamic-controller
+  cancel-in-progress: false
+
+jobs:
+  # Not named `gate`: tests.yml's `gate` is the main ruleset's required check.
+  controller:
+    # The release train moves on its tick only, never on a PR event.
+    if: >-
+      vars.PR_DYNAMIC_CONTROLLER == 'on' || vars.RELEASE_GATE_CONTROLLER == 'on' ||
+      (vars.RELEASE_TRAIN_CONTROLLER == 'on' && github.event_name != 'pull_request_target')
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # the PR report comment (evidence/pr_report.py)
+      issues: write        # the report comment is an issue comment
+      statuses: write # Benchmaxxer / dynamic on a PR head; preprod-gate on staging's head
+      actions: write  # rerun that head's gate job once the verdict is posted; the release train's dispatches
+    steps:
+      - name: Check out the trusted controller only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            infra/ci
+            evidence
+      - name: Submit heads and publish verdicts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_DYNAMIC_CONTROLLER: ${{ vars.PR_DYNAMIC_CONTROLLER }}
+          RELEASE_GATE_CONTROLLER: ${{ vars.RELEASE_GATE_CONTROLLER }}
+          RELEASE_TRAIN_CONTROLLER: ${{ vars.RELEASE_TRAIN_CONTROLLER }}
+          PR_DYNAMIC_SSH_KEY: ${{ secrets.PR_DYNAMIC_SSH_KEY }}
+          PR_BENCH_SSH_HOST: ${{ vars.PR_BENCH_SSH_HOST }}
+          PR_BENCH_KNOWN_HOSTS: ${{ vars.PR_BENCH_KNOWN_HOSTS }}
+        run: python3 infra/ci/pr_dynamic_controller.py
