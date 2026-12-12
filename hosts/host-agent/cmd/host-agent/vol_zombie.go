@@ -265,6 +265,7 @@ func volZombieStillStuck(pid int, start uint64) bool {
 
 // volZombieState is the stuck watch's memory of one zombie.
 type volZombieState struct {
+	start   uint64 // PID reuse must start a fresh observation window.
 	pid     int
 	since   time.Time
 	alerted bool
@@ -290,7 +291,7 @@ func volZombieLook() bool {
 	// The lock's start time, when it records one, must be this process's;
 	// one without it (an older daemon's lock) is not acted on.
 	if start == 0 || volStartOf(pid) != start {
-		if volZombieSeen == nil || volZombieSeen.pid != pid {
+		if volZombieSeen == nil || volZombieSeen.pid != pid || volZombieSeen.start != 0 {
 			volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]time.Time{}}
 		}
 		if !volZombieSeen.alerted && volZombieNow().Sub(volZombieSeen.since) >= volZombieStuckAfter {
@@ -299,8 +300,8 @@ func volZombieLook() bool {
 		}
 		return false
 	}
-	if volZombieSeen == nil || volZombieSeen.pid != pid {
-		volZombieSeen = &volZombieState{pid: pid, since: volZombieNow(), stopped: map[int]time.Time{}}
+	if volZombieSeen == nil || volZombieSeen.pid != pid || volZombieSeen.start != start {
+		volZombieSeen = &volZombieState{pid: pid, start: start, since: volZombieNow(), stopped: map[int]time.Time{}}
 		log.Printf("[host-agent] volumes: daemon pid=%d is a zombie with threads in uninterruptible sleep; waiting %s for it to exit", pid, volZombieStuckAfter)
 		return false
 	}
@@ -313,6 +314,14 @@ func volZombieLook() bool {
 			volZombieSeen.alerted = true
 			volAlert(fmt.Errorf("volume daemon pid %d has been a zombie with threads in uninterruptible sleep for over %s, holding the daemon lock, and serves no host-mounted device: no new daemon can start", pid, volZombieStuckAfter),
 				map[string]string{"pid": strconv.Itoa(pid)})
+		}
+		return false
+	}
+	// A forced stop can lose dirty pages. Report only unless the host explicitly opts in.
+	if os.Getenv("PT_VOL_ZOMBIE_STOP") != "1" {
+		if !volZombieSeen.alerted {
+			volZombieSeen.alerted = true
+			volAlert(fmt.Errorf("volume daemon pid %d has been stuck for %s with host-mounted I/O pending; automatic stop is disabled", pid, volZombieStuckAfter), map[string]string{"pid": strconv.Itoa(pid)})
 		}
 		return false
 	}

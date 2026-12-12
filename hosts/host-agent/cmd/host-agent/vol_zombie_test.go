@@ -44,6 +44,7 @@ type zombieRig struct {
 }
 
 func newZombieRig(t *testing.T, lock string) *zombieRig {
+	t.Setenv("PT_VOL_ZOMBIE_STOP", "1")
 	r := &zombieRig{now: time.Unix(1000, 0), inD: true, start: 555, zombie: true, held: true}
 	prev := []any{volRunBase, volUblkDevices, volUblkDevice, volUblkStop, volIsZombie, volInD, volStartOf, volZombieNow, volAlert, volLockHeld}
 	t.Cleanup(func() {
@@ -263,5 +264,27 @@ func TestVolZombieLookRereadsTheDeviceBeforeTheStop(t *testing.T) {
 	}
 	if volZombieLook() || len(r.stopped) != 0 {
 		t.Fatalf("stopped %v: a device no longer the zombie's was stopped", r.stopped)
+	}
+}
+
+func TestVolZombieReportOnlyAndPIDReuse(t *testing.T) {
+	r := newZombieRig(t, "4242 555\n")
+	t.Setenv("PT_VOL_ZOMBIE_STOP", "")
+	volZombieLook()
+	r.now = r.now.Add(volZombieStuckAfter)
+	if volZombieLook() || volZombieLook() || len(r.stopped) != 0 || len(r.alerts) != 1 {
+		t.Fatal("expected a single alert without stopping I/O")
+	}
+	t.Setenv("PT_VOL_ZOMBIE_STOP", "1")
+	r.start = 888
+	if err := os.WriteFile(volLockPath(), []byte("4242 888\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if volZombieLook() || len(r.stopped) != 0 {
+		t.Fatal("replacement inherited previous daemon timer")
+	}
+	r.now = r.now.Add(volZombieStuckAfter)
+	if !volZombieLook() {
+		t.Fatal("replacement did not get its own observation window")
 	}
 }
