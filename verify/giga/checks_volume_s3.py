@@ -288,7 +288,7 @@ def s3_object_store(ctx):
 def s3_public_read(ctx):
     """A volume marked public_read (PATCH /v1/volumes/:v/s3-config) answers an unsigned GET and HEAD
     of an object at /v1/s3/<volume id>/<key>: the bytes, a Range, a 304 on its ETag, and
-    Cache-Control public. Unsigned listing, writes, and the volume by name stay 403; a private
+    Cache-Control public, and CORS headers only on matching origins. Unsigned listing, writes, and the volume by name stay 403; a private
     volume's object is the same 403 as a missing volume's; unmarked, the object is 403 again.
     Before: every unsigned request was 403 AccessDenied."""
     code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
@@ -318,16 +318,24 @@ def s3_public_read(ctx):
             missing = anon("GET", "/vol_00000000000000000000000000/img/a.png")
             if (private[0], _code(private[1])) != (403, "AccessDenied") or (missing[0], _code(missing[1])) != (403, "AccessDenied"):
                 bad.append(f"private {private[0]} {_code(private[1])}, missing volume {missing[0]} {_code(missing[1])}: want both 403 AccessDenied")
-            code, body, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": True})
+            origin = "https://giga.example"
+            cors = [{"allowed_origins": [origin], "allowed_methods": ["GET", "HEAD"]}]
+            code, body, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": True, "cors": cors})
             if code != 200 or not isinstance(body, dict) or body.get("public_read") is not True:
                 raise Fail(f"PATCH s3-config public_read -> {code}: {str(body)[:160]}")
-            code, body, h = anon("GET", f"/{vid}/img/a.png?v=1")
+            code, body, h = anon("GET", f"/{vid}/img/a.png?v=1", {"Origin": origin})
             if code != 200 or body != data or h.get("content-type") != "image/png" or "public" not in (h.get("cache-control") or ""):
                 bad.append(f"unsigned GET -> {code} {len(body)} bytes type={h.get('content-type')} cache={h.get('cache-control')}")
             code, body, h2 = anon("GET", f"/{vid}/img/a.png", {"Range": "bytes=100-199"})
             if code != 206 or body != data[100:200]:
                 bad.append(f"unsigned ranged GET -> {code} {len(body)} bytes {h2.get('content-range')}")
-            code, _, h3 = anon("HEAD", f"/{vid}/img/a.png")
+            code, _, h3 = anon("HEAD", f"/{vid}/img/a.png", {"Origin": origin})
+            for method, headers in (("GET", h), ("HEAD", h3)):
+                if headers.get("access-control-allow-origin") != origin:
+                    bad.append(f"unsigned {method} missing the configured CORS origin")
+            code_other, _, other = anon("GET", f"/{vid}/img/a.png", {"Origin": "https://other.example"})
+            if code_other != 200 or "access-control-allow-origin" in other:
+                bad.append("an unmatched origin must get the public object without a CORS grant")
             if code != 200 or h3.get("content-length") != str(len(data)):
                 bad.append(f"unsigned HEAD -> {code} length={h3.get('content-length')}")
             if h.get("etag") and anon("GET", f"/{vid}/img/a.png", {"If-None-Match": h["etag"]})[0] != 304:
