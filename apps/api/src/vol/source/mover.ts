@@ -28,7 +28,7 @@
 // conditionally (If-Match the recorded ETag, or If-None-Match: * for a new
 // one) and tags it with the file's mtime, so a restart recognises its own copy.
 
-import { decideExport, decideImport, keyToPath, pathToKey, type FileState, type ObjectState, type Outcome, type SyncRecord } from './sync';
+import { decideExport, decideImport, keyToPath, pathToKey, type KeyMapping, type FileState, type ObjectState, type Outcome, type SyncRecord } from './sync';
 import { META_FILE_MTIME, type HeadResult, type ListedObject } from './bucket';
 import { SourceError } from './providers';
 import type { VolEntry, VolumeSide, WriteItem } from './volumeSide';
@@ -148,6 +148,7 @@ export type ObjectMetaSink = (rows: Array<{ path: string; fp: string | null; con
 
 export type MoverDeps = {
   bucket: BucketSide; volume: VolumeSide; records: RecordStore; prefix: string; progress: ProgressSink; live?: LiveCheck;
+  mapped?: KeyMapping;
   /** Objects in flight at once (clamped 1-32). */
   concurrency?: number;
   /** Where a paged run resumes (its run row's checkpoint). */
@@ -194,7 +195,7 @@ async function foldChanges(d: MoverDeps, watermark: string | null, head: string)
   let keys: string[] | null = null;
   if (changed !== null) {
     keys = [];
-    for (const p of changed) { const k = pathToKey(p, d.prefix); if (k !== null) keys.push(k); }
+    for (const p of changed) { const k = pathToKey(p, d.prefix, d.mapped); if (k !== null) keys.push(k); }
   }
   await d.records.fold(keys, head, { unfingerprintedOnly: fp });
   if (fp) await adoptFingerprints(d, head);
@@ -219,7 +220,7 @@ async function adoptFingerprints(d: MoverDeps, head: string): Promise<void> {
     if (!recs.length) return;
     after = recs[recs.length - 1]!.key;
     const paths = new Map<string, string>();
-    for (const r of recs) { const m = keyToPath(r.key, d.prefix); if ('path' in m) paths.set(r.key, m.path); }
+    for (const r of recs) { const m = keyToPath(r.key, d.prefix, d.mapped); if ('path' in m) paths.set(r.key, m.path); }
     const ents = await d.volume.lookup(head, [...new Set(paths.values())]);
     await d.records.setFingerprints(recs.map((r) => {
       const p = paths.get(r.key);
@@ -258,6 +259,7 @@ const OUTCOME_REASON: Partial<Record<Outcome, string>> = {
 };
 const SKIP_REASON: Record<string, string> = {
   folder_marker: 'folder marker object', unsafe_name: 'the key is not a safe file path', too_long: 'the key or path is too long',
+  mapped_backing: 'the name is reserved for a mapped S3 object',
   reserved: '/lost+found is reserved', not_a_file: 'a folder or link in the volume has this path',
   parent_is_a_file: 'a file in the volume is where a folder is needed', shadowed: 'another object uses this path as a folder',
   too_large: 'larger than one object write (5 GiB)',
@@ -275,18 +277,18 @@ const objectFailure = (e: unknown): string | null => {
 };
 
 /** Pair bucket objects and volume files by path, with the keys that cannot map reported. */
-function pairUp(objects: ListedObject[], entries: VolEntry[], prefix: string, t: Tally): Map<string, Pair> {
+function pairUp(objects: ListedObject[], entries: VolEntry[], d: MoverDeps, t: Tally): Map<string, Pair> {
   const byPath = new Map<string, Pair>();
   for (const o of objects) {
-    const m = keyToPath(o.key, prefix);
-    if ('skip' in m) { if (m.skip !== 'folder_marker') t.problem(o.key.slice(prefix.length) || o.key, SKIP_REASON[m.skip]!, 'skipped'); continue; }
+    const m = keyToPath(o.key, d.prefix, d.mapped);
+    if ('skip' in m) { if (m.skip !== 'folder_marker') t.problem(o.key.slice(d.prefix.length) || o.key, SKIP_REASON[m.skip]!, 'skipped'); continue; }
     byPath.set(m.path, { key: o.key, path: m.path, obj: objState(o), listed: o, file: null });
   }
   for (const e of entries) {
     const p = byPath.get(e.path);
     if (p) { p.file = e; continue; }
     if (e.type !== 'file') continue;
-    const key = pathToKey(e.path, prefix);
+    const key = pathToKey(e.path, d.prefix, d.mapped);
     if (key === null) { t.problem(e.path, SKIP_REASON.too_long!, 'skipped'); continue; }
     byPath.set(e.path, { key, path: e.path, obj: null, listed: null, file: e });
   }
@@ -511,10 +513,10 @@ async function finishPending(d: MoverDeps, pending: PendingBatch | null): Promis
   const rows = pending.rows.filter((r) => r.fileFp && (r.contentType || r.contentDisposition));
   if (!d.meta || !rows.length) return;
   const since = new Date();
-  const paths = rows.map((r) => keyToPathOr(r.key, d.prefix));
+  const paths = rows.map((r) => keyToPathOr(r.key, d));
   const now = await d.volume.lookup(await d.volume.head(), paths);
   await d.meta(rows.filter((r, i) => now.get(paths[i]!)?.fp === r.fileFp)
-    .map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
+    .map((r) => ({ path: keyToPathOr(r.key, d), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
 }
 
 /** One page of the listing from `cp`; a continuation token the bucket refuses falls back to start-after. */
@@ -531,11 +533,11 @@ async function listPage(d: MoverDeps, cp: Checkpoint): Promise<{ objects: Listed
 }
 
 /** The page's objects that map to paths, with the keys that cannot map reported. */
-function mapPage(objects: ListedObject[], prefix: string, t: Tally): Pair[] {
+function mapPage(objects: ListedObject[], d: MoverDeps, t: Tally): Pair[] {
   const out: Pair[] = [];
   for (const o of objects) {
-    const m = keyToPath(o.key, prefix);
-    if ('skip' in m) { if (m.skip !== 'folder_marker') t.problem(o.key.slice(prefix.length) || o.key, SKIP_REASON[m.skip]!, 'skipped'); continue; }
+    const m = keyToPath(o.key, d.prefix, d.mapped);
+    if ('skip' in m) { if (m.skip !== 'folder_marker') t.problem(o.key.slice(d.prefix.length) || o.key, SKIP_REASON[m.skip]!, 'skipped'); continue; }
     out.push({ key: o.key, path: m.path, obj: objState(o), listed: o, file: null });
   }
   return out;
@@ -585,7 +587,7 @@ export async function runImport(d: MoverDeps): Promise<RunEnd> {
   await foldChanges(d, watermark, await d.volume.head());
   const t = new Tally();
   return paged(d, t, async (objects, over) => {
-    const pairs = mapPage(objects, d.prefix, t);
+    const pairs = mapPage(objects, d, t);
     for (let replan = 0; ; replan++) {
       if (replan > MAX_REPLANS) throw new SourceError(409, 'volume_busy', 'the volume kept changing during the import; run it again when the volume is less busy');
       const out = await importPage(d, pairs, t, replan, over);
@@ -622,7 +624,7 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number,
   if (adopt.length) {
     await adoptHeaders(d, adopt);
     await d.records.save(adopt);
-    if (d.meta) await d.meta(adopt.filter((r) => r.contentType !== undefined).map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
+    if (d.meta) await d.meta(adopt.filter((r) => r.contentType !== undefined).map((r) => ({ path: keyToPathOr(r.key, d), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
     plan.p.unchanged += adopt.length;
   }
 
@@ -667,7 +669,7 @@ async function importPage(d: MoverDeps, pairs: Pair[], t: Tally, replan: number,
     const rows = rowsOf(w.commitId, w.files);
     if (rows.length) {
       await d.records.save(rows, { watermark: w.commitId });
-      await d.meta?.(rows.map((r) => ({ path: keyToPathOr(r.key, d.prefix), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
+      await d.meta?.(rows.map((r) => ({ path: keyToPathOr(r.key, d), fp: r.fileFp ?? null, contentType: r.contentType ?? null, contentDisposition: r.contentDisposition ?? null })), since);
     }
     head = w.commitId;
     t.p.copied += rows.length;
@@ -696,7 +698,7 @@ async function adoptHeaders(d: MoverDeps, adopt: StoredRecord[]): Promise<void> 
   }
 }
 
-const keyToPathOr = (key: string, prefix: string) => { const m = keyToPath(key, prefix); return 'path' in m ? m.path : key; };
+const keyToPathOr = (key: string, d: MoverDeps) => { const m = keyToPath(key, d.prefix, d.mapped); return 'path' in m ? m.path : key; };
 
 // ── verify ────────────────────────────────────────────────────────────────
 
@@ -728,7 +730,7 @@ export async function runVerify(d: MoverDeps, opts: { content?: boolean } = {}):
   const content = opts.content !== false;
   const t = new Tally();
   return paged(d, t, async (objects) => {
-    const pairs = mapPage(objects, d.prefix, t);
+    const pairs = mapPage(objects, d, t);
     if (!pairs.length) return;
     const head = await d.volume.head();
     const ents = await d.volume.lookup(head, pairs.map((p) => p.path));
@@ -773,7 +775,7 @@ export async function runExport(d: MoverDeps): Promise<void> {
   const objects = await listBucket(d.bucket, d.prefix);
   const entries = await d.volume.list(head, RUN_MAX_VOLUME_ENTRIES);
   const t = new Tally();
-  const pairs = pairUp(objects, entries, d.prefix, t);
+  const pairs = pairUp(objects, entries, d, t);
   const records = await d.records.get([...pairs.values()].map((p) => p.key));
   const copies: Pair[] = [];
   const adopt: StoredRecord[] = [];
@@ -781,7 +783,8 @@ export async function runExport(d: MoverDeps): Promise<void> {
     const f = fileState(p.file);
     if (p.file && !f) { if (p.obj) t.problem(p.path, SKIP_REASON.not_a_file!, 'skipped'); continue; }
     // Only paths an import would map back to the same file are exported.
-    if (f && !('path' in keyToPath(p.key, d.prefix))) { t.problem(p.path, SKIP_REASON.unsafe_name!, 'skipped'); continue; }
+    const m = keyToPath(p.key, d.prefix, d.mapped);
+    if (f && ('skip' in m || m.path !== p.path)) { t.problem(p.path, SKIP_REASON.unsafe_name!, 'skipped'); continue; }
     const rec = records.get(p.key) ?? null;
     let out = decideExport({ rec, obj: p.obj, file: f, touched: false });
     if (out === 'conflict' && p.obj && f) {

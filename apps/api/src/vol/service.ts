@@ -544,7 +544,7 @@ export async function createVolume(orgId: string, opts: {
  * the chunks no other volume names.
  */
 export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
-  forkedFrom?: { volumeId: string; stamp: string }): Promise<VolumeRecord> {
+  forkedFrom?: { volumeId: string; stamp: string; mappedKeys?: string[] }): Promise<VolumeRecord> {
   const sizeGiB = volLimits(orgId).volMaxGiB;
   // Independent reads, in flight together (one round trip, not three); each
   // is still decided in the order below. The quota's room reads the org's
@@ -566,6 +566,8 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
         sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         region: PT_REGION || null, temporary, tempHeartbeatAt: temporary ? now : null,
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
+        // A fork inherits the encoding of its files, never bucket access policy.
+        ...(forkedFrom?.mappedKeys?.length ? { s3Config: { mapped_keys: forkedFrom.mappedKeys } } : {}),
         ...(forkedFrom ? { forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null } : {}),
       }).returning();
       return v as VolumeRecord;
@@ -648,6 +650,7 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
         // A fork keeps its source's mode; with one sync mode a new data volume
         // gets it (a root disk still keeps its source's: it is never synced into).
         syncMode: !opts.root && oneSyncMode(src.orgId) ? SYNC_MODE : (src.syncMode ?? 'git'),
+        ...(src.s3Config?.mapped_keys?.length ? { s3Config: { mapped_keys: src.s3Config.mapped_keys } } : {}),
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
         // source's blocks: recipes, or a format 1 source's whole blocks,

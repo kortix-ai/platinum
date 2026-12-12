@@ -132,6 +132,106 @@ dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read
   expect(await code(await call(s3, 'GET', `/${b}?list-type=2`))).toBe('NoSuchBucket');
 }, 60_000);
 
+dbTest('mapped S3 keys preserve long filenames and slash objects alongside ordinary children', async () => {
+  if (!hasGo) return;
+  const { org, keyId, s3 } = await orgWithKey();
+  const b = `s3mapped-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const folder = 'photos/';
+  const stem = folder + 'x'.repeat(252);
+  const long = stem + '1.jpg';
+  // A 255-byte physical cursor falls inside the 4-byte code point.
+  const boundary = stem + '€';
+  const unicode = stem + '🌈.jpg';
+  const child = folder + 'child';
+  const object = (method: string, key: string, body?: string) => call(s3, method, `/${b}/${key}`, { body });
+  expect((await object('PUT', long, 'jpeg')).status).toBe(400);
+  expect((await object('PUT', folder, 'png')).status).toBe(400);
+
+  const configure = (keys: string[] | null, method = 'PUT') => app.fetch(internalRequest(`/v1/volumes/${b}/s3-config`, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mapped_keys: keys }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  // An existing ordinary file must never become a different object's backing file.
+  const backing = '.pt-s3-' + createHash('sha256').update(long).digest('hex');
+  expect((await object('PUT', backing, 'occupied')).status).toBe(200);
+  expect((await configure([long])).status).toBe(409);
+  expect(await (await object('GET', backing)).text()).toBe('occupied');
+  expect((await object('DELETE', backing)).status).toBe(204);
+  const config = await configure([long, unicode, folder]);
+  expect(config.status, await config.clone().text()).toBe(200);
+  expect((await object('PUT', stem + '2.jpg', 'other')).status).toBe(400);
+  const entries = [['photos.txt', 'text'], [folder, 'png'], [child, 'child'], [long, 'jpeg'], [boundary, 'regular'], [unicode, 'unicode'], ['z', 'last']] as const;
+  expect((await object('PUT', folder, 'png')).status).toBe(200);
+  expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
+  for (const [key, body] of entries) {
+    if (key !== folder) expect((await object('PUT', key, body)).status).toBe(200);
+  }
+
+  // Removing mappings would turn the physical names into ordinary S3 keys.
+  expect((await configure([folder])).status).toBe(409);
+  expect((await configure(null, 'PATCH')).status).toBe(409);
+
+  // The original key is the only way to reach the data through S3.
+  expect((await object('GET', backing)).ok).toBe(false);
+  await object('DELETE', backing);
+  await object('DELETE', backing + '/');
+  await object('DELETE', 'photos');
+  for (const [key, body] of entries) expect(await (await object('GET', key)).text()).toBe(body);
+
+  const scoped = await app.fetch(internalRequest('/v1/volumes/s3-credentials', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ volume: b, prefix: folder, access: 'read' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(scoped.status).toBe(200);
+  const cred = await scoped.json() as { access_key_id: string; secret_access_key: string };
+  const reader = new AwsClient({ accessKeyId: cred.access_key_id, secretAccessKey: cred.secret_access_key, service: 's3', region: 'auto' });
+  expect(await (await call(reader, 'GET', `/${b}/${long}`)).text()).toBe('jpeg');
+  expect((await call(reader, 'GET', `/${b}/${backing}`)).status).toBe(403);
+  expect((await call(reader, 'GET', `/${b}?list-type=2`)).status).toBe(403);
+
+  expect((await call(reader, 'GET', `/${b}?list-type=2&prefix=photos%2F..%2F`)).status).toBe(400);
+
+  const fork = await app.fetch(internalRequest(`/v1/volumes/${b}/fork`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: b + '-fork' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(fork.status, await fork.clone().text()).toBe(201);
+  expect(await (await call(s3, 'GET', `/${b}-fork/${folder}`)).text()).toBe('png');
+  expect(await (await call(s3, 'GET', `/${b}-fork/${long}`)).text()).toBe('jpeg');
+  expect(await (await call(s3, 'GET', `/${b}-fork?list-type=2`)).text()).not.toContain('.pt-s3-');
+
+  // A single item per page forces both cursor formats to resume on the slash
+  // object and on the long name, without losing ordinary siblings.
+  for (const v2 of [false, true]) {
+    const keys: string[] = [];
+    let cursor = '';
+    for (let i = 0; i <= entries.length; i++) {
+      const page = await call(s3, 'GET', `/${b}?max-keys=1${v2 ? '&list-type=2' : ''}${cursor}`);
+      const xml = await page.text();
+      expect(page.status, xml).toBe(200);
+      expect(xml).not.toContain(backing);
+      const item = /<Key>([^<]*)</.exec(xml);
+      if (item) keys.push(item[1]!);
+      if (xml.includes('<IsTruncated>false<')) break;
+      expect(i).toBeLessThan(entries.length);
+      const next = (v2 ? /<NextContinuationToken>([^<]*)</ : /<NextMarker>([^<]*)</).exec(xml)?.[1];
+      expect(next, xml).toBeTruthy();
+      cursor = `&${v2 ? 'continuation-token' : 'marker'}=${encodeURIComponent(next!)}`;
+    }
+    expect(keys).toEqual(entries.map(([key]) => key));
+  }
+  const grouped = await (await call(s3, 'GET', `/${b}?list-type=2&delimiter=/`)).text();
+  expect(grouped.match(/<CommonPrefixes><Prefix>photos\/<\/Prefix>/g)).toHaveLength(1);
+  expect(grouped).not.toContain('<Key>photos/');
+  const prefixed = await (await call(reader, 'GET', `/${b}?list-type=2&prefix=photos/&delimiter=/`)).text();
+  expect([...prefixed.matchAll(/<Key>([^<]*)</g)].map(m => m[1])).toEqual([folder, child, long, boundary, unicode]);
+
+  const bulk = await call(s3, 'POST', `/${b}?delete`, {
+    body: `<Delete><Object><Key>${folder}</Key></Object><Object><Key>${long}</Key></Object></Delete>`,
+  });
+  expect((await bulk.text()).match(/<Deleted>/g)).toHaveLength(2);
+  for (const key of [folder, long]) expect(await code(await object('GET', key))).toBe('NoSuchKey');
+  expect(await (await object('GET', child)).text()).toBe('child');
+}, 60_000);
+
 dbTest('a credential reaches only its own org, dies with its key, and binds the body it signed', async () => {
   if (!hasGo) return;
   const a = await orgWithKey();

@@ -1689,6 +1689,7 @@ export const volumes = pgTable('volumes', {
   // rules, lifecycle rules, upload limits and public_read, set by PUT /v1/volumes/:v/s3-config
   // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
   s3Config: jsonb('s3_config').$type<{
+    mapped_keys?: string[];
     cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
     lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
     upload?: { max_object_bytes?: number; content_types?: string[] };

@@ -41,6 +41,7 @@ import { isSharedfs } from '../vol/sharedfs';
 import { VOLUME_ID_RE } from '../vol/paths';
 import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
+import { isBackingPath, mappedName, mergeMappedKeys } from '../vol/s3MappedKeys';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
   BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, stagedBytes, uploadMeta, uploadStaged, validUploadId, volumeStagedExcept,
@@ -276,6 +277,21 @@ async function apiJson(ctx: Ctx, method: string, sub: string, query: Record<stri
   const res = await api(ctx, method, sub, query, init);
   if (!res.ok) throw await fromApi(res, what);
   return res.status === 204 ? {} : res.json();
+}
+
+// Ordinary file keys take no extra volume read. Reserved backing files
+// cannot be addressed by a second S3 key, even through a scoped credential.
+async function storagePath(ctx: Ctx, key: string, bucket = ctx.bucket) {
+  if (ctx.grant && isBackingPath(key)) throw denied('reserved object name');
+  if (key.endsWith('/') || key.startsWith('.pt-s3-') || Buffer.byteLength(key) > 255) {
+    const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
+    const keys = vol && configOf(vol).mapped_keys;
+    if (keys?.includes(key)) return { path: '/' + mappedName(key), folder: false };
+    if (keys && key.startsWith('.pt-s3-') && keys.some(k => mappedName(k) === key.split('/')[0])) {
+      throw new S3Err(404, 'NoSuchKey', 'the key does not exist');
+    }
+  }
+  return objectPath(key);
 }
 
 /** A key as a volume path ("/a/b"), refusing what a path cannot spell back exactly. */
@@ -934,11 +950,34 @@ async function deleteBucket(ctx: Ctx): Promise<Response> {
 // ── listing ─────────────────────────────────────────────────────────────────
 
 /** The volume, read as of one commit (a block volume) or stamp (a shared one), pinned by the first answer. */
-function volumeLister(ctx: Ctx, at: string | undefined): Lister & { at(): string | undefined } {
+function volumeLister(ctx: Ctx, at: string | undefined, hidden = new Set<string>()): Lister & {
+  at(): string | undefined;
+  mapped(name: string): Promise<DirEntry | null>;
+} {
   const pin = (b: any) => { if (at === undefined) at = b.commit_id ?? b.stamp ?? undefined; };
   return {
     at: () => at,
+    async mapped(name) {
+      const res = await api(ctx, 'GET', '/files/stat', { path: '/' + name, at });
+      if (!res.ok) {
+        const err = await fromApi(res, 'key');
+        if (err.code === 'NoSuchKey') return null;
+        throw err;
+      }
+      const b: any = await res.json();
+      pin(b);
+      return { name, type: b.type, size: Number(b.size ?? 0), mtime: Number(b.mtime ?? 0) };
+    },
     async list(dir, after, limit) {
+      if (hidden.has(dir.split('/')[0]!)) return { entries: [], more: false };
+      // Only the physical cursor is limited to NAME_MAX. The walk keeps
+      // the complete S3 floor and filters any shorter names before it.
+      if (after && hidden.size && Buffer.byteLength(after) > 255) {
+        const bytes = Buffer.from(after);
+        let end = 255;
+        while ((bytes[end]! & 0xc0) === 0x80) end--;
+        after = bytes.subarray(0, end).toString();
+      }
       const res = await api(ctx, 'GET', '/files', { path: `/${dir.replace(/\/$/, '')}`, limit, at, after });
       if (!res.ok) {
         const e = await fromApi(res, 'key');
@@ -950,9 +989,12 @@ function volumeLister(ctx: Ctx, at: string | undefined): Lister & { at(): string
       const entries: DirEntry[] = (b.entries ?? []).map((e: any) => ({
         name: String(e.path).slice(String(e.path).lastIndexOf('/') + 1), type: String(e.type), size: Number(e.size ?? 0), mtime: Number(e.mtime ?? 0),
       }));
+      // Preserve the physical cursor even if the entire page is hidden.
+      if (!dir && hidden.size) for (const e of entries) if (hidden.has(e.name)) e.type = 'hidden';
       return { entries, more: !!b.next_cursor };
     },
     async isDir(path) {
+      if (hidden.has(path.split('/')[0]!)) return false;
       const res = await api(ctx, 'GET', '/files/stat', { path: `/${path}`, at });
       if (!res.ok) {
         const e = await fromApi(res, 'key');
@@ -980,6 +1022,8 @@ function decodeToken(t: string): { k: string; a: string | undefined } {
 async function listObjects(ctx: Ctx, v2: boolean): Promise<Response> {
   const q = ctx.q;
   const prefix = q.get('prefix') ?? '';
+  // The files API normalizes directory aliases. Never pass a prefix or
+  // resume position that can leave the caller's logical directory.
   const delim = q.get('delimiter') ?? '';
   if (delim && delim !== '/') throw new S3Err(501, 'NotImplemented', 'the only delimiter served is "/"');
   const maxRaw = q.get('max-keys');
@@ -989,9 +1033,19 @@ async function listObjects(ctx: Ctx, v2: boolean): Promise<Response> {
   const token = v2 ? q.get('continuation-token') : null;
   const resume = token ? decodeToken(token) : null;
   const after = resume?.k ?? (v2 ? q.get('start-after') : q.get('marker')) ?? undefined;
+  for (const value of [prefix, after]) {
+    if (!value) continue;
+    const dirs = value.split('/').slice(0, -1);
+    if (dirs.some(s => !s || s === '.' || s === '..' || s.includes('\0'))) {
+      throw new S3Err(400, 'InvalidArgument', 'invalid listing directory');
+    }
+  }
   // A missing folder lists as nothing; a missing bucket throws NoSuchBucket.
-  const lister = volumeLister(ctx, resume?.a);
-  const page = await listKeys(lister, { prefix, delimiter: delim === '/', after: after || undefined, max: Math.min(max, 1000) });
+  const keys = configOf(await liveVolume(ctx)).mapped_keys ?? [];
+  const lister = volumeLister(ctx, resume?.a, new Set(keys.map(mappedName)));
+  const query = { prefix, delimiter: delim === '/', after: after || undefined, max: Math.min(max, 1000) };
+  const files = await listKeys(lister, query);
+  const page = keys.length ? await mergeMappedKeys(keys, files, query, lister.mapped) : files;
   const enc = (s: string) => (urlEnc ? encodeURIComponent(s).replace(/%2F/g, '/') : s);
   let out = `<ListBucketResult xmlns="${NS}">${el('Name', ctx.bucket)}${el('Prefix', enc(prefix))}`;
   if (v2) {
@@ -1027,7 +1081,7 @@ async function statObject(ctx: Ctx, path: string, bucket = ctx.bucket): Promise<
 
 /** A key's file (or, for a key ending in "/", its folder), or NoSuchKey. */
 async function objectAt(ctx: Ctx, key: string, bucket = ctx.bucket): Promise<{ path: string; folder: boolean; st: Stat }> {
-  const { path, folder } = objectPath(key);
+  const { path, folder } = await storagePath(ctx, key, bucket);
   const st = await statObject(ctx, path, bucket);
   if (folder ? st.type !== 'dir' : st.type !== 'file') throw new S3Err(404, 'NoSuchKey', 'the key does not exist');
   return { path, folder, st };
@@ -1184,7 +1238,7 @@ function takeGetBuffer(n: number): (() => void) | null {
 }
 
 async function putObject(ctx: Ctx): Promise<Response> {
-  const { path, folder } = objectPath(ctx.key);
+  const { path, folder } = await storagePath(ctx, ctx.key);
   const w = watchedBody(ctx);
   if (w.length === null) throw new S3Err(411, 'MissingContentLength', 'a PUT needs a Content-Length');
   const written = metaFromRequest(writeHeaders(ctx));
@@ -1233,7 +1287,7 @@ async function remember(ctx: Ctx, path: string, version: string, m: S3ObjectMeta
  * `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes.
  */
 async function deleteOne(ctx: Ctx, key: string, forget?: (volumeId: string, path: string) => void, inBatch = false): Promise<void> {
-  const { path } = objectPath(key);
+  const { path } = await storagePath(ctx, key);
   // Read first: the files API then takes this read (api) rather than one of its own.
   const vol = await ctx.volume().catch(() => null);
   const res = await api(ctx, 'DELETE', '/files', { path }, { auditedBySender: inBatch });
@@ -1370,7 +1424,7 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
     const worker = async () => {
       for (let i = next++; i < results.length; i = next++) {
         try {
-          objectPath(results[i]!.key);
+          await storagePath(ctx, results[i]!.key);
           if (ctx.grant && !grantReaches(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
           await deleteOne(ctx, results[i]!.key, forgetting.add, true);
@@ -1694,7 +1748,7 @@ export const COPY_OBJECT_MAX_BYTES = 5 * 1024 ** 3;
 
 async function copyObject(ctx: Ctx): Promise<Response> {
   const src = copySource(ctx);
-  const dst = objectPath(ctx.key);
+  const dst = await storagePath(ctx, ctx.key);
   if (dst.folder) throw new S3Err(400, 'InvalidRequest', 'a copy must name a file key, not a folder');
   // The destination's volume, read first: every files-API call on it below takes this read (api).
   await ctx.volume().catch(() => null);
@@ -1776,7 +1830,7 @@ async function liveUpload(ctx: Ctx) {
 }
 
 async function createMultipart(ctx: Ctx): Promise<Response> {
-  const { folder } = objectPath(ctx.key);
+  const { folder } = await storagePath(ctx, ctx.key);
   if (folder) throw new S3Err(400, 'InvalidRequest', 'a key ending in "/" is a folder: it holds no bytes');
   const vol = await writableVolume(ctx, true);
   const written = metaFromRequest(writeHeaders(ctx));
@@ -1901,7 +1955,7 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
 
 async function completeMultipart(ctx: Ctx): Promise<Response> {
   const { vol, id, meta } = await liveUpload(ctx);
-  const { path } = objectPath(ctx.key);
+  const { path } = await storagePath(ctx, ctx.key);
   const xml = await smallBody(ctx);
   const asked: Array<{ n: number; etag: string; checksum?: string }> = [];
   for (const m of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
@@ -2050,7 +2104,7 @@ export async function sweepS3Lifecycle(dispatch: Dispatch, now = Date.now()): Pr
     const budget = { left: Math.min(LIFECYCLE_DELETES_PER_VOLUME, LIFECYCLE_DELETES_PER_RUN - out.deleted), drawn: 0 };
     for (const [i, r] of rules.entries()) {
       try {
-        if (r.expiration_days !== undefined) await expireRule(ctx, v.id, r.prefix, new Date(now - r.expiration_days * DAY_MS), out, budget, deadline);
+        if (r.expiration_days !== undefined) await expireRule(ctx, v.id, (v.s3Config as S3Config).mapped_keys ?? [], r.prefix, new Date(now - r.expiration_days * DAY_MS), out, budget, deadline);
         if (r.abort_incomplete_multipart_upload_days !== undefined) {
           const cutoff = now - r.abort_incomplete_multipart_upload_days * DAY_MS;
           for (const u of await openUploads(v.orgId, v.id).catch(() => [])) {
@@ -2081,10 +2135,10 @@ async function lifecycleWriteToken(ctx: Ctx, deadline: number, out: LifecycleRun
   }
 }
 
-async function expireRule(ctx: Ctx, volumeId: string, prefix: string, cutoff: Date, out: LifecycleRun, budget: { left: number; drawn: number }, deadline: number): Promise<void> {
+async function expireRule(ctx: Ctx, volumeId: string, mapped: string[], prefix: string, cutoff: Date, out: LifecycleRun, budget: { left: number; drawn: number }, deadline: number): Promise<void> {
   let after = '';
   for (;;) {
-    const page = await objectsWrittenBefore(volumeId, `/${prefix}`, cutoff, after, LIFECYCLE_PAGE);
+    const page = await objectsWrittenBefore(volumeId, `/${prefix}`, cutoff, after, LIFECYCLE_PAGE, mapped);
     for (const row of page) {
       if (budget.left <= 0 || Date.now() > deadline) return;
       after = row.path;

@@ -395,3 +395,47 @@ def archive_boundary(ctx):
     status, xml, _ = _signer(ctx, *keys)("POST", bucket + "?delete", historical)
     if status != 400 or _code(xml) != "InvalidArgument":
         raise Fail(f"historical DeleteObjects -> {status} {_code(xml)}")
+
+
+@check("volume.s3.mapped_keys", "volume", kind="correctness", cost="light", needs=("fleet",))
+def s3_mapped_keys(ctx):
+    """Opt a volume into exceptional S3 names and page through the original keys."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 400:
+        raise Skip("S3 needs an API key")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            name, _ = vols.make("mapped", type=None)
+            _mapped_roundtrip(ctx, name, s3)
+        finally:
+            vols.cleanup()
+
+
+def _mapped_roundtrip(ctx, name, s3):
+    folder = "images/"
+    long = folder + "p" * 253 + ".jpg"
+    child = folder + "z.txt"
+    status, _, _ = ctx.req("PATCH", f"/v1/volumes/{name}/s3-config", {"mapped_keys": [folder, long]})
+    if status != 200:
+        raise Fail(f"map object keys -> {status}")
+    objects = {folder: b"png", long: b"jpeg", child: b"child"}
+    for key, payload in objects.items():
+        path = f"/{name}/{key}"
+        if s3("PUT", path, payload)[0] != 200 or s3("GET", path)[:2] != (200, payload):
+            raise Fail("mapped S3 object did not round trip")
+    query = f"/{name}?list-type=2&max-keys=1"
+    token = ""
+    for key in objects:
+        status, body, _ = s3("GET", query + token)
+        if status != 200 or re.findall(rb"<Key>([^<]*)</Key>", body) != [key.encode()]:
+            raise Fail("expected one original S3 key in byte order per page")
+        match = re.search(rb"<NextContinuationToken>([^<]+)</NextContinuationToken>", body)
+        token = "&continuation-token=" + match[1].decode() if match else ""
+    if token or s3("DELETE", f"/{name}/{folder}")[0] != 204:
+        raise Fail("unexpected extra page or failed mapped object delete")
+    if s3("GET", f"/{name}/{folder}")[0] != 404 or s3("GET", f"/{name}/{child}")[:2] != (200, objects[child]):
+        raise Fail("mapped delete did not preserve exactly the child")
