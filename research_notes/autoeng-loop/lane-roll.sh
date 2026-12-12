@@ -319,7 +319,8 @@ if [ -s "$D/dist/pt-sharedfs" ]; then install -m0755 "$D/dist/pt-sharedfs" "$T/d
 scp -q -i "$CP_KEY" "${SSHO[@]}" "$D/tree.tar" "$LANE_CP:/tmp/lane-roll-$SHA12.tar"
 cpsh "rm -rf /tmp/lane-roll-$SHA12-dist && mkdir -p /tmp/lane-roll-$SHA12-dist"
 scp -q -i "$CP_KEY" "${SSHO[@]}" "$D"/dist/* "$LANE_CP:/tmp/lane-roll-$SHA12-dist/"
-scp -q -i "$CP_KEY" "${SSHO[@]}" "$D/ledger.seed" "$LANE_CP:/tmp/lane-roll-$SHA12-dist/ledger.seed"
+scp -q -i "$CP_KEY" "${SSHO[@]}" "$D/ledger.seed" /usr/local/share/ca-certificates/lane-caddy-local.crt \
+  "$LANE_CP:/tmp/lane-roll-$SHA12-dist/"
 cpsh 'cat > /root/lane-roll-q.sh && chmod 700 /root/lane-roll-q.sh' <<'Q'
 #!/bin/bash
 # SQL on stdin against the lane CP's DB. DATABASE_URL becomes PG* env vars, never argv.
@@ -352,10 +353,18 @@ if [ "$("$BUN" --version 2>/dev/null || true)" != "$BUNV" ]; then
     bash "$STAGE/infra/scripts/install-host-bun.sh" >/dev/null
 fi
 [ "$("$BUN" --version)" = "$BUNV" ] || { echo "cp: $BUN is not Bun $BUNV"; exit 1; }
+# Session workers are reached over the lane's HTTPS preview URLs. Give only
+# the lane API the public CA already trusted by the bench running giga.
+preview_ca="$STAGE-dist/lane-caddy-local.crt"
+openssl verify -CAfile "$preview_ca" /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+install -m0644 "$preview_ca" /etc/platinum/lane-preview-ca.crt
+dropins=/etc/systemd/system/platinum-lane-cp.service.d
+mkdir -p "$dropins"
+printf '%s\n' '[Service]' 'Environment=NODE_EXTRA_CA_CERTS=/etc/platinum/lane-preview-ca.crt' > "$dropins/90-preview-ca.conf"
 if ! systemctl cat platinum-lane-cp | grep -q "^ExecStart=$BUN "; then
   sed -i "s#^ExecStart=[^ ]*bun #ExecStart=$BUN #" /etc/systemd/system/platinum-lane-cp.service
-  systemctl daemon-reload
 fi
+systemctl daemon-reload
 echo "cp: Bun $BUNV ($BUN)"
 rsync -a --delete --filter 'protect node_modules' --filter 'protect dist' "$STAGE/" /opt/platinum/
 mkdir -p /opt/platinum/dist
