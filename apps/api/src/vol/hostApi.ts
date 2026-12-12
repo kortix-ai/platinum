@@ -640,13 +640,7 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
       UPDATE volume_mounts m SET unsaved_since = NULL, backpressure = false FROM l WHERE m.id = l.id`);
   }
   if (complete && whole) {
-    await db.execute(sql`
-      WITH l AS MATERIALIZED (
-        SELECT id FROM volume_mounts
-         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
-           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
-         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
-      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`);
+    await db.execute(clearUnlistedDirtySql(hostId, listed));
     await endGhosts(hostId, listed, opts.ghostGraceMs ?? GHOST_UNFLUSHED_GRACE_MS);
   } else {
     ghostMissingSince.delete(hostId);
@@ -704,6 +698,24 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
     WHERE m.id = x.id AND m.id = l.id AND m.generation = x.gen`);
   return Number((res as any)?.count ?? (res as any)?.rowCount ?? 0);
 }
+
+/**
+ * A complete volSave's dirty-bytes half: the live rows of this host with dirty
+ * bytes that it no longer lists have nothing unsaved here. It reads them along
+ * volume_mounts_dirty_host_idx (migrations/2026-12-10-volume-mounts-dirty-host-index.sql),
+ * a handful of rows fleet-wide, so keep its predicate (unmounted_at IS NULL AND
+ * dirty_bytes > 0) in step. Before it, every complete beat read every live
+ * mount of its host from the heap (prod EU 2026-12-10: 3,070 rows, 1,710
+ * buffers for one host, to find 1 of the fleet's 2 dirty rows; 1-3 s in
+ * IO/AioIoCompletion when those pages were cold).
+ */
+export const clearUnlistedDirtySql = (hostId: string, listed: string[]) => sql`
+      WITH l AS MATERIALIZED (
+        SELECT id FROM volume_mounts
+         WHERE host_id = ${hostId} AND unmounted_at IS NULL AND dirty_bytes > 0 AND state <> 'unflushed'
+           AND id NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(listed)}::jsonb))
+         ORDER BY id FOR NO KEY UPDATE SKIP LOCKED)
+      UPDATE volume_mounts m SET dirty_bytes = 0 FROM l WHERE m.id = l.id`;
 
 /**
  * The ghost half of a complete volSave: the unflushed rows of this host it

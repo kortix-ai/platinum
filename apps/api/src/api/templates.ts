@@ -595,11 +595,34 @@ export function inlineCaptureCondition(spec: ImageSpec): { cmd: string } | null 
 export const BAKER_GAVE_UP = 'stateful capture unmet';
 
 
-export async function resolveImageSpecToTemplate(
-  spec: ImageSpec,
-  auth: AuthCtx,
-  opts?: { waitTimeoutMs?: number },
-): Promise<{ templateId: string; built: boolean; hash: string }> {
+// ── THE INLINE LOOKUP CACHE (org setting spawnFewerRoundTrips; off by default) ─
+// A create with an image reads its inline template by name (`inline-<hash>`, per
+// org) before anything else can use it. That read was never cached, and it waited
+// for the credit gate's answer: one more sequential round trip on every such
+// create (prod: ~14 ms, and a request-pool connection while it runs). For an org
+// with the setting (the route decides, readInlineTemplate `mode`):
+//   - the read goes out beside the credit gate (api/sandboxes.ts); the gate still
+//     refuses first, and nothing but this read is sent before it has;
+//   - a READY row is kept per (org, name) for INLINE_CACHE_MS, aged from when its
+//     read was SENT. Only ready rows: building, failed and missing ones take the
+//     path they always did, read fresh every time.
+// A STALE ENTRY. A ready inline template stops being one only by deprecation (it
+// is renamed in the same UPDATE: DELETE /v1/templates/:id, the seed baker's reap,
+// the reconciler's retirements). The spawn transaction does not re-check the
+// template, so the route re-checks a cached answer with the by-id lookup it makes
+// anyway (lookupTemplate, its own 5 s cache): a row that is gone, not ready, or a
+// different row reads the inline template again, uncached, as before. A delete in
+// THIS process also drops the entry at once (forgetInlineTemplate). What remains
+// is the by-id lookup's own window, the one every by-id and by-name create
+// already has: a template deprecated on another control plane may still be
+// booted for up to 5 s.
+const INLINE_CACHE_MS = 5_000;
+type InlineHit = { id: string; capture: string | null; gaveUp: boolean; expires: number };
+const inlineCache = new Map<string, InlineHit>();
+
+/** The name, scope and cache key a spec's inline template is read under, computed once per create. */
+type InlineKey = { hash: string; region: string | null; contract: number; name: string; orgScope: AuthCtx['orgId']; cacheKey: string };
+function inlineKey(spec: ImageSpec, auth: AuthCtx): InlineKey {
   const hash = hashImageSpec(spec);
   const region = normalizeToPublicRegion(spec.region) ?? publicRegionForDatacenter(PT_REGION);
   // flags.inline_guest_contract: the guest contract joins the cache key, so a
@@ -610,10 +633,67 @@ export async function resolveImageSpecToTemplate(
   // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
   // org-scoped — an implementation detail of that org's sandbox, never a global.
   const orgScope = auth.orgId;
+  return { hash, region, contract, name, orgScope, cacheKey: `${orgScope ?? '*'}:${name}` };
+}
+
+/** resolveImageSpecToTemplate's first read: the row, or (mode 'cached') a ready row kept from an earlier read. */
+export type InlineRead = { key: InlineKey; row?: typeof templates.$inferSelect; hit?: InlineHit };
+
+/**
+ * Read a spec's inline template by name, as resolveImageSpecToTemplate does
+ * first. `off`: exactly that read (an org without spawnFewerRoundTrips).
+ * `cached`: a kept ready row if one is under INLINE_CACHE_MS old, else the read,
+ * whose ready row is kept. `fresh`: the read, kept (a cached answer that failed
+ * its re-check). See THE INLINE LOOKUP CACHE.
+ */
+export async function readInlineTemplate(spec: ImageSpec, auth: AuthCtx, mode: 'off' | 'cached' | 'fresh'): Promise<InlineRead> {
+  const key = inlineKey(spec, auth);
+  if (mode === 'cached') {
+    const hit = inlineCache.get(key.cacheKey);
+    if (hit && hit.expires > Date.now()) return { key, hit };
+  }
+  const scope = key.orgScope ? eq(templates.orgId, key.orgScope) : sqlExpr`${templates.orgId} IS NULL`;
+  const sent = Date.now();
+  // Cache lookup: same org + same hash-derived name.
+  const [row] = await db.select().from(templates).where(and(eq(templates.name, key.name), scope)).limit(1);
+  if (mode !== 'off') {
+    if (row?.state === 'ready') {
+      if (inlineCache.size >= 10_000) inlineCache.clear();   // unbounded-growth backstop
+      inlineCache.set(key.cacheKey, {
+        id: row.id, capture: row.capture ?? null, gaveUp: (row.buildLogs ?? '').includes(BAKER_GAVE_UP), expires: sent + INLINE_CACHE_MS,
+      });
+    } else inlineCache.delete(key.cacheKey);
+  }
+  return { key, row };
+}
+
+/** Drop every kept inline answer naming this template (it was deprecated in this process). */
+export function forgetInlineTemplate(templateId: string): void {
+  for (const [k, v] of inlineCache) if (v.id === templateId) inlineCache.delete(k);
+}
+
+export async function resolveImageSpecToTemplate(
+  spec: ImageSpec,
+  auth: AuthCtx,
+  // read: the route's readInlineTemplate, sent beside its credit gate (spawnFewerRoundTrips); none = read here, uncached.
+  opts?: { waitTimeoutMs?: number; read?: Promise<InlineRead> },
+): Promise<{ templateId: string; built: boolean; hash: string; cached?: true }> {
+  const { key, row: existing, hit } = await (opts?.read ?? readInlineTemplate(spec, auth, 'off'));
+  const { hash, region, contract, name, orgScope } = key;
   const scope = orgScope ? eq(templates.orgId, orgScope) : sqlExpr`${templates.orgId} IS NULL`;
 
-  // Cache lookup: same org + same hash-derived name.
-  const [existing] = await db.select().from(templates).where(and(eq(templates.name, name), scope)).limit(1);
+  if (hit) {
+    // A kept ready row (THE INLINE LOOKUP CACHE): the ready answer below, from what that read saw. The
+    // stateful upgrade is sent once per kept row; its statement re-checks capture, as below.
+    if (hit.capture === 'none' && !hit.gaveUp && inlineStatefulEnabled(orgScope)) {
+      hit.capture = 'stateful';
+      void dbGlobal.update(templates).set({ capture: 'stateful', captureCondition: inlineCaptureCondition(spec) as never })
+        .where(and(eq(templates.id, hit.id), eq(templates.capture, 'none'),
+          sqlExpr`position(${BAKER_GAVE_UP} in coalesce(${templates.buildLogs}, '')) = 0`))
+        .catch((e) => console.warn(`[templates] ${hit.id}: making the inline template stateful: ${(e as Error).message}`));
+    }
+    return { templateId: hit.id, built: false, hash, cached: true };
+  }
 
   const waitMs = opts?.waitTimeoutMs ?? 300_000;
   if (existing?.state === 'ready') {
@@ -2098,6 +2178,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
     await dbGlobal.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    forgetInlineTemplate(id);   // THE INLINE LOOKUP CACHE: this process never serves it again
     // A build no host ever worked on left nothing on any host: it never became
     // ready (so no warm snapshot and no derived child), has no CAS manifest,
     // and no host ever posted /build-logs for it (every accepted post stamps

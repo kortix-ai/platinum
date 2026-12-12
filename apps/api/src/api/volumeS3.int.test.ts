@@ -18,7 +18,7 @@ const { loadConfig } = await import('../config');
 const { hasGo, startTestMetad } = await import('../test/sharedfsMetad');
 const { volumesRoute } = await import('./volumes');
 const { volumeS3Front, volumeS3Credential } = await import('./volumeS3');
-const { internalAuth } = await import('../internalRequest');
+const { internalAuth, internalRequest } = await import('../internalRequest');
 const { auditSafetyNet, flushAudit } = await import('../audit');
 const { checksumOf } = await import('../s3Checksum');
 
@@ -476,4 +476,45 @@ dbTest('the CRT client\'s signed content-length: 0, dropped by a proxy on a DELE
   // Before: 403 AccessDenied "the request is not signed with AWS Signature Version 4".
   expect((await bare('DELETE')).status).toBe(204);
   expect(await code(await call(s3, 'GET', `/${b}/a.txt`))).toBe('NoSuchKey');
+}, 60_000);
+
+dbTest('a public-read volume answers an unsigned GET or HEAD of an object by volume id; nothing else is answered unsigned', async () => {
+  if (!hasGo) return;
+  const { org, keyId, s3 } = await orgWithKey();
+  const b = `s3pub-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  expect((await call(s3, 'PUT', `/${b}/img/a.png`, { body: 'hello world', headers: { 'content-type': 'image/png' } })).status).toBe(200);
+  const [{ id }] = await pg`SELECT id FROM volumes WHERE org_id = ${org} AND name = ${b}`;
+  const anon = (method: string, path: string, headers: Record<string, string> = {}) => app.fetch(new Request(`${S3}${path}`, { method, headers }));
+  const s3Config = (body: unknown) => app.fetch(internalRequest(`/v1/volumes/${b}/s3-config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  const refused = async (r: Response) => [r.status, r.headers.get('cache-control'), await code(r)];
+
+  // Private: refused, the same answer as a volume that does not exist, or one named by its name.
+  const denied = [403, 'no-store', 'AccessDenied'];
+  expect(await refused(await anon('GET', `/${id}/img/a.png`))).toEqual(denied);
+  expect(await refused(await anon('GET', '/vol_00000000000000000000000000/img/a.png'))).toEqual(denied);
+  expect(await refused(await anon('GET', `/${b}/img/a.png`))).toEqual(denied);
+
+  const on = await s3Config({ public_read: true });
+  expect([on.status, await on.json()]).toEqual([200, { public_read: true }]);
+  const get = await anon('GET', `/${id}/img/a.png?v=123`);
+  expect([get.status, await get.text(), get.headers.get('content-type'), get.headers.get('cache-control')]).toEqual([200, 'hello world', 'image/png', 'public, max-age=300']);
+  const etag = get.headers.get('etag')!;
+  expect(get.headers.get('last-modified')).toBeTruthy();
+  const part = await anon('GET', `/${id}/img/a.png`, { range: 'bytes=6-' });
+  expect([part.status, await part.text(), part.headers.get('content-range')]).toEqual([206, 'world', 'bytes 6-10/11']);
+  const head = await anon('HEAD', `/${id}/img/a.png`);
+  expect([head.status, head.headers.get('content-length'), head.headers.get('etag')]).toEqual([200, '11', etag]);
+  expect((await anon('GET', `/${id}/img/a.png`, { 'if-none-match': etag })).status).toBe(304);
+  // A response-* override does not change what a public object is served as.
+  expect((await anon('GET', `/${id}/img/a.png?response-content-type=text/html`)).headers.get('content-type')).toBe('image/png');
+  expect(await refused(await anon('GET', `/${id}/img/missing.png`))).toEqual([404, 'no-store', 'NoSuchKey']);
+  // Never a listing, a write, a delete, a bucket call, or the volume by its name.
+  for (const [m, path] of [['GET', `/${id}`], ['GET', `/${id}?list-type=2`], ['HEAD', `/${id}`], ['GET', '/'], ['PUT', `/${id}/img/b.png`], ['DELETE', `/${id}/img/a.png`], ['POST', `/${id}/img/c.png?uploads`], ['GET', `/${b}/img/a.png`]] as const) {
+    expect([m, path, (await anon(m, path)).status]).toEqual([m, path, 403]);
+  }
+  expect((await call(s3, 'GET', `/${b}/img/a.png`)).status).toBe(200);
+
+  expect((await s3Config({ public_read: false })).status).toBe(200);
+  expect(await refused(await anon('GET', `/${id}/img/a.png`))).toEqual(denied);
 }, 60_000);

@@ -53,6 +53,9 @@ export const SCOPE_RESOURCES = [
   { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.',    actions: ['read', 'write'],        presetable: true },
   { key: 'inference', label: 'Inference', blurb: 'Run model inference.',          actions: ['read', 'write'],        presetable: true },
   { key: 'browsers',  label: 'Browsers',  blurb: 'Headless browsers over CDP.',   actions: ['read', 'write'],        presetable: true },
+  // Platinum Agents (/v1/agents and /v1/sessions, api/agents.ts). Not a
+  // one-click preset while the feature is experimental and flag-gated.
+  { key: 'agents',    label: 'Agents',    blurb: 'Hosted PI agents and their sessions.', actions: ['read', 'write'], presetable: false },
   // Volume caches (/v1/caches, volcache/service.ts). `read` lists entries and
   // restores one (POST /v1/caches/restore is graded read below; the restore's
   // new volume also needs volumes:write, checked in the handler). `write`
@@ -107,8 +110,24 @@ export const SCOPE_PRESETS = [
 // Dedupes, and if '*' is present collapses to exactly ['*'].
 export function normalizeScopes(input: string[]): string[] {
   const out = new Set<string>();
+  const volumeConfined = input.some((raw) => /^volume:/i.test(String(raw).trim()));
   for (const raw of input) {
     const trimmed = String(raw).trim();
+    // `volume:<id or name>` (SINGULAR) confines the key's volume access to the
+    // volumes it names (volumeScope.ts). Matched before lowercasing: a volume id
+    // is an uppercase ULID. The mint route turns a name into the volume's id.
+    if (/^volume:/i.test(trimmed)) {
+      const ref = trimmed.slice('volume:'.length);
+      if (!VOLUME_REF_RE.test(ref)) {
+        throw new Error(`invalid volume scope "${trimmed}" — expected volume:<volume id or name>`);
+      }
+      out.add(`volume:${ref}`);
+      continue;
+    }
+    // '*' would silently drop the volume confinement below (it returns ['*']).
+    if (volumeConfined && trimmed === '*') {
+      throw new Error('a volume:<id> scope narrows volumes:read or volumes:write and cannot be combined with "*"');
+    }
     // `sandbox:<id>` (SINGULAR) confines the key to one sandbox and its children
     // — see sandboxScope.ts. Matched BEFORE the lowercasing below, because a
     // sandbox id is an uppercase ULID (sbx_01KYCG…): lowercasing it would mint a
@@ -146,15 +165,32 @@ export function normalizeScopes(input: string[]): string[] {
     if (allowed.includes(act)) { out.add(`${res}:${act}`); continue; }
     throw new Error(`invalid scope action "${act}" for resource "${res}" (allowed: ${allowed.join(', ')}, *)`);
   }
+  if (volumeConfined) {
+    // A volume-confined key holds volume grants and nothing else: any other
+    // resource (a sandbox mount, an app, a cache restore) could reach a volume
+    // the key does not name without passing the per-volume check.
+    const other = [...out].filter((s) => !s.startsWith('volume:') && !s.startsWith('volumes:'));
+    if (other.length) {
+      throw new Error(`a volume:<id> scope may be combined only with volumes:read, volumes:write or volumes:* (not ${other.join(', ')})`);
+    }
+    if (![...out].some((s) => s.startsWith('volumes:'))) {
+      throw new Error('a volume:<id> scope narrows a volumes grant: add volumes:read, volumes:write or volumes:*');
+    }
+  }
   if (out.size === 0) return ['*'];
   return [...out];
 }
+
+// A volume id (vol_ + ULID) or a volume name, as a volume:<ref> scope names it.
+const VOLUME_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/;
 
 // Map a request path to its scopeable resource, or null for account-level routes.
 // e.g. /v1/sandboxes/abc → 'sandboxes', /v1/billing → null.
 export function pathToResource(path: string): ResourceKey | null {
   const m = /^\/v1\/([a-z]+)(?:\/|$)/.exec(path);
   const seg = m?.[1];
+  // A session belongs to the agents resource: /v1/sessions is its other half.
+  if (seg === 'sessions') return 'agents';
   return seg && RESOURCE_KEYS.has(seg) ? (seg as ResourceKey) : null;
 }
 

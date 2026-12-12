@@ -66,7 +66,8 @@ describe('placement reads host metadata once per host', () => {
   });
 
   dbTest('the reservation unpacks each host\'s metadata twice (md and tpl_local), not once per read', async () => {
-    const [{ statement }] = reserveHostStatements(request() as any);
+    // The reservation's pick reads every candidate's metadata; its apply touches one row by id.
+    const [{ reservation: { pick: statement } }] = reserveHostStatements(request() as any);
     const q = new PgDialect().sqlToQuery(statement);
     const params = q.params.map((p) => (Array.isArray(p) ? `'{${p.join(',')}}'` : typeof p === 'number' ? String(p) : `'${String(p).replace(/'/g, "''")}'`));
     const text = q.sql.replace(/\$(\d+)/g, (_, n) => params[Number(n) - 1]!);
@@ -96,10 +97,12 @@ describe('placement reads host metadata once per host', () => {
   });
 
   dbTest('the reservation still places by the rules: the snapshot\'s host first', async () => {
-    const [{ statement }] = reserveHostStatements(request() as any);
+    const [{ reservation }] = reserveHostStatements(request() as any);
     await pg.unsafe('BEGIN');
     try {
-      const rows = await pg.unsafe(new PgDialect().sqlToQuery(statement).sql, new PgDialect().sqlToQuery(statement).params as any[]) as any[];
+      const d = new PgDialect(), pick = d.sqlToQuery(reservation.pick), apply = d.sqlToQuery(reservation.apply);
+      await pg.unsafe(pick.sql, pick.params as any[]);
+      const rows = await pg.unsafe(apply.sql, apply.params as any[]) as any[];
       expect(rows.map((r) => r.id)).toEqual([fleet[1]]);
     } finally { await pg.unsafe('ROLLBACK'); }
   });

@@ -205,6 +205,20 @@ export const DESTROY_SITES = {
   // In-process calls into DELETE /v1/sandboxes/:id: the route's tombstone above,
   // reached from code that is not the route. Each caller is its own entry, because
   // 'user-delete-sandbox' is only honest for a request the owner sent to the route.
+  // Managed PI (agents/): a session's own sandboxes. The volumes (state and
+  // workspace) are the session; its sandbox holds nothing they do not.
+  'agents-sandbox-delete': {
+    file: 'agents/provisioner.ts', sites: 1, safety: 'user-requested',
+    why: 'PlatinumProvisioner.deleteSandbox, through DELETE /v1/sandboxes/:id in-process as the session\'s caller: '
+       + 'DELETE /v1/sessions/:id (the owner deletes the session), or a sandbox replaced on the same volumes '
+       + '(gone, broken, would not start, or out of date while stopped: ensureWorker), or a sandbox a failed create '
+       + 'just made. The session\'s state and workspace live on its volumes, so no replaced sandbox holds data.',
+  },
+  'agents-session-delete': {
+    file: 'agents/service.ts', sites: 1, safety: 'user-requested',
+    why: 'DELETE /v1/sessions/:id: the owner deletes the session row (deleted_at), then its sandbox, volumes and '
+       + 'journaled history.',
+  },
   'api-runner-finish': {
     file: 'runners/apiRunner.ts', sites: 1, safety: 'user-requested',
     why: 'POST /v1/sandboxes/:id/runner/finish: the owner ends the runner VM it names (metadata runner=api); its cache forks '
@@ -315,6 +329,14 @@ export const DESTROY_SITES = {
        + 'save and again before the delete (any doubt gives the mark back), checks it still leads before each browser, and deletes through '
        + 'deleteBrowser, exactly as DELETE /v1/browsers/:id (the sandbox through DELETE /v1/sandboxes/:id first; a live child refuses it, the '
        + 'mark goes back and the browser is retried after 10 minutes).',
+  },
+  'org-erasure': {
+    file: 'orgErasure.ts', sites: 2, safety: 'user-requested',
+    why: 'the DPA Section 6 erasure of an org its owner deleted (org_tombstones), at least 30 days after the delete (the '
+       + 'return window, a constant), only while storage.org_erasure is on (default off; dry_run reports and writes nothing '
+       + 'else). The owner asked for the org to go and the contract says what then happens to its data: every sandbox of the '
+       + 'org is tombstoned with sandbox.delete, its objects deleted, and its row purged once its host and bill are done. '
+       + 'The tombstone is re-read before every step, so an org restored meanwhile is left alone; the builder org is never picked.',
   },
   'admin-purge-org-storage': {
     file: 'api/admin.ts', sites: 2, safety: 'user-requested',

@@ -76,7 +76,9 @@ test('a restricted browser\'s Chromium starts under a managed policy that blocks
     expect(JSON.parse(/echo '([^']+)'/.exec(line)![1])).toEqual(restrictedPolicy(port));
     // Before the proxy and Chromium start, after a restored guest has exported the create's env.
     expect(write).toBeLessThan(lines.findIndex((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile')));
-    expect(write).toBeLessThan(lines.findIndex((l) => l.includes('cdp-proxy.js')));
+    const starts = proxyStarts(lines);
+    expect(write).toBeLessThan(starts.release);
+    expect(write).toBeLessThan(starts.cold);
     const restored = lines.findIndex((l) => l.includes('restored from the template image'));
     expect(restored).toBeGreaterThan(-1);
     expect(write).toBeGreaterThan(restored);
@@ -121,6 +123,24 @@ const tmp = () => mkdtempSync(join(tmpdir(), 'pt-restricted-unit-'));
 // (the mixed-version test below).
 const PINNED = { generation: 5, filter: '22a120faa604cca2f2f3521030481cd4e16bf8e238fce65a992841e2cc4b598a', policy: 'eedb7f0e4bd5886d37838e525046cfc8212dc4eaeb07cf30e58bd7bb7348354e' };
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+
+/** Where a supervisor's CDP proxy starts doing anything: the release of a prestarted one (image.ts
+ *  PROXY_PRESTART) and the cold start after the restore. A prestarted proxy starts before the hold
+ *  but waits, parked at its first statement, until that release; its restart waits for the release's
+ *  env file. Those are the only proxy lines before the restore, which this checks too. */
+function proxyStarts(lines: string[]): { release: number; cold: number } {
+  const restored = lines.findIndex((l) => l.includes('restored from the template image'));
+  lines.forEach((l, i) => {
+    if (i < restored && l.includes('cdp-proxy.js')) {
+      const gated = l.includes('PT_PROXY_PRESTART_FIFO=') || lines.slice(Math.max(0, i - 3), i).some((p) => p.includes('until [ -f /run/pt-browser/prestart/release.env ]'));
+      expect({ line: l.trim(), gated }).toEqual({ line: l.trim(), gated: true });
+    }
+  });
+  return {
+    release: lines.findIndex((l) => l.includes("echo go >/run/pt-browser/prestart/go")),
+    cold: lines.findIndex((l, i) => i > restored && l.includes('cdp-proxy.js')),
+  };
+}
 
 /** restrictedStateCmd as `node` asks it, run for real on a guest's mark and policy file in `dir`
  *  (the network rules' check stands in as passed): its exit. */
@@ -466,7 +486,9 @@ test('a restricted browser\'s supervisor installs the rules before Chromium and 
     const at = lines.findIndex((l) => l.includes('restricted-net.sh'));
     expect(lines[at]).toBe(line);
     expect(at).toBeGreaterThan(lines.findIndex((l) => l.includes('restored from the template image')));
-    expect(at).toBeLessThan(lines.findIndex((l) => l.includes('cdp-proxy.js')));
+    const starts = proxyStarts(lines);
+    expect(at).toBeLessThan(starts.release);
+    expect(at).toBeLessThan(starts.cold);
     expect(at).toBeLessThan(lines.findIndex((l) => l.includes('/usr/bin/chromium') && !l.includes('warm-profile')));
   }
   expect(line.startsWith(`[ -z "$${CDP_ACCESS_ENV}" ] || `)).toBe(true);

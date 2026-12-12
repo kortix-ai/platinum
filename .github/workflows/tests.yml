@@ -324,6 +324,15 @@ jobs:
           [ "$GITHUB_EVENT_NAME" != pull_request ] || export TEST_COVERAGE_DIR="$RUNNER_TEMP/cov"
           find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | \
             TEST_SHARD="${{ matrix.shard }}/3" bash scripts/test-files.sh "$RUNNER_TEMP/api-unit" "$jobs" 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+      - name: packages/pi-worker tests (Managed PI worker, and the embedded bundle's drift guard)
+        if: matrix.shard == 1
+        working-directory: packages/pi-worker
+        # The worker ships inside apps/api (apps/api/src/agents/workerImage.generated.ts):
+        # test/embed.test.ts fails when that copy is behind this source.
+        run: |
+          set -o pipefail
+          bun install --frozen-lockfile
+          bun test 2>&1 | tee "$RUNNER_TEMP/pi-worker.log"
       - name: restricted CDP managed-policy e2e (real Chromium, a private mount namespace)
         if: matrix.shard == 1
         working-directory: apps/api
@@ -444,6 +453,9 @@ jobs:
       - name: install
         working-directory: apps/api
         run: bun install
+      - name: install packages/pi-worker (the local provisioner runs its worker from source)
+        working-directory: packages/pi-worker
+        run: bun install --frozen-lockfile
       - name: migrate the test DB
         working-directory: apps/api
         # Integration tests run against the REAL schema (INSERT INTO

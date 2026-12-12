@@ -3836,7 +3836,7 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
-            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            /** @description Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only. */
             pool?: string | null;
             /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
             poolFallback?: string | null;
@@ -5678,6 +5678,7 @@ export interface operations {
             query: {
                 path: string;
                 mode?: string;
+                stream?: "true";
             };
             header?: never;
             path: {
@@ -8357,7 +8358,7 @@ export interface operations {
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
                     allow_internet_access?: boolean;
                     region?: string;
-                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    /** @description Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
                     /**
                      * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.

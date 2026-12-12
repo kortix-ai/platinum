@@ -1315,6 +1315,8 @@ static blk64_t aligned_goal(uint64_t nblk, uint32_t phase, blk64_t hint)
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void put_be32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 
+#define JWIN_BLOCKS 256 /* 1 MiB at 4 KiB: one vold block */
+
 /*
  * The log occupies journal blocks [first, last) and wraps at last. A
  * fast-commit journal keeps its last s_num_fc_blks blocks for fast commits:
@@ -1330,8 +1332,25 @@ struct jrnl {
 	uint32_t incompat;
 	uint32_t csum_seed;
 	uint8_t *buf;
-	blk64_t *home; /* the journal's own fs blocks, sorted (jinc only) */
+	blk64_t *home; /* the journal's own fs blocks, sorted */
 	uint32_t nhome;
+	/*
+	 * The read window: up to JWIN_BLOCKS journal blocks from win_start, at
+	 * fs blocks [win_pstart, win_pstart + win_len), read in one frame. Each
+	 * pass walks the log in order, and one frame per log block was one
+	 * round trip to the host per block: a busy guest's log is tens of
+	 * thousands of blocks, three passes over it, and its crash-consistent
+	 * saves spent ~48 s here (prod, main2 2026-12-03). NULL: no window.
+	 */
+	uint8_t *win;
+	uint32_t win_start, win_len;
+	blk64_t win_pstart;
+	/*
+	 * exact: a logged block lands inside the journal itself (only a
+	 * crafted journal does that). Every copy is then written in log order,
+	 * as the kernel does, instead of only each block's last one.
+	 */
+	int exact;
 };
 
 static int jmap_cb(ext2_filsys f, blk64_t *blocknr, e2_blkcnt_t blockcnt, blk64_t ref_blk,
@@ -1346,11 +1365,46 @@ static int jmap_cb(ext2_filsys f, blk64_t *blocknr, e2_blkcnt_t blockcnt, blk64_
 	return 0;
 }
 
+static int jwin_has(const struct jrnl *j, uint32_t lblk)
+{
+	return j->win_len && lblk >= j->win_start && lblk - j->win_start < j->win_len;
+}
+
 static errcode_t jread(struct jrnl *j, uint32_t lblk, uint8_t *buf)
 {
 	if (lblk >= j->total || !j->map[lblk])
 		return EXT2_ET_BAD_BLOCK_NUM;
+	if (j->win && !jwin_has(j, lblk)) {
+		/*
+		 * The run of journal blocks from lblk that are contiguous on the
+		 * fs, inside it, and inside the journal, in one frame. A frame
+		 * that fails is read again as the one block asked for, so a bad
+		 * block further on fails only the read that reaches it.
+		 */
+		blk64_t p = j->map[lblk];
+		blk64_t fsblocks = ext2fs_blocks_count(fs->super);
+		uint32_t n = 1;
+		while (n < JWIN_BLOCKS && lblk + n < j->total && j->map[lblk + n] == p + n && p + n < fsblocks)
+			n++;
+		j->win_len = 0;
+		if (n > 1 && io_channel_read_blk64(fs->io, p, (int)n, j->win) == 0) {
+			j->win_start = lblk;
+			j->win_len = n;
+			j->win_pstart = p;
+		}
+	}
+	if (j->win && jwin_has(j, lblk)) {
+		memcpy(buf, j->win + (size_t)(lblk - j->win_start) * j->bs, j->bs);
+		return 0;
+	}
 	return io_channel_read_blk64(fs->io, j->map[lblk], 1, buf);
+}
+
+/* jwrote drops the window when a block written home lies in it. */
+static void jwrote(struct jrnl *j, blk64_t target)
+{
+	if (j->win_len && target >= j->win_pstart && target - j->win_pstart < j->win_len)
+		j->win_len = 0;
 }
 
 static uint32_t jwrap(struct jrnl *j, uint32_t b)
@@ -1516,6 +1570,75 @@ static int seqmap_has(struct revoke *r, uint64_t blk)
 }
 
 /*
+ * The last copy of each logged block: fs block -> the journal block that
+ * holds its last copy in the log (struct revoke's table, the journal block
+ * in a 64-bit side array). Within one log (shorter than one lap) a journal
+ * block holds at most one copy, so it names the copy whichever pass walks
+ * to it: pass 1 walks from the tail, pass 2 from the tail or a replay mark.
+ * The replay writes each block home once, from that copy. The kernel
+ * writes every copy in log order, so the last one is what the block holds
+ * after it; and a revoke covers every copy up to its sequence, so the last
+ * copy is revoked exactly when all of them are. A busy guest logs the same
+ * few hundred metadata blocks in thousands of transactions (prod, main2
+ * 2026-12-03: 122 blocks rewritten by a replay of ~48 s).
+ */
+struct lastcopy {
+	struct revoke t; /* seq unused */
+	uint64_t *at;
+};
+
+static size_t lastcopy_find(struct lastcopy *l, uint64_t blk)
+{
+	size_t i = revoke_slot(&l->t, blk);
+	while (l->t.blk[i] && l->t.blk[i] != blk + 1)
+		i = (i + 1) & (l->t.cap - 1);
+	return i;
+}
+
+static errcode_t lastcopy_put(struct lastcopy *l, uint64_t blk, uint64_t at)
+{
+	if (blk == UINT64_MAX)
+		return 0;
+	if ((l->t.n + 1) * 2 > l->t.cap) {
+		struct lastcopy nl = {0};
+		nl.t.cap = l->t.cap ? l->t.cap * 2 : 1024;
+		nl.t.blk = calloc(nl.t.cap, sizeof(uint64_t));
+		nl.at = calloc(nl.t.cap, sizeof(uint64_t));
+		if (!nl.t.blk || !nl.at) {
+			free(nl.t.blk);
+			free(nl.at);
+			return EXT2_ET_NO_MEMORY;
+		}
+		for (size_t i = 0; i < l->t.cap; i++) {
+			if (!l->t.blk[i])
+				continue;
+			size_t k = lastcopy_find(&nl, l->t.blk[i] - 1);
+			nl.t.blk[k] = l->t.blk[i];
+			nl.at[k] = l->at[i];
+			nl.t.n++;
+		}
+		free(l->t.blk);
+		free(l->at);
+		*l = nl;
+	}
+	size_t i = lastcopy_find(l, blk);
+	if (!l->t.blk[i]) {
+		l->t.blk[i] = blk + 1;
+		l->t.n++;
+	}
+	l->at[i] = at;
+	return 0;
+}
+
+static int lastcopy_is(struct lastcopy *l, uint64_t blk, uint64_t at)
+{
+	if (!l->t.cap)
+		return 0;
+	size_t i = lastcopy_find(l, blk);
+	return l->t.blk[i] && l->at[i] == at;
+}
+
+/*
  * An incremental replay (a replay mark). Every crash cut of a running guest
  * replays its journal from the guest's own log tail, and the guest moves its
  * tail only as it checkpoints: each cut replayed again every transaction the
@@ -1595,7 +1718,7 @@ static int in_journal(const struct jrnl *j, uint64_t blk)
  * needing recovery rather than marked clean over a partial replay.
  */
 static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, uint32_t *end_seq,
-		       struct revoke *rv, uint32_t *replayed, struct jinc *inc)
+		       struct revoke *rv, struct lastcopy *lc, uint32_t *replayed, struct jinc *inc)
 {
 	uint32_t blk = start, start_seq = seq;
 	if (pass == 0 && inc && inc->on && seq == inc->seq) {
@@ -1652,7 +1775,19 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 				off += tsz;
 				if (!(flags & JBD2_FLAG_SAME_UUID))
 					off += 16;
+				if (pass == 1) {
+					/* blk: the journal block holding this copy. */
+					if (in_journal(j, target))
+						j->exact = 1;
+					errcode_t perr = lastcopy_put(lc, target, blk);
+					if (perr)
+						return perr;
+				}
 				if (pass == 2 && !revoked(rv, target, seq)) {
+					/*
+					 * Every copy is read and checked, as before; only
+					 * the last copy of a block is written home.
+					 */
 					errcode_t rerr = jget(j, blk, data, "journal replay: a logged block is not in the journal");
 					if (rerr)
 						return rerr;
@@ -1672,9 +1807,12 @@ static errcode_t jpass(struct jrnl *j, int pass, uint32_t start, uint32_t seq, u
 						}
 						revoke_add(&inc->wrote, target, seq);
 					}
-					errcode_t err = io_channel_write_blk64(fs->io, target, 1, data);
-					if (err)
-						return err;
+					if (j->exact || lastcopy_is(lc, target, blk)) {
+						errcode_t err = io_channel_write_blk64(fs->io, target, 1, data);
+						if (err)
+							return err;
+						jwrote(j, target);
+					}
 					(*replayed)++;
 				}
 				blk = jwrap(j, blk + 1);
@@ -1846,6 +1984,7 @@ static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 	struct ext2_inode jinode;
 	struct jrnl j = {0};
 	struct revoke rv = {0};
+	struct lastcopy lc = {0};
 	uint8_t *sb;
 	errcode_t err;
 	uint32_t start, seq, end_seq = 0, dummy = 0, maxlen;
@@ -1871,17 +2010,17 @@ static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 				    NULL, jmap_cb, &j);
 	if (err)
 		goto out;
-	if (inc) {
-		j.home = malloc((size_t)(j.total ? j.total : 1) * sizeof(blk64_t));
-		if (!j.home) {
-			err = EXT2_ET_NO_MEMORY;
-			goto out;
-		}
-		for (uint32_t i = 0; i < j.total; i++)
-			if (j.map[i])
-				j.home[j.nhome++] = j.map[i];
-		qsort(j.home, j.nhome, sizeof(blk64_t), cmp_blk64);
+	j.home = malloc((size_t)(j.total ? j.total : 1) * sizeof(blk64_t));
+	if (!j.home) {
+		err = EXT2_ET_NO_MEMORY;
+		goto out;
 	}
+	for (uint32_t i = 0; i < j.total; i++)
+		if (j.map[i])
+			j.home[j.nhome++] = j.map[i];
+	qsort(j.home, j.nhome, sizeof(blk64_t), cmp_blk64);
+	/* Without the window it replays as before: slower, the same. */
+	j.win = malloc((size_t)JWIN_BLOCKS * j.bs);
 	err = jget(&j, 0, sb, "journal replay: the journal has no superblock");
 	if (err)
 		goto out;
@@ -1958,7 +2097,7 @@ static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 		err = jfail("journal replay: the log start is out of range");
 		goto out;
 	}
-	err = jpass(&j, 0, start, seq, &end_seq, &rv, &dummy, inc);
+	err = jpass(&j, 0, start, seq, &end_seq, &rv, &lc, &dummy, inc);
 	if (err)
 		goto out;
 	/*
@@ -1993,11 +2132,11 @@ static errcode_t replay_journal(uint32_t *replayed, struct jinc *inc)
 	if (inc && inc->on && v2 && j.bs == 4096 && !memcmp(sb + 48, inc->uuid, 16) && inc->found &&
 	    inc->found_blk == inc->blk)
 		inc->used = 1;
-	err = jpass(&j, 1, start, seq, &end_seq, &rv, &dummy, NULL);
+	err = jpass(&j, 1, start, seq, &end_seq, &rv, &lc, &dummy, NULL);
 	if (!err && inc && inc->used)
-		err = jpass(&j, 2, inc->blk, inc->seq, &end_seq, &rv, replayed, inc);
+		err = jpass(&j, 2, inc->blk, inc->seq, &end_seq, &rv, &lc, replayed, inc);
 	else if (!err)
-		err = jpass(&j, 2, start, seq, &end_seq, &rv, replayed, inc);
+		err = jpass(&j, 2, start, seq, &end_seq, &rv, &lc, replayed, inc);
 	if (err)
 		goto out;
 	if (inc) {
@@ -2074,9 +2213,12 @@ out:
 	free(j.map);
 	free(j.home);
 	free(j.buf);
+	free(j.win);
 	free(sb);
 	free(rv.blk);
 	free(rv.seq);
+	free(lc.t.blk);
+	free(lc.at);
 	return err;
 }
 

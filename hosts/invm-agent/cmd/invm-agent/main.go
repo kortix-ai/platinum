@@ -308,6 +308,9 @@ func main() {
 	// Every child inherits these from the agent (childenv.go). Only the agent
 	// itself: the helpers above are short-lived commands a user may ^C.
 	handleJobControlSignals()
+	// The last process the kernel's OOM killer takes; what it starts for the
+	// user is not protected with it.
+	protectAgentFromOOM() // control.go
 	// A root freeze the agent this one replaced was holding (an execve, a
 	// respawn) gets its watchdog back before anything else runs.
 	adoptRootFreeze()
@@ -707,12 +710,12 @@ func handlePTY(c net.Conn, r req) {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
 	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
+	var ptmx *os.File
+	var err error
+	if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { ptmx, err = pty.Start(cmd); return err }); err != nil { // control.go
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	toWorkCgroup(cmd.Process.Pid) // control.go
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -874,14 +877,14 @@ func runExec(args []string, timeoutMs int, capture *execCapture) execDone {
 	// Shell convention: 127 = command not found. Without this, "bad-binary"
 	// returned {ok:false, exit_code:0} — callers that check exit_code instead
 	// of ok would think the command succeeded.
-	if err := cmd.Start(); err != nil {
+	var err error
+	if cmd, err = startWork(cmd, (*exec.Cmd).Start); err != nil { // control.go
 		outR.Close()
 		outW.Close()
 		errR.Close()
 		errW.Close()
 		return early(resp{OK: false, Error: err.Error(), ExitCode: 127})
 	}
-	toWorkCgroup(cmd.Process.Pid) // control.go
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()

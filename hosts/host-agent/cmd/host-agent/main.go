@@ -2440,6 +2440,7 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 // host-agent restarts and sandbox deletes.
 func reapStaleVM(sandboxID string) {
 	defer forgetSandboxDiskLimits(sandboxID) // vm_disklimits.go
+	defer forgetSandboxGuestSRSO(sandboxID)  // guest_srso.go
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
@@ -2875,9 +2876,13 @@ func handle(ctx context.Context, c hostCommand) {
 	// builds gets them (vm_disklimits.go). A command without them forgets any.
 	if vmLifecycleOps[c.Op] {
 		noteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)
+		// And the guest SRSO mode the control plane chose for its cold boot
+		// (guest_srso.go), or none.
+		noteSandboxGuestSRSO(c.Op, sbxLabel, c.Payload)
 	}
 	if c.Op == "sandbox.delete" || c.Op == "sandbox.archive" || c.Op == "sandbox.delete_dir" {
 		defer forgetSandboxDiskLimits(sbxLabel)
+		defer forgetSandboxGuestSRSO(sbxLabel)
 	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
@@ -6170,6 +6175,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// Guest IPv6 (guestip6.go): empty when the host has none or the sandbox has
 	// a restrictive egress policy.
 	netCmdline += guestIP6Cmdline(ip, egressRefusesIP6(egress))
+	// The guest kernel's SRSO mode, when the control plane asked for this
+	// sandbox's boot and this host has the microcode (guest_srso.go).
+	netCmdline += guestSRSOArgFor(sandboxID)
 
 	// User env is injected via overlay file (above, just after rootfs clone),
 	// or over vsock for a volume root (bootenv.go), NOT via kernel cmdline —
@@ -7490,6 +7498,8 @@ func recoverRunningVMs() {
 	// downgrades a stateful resume to a cold restore-from-backup and the user
 	// loses their guest RAM (2026-08-07).
 	reserveIPsFromStoppedSnaps()
+	// And the addresses baked into this host's snapshot templates.
+	refreshTemplateIPClaims()
 
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {

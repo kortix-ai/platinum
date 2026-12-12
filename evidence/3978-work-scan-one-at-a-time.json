@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "work-scan-one-at-a-time",
+  "pr": 3978,
+  "commit": "606548580e8e2ad3256e4ccc86aa9a8e01a44b9b",
+  "claim": "ptxp placement and cleanup share one scan of /work and pace deletions on io pressure: a settled scan of 24 checkouts took 871 ms vs 1879 ms full.",
+  "metrics": [
+    {
+      "name": "placement scan of a box's 24 checkouts (23 linked worktrees), full (settled list removed) vs settled",
+      "unit": "ms",
+      "before": 1879,
+      "after": 871,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-12-11T20:24Z/2026-12-11T20:40Z",
+      "source": "python3 -I verify/experience/housekeeping/run.py --api https://api.platinum.dev --profile default --allow-prod --bin ptxp-x86_64-linux --ptxp ptxp-macos (throwaway e2e-hk-87dd95, 16 vCPU/64 GB, v2 layout; deleted afterwards), phase 3: `ptxp work keep` timed after `rm -f /scratch/.pt/settled` (full) and with it (settled; settled-again 867 ms). Binary ptxp 0.2.5737 (363b16324231): this PR with #3979 and #3992 on top, ptxp/ tree identical to this stack's head"
+    },
+    {
+      "name": "a paced deletion of one folder with io full avg10 at 90% (pt-guard ceiling 50, PACE_MAX 3 s)",
+      "unit": "ms",
+      "after": 3019,
+      "n": 1,
+      "where": "prod",
+      "source": "giga run 20261211T203448-2ff988 (python3 giga.py run --target prod --check ptxp.housekeeping.rebuildable_and_paced_deletions): del_paced against a fake /proc/pressure/io (PT_PSI_IO); at avg10 1% the same deletion took 9 ms"
+    },
+    {
+      "name": "io full pressure (avg10) while the agent's first pass deleted 53.2 GB of build output",
+      "unit": "percent",
+      "after": 1.82,
+      "n": 19,
+      "where": "prod",
+      "source": "the same e2e, phase 1: /proc/pressure/io every 2 s on the box during the agent's pass; p95 1.49%, 0 samples at or over the guard's 50% ceiling"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_ptxp_housekeeping.py::ptxp.housekeeping.rebuildable_and_paced_deletions",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target prod --check ptxp.housekeeping.rebuildable_and_paced_deletions (run 20261211T203448-2ff988)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GIGA_PTXP_SRC=main's ptxp/crates/ptxp/src (943d1143c06c): FAIL 'pace.sh is not in ...: this commit ships no pace.sh' (run 20261211T203507-701791): main walks /work with find and deletes unpaced"
+    },
+    {
+      "id": "ptxp/crates/ptxp/src/workscan.rs::checkouts_are_found_through_git_without_entering_any, one_holds_the_lock_and_a_waiter_gets_it_when_it_is_let_go, deletions_wait_on_io_pressure_and_never_starve, a_build_holds_back_only_its_own_checkout",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test --workspace (rust 1.95.0, macOS; 955 passed, 0 failed on the stack's head)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-prod",
+      "commit": "606548580e8e2ad3256e4ccc86aa9a8e01a44b9b",
+      "detail": "giga check on a fresh pt-base sandbox in prod: the scripts this commit ships found only the ignored, untracked build folders of a worktree (never a tracked node_modules) and paced a deletion 3019 ms at 90% io full, 9 ms at 1%",
+      "source": "giga run 20261211T203448-2ff988",
+      "result": "pass"
+    },
+    {
+      "kind": "live-prod",
+      "commit": "606548580e8e2ad3256e4ccc86aa9a8e01a44b9b",
+      "detail": "housekeeping e2e on throwaway e2e-hk-87dd95 with the stack built from this PR up: placement's first scan 4.9 s over 23 checkouts, settled 871 ms, full 1879 ms; box, home and work volume deleted (sandbox GET 404)",
+      "source": "verify/experience/housekeeping/run.py, result JSON kept by the operator",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the scan lock and the git-registry scan on a /work of main2's size (4.7M files)",
+      "why": "the e2e fixture has 30 worktrees; main2's first scan took about 17 min before this change, and the effect there is measured only once a release reaches it"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "ptxp runs inside PTXP boxes and is released by ptxp-release, not by the control-plane or host rollout the gate measures"
+    }
+  ],
+  "rollback": "Revert the squash commit on main; ptxp boxes pick up the previous build at their next ptxp update. No stored state changes: /run/pt/work.lock and /scratch/.pt/settled are recreated or ignored.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3978",
+    "docs/internal/storage-classes.md"
+  ]
+}

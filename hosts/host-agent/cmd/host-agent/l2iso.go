@@ -249,6 +249,7 @@ func ensureL2Isolation() error {
 		removeNat6()
 	}
 	ensureBridgeGateway6(!guestIP6Disabled())
+	ensureBridgeNeighProbe(l2iso.BridgeIface)
 	setGuestIP6Status(guestIP6Status{On: ip6.On(), Uplink: ip6.Uplink, Reason: why})
 	ignoreGuestRouterAdverts()
 	return nil

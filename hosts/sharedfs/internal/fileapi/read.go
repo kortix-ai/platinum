@@ -76,6 +76,9 @@ func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
 // client id.
 func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
+	if err == nil && a.cfg.TLS != nil {
+		nc, err = a.cfg.TLS.Client(nc, 5*time.Second)
+	}
 	if err != nil {
 		return nil, err
 	}

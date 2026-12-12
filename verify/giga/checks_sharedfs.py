@@ -511,6 +511,40 @@ def format2_files_round_trip(ctx):
         vols.cleanup()
 
 
+@check("volume.shared.chunked_files_round_trip", "volume", kind="correctness", cost="light")
+def chunked_files_round_trip(ctx):
+    """Files of one chunk and of several (a tail and a zero run between random runs) written
+    through a shared volume's files API go through metad's chunk store, and with it the copy to a
+    paired metad when it runs with -peer (hosts/sharedfs/internal/metad/pair.go); each reads back
+    byte for byte, overwritten whole the new bytes read back, and the listing names every size."""
+    from checks_deep_volumes import get, put
+    import hashlib, os
+    vols = Vols(ctx)
+    try:
+        v = _volume(ctx, vols, "chunks")
+        files = {
+            "/one.bin": os.urandom(1 << 20),
+            "/d/multi.bin": os.urandom((3 << 20) + 123_457) + bytes(300_000) + os.urandom(200_000),
+        }
+        for rnd in range(2):
+            for p, data in files.items():
+                code, b, _ = put(ctx, v, p, data, mkdirs="true")
+                if code not in (200, 201):
+                    raise Fail(f"PUT {p} (round {rnd}) -> {code}: {str(b)[:160]}")
+            for p, data in files.items():
+                code, body, _ = get(ctx, v, p)
+                if code != 200 or hashlib.sha256(body or b"").digest() != hashlib.sha256(data).digest():
+                    raise Fail(f"GET {p} (round {rnd}) -> {code}, {len(body or b'')} bytes, not the {len(data)} written")
+            files = {p: os.urandom(len(d)) for p, d in files.items()}
+        code, ls, _ = ctx.req("GET", f"/v1/volumes/{v}/files?path=/&recursive=true")
+        sizes = {e.get("path"): e.get("size") for e in (ls or {}).get("entries", [])} if code == 200 else {}
+        for p, d in files.items():
+            if sizes.get(p) != len(d):
+                raise Fail(f"listing -> {code}: {p} size {sizes.get(p)!r}, want {len(d)}")
+    finally:
+        vols.cleanup()
+
+
 @check("volume.shared.put_past_request_cap_reads_back", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def put_past_request_cap_reads_back(ctx):
     """A shared volume takes a 200 MB file as one files-API PUT (past the 128 MiB request-body cap
@@ -736,6 +770,79 @@ def small_fsyncs_read_back(ctx):
         if res.strip() != "ok":
             raise Fail(f"the sandbox on {hosts[1]} read {res.strip()[:100]!r} for the {size}-byte file "
                        f"{hosts[0]} fsynced (sha256 {sha[:16]})")
+    _run(ctx, body)
+
+
+BULK_WRITE = """import hashlib, json, os, sys, time
+m, big, med, n_med = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+os.makedirs(m + "/bulk/med", exist_ok=True)
+def write(path, mib, fsync):
+    h = hashlib.sha256()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    for _ in range(mib):
+        b = os.urandom(1 << 20)  # unique and incompressible: no dedupe, no zstd shortcut
+        h.update(b)
+        os.write(fd, b)
+    if fsync:
+        os.fsync(fd)
+    os.close(fd)
+    return h.hexdigest()
+t = time.time()
+shas = {"big.bin": write(m + "/bulk/big.bin", big, True)}
+big_s = time.time() - t
+t = time.time()
+for i in range(n_med):
+    shas["med/f%03d" % i] = write(m + "/bulk/med/f%03d" % i, med, False)
+med_s = time.time() - t
+print(json.dumps({"big_mibps": round(big / big_s, 1), "med_files_s": round(n_med / med_s, 1), "shas": shas}))"""
+
+BULK_READ = """import hashlib, json, sys
+m, want = sys.argv[1], json.load(open(sys.argv[2]))
+bad = []
+for name, sha in sorted(want.items()):
+    h = hashlib.sha256()
+    with open(m + "/bulk/" + name, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    if h.hexdigest() != sha:
+        bad.append(name)
+print(json.dumps({"bad": bad, "n": len(want)}))"""
+
+
+@check("volume.shared.bulk_writes_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def bulk_writes_read_back(ctx):
+    """A writer on one host writes a 512 MiB file (1 MiB writes of unique random bytes, one fsync)
+    and 64 files of 4 MiB (each published at close); a sandbox on another host must read every
+    byte back (sha256 per file). Each file is a run of whole chunks, PUT through the chunk path a
+    metad pair streams to its peer and uploads once (hosts/sharedfs/internal/metad/pair.go).
+    Metrics: shared_bulk_512m_write_mibps (write to the end of the fsync) and
+    shared_bulk_4m_files_per_s."""
+    def body(vols):
+        hosts = _need_hosts(ctx, 2)[:2]
+        v = _volume(ctx, vols, "bulk")
+        got = _place(ctx, hosts, 1, shape=(2, 2048, 10))
+        w, r = got[hosts[0]][0], got[hosts[1]][0]
+        _pmap(lambda s: _attach(ctx, s, v), [w, r])
+        ctx.exec(w, f"cat > /tmp/bulkw.py <<'PYEOF'\n{BULK_WRITE}\nPYEOF")
+        out, _, _ = ctx.exec(w, f"python3 /tmp/bulkw.py {MNT} 512 4 64", timeout_ms=600000)
+        try:
+            res = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"writer on {hosts[0]}: {out[:200]!r}")
+        ctx.metric("shared_bulk_512m_write_mibps", res["big_mibps"])
+        ctx.metric("shared_bulk_4m_files_per_s", res["med_files_s"])
+        ctx.exec(r, f"cat > /tmp/bulkr.py <<'PYEOF'\n{BULK_READ}\nPYEOF\ncat > /tmp/bulk.json <<'JEOF'\n{json.dumps(res['shas'])}\nJEOF")
+        out, _, _ = ctx.exec(r, f"python3 /tmp/bulkr.py {MNT} /tmp/bulk.json", timeout_ms=600000)
+        try:
+            chk = json.loads(out.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"reader on {hosts[1]}: {out[:200]!r}")
+        if chk["bad"] or chk["n"] != 65:
+            raise Fail(f"the sandbox on {hosts[1]} read wrong bytes in {chk['bad'][:5]} of the {chk['n']} files "
+                       f"{hosts[0]} wrote")
     _run(ctx, body)
 
 

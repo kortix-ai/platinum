@@ -28,6 +28,8 @@ import { internalRequest } from '../internalRequest';
 import { auditAs } from '../audit';
 import { SigV4BodyError, credentialKey, parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from '../sigv4';
 import { orgS3WriteDecision } from '../writeLimit';
+import { S3Err, archiveBinding, archiveRequest } from '../vol/s3Archive';
+import { scopedVolumeIds } from '../volumeScope';
 import { scopeAllows } from '../scopes';
 import { orgVolumesEnabled, volumesAvailable } from '../config';
 import { getOrgSuspension } from '../orgSuspension';
@@ -36,6 +38,7 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
+import { VOLUME_ID_RE } from '../vol/paths';
 import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
@@ -54,6 +57,7 @@ import {
 } from '../vol/s3Objects';
 import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
 import type { VolumeRecord } from '../vol/commits';
+import { LAT_MAX_BYTES, recordS3Answer } from '../vol/volApiStats';
 
 export const VOLUME_S3_PATH = '/v1/s3';
 const NS = 'http://s3.amazonaws.com/doc/2006-03-01/';
@@ -91,10 +95,6 @@ export async function volumeS3Credential(apiKeyId: string): Promise<{ access_key
 }
 
 // ── errors and XML ──────────────────────────────────────────────────────────
-
-class S3Err extends Error {
-  constructor(readonly status: number, readonly code: string, message: string, readonly headers: Record<string, string> = {}) { super(message); }
-}
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 /** A character reference names a Unicode scalar value, or the document is MalformedXML (never a RangeError's 500). */
@@ -175,7 +175,8 @@ export function describeError(e: unknown, depth = 0): string {
 
 // ── the request ─────────────────────────────────────────────────────────────
 
-type Target = { bucket: string; key: string };
+const ARCHIVE_PATH = '/v1/s3-archive';
+type Target = { archive?: boolean; bucket: string; key: string };
 
 /** Whether `host` (a Host header, port and all) is the S3 host, s3.<domain>, where every path is /<bucket>/<key>. Pure. */
 export function isS3Host(host: string): boolean {
@@ -186,15 +187,17 @@ export function isS3Host(host: string): boolean {
 function s3Target(req: Request): Target | null {
   const url = new URL(req.url);
   let path: string;
-  if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
+  const archive = url.pathname.startsWith(ARCHIVE_PATH + '/') && !isS3Host(req.headers.get('host') ?? url.host);
+  if (archive) path = url.pathname.slice(ARCHIVE_PATH.length);
+  else if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
   else if (url.pathname === VOLUME_S3_PATH || url.pathname.startsWith(`${VOLUME_S3_PATH}/`)) path = url.pathname.slice(VOLUME_S3_PATH.length) || '/';
   else return null;
   const rest = path.replace(/^\//, '');
   const i = rest.indexOf('/');
   try {
-    return { bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
+    return { archive, bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
   } catch {
-    return { bucket: '\0', key: '' };
+    return { archive, bucket: '\0', key: '' };
   }
 }
 
@@ -298,7 +301,7 @@ function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
 
-const OBJECT_LOCK_HEADERS = ['x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
+const OBJECT_LOCK_HEADERS = ['x-amz-bucket-object-lock-enabled', 'x-amz-bypass-governance-retention', 'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
 
 const SUBRESOURCES_SERVED = new Set([
   'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner', 'marker',
@@ -331,11 +334,40 @@ export function volumeS3Front(dispatch: Dispatch) {
   return async (c: any, next: () => Promise<void>) => {
     const t = s3Target(c.req.raw);
     if (!t) return next();
+    const started = performance.now();
     const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    noteAnswer(c.req.raw, res, performance.now() - started);
     // Errors, listings and 304s too: nothing the S3 front answers is a page.
     for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
     return res;
   };
+}
+
+/** Answers that are a throttle (503 SlowDown): the client's to slow down, not our failure. */
+const throttled = new WeakSet<Response>();
+
+/** A size header as a byte count, or null when absent or not a number. */
+const sizeOf = (v: string | null) => (v !== null && /^\d+$/.test(v) ? Number(v) : null);
+
+/**
+ * Count one answer for alerting (vol/volApiStats.ts). Latency is the time to
+ * the answer's headers, sampled only for a GET/HEAD/PUT of at most
+ * LAT_MAX_BYTES: a big object's time is its size, not our health.
+ */
+export function noteAnswer(req: Request, res: Response, ms: number, now = Date.now()): void {
+  const m = req.method;
+  let small = false;
+  if (m === 'HEAD') small = true;
+  else if (m === 'GET') {
+    // An error answer is a short XML body that carries no length here.
+    const n = sizeOf(res.headers.get('content-length'));
+    small = n !== null ? n <= LAT_MAX_BYTES : res.status >= 400;
+  }
+  else if (m === 'PUT') {
+    const n = sizeOf(req.headers.get('x-amz-decoded-content-length')) ?? sizeOf(req.headers.get('content-length'));
+    small = n !== null && n <= LAT_MAX_BYTES;
+  }
+  recordS3Answer(res.status, throttled.has(res), small ? ms : null, now);
 }
 
 async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: AuthCtx) => void): Promise<Response> {
@@ -344,13 +376,19 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
   const resource = `/${t.bucket}${t.key ? `/${t.key}` : ''}`;
   // CORS answer headers for this call, once its bucket's rules are known.
   let cors: Record<string, string> = {};
-  const fail = (e: S3Err) => req.method === 'HEAD'
-    ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
-    : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...cors, ...e.headers });
+  const fail = (e: S3Err) => {
+    const res = req.method === 'HEAD'
+      ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
+      : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...cors, ...e.headers });
+    if (e.code === 'SlowDown') throttled.add(res);
+    return res;
+  };
+  if (t.archive && (unsigned(req) || req.method === 'OPTIONS')) return fail(new S3Err(403, 'AccessDenied', 'signed archive requests only'));
   if (req.method === 'OPTIONS') {
     try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
   }
   try {
+    if (unsigned(req)) return await anonymousRead(req, t, dispatch, rid, (h) => { cors = h; });
     const sig = parseSigV4(req, { presign: true, streaming: true });
     if (!sig) throw new S3Err(403, 'AccessDenied', 'the request is not signed with AWS Signature Version 4, or its signature has expired');
     const write = req.method !== 'GET' && req.method !== 'HEAD';
@@ -374,6 +412,33 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     }
     seen(auth);
     const { volume, volumeRead } = volumeOnce(auth.orgId, t.bucket);
+    if (t.archive) {
+      const deny = () => new S3Err(403, 'AccessDenied', 'archive access denied');
+      if (grant || sig.presigned || !volumesAvailable() || !orgVolumesEnabled(auth.orgId) ||
+          !Array.isArray(auth.scopes) || !scopeAllows(auth.scopes, 'volumes', write ? 'write' : 'read')) throw deny();
+      const { b, admin } = await archiveBinding(auth.orgId, t.bucket, auth.apiKeyId);
+      const ids = scopedVolumeIds(auth.scopes);
+      if (ids.length && !ids.includes(b.volumeId)) throw deny();
+      const ctx: Ctx = { req, q: url.searchParams, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key,
+        rid, fwd: new Headers(), grant, volume, volumeRead };
+      if (write && !orgS3WriteDecision(auth.orgId).ok) throw new S3Err(503, 'SlowDown', 'too many writes');
+      if (!write && await getOrgSuspension(auth.orgId)) throw deny();
+      const vol = write ? await writableVolume(ctx, true) : await volume();
+      if (!vol || vol.id !== b.volumeId || (req.headers.has('x-amz-copy-source') && configOf(vol).upload)) throw deny();
+      let res: Response | undefined;
+      try {
+        res = await archiveRequest(b, admin, t.key, req, sig, signingKey, (n, type) => uploadAllowed(ctx, n, type));
+      } finally {
+        if (write) await auditAs(auth, req.headers, 'volume.s3.archive', {
+          resourceType: 'volume', resourceId: vol.id, status: res?.ok ? 'ok' : 'error',
+          metadata: { method: req.method, key: t.key, operation: [...ctx.q.keys()].filter(k => ['versioning', 'object-lock', 'lifecycle', 'retention', 'legal-hold'].includes(k)),
+            version: ctx.q.get('versionId') ?? res?.headers.get('x-amz-version-id'), bypass: req.headers.get('x-amz-bypass-governance-retention') === 'true' },
+        });
+      }
+      for (const [k, v] of Object.entries(guardObjectHeaders(Object.fromEntries(res.headers)))) res.headers.set(k, v);
+      res.headers.set('x-amz-request-id', rid);
+      return res;
+    }
     const origin = req.headers.get('origin');
     if (origin && t.bucket) {
       cors = await volume().then((v) => {
@@ -386,11 +451,18 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
       if (!SUBRESOURCES_SERVED.has(k) && !(sig.presigned && k.startsWith('x-amz-meta-'))) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
     }
     const q = url.searchParams;
-    versionOk(q.get('versionId'));
+    for (const id of q.getAll('versionId')) versionOk(id);
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
     const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume, volumeRead };
     if (grant) await withinGrant(ctx, grant);
+    noObjectLock(ctx);
+    if (req.method === 'PUT' || req.method === 'POST') {
+      const match = req.headers.get('if-match');
+      const none = req.headers.get('if-none-match');
+      if (match !== null && (match === '"absent"' || !/^(?:\*|"[^",*]+")$/.test(match))) throw new S3Err(400, 'InvalidRequest', 'expected If-Match: * or one quoted ETag');
+      if (none !== null && (none !== '*' || match !== null)) throw new S3Err(400, 'InvalidRequest', 'expected If-None-Match: * alone');
+    }
     // One S3 call is one write against the org's S3 object write budget
     // (writeLimit.ts orgS3WriteDecision; never the mutation budget a sandbox
     // create draws from), however many files-API requests it takes (those are
@@ -434,6 +506,64 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
 }
 
 const configOf = (v: Pick<VolumeRecord, 's3Config'>): S3Config => (v.s3Config ?? {}) as S3Config;
+
+// ── public-read volumes ─────────────────────────────────────────────────────
+
+/** A request that carries no credential at all: no Authorization header, no presigned query. */
+const unsigned = (req: Request) => !req.headers.has('authorization') && !new URL(req.url).searchParams.has('X-Amz-Credential') && !new URL(req.url).searchParams.has('X-Amz-Signature');
+
+/** How long a CDN or browser may keep an anonymous read, unless the object was written with its own Cache-Control. */
+export const PUBLIC_READ_CACHE_CONTROL = 'public, max-age=300';
+
+/**
+ * The live volume `id` names, when its S3 configuration says public_read;
+ * else null. By id only: a name is unique within its org alone, and an
+ * unsigned request names no org.
+ */
+async function publicVolume(id: string): Promise<VolumeRecord | null> {
+  if (!VOLUME_ID_RE.test(id)) return null;
+  const [row] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, id)).limit(1);
+  const vol = row ? await resolveVolume(row.orgId, id) : null;
+  return vol && configOf(vol).public_read === true ? vol : null;
+}
+
+/**
+ * An unsigned GET or HEAD of one object in a public-read volume, at
+ * /<volume id>/<key>. Read through the files API as the volume's org with
+ * volumes:read only, so its gates (volumes switched off, the org's file rate)
+ * hold. Nothing else is answered unsigned: no listing, no write, no bucket
+ * call. A volume that is missing, private, or not named by id is refused
+ * with one answer, the same for each; a missing key of a public volume is
+ * NoSuchKey. The query is ignored (a cache-buster is not an error), so a
+ * response-* override cannot change what a public object is served as.
+ */
+async function anonymousRead(req: Request, t: Target, dispatch: Dispatch, rid: string, setCors: (h: Record<string, string>) => void): Promise<Response> {
+  const noStore = { 'cache-control': 'no-store' };
+  const refused = new S3Err(403, 'AccessDenied', 'Access Denied', noStore);
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || !t.key) throw refused;
+  const vol = await publicVolume(t.bucket);
+  if (!vol) throw refused;
+  const origin = req.headers.get('origin');
+  const rule = origin ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
+  if (rule) setCors(corsHeaders(rule, origin!));
+  const auth: AuthCtx = { orgId: vol.orgId, apiKeyId: null, role: 'org', scopes: ['volumes:read'] };
+  const fwd = new Headers();
+  for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
+  const ctx: Ctx = {
+    req, q: new URLSearchParams(), auth, dispatch, sig: { presigned: false } as SigV4Request, signingKey: Buffer.alloc(0),
+    bucket: vol.id, key: t.key, rid, fwd, grant: null, volume: async () => vol, volumeRead: () => vol,
+  };
+  let res: Response;
+  try {
+    res = await getObject(ctx, req.method === 'HEAD');
+  } catch (e) {
+    if (e instanceof S3Err && e.code === 'NoSuchBucket') throw refused;
+    if (e instanceof S3Err) Object.assign(e.headers, noStore);
+    throw e;
+  }
+  if (!res.headers.has('cache-control')) res.headers.set('cache-control', PUBLIC_READ_CACHE_CONTROL);
+  return res;
+}
 
 /**
  * The bucket a credential names, without its signature (a preflight carries
@@ -623,13 +753,12 @@ function route(ctx: Ctx): Promise<Response> {
   if (m === 'GET' || m === 'HEAD') return q.has('uploadId') ? listParts(ctx) : getObject(ctx, m === 'HEAD');
   if (m === 'PUT') {
     if (q.has('uploadId') || q.has('partNumber')) return uploadPart(ctx);
-    noObjectLock(ctx);
     if (req.headers.has('x-amz-copy-source')) return copyObject(ctx);
     return putObject(ctx);
   }
   if (m === 'DELETE') return q.has('uploadId') ? abortUpload(ctx) : deleteObject(ctx);
   if (m === 'POST') {
-    if (q.has('uploads')) { noObjectLock(ctx); return createMultipart(ctx); }
+    if (q.has('uploads')) return createMultipart(ctx);
     if (q.has('uploadId')) return completeMultipart(ctx);
   }
   throw new S3Err(405, 'MethodNotAllowed', `${m} is not served on an object`);
@@ -1213,6 +1342,12 @@ async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
+  // This small parser accepts only the SDK subset. Validate the entire
+  // document before dispatch so a historical delete cannot target a live file.
+  if (xml.includes('<!')) throw new S3Err(400, 'MalformedXML', 'unsupported XML construct');
+  if (/<(?:[^<>\s:]+:)?VersionId\b/.test(xml.replaceAll('<VersionId>null</VersionId>', ''))) {
+    throw new S3Err(400, 'InvalidArgument', 'Invalid version id specified');
+  }
   const quiet = /<Quiet>\s*true\s*<\/Quiet>/i.test(xml);
   const keys: string[] = [];
   for (const m of xml.matchAll(/<Object>([\s\S]*?)<\/Object>/g)) {
@@ -1344,11 +1479,26 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
   // The sources' openers, taken once: the whole file reopened always reads
   // them, never a segment list that now holds `whole` itself (that reopened
   // itself without end and held the event loop).
+  const match = c.req.headers.get('if-match');
+  const none = c.req.headers.get('if-none-match');
+  const overwrite = none === null;
   const sources = segments.map((sg) => sg.open);
   const whole = () => concat(sources);
   if (isSharedfs(vol) || size <= SINGLE_PUT_MAX_BYTES) {
-    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
+    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: String(overwrite) }, { headers: { ...(match !== null ? { 'if-match': match } : {}), 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
     return String(b.version ?? b.commit_id);
+  }
+  let base: string | undefined;
+  if (match !== null) {
+    const st = await statObject(c, path);
+    if (!st.at || !match.split(',').some(v => ['*', quoted(st.version)].includes(v.trim()))) {
+      throw new S3Err(412, 'PreconditionFailed', 'the destination changed');
+    }
+    base = st.at;
+  }
+  if (!overwrite) {
+    base = (await statObject(c, '/')).at;
+    if (!base) throw new S3Err(409, 'ConditionalRequestConflict', 'no base for create-only upload');
   }
   let send = segments;
   if (!blocks) {
@@ -1362,19 +1512,18 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
   // the new plan asks only for the rest.
   for (let attempt = 1; ; attempt++) {
     try {
-      await sendPlan(c, path, size, send, all);
-      break;
+      return await sendPlan(c, path, size, send, all, overwrite, base);
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
       console.warn(`[volume-s3] upload plan for ${logSafe(c.bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
-  return (await statObject(c, path)).version;
+
 }
 
 /** writeToVolume on a stand-in files API (`dispatch`), for tests. */
 export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const c = { dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
+  const c = { req: new Request('http://localhost'), dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
   return writeToVolume(c, vol, path, segments, blocks);
 }
 
@@ -1399,8 +1548,8 @@ async function putBlock(c: Ctx, id: string, sha: string, b: Uint8Array): Promise
 }
 
 /** Plan the file, send the blocks the store lacks (segments read side by side), commit. */
-async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[]): Promise<void> {
-  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks: all }] } });
+async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[], overwrite: boolean, base?: string): Promise<string> {
+  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite, base_id: base, files: [{ path, size, blocks: all }] } });
   const missing = new Set<string>(plan.missing ?? []);
   const id = encodeURIComponent(String(plan.upload_id));
   const putSlots = slots(BLOCK_PUTS_IN_FLIGHT);
@@ -1442,11 +1591,15 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: readonly S
     const settled = await Promise.allSettled(work);
     const failed = settled.find((r) => r.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
-    const res = await api(c, 'POST', `/files/upload/${id}/commit`);
+    const res = await api(c, 'POST', `/files/upload/${id}/commit`, {}, { json: { base_id: base } });
     if (!res.ok) {
       const e = await fromApi(res);
       throw res.status === 404 || res.status === 410 ? new PlanLost(e) : e;
     }
+    const { commit_id } = await res.json() as { commit_id: string };
+    if (!commit_id) throw new S3Err(500, 'InternalError', 'missing upload commit');
+    const st = await apiJson(c, 'GET', '/files/stat', { path, at: commit_id });
+    return String(st.version ?? commit_id);
   } catch (e) {
     await api(c, 'DELETE', `/files/upload/${id}`).catch(() => {});
     throw e;
@@ -1492,7 +1645,7 @@ function copySource(ctx: Ctx): { bucket: string; key: string } {
   let raw = ctx.req.headers.get('x-amz-copy-source') ?? '';
   const qi = raw.indexOf('?');
   if (qi >= 0) {
-    versionOk(new URLSearchParams(raw.slice(qi + 1)).get('versionId'));
+    for (const id of new URLSearchParams(raw.slice(qi + 1)).getAll('versionId')) versionOk(id);
     raw = raw.slice(0, qi);
   }
   let s: string;
@@ -1569,7 +1722,7 @@ async function copyObject(ctx: Ctx): Promise<Response> {
   };
   const sameVolume = src.bucket.toLowerCase() === ctx.bucket.toLowerCase();
   // Refused before the answer starts: a too-large or over-slot copy is a plain error, not one inside a 200.
-  if (!sameVolume) return slowXml(ctx, streamed().then(answer));
+  if (!sameVolume || ctx.req.headers.has('if-match') || ctx.req.headers.has('if-none-match')) return slowXml(ctx, streamed().then(answer));
   const work = (async () => {
     let version: string;
     if (from.path === dst.path) {
@@ -1578,8 +1731,12 @@ async function copyObject(ctx: Ctx): Promise<Response> {
       // The volume's own copy (a block volume shares the blocks); a shared
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
-      if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await streamed();
+      if (res.ok) {
+        const { commit_id } = await res.json() as { commit_id: string };
+        if (!commit_id) throw new S3Err(500, 'InternalError', 'missing copy commit');
+        const st = await apiJson(ctx, 'GET', '/files/stat', { path: dst.path, at: commit_id });
+        version = String(st.version ?? commit_id);
+      } else if (res.status === 422) version = await streamed();
       else throw await fromApi(res);
     }
     return answer(version);
@@ -1942,7 +2099,10 @@ async function expireRule(ctx: Ctx, volumeId: string, prefix: string, cutoff: Da
       if (budget.drawn % DELETE_KEYS_PER_TOKEN === 0 && !(await lifecycleWriteToken(ctx, deadline, out))) return;
       budget.drawn++;
       try {
-        await deleteOne(ctx, row.path.slice(1));
+        const res = await api(ctx, 'DELETE', '/files', { path: row.path }, { headers: { 'x-pt-if-version': row.version } });
+        if (res.status === 412 || res.status === 409) { out.kept++; continue; }
+        if (!res.ok) throw await fromApi(res);
+        await forgetIfVersion(volumeId, row.path, row.version).catch(() => {});
         out.deleted++;
         budget.left--;
       } catch {

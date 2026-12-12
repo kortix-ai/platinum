@@ -172,6 +172,31 @@ func TestRelayFramedReplyStreamsAFrameUnderItsCap(t *testing.T) {
 	}
 }
 
+// A guest that closes the connection before any reply byte (its agent exited:
+// an OOM kill on a 512 MB Dev guest, 2026-12-11) is a 502 that keeps the
+// control plane's "vsock read header: " prefix and says what the end of file
+// means; any other failure keeps the plain text.
+func TestRelayFramedReplySaysTheAgentClosedBeforeAnswering(t *testing.T) {
+	guest, host := net.Pipe()
+	_ = guest.Close()
+	rec := httptest.NewRecorder()
+	if err := relayFramedReply(rec, host, "sbx_x", defaultReplyBytes, false, &streamBound{max: 64}); err != nil {
+		t.Fatal(err)
+	}
+	want := "vsock read header: EOF: the in-VM agent closed the connection without answering: it exited or was killed (an out-of-memory kill in the guest does this)\n"
+	if rec.Code != http.StatusBadGateway || rec.Body.String() != want {
+		t.Fatalf("guest closed: %d %q, want 502 %q", rec.Code, rec.Body.String(), want)
+	}
+	guest, host = net.Pipe()
+	defer guest.Close()
+	_ = host.SetReadDeadline(time.Now().Add(-time.Second))
+	rec = httptest.NewRecorder()
+	_ = relayFramedReply(rec, host, "sbx_x", defaultReplyBytes, false, &streamBound{max: 64})
+	if rec.Code != http.StatusBadGateway || !strings.HasPrefix(rec.Body.String(), "vsock read header: ") || strings.Contains(rec.Body.String(), "in-VM agent") {
+		t.Fatalf("deadline: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 func TestRelayFramedReplyNamesTheCapItRefused(t *testing.T) {
 	conn, _ := guestFrame(t, 25_000_000)
 	rec := httptest.NewRecorder()

@@ -200,18 +200,26 @@ func (c *Client) linkEntry(ino, parent uint64, name string) (*wire2.Inode, sysca
 
 // unlinkEntry; hint = the child's ino if the caller knows it (kernel node).
 func (c *Client) unlinkEntry(parent uint64, name string, hint uint64) syscall.Errno {
+	return c.LibUnlinkIf(parent, name, hint, "")
+}
+
+func (c *Client) LibUnlinkIf(parent uint64, name string, hint uint64, expected string) syscall.Errno {
 	victim := hint
 	if victim == 0 {
 		victim = c.childAny(parent, name)
 	}
-	if handled, errno := c.leasedUnlink(parent, name); handled {
-		return errno
+	op := wire2.OUnlinkIf
+	if expected == "" {
+		op = wire2.OUnlink
+		if handled, errno := c.leasedUnlink(parent, name); handled {
+			return errno
+		}
 	}
 	done, errno := c.shared(parent)
 	if errno != 0 {
 		return errno
 	}
-	r, errno := c.call(wire2.Req{Op: wire2.OUnlink, Parent: parent, Name: name, IfIno: c.takeLostName(parent, name)})
+	r, errno := c.call(wire2.Req{Op: op, IfDest: expected, Parent: parent, Name: name, IfIno: c.takeLostName(parent, name)})
 	if errno != 0 {
 		c.learnFailed(wire2.OUnlink, parent, name, 0, "", victim, r, errno)
 		done()

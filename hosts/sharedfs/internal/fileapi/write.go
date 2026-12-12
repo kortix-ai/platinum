@@ -135,7 +135,7 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	cfg := client2.Config{
 		Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 		ID: "files-api/" + vol, Mountpoint: "/files-api",
-		NoLeases: true, CTO: "strict",
+		NoLeases: true, CTO: "strict", TLS: a.cfg.TLS,
 	}
 	if a.cfg.Keys != nil {
 		cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
@@ -550,7 +550,7 @@ func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (E
 }
 
 // remove deletes a file, a link or (recursive, or empty) a folder.
-func (a *API) remove(vol string, parts []string, recursive bool) error {
+func (a *API) remove(vol string, parts []string, recursive bool, expected string) error {
 	if len(parts) == 0 {
 		return aerr(400, "bad_request", "the volume root cannot be removed")
 	}
@@ -572,10 +572,16 @@ func (a *API) remove(vol string, parts []string, recursive bool) error {
 		return errnoError(e, joinPath(parts))
 	}
 	if in.Type != "d" {
-		if e := c.LibUnlink(parent, name); e != 0 {
+		if e := c.LibUnlinkIf(parent, name, in.Ino, expected); e != 0 {
+			if expected != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+				return aerr(412, "precondition_failed", "file changed before unlink")
+			}
 			return errnoError(e, joinPath(parts))
 		}
 		return nil
+	}
+	if expected != "" {
+		return aerr(412, "precondition_failed", "expected a file")
 	}
 	if recursive {
 		if err := removeTree(c, in.Ino, joinPath(parts)); err != nil {

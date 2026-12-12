@@ -207,3 +207,57 @@ func TestNetconfApplyAgainstTheKernelWaitsForCarrier(t *testing.T) {
 		t.Fatalf("IPv4 (what the host verifies) was visible at %s ns, before the link-local address at %s ns", v4At, llAt)
 	}
 }
+
+// A link that the kernel's link-watch has deferred settles at the first look: the
+// wait asks for the link state the way ethtool does (linkSync), which makes the
+// kernel process the pending event at once. Here the interface reports RUNNING
+// and holds its link-local address only once linkSync has run, as on a restamped
+// guest whose deferred event is still up to 1 s away (the fleet's guest kernel,
+// Dev 2026-12-10). On main the wait never asked and ran out its bound.
+func TestWaitLinkSettledSyncsTheDeferredLinkEvent(t *testing.T) {
+	savedByName, savedSync, savedLL, savedTimeout := nlInterfaceByName, nlLinkSync, nlHasLinkLocal6, linkSettleTimeout
+	t.Cleanup(func() {
+		nlInterfaceByName, nlLinkSync, nlHasLinkLocal6, linkSettleTimeout = savedByName, savedSync, savedLL, savedTimeout
+		ipv6ConfDir = "/proc/sys/net/ipv6/conf"
+	})
+	synced := 0
+	nlInterfaceByName = func(n string) (*net.Interface, error) {
+		f := net.FlagUp | net.FlagBroadcast
+		if synced > 0 {
+			f |= net.FlagRunning
+		}
+		return &net.Interface{Index: 2, Name: n, Flags: f}, nil
+	}
+	nlLinkSync = func(string) error { synced++; return nil }
+	nlHasLinkLocal6 = func(int) bool { return synced > 0 }
+	ipv6ConfDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ipv6ConfDir, "eth0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ipv6ConfDir, "eth0", "disable_ipv6"), []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkSettleTimeout = 400 * time.Millisecond
+	t0 := time.Now()
+	ok := waitLinkSettled("eth0")
+	if took := time.Since(t0); !ok || took > 100*time.Millisecond {
+		t.Errorf("settled=%v after %v (%d link syncs) for a link one sync settles at once", ok, took, synced)
+	}
+}
+
+// linkSync's ETHTOOL_GLINK request reaches the kernel as one: the loopback
+// device answers it (get_link), so a malformed request (EFAULT, EINVAL) fails here.
+func TestLinkSyncIsAWellFormedEthtoolRequest(t *testing.T) {
+	if _, err := net.InterfaceByName("lo"); err != nil {
+		t.Skipf("no lo: %v", err)
+	}
+	if err := linkSync("lo"); err != nil {
+		if err == syscall.ENOTTY || err == syscall.EOPNOTSUPP || err == syscall.ENOSYS {
+			t.Skipf("this kernel answers no ethtool requests: %v", err)
+		}
+		t.Fatalf("ETHTOOL_GLINK on lo: %v", err)
+	}
+	if err := linkSync("pt-no-such0"); err == nil {
+		t.Fatal("ETHTOOL_GLINK on a missing interface answered no error")
+	}
+}

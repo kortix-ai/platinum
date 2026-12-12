@@ -297,7 +297,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			return false
 		}
 		dials++
-		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, 5*time.Millisecond)
+		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, guestReadyDialPause)
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)
@@ -339,6 +339,15 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 		time.Sleep(guestReadyRetryPause)
 	}
 }
+
+// guestReadyDialPause is the pause between vsock connects while a guest's agent
+// is not answering yet: waitForGuestReady's (cold boot, resume) and a warm
+// fork's post-restore wait (restoreCloneFrom). The default vsockRetryPause
+// (20 ms) is for callers whose guest already answered; on a readiness wait it
+// adds up to 20 ms, 10 on average, between the agent answering and the host
+// noticing. A connect refused with a full listen backlog still backs off on
+// vsockBackoff's schedule, whatever this pause is.
+const guestReadyDialPause = 5 * time.Millisecond
 
 // guestReadyRetryPause is waitForGuestReady's pause between dial+ping attempts.
 const guestReadyRetryPause = 25 * time.Millisecond

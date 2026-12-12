@@ -702,6 +702,25 @@ export const hosts = pgTable('hosts', {
 //   aws      → {accessKeyId, secretAccessKey, region}
 //   scaleway → {accessKey, secretKey, projectId, orgId}
 //   hetzner  → {apiToken}            -- robot API uses Basic Auth: stored as token
+
+// Capacity a placement reserved on a host in the last few seconds (scheduler.ts
+// RESERVATION_GRACE_S): one row per reservation, written by the reservation
+// itself. The capacity recomputes add these to the live sum, so a reservation
+// whose create has not committed its sandbox yet is not dropped as a leak. No
+// foreign key: a reference to hosts would take a lock on the host row.
+export const hostRecentReservations = pgTable('host_recent_reservations', {
+  // A primary key for the regional publication's replica identity (db/ownership.ts).
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
+}));
+
 export const cloudProviders = pgTable('cloud_providers', {
   id:          text('id').primaryKey(),
   kind:        text('kind').notNull(),
@@ -1667,12 +1686,13 @@ export const volumes = pgTable('volumes', {
   // (vol/policy.ts historyPolicy), every volume before 0241.
   retention: jsonb('retention').$type<{ mode: 'never_expire'; max_stored_bytes?: number } | { mode: 'window'; days: number; keep_last: number }>(),
   // The volume's S3 bucket configuration (vol/s3Config.ts parseS3Config): CORS
-  // rules, lifecycle rules, and upload limits, set by PUT /v1/volumes/:v/s3-config
+  // rules, lifecycle rules, upload limits and public_read, set by PUT /v1/volumes/:v/s3-config
   // or the S3 ?cors / ?lifecycle calls. NULL: none (every volume before 0250).
   s3Config: jsonb('s3_config').$type<{
     cors?: Array<{ id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number }>;
     lifecycle?: Array<{ id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number }>;
     upload?: { max_object_bytes?: number; content_types?: string[] };
+    public_read?: true;
   }>(),
   // The member a volume's storage spend is attributed to for per-member caps
   // (userSpendLimits.ts); the org wallet still pays. Set once at create from
@@ -5238,6 +5258,7 @@ export const leaderLease = pgTable('leader_lease', {
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
 export { apps, appDeployments } from '../apps/schema';
+export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
 //
@@ -5640,6 +5661,48 @@ export const regionState = pgTable('region_state', {
   updatedBy: text('updated_by'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// ── Org erasure (orgErasure.ts) ─────────────────────────────────────────────
+// Where the erasure of one archived org stands in THIS region's database: the
+// claim that keeps two control planes off the same org, the counts still to
+// erase and erased so far, and when it finished. One row per org per region
+// (each region erases its own copies; the home region also the global rows).
+// It outlives the org's data on purpose and holds no personal data: ids,
+// dates, counts. It is the evidence that the DPA's 90-day deletion ran:
+//   SELECT org_id, archived_at, started_at, erased_at,
+//          erased_at::date - archived_at::date AS days_after_archive
+//     FROM org_erasures WHERE erased_at >= date_trunc('month', now());
+// No foreign key: the org row it names is never deleted, and nothing here may
+// ever block or cascade from anything.
+export const orgErasures = pgTable('org_erasures', {
+  orgId:          text('org_id').primaryKey(),
+  // org_tombstones.deleted_at as this region last read it (the grace clock).
+  archivedAt:     timestamp('archived_at', { withTimezone: true }).notNull(),
+  // planned: seen by a dry_run pass only. erasing: an `on` pass began erasing.
+  // erased: nothing of the org is left in this region (the evidence row).
+  state:          text('state').notNull().default('planned'),
+  // The mode of the last pass that touched the row: dry_run | on.
+  mode:           text('mode').notNull(),
+  claimedBy:      text('claimed_by'),
+  claimExpiresAt: timestamp('claim_expires_at', { withTimezone: true }),
+  firstSeenAt:    timestamp('first_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt:      timestamp('started_at', { withTimezone: true }),
+  erasedAt:       timestamp('erased_at', { withTimezone: true }),
+  lastPassAt:     timestamp('last_pass_at', { withTimezone: true }),
+  passes:         integer('passes').notNull().default(0),
+  // What the last pass found still to erase, by kind (counts only).
+  remaining:      jsonb('remaining').$type<Record<string, number>>().notNull().default({}),
+  // What `on` passes have erased so far, by kind (counts only).
+  erased:         jsonb('erased').$type<Record<string, number>>().notNull().default({}),
+  // The org's templates as this region first saw them, and whether this
+  // region's copy of each is gone: { <template id>: { dir, capture, done } }.
+  // Recorded because the rows are global and the home region deletes them.
+  templates:      jsonb('templates').$type<Record<string, { dir: string | null; capture: string | null; done: boolean }>>().notNull().default({}),
+  lastError:      text('last_error'),
+}, (t) => ({
+  stateCk: check('org_erasures_state_ck', sql`${t.state} IN ('planned', 'erasing', 'erased')`),
+  modeCk:  check('org_erasures_mode_ck', sql`${t.mode} IN ('dry_run', 'on')`),
+}));
 // ── Volume metering ──────────────────────────────────────────────────────────
 // See drizzle/migrations/0108_volume_metering.sql for the model. In short: one
 // customer-facing product, one rate, quantity is provisioned capacity. Rows are

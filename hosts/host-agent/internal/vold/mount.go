@@ -456,6 +456,10 @@ type Mount struct {
 	// rpoCuts counts the cadence commits taken crash-consistently because
 	// the RPO's cut deadline passed (or the guest's sync timed out).
 	rpoCuts atomic.Int64
+	// fixed is when this mount's commits replayed a journal (no brake
+	// shortens that), replays what those replays cost (fixedcost.go).
+	fixed   fixedStages
+	replays replayCosts
 	// dropped is the warning of a close that dropped unsaveable changes: a
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.

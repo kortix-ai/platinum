@@ -23,6 +23,7 @@ import {
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
 import { waitForWork } from './commandWake';
+import { inOrder } from './db/pipeline';
 
 const dialect = new PgDialect();
 const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
@@ -55,16 +56,38 @@ type FakeHost = { id: string; weight: number; room: number; depth: number; kSnap
  */
 class FakeFleet {
   readonly sent: string[] = [];
-  private queue: Array<{ q: any; resolve: (rows: any[]) => void }> = [];
+  private queue: Array<{ q: { sql: string; params: unknown[] }; resolve: (rows: any[]) => void }> = [];
   private scheduled = false;
   private readonly rnd: () => number;
+  // A reservation's two statements (scheduler.ts Reservation) reach the fake the way
+  // they reach Postgres, pipelined on one transaction (db/pipeline.ts inOrder): `pick`
+  // chooses and holds the host, `apply` answers what its own `pick` chose. inOrder
+  // builds a reservation's statements in one synchronous loop, so an `apply` is
+  // linked to the `pick` built just before it.
+  private lastPick: Promise<any[]> | null = null;
+  readonly dialect = dialect;
+  readonly session = {
+    client: {
+      unsafe: (text: string, params: unknown[]) => ({ execute: () => this.run({ sql: text, params }) }),
+    },
+  };
   constructor(seed: number, readonly hosts: FakeHost[]) { this.rnd = seeded(seed); }
 
-  execute(q: any): Promise<any[]> {
-    return new Promise((resolve) => {
+  execute(q: any): Promise<any[]> { return this.run(dialect.sqlToQuery(q)); }
+
+  private run(q: { sql: string; params: unknown[] }): Promise<any[]> {
+    if (q.sql.includes("current_setting('pt.reserve_pick'")) {
+      this.sent.push(JSON.stringify([q.sql, q.params]));
+      const pick = this.lastPick; this.lastPick = null;
+      if (!pick) throw new Error('FakeFleet: an apply without its pick');
+      return pick.then((rows) => (rows[0]?.pick ? [{ id: rows[0].pick }] : []));
+    }
+    const answered = new Promise<any[]>((resolve) => {
       this.queue.push({ q, resolve });
       if (!this.scheduled) { this.scheduled = true; setImmediate(() => this.flush()); }
     });
+    if (q.sql.includes("'pt.reserve_pick'")) this.lastPick = answered;
+    return answered;
   }
 
   private flush(): void {
@@ -77,8 +100,8 @@ class FakeFleet {
     for (const { q, resolve } of batch) resolve(this.answer(q));
   }
 
-  private answer(q: any): any[] {
-    const { sql, params } = dialect.sqlToQuery(q);
+  private answer(q: { sql: string; params: unknown[] }): any[] {
+    const { sql, params } = q;
     this.sent.push(JSON.stringify([sql, params]));
     const open = this.hosts.filter((h) => h.room > 0);
     if (sql.includes(' AS k_snapshot,')) {
@@ -100,9 +123,9 @@ class FakeFleet {
         if (d < bestDepth || (d === bestDepth && draw > bestDraw)) { chosen = h; bestDepth = d; bestDraw = draw; }
       }
     }
-    if (!chosen) return [];
+    if (!chosen) return [{ pick: '' }];
     chosen.room--;
-    return [{ id: chosen.id }];
+    return [{ pick: chosen.id }];
   }
 }
 
@@ -245,15 +268,16 @@ describe('a note lives until its create settles', () => {
   });
 });
 
-// gh/main df4edce6d reserveHost, verbatim but for its name and types: the path
-// every create took before this change. reserveHostStatements is main's builder
-// (rendered byte for byte against gh/main's scheduler.ts for this change: 7,894
-// statements, 0 differences).
+// main's reserveHost (the path every create takes with the setting off), but for its
+// name and types: each pool tier's reservation (scheduler.ts Reservation), its two
+// statements pipelined on the caller's transaction. reserveHostStatements is main's
+// builder.
 async function mainReserveHost(req: any, tx?: any): Promise<{ id: string; pool: string } | null> {
   const dbOrTx = tx;
   const tryTiers = async (): Promise<{ id: string; pool: string } | undefined> => {
-    for (const { pool, statement } of reserveHostStatements(req)) {
-      const [r] = await dbOrTx.execute(statement) as any[];
+    for (const { pool, reservation } of reserveHostStatements(req)) {
+      const [, rows] = await Promise.all(inOrder(dbOrTx, reservation.statements)) as [unknown, any[]];
+      const r = rows[0];
       if (r) return { id: r.id, pool };
     }
     return undefined;
@@ -345,7 +369,7 @@ describe('the ranking read and allocationStatement rank by the same keys', () =>
         ...REQ, preferSnapshotName: 'snap-a', preferTemplateDir: 'kortix-computer', preferTemplateId: 'tpl_1',
         preferHostIds: ['ams-1'], preferYieldsAtRamLine: true,
       };
-      const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.statement));
+      const alloc = uncomment(dialect.sqlToQuery(reserveHostStatements(req)[0]!.reservation.pick));
       const seen: Array<{ sql: string; params: unknown[] }> = [];
       const s = newBurstSpread();
       await reserveHost({ ...req, ...spreadOn(s) }, { execute: async (q: any) => { seen.push(dialect.sqlToQuery(q)); return []; } });

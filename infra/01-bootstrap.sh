@@ -201,7 +201,9 @@ mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wir
 # Everything but pt-builder's image store, which belongs to pt-builder and its
 # subordinate ids: a re-run that chowned it too left rootless podman unable to
 # open its own database (storage/libpod/bolt_state.db: permission denied).
-find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +
+# Nor /var/platinum/data/os: /tmp, /var/tmp and the journal of a host with an
+# encrypted data volume (setup-data-crypt.sh bind-os-dirs), root's.
+find /var/platinum \( -path /var/platinum/data/pt-builder -o -path /var/platinum/data/os \) -prune -o -exec chown -h platinum:platinum {} +
 # Podman's image store and layer staging dir (podman_storage.go), root's: on the
 # data volume, so they exist only once it is mounted.
 install -d -m 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp

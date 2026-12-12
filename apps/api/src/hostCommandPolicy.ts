@@ -875,6 +875,7 @@ export function isFreshTapOp(op: string): boolean {
 }
 
 import { ulid } from 'ulid';
+import { noteBootCommand } from './bootOrgHint';
 import { getTableColumns, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import type { CapacityReservation } from './scheduler';
@@ -886,7 +887,7 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 import type { DestroyReason } from './destruction';
-import { anyOrgDiskLimits, orgDiskLimits, cfgBool, K } from './config';
+import { anyOrgDiskLimits, orgDiskLimits, cfgBool, guestSrsoMicrocodeEnabled, K } from './config';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -1001,6 +1002,11 @@ export interface EnqueueArgs {
   // enq_replay, enq_vol, enq_scratch, enq_insert. Prod 2026-11-04: a create
   // with drive mounts spent p50 241 ms in its enqueue with nothing to say where.
   phase?: (name: string, ms: number) => void;
+  // The owner of a template capture's builder (seedBaker.ts): its template's org (null for a platform
+  // template) and whether the template is a browser's. withGuestSrso decides from it; a builder without it
+  // gets no guestSrso. `ask`, when set, is the owner's answer the caller already took (seedBaker.ts decides
+  // once, before it reads the lineage); unset, withGuestSrso asks for orgId.
+  guestSrsoOwner?: { orgId: string | null; browser: boolean; ask?: boolean };
 }
 
 /**
@@ -1052,7 +1058,7 @@ type RequireDestroyProof<O extends string> =
  * not proceed as if there were none — the whole failure mode being fixed here
  * is "came back open, and nothing said so".
  */
-async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean; orgId?: string }> {
+async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { row: EnqueueArgs['replayKnown'] }): Promise<{ payload: unknown; volMounts?: boolean; orgId?: string; metadata?: unknown; rowRead?: boolean }> {
   const payload = args.payload;
   if (!args.sandboxId) return { payload };                              // host-scoped op
   if (!isFreshTapOp(args.op)) return { payload };
@@ -1086,10 +1092,12 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs, lateReplay?: { r
       + `live org-secret bindings require secret_policy_v >= ${SECRETS_WIRE_VERSION}`,
     );
   }
-  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts, orgId }; // caller was explicit
+  // The row's metadata rides along too (withGuestSrso: a browser's sandbox, a template builder).
+  const rowRead = !!target;
+  if ((payload as Record<string, unknown>).egress != null) return { payload, volMounts, orgId, metadata: target?.metadata, rowRead }; // caller was explicit
   const meta = target?.metadata;
   const eg = await egressPayload(args.sandboxId, { metadata: meta }, dbOrTx, { noLiveBindings: !target?.hasLiveSecrets });
-  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts, orgId };
+  return { payload: Object.keys(eg).length ? { ...(payload as Record<string, unknown>), ...eg } : payload, volMounts, orgId, metadata: meta, rowRead };
 }
 
 /**
@@ -1359,8 +1367,10 @@ export function prepareHostCommand<O extends string>(argsIn: EnqueueIn<O>, opts:
     const vol = await mounts.volMountsForCommand(db, args.sandboxId!, args.hostId, args.op, true,
       undefined, ctx, plan => { heldStart = plan; });
     const replay = await withEgressReplay(db, buildArgs);
-    return { id: `cmd_${ulid()}`, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
-      payload: withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId),
+    const id = `cmd_${ulid()}`;
+    noteBootCommand(args.sandboxId, args.op, id); // bootOrgHint.ts, as commandRow
+    return { id, hostId: args.hostId, sandboxId: args.sandboxId!, op: args.op,
+      payload: withGuestSrso(args, withDiskLimits(args, { ...(replay.payload as Record<string, unknown>), volMounts: [], volReportsInDone: true }, replay.orgId), replay),
       visibilityTimeoutS: startVisibilityTimeoutS(atomicHeld.diskGb) + (vol.hasRw ? VOL_FLUSH_EXTRA_S : 0),
       status: 'pending', maxAttempts: args.maxAttempts ?? policyFor(args.op).maxAttempts };
   })() : commandRow(buildArgs, undefined, opts.readOnlyStart, opts.mountedStart, (plan) => { heldStart = plan; },
@@ -1493,11 +1503,51 @@ function withDiskLimits(args: EnqueueArgs, payload: unknown, rowOrgId: string | 
   }
 }
 
+/**
+ * `guestSrso: 'microcode'` on a command that brings a VM up (DISK_LIMIT_OPS) when its owner asks for the guest
+ * kernel's microcode-only SRSO mitigation (config.ts guestSrsoMicrocodeEnabled), and on no other payload. The
+ * host adds spec_rstack_overflow=microcode to that VM's command line if it cold-boots it and the host has the
+ * microcode (host-agent guest_srso.go); a restore keeps the kernel its snapshot booted with.
+ *
+ * Never for a browser. Chromium runs as an unprivileged guest user in front of root-only secrets (the captcha
+ * token, the restricted-CDP filter), so a browser's guest keeps Safe RET: a sandbox whose row carries
+ * metadata.browser_id (only the browsers service writes it, cdpClose.ts isBrowserSandbox), and a template
+ * builder whose capture is a browser template's (args.guestSrsoOwner, seedBaker.ts). A builder without that
+ * owner, a command whose sandbox row was not read, or an org this cannot name sends none. Recomputed on every
+ * enqueue (a retry follows the current setting); a payload's own guestSrso is dropped first. Never throws.
+ */
+export function withGuestSrso(args: EnqueueArgs, payload: unknown, replay: { orgId?: string; metadata?: unknown; rowRead?: boolean }): unknown {
+  if (!args.sandboxId || !DISK_LIMIT_OPS.has(args.op)) return payload;
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+  const p = payload as Record<string, unknown>;
+  const { guestSrso: _previous, ...rest } = p;
+  const unchanged = 'guestSrso' in p ? rest : payload;
+  try {
+    let ask: boolean;
+    if (args.guestSrsoOwner) {
+      const owner = args.guestSrsoOwner;
+      ask = !owner.browser && (owner.ask ?? guestSrsoMicrocodeEnabled(owner.orgId));
+    } else {
+      if (!replay.rowRead) return unchanged;
+      const meta = replay.metadata as { browser_id?: unknown; snapshotBuilder?: unknown } | null | undefined;
+      if (typeof meta?.browser_id === 'string' || meta?.snapshotBuilder === true) return unchanged;
+      const orgId = typeof p.orgId === 'string' && p.orgId ? p.orgId : replay.orgId;
+      if (!orgId) return unchanged;
+      ask = guestSrsoMicrocodeEnabled(orgId);
+    }
+    return ask ? { ...rest, guestSrso: 'microcode' } : unchanged;
+  } catch {
+    return unchanged;
+  }
+}
+
 /** The row enqueueHostCommand inserts, with the reads it takes to build it. */
 async function commandRow(args: EnqueueArgs, tx?: any): Promise<CommandRow>;
 async function commandRow(args: EnqueueArgs, tx: any, readOnlyStart: boolean | undefined, mountedStart?: boolean, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null>;
 async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mountedStart = false, deferHeldStart?: (plan: import('./vol/mounts').HeldStartRepoints) => void, speculativeHeld?: (ctx: import('./vol/mounts').MountedStartContext) => void): Promise<CommandRow | null> {
   const id = `cmd_${ulid()}`;
+  // A boot a route noted for the one-trip completion (bootOrgHint.ts): its command id. A no-op otherwise.
+  noteBootCommand(args.sandboxId, args.op, id);
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;
   const sizeNeeded = args.visibilityTimeoutS === undefined && !!args.sandboxId
@@ -1596,6 +1646,7 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     if (volRw) visibilityTimeoutS += VOL_FLUSH_EXTRA_S;
   }
   payload = withDiskLimits(args, payload, replay.orgId);
+  payload = withGuestSrso(args, payload, replay);
   return {
     id,
     hostId: args.hostId,

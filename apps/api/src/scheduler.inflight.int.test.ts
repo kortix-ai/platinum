@@ -42,6 +42,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { inOrder } from './db/pipeline';
 import {
   newBurstSpread, ramAllocRatio, reserveHost, reserveHostStatements, schedule, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS,
@@ -383,8 +384,8 @@ describe('in-flight disk-queue depth in placement', () => {
         const seed = (i + 1) / 41;
         off.push(await draw(seed, async () => (await reserveHost({ ...req, burstSpread: null }, tx))?.id ?? null));
         main.push(await draw(seed, async () => {
-          const [r] = await tx.execute(reserveHostStatements(req)[0]!.statement) as any[];
-          return r?.id ?? null;
+          const [, rows] = await Promise.all(inOrder(tx, reserveHostStatements(req)[0]!.reservation.statements)) as [unknown, any[]];
+          return rows[0]?.id ?? null;
         }));
       }
       throw new Done();

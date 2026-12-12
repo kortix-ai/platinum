@@ -21,6 +21,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -105,6 +106,11 @@ type Config struct {
 	Cred     func() string
 	CredPoll time.Duration
 	OnCred   func(nonce string)
+
+	// TLS: the metads' pins (sfstls.OpenPins). Set, every leg to metad
+	// (ops, catch-up, chunks) is TLS verified against them and never falls
+	// back to plaintext; nil = plaintext.
+	TLS *sfstls.Pins
 }
 
 func (c *Config) defaults() {
@@ -251,6 +257,9 @@ type Client struct {
 	// fill never waits for it (TryRLock): while an event is being applied
 	// the read is simply not cached, so a stuck applier never blocks reads.
 	fillMu sync.RWMutex
+	// rootList: closed once the mount's read of the root's listing
+	// (prefetchRoot) is done; nil before it starts
+	rootList atomic.Pointer[chan struct{}]
 	// lostNames: names this client created under a lease it then lost
 	// (the creates were reported lost) -> the inode it believed they name.
 	// Its own later unlink or rename of such a name goes out conditional
@@ -438,7 +447,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:       cfg,
 		epoch:     newEpoch(),
-		st:        newStore(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID),
+		st:        newStoreTLS(cfg.HTTP, cfg.Vol, cfg.Org, cfg.ID, cfg.TLS),
 		log:       log.New(os.Stderr, "sfs2 ", log.LstdFlags|log.Lmicroseconds),
 		dataDir:   filepath.Join(cfg.Cache, "data"),
 		inodes:    map[uint64]*wire2.Inode{},
@@ -998,6 +1007,9 @@ func (c *Client) lookupSrc(parent uint64, name string, server bool) (*wire2.Inod
 }
 
 func (c *Client) lookupSrc1(parent uint64, name string, server bool) (*wire2.Inode, bool, syscall.Errno) {
+	if !server {
+		c.awaitRootList(parent)
+	}
 	if !server && !c.isLoaded(parent) {
 		c.readLoad(parent) // a lookup in a dir we read busily under our lease
 	}
@@ -1095,6 +1107,48 @@ func (c *Client) readdir(ino uint64) ([]wire2.Dirent, syscall.Errno) {
 // readdirC is readdir; src, ver: the answer is the content of the dirc src
 // at ver (cached or just installed), nil if it was not cached.
 func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, _ syscall.Errno) {
+	c.awaitRootList(ino)
+	return c.readdirC1(ino, 0)
+}
+
+// rootListPages: the most pages of the root's listing the mount reads
+// ahead (prefetchRoot). A larger root is not read ahead at all.
+const rootListPages = 1
+
+// prefetchRoot reads the root's listing, with its entries' attrs, right
+// after the hello, while the kernel mount is set up (Mount): the first readdir of
+// the root and the first lookups in it (every path walk starts there) are
+// then answered from the cache instead of each waiting for a round trip.
+// The listing is installed as any fetched one is (readdirC1: not when an
+// event raced it), so it is no staler than one the first readdir fetches.
+// A root of more than rootListPages pages is left to the readdir that wants it.
+func (c *Client) prefetchRoot() {
+	done := make(chan struct{})
+	c.rootList.Store(&done)
+	go func() {
+		defer close(done)
+		c.readdirC1(wire2.RootIno, rootListPages)
+	}()
+}
+
+// awaitRootList: a readdir or lookup in the root while the mount's read of
+// the root's listing (prefetchRoot) is in flight waits for it, then
+// answers from what it installed (or asks metad itself, as without it).
+func (c *Client) awaitRootList(dir uint64) {
+	if dir != wire2.RootIno {
+		return
+	}
+	if p := c.rootList.Load(); p != nil {
+		select {
+		case <-*p:
+		case <-c.stop:
+		}
+	}
+}
+
+// readdirC1: readdirC; maxPages > 0 reads at most that many pages and
+// answers ENOSPC, caching nothing, if the listing has more.
+func (c *Client) readdirC1(ino uint64, maxPages int) (_ []wire2.Dirent, src *dirc, ver uint64, _ syscall.Errno) {
 	if l := c.leaseFor(ino); l != nil && l.usableNow() && !c.isLoaded(ino) {
 		c.loadDir(l, ino) // our subtree: load it authoritatively (flushes first)
 	}
@@ -1116,7 +1170,7 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 		return nil, nil, 0, errno
 	}
 	gen := c.evGen.Load()
-	all, plus, noXa, errno := c.readdirPlus(ino)
+	all, plus, noXa, errno := c.readdirPlusN(ino, maxPages)
 	if errno != 0 {
 		return nil, nil, 0, errno
 	}
@@ -1164,8 +1218,14 @@ func (c *Client) readdirC(ino uint64) (_ []wire2.Dirent, src *dirc, ver uint64, 
 // comes with its inode (plus[i] nil when the server didn't send one), and
 // noXa lists the entries metad says have no xattrs.
 func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
+	return c.readdirPlusN(ino, 0)
+}
+
+// readdirPlusN: readdirPlus; maxPages > 0: a listing of more pages than
+// that answers ENOSPC.
+func (c *Client) readdirPlusN(ino uint64, maxPages int) (all []wire2.Dirent, plus []*wire2.Inode, noXa []uint64, _ syscall.Errno) {
 	cursor := ""
-	for {
+	for page := 1; ; page++ {
 		r, errno := c.callL(wire2.ReqL{Req: wire2.Req{Op: wire2.OReaddir, Ino: ino, Cursor: cursor, Limit: 1000}, Plus: true, PlusRaw: true})
 		if errno != 0 {
 			return nil, nil, nil, errno
@@ -1189,6 +1249,9 @@ func (c *Client) readdirPlus(ino uint64) (all []wire2.Dirent, plus []*wire2.Inod
 		// older metad can send one); a cursor that did not move is
 		if r.Cursor == "" || r.Cursor <= cursor {
 			break
+		}
+		if page == maxPages {
+			return nil, nil, nil, syscall.ENOSPC
 		}
 		cursor = r.Cursor
 	}

@@ -602,8 +602,16 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	// decides, and a guest writing hard (or not answering) is exactly the
 	// one whose save must not wait on it.
 	cut, age, rpo := m.rpoBudget(o)
+	// Past the deadline, a mount whose crash-consistent saves cost a long
+	// journal replay gives the guest's sync a short budget first
+	// (fixedcost.go): a guest that answers inside it is frozen as briefly
+	// as any cadence commit's, and one that does not is cut at once.
+	var pastCut time.Duration
 	if rpo && age >= cut && !o.wantFrozen {
-		return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
+		pastCut = m.crashSyncBudget()
+		if pastCut <= 0 || !m.guestHas(GuestSyncCap) {
+			return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s", age.Round(time.Second), cut)))
+		}
 	}
 	g := m.d.guest()
 	if g == nil {
@@ -631,7 +639,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	if gs, ok := g.(GuestSyncer); ok && m.guestHas(GuestSyncCap) {
 		ts := time.Now()
 		sctx, scancel := ctx, context.CancelFunc(func() {})
-		if rpo {
+		if pastCut > 0 {
+			sctx, scancel = context.WithTimeout(ctx, pastCut)
+		} else if rpo {
 			// The sync may use what is left of the cut deadline, no more.
 			sctx, scancel = context.WithTimeout(ctx, max(cut-age, time.Second))
 		}
@@ -641,6 +651,12 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 		if serr != nil && cutPreempted(ctx) {
 			// Called off, not the guest failing: nothing counts.
 			return nil, 0, context.Cause(ctx)
+		}
+		if serr != nil && pastCut > 0 {
+			// Past the deadline only a guest that synced in time is frozen.
+			log.Printf("[vold] %s guest sync past the RPO's cut deadline: %v; saving crash-consistently", m.key(), serr)
+			return m.rpoCrashCut(errNoFreeze(fmt.Sprintf("unsaved for %s, past the RPO's cut deadline of %s, and the guest's sync did not answer in %s: %v",
+				age.Round(time.Second), cut, pastCut, serr)))
 		}
 		if serr != nil {
 			// A sync that ran out of time is the guest writing faster than
@@ -691,7 +707,9 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			m.putOff.Store(nil)
 			m.cleanCut.Store(ts.UnixNano())
 			return nil, 0, nil
-		} else if m.deferCommit(o, tSync, false) {
+		} else if pastCut <= 0 && m.deferCommit(o, tSync, false) {
+			// Past the deadline the commit is not put off: the guest just
+			// answered, and the freeze is what saves it without a replay.
 			return nil, 0, nil
 		}
 	}
@@ -919,6 +937,9 @@ func (m *Mount) settleReplay(ctx context.Context, e *epoch, sc *Scratch, pre Ima
 		if err := ctx.Err(); err != nil {
 			return n, dropped, err
 		}
+		// A batch is local reads and copies: progress, as the replay's
+		// reads are (Scratch.ReadAt), for a replay of many units.
+		progressed(ctx)
 		batch := units[:min(len(units), shieldBatch)]
 		units = units[len(batch):]
 		keep = keep[:0]
@@ -1009,19 +1030,71 @@ func (m *Mount) copyUpShield(e *epoch, keep []int64, pb []byte) (int, error) {
 	return n, nil
 }
 
+// replayTimes is where a crash epoch's journal replay spent its time: the
+// wait for a live replay slot, the helper (its walk of the log and the
+// host's answers to its reads), and the settle pass (settleReplay, the
+// shield included); cold is the base reads of the mount that missed the
+// host's cache meanwhile.
+type replayTimes struct {
+	start                time.Time
+	slot, helper, shield time.Duration
+	cold                 int64
+}
+
+func (t replayTimes) text(st ReplayStats) string {
+	r := func(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+	return fmt.Sprintf("slot %s, helper %s, settle %s; host answered %d reads (%d MiB) in %s, %d cold; %d writes",
+		r(t.slot), r(t.helper), r(t.shield), st.Reads, st.ReadBytes>>20, r(st.ReadTime), t.cold, st.Writes)
+}
+
 // liveReplays bounds the journal replays of live crash epochs that run at
-// once on this host (each is a pt-volfs run and a shield pass).
+// once on this host (each is a pt-volfs run and a shield pass). A commit
+// holds its slot for those only, never for the rest of the commit
+// (commitEpochFinish gives it back once the replay is settled).
 var liveReplays = make(chan struct{}, liveReplayMax)
 
 const liveReplayMax = 2
 
-// liveReplaySlot waits for a live replay slot; release gives it back.
+// liveReplaysDone counts the slots given back: a commit waiting for one
+// sees the replays ahead of it finish.
+var liveReplaysDone atomic.Int64
+
+// liveReplayTick is how often a commit waiting for a slot looks whether a
+// replay ahead of it finished.
+var liveReplayTick = time.Second
+
+// liveReplaySlot waits for a live replay slot; release gives it back, once
+// however often it is called.
+//
+// Each slot given back meanwhile is progress of the waiting commit
+// (progressed): the replays ahead of it are finishing. Without it the wait
+// counted against the commit's stall deadline, and a commit queued behind
+// slow replays was cut at "no progress in replay" and its retry queued
+// again at the back (prod 2026-12-11, node-5: main2's three volumes cut
+// after 10 minutes of waiting, twice, while other crash commits held both
+// slots). Slots that nobody gives back are still no progress.
 func liveReplaySlot(ctx context.Context) (release func(), err error) {
-	select {
-	case liveReplays <- struct{}{}:
-		return func() { <-liveReplays }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	seen := liveReplaysDone.Load()
+	tick := time.NewTicker(liveReplayTick)
+	defer tick.Stop()
+	for {
+		select {
+		case liveReplays <- struct{}{}:
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					<-liveReplays
+					liveReplaysDone.Add(1)
+				})
+			}, nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for one of the host's %d live replay slots: %w", liveReplayMax, ctx.Err())
+		case <-tick.C:
+			if n := liveReplaysDone.Load(); n != seen {
+				seen = n
+				progressed(ctx)
+			}
+		}
 	}
 }
 
@@ -2170,20 +2243,32 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		}
 	}()
 	base := m.ls.Load().base
+	m.replays.lastCrash.Store(e.crash)
 	if e.crash && e.rp() == nil && m.d.cfg.Journal != nil {
 		enterStage(ctx, "replay")
+		tr := replayTimes{start: time.Now(), cold: m.coldReads.Load()}
+		// The brake leaves this stage out of the age it judges: slowing
+		// the guest's writes cannot shorten it (fixedcost.go).
+		m.fixed.begin(monoclock.Now())
+		defer func() { m.fixed.end(monoclock.Now()) }() // a replay that failed
 		// The replay becomes part of the base once this commit lands. A VM
 		// that is down reads none of it; a running guest's (e.live) is kept
 		// off its device by shieldReplay.
+		release := func() {}
 		if e.live.Load() {
 			// A host whose guests all stall at once must not run a replay
-			// (pt-volfs) for every mount together.
-			release, werr := liveReplaySlot(ctx)
+			// (pt-volfs) for every mount together. The slot is given back
+			// once the replay is settled, below: held through the rest of
+			// this commit (compose, index, upload, the head CAS), two slow
+			// commits kept every other crash commit on the host waiting.
+			r, werr := liveReplaySlot(ctx)
 			if werr != nil {
 				return failIntent(fmt.Errorf("journal replay: %w", werr))
 			}
-			defer release()
+			release = r
+			defer r()
 		}
+		tr.slot = time.Since(tr.start)
 		// The epoch as the guest wrote it, without any replay.
 		pin := &layerSet{frozen: []*epoch{e}, base: base}
 		pv := view{ls: pin, br: commitReader{m}}
@@ -2195,7 +2280,6 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		// one (replaymark.go): only the transactions since the last replay.
 		var out *volimg.ReplayOutcome
 		var from *volimg.JournalMark
-		tHelper := time.Now()
 		rerr := safely(func() error {
 			jm, ok := m.d.cfg.Journal.(JournalMarker)
 			if !ok {
@@ -2210,7 +2294,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			sc.Remove()
 			return failIntent(m.replayFailed(e, rerr))
 		}
-		dHelper := time.Since(tHelper)
+		tr.helper = time.Since(tr.start) - tr.slot
 		rewrote, carried := sc.Len(), 0
 		e.mark = nil
 		if out != nil {
@@ -2224,17 +2308,23 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 			}
 			e.mark = out.Next
 		}
+		tSettle := time.Now()
 		shielded, dropped, serr := m.settleReplay(ctx, e, sc, pv, e.live.Load())
 		if serr != nil {
 			sc.Remove()
 			return failIntent(fmt.Errorf("journal replay: %w", serr))
 		}
+		tr.shield = time.Since(tSettle)
+		tr.cold = m.coldReads.Load() - tr.cold
+		m.fixed.end(monoclock.Now())
+		m.replays.note(tr.slot + tr.helper + tr.shield)
+		release()
 		how := "the whole log"
 		if out != nil && out.FromMark {
 			how = fmt.Sprintf("from the mark (transactions %d-%d, %d carried blocks still in the log, %d laid back)", from.Seq, out.EndSeq, len(out.Eligible), carried)
 		}
-		log.Printf("[vold] %s commit %s: journal replay of %s rewrote %d units in %s; %d unchanged, %d kept off the running guest's device",
-			m.key(), e.commitID, how, rewrote, dHelper.Round(time.Millisecond), dropped, shielded)
+		log.Printf("[vold] %s commit %s: journal replay of %s rewrote %d units in %s; %d unchanged, %d kept off the running guest's device (%s)",
+			m.key(), e.commitID, how, rewrote, tr.helper.Round(time.Millisecond), dropped, shielded, tr.text(sc.ReplayStats()))
 		if sc.Len() == 0 {
 			sc.Remove()
 		} else {

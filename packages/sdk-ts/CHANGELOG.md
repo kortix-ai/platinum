@@ -1,6 +1,38 @@
 # @platinum-dev/sdk changelog
 
+## 0.13.3
+
+- Large file writes stream to the sandbox while uploading (`PUT /files?stream=true`), ~1.5x faster for 128 MiB+.
+
 ## Unreleased
+
+### Changed
+- `files.write()` of a body over one request (64 MiB, or the `max_bytes` an API's 413 states) sends each part with
+  `stream=true`. An API that has it writes the part into the sandbox while it uploads, instead of after the whole
+  part arrived: on Dev a 179 MB write's parts took 2.2 s instead of 4.1 s (83 instead of 44 MB/s). An API without it
+  ignores the parameter and writes as before. A part is a hidden scratch file that a failed write removes, so a
+  part left partly written by a failed upload changes nothing.
+
+## 0.13.2
+
+A create the API saved and then answered 503 is no longer sent again (#4377): such a create made a second sandbox or
+browser, up to `retries` times. A create's 503 is now re-sent only on an explicit retry signal or a code the API
+answers before anything is made. Needs the API release that carries #4377: its server half marks a database failure
+before a sandbox or browser create's COMMIT retryable, so those creates are still re-sent. (A learned create's 5xx
+that may have made something already stood in 0.13.1.) The 0.10 line gets the same change as 0.10.4.
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). The API now marks
+  a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable: true`,
+  `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them (a
+  COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API marks
+  theirs. Every other request keeps the old rule.
 
 ## 0.13.1
 

@@ -8,7 +8,11 @@
 //   PT_SHAREDFS_FILES_URL    http://<metad host>:7602 (private network), or a
 //                            comma list of every metad that serves -files
 //                            (http://a:7602,http://b:7602): a call goes to
-//                            the first address that answers (failover below)
+//                            the first address that answers (failover below).
+//                            An https:// address is TLS verified against
+//                            PT_SHAREDFS_TLS_PINS (sharedfsTls.ts), never sent
+//                            unverified or in clear; with those pins set an
+//                            http:// address is upgraded to https://
 //   PT_SHAREDFS_FILES_TOKEN  the secret metad was started with (its
 //                            SFS_FILES_TOKEN): sent as the bearer, and the
 //                            key of the per-volume credential each call
@@ -20,6 +24,8 @@
 import { createConnection } from 'node:net';
 import { VolConflict } from './volConflict';
 import { activeSharedfsSecret, mintSharedfsCred, SHAREDFS_CALL_CRED_TTL_S, SHAREDFS_CP_HOST } from './sharedfsAccess';
+import { recordSfsCall } from './volApiStats';
+import { sfsUpgradeUrl, sharedfsTlsFor } from './sharedfsTls';
 
 /** One file, folder or link of a shared volume. `mtime` is unix ms. */
 export type SfsEntry = {
@@ -55,7 +61,7 @@ export interface SfsFiles {
   move(vol: string, src: string, dst: string, overwrite: boolean): Promise<{ entry: SfsEntry; stamp: string | null }>;
   /** chmod and/or set the mtime (unix ms) of an existing entry; its bytes and fp stay. */
   setattr(vol: string, path: string, attrs: { mode?: number; mtimeMs?: number }): Promise<{ entry: SfsEntry; stamp: string | null }>;
-  remove(vol: string, path: string, recursive: boolean, o?: CallOpts): Promise<{ stamp: string | null }>;
+  remove(vol: string, path: string, recursive: boolean, o?: CallOpts & { expected?: string }): Promise<{ stamp: string | null }>;
 }
 
 export const STAMP_RE = /^[0-9a-f]{20}$/;
@@ -73,7 +79,8 @@ function conf(): Conf | null {
   const url = override ? override.url : process.env.PT_SHAREDFS_FILES_URL?.trim();
   // a comma list (key rotation) sends only its active entry: metad compares the bearer with each entry
   const token = activeSharedfsSecret(override ? override.token : process.env.PT_SHAREDFS_FILES_TOKEN);
-  const urls = (url ?? '').split(',').map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean);
+  // with pins configured, every address is reached over TLS (an http:// one is upgraded)
+  const urls = (url ?? '').split(',').map((u) => sfsUpgradeUrl(u.trim().replace(/\/+$/, ''))).filter(Boolean);
   return urls.length > 0 && token ? { urls, token } : null;
 }
 
@@ -195,7 +202,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
   const c = conf();
   if (!c) return false;
   try {
-    const res = await withFailover(c, true, () => true, (base) => fetch(`${base}/healthz`, { signal: AbortSignal.timeout(ms) }));
+    const res = await withFailover(c, true, () => true, (base) => fetch(`${base}/healthz`, { signal: AbortSignal.timeout(ms), ...sharedfsTlsFor(base) }));
     await res.body?.cancel().catch(() => {});
     return res.ok;
   } catch {
@@ -241,6 +248,7 @@ function progressDeadline(ctl: AbortController, ms: number) {
 
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: CallInit = {}): Promise<Response> {
   const c = conf();
+  // Not configured is a deployment fact (no shared volumes here), not a failing service: not counted.
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== false && v !== '') qs.set(k, v === true ? '1' : String(v));
@@ -254,6 +262,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   let res: Response;
   try {
     res = await withFailover(c, method === 'GET', () => !stream?.started(), (base) => {
+      const tlsOpt = sharedfsTlsFor(base); // throws for an https:// address without pins, before anything starts
       const ctl = new AbortController();
       const attempt = progressDeadline(ctl, init.timeoutMs ?? 60_000);
       cur.d = attempt;
@@ -265,6 +274,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
         method, body,
         headers: { authorization: `Bearer ${c.token}`, ...(cred ? { 'x-sfs-access': cred.token } : {}), ...(init.headers ?? {}) },
         signal: ctl.signal,
+        ...tlsOpt,
         // A streamed upload rides a connection of its own. Reusing a pooled one is how an upload
         // lost its failover: a socket left from an earlier call to an address that has since gone
         // away takes the body, then resets, which reads as a write that address may have received
@@ -279,29 +289,37 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   } catch {
     cur.d?.stop();
     stream?.release();
-    if (init.signal?.aborted) throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
+    if (init.signal?.aborted) {
+      recordSfsCall('stopped');
+      throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
+    }
+    recordSfsCall('unreachable');
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
   // A JSON answer is read under the same timer, started again at its headers.
   if (res.ok && init.streamAnswer) cur.d?.stop(); else cur.d?.touch();
-  if (res.ok) return res;
+  if (res.ok) { recordSfsCall('ok'); return res; }
   let b: any = null;
   try { b = await res.json(); } catch { /* not json */ }
   const code = typeof b?.code === 'string' ? b.code : '';
   // The volume's byte quota (metad ENOSPC): block's refusal for a full volume.
   if (code === 'volume_full') {
+    recordSfsCall('ok');
     throw new VolConflict(403, 'quota_exceeded', 'the volume is full: it holds as many bytes as its size allows. Remove files or use another volume', { limit: 'bytes', scope: 'volume' });
   }
   // The volume's metadata service is backed up on it: a fast refusal, retryable.
   if (code === 'volume_busy') {
+    recordSfsCall('busy');
     const retryAfter = typeof b?.retry_after === 'number' && b.retry_after > 0 ? b.retry_after : 2;
     throw new VolConflict(503, 'unavailable', 'the volume is busy; try again shortly', { retryable: true, retry_after: retryAfter });
   }
   if (PASS.has(code)) {
+    recordSfsCall('ok');
     const { code: _c, error, ...extra } = b;
     throw new VolConflict(res.status, code, String(error ?? code), extra);
   }
   if (res.status === 401) console.warn('[sharedfs-files] the file API refused the token (PT_SHAREDFS_FILES_TOKEN)');
+  recordSfsCall('failed');
   throw new VolConflict(503, 'unavailable', 'the shared volume service could not complete the request; try again');
 }
 
@@ -332,7 +350,7 @@ export const sfsFiles: SfsFiles = {
   setattr(vol, path, a) {
     return json(call('POST', vol, 'attr', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }));
   },
-  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, 'file', { path, recursive }, { signal: o.signal })); },
+  remove(vol, path, recursive, o = {}) { return json(call('DELETE', vol, o.expected ? 'file-if' : 'file', { path, recursive, expected: o.expected }, { signal: o.signal })); },
 };
 
 /**
@@ -349,15 +367,21 @@ export type SfsMeter = {
 
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number, extra: Record<string, string> = {}): Promise<any> {
   const c = conf();
+  // Not configured is a deployment fact (no shared volumes here), not a failing service: not counted.
   if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service');
   let res: Response;
   try {
     // Both usage calls are idempotent (a read; quotas set to given values), so any failure moves on.
-    res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs) }));
+    res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs), ...sharedfsTlsFor(base) }));
   } catch {
+    recordSfsCall('unreachable');
     throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
   }
-  if (!res.ok) throw new VolConflict(503, 'unavailable', `the shared volume service answered ${res.status}`);
+  if (!res.ok) {
+    recordSfsCall('failed');
+    throw new VolConflict(503, 'unavailable', `the shared volume service answered ${res.status}`);
+  }
+  recordSfsCall('ok');
   return res.json();
 }
 
@@ -371,10 +395,11 @@ export async function sfsMeter(vol: string, timeoutMs = 3_000): Promise<SfsMeter
 /**
  * Set each named volume's byte quota (max_bytes; omitted = left as it is, 0 =
  * no room; no_limit = none) and org (whose store of the block volumes holds its chunks; a
- * volume's org never changes) and read every volume's counters, in one call. A volume the service
+ * volume's org never changes) and read every volume's counters, in one call.
+ * org_write_ops sets the org's write budget at the service (ops/s; 0 = its default). A volume the service
  * could not answer for is in `errors`.
  */
-export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
+export async function sfsMeterBatch(items: Array<{ id: string; max_bytes?: number; no_limit?: boolean; org?: string; org_write_ops?: number }>): Promise<{ volumes: Record<string, SfsMeter>; errors: Record<string, string> }> {
   const r = await usageFetch('/v1/usage', { method: 'POST', body: JSON.stringify({ volumes: items }) }, 60_000);
   return { volumes: r?.volumes ?? {}, errors: r?.errors ?? {} };
 }

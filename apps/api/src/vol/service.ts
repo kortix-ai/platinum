@@ -1061,7 +1061,7 @@ async function deleteVolumeRow(vol: VolumeRecord, opts: { ownerReap?: boolean })
 
 // ── list / history / tags ─────────────────────────────────────────────────
 
-export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null }) {
+export async function listVolumes(orgId: string, opts: { limit: number; before?: string | null; includeTemporary: boolean; q?: string | null; ids?: string[] }) {
   // The cursor is a volume id; anything else used to page past nothing and
   // answer an empty list as if the org had no volumes.
   if (opts.before && !VOLUME_ID_RE.test(opts.before)) throw new VolConflict(400, 'bad_request', 'before must be a volume id (the next_cursor of a previous page)');
@@ -1073,6 +1073,8 @@ export async function listVolumes(orgId: string, opts: { limit: number; before?:
     opts.includeTemporary ? sql`true` : eq(volumes.temporary, false),
     opts.before ? lt(volumes.id, opts.before) : sql`true`,
     q ? sql`(${volumes.name} ILIKE ${`%${like}%`} OR ${volumes.id} LIKE ${`${like}%`})` : sql`true`,
+    // A volume-scoped API key lists only the volumes it names (volumeScope.ts).
+    opts.ids ? (opts.ids.length ? inArray(volumes.id, opts.ids) : sql`false`) : sql`true`,
   )).orderBy(desc(volumes.id)).limit(opts.limit + 1);
   const page = rows.slice(0, opts.limit);
   const ids = page.map((r) => r.id);
@@ -1856,6 +1858,57 @@ export async function orgStoredBytes(orgId: string, ex: Tx = db, opts: { bounded
            ${pendingReserved(sql`org_id = ${orgId}`)} AS p
   `) as any[];
   return Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0);
+}
+
+/**
+ * An exact read a caller may keep for a while (vol/sharedfsMeter.ts orgRoom):
+ * the org's counted volumes' growth since their sweeps from uploads at or
+ * before `cutoff` (GROWTH_SLACK_S before the read, by the database's clock).
+ */
+export type OrgStoredMark = { cutoff: string; growth: number };
+
+/**
+ * orgStoredBytes, exactly, and the mark of the read: one statement, the same
+ * per-volume probes, each summing its uploads twice (all of them, and those at
+ * or before the cutoff).
+ */
+export async function orgStoredExactMarked(orgId: string, ex: Tx = db): Promise<{ bytes: number; mark: OrgStoredMark }> {
+  const [o] = await ex.execute(sql`
+    WITH c AS (SELECT now() - make_interval(secs => ${GROWTH_SLACK_S}) AS cutoff)
+    SELECT (SELECT cutoff FROM c)::text AS cutoff, ${orgSwept(orgId)} AS b, g.u AS g, g.uc AS gc,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+      FROM (SELECT COALESCE(sum(x.u), 0)::bigint AS u, COALESCE(sum(x.uc), 0)::bigint AS uc FROM volumes v
+             CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u,
+                                        COALESCE(sum(cu.uploaded_bytes) FILTER (WHERE cu.created_at <= (SELECT cutoff FROM c)), 0) AS uc
+                                   FROM volume_commit_uploads cu
+                                  WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) x
+            WHERE ${orgCounted(orgId)}) g
+  `) as any[];
+  return { bytes: Number(o?.b ?? 0) + Number(o?.g ?? 0) + Number(o?.p ?? 0), mark: { cutoff: String(o.cutoff), growth: Number(o?.gc ?? 0) } };
+}
+
+/**
+ * The org's stored bytes from a kept read: the swept bytes as they are now,
+ * the mark's growth, the uploads after its cutoff (uploadsAfterCutoff), and the
+ * open reservations as they are now. Null when the cutoff is older than
+ * uploadsAfterCutoff's window.
+ *
+ * Never below the exact number, for the reasons orgStoredBound's is not (see
+ * GROWTH_SLACK_S above): no upload at or before the cutoff commits after the
+ * read; swept_at only moves forward, so a volume swept since counts its new
+ * unique_bytes plus a growth the mark still holds; a volume deleted or made a
+ * root disk since leaves the swept bytes and its growth stays in the mark; a
+ * volume made since has every upload after the cutoff. Unlike a snapshot it
+ * does not need the swept bytes unchanged: it reads them now.
+ */
+export async function orgStoredFromMark(orgId: string, mark: OrgStoredMark, ex: Tx = db): Promise<number | null> {
+  const [o] = await ex.execute(sql`
+    SELECT ${orgSwept(orgId)} AS swept, ${mark.cutoff}::timestamptz > now() - ${GROWTH_WINDOW} AS fresh,
+           ${uploadsAfterCutoff(orgId, mark.cutoff, null)} AS since,
+           ${pendingReserved(sql`org_id = ${orgId}`)} AS p
+  `) as any[];
+  if (o?.fresh !== true) return null;
+  return Number(o?.swept ?? 0) + mark.growth + Number(o?.since ?? 0) + Number(o?.p ?? 0);
 }
 
 /**

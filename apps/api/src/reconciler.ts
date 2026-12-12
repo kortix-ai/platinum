@@ -49,7 +49,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
@@ -1113,6 +1113,11 @@ const clearLegacyHolders = (ids: SQL): SQL[] => [
   sql`DELETE FROM juicefs_volume_operations WHERE id IN ${LEGACY_O(ids)}`,
   sql`DELETE FROM juicefs_git_workspaces WHERE id IN ${LEGACY_W(ids)}`,
 ];
+
+/** The same two statements, for the org erasure's sandbox purge (orgErasure.ts):
+ *  one definition of what holds a sandbox row, not a second copy. */
+export const legacyHeldSql = legacyHeld;
+export const clearLegacyHoldersSql = clearLegacyHolders;
 
 const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
 const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
@@ -2448,6 +2453,9 @@ async function cycle(): Promise<void> {
       // The row goes; the S3 objects deliberately do NOT get reaped here (unlike
       // the 30-day tombstone sweep above), so these keys stay restorable by hand.
       // Bounded by the same 30 d / 200 rows, which is what makes that affordable.
+      // Kept 30 more days, not forever, while storage.org_erasure is on: the
+      // deletion ledger drives orgErasure.ts rowlessSandboxSweep and the
+      // backup becomes an orphan backup (orphanBackups.ts).
       console.warn(`[reconciler] DROPPING RETAINED failed-start row ${r.id} (org=${r.org_id}): bound reached `
         + `(${FAILED_START_KEEP_DAYS}d / ${FAILED_START_KEEP_MAX} rows). S3 objects KEPT — backup=${r.backup_s3_key ?? '-'} archive=${r.archive_s3_key ?? '-'} snap=${r.snap_refs_rootfs_key ?? '-'}`);
     }
@@ -3056,10 +3064,10 @@ async function cycle(): Promise<void> {
        GROUP BY host_id
     )
     UPDATE hosts h
-       SET cpu_allocated      = COALESCE(l.cpu, 0),
-           ram_allocated_mb   = COALESCE(l.ram_mb, 0),
-           disk_allocated_gb  = COALESCE(l.disk_gb, 0),
-           gpu_allocated      = COALESCE(l.gpus, 0)
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
       FROM live l
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
@@ -3067,7 +3075,10 @@ async function cycle(): Promise<void> {
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
     UPDATE hosts h
-       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id
@@ -3077,6 +3088,8 @@ async function cycle(): Promise<void> {
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
        AND ${regionScope(sql`h.region`)}
   `);
+  // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
+  await db.execute(expiredRecentReservations());
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-

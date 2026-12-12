@@ -299,6 +299,13 @@ if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SB
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi
+# The API's Keep-Alive hint on HTTP/1.1 (Node's fetch drops an idle connection after 4 s
+# without one). Idempotent, validated before the reload, restored on failure; never fails the deploy.
+# PT_API_KEEPALIVE_S in the lane's profile overrides the 120 s; 0 takes the hint out at the next deploy.
+if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ]; then
+  KA_S=\$(grep -m1 '^PT_API_KEEPALIVE_S=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_API_KEEPALIVE_S="\${KA_S:-120}" bash /opt/platinum/infra/caddy/install-api-keepalive.sh || echo "  ✗ API keep-alive hint not installed (see above); the API deploy continues"
+fi
 echo "▶ installing control-plane Bun $PT_CP_BUN_VERSION runtime"
 PT_HOST_BUN_VERSION=$PT_CP_BUN_VERSION \
 PT_HOST_BUN_BUILD=auto \

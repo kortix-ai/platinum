@@ -15,9 +15,9 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, cfgNumber, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, browserSpec } from "./browsers/image";
+import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -26,6 +26,7 @@ import { wakeHost } from "./commandWake";
 import { SANDBOX_PINS_TEMPLATE } from "./templatePins";
 import { creditGateBlockReason, type GateBlockReason } from "./billingGate";
 import { warmBrowserTemplates } from "./browsers/currentTemplates";
+import { LIVE_TEMPLATE_PREFIX } from "./browsers/liveTemplate";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -666,16 +667,66 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 //
 // Global templates only: the browser templates are global, and an org's template
 // that is merely named like one keeps the default.
+/** Every name prefix that marks a template as a browser's for its guest SRSO mode: the kinds' and sizes'
+ *  (ALL_BROWSER_TEMPLATE_PREFIXES) and the live templates' (liveTemplate.ts LIVE_TEMPLATE_PREFIX). */
+export const SRSO_BROWSER_PREFIXES: readonly string[] = [...ALL_BROWSER_TEMPLATE_PREFIXES, LIVE_TEMPLATE_PREFIX];
+
+/**
+ * Who decides a template capture's guest SRSO mode (hostCommandPolicy.ts withGuestSrso, EnqueueArgs.guestSrsoOwner):
+ * the template's org (null: a platform template, which follows flags.guest_srso_microcode alone), and whether the
+ * template is a browser's by any of `names`: its own, and every template it was derived from (captureLineage;
+ * a live browser template is derived from the headless one). Any name with a browser prefix
+ * (SRSO_BROWSER_PREFIXES), an org's template named like one included, makes it a browser's: captured with Safe
+ * RET whatever its owner asks.
+ */
+export function guestSrsoOwnerFor(names: Array<string | null | undefined>, templateOrgId: string | null | undefined): { orgId: string | null; browser: boolean } {
+  return {
+    orgId: templateOrgId ?? null,
+    browser: names.some((n) => typeof n === 'string' && SRSO_BROWSER_PREFIXES.some((p) => n.startsWith(p))),
+  };
+}
+
+/** The names of the templates `tpl` was derived from (build_spec.derived_from, POST /v1/templates/:id/derive),
+ *  nearest first, at most `max` hops. A read that fails ends the walk and is reported as a browser ancestor
+ *  (`browser-lineage-unread`), so a capture whose lineage cannot be read never gets the microcode mode. */
+export async function captureLineage(tpl: { buildSpec?: unknown }, read: (id: string) => Promise<{ name: string; buildSpec?: unknown } | undefined>, max = 5): Promise<string[]> {
+  const out: string[] = [];
+  let spec = tpl.buildSpec as { derived_from?: unknown } | null | undefined;
+  for (let i = 0; i < max && typeof spec?.derived_from === 'string'; i++) {
+    let parent: { name: string; buildSpec?: unknown } | undefined;
+    try { parent = await read(spec.derived_from); } catch { return [...out, `${SRSO_BROWSER_PREFIXES[0]}lineage-unread`]; }
+    // A parent that is gone is a lineage that cannot be read either.
+    if (!parent) return [...out, `${SRSO_BROWSER_PREFIXES[0]}lineage-unread`];
+    out.push(parent.name);
+    spec = parent.buildSpec as { derived_from?: unknown } | null | undefined;
+  }
+  return out;
+}
+
 export function keepsPageCache(cfg: { template: string; ownerOrgId?: string | null }): boolean {
   return !cfg.ownerOrgId
     && ALL_BROWSER_TEMPLATE_PREFIXES.some((p) => cfg.template.startsWith(p));
 }
 
 /**
+ * The env a snapshot builder boots with: the template's capture env, and for a platform browser
+ * template captured while flags.browser_proxy_prestart is on, PROXY_PRESTART_ENV (image.ts): its
+ * CDP proxy starts before the capture hold and is parked in the image. A builder of any other
+ * template boots with exactly the env it always had.
+ */
+export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?: string | null; envVars?: Record<string, string> }): Record<string, string> {
+  const env = { ...(cfg.envVars ?? {}) };
+  if (keepsPageCache(cfg) && browserProxyPrestartEnabled()) env[PROXY_PRESTART_ENV] = '1';
+  return env;
+}
+
+/**
  * The template.snapshot payload for a builder of this config. `keepPageCache`
  * (above) and `densify` are each sent only when on: `densify` when the
  * template's org, or for a platform template the platform, has templateDensify
- * (templateDensifyEnabled, host-agent densify.go), like restore_clone's fastNet,
+ * (templateDensifyEnabled, host-agent densify.go), or when it is a platform
+ * browser template and flags.browser_template_densify is on
+ * (browserTemplateDensifyEnabled), like restore_clone's fastNet,
  * so every other capture's payload is byte-for-byte what it was.
  */
 export function templateSnapshotPayload(
@@ -686,7 +737,7 @@ export function templateSnapshotPayload(
     sandboxId: builderId,
     templateName: cfg.snapshotName,
     ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
-    ...(templateDensifyEnabled(cfg.ownerOrgId) ? { densify: true as const } : {}),
+    ...(templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled()) ? { densify: true as const } : {}),
   };
 }
 
@@ -925,6 +976,17 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
+  // The templates this one was derived from, for its guest SRSO mode: a template derived from a browser
+  // template (a live one, from the headless template) is a browser's (guestSrsoOwnerFor).
+  // Decided once, here (EnqueueArgs.guestSrsoOwner.ask): the enqueue does not read the flag again, so a flag
+  // that flips in between never captures a template whose lineage was not read. Off (the default), a capture
+  // reads nothing more.
+  const srsoAsk = guestSrsoMicrocodeEnabled(tpl.orgId);
+  const lineage = srsoAsk ? await captureLineage(tpl, async (id) => {
+    const [p] = await db.select({ name: templates.name, buildSpec: templates.buildSpec }).from(templates).where(eq(templates.id, id)).limit(1);
+    return p;
+  }) : [];
+
   const builderId = `sbx_${ulid()}`;
   inflightBuilders.add(builderId);
   let aliveBeat: ReturnType<typeof setInterval> | undefined;
@@ -953,7 +1015,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
-        envVars: cfg.envVars ?? {},
+        envVars: templateSnapshotBuilderEnv(cfg),
         // Chunked-template materialization. Mirror of the field set in
         // /v1/sandboxes (sandboxes.ts) — without these the host-agent's
         // CAS materializer is bypassed on the builder spawn. If the
@@ -973,6 +1035,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
         // headroom in it (host-agent live_resize.go refuses to capture one).
         liveResize: false,
       },
+      // The capture's owner decides its guest's SRSO mode (hostCommandPolicy.ts withGuestSrso): the
+      // template's org, or the global flag for a platform template; a browser template never.
+      guestSrsoOwner: { ...guestSrsoOwnerFor([tpl.name, cfg.template, ...lineage], tpl.orgId), ask: srsoAsk },
     }, tx);
   });
   // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
@@ -1170,9 +1235,15 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // With the page-cache mark the host's result reports (keptPageCache), as its
   // scan will: an entry recorded without it would read as a snapshot baked with
   // the cache dropped (pageCacheRebakeStep). Replaces an entry of the same name.
-  const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
+  // And with the SRSO mode its guest booted with (guestSrso, the host's result and its scan), which every
+  // restore of it inherits.
+  const [snapRes] = await db.execute(sql`SELECT result->>'keptPageCache' AS kept, result->>'guestSrso' AS srso FROM ${hostCommands} WHERE id = ${snapCmd} LIMIT 1`)
     .catch(() => []) as any[];
-  const entry = snapRes?.kept === 'true' ? { name: cfg.snapshotName, pageCacheKept: true } : { name: cfg.snapshotName };
+  const entry = {
+    name: cfg.snapshotName,
+    ...(snapRes?.kept === 'true' ? { pageCacheKept: true } : {}),
+    ...(snapRes?.srso === 'microcode' ? { guestSrso: 'microcode' } : {}),
+  };
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = jsonb_set(

@@ -1,0 +1,117 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-trip-cuts",
+ "pr": 4418,
+ "commit": "c57c1f0e871608f928631f8f7f97426d066fd109",
+ "claim": "A create sends one write fewer per create and, on cold caches, 1-2 fewer sequential database round trips (cold API key 4 to 2, cached inline template 2 to 1).",
+ "metrics": [
+  {
+   "name": "sequential DB round trips: create authenticated by a user API key whose cache entries expired",
+   "unit": "round trips",
+   "before": 4,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/auth.apikey-one-read.int.test.ts (test/roundTrips.ts holds each reply and counts the replies waited for in a row; flag off vs on)"
+  },
+  {
+   "name": "sequential DB round trips: create whose region-supply entry is past half its TTL",
+   "unit": "round trips",
+   "before": 4,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/sandboxes.create-trip-cuts.int.test.ts (supply case, test/roundTrips.ts)"
+  },
+  {
+   "name": "sequential DB round trips: default create, no pt-base registered, template cache cold",
+   "unit": "round trips",
+   "before": 6,
+   "after": 5,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/sandboxes.create-trip-cuts.int.test.ts (by-id fallback case)"
+  },
+  {
+   "name": "sequential DB round trips: create with an image whose inline template row is cached (spawnFewerRoundTrips on)",
+   "unit": "round trips",
+   "before": 2,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/sandboxes.create-trip-cuts.int.test.ts (inline template case)"
+  },
+  {
+   "name": "DB statements per plain create (create_db_stmts)",
+   "unit": "statements",
+   "before": 18,
+   "after": 17,
+   "n": 2,
+   "where": "local",
+   "source": "cd apps/api && bun scripts/cp-roundtrips.ts (2 iterations each on gh/main 62518b5d8 and this branch, flags off)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.create-trip-cuts.int.test.ts: the last_used_at throttle, supply ahead, tpl_-only fallback and inline template cache",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/api/sandboxes.create-trip-cuts.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "throttle reverted: Expected length: 1, Received length: 3 bump writes; inline wiring reverted: Expected length: 1, Received length: 3 inline reads; fallback reverted: Expected length: 1, Received length: 2"
+  },
+  {
+   "id": "apps/api/src/auth.apikey-one-read.int.test.ts: one joined read for a cold key, nothing stored past an eviction",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/auth.apikey-one-read.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "auth.ts reverted: Expected: 1, Received: 3 credential reads (3 tests fail); eviction guard removed: Expected length: 3, Received length: 1"
+  },
+  {
+   "id": "apps/api/src/orgPool.test.ts: a failed background supply read keeps the cached supply",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/orgPool.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "storing the background read's null: the cached supply is gone and the test fails (5 pass, 1 fail)"
+  },
+  {
+   "id": "verify/giga/checks_create_trip_cuts.py::sandbox.create_trip_cuts",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check sandbox.create_trip_cuts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c57c1f0e871608f928631f8f7f97426d066fd109",
+   "result": "pass",
+   "detail": "CI-equivalent local runs on this commit: the two new integration files (12 tests) and orgPool unit (6 tests) pass; an earlier full run of 166 sandboxes/templates/pool files (1,441 tests) and 78 auth/config files (628 tests) on per-file database clones passed",
+   "source": "cd apps/api && bash -c 'DATABASE_URL=postgres://postgres:postgres@localhost:54322/pt_dbcpu_3067978 bun test ./src/api/sandboxes.create-trip-cuts.int.test.ts ./src/auth.apikey-one-read.int.test.ts' and bun test ./src/orgPool.test.ts"
+  },
+  {
+   "kind": "giga",
+   "commit": "c57c1f0e871608f928631f8f7f97426d066fd109",
+   "result": "pass",
+   "detail": "sandbox.create_trip_cuts on Development (main, flags off): two default creates run a command, a create by the first one's tpl_ id runs, an unknown template key is a 4xx; run 20261210T214847-a75460, 3 sandboxes, 5.2 s",
+   "source": "python3 verify/giga/giga.py run --target dev --check sandbox.create_trip_cuts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+  },
+  {
+   "what": "prod effect on a c100 burst",
+   "why": "measured after the release with the flags enabled for the bench org ([create-timing] reserve/total, pool saturation at the burst peak)"
+  }
+ ],
+ "rollback": "git revert the PR (no migration); items 4 and 5 turn off with spawnFewerRoundTrips / apiKeyAuthOneRead false",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4418"
+ ]
+}

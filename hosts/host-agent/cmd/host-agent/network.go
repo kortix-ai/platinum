@@ -149,6 +149,10 @@ func allocIP() (int, string, string, error) {
 			if len(stopClaims[n]) > 0 {
 				continue
 			}
+			// Nor one a snapshot template's forks wake up holding (template_ip_claims.go).
+			if templateIPClaims[n] {
+				continue
+			}
 			if pass == 0 && cpClaimed[n>>3]&(1<<(n&7)) != 0 {
 				continue
 			}

@@ -40,6 +40,8 @@ func (r *nftRecorder) install(t *testing.T) {
 	oldNft, oldScript, oldBrif, oldRA := runNft, runNftScript, brifDir, bridgeAcceptRA
 	oldDetect, oldIP, oldUplink := detectIP6Uplink, runIP, guestIP6Uplink
 	bridgeAcceptRA = filepath.Join(t.TempDir(), "accept_ra") // absent: a host with no bridge yet
+	oldNeighRoot := bridgeNeighRoot
+	bridgeNeighRoot = t.TempDir() // no pt-br0 under it: ensureBridgeNeighProbe leaves the real /proc alone
 	// Guest IPv6 OFF unless a test turns it on: no uplink, no bridge.
 	detectIP6Uplink = func() (string, string) { return "", "test host has no IPv6 uplink" }
 	runIP = func(args ...string) ([]byte, error) {
@@ -68,6 +70,7 @@ func (r *nftRecorder) install(t *testing.T) {
 	t.Cleanup(func() {
 		tryNativeTapBindings = oldNative
 		runNft, runNftScript, brifDir, bridgeAcceptRA = oldNft, oldScript, oldBrif, oldRA
+		bridgeNeighRoot = oldNeighRoot
 		detectIP6Uplink, runIP, guestIP6Uplink = oldDetect, oldIP, oldUplink
 		l2Mu.Lock()
 		antispoofInstalled = false

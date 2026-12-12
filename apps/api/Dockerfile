@@ -141,6 +141,8 @@ COPY --from=deps --chown=root:root /app/apps/api/node_modules /app/apps/api/node
 # node_modules/ is excluded from the build context by Dockerfile.dockerignore).
 COPY --chown=root:root packages/mcp /app/packages/mcp
 COPY --chown=root:root apps/api /app/apps/api
+# Managed PI: the message fold and protocol types apps/api/src/agents/history.ts imports.
+COPY --chown=root:root packages/pi-worker/src /app/packages/pi-worker/src
 # Host side of the install bundle; never run in this container.
 COPY --chown=root:root infra /app/infra
 COPY --chown=root:root apps/edge /app/apps/edge

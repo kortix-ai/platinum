@@ -772,6 +772,83 @@ export async function spoolFileUpload(
   }
 }
 
+/**
+ * How far a spool has got, for readers that start before the body ends: `waitFor(n)` answers the spool file once
+ * it holds `n` bytes, and rejects when the upload fails or ends short of `n`. `held()` is how many bytes it holds:
+ * every one of them was written in full (onProgress is called after each write).
+ */
+export function spoolProgress() {
+  let path = '';
+  let written = 0;
+  let failure: { error: unknown } | null = null;
+  let ended = false;
+  const waiters: Array<{ n: number; resolve: (path: string) => void; reject: (error: unknown) => void }> = [];
+  const settle = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i]!;
+      if (failure) w.reject(failure.error);
+      else if (path && written >= w.n) w.resolve(path);
+      else if (ended) w.reject(new Error(`the upload ended at ${written} bytes, before byte ${w.n}`));
+      else continue;
+      waiters.splice(i, 1);
+    }
+  };
+  return {
+    progress(p: string, n: number) { path = p; written = n; settle(); },
+    end() { ended = true; settle(); },
+    fail(error: unknown) { failure ??= { error }; settle(); },
+    held: () => written,
+    waitFor(n: number): Promise<string> {
+      return new Promise((resolve, reject) => { waiters.push({ n, resolve, reject }); settle(); });
+    },
+  };
+}
+export type SpoolProgress = ReturnType<typeof spoolProgress>;
+
+/**
+ * The first `size` bytes of a spool that is still receiving, as they land: each pull hands on what the spool holds
+ * past the last read, up to `chunkBytes`, waiting only for the next byte. It errors when the upload fails or ends
+ * short. `close()` (also cancel, EOF or an error) closes its file handle and stops a pending wait from reading;
+ * the stream may be locked by its consumer, so the caller closes it this way.
+ */
+export function spoolTail(progress: SpoolProgress, size: number, chunkBytes = FILE_UPLOAD_SPOOL_CHUNK_BYTES): {
+  stream: ReadableStream<Uint8Array>; close: () => Promise<void>;
+} {
+  let input: FileHandle | undefined;
+  let position = 0;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    const handle = input;
+    input = undefined;
+    await handle?.close().catch(() => {});
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (position >= size) { await close(); controller.close(); return; }
+        const path = await progress.waitFor(position + 1);
+        if (closed) return;
+        input ??= await open(path, 'r');
+        // A close while the open was pending: nothing else will close this handle.
+        if (closed) { const h = input; input = undefined; await h.close().catch(() => {}); return; }
+        const n = Math.min(chunkBytes, size - position, progress.held() - position);
+        const buffer = new Uint8Array(n);
+        const { bytesRead } = await input.read(buffer, 0, n, position);
+        if (!bytesRead) throw new Error('truncated file upload spool');
+        position += bytesRead;
+        controller.enqueue(bytesRead === n ? buffer : buffer.subarray(0, bytesRead));
+      } catch (error) {
+        await close();
+        controller.error(error);
+      }
+    },
+    async cancel() { await close(); },
+  }, { highWaterMark: 0 });
+  return { stream, close };
+}
+
 export function fileUploadSpoolStats() {
   const retainedTotal = retainedBytes();
   return {

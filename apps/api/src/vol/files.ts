@@ -317,7 +317,9 @@ export async function writeFile(vol: VolumeRecord, author: Author, path: string,
     headers: opts.contentLength !== undefined ? { 'content-length': String(opts.contentLength) } : {},
   });
   const adding = writeReservation(vol, body, opts.contentLength);
-  if (opts.ifMatch === undefined) return mutate(vol, author, put, undefined, adding);
+  // A create-only gateway write checked absence on its own base. Merging
+  // onto a later head could replace a file created since that check.
+  if (opts.ifMatch === undefined) return mutate(vol, author, put, undefined, adding, opts.overwrite ? undefined : await headOf(vol));
   const want = ifMatchVersions(opts.ifMatch);
   // A streamed body cannot be sent twice: it gets one attempt.
   const deadline = Date.now() + (body instanceof Uint8Array ? IF_MATCH_WAIT_MS : 0);
@@ -362,6 +364,17 @@ export type MutateOp =
   | { op: 'move'; src: string; dst: string; into?: boolean; overwrite: boolean }
   | { op: 'remove'; path: string; recursive: boolean }
   | { op: 'mkdirs'; path: string };
+
+export async function removeIfVersion(vol: VolumeRecord, author: Author, path: string, version: string) {
+  const head = await headOf(vol);
+  if (await versionAt(vol, head, path) !== version) {
+    throw new VolConflict(412, 'precondition_failed', 'file changed before expiration');
+  }
+  return mutate(vol, author, (base, commitId) => gatewayCall(vol, 'POST', 'mutate', {
+    json: { base: refOf(base), commitId, ops: [{ op: 'remove', path: apiPath(path), recursive: false }] },
+    write: true, timeoutMs: 300_000,
+  }), undefined, 0, head);
+}
 
 export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) {
   const wire = ops.map((o) => {

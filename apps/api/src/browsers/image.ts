@@ -39,11 +39,17 @@ export const DESKTOP_FONT_PACKAGES = [
  *  image has (all 135 font and fontconfig packages dpkg lists, 2026-12-03), and they never drift:
  *  a different archive is a different recipe, so a different template name. */
 const UBUNTU_SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z';
+/** Ubuntu's archive, for jammy's release pocket only: frozen since jammy's release (2022), so every package there
+ *  is the very file the snapshot's jammy pocket serves (same version, same hash in the signed indexes), and apt
+ *  fetches it from whichever answers. The snapshot answered 503 to most font fetches for 40+ min on Prod
+ *  2026-12-10 (22:53-23:35 UTC) and the headless template's build could not finish. -updates and -security stay
+ *  on the snapshot alone: those pockets move, so only the pin keeps their versions the headful image's. */
+const UBUNTU_RELEASE_POCKET = 'http://archive.ubuntu.com/ubuntu';
 
 /** The headless template's one build step: those fonts, then fc-cache as the headful image runs it.
- *  apt reads only the snapshot (a sources list of its own; the image's lists, an Envoy repository
- *  among them, are not read), fails on any fetch that fails and retries each five times, as the
- *  runner images do (runners/images/recipe.ts). The image keeps every package apt fetches (its apt
+ *  apt reads only the snapshot and, for jammy's frozen release pocket, Ubuntu's archive (a sources list of
+ *  its own; the image's lists, an Envoy repository among them, are not read), fails on any fetch that fails
+ *  and retries each ten times, backing off up to 60 s (the snapshot's 503s come in runs). The image keeps every package apt fetches (its apt
  *  config), so they, the lists and the sources list are removed: the template grows by the fonts
  *  alone (163 MB unpacked). The snapshot serves about 0.9 MB/s here, so the build takes about 7
  *  minutes more (a dev box). With it, the pinned headless image's fonts (files and families, as
@@ -53,8 +59,8 @@ const UBUNTU_SNAPSHOT = 'https://snapshot.ubuntu.com/ubuntu/20261117T193803Z';
 const DESKTOP_FONTS_STEP = {
   op: 'run',
   cmd: `export DEBIAN_FRONTEND=noninteractive S=${UBUNTU_SNAPSHOT} && mkdir -p /tmp/pt-fonts && printf 'deb %s jammy main universe\\n`
-    + `deb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list && `
-    + `A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=5' && `
+    + `deb %s jammy-updates main universe\\ndeb %s jammy-security main universe\\ndeb ${UBUNTU_RELEASE_POCKET} jammy main universe\\n' $S $S $S >/tmp/pt-fonts/fonts.list && `
+    + `A='-o Dir::Etc::SourceList=/dev/null -o Dir::Etc::SourceParts=/tmp/pt-fonts -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60' && `
     + `apt-get $A update --error-on=any && apt-get $A install -y --no-install-recommends ${DESKTOP_FONT_PACKAGES.join(' ')} && `
     + 'rm -r /tmp/pt-fonts && apt-get clean && rm -rf /var/lib/apt/lists/* && fc-cache -f',
 } as const;
@@ -117,6 +123,24 @@ const RUN_DIR = '/run/pt-browser';
  *  `flags` (more Chromium flags, one line), `env` (TZ= and LANG= for Chromium, one line), `upstream.json` (the proxy
  *  forwarder's config with the upstream's credentials, owned by `nobody` alone). */
 export const LAUNCH_DIR = '/var/lib/pt-browser-launch';
+/**
+ * List steps: a feature that changes Chromium's switches for some browsers only does it with a guest file
+ * `flags-<name>.sh` (listStep), which the supervisor sources after it picks the shipped list for the
+ * browser ($cf: chromium.flags, or the camouflage wave's). A step whose condition holds writes that list,
+ * changed by its own sed script, beside it as `<name>-<list>` and points $cf at the copy; Chromium starts
+ * from whatever $cf names last. Steps read only their own env and change different switches, so any set
+ * of them composes, in any order, and a browser with none starts from the shipped list, byte for byte.
+ * LIST_STEP_ENVS holds the env each step reads: a create with one of them set never takes a live image
+ * (service.ts liveEligible guestSteps), whose Chromium was started from the shipped list.
+ */
+export const LIST_STEPS: Record<string, string> = {};
+export const LIST_STEP_ENVS = new Set<string>();
+export function listStep(name: string, env: string, when: string, sedScript: string): void {
+  if (!/^[a-z]+$/.test(name) || sedScript.includes("'")) throw new Error(`list step ${name}: a lowercase name, and a sed script without a single quote`);
+  LIST_STEPS[`flags-${name}.sh`] = `${when} && sed '${sedScript}' $R/$cf >$R/${name}-$cf && cf=${name}-$cf\n`;
+  LIST_STEP_ENVS.add(env);
+}
+
 /** Restricted CDP (guest/cdp-filter.cjs): the filter the CDP proxy loads for a browser created
  *  with cdp_access "restricted". The create writes it here, root's and 0644 (the proxy runs as the
  *  browser user and only reads it), on the root disk so a pause or a cold boot keeps it. The
@@ -134,6 +158,10 @@ export const CONSOLE_EVENTS_ENV = 'PT_BROWSER_CONSOLE_EVENTS';
  *  from the template's image exports it before the proxy starts, CAPTURE_HOLD), or for a live image,
  *  whose proxy keeps the builder's env, from the live-opts the release writes (LIVE_SH). */
 export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
+/** Reduced motion (config.ts browserReducedMotionEnabled): '1' in a create's env turns on the CDP proxy's part 11
+ *  (guest/cdp-proxy.cjs): every page and frame it prepares reads prefers-reduced-motion: reduce. Read where
+ *  ACTION_SPEED_ENV is: the proxy's env, or for a live image the live-opts the release writes (LIVE_SH). */
+export const REDUCED_MOTION_ENV = 'PT_BROWSER_REDUCED_MOTION';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
@@ -156,6 +184,26 @@ const WBA_DIR = '/var/lib/platinum-wba';
 export const WBA_CONFIG = `${WBA_DIR}/config.json`;
 const WBA_READY = `${RUN_DIR}/wba-ready`;
 const APP_LOG = '/var/log/pt-app.log';
+
+/**
+ * The back/forward cache (config.ts browserBackForwardCacheEnabled: flags.browser_bfcache, off by default, or an
+ * org's browserBackForwardCache): '1' in a create's env starts Chromium without BFCACHE_OFF_SWITCH, which every list
+ * carries from the image wrapper's defaults (Playwright's own launch has it too). Stock Chrome keeps the cache on, so a
+ * back or forward to a page that allows it restores that page from memory (pageshow persisted, its navigation entry
+ * still the first load's) instead of loading it again. Its list step (listStep 'bf') writes the chosen list without
+ * that one switch beside it, and Chromium starts from that copy; the shipped lists stay as they are, byte for byte.
+ * Measured on Dev (2026-12-10; 2 vCPU browsers on a Xeon E5-2640 v3 host; the third-party throughput benchmark's
+ * own 50-action session, which pins a 1920x1080 viewport; 30 pairs on the same articles; the switch dropped on a
+ * running browser and Chromium restarted): every back was a restore, the waitForSelector after it 402 -> 218 ms (p50),
+ * actions/s 2.931 -> 3.014 (paired ratio 1.025, 95% CI 0.995-1.058) and the session's p95 21.3 -> 19.4 s; each
+ * screenshot 311 -> 344 ms (p50; the cause is not isolated: Chromium ran the same 3 renderers either way). No action
+ * failed (1500): Playwright over connectOverCDP followed every restore through the CDP proxy (whose contexts it reads
+ * again at each document commit, a restore's included), and the camouflage reads of a restored page were a fresh
+ * load's. A limited live link judges a restored document at its commit already (guest/origin-guard.cjs).
+ */
+export const BFCACHE_ENV = 'PT_BROWSER_BFCACHE';
+export const BFCACHE_OFF_SWITCH = '--disable-back-forward-cache';
+listStep('bf', BFCACHE_ENV, `[ "$${BFCACHE_ENV}" = 1 ]`, `s/ ${BFCACHE_OFF_SWITCH} / /`);
 
 /**
  * The image's headless defaults (its wrapper's flag list at the pinned commit), less three that
@@ -269,6 +317,37 @@ export const CHROMIUM_FLAGS_CAMO3 = camo3(CHROMIUM_FLAGS);
 export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
 
 /**
+ * The lean launch (flags.browser_lean_launch, off by default; an org's browserLeanLaunch, config.ts
+ * browserLeanLaunchEnabled): Chromium switches that cut its own work at each start and that no page can
+ * read. A browser whose create has it gets LEAN_ENV=1 in its env, and its list step (listStep 'lean') writes
+ * the switch list the supervisor picked with these features off beside it, for Chromium to start from.
+ * Without it Chromium gets the switches it had before, byte for byte.
+ *
+ * LEAN_DISABLED_FEATURES: the omnibox's popups as WebUI pages (the classic one and the AI Mode one). Each
+ * Chromium start loads both into a renderer of their own, chrome://omnibox-popup.top-chrome/ and its
+ * omnibox_popup_aim.html, for an address bar no client of a headless browser ever types into; with them
+ * off, no top-chrome WebUI renderer runs at all (Chrome for Testing 155 on Dev, 2026-12-09: /json/list
+ * shows only the page, and no process has --top-chrome-webui). A person typing in a headful browser's
+ * address bar (a live link) gets Chromium's own native popup instead. A page sees nothing of either: it
+ * is browser UI, outside every page, and the fingerprint (switches a page reads, the init script) is
+ * untouched. Measured on Dev (2026-12-09, restores of this template's capture, 2 vCPU, Xeon E5/E3 v3 hosts,
+ * alternated): Chromium's own CPU in the first 10 s of a start 2260 -> 1720 ms p50 (n 10 and 9), 11 -> 10
+ * processes; the WebUI renderer it drops held 63 MB PSS (140 MB RSS) of the browser's 2 GB.
+ */
+export const LEAN_ENV = 'PT_BROWSER_LEAN';
+export const LEAN_DISABLED_FEATURES = ['WebUIOmniboxPopup', 'WebUIOmniboxAimPopup'] as const;
+const lean = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('lean: no --disable-features= switch to add to');
+  return flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${LEAN_DISABLED_FEATURES.join(',')}` : f));
+};
+export const CHROMIUM_FLAGS_LEAN = lean(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_LEAN = lean(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_LEAN = lean(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_LEAN = lean(HEADFUL_FLAGS_CAMO3);
+for (const f of [...CHROMIUM_FLAGS_LEAN, ...HEADFUL_FLAGS_CAMO3_LEAN]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+listStep('lean', LEAN_ENV, `[ "$${LEAN_ENV}" = 1 ]`, `s/--disable-features=[^ ]*/&,${LEAN_DISABLED_FEATURES.join(',')}/`);
+
+/**
  * The page every Chromium start opens, headless or headful, full or restricted CDP. Without one,
  * Chromium opens its New Tab page, which the image's managed policy sends to
  * https://start.duckduckgo.com/ (NewTabPageLocation): a network load at every start, through the
@@ -280,6 +359,55 @@ export const HEADFUL_FLAGS_CAMO3 = camo3(HEADFUL_FLAGS);
  * nor a live link takes commands on, and the dashboard's live view does not show.
  */
 export const CHROMIUM_START_URL = 'about:blank';
+
+/**
+ * The unlocked browser (flags.browser_unlocked, off by default; an org's browserUnlocked, browsers/unlocked.ts
+ * browserUnlockedFor). Each browser is a single-tenant Cloud Hypervisor VM, so some of Chromium's own
+ * isolation inside it duplicates the VM's and costs CPU and memory on a 2 vCPU guest. A browser whose create
+ * has it gets UNLOCKED_ENV=1 in its env, and its list step (listStep 'unlocked') writes the switch list the
+ * supervisor picked, changed by UNLOCKED_SWITCHES, beside it for Chromium to start from. Never for a
+ * restricted browser: the step also refuses it when the env names CDP_ACCESS_ENV, and the create
+ * never asks for it for a restricted, sealed, credentialed, profiled or CAPTCHA-solving browser, nor a warm
+ * pool's fill (browsers/unlocked.ts): there the in-VM layers keep secrets from the pages a client drives.
+ * Without it, Chromium gets the switches it had before, byte for byte. The create records it on the row
+ * (browsers.unlocked_at), and a load-profile into such a browser is refused (409 browser_unlocked): a full
+ * profile's load restarts Chromium under the same env, so the profile's sessions would run unlocked.
+ *
+ * What a page could tell, and the grant accepts: with site isolation off, a page that embeds a frame of
+ * another site it controls shares a renderer's main thread with it, so that frame's busy loop stalls the
+ * page's own timers, which desktop Chrome (a renderer per site) would not show.
+ *
+ * Kept: site isolation off (--disable-site-isolation-trials, and IsolateOrigins and site-per-process in
+ * --disable-features): the frames of different sites share renderer processes again, as on Chrome's
+ * low-memory Android devices. Measured on Dev (2026-12-09, 2 vCPU, Xeon E5-2640 v3; the switches put on a
+ * running browser and Chromium restarted): a page with six cross-site iframes loads in 878 ms against
+ * 1238 (p50, n 9 and 10), Chromium spends 1690 ms of CPU on it against 2350, with 2 renderers against 9
+ * and 423 MB of PSS against 494. The third-party throughput loop (Wikipedia, no cross-site frame) does
+ * not move (paired task ratio 1.015, 95% CI 0.965-1.074, 20 pairs). A page reads nothing of it: the
+ * camouflage checks' own reads (waves 3 and 4: toString frames, lies, scrollbar, autoplay, WebGL limits,
+ * cores, the gzip OS byte, a client's stack frames) and navigator, screen, canvas and permission reads are
+ * a browser's own without it, its drawn GPU being each browser's own.
+ *
+ * Measured and left out, on the same loop and host (20 pairs each; Chromium's CPU in a start's first 10 s,
+ * n 8): --no-zygote (loop ratio 1.042, start CPU 1440 -> 1585 ms: each child initializes from scratch);
+ * Safe Browsing and the other network-side checks off by policy (loop 1.029, start 1440 -> 1415); the guest
+ * CDP proxy bypassed (loop 22% slower without its screenshot and context handling, and the fingerprint is
+ * the proxy's: a page read the guest's real GPU, cores and platform and the client's own stack frames);
+ * the ICMP keepalive stopped (loop 1.020; 1.9% of a vCPU, but it holds off a virtio-net RX stall).
+ */
+export const UNLOCKED_ENV = 'PT_BROWSER_UNLOCKED';
+export const UNLOCKED_SWITCHES = { add: ['--disable-site-isolation-trials'], disableFeatures: ['IsolateOrigins', 'site-per-process'] } as const;
+const unlocked = (flags: readonly string[]) => {
+  if (!flags.some((f) => f.startsWith('--disable-features='))) throw new Error('unlocked: no --disable-features= switch to add to');
+  return [...flags.map((f) => (f.startsWith('--disable-features=') ? `${f},${UNLOCKED_SWITCHES.disableFeatures.join(',')}` : f)), ...UNLOCKED_SWITCHES.add];
+};
+export const CHROMIUM_FLAGS_UNLOCKED = unlocked(CHROMIUM_FLAGS);
+export const CHROMIUM_FLAGS_CAMO3_UNLOCKED = unlocked(CHROMIUM_FLAGS_CAMO3);
+export const HEADFUL_FLAGS_UNLOCKED = unlocked(HEADFUL_FLAGS);
+export const HEADFUL_FLAGS_CAMO3_UNLOCKED = unlocked(HEADFUL_FLAGS_CAMO3);
+for (const f of [...CHROMIUM_FLAGS_UNLOCKED, ...HEADFUL_FLAGS_CAMO3_UNLOCKED]) if (/[\s*?[\]'"$`\\]/.test(f)) throw new Error(`switch not safe unquoted: ${f}`);
+listStep('unlocked', UNLOCKED_ENV, `[ "$${UNLOCKED_ENV}" = 1 ] && [ -z "$${CDP_ACCESS_ENV}" ]`,
+  `s/--disable-features=[^ ]*/&,${UNLOCKED_SWITCHES.disableFeatures.join(',')}/; s/$/ ${UNLOCKED_SWITCHES.add.join(' ')}/`);
 
 /**
  * The fingerprint's switches, from the sandbox env a create passes (fingerprint.ts
@@ -499,6 +627,18 @@ const WATCH_BOOT_S = 90;
 /** Memory "full" pressure (avg10, %) at or over which the watch neither asks nor counts: a browser
  *  stalled for memory is the memory guard's (pt-guard), which takes its heaviest tab. */
 const WATCH_HOLD_MEM_FULL = 10;
+/** CPU starvation, at which a check that gets no answer is not a miss (the proxy is slow, not hung):
+ *  CPU "some" pressure (avg10, %) at or over WATCH_HOLD_CPU_SOME (the guest's own runnable threads
+ *  waiting), or the host taking WATCH_HOLD_STEAL % or more of the guest's CPU time over the ask
+ *  (steal, which the guest's pressure does not see). 23 browsers at once on one Dev host (2026-12-10,
+ *  2 vCPU each, steal about 70% of the guests' time) left the proxy late for six asks in a row 4 to 7
+ *  times in 207 benchmark loops, and each restart dropped its client's session. While starved the ask
+ *  waits WATCH_ANSWER_STARVED_S. */
+const WATCH_HOLD_CPU_SOME = 50;
+const WATCH_HOLD_STEAL = 20;
+const WATCH_ANSWER_STARVED_S = 15;
+/** A proxy with no answer for this long is hung, starved or not: the misses a starved guest held. */
+const WATCH_HANG_S = 180;
 const LOG_CAP_BYTES = 16 * 1024 * 1024;
 /** A simple command, never a shell function, so `$!` of a backgrounded Chromium is Chromium's own pid. */
 const AS_BROWSER = `HOME=${HOME_DIR} setpriv --reuid=kernel --regid=kernel --init-groups --`;
@@ -525,9 +665,36 @@ const KC = 'kc';
  * started still pages itself in: the guard picked the probe ("slowed websocat"), saw it exit on its
  * timeout, and from then on wanted a pick growing 64 MiB/s, which a stalled tab never is, so no
  * tab was taken for minutes (release gate, 2026-11-23).
+ *
+ * An ask with no answer while the guest is starved for CPU (WATCH_HOLD_CPU_SOME, WATCH_HOLD_STEAL) is
+ * no miss as long as the proxy's port still takes a connection: the proxy is late, not hung, and
+ * restarting it drops every client's session (23 browsers at once on one Dev host, 2026-12-10: 4 to
+ * 7 such restarts in 207 benchmark loops). Such an ask waits WATCH_ANSWER_STARVED_S, and the watch
+ * says once per streak that it held. A proxy that takes no connection still misses, starved or not,
+ * and WATCH_HANG_S with no answer at all (counted on /proc/uptime, outside memory pressure, which
+ * starts it again) is a hang either way. Between asks it reads only with builtins (/proc/pressure/cpu,
+ * /proc/stat, /proc/uptime): still no process; the 3 s connect check runs only after an ask with no answer.
  */
 const WATCH_SH = `exec 3<>${RUN_DIR}/tick
 pressure() { p=0; local k a; while read -r k a _; do [ "$k" = full ] && { p=\${a#avg10=}; p=\${p%.*}; }; done </proc/pressure/memory; } 2>/dev/null
+# CPU starvation: cpu "some" pressure (q) and the share of CPU time the host took (st, from /proc/stat's
+# steal) over the last window of a second of CPU time or more (an ask that fails at once keeps the share
+# of the window before it); starved=1 at either threshold.
+cpu() {
+  q=0 starved=; local k a x u ni sy id io ir so sl t
+  while read -r k a _; do [ "$k" = some ] && { q=\${a#avg10=}; q=\${q%.*}; }; done </proc/pressure/cpu
+  read -r x u ni sy id io ir so sl _ </proc/stat; t=$((u + ni + sy + id + io + ir + so + sl))
+  if [ -z "$pt" ]; then pt=$t ps=$sl
+  elif [ "$t" -lt "$pt" ]; then pt=$t ps=$sl st=0
+  elif [ $((t - pt)) -ge 100 ]; then st=$((100 * (sl - ps) / (t - pt))) pt=$t ps=$sl
+  fi
+  [ "\${q:-0}" -ge ${WATCH_HOLD_CPU_SOME} -o "$st" -ge ${WATCH_HOLD_STEAL} ] && starved=1
+} 2>/dev/null
+# Whether the proxy's port takes a connection within 3 s (bash's /dev/tcp; a full accept queue drops loopback SYNs,
+# which would hold the connect for minutes). Only after an ask with no answer, outside memory pressure.
+accepts() { timeout 3 bash -c 'exec 4<>/dev/tcp/127.0.0.1/${BROWSER_PORT}'; } 2>/dev/null
+# Seconds since boot, which no clock step moves (the hang window).
+now() { read -r ut _ </proc/uptime; ut=\${ut%.*}; }
 if [ "$1" = logs ]; then
   # The app log, copied aside and truncated past LOG_CAP_BYTES; not looked at under pressure.
   while :; do
@@ -536,21 +703,32 @@ if [ "$1" = logs ]; then
     [ "$(wc -c <${APP_LOG})" -gt ${LOG_CAP_BYTES} ] && cp ${APP_LOG} ${APP_LOG}.1 && : >${APP_LOG}
   done
 fi
-c=$1 up= n=0 soft=1 start=$SECONDS
+c=$1 up= n=0 h=0 since= soft=1 start=$SECONDS st=0
+cpu
 while kill -0 "$c" 2>/dev/null; do
   t0=$SECONDS
   on=$up; [ $((SECONDS - start)) -ge ${WATCH_BOOT_S} ] && on=1
-  pressure
-  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then :
-  elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout ${WATCH_ANSWER_S} websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 soft=1
-  elif [ -n "$on" ]; then n=$((n + 1))
+  pressure; cpu; a=${WATCH_ANSWER_S}; [ -n "$starved" ] && a=${WATCH_ANSWER_STARVED_S}
+  if [ "\${p:-0}" -ge ${WATCH_HOLD_MEM_FULL} ]; then since=
+  elif echo '{"id":1,"method":"Browser.getVersion"}' | timeout $a websocat -1 -t ws://127.0.0.1:${BROWSER_PORT}/ 2>/dev/null | grep -q '"product"'; then up=1 n=0 h=0 since= soft=1
+  elif [ -n "$on" ]; then
+    # A miss, unless the guest was starved for CPU over the ask and the proxy still takes connections:
+    # then it is held (slow, not hung), and only WATCH_HANG_S with no answer restarts it.
+    [ -n "$since" ] || { now; since=$ut; }
+    cpu
+    if [ -n "$starved" ] && accepts; then
+      [ "$h" -eq 0 ] && echo "[pt-browser] CDP on port ${BROWSER_PORT} is late under CPU starvation (cpu some \${q:-0}%, steal $st%); not counted as a miss"
+      h=$((h + 1))
+    else n=$((n + 1))
+    fi
   fi
-  if [ "$n" -ge ${WATCH_MISSES} ]; then
+  [ -n "$since" ] && now
+  if [ "$n" -ge ${WATCH_MISSES} ] || { [ -n "$since" ] && [ $((ut - since)) -ge ${WATCH_HANG_S} ]; }; then
     if [ -n "$soft" ] && curl -sf -m ${WATCH_ANSWER_S} http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1; then
-      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row and Chromium does; restarting the CDP proxy"
-      ${KILL_PROXY}; soft= n=0
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $((n + h)) checks in a row ($h while starved) and Chromium does; restarting the CDP proxy"
+      ${KILL_PROXY}; soft= n=0 h=0 since=
     else
-      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $n checks in a row; restarting the browser"
+      echo "[pt-browser] CDP on port ${BROWSER_PORT} has not answered for $((n + h)) checks in a row ($h while starved); restarting the browser"
       ${KILL_PROXY}; kill -9 "$c" 2>/dev/null; exit
     fi
   fi
@@ -946,6 +1124,8 @@ const guestBundle = (flags: readonly string[], camoFlags: readonly string[], ext
   ...Object.fromEntries(FONT_SETS.map((set) => [`fontconfig-${set}.conf`, windowsFontConfig(set === 'windows-11')])),
   // A managed-proxy browser's DNS-over-HTTPS policy (DOH_POLICY), run when the env names it.
   'doh.sh': dohPolicySh(),
+  // Each feature's list step (listStep), sourced by the supervisor after it picks a list.
+  ...LIST_STEPS,
   ...extra,
 }), { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT } }).toString('base64');
 /** The files a supervisor writes into the run directory, by name, as the guest unpacks them. */
@@ -1051,6 +1231,81 @@ export const ENV_COMPLETE_WAIT = `pt_env_ok() {
  *  first read; the hold reads it before the image is taken, so every copy of one image shares it
  *  (giga browsers.humanoid_day pairs restores by it). Each supervisor sources its hold from the
  *  guest bundle (guestScripts). */
+/**
+ * Prestart (flags.browser_proxy_prestart, seedBaker.ts builderEnv). A builder captured with
+ * PROXY_PRESTART_ENV starts the CDP proxy before its hold (PROXY_PRESTART): node boots and compiles
+ * the proxy, which then blocks at its first statement on PRESTART_GO, before any env read or random
+ * draw (guest/cdp-proxy.cjs), and the hold marks the builder ready only once it is parked. A create
+ * restored from that image has its hold write the create's whole PT_BROWSER_ lines to
+ * PRESTART_ENV_FILE and open PRESTART_GO: the proxy listens within milliseconds instead of starting
+ * node beside Chromium on the guest's vCPUs, which a create waited ~350 ms for (us-east EPYC
+ * 2026-12-11, 207 no-pool creates: restore end to its proxy listening). A restart of the proxy
+ * exports PRESTART_ENV_FILE first, and one before the release waits for it, so no proxy of a
+ * restored browser ever runs on the builder's env. Not for a live image, which runs its own.
+ *
+ * Random state. Node seeds V8's Math.random and OpenSSL's generator at its start, so a prestarted
+ * proxy's are the image's, the same in every browser restored from it, and a restore is no fork:
+ * neither reseeds. So the proxy replaces every JS random source at its release with reads of the
+ * kernel's pool, which the host reseeds at every restore (guest/cdp-proxy.cjs kernelRandom), and its
+ * proof certificate's key comes from there too (guest/cdp-filter.cjs selfSignedCert); the giga check
+ * browsers.proxy_prestart compares two restores of one image. What stays the image's, in every
+ * browser restored from one host's image until it is captured again: OpenSSL's draws inside a TLS
+ * handshake (only the policy proof's server on 127.0.0.1, serving a fixed page to the guest's own
+ * Chromium), V8's hash seed, and node's address-space layout. The proxy is reachable only through its
+ * own browser's authenticated CDP endpoint, so another browser's layout helps only someone who
+ * already holds that browser's credentials; a live image accepts the same layout residual for every
+ * process (LIVE below).
+ */
+export const PROXY_PRESTART_ENV = 'PT_BROWSER_PROXY_PRESTART';
+// Root's directory (the FIFO and the create's env, which root writes) and the browser user's (only the
+// proxy's parked mark): root never writes in a directory the browser user could redirect.
+const PRESTART_DIR = `${RUN_DIR}/prestart`;
+const PRESTART_GO = `${PRESTART_DIR}/go`;
+const PRESTART_ENV_FILE = `${PRESTART_DIR}/release.env`;
+const PRESTART_PARKED = `${RUN_DIR}/prestart-k/parked`;
+const prestartOn = () => `[ -n "$${PROXY_PRESTART_ENV}" ] && [ -n "$${CAPTURE_ENV}" ] && [ -z "$${LIVE_CLASS_ENV}" ]`;
+/** The proxy's restart loop when prestarted: the first start parks (guest/cdp-proxy.cjs); every
+ *  later one exports the create's env first, waiting for it while the browser is not released. */
+function proxyPrestartLoop(nodeOpts: string): string {
+  return `if ${prestartOn()}; then
+  mkdir -p -m 755 ${PRESTART_DIR} ${RUN_DIR}/prestart-k && chown -h kernel:kernel ${RUN_DIR}/prestart-k && chmod 700 ${RUN_DIR}/prestart-k \
+    && mkfifo -m 600 ${PRESTART_GO} && chown -h kernel:kernel ${PRESTART_GO} && pt_prestart=1
+fi
+if [ -n "$pt_prestart" ]; then
+(first=1; while :; do
+  if [ -n "$first" ]; then
+    PT_PROXY_PRESTART_FIFO=${PRESTART_GO} PT_PROXY_PRESTART_PARKED=${PRESTART_PARKED} PT_PROXY_RELEASE_ENV=${PRESTART_ENV_FILE} ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
+    first=
+  else
+    until [ -f ${PRESTART_ENV_FILE} ]; do sleep 0.05; done
+    while IFS= read -r l; do case $l in PT_BROWSER_*=*) export -- "$l";; esac; done <${PRESTART_ENV_FILE}
+    ${nodeOpts}${AS_BROWSER} node "$R/cdp-proxy.js"
+  fi
+  echo "[pt-browser] the CDP proxy exited ($?); starting it again"
+  sleep 0.5
+done) &
+pt_prestart_loop=$!
+fi
+`;
+}
+/** In the hold: the builder marks itself ready only once a prestarted proxy is parked (at most 30 s).
+ *  One that never parks is killed with its loop (only a node started with the prestart's env, which
+ *  stays in /proc/<pid>/environ) and the image is taken without a prestart: every browser made from
+ *  it starts its proxy after the release, as a cold boot does, instead of carrying one stuck before
+ *  its FIFO. */
+const PRESTART_PARKED_WAIT = `  if [ -n "$pt_prestart" ]; then n=0; until [ -f ${PRESTART_PARKED} ] || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
+    if [ ! -f ${PRESTART_PARKED} ]; then echo "[pt-browser] WARNING: the prestarted CDP proxy did not park in 30 s; this image starts its proxy after the release"
+      kill -9 "$pt_prestart_loop" 2>/dev/null
+      for p in $(pgrep -u kernel -f '^node ${RUN_DIR}/cdp-proxy.js'); do grep -qz '^PT_PROXY_PRESTART_FIFO=' /proc/$p/environ 2>/dev/null && kill -9 $p; done
+      pt_prestart=; fi; fi
+`;
+/** Where a cold boot starts the proxy (after the hold and the policies): hand the prestarted proxy
+ *  the create's whole env (the hold's pt_env) in root's directory, readable by the browser user, and
+ *  release it, in the background: a proxy that died during the hold has no reader on the FIFO, and
+ *  its loop starts a cold one from the env file, so nothing waits on the release. */
+const PRESTART_RELEASE = `  (umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >${PRESTART_ENV_FILE}.new); chown -h root:kernel ${PRESTART_ENV_FILE}.new; chmod 640 ${PRESTART_ENV_FILE}.new; mv -f ${PRESTART_ENV_FILE}.new ${PRESTART_ENV_FILE}
+  (timeout 30 sh -c 'echo go >${PRESTART_GO}' || echo "[pt-browser] WARNING: the prestarted CDP proxy did not take its release") &
+`;
 const HOLD_WAIT_FOR_DISPLAY = WAIT_FOR_DISPLAY.replace('[ $n -ge 100 ]', '[ $n -ge 600 ]');
 const L_READY = `  : >${CAPTURE_READY}\n`;
 const WARM_ANSWERED = `  w=; curl -sf -m 1 http://127.0.0.1:${CHROMIUM_CDP_PORT}/json/version >/dev/null 2>&1 && w=1\n`;
@@ -1067,7 +1322,7 @@ ${display ? WARM_ANSWERED : ''}  kill -9 $c
   rm -rf ${WARM_PROFILE}
   ${READ_CHROMIUM}
   mkfifo ${CAPTURE_GO}
-${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
+${PRESTART_PARKED_WAIT}${display ? READY_IF_WARM : L_READY}  bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
   rm -f ${CAPTURE_GO}
   . $R/env-wait.sh
   while IFS= read -r l; do case $l in PT_BROWSER_*=*) export "$l";; esac; done <<PTENV
@@ -1329,7 +1584,7 @@ if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}
 fi
 printf '%s\\n' "$PT_BROWSER_FP" >$L/fp.new && mv -f $L/fp.new $L/fp
-grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
+grep -E '^(${CDP_ACCESS_ENV}|${CONSOLE_EVENTS_ENV}|${ACTION_SPEED_ENV}|${REDUCED_MOTION_ENV})=' $R/env >$R/live-opts.new; chmod 644 $R/live-opts.new && mv -f $R/live-opts.new $R/live-opts
 echo $m >$R/live-mode
 ${AS_BROWSER} touch ${LIVE_MARK}
 : >$R/released
@@ -1444,11 +1699,11 @@ done) &
   [ -f $L/captcha-agent.cjs ] && node $L/captcha-agent.cjs $L/captcha.json
   sleep 1
 done) &
-${display ? `. $R/display.sh\n` : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}(while :; do
+${display ? `. $R/display.sh\n` : ''}${capture ? proxyPrestartLoop(display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : '') : ''}${capture ? `. $R/hold.sh\n` : ''}${display ? `. $R/workarea.sh\n` : ''}${WRITE_RESTRICTED_POLICY}${WRITE_DOH_POLICY}${RECORDER_LOOP}${capture ? `if [ -n "$pt_prestart" ]; then\n${PRESTART_RELEASE}else\n` : ''}(while :; do
   ${display ? `NODE_OPTIONS=--require=${SCREEN_BRIDGE} ` : ''}${AS_BROWSER} node $R/cdp-proxy.js
   echo "[pt-browser] the CDP proxy exited ($?); starting it again"
   sleep 0.5
-done) &
+done) &${capture ? '\nfi' : ''}
 while :; do
   ${KC}
   rm -f ${PROFILE_DIR}/Singleton*
@@ -1465,6 +1720,7 @@ while :; do
   e=; [ -f $L/env ] && e=$(cat $L/env)
   u=; case "$${FONTS_ENV}" in ${FONT_SETS.join('|')}) e="FONTCONFIG_FILE=$R/fontconfig-$${FONTS_ENV}.conf $e" u="--system-font-family=${SYSTEM_FONT}";; esac
   cf=chromium.flags; case "$${CAMO_ENV}" in 3|4) cf=chromium-camo3.flags;; esac
+  for s in $R/flags-*.sh; do [ -f "$s" ] && . "$s"; done
 ${display ? `${BEFORE_HEADFUL_START}\n  DISPLAY=${X_DISPLAY} ` : '  '}TZ="\${PT_BROWSER_TZ:-UTC}" env $e ${AS_BROWSER} /usr/bin/chromium $(cat $R/$cf) ${CHROMIUM_START_URL} \${u:+"$u"} ${fingerprintFlags} $x &
   c=$!
   bash $R/watch.sh $c &

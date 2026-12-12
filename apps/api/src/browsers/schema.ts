@@ -119,6 +119,10 @@ export const browsers = pgTable('browsers', {
   // Set when the browser was created from a sealed profile (exportable: false), and never cleared:
   // it holds that profile's state, so it saves only into sealed profiles (browsers/profiles.ts).
   sealedAt: timestamp('sealed_at', { withTimezone: true }),
+  // Set at the create when the browser started unlocked (browsers/unlocked.ts: the org's browserUnlocked grant and
+  // nothing the in-VM isolation protects), and never after: a load-profile refuses such a browser (profiles.ts), so
+  // no profile's sessions ever land in a Chromium with site isolation off. NULL for every other browser.
+  unlockedAt: timestamp('unlocked_at', { withTimezone: true }),
   // Set the first time the sandbox API lets a call reach this browser's guest (exec, files, a terminal,
   // an exposure of another port...: browsers/sealedSandbox.ts). What it did may outlive a later mark,
   // so a sealed profile never loads into a touched browser.

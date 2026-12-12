@@ -182,7 +182,10 @@ func (c *txc) dent(f Future) (uint64, string, bool) {
 	return ino, typ, true
 }
 
-func (c *txc) putInode(in *wire2.Inode) { c.vset(kI, encInode(in), in.Ino) }
+func (c *txc) putInode(in *wire2.Inode) {
+	c.claimRefs(in)
+	c.vset(kI, encInode(in), in.Ino)
+}
 
 // logEvent appends the txn's single log entry and moves head; both get the
 // txn versionstamp.
@@ -319,12 +322,16 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 		var le *leasedErr
 		h := ShedHook.Load()
 		shed := h != nil && (*h)(round)
-		if shed || !v.admitShared(cid, ep, req, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
+		var shedResp *wire2.Resp
+		if shed || !v.admitShared(cid, ep, req, &shedResp, func() { resp, n, le = v.attempt(cid, ep, at, req) }) || resp != nil && resp.shed {
 			if kvRetries > 0 {
 				// an earlier attempt failed in the store and may have
 				// committed: "shed, nothing done" would be a lie; the client
 				// re-sends the same id and the idempotency record answers
 				return &wire2.Resp{Errno: wire2.EUNKNOWN, Detail: "metad overloaded after a store error: outcome unknown, re-send"}, attempts
+			}
+			if shedResp != nil {
+				return shedResp, attempts
 			}
 			return &wire2.Resp{Errno: wire2.EBUSY, Detail: "metad overloaded: shared op shed, retry", RetryMs: 200}, attempts
 		}
@@ -851,6 +858,9 @@ func (c *txc) unlink() (*wire2.Resp, error) {
 	in := c.inode(ino)
 	if in == nil {
 		return nil, fail(wire2.EIO, "dangling dentry")
+	}
+	if r.IfDest != "" && fmt.Sprintf("%d.%d", in.Ino, in.Ver) != r.IfDest {
+		return nil, fail(wire2.ESTALE, "file changed before unlink")
 	}
 	c.vclear(kD, r.Parent, r.Name)
 	ev := &wire2.Event{Kind: wire2.EvUnlink, Parent: r.Parent, Name: r.Name, Ino: ino}

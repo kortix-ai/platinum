@@ -368,6 +368,15 @@ dbTest('lifecycle: a prefix + Expiration.Days rule deletes what is older, only u
   // Not yet 30 days old: nothing goes.
   await sweepS3Lifecycle((req) => app.fetch(req));
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(200);
+  // Replace after the sweep selected its victim, before the unlink.
+  await call(o.s3, 'PUT', `/${b}/tmp/race`, { body: 'old' });
+  await sweepS3Lifecycle(async req => {
+    if (req.method === 'DELETE' && new URL(req.url).searchParams.get('path') === '/tmp/race') {
+      await o.writeFile(b, '/tmp/race', 'new');
+    }
+    return app.fetch(req);
+  }, Date.now() + 31 * 86_400_000);
+  expect(await (await call(o.s3, 'GET', `/${b}/tmp/race`)).text()).toBe('new');
   // 31 days later.
   await sweepS3Lifecycle((req) => app.fetch(req), Date.now() + 31 * 86_400_000);
   expect((await call(o.s3, 'HEAD', `/${b}/tmp/a`)).status).toBe(404);
@@ -624,3 +633,130 @@ dbTest('a DeleteObjects keeps the record of a key written again after its delete
   await forgetDeleted(vol!.id, [{ path: '/gone', deletedAt }, { path: '/again', deletedAt }]);
   expect((await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path`).map((r) => r.path)).toEqual(['/again']);
 }, 60_000);
+
+dbTest('a historical bulk delete and a conditional multipart completion cannot replace a live object', async () => {
+  if (!hasGo) return;
+  const o = await orgWithKey();
+  const b = await bucketOf(o, `s3keep-${process.pid}`);
+  const path = `/${b}/live`;
+  await call(o.s3, 'PUT', path, { body: 'keep' });
+  const init = await call(o.s3, 'POST', path + '?uploads');
+  const id = /<UploadId>([^<]+)</.exec(await init.text())![1]!;
+  const part = await call(o.s3, 'PUT', path + '?partNumber=1&uploadId=' + id, { body: 'replace' });
+  const body = `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${part.headers.get('etag')}</ETag></Part></CompleteMultipartUpload>`;
+  const done = await call(o.s3, 'POST', path + '?uploadId=' + id, { body, headers: { 'if-none-match': '*' } });
+  const del = await call(o.s3, 'POST', '/' + b + '?delete', { body: '<Delete><Object><Key>live</Key><VersionId>old</VersionId></Object></Delete>' });
+  expect([done.status, del.status, await (await call(o.s3, 'GET', path)).text()]).toEqual([412, 400, 'keep']);
+});
+
+// Only run with a local binary. Never consume a configured provider, profile
+// or bucket. The storage-side denial is essential to this test.
+if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object Lock survive live file changes', async () => {
+  const fs = await import('node:fs/promises');
+  const sdk = await import('@aws-sdk/client-s3');
+  const dir = await fs.mkdtemp('/tmp/pt-s3-lock-');
+  const port = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() });
+  const addr = '127.0.0.1:' + port.port;
+  port.stop(true);
+  const endpoint = 'http://' + addr;
+  const accessKeyId = randomBytes(10).toString('hex'), secretAccessKey = randomBytes(24).toString('hex');
+  const minio = Bun.spawn([process.env.PT_TEST_MINIO!, 'server', '--address', addr, dir + '/data'], {
+    env: { HOME: dir, MINIO_ROOT_USER: accessKeyId, MINIO_ROOT_PASSWORD: secretAccessKey, MINIO_BROWSER: 'off', MINIO_UPDATE: 'off' },
+    stdout: 'ignore', stderr: 'ignore',
+  });
+  const original = process.env.PT_S3_ARCHIVE_FILE;
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => app.fetch(req) });
+  const region = 'us-east-1';
+  const backend = new sdk.S3Client({ region, endpoint, forcePathStyle: true, credentials: { accessKeyId, secretAccessKey } });
+  try {
+    for (let i = 0; i < 100; i++) {
+      if (await fetch(endpoint + '/minio/health/ready').then(r => r.ok, () => false)) break;
+      await Bun.sleep(100);
+    }
+    const o = await orgWithKey();
+    const Bucket = await bucketOf(o, 's3archive-' + process.pid);
+    const rows = await pg`SELECT id FROM volumes WHERE org_id = ${o.org} AND name = ${Bucket}`;
+    const volumeId = rows[0]!.id;
+    const writer = 'key_writer' + randomBytes(8).toString('hex');
+    await pg`INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name)
+      VALUES (${writer}, ${o.org}, ${'pt_live_' + randomBytes(6).toString('hex')}, ${randomBytes(32).toString('hex')},
+      ${pg.json(['volumes:write', 'volume:' + volumeId])}, 'isolated writer')`;
+    const token = (await volumeS3Credential(writer))!;
+    await backend.send(new sdk.CreateBucketCommand({ Bucket, ObjectLockEnabledForBucket: true }));
+    const file = dir + '/binding';
+    await fs.writeFile(file, JSON.stringify({ volumeId, orgId: o.org, bucket: Bucket, writerKeyId: writer,
+      adminKeyId: o.keyId, minRetentionSeconds: 86000, maxRetentionSeconds: 172900, testEndpoint: endpoint, region, accessKeyId, secretAccessKey }), { mode: 0o600 });
+    process.env.PT_S3_ARCHIVE_FILE = file;
+    const credentials = { accessKeyId: o.s3.accessKeyId, secretAccessKey: o.s3.secretAccessKey };
+    const archive = new sdk.S3Client({ region, credentials, endpoint: server.url.origin + '/v1/s3-archive', forcePathStyle: true, maxAttempts: 1 });
+    const writerClient = new sdk.S3Client({ region, endpoint: server.url.origin + '/v1/s3-archive', forcePathStyle: true,
+      credentials: { accessKeyId: token.access_key_id, secretAccessKey: token.secret_access_key }, maxAttempts: 1 });
+    const Key = 'week/events.json';
+    const object = { Bucket, Key };
+    const until = new Date(Date.now() + 86400000);
+    const Body = 'first';
+    const ChecksumSHA256 = checksumOf('sha256', Buffer.from(Body));
+    await archive.send(new sdk.PutBucketVersioningCommand({ Bucket, VersioningConfiguration: { Status: 'Enabled' } }));
+    expect((await archive.send(new sdk.GetBucketVersioningCommand({ Bucket }))).Status).toBe('Enabled');
+    await archive.send(new sdk.PutObjectLockConfigurationCommand({ Bucket, ObjectLockConfiguration: {
+      ObjectLockEnabled: 'Enabled', Rule: { DefaultRetention: { Mode: 'COMPLIANCE', Days: 1 } },
+    } }));
+    expect((await archive.send(new sdk.GetObjectLockConfigurationCommand({ Bucket }))).ObjectLockConfiguration?.Rule?.DefaultRetention?.Mode).toBe('COMPLIANCE');
+    const ingest = { ...object, Body, IfNoneMatch: '*', ChecksumSHA256, ObjectLockMode: 'COMPLIANCE' as const, ObjectLockRetainUntilDate: until };
+    await expect(writerClient.send(new sdk.PutObjectCommand({ ...object, Body }))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ObjectLockRetainUntilDate: new Date(Date.now() + 60000) })))
+      .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    const { VersionId } = await writerClient.send(new sdk.PutObjectCommand(ingest));
+    expect(VersionId).toBeTruthy();
+    const first = { ...object, VersionId };
+    // Neither a different tenant nor an administrator naming an external
+    // copy source may exercise the independent provider credentials.
+    const foreign = await orgWithKey();
+    const wrongTenant = await foreign.s3.sign(server.url.origin + '/v1/s3-archive/' + Bucket + '/' + Key + '?versionId=' + VersionId);
+    expect((await app.fetch(wrongTenant)).status).toBe(403);
+    await expect(archive.send(new sdk.CopyObjectCommand({ Bucket, Key: 'denied', CopySource: 'another-bucket/source' })))
+      .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    expect((await archive.send(new sdk.HeadObjectCommand({ ...first, ChecksumMode: 'ENABLED' }))).ChecksumSHA256).toBe(ChecksumSHA256);
+    await expect(archive.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
+    await archive.send(new sdk.PutObjectCommand({ ...object, Body: 'second' }));
+    await o.writeFile(Bucket, '/' + Key, 'mounted');
+    expect((await archive.send(new sdk.DeleteObjectCommand(object))).DeleteMarker).toBe(true);
+    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket }));
+    expect([list.Versions?.length, list.DeleteMarkers?.length]).toEqual([2, 1]);
+    const old = await archive.send(new sdk.GetObjectCommand(first));
+    expect(await old.Body!.transformToString()).toBe(Body);
+    const copy = await archive.send(new sdk.CopyObjectCommand({ Bucket, Key: 'copy', CopySource: Bucket + '/' + Key + '?versionId=' + VersionId }));
+    expect(copy.VersionId).toBeTruthy();
+    expect((await archive.send(new sdk.GetObjectRetentionCommand(first))).Retention?.Mode).toBe('COMPLIANCE');
+    for (const store of [archive, backend]) {
+      const status = await store.send(new sdk.DeleteObjectCommand({ ...first, BypassGovernanceRetention: true }))
+        .then(() => 200, e => e.$metadata.httpStatusCode);
+      // MinIO returns InvalidRequest (400) for bypass on a COMPLIANCE version.
+      expect([400, 403]).toContain(status);
+      expect((await store.send(new sdk.HeadObjectCommand(first))).ObjectLockMode).toBe('COMPLIANCE');
+    }
+    await expect(writerClient.send(new sdk.DeleteObjectCommand(first))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    const gov = { Bucket, Key: 'governance' };
+    const g = await archive.send(new sdk.PutObjectCommand({ ...gov, Body, ChecksumSHA256, ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: until }));
+    const held = { ...gov, VersionId: g.VersionId };
+    await archive.send(new sdk.PutObjectLegalHoldCommand({ ...held, LegalHold: { Status: 'ON' } }));
+    expect((await archive.send(new sdk.GetObjectLegalHoldCommand(held))).LegalHold?.Status).toBe('ON');
+    const bypass = { ...held, BypassGovernanceRetention: true };
+    await expect(archive.send(new sdk.DeleteObjectCommand(bypass))).rejects.toThrow();
+    await archive.send(new sdk.PutObjectLegalHoldCommand({ ...held, LegalHold: { Status: 'OFF' } }));
+    await archive.send(new sdk.DeleteObjectCommand(bypass));
+    const rules = { Rules: [{ ID: 'old', Status: 'Enabled' as const, Filter: { Prefix: '' }, NoncurrentVersionExpiration: { NoncurrentDays: 7 } }] };
+    await archive.send(new sdk.PutBucketLifecycleConfigurationCommand({ Bucket, LifecycleConfiguration: rules }));
+    expect((await archive.send(new sdk.GetBucketLifecycleConfigurationCommand({ Bucket }))).Rules?.[0]?.NoncurrentVersionExpiration?.NoncurrentDays).toBe(7);
+    writerClient.destroy();
+    archive.destroy();
+  } finally {
+    if (original === undefined) delete process.env.PT_S3_ARCHIVE_FILE;
+    else process.env.PT_S3_ARCHIVE_FILE = original;
+    server.stop(true);
+    backend.destroy();
+    minio.kill();
+    await minio.exited;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}, 60000);

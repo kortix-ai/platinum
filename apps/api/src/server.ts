@@ -1,6 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { configuredPublicAppOrigin, discoveryApiUrl, publicApiUrlForHost } from './publicUrl';
+import { trackCreatesFromTheStart } from './createCommit';
 import { capabilityLost } from './capabilityLoss';
 import { ensureVsockCaFile } from './vsockCa';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -26,6 +27,7 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
@@ -59,6 +61,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
+import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
@@ -90,6 +93,7 @@ import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
@@ -102,6 +106,7 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppDeployReaper } from './apps/rollout';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
+import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
 import { startSandboxWarmPool } from './sandboxPool';
 import { startBrowserTemplateCopies } from './browsers/regionCopies';
@@ -157,9 +162,10 @@ import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
+import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -191,6 +197,8 @@ import {
   prepareSandboxProxyUpstream, abandonSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
+import { edgeLegMetricLines } from './edgeTls';
+import { sharedfsTlsMetricLines } from './vol/sharedfsTls';
 import { PREVIEW_WS_SERVE_LIMITS } from '../../edge/src/guestWebSocket';
 import { edgeListenPort, edgeAuthority } from './edgePort';
 import { tlsAsk } from './tlsAsk';
@@ -203,6 +211,7 @@ import { fleetModulesBundle, resolveFleetGuestKernel } from './guestKernelVersio
 import { hostDeployKeyStage } from './hostDeployKey';
 import { scopeServe } from './db/backgroundStatements';
 import { InternalReqStats, quietInternalRequest } from './internalReqStats';
+import { REQ_ERR_KEY, reqErrLine, type ReqErr } from './reqErrLog';
 
 type Variables = { auth: AuthCtx };
 
@@ -286,6 +295,9 @@ app.use('*', async (c: any, next: any) => {
       const method = scrub(String(c.req.method)).slice(0, 12);
       if (quietInternalRequest(clean, c.res?.status ?? 0, ms)) internalReq.note(method, clean, ms);
       else console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      // A failed mutation's error code on its own line, from the body ensureErrorCode already parsed (reqErrLog.ts).
+      const errLine = reqErrLine(method, path, c.res?.status ?? 0, who, c.get(REQ_ERR_KEY) as ReqErr | undefined);
+      if (errLine) console.log(errLine);
     }
   }
 });
@@ -2006,6 +2018,10 @@ app.get(`${RECORDING_FILE_PATH}/:file`, async (c: any) => {
   return recordingResponse(m[1], token, c.req.header('range'), c.req.query('download') === '1');
 });
 
+// POST /v1/sandboxes and POST /v1/browsers track their point of no return from here, before
+// authentication: a database failure in auth or an admission gate, before the create made
+// anything, answers 503 retryable (createCommit.ts).
+app.use('/v1/*', trackCreatesFromTheStart);
 app.use('/v1/*', authMiddleware);
 
 // Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
@@ -2252,6 +2268,14 @@ app.use('/v1/*', async (c: any, next: any) => {
         }, 403);
       }
     }
+    // Object-level confinement for `volume:<id>` keys (volumeScope.ts): the
+    // same split, and the only check between such a key and another volume.
+    // S3 calls reach it too: they are /v1/volumes requests sent as the key.
+    const volIds = resource === 'volumes' ? scopedVolumeIds(auth.scopes) : [];
+    if (volIds.length) {
+      const why = await volumeOutOfScope(c.req.raw, auth.orgId, method, path, volIds);
+      if (why) return c.json({ error: why, code: 'volume_out_of_scope' }, 403);
+    }
     return next();
   }
   return c.json({
@@ -2349,6 +2373,23 @@ app.route('/v1/secrets', secretsRoute);
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/apps', appsRoute);
+// EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
+// the caller (globally, or limits.org_overrides[org].agents = false): both
+// namespaces 404 before any agents handler, service or query runs.
+const agentsGate = (c: any, next: any) => { const a = c.get('auth') as AuthCtx; return agentsEnabled(a.orgId, a.role === 'admin') ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404); };
+app.use('/v1/agents', agentsGate);
+app.use('/v1/agents/*', agentsGate);
+app.route('/v1/agents', agentsRoute);
+app.use('/v1/sessions', agentsGate);
+app.use('/v1/sessions/*', agentsGate);
+app.route('/v1/sessions', sessionsRoute);
+// What a session's worker calls (agents/service.ts), authenticated by the
+// session's own worker token, not a user credential, so it sits outside /v1/*.
+// The flag gate runs first; the route checks the token and the org's switch.
+// The worker channel exists while Managed PI is on for anyone; each request is then held to its session's org (agentsEnabled).
+app.use('/agent-worker/*', (c: any, next: any) => agentsOnAnywhere() ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/agent-worker/*', jsonBodyCap(() => 40 * 1024 * 1024));
+app.route('/agent-worker/v1', agentWorkerRoute);
 // Platinum Browsers: 404 before any handler when off for the caller (browsersGate).
 app.use('/v1/browsers', browsersGate);
 app.use('/v1/browsers/*', browsersGate);
@@ -2736,6 +2777,7 @@ app.get('/metrics', async (c) => {
   const guard = ledgerGuardReport();
   const bhm = reads.billing_health;
   const sampler = billingSamplerCounters();
+  const volApi = volApiTotals();
   // A SNAPSHOT of the leader's last sentinel scan — no queries on the scrape
   // path. The three checks behind it are bounded but they are still three
   // statements against the accounting tables, and running them per scrape would
@@ -2814,6 +2856,19 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour, as of the uptime sampler's last cycle. Only the process running the sampler (the region leader) reports it: 0 there until its first cycle after boot, absent on every other process.`,
     `# TYPE aec_billing_micros_last_hour counter`,
     ...(cycle ? [`aec_billing_micros_last_hour ${cycle.microsLastHour}`] : []),
+    // ── volume S3 API and shared volume file API (vol/volApiStats.ts) ──────
+    `# HELP platinum_vol_s3_answers_total Volume S3 API answers this process has sent. alert-cron's vol_s3_5xx_rate reads the same counts per minute from region_state.`,
+    `# TYPE platinum_vol_s3_answers_total counter`,
+    `platinum_vol_s3_answers_total ${volApi.s3}`,
+    `# HELP platinum_vol_s3_errors_total Volume S3 API answers that were 5xx, a 503 SlowDown throttle and a 501 excluded.`,
+    `# TYPE platinum_vol_s3_errors_total counter`,
+    `platinum_vol_s3_errors_total ${volApi.s3err}`,
+    `# HELP platinum_vol_sharedfs_calls_total Calls from this process to the shared volume file API, by outcome (unreachable: no answer or timed out; failed: the service answered a failure; busy: volume_busy).`,
+    `# TYPE platinum_vol_sharedfs_calls_total counter`,
+    `platinum_vol_sharedfs_calls_total{outcome="ok"} ${volApi.sfsOk}`,
+    `platinum_vol_sharedfs_calls_total{outcome="unreachable"} ${volApi.sfsUnreachable}`,
+    `platinum_vol_sharedfs_calls_total{outcome="failed"} ${volApi.sfsFailed}`,
+    `platinum_vol_sharedfs_calls_total{outcome="busy"} ${volApi.sfsBusy}`,
     // ── billing settlement, admission and accounting health ────────────────
     `# HELP platinum_billing_oldest_unsettled_compute_s Age of the oldest unsettled compute watermark on a live sandbox with a billable cpu/ram shape. MAX_SAMPLE_SECS caps what ONE cycle bills, but the watermark now advances only to the instant billed, so a backlog drains at ~15x wall-clock instead of being forgiven. A climb is deferred revenue and a settlement-latency problem; only platinum_billing_forgiven_secs_total is revenue actually written off.`,
     `# TYPE platinum_billing_oldest_unsettled_compute_s gauge`,
@@ -2863,6 +2918,9 @@ app.get('/metrics', async (c) => {
     `# HELP platinum_request_meter_legacy_edge_responses_total Unmarked or invalid edge replies skipped during compatibility rollout.`,
     `# TYPE platinum_request_meter_legacy_edge_responses_total counter`,
     `platinum_request_meter_legacy_edge_responses_total ${proxyMeter.ambiguousLegacyEdgeResponses}`,
+    // The CP's leg to each host edge: in clear or TLS, and TLS failures (edgeTls.ts, flags.edge_tls).
+    ...edgeLegMetricLines(),
+    ...sharedfsTlsMetricLines(),
     // ── shadow usage export ───────────────────────────────────────────────
     // Every series here is a fleet total or a fixed-value label. Organization,
     // user, sandbox, period and event id never appear: a per-tenant label set
@@ -3473,6 +3531,12 @@ const hiddenApiPrefixes = (): string[] => [
   // Volume caches (api/caches.ts): experimental, granted per org
   // (limits.org_overrides[org].cacheMaxGiB), so never in the public spec yet.
   '/v1/caches',
+  // Managed PI (agents/, api/agents.ts): experimental, granted per org
+  // (limits.org_overrides[org].agents), so never in the public spec, the docs
+  // or the SDKs yet; /agent-worker is the session sandboxes' machine channel.
+  '/v1/agents',
+  '/v1/sessions',
+  '/agent-worker',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
   '/v1/contact',
@@ -3711,6 +3775,13 @@ setInterval(() => { if (globalLeader.isLeader()) void promoteMeteringIfReady(); 
 // reconciler, with its own leadership check per pass for the same reason as
 // startBoundarySentinel. Each reaper's flag still gates it.
 startStorageReclaimLoop(() => regionLeader.isLeader());
+// The DPA's 90-day erasure of archived orgs (orgErasure.ts): region leader, its
+// own leadership check per pass, storage.org_erasure OFF by default.
+startOrgErasureLoop(() => regionLeader.isLeader());
+// Volume S3 API and shared volume file API counters (vol/volApiStats.ts):
+// every process writes its last minutes to region_state once a minute, for
+// alert-cron's vol_s3_* and vol_sharedfs_* alerts. One bounded row.
+startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
 // The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
@@ -4649,6 +4720,13 @@ async function gracefulShutdown(signal: string) {
   try {
     const left = await drainBrowserFinishes(Math.max(0, deadline - Date.now()));
     if (left) console.warn(`[control-plane] ${left} browser exit check(s) still running at exit`);
+  } catch {}
+  // A sandbox DELETE answered before its billing settlement (flags.delete_settle_after_answer)
+  // finishes it after its response: wait for those too, within the same deadline and before the
+  // pools close. One cut off leaves its interval to the reconciler's close-out, as a failed one does.
+  try {
+    const left = await drainDeleteSettlements(Math.max(0, deadline - Date.now()));
+    if (left) console.warn(`[control-plane] ${left} delete settlement(s) still running at exit`);
   } catch {}
   // Bounded (it never throws, and gives up 1 s after it started): a dead
   // database leaves the row to go stale, as after a crash.

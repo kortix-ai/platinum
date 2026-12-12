@@ -102,6 +102,15 @@ type volScratchIO struct {
 	// failed, when set, keeps the first error the image gave the helper: a
 	// replay that met one failed on the host's side, not on the journal.
 	failed *atomic.Pointer[error]
+	// io, when set, counts the image reads answered and their cost, and
+	// the writes the helper sent.
+	io *volReplayIO
+}
+
+// volReplayIO is the image reads a helper took, their bytes and the host's
+// time answering them, and its writes.
+type volReplayIO struct {
+	n, bytes, ns, writes atomic.Int64
 }
 
 func (v volScratchIO) Size() int64 { return v.sc.Size() }
@@ -122,13 +131,23 @@ func (v volScratchIO) note(err error) error {
 }
 
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
-	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
+	t := time.Now()
+	err := v.sc.ReadAt(v.ctx, p, off)
+	if v.io != nil {
+		v.io.n.Add(1)
+		v.io.bytes.Add(int64(len(p)))
+		v.io.ns.Add(int64(time.Since(t)))
+	}
+	if err != nil {
 		return 0, v.note(err)
 	}
 	return len(p), nil
 }
 
 func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
+	if v.io != nil {
+		v.io.writes.Add(1)
+	}
 	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
 		return 0, v.note(err)
 	}
@@ -471,7 +490,11 @@ func (j volJournal) ReplayFrom(ctx context.Context, sc *vold.Scratch, helper str
 func (volJournal) replay(ctx context.Context, sc *vold.Scratch, helper string, marks bool, from *volimg.JournalMark) (*volimg.ReplayOutcome, error) {
 	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
 	defer cancel()
-	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error])}
+	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error]), io: new(volReplayIO)}
+	defer func() {
+		sc.AddReplayStats(vold.ReplayStats{Reads: img.io.n.Load(), ReadBytes: img.io.bytes.Load(),
+			ReadTime: time.Duration(img.io.ns.Load()), Writes: img.io.writes.Load()})
+	}()
 	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU,
 		ReplayMarks: marks, ReplayFrom: from}, img)
 	if err != nil {

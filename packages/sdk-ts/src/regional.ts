@@ -108,7 +108,7 @@
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
 import { pinnableOrigin } from './origin.js';
-import { failedToConnect, toldToRetry } from './retry.js';
+import { REFUSED_BEFORE_CREATE, failedToConnect, toldToRetry } from './retry.js';
 
 /** Regions of the hosted API and the API host that serves each one. A seed:
  *  `api_url` from the API (GET /v1/regions, sandbox rows) replaces it. eu-west
@@ -294,27 +294,6 @@ export function callerTag(token: string): string {
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
-
-// 503 codes the API answers to a sandbox or browser create only before it made
-// anything, each checked in apps/api/src (2026-12-09). Any other code stands.
-//   capacity                      api/sandboxes.ts no_capacity: set in the spawn transaction before the
-//                                 sandbox INSERT, or after the transaction rolled back (PTA03); a browser
-//                                 create passes it on only when no sandbox exists (browsers/service.ts,
-//                                 "Refused before any sandbox existed": its row is deleted)
-//   spawn_busy                    spawnAdmission.ts SpawnBusyError, before the spawn transaction
-//   creation_disabled             api/sandboxes.ts operator kill switch, before anything
-//   network_policy_unsupported    api/sandboxes.ts policy_unsupported, before the INSERT ("was NOT created")
-//   secrets_unsupported_host      api/sandboxes.ts secrets_unsupported, before the INSERT ("was NOT created")
-//   overloaded                    server.ts admission shed and authSemaphore.ts: before any handler runs
-//   auth_unavailable              auth.ts session lookup (AuthUnavailableError): before any handler runs
-//   browser_template_unavailable  browsers/service.ts readyTemplate, before the browser row exists
-//   browser_recording_unavailable browsers/service.ts, before the browser row exists
-// Never: unavailable (a lost COMMIT ack lands there with the sandbox committed),
-// tcp_ports_exhausted, browser_not_ready.
-export const REFUSED_BEFORE_CREATE: ReadonlySet<string> = new Set([
-  'capacity', 'spawn_busy', 'creation_disabled', 'network_policy_unsupported', 'secrets_unsupported_host',
-  'overloaded', 'auth_unavailable', 'browser_template_unavailable', 'browser_recording_unavailable',
-]);
 
 /**
  * What a learned create (one the SDK sent to a regional host with the learned

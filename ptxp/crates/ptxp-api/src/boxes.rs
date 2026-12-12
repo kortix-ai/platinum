@@ -833,7 +833,7 @@ async fn create_within(ctx: &Ctx, name: &str, size: Size, kind: &Kind, refused: 
         // v2 (PTXP_LAYOUT=v2): a work volume of its own and a scratch disk,
         // never the shared workspace.
         let work = if spec::layout_v2() {
-            let v = volumes::Volume::open(&ctx.client, &spec::new_work_volume_name()).await?;
+            let v = volumes::Volume::open_block(&ctx.client, &spec::new_work_volume_name()).await?;
             with_layout_v2(&mut body, v.name());
             span.attr("layout", "v2");
             Work::Local { reason: WorkLocal::Disabled }

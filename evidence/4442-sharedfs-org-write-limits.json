@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-org-write-limits",
+  "pr": 4442,
+  "commit": "1749cb8bd1b590e78ff6e59429184a5c79b9e763",
+  "claim": "metad grants shared commit slots fairly across orgs and adds a per-org write budget: a quiet org's creates under another org's flood go from 3.02 s p50 (11 of 20 shed) to 42 ms.",
+  "metrics": [
+    {
+      "name": "Org B create latency under org A's flood (4 shared slots, 20 ms per transaction, 8 volumes x 48 creates in flight), p50",
+      "unit": "ms",
+      "before": 3020,
+      "after": 41.9,
+      "n": 20,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/metad -run TestOrgFloodDoesNotSlowAnotherOrg -count=1 -v (go1.26.2, memKV); before: origin/main b0c5e2533 metad with only the test hook testSharedHold added, after: 1749cb8bd"
+    },
+    {
+      "name": "Org B create latency under org A's flood, p90",
+      "unit": "ms",
+      "before": 3146,
+      "after": 42.5,
+      "n": 20,
+      "where": "local",
+      "source": "same run as the p50 row: TestOrgFloodDoesNotSlowAnotherOrg log line 'org B under org A's flood: p50 .. p90 .. max ..'"
+    },
+    {
+      "name": "Org B creates shed with EBUSY (the files API's 503 volume_busy) under org A's flood",
+      "unit": "creates",
+      "before": 11,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "same run as the p50 row: '11 of 20 failed' before, '0 of 20 failed' after"
+    },
+    {
+      "name": "Time for 60 creates of an org held to 50 ops/s, burst 10; another org's 200 creates in the same window",
+      "unit": "ms",
+      "after": 1000,
+      "n": 60,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/metad -run TestOrgWriteBudget -count=1 -v: 'org A (50 ops/s, burst 10): 60 created, 0 shed in 1.000460834s; org B: 200 creates in 26.813125ms'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/orgfair_test.go::TestOrgFloodDoesNotSlowAnotherOrg",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestOrgFloodDoesNotSlowAnotherOrg -count=1 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main b0c5e2533 metad plus the test hook only: FAIL, org B p50 3.020 s, p90 3.146 s, max 3.200 s, 11 of 20 creates shed with EBUSY after SFS_SHARED_WAIT_MS; org A created 14224 meanwhile"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/orgfair_test.go::TestOrgWriteBudget",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestOrgWriteBudget -count=1 -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/usage_test.go::TestUsageBatchSetsOrgWriteBudget",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/fileapi -run TestUsageBatchSetsOrgWriteBudget -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs_fair.py::volume.shared.burst_does_not_shed_other_volume",
+      "kind": "giga",
+      "command": "giga.py list registers it (correctness, volume, light) and test_serial_pool.py passes (24). Live it writes a 4x30-file burst to one shared volume through the files API while 10 writes to another must all answer 2xx; it runs at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1749cb8bd1b590e78ff6e59429184a5c79b9e763",
+      "result": "pass",
+      "detail": "The metad and fileapi packages pass on this commit; the only failure in the full run was TestS3AckBatchFill (32 PUTs packed into 10 under the package's parallel load), which passed 5 of 5 alone and touches no code of this change",
+      "source": "cd hosts/sharedfs && go test ./internal/metad/ ./internal/fileapi/ -count=1 -timeout 30m; go test ./internal/metad -run 'TestS3AckBatchFill$' -count=5"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod per-org shared write rates, to place the 10,000 ops/s default against measured peaks",
+      "why": "This task had no Production access; the default sits above the per-team design target in docs/internal/shared-fs-10k.md line 603 (6.4k ops/s steady, 50k burst), and an org that needs more gets sfsWriteOpsPerSec"
+    },
+    {
+      "what": "Prod effect on the Kortix files-API timeouts and 503 volume_busy answers",
+      "why": "Needs the merge, a release and a metad roll; the before counts were reported from the Kortix API log and are not re-measured here"
+    },
+    {
+      "what": "Two-org flood on the load lane",
+      "why": "The giga suite drives one org whose control-plane write budget (20/s, 429) caps the burst it can send, so the lane check covers the one-org contract and the two-org flood is the Go test"
+    },
+    {
+      "what": "Pre-prod gate run on this head",
+      "why": "Runs at the pre-prod gate after merge with the release; its result goes on the release-gate comment"
+    }
+  ],
+  "rollback": "Revert the PR and roll metad: shared slots go back to one arrival-order queue and key queues to process-wide keys. No migration, no protocol or format change; a stored -orgw row is ignored by an older metad and org_write_ops by an older files API.",
+  "links": ["hosts/sharedfs/internal/metad/orgfair.go", "hosts/sharedfs/internal/metad/liveness.go"]
+}
