@@ -29,10 +29,18 @@ for (let i = 0; i < all.byteLength; i += MiB) want.add(sha(all.subarray(i, i + M
 
 const got = new Set<string>();
 let committed = false;
+// base_id as the files API takes it (vol/validate.ts baseIdField): absent or
+// null, or a non-empty string; at the commit, when sent, the plan's own
+// (400 base_mismatch). Anything else is the API's 400.
+const baseIdProblem = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v) ? null : 'base_id must be a commit id';
+let planBase: unknown;
 const dispatch = async (req: Request): Promise<Response> => {
   const p = new URL(req.url).pathname.replace(/^\/v1\/volumes\/vol/, '');
   if (req.method === 'POST' && p === '/files/upload') {
-    const { files } = await req.json() as { files: Array<{ blocks: string[] }> };
+    const { files, base_id } = await req.json() as { files: Array<{ blocks: string[] }>; base_id?: unknown };
+    const bad = baseIdProblem(base_id);
+    if (bad) return Response.json({ error: bad, code: 'bad_request' }, { status: 400 });
+    planBase = base_id ?? null;
     return Response.json({ upload_id: 'up1', missing: files[0]!.blocks });
   }
   const put = /^\/files\/upload\/up1\/blocks\/([0-9a-f]{64})$/.exec(p);
@@ -42,7 +50,13 @@ const dispatch = async (req: Request): Promise<Response> => {
     got.add(put[1]!);
     return new Response(null, { status: 204 });
   }
-  if (req.method === 'POST' && p === '/files/upload/up1/commit') { committed = true; return Response.json({ commit_id: 'mine' }); }
+  if (req.method === 'POST' && p === '/files/upload/up1/commit') {
+    const { base_id } = await req.json() as { base_id?: unknown };
+    const bad = baseIdProblem(base_id) ?? (base_id != null && base_id !== planBase ? `base_mismatch: ${JSON.stringify(base_id)} is not the plan's ${JSON.stringify(planBase)}` : null);
+    if (bad) return Response.json({ error: bad, code: 'bad_request' }, { status: 400 });
+    committed = true;
+    return Response.json({ commit_id: 'mine' });
+  }
   if (req.method === 'GET' && p === '/files/stat') return Response.json({ type: 'file', size: all.byteLength, version: new URL(req.url).searchParams.get('at') === 'mine' ? 'v-new' : 'other-writer' });
   return new Response(`unexpected ${req.method} ${p}`, { status: 500 });
 };

@@ -263,19 +263,26 @@ export class PlatinumProvisioner implements Provisioner {
   async createVolumes(auth: AuthCtx, sessionId: string, onCreated: (v: Partial<SessionVolumes>) => Promise<void>): Promise<SessionVolumes> {
     const slug = sessionId.toLowerCase().replace(/_/g, '-');
     const made: Partial<SessionVolumes> = {};
+    // Mounted exclusive (createSandbox) where the organization has exclusive
+    // mounts, and only a block volume takes an exclusive mount: without a type
+    // the volume took the API's default, a shared one wherever shared volumes
+    // are served, and the session's sandbox was refused ("exclusive applies to
+    // block volumes only").
+    const exclusive = this.api.exclusiveMounts(auth);
+    const spec = (name: string) => (exclusive ? { name, type: 'block' } : { name });
     try {
-      const st = await this.api.volumes(auth, 'POST', '/', { name: `agent-state-${slug}` });
+      const st = await this.api.volumes(auth, 'POST', '/', spec(`agent-state-${slug}`));
       if (st.status !== 200 && st.status !== 201) fail('create the state volume', st);
       made.stateVolumeId = st.body.id as string;
       await onCreated({ ...made });
       // One writer, and an fsync that returns only once the write is off the
       // host: what events.jsonl's fsync relies on. Where an organization has
       // no exclusive mounts the volume is shared and keeps its default.
-      if (this.api.exclusiveMounts(auth)) {
+      if (exclusive) {
         const d = await this.api.volumes(auth, 'PATCH', `/${made.stateVolumeId}`, { durability: 'fsync' });
         if (d.status >= 400) fail('make the state volume durable', d);
       }
-      const ws = await this.api.volumes(auth, 'POST', '/', { name: `agent-workspace-${slug}` });
+      const ws = await this.api.volumes(auth, 'POST', '/', spec(`agent-workspace-${slug}`));
       if (ws.status !== 200 && ws.status !== 201) fail('create the workspace volume', ws);
       made.workspaceVolumeId = ws.body.id as string;
       await onCreated({ ...made });

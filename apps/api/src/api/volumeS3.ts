@@ -1640,12 +1640,15 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: readonly S
     if (want.size) throw new S3Err(500, 'InternalError', 'the source ended before its declared size');
   };
   try {
-    let base = 0;
+    // The index of each segment's first block. Not `base`: that is the commit
+    // the upload lands on, sent again with the commit below, and a block count
+    // in its place made every such commit a 400 (base_id must be a commit id).
+    let firstBlock = 0;
     const work: Promise<void>[] = [];
     for (const sg of segments) {
-      const at = base;
+      const at = firstBlock;
       work.push(readSlots.take().then((release) => sendSegment(sg, at).finally(release)));
-      base += Math.ceil(sg.size / BLOCK);
+      firstBlock += Math.ceil(sg.size / BLOCK);
     }
     const settled = await Promise.allSettled(work);
     const failed = settled.find((r) => r.status === 'rejected');
