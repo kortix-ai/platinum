@@ -10,7 +10,20 @@ from core import check, Fail
 # synced (oflag=sync), so their flushes overlap on the volume as the threads'
 # did; then each block is read back and checked against the bytes written.
 WORKLOAD = r"""
-set -u
+# Call src and check directly: sh suppresses errexit inside a function used
+# with ||. Two failed checksum commands must never compare equal.
+set -eu
+block_sum() {
+  sum=$(cksum < "$1") || return 1
+  case "$sum" in
+    *" 4096") crc=${sum% 4096} ;;
+    *) echo "missing or short block checksum for $1" >&2; return 1 ;;
+  esac
+  case "$crc" in
+    ''|*[!0-9]*) echo "invalid block checksum for $1" >&2; return 1 ;;
+  esac
+  printf '%s\n' "$sum"
+}
 ARGS=$(seq 2048)
 src() {
   i=$1; : > "/tmp/src-$i"; : > "/tmp/want-$i"
@@ -20,27 +33,29 @@ src() {
     env printf "$pat%.0s" $ARGS > "/tmp/blk-$i"
     [ "$(wc -c < "/tmp/blk-$i")" -eq 4096 ] || { echo "writer $i: block $j is not 4096 bytes"; return 1; }
     cat "/tmp/blk-$i" >> "/tmp/src-$i"
-    cksum < "/tmp/blk-$i" >> "/tmp/want-$i"
+    block_sum "/tmp/blk-$i" >> "/tmp/want-$i"
     j=$((j + 1))
   done
 }
 check() {
   i=$1; j=1
   while [ "$j" -le 64 ]; do
-    got=$(dd if="./flush-$i" bs=4096 skip=$((j - 1)) count=1 status=none | cksum)
-    [ "$got" = "$(sed -n "${j}p" "/tmp/want-$i")" ] || { echo "writer $i: wrong data in block $j after flush"; return 1; }
+    dd if="./flush-$i" of="/tmp/blk-$i" bs=4096 skip=$((j - 1)) count=1 status=none
+    got=$(block_sum "/tmp/blk-$i")
+    expected=$(sed -n "${j}p" "/tmp/want-$i")
+    [ "$got" = "$expected" ] || { echo "writer $i: wrong data in block $j after flush"; return 1; }
     j=$((j + 1))
   done
 }
-for i in 1 2 3 4 5 6 7 8; do src "$i" || exit 1; done
+for i in 1 2 3 4 5 6 7 8; do src "$i"; done
 pids=""
 for i in 1 2 3 4 5 6 7 8; do dd if="/tmp/src-$i" of="./flush-$i" bs=4096 count=64 oflag=sync status=none & pids="$pids $!"; done
 bad=0
 for p in $pids; do wait "$p" || bad=1; done
 [ "$bad" -eq 0 ] || { echo "a synced writer failed"; exit 1; }
-for i in 1 2 3 4 5 6 7 8; do check "$i" || bad=1; done
+for i in 1 2 3 4 5 6 7 8; do check "$i"; done
 rm -f ./flush-*
-[ "$bad" -eq 0 ] && echo "512 flushes verified"
+echo "512 flushes verified"
 """
 
 
