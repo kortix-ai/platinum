@@ -97,7 +97,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
-  newBurstSpread, settleBurstSpread, lastSpreadHost,
+  newBurstSpread, settleBurstSpread, lastSpreadHost, noteCreateArrival,
   type CapacityReconcileDeferral, type ReservedHostFacts,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
@@ -6727,10 +6727,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
     // THE BURST-SPREAD PICK (org setting schedBurstSpread, off by default;
-    // scheduler.ts reserveSpread). Decided once per create. While on, this
+    // scheduler.ts reserveSpread; flags.sched_burst_spread_adaptive takes it
+    // only for a create that arrived in a burst, noteCreateArrival). Decided once per create. While on, this
     // create's placements count in each host's depth for every later pick of
     // this process until it settles below: when its spawn transaction ends.
-    const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;
+    const burstSpread = schedBurstSpreadEnabled(auth.orgId, noteCreateArrival(auth.orgId)) ? newBurstSpread() : null;
     // PER-ORG RAM OVERCOMMIT (org setting ramOvercommit, unset = 1; scheduler.ts
     // ramOvercommitOf). Decided once per create, so the early reservation, the
     // in-transaction placement and the refusal's diagnosis judge the same line.

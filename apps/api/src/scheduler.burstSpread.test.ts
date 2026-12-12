@@ -20,6 +20,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS, type BurstSpread, type SpreadCandidate,
+  noteCreateArrival, __resetCreateArrivalsForTest, BURST_ARRIVAL_WINDOW_MS,
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
 import { waitForWork } from './commandWake';
@@ -424,6 +425,25 @@ describe('the org setting', () => {
     __setConfigValueForTest('limits.org_overrides', {});
   });
 
+  test('the adaptive flag spreads only a create that arrived in a burst', () => {
+    __setConfigValueForTest('limits.org_overrides', { off: { schedBurstSpread: false } });
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(false);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', true);
+    expect(schedBurstSpreadEnabled('org_x', true)).toBe(true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(false);
+    expect(schedBurstSpreadEnabled('org_x')).toBe(false);
+    expect(schedBurstSpreadEnabled('off', true)).toBe(false);
+    expect(schedBurstSpreadEnabled(null, true)).toBe(false);
+    // the always-on flag still spreads a lone create
+    __setConfigValueForTest('flags.sched_burst_spread', true);
+    expect(schedBurstSpreadEnabled('org_x', false)).toBe(true);
+    __setConfigValueForTest('flags.sched_burst_spread', undefined);
+    __setConfigValueForTest('flags.sched_burst_spread_adaptive', undefined);
+    __setConfigValueForTest('limits.org_overrides', {});
+  });
+
   test('a boolean, patchable on one org', () => {
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: true } })).toBeNull();
     expect(validateOrgOverrides({ org_x: { schedBurstSpread: 1 } })).toContain('schedBurstSpread');
@@ -436,7 +456,7 @@ describe('the org setting', () => {
 // decisions are pinned (scheduler.materialize-locality.test.ts).
 test('the create path asks the org setting, passes the spread to both placements, and settles it', () => {
   const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-  expect(src).toContain('const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;');
+  expect(src).toContain('const burstSpread = schedBurstSpreadEnabled(auth.orgId, noteCreateArrival(auth.orgId)) ? newBurstSpread() : null;');
   const builder = src.slice(src.indexOf('const unpinnedPlacement = ('), src.indexOf('const reserveEarly ='));
   expect(builder).toContain('      burstSpread,\n');
   // The terminal path books its host inside its own transaction, in SQL: an org with the pick takes the ordinary path.
@@ -451,4 +471,37 @@ test('the create path asks the org setting, passes the spread to both placements
     .filter((f) => !/\.test\.ts$|^test\//.test(f))
     .filter((f) => readFileSync(join(import.meta.dir, f), 'utf8').includes('burstSpread'));
   expect(callers.sort()).toEqual(['api/sandboxes.ts', 'scheduler.ts']);
+});
+
+describe('burst detection (noteCreateArrival)', () => {
+  test('the first create of an org is not a burst; the next one within the window is', () => {
+    __resetCreateArrivalsForTest();
+    expect(noteCreateArrival('org_a', 1_000)).toBe(false);
+    expect(noteCreateArrival('org_a', 1_002)).toBe(true);
+    expect(noteCreateArrival('org_a', 1_003)).toBe(true);
+    // another org's arrivals are its own
+    expect(noteCreateArrival('org_b', 1_004)).toBe(false);
+  });
+
+  test('creates one at a time, further apart than the window, are never a burst', () => {
+    __resetCreateArrivalsForTest();
+    let t = 5_000;
+    for (let i = 0; i < 5; i++) { expect(noteCreateArrival('org_a', t)).toBe(false); t += BURST_ARRIVAL_WINDOW_MS; }
+  });
+
+  test('a 100-create burst: the first keeps the one-statement pick, the other 99 spread', () => {
+    __resetCreateArrivalsForTest();
+    const flags = Array.from({ length: 100 }, (_, i) => noteCreateArrival('org_burst', 10_000 + i * 0.5));
+    expect(flags.filter(Boolean).length).toBe(99);
+    expect(flags[0]).toBe(false);
+  });
+
+  test('no org, no burst; the map stays bounded', () => {
+    __resetCreateArrivalsForTest();
+    expect(noteCreateArrival(null)).toBe(false);
+    expect(noteCreateArrival(undefined)).toBe(false);
+    for (let i = 0; i < 10_050; i++) noteCreateArrival(`org_${i}`, 100_000 + i);
+    // long after: every old entry is forgotten, so a returning org starts fresh
+    expect(noteCreateArrival('org_5', 100_000 + 10_050 + 120_000)).toBe(false);
+  });
 });

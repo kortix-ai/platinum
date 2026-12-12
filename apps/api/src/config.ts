@@ -1431,6 +1431,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.delete_settle_after_answer': { type: 'boolean', default: false, category: 'flags', description: 'PERF: DELETE /v1/sandboxes/:id answers once its own work is durable, not once the billing settlement behind it has run (api/sandboxes.ts, deleteSettlement.ts). Before it answers, as always: the row is tombstoned (deleted_at set, state stopping or deleted) with its secret bindings revoked and the host\'s sandbox.delete command queued, all in one COMMIT, so the sandbox stops counting against the org\'s pool and quotas and can never run again; and its sandbox.delete audit row is committed. What moves behind the answer is the terminal billing settlement, which already runs on the same connection right after that COMMIT: its interval still ends at deleted_at (fixed by the tombstone, not by when it runs), its fallback finalizer still runs when the one-batch settlement does not apply, and a failure is still left to the reconciler\'s close-out, as it is today; none of it was ever part of the answer (a failed settlement answered 200 too). The audit row goes first in that post-COMMIT batch instead of last, so the answer waits for it and not for the settlement. A shutdown waits for settlements still running (drainDeleteSettlements). Prod 2026-12-11: the settlement was >=100 ms of the EU DELETE (p50 160 ms) and >=48 ms of the us-east one (p50 94 ms). Only the accumulator settlement (billing.write_mode accumulators, the org\'s own caller); any other delete is as before. OFF (default) = every DELETE exactly as before. Per org: limits.org_overrides[org].deleteSettleAfterAnswer (true/false) wins over this for that org.' },
   'flags.api_key_auth_one_read': { type: 'boolean', default: false, category: 'flags', description: 'PERF: an API key whose cached row has expired (the per-process credential cache, authCache.ts, 30 s) is read with its creator\'s membership and ban state in ONE statement (api_keys LEFT JOIN bauth_member, bauth_user) instead of three in a row (prod: ~14 ms each, on every key once per 30 s per control plane, holding an auth slot and a request-pool connection). The three rows land in the same cache entries the three reads filled, with the same TTLs; one is not stored when any credential eviction ran while the statement was out (authCache.ts note 3a). Revocation, expiry, membership removal and a ban are judged exactly as before, from the same rows. OFF (default) = the three reads, as before. Per org: limits.org_overrides[org].apiKeyAuthOneRead (true/false) wins over this, from the second read of a key in a process (the first read of a key does not know its org yet and follows this flag).' },
   'flags.sched_burst_spread': { type: 'boolean', default: false, category: 'flags', description: 'A burst of creates spreads over the fleet (scheduler.ts reserveSpread): placement reads every candidate host with its ranking keys, then chooses in the control plane, counting in each host\'s in-flight depth the creates this process has placed there whose host commands are not committed yet, and reserves the chosen host with the same gates and atomic capacity re-check. Locality still ranks first and the RAM/CPU lottery still breaks ties. OFF = placement is the one-statement pick as before, which a burst that arrives within one spawn transaction places on the lottery alone (Dev: 19 of 20 creates on one host). Costs one extra read per create while on, and an org that has it skips the collapsed terminal create path. Per org: limits.org_overrides[org].schedBurstSpread (true/false) wins over this for that org\'s creates.' },
+  'flags.sched_burst_spread_adaptive': { type: 'boolean', default: false, category: 'flags', description: 'The burst-spread pick (flags.sched_burst_spread) only for creates that arrive in a burst: a create takes it when this control-plane process saw another create of the same org arrive less than 1 s before it (scheduler.ts noteCreateArrival). A lone create, and the first create of a burst, keep the one-statement pick and the collapsed spawn transaction, so they cost nothing extra; the rest of the burst spreads over the fleet instead of piling on the lottery host. An org\'s explicit schedBurstSpread true/false still wins, and flags.sched_burst_spread on still spreads every create.' },
   'flags.org_ram_overcommit': { type: 'boolean', default: true, category: 'flags', description: 'Kill switch for the per-org RAM overcommit (limits.org_overrides[org].ramOvercommit, a factor 1-2, unset for every org by default). While on, a create of an org with the factor may place on a host while ram_allocated_mb + its ram_mb <= ram_total_mb x the host\'s RAM ratio x the factor; every other org, and every other placement path, keeps factor 1. Only that room check changes: the sandbox is still booked and billed at its full ram_mb, and the measured memory gates (overcommit.host_ram_refuse_pct, overcommit.vm_slice_refuse_pct) still refuse a host for every create. OFF = every org is placed at factor 1, whatever its override says.' },
   'flags.ptxp_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PTXP, the Platinum Experience (the ptxp CLI, `pt box`, /ptxp on the web, docs/internal/ptxp.md). Off: PTXP is invisible — its API surface (POST /v1/sandboxes/:id/layout) answers 404, its web pages, installer and releases answer 404, and the CLIs refuse to start. GET /v1/auth/me features.ptxpEnabled reports it for the caller\'s org. Per-org: limits.org_overrides[orgId].ptxp = true enables one org while this is off, false disables one org while it is on. Generic sandboxes and volumes are never gated by it.' },
   'flags.vol_prewarm_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Volume prewarm (P4). Dormant; per-org volPrewarm stays.', internal: true },
@@ -2151,6 +2152,7 @@ export const K = {
   RESTORE_FAST_NET: 'flags.restore_fast_net',
   DB_BACKGROUND_POOL: 'db.background_pool',
   SCHED_BURST_SPREAD: 'flags.sched_burst_spread',
+  SCHED_BURST_SPREAD_ADAPTIVE: 'flags.sched_burst_spread_adaptive',
   ORG_RAM_OVERCOMMIT: 'flags.org_ram_overcommit',
   SPAWN_FEWER_ROUND_TRIPS: 'flags.spawn_fewer_round_trips',
   API_KEY_AUTH_ONE_READ: 'flags.api_key_auth_one_read',
@@ -4049,17 +4051,21 @@ export function browserTemplateDensifyEnabled(): boolean {
 /**
  * The burst-spread pick (scheduler.ts reserveSpread) for an org's creates: its
  * explicit `schedBurstSpread` override, else flags.sched_burst_spread (default
- * off). `true` enables one org while the flag is off; `false` disables one org
- * while it is on. Read once per create (api/sandboxes.ts). Never throws.
+ * off), else, for a create that arrived in a burst (`inBurst`, scheduler.ts
+ * noteCreateArrival), flags.sched_burst_spread_adaptive (default off). `true`
+ * enables one org while the flags are off; `false` disables one org while they
+ * are on. Read once per create (api/sandboxes.ts). Never throws.
  */
-export function schedBurstSpreadEnabled(orgId: string | null | undefined): boolean {
+export function schedBurstSpreadEnabled(orgId: string | null | undefined, inBurst = false): boolean {
   if (!orgId) return false;
   let override: unknown;
   try { override = (cfgJson<Record<string, { schedBurstSpread?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.schedBurstSpread; }
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  try { return cfgBool(K.SCHED_BURST_SPREAD); } catch { return false; }
+  try { if (cfgBool(K.SCHED_BURST_SPREAD)) return true; } catch { /* unreadable: off */ }
+  if (!inBurst) return false;
+  try { return cfgBool(K.SCHED_BURST_SPREAD_ADAPTIVE); } catch { return false; }
 }
 
 /**

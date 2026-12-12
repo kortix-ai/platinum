@@ -1722,6 +1722,38 @@ export type SpawnNote = { hostId: string; at: number; committedAt: number | null
 export type BurstSpread = { notes: SpawnNote[] };
 export const newBurstSpread = (): BurstSpread => ({ notes: [] });
 
+// WHICH CREATES ARE A BURST (flags.sched_burst_spread_adaptive). A create is in a
+// burst when this process saw another create of the same org arrive less than
+// BURST_ARRIVAL_WINDOW_MS before it. The first create of a burst, and every create
+// of an org that creates one at a time, is not: it keeps the one-statement pick and
+// the collapsed spawn transaction, so the adaptive setting costs it nothing. Per
+// process, like the spread's notes: a burst split over several control-plane
+// processes is detected in each of them. One Map read and write per create.
+//
+// Why: a burst of 100 creates in one spawn transaction's time places on the
+// lottery alone. Prod EU 2026-12-12 03:05Z, 93 creates from one org: 41 and 35 on
+// two hosts, 11 and 6 on two others. A reflink clone of a fragmented template
+// rootfs queues per host, so clone p50 was 1.8-2.5 s on the two loaded hosts and
+// 0.2-0.3 s on the light ones.
+export const BURST_ARRIVAL_WINDOW_MS = 1_000;
+const ARRIVAL_FORGET_MS = 60_000;
+const ARRIVAL_ORGS_MAX = 10_000;
+const lastCreateArrival = new Map<string, number>();
+
+/** Notes a create of `orgId` arriving now; true when the same org's previous create arrived within the window. */
+export function noteCreateArrival(orgId: string | null | undefined, now = performance.now()): boolean {
+  if (!orgId) return false;
+  const last = lastCreateArrival.get(orgId);
+  if (lastCreateArrival.size >= ARRIVAL_ORGS_MAX) {
+    for (const [org, at] of lastCreateArrival) if (now - at >= ARRIVAL_FORGET_MS) lastCreateArrival.delete(org);
+    if (lastCreateArrival.size >= ARRIVAL_ORGS_MAX) lastCreateArrival.clear();
+  }
+  lastCreateArrival.set(orgId, now);
+  return last !== undefined && now - last < BURST_ARRIVAL_WINDOW_MS;
+}
+
+export function __resetCreateArrivalsForTest(): void { lastCreateArrival.clear(); }
+
 /** A note no create settled (a request that died) stops counting after this. */
 export const SPAWN_NOTE_MAX_MS = 30_000;
 /** A committed note counts for reads sent before its commit; none of those is still waiting after this. */
