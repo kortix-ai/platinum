@@ -129,7 +129,7 @@ test('with another field: one update carries both', async () => {
   expect(updateCalls).toEqual([{ autoResume: false, autoStopMinutes: 0 }]);
 });
 
-test("another org's sandbox (no row in this org's scope) → 404, nothing written", async () => {
+test("no row in the caller's org scope → 404, nothing written (scoping itself: the .int test)", async () => {
   selectQueue = [[]];
   const { res, json } = await patch({ auto_stop_minutes: 0 });
   expect(res.status).toBe(404);

@@ -947,8 +947,9 @@ per running hour, 8c/16g ≈ $0.43.
   or its processes working (≥ 3% of a core, or ≥ 16 KB/s read and written,
   reaped children included). An open window, or `claude`, `vim` or a dev
   server idle at its prompt, is not activity, so such a box with an idle
-  timer (an extra box) sleeps within 25 min + its idle timer. No input in any session for 8 h lets a box sleep
-  whatever runs. A window over a box that went to sleep never wakes it: it
+  timer (an extra box) sleeps within 25 min + its idle timer. No input in
+  any session for 8 h lets such a box sleep whatever runs; the primary has
+  no idle timer and never sleeps for either. A window over a box that went to sleep never wakes it: it
   says so and waits for a key. A box that has run 12 h tells the computer
   (a notification, with what it cost today); `ptxp status` and each window's
   title show `$X today`.
