@@ -54,8 +54,9 @@ type writer struct {
 }
 
 type writers struct {
-	mu   sync.Mutex
-	vols map[string]*writer
+	mu       sync.Mutex
+	vols     map[string]*writer
+	draining map[string]bool
 }
 
 // errWritersFull: metad refused the client (the volume's writer cap).
@@ -67,6 +68,10 @@ var errWritersFull = errors.New("writers full")
 // the open going for the next request, and holds up no other volume.
 func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 	a.w.mu.Lock()
+	if a.w.draining[vol] {
+		a.w.mu.Unlock()
+		return nil, nil, errBusy
+	}
 	if a.w.vols == nil {
 		a.w.vols = map[string]*writer{}
 	}
