@@ -135,7 +135,7 @@ func (a *API) startWriter(vol string) (*client2.Client, error) {
 	cfg := client2.Config{
 		Metad: a.cfg.Metad, HTTP: a.cfg.MetadHTTP, Vol: vol, Cache: cache,
 		ID: "files-api/" + vol, Mountpoint: "/files-api",
-		NoLeases: true, CTO: "strict",
+		NoLeases: true, CTO: "strict", TLS: a.cfg.TLS,
 	}
 	if a.cfg.Keys != nil {
 		cfg.Cred, cfg.CredPoll = a.writerCred(vol), credTTL/20
@@ -276,6 +276,10 @@ func checkIf(cond string, cur *wire2.Inode, path string) error {
 	switch {
 	case cond == "":
 		return nil
+	case cond == "*":
+		if cur == nil {
+			return aerr(412, "precondition_failed", path+" does not exist", map[string]any{"current": nil})
+		}
 	case cond == "absent":
 		if cur != nil {
 			e := entryOf(path, cur)
@@ -334,52 +338,55 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if mode == 0 {
 		mode = 0o644
 	}
-	ino, e := c.LibCreate(dir, tmp, mode)
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
+	// a small body goes with the create and its mtime: one transaction
+	ino, n, e := c.LibCreateFrom(dir, tmp, mode, max(o.MtimeMs, 0)*1e6, body)
 	ok := false
 	defer func() {
-		if !ok {
+		if !ok && ino != 0 {
 			c.LibUnlink(dir, tmp)
 		}
 	}()
-	n, e := c.LibWriteFrom(ino, body)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
 	}
-	if o.MtimeMs > 0 {
-		if _, e := c.LibSetMtime(ino, o.MtimeMs*1e6); e != 0 {
-			return Entry{}, errnoError(e, path)
-		}
-	}
+	// the condition is checked in the rename's own transaction: "absent"
+	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
+	// precondition (IfDest), so two writers from one version cannot both
+	// land
 	var flags uint32
 	if o.If == "absent" {
 		flags = 1 // RENAME_NOREPLACE
-	} else if o.If != "" {
-		// the window between this check and the rename is one round trip;
-		// a write that lands in it is still in the file's history
-		cur, e := c.LibServerLookup(dir, name)
-		if e != 0 {
-			cur = nil
-		}
-		if err := checkIf(o.If, cur, path); err != nil {
-			return Entry{}, err
-		}
 	}
-	if e := c.LibRenameFlags(dir, tmp, dir, name, flags); e != 0 {
+	if o.If != "" && o.If != "absent" {
+		e = c.LibRenameIf(dir, tmp, dir, name, o.If)
+	} else {
+		e = c.LibRenameFlags(dir, tmp, dir, name, flags)
+	}
+	if e != 0 {
 		if flags == 1 && isErr(e, wire2.EEXIST, syscall.EEXIST) {
 			cur, _ := c.LibServerLookup(dir, name)
 			return Entry{}, checkIf("absent", cur, path)
 		}
+		if flags == 0 && o.If != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+			cur, le := c.LibServerLookup(dir, name)
+			if le != 0 {
+				cur = nil
+			}
+			if err := checkIf(o.If, cur, path); err != nil {
+				return Entry{}, err
+			}
+			return Entry{}, aerr(412, "precondition_failed", path+" changed", map[string]any{"current": entryOf(path, cur)})
+		}
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
+	// the version this write installed (the name may already be another
+	// writer's): its own inode, which the rename moved into place
+	in, e := c.LibGetattr(ino)
 	c.LibForget(ino) // published: the writer's cache need not keep it
-	in, e := c.LibServerLookup(dir, name)
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
@@ -497,8 +504,53 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 	return entryOf(path, in), nil
 }
 
+// setattr sets an existing entry's permission bits and/or modification
+// time (zero = leave it): chmod and touch -m from a mount outside our
+// hosts (clients/ptfs), which otherwise could only rewrite the whole file.
+// A file's content and fingerprint do not change.
+func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (Entry, error) {
+	if mode == 0 && mtimeMs <= 0 {
+		return Entry{}, aerr(400, "bad_request", "name mode and/or mtime_ms")
+	}
+	c, release, err := a.acquire(vol)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer release()
+	path := joinPath(parts)
+	var in *wire2.Inode
+	if len(parts) == 0 {
+		var e syscall.Errno
+		if in, e = c.LibGetattr(wire2.RootIno); e != 0 {
+			return Entry{}, errnoError(e, path)
+		}
+	} else {
+		parent, err := dirOf(c, parts[:len(parts)-1], false)
+		if err != nil {
+			return Entry{}, err
+		}
+		name := parts[len(parts)-1]
+		cur, e := c.LibServerLookup(parent, name)
+		if e != 0 || hidden(name) {
+			if e == 0 {
+				e = syscall.ENOENT
+			}
+			return Entry{}, errnoError(e, path)
+		}
+		in = cur
+	}
+	if in.Type == "l" && mode != 0 {
+		return Entry{}, aerr(400, "bad_request", path+" is a symbolic link; a link has no mode of its own")
+	}
+	out, err := setAttrs(c, in, mode, mtimeMs, path)
+	if err != nil {
+		return Entry{}, err
+	}
+	return entryOf(path, out), nil
+}
+
 // remove deletes a file, a link or (recursive, or empty) a folder.
-func (a *API) remove(vol string, parts []string, recursive bool) error {
+func (a *API) remove(vol string, parts []string, recursive bool, expected string) error {
 	if len(parts) == 0 {
 		return aerr(400, "bad_request", "the volume root cannot be removed")
 	}
@@ -520,10 +572,16 @@ func (a *API) remove(vol string, parts []string, recursive bool) error {
 		return errnoError(e, joinPath(parts))
 	}
 	if in.Type != "d" {
-		if e := c.LibUnlink(parent, name); e != 0 {
+		if e := c.LibUnlinkIf(parent, name, in.Ino, expected); e != 0 {
+			if expected != "" && isErr(e, wire2.ESTALE, syscall.ESTALE) {
+				return aerr(412, "precondition_failed", "file changed before unlink")
+			}
 			return errnoError(e, joinPath(parts))
 		}
 		return nil
+	}
+	if expected != "" {
+		return aerr(412, "precondition_failed", "expected a file")
 	}
 	if recursive {
 		if err := removeTree(c, in.Ino, joinPath(parts)); err != nil {

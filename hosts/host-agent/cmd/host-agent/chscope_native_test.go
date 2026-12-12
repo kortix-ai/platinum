@@ -163,7 +163,11 @@ func TestNativeCreateScopePreservesResumePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	if !strings.Contains(s, "if args == nil {") || !strings.Contains(s, "p.start(func() *exec.Cmd { return scopedCmd(sandboxID, cpu, ramMb, gate) }, chLog)") {
+	// Native admission for CREATE (nil arguments) only; a restore asks for it
+	// explicitly (prelaunchRestoreCH). systemd-run (scopedCmd) stays the fallback.
+	if !strings.Contains(s, "return prelaunchCHVia(sandboxID, cpu, ramMb, args, chLog, kind, args == nil)") ||
+		!strings.Contains(s, "p.start(func() *exec.Cmd { return prelaunchVia.scoped(sandboxID, cpu, ramMb, gate) }, chLog)") ||
+		!strings.Contains(s, "}{nativeCreateScope, scopedCmd}") {
 		t.Fatal("resume must retain classic launcher and fallback")
 	}
 }

@@ -1,5 +1,25 @@
 import { describe, expect, test } from 'bun:test';
-import { createFsType, fsTypeOf, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
+import { createFsType, fsTypeOf, guestSharesFromCaps, isGuestLacksShare, parseFsType, sharedfsAttachPayload, sharedfsBootEntry, sharedfsSpecProblem } from './sharedfs';
+
+describe('a guest that cannot mount shares', () => {
+  test('known caps without vol1.nodefs say no; unknown caps do not', () => {
+    expect(guestSharesFromCaps(['proc', 'vol1', 'vol1.sync'])).toBe(false);
+    expect(guestSharesFromCaps(['vol1', 'vol1.nodefs'])).toBe(true);
+    expect(guestSharesFromCaps(null)).toBeNull();
+  });
+  test('an agent that takes agent_upgrade shares once every host moves it onto its own', () => {
+    const old = ['proc', 'upgrade', 'vol1', 'vol1.sync'];
+    expect(guestSharesFromCaps(old)).toBe(false);
+    expect(guestSharesFromCaps(old, true)).toBe(true);
+    expect(guestSharesFromCaps(['proc', 'vol1'], true)).toBe(false);
+    expect(guestSharesFromCaps(null, true)).toBeNull();
+  });
+  test('its failed attach reads the same from a host with the code and one without', () => {
+    expect(isGuestLacksShare('template_lacks_shared_volume_support', null)).toBe(true);
+    expect(isGuestLacksShare(undefined, 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);
+    expect(isGuestLacksShare(undefined, 'guest vol_share_mount: mount_failed')).toBe(false);
+  });
+});
 
 describe('shared volume type', () => {
   test('absent type: sharedfs, whatever the fleet serves', () => {
@@ -9,6 +29,9 @@ describe('shared volume type', () => {
   });
   test('sync_mode without a type is block; with sharedfs it is refused', () => {
     expect(parseFsType({ name: 'a', sync_mode: 'git' })).toBe('block');
+    // A retention, like a sync_mode, asks for a block volume: a shared volume takes none.
+    expect(parseFsType({ name: 'a', retention: { mode: 'never_expire' } })).toBe('block');
+    expect(parseFsType({ name: 'a', retention: null })).toBe('sharedfs');
     expect(parseFsType({ name: 'a', type: 'sharedfs', sync_mode: 'git' })).toEqual({ problem: expect.any(String) });
   });
   test('explicit types', () => {

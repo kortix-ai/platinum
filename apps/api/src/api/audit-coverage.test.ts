@@ -32,6 +32,13 @@ const DIR = import.meta.dir;
  *  Adding a line here is a decision someone has to write down — which is the
  *  point. Keyed `file:method:path`. */
 const EXEMPT: Record<string, string> = {
+  // ── Managed PI's worker channel (/agent-worker/v1): a session's own worker,
+  // authenticated by that session's worker token, not by a user. The journal
+  // posts after every burst of events and the heartbeat every minute of a run:
+  // the user actions they carry are audited where the user sent them.
+  'agents.ts:POST:/journal': 'machine channel — the session worker copies its event log (worker token)',
+  'agents.ts:PUT:/blobs/:blob': 'machine channel — the session worker copies a blob its events name (worker token)',
+  'agents.ts:POST:/heartbeat': 'machine channel — every minute of a run (worker token)',
   // ── The host↔control-plane machine channel. Authenticated by host key, not by
   // a user, and called continuously: a heartbeat every 5s per host, a command
   // poll in a tight loop. One audit row each would be millions of rows a day and
@@ -101,6 +108,9 @@ const EXEMPT: Record<string, string> = {
   // per connection (activity, one metered request per opened connection), neither
   // of which the CP path audits either.
   'hosts.ts:POST:/:id/tcp-bindings': 'machine channel — the edge polls its direct tcp bindings; records activity + request counts only',
+  'hosts.ts:POST:/:id/direct-admit': 'machine channel — the host edge asks whether one direct request is admitted (directRouting.ts); a read, plus the host mark a handoff\'s close reads',
+  'hosts.ts:POST:/:id/direct-cert': 'machine channel — the host edge sends a CSR for its own wildcard; the CP orders it (one region_state row per host) and answers the certificate',
+  'hosts.ts:POST:/:id/direct-sync': 'machine channel — the host edge reports its open direct sockets and what it served; records activity + request counts only, answers which sockets to close',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the
@@ -147,9 +157,14 @@ const EXEMPT: Record<string, string> = {
 const AUDITED_VIA_HELPER: Record<string, string> = {
   'admin.ts:POST:/archive-tarballs/reap': 'reapRoute() audits admin.archive_tarballs_reaped (sync) for dry and live runs',
   'admin.ts:POST:/archived-backups/reap': 'reapRoute() audits admin.archived_backups_reaped (sync) for dry and live runs',
+  'sandboxes.ts:POST:/:id/runner/finish': 'runnerFinish (runners/apiRunner.ts) → audit(sandbox.runner.finish) on every finish that reaches the VM; its delete audits sandbox.delete',
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+  'sandboxes.ts:POST:/:id/exec': 'runExecUnderBudget → audit(sandbox.exec) on the direct and the queued path, as the handler did before; a streamed run writes its own row',
+  'sandboxes.ts:POST:/:id/clone': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',
+  'sandboxes.ts:DELETE:/:id/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
+  'sandboxes.ts:DELETE:/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
   'sandboxes.ts:POST:/:id/processes/:handle/stdin': 'auditProcIo → audit(sandbox.proc_stdin), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'ptxpAdmin.ts:PUT:/orgs/:ref': 'setPtxp() audits ptxp.org_enabled (sync) for every change; a no-op writes nothing and audits nothing',

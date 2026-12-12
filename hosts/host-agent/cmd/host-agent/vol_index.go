@@ -102,6 +102,15 @@ type volScratchIO struct {
 	// failed, when set, keeps the first error the image gave the helper: a
 	// replay that met one failed on the host's side, not on the journal.
 	failed *atomic.Pointer[error]
+	// io, when set, counts the image reads answered and their cost, and
+	// the writes the helper sent.
+	io *volReplayIO
+}
+
+// volReplayIO is the image reads a helper took, their bytes and the host's
+// time answering them, and its writes.
+type volReplayIO struct {
+	n, bytes, ns, writes atomic.Int64
 }
 
 func (v volScratchIO) Size() int64 { return v.sc.Size() }
@@ -122,13 +131,23 @@ func (v volScratchIO) note(err error) error {
 }
 
 func (v volScratchIO) ReadAt(p []byte, off int64) (int, error) {
-	if err := v.sc.ReadAt(v.ctx, p, off); err != nil {
+	t := time.Now()
+	err := v.sc.ReadAt(v.ctx, p, off)
+	if v.io != nil {
+		v.io.n.Add(1)
+		v.io.bytes.Add(int64(len(p)))
+		v.io.ns.Add(int64(time.Since(t)))
+	}
+	if err != nil {
 		return 0, v.note(err)
 	}
 	return len(p), nil
 }
 
 func (v volScratchIO) WriteAt(p []byte, off int64) (int, error) {
+	if v.io != nil {
+		v.io.writes.Add(1)
+	}
 	if err := v.sc.WriteAt(v.ctx, p, off); err != nil {
 		return 0, v.note(err)
 	}
@@ -448,15 +467,54 @@ const (
 	volReplayWall = 5 * time.Minute
 )
 
-func (volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
+func (j volJournal) Replay(ctx context.Context, sc *vold.Scratch, helper string) error {
+	_, err := j.replay(ctx, sc, helper, false, nil)
+	return err
+}
+
+// ReplayFrom replays from the mark from (nil: the whole log) and says where
+// the replay ended. A replay from a mark the helper refuses (a logged block
+// inside the journal: its order over the whole log matters) replays the
+// whole log instead, over an empty scratch.
+func (j volJournal) ReplayFrom(ctx context.Context, sc *vold.Scratch, helper string, from *volimg.JournalMark) (*volimg.ReplayOutcome, error) {
+	out, err := j.replay(ctx, sc, helper, true, from)
+	var ve *volimg.VolfsError
+	if from != nil && errors.As(err, &ve) && ve.Errno == syscall.EAGAIN {
+		log.Printf("[vold] journal replay from its mark refused (%v); replaying the whole log", err)
+		sc.Reset()
+		return j.replay(ctx, sc, helper, true, nil)
+	}
+	return out, err
+}
+
+func (volJournal) replay(ctx context.Context, sc *vold.Scratch, helper string, marks bool, from *volimg.JournalMark) (*volimg.ReplayOutcome, error) {
 	ctx, cancel := context.WithTimeout(ctx, volReplayWall)
 	defer cancel()
-	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error])}
-	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU}, img)
+	img := volScratchIO{ctx: ctx, sc: sc, failed: new(atomic.Pointer[error]), io: new(volReplayIO)}
+	defer func() {
+		sc.AddReplayStats(vold.ReplayStats{Reads: img.io.n.Load(), ReadBytes: img.io.bytes.Load(),
+			ReadTime: time.Duration(img.io.ns.Load()), Writes: img.io.writes.Load()})
+	}()
+	fs, err := volimg.StartVolfs(ctx, volimg.VolfsOptions{Helper: helper, ReplayJournal: true, CPUSeconds: volReplayCPU,
+		ReplayMarks: marks, ReplayFrom: from}, img)
 	if err != nil {
-		return vold.ReplayVerdict(ctx, err, img.imageErr())
+		var ve *volimg.VolfsError
+		if from != nil && errors.As(err, &ve) && ve.Errno == syscall.EAGAIN && img.imageErr() == nil {
+			return nil, err
+		}
+		return nil, vold.ReplayVerdict(ctx, err, img.imageErr())
 	}
-	return fs.Close()
+	out := fs.ReplayOut
+	if err := fs.Close(); err != nil {
+		return nil, vold.ReplayVerdict(ctx, err, img.imageErr())
+	}
+	// The image failed the helper under a replay that still answered (a
+	// read it took as the image's, a write past the scratch): the replay is
+	// not the image's. Retried, or final for a scratch too small.
+	if ierr := img.imageErr(); ierr != nil {
+		return nil, vold.ReplayVerdict(ctx, fmt.Errorf("journal replay: the image failed under it: %w", ierr), ierr)
+	}
+	return out, nil
 }
 
 // volDropTransient keeps the temp file of an atomic replace (a drive sync's

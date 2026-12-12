@@ -1,34 +1,31 @@
 // Platinum landing — split-screen, sharp edges, off-white metallic primary.
-// Server component; interactive bits live in /_landing/* client components.
+// Server component; interactive bits live in /_landing_classic/* client components.
 
-import './_landing/landing.css';
-import LandingCtaProbe from './_landing/cta-probe';
-import JourneyMount from './_landing/journey-mount';
-import JourneyNoiseBg from './_landing/journey-noise-bg';
-import JourneyQuote from './_landing/journey-quote';
-import ScaleHud from './_landing/scale-hud';
-import PlanckTile from './_landing/planck-tile';
-import RightPane from './_landing/right-pane';
-import LandingNav from './_landing/landing-nav';
-import InstallCode from './_landing/install-code';
-import FeatureWords from './_landing/feature-words';
-import UseCases from './_landing/use-cases';
-import Economics from './_landing/economics';
-import WheelForwarder from './_landing/wheel-forwarder';
-import ThemeToggle from './_landing/theme-toggle';
-import BrandMenu from '@/components/brand-menu';
-import Faq, { FAQ_ITEMS } from './_landing/faq';
-import { highlight } from './_landing/highlight';
-import { SNIPPETS, type Tab } from './_landing/snippets';
+import './_landing_classic/landing.css';
+import LandingCtaProbe from './_landing_classic/cta-probe';
+import JourneyMount from './_landing_classic/journey-mount';
+import JourneyNoiseBg from './_landing_classic/journey-noise-bg';
+import JourneyQuote from './_landing_classic/journey-quote';
+import ScaleHud from './_landing_classic/scale-hud';
+import RightPane from './_landing_classic/right-pane';
+import InstallCode from './_landing_classic/install-code';
+import FeatureWords from './_landing_classic/feature-words';
+import UseCases from './_landing_classic/use-cases';
+import Economics from './_landing_classic/economics';
+import WheelForwarder from './_landing_classic/wheel-forwarder';
+import ThemeToggle from './_landing_classic/theme-toggle';
+import BrandMenu from './_landing_classic/brand-menu';
+import { jetbrainsStack, jetbrainsVariables } from './_landing_classic/fonts/jetbrains-mono';
+import Faq, { FAQ_ITEMS } from './_landing_classic/faq';
+import { highlight } from './_landing_classic/highlight';
+import { SNIPPETS, type Tab } from './_landing_classic/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
 import { hasPosts } from '@/lib/blog-source';
-import { formatStars, kortixStars } from '@/lib/github-stars';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = { alternates: { canonical: '/' } };
 
 export default async function Home() {
-  const stars = await kortixStars();
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
   const codeHtml = Object.fromEntries(
     await Promise.all(
@@ -38,8 +35,14 @@ export default async function Home() {
 
   return (
     <div
-      className="landing-root"
-      style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}
+      // The classic landing (restored 2026-11-30) keeps its own face: JetBrains Mono, scoped to this page, as the
+      // site set it on <html> before the Obel Mono brand pass.
+      className={`landing-root ${jetbrainsVariables}`}
+      style={{
+        display: 'flex', height: '100vh', overflow: 'hidden',
+        ['--font-jetbrains' as string]: jetbrainsStack,
+        ['--font-mono' as string]: "var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace",
+      }}
     >
       {/* pre-paint theme restore lives in layout.tsx — one script, all routes */}
       {/* structured data: Organization + SoftwareApplication + FAQ (mirrors FAQ_ITEMS) */}
@@ -115,8 +118,6 @@ export default async function Home() {
         <JourneyMount />
         {/* subtle depth vignette over the scene */}
         <div className="pt-vignette" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }} />
-        {/* the last frame: the Planck square becomes the platinum element tile */}
-        <PlanckTile />
 
         {/* scale readout rail — the only on-canvas text */}
         <ScaleHud />
@@ -139,7 +140,7 @@ export default async function Home() {
           style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
-            <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-ghost">
+            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
           </div>
@@ -154,7 +155,7 @@ export default async function Home() {
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
-      <RightPane nav={<LandingNav blog={hasPosts} />}>
+      <RightPane blog={hasPosts}>
         {/* ── README ───────────────────────────────────────────────────── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band">
@@ -166,7 +167,7 @@ export default async function Home() {
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They're <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
+            Small, powerful computers for AI agents. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
             stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 
@@ -191,7 +192,7 @@ export default async function Home() {
         </section>
 
         {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the create-time claim lives in the hero/Boot card, Docker-as-template in
+            the 0.6 s claim lives in the hero/Boot card, Docker-as-template in
             the install snippets. Components (docker-native.tsx, console-
             preview.tsx) stay in the repo; restore from git history of this
             file if revived. */}
@@ -264,8 +265,8 @@ export default async function Home() {
             </p>
             <div className="mt-7 flex flex-wrap gap-2">
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
-                <svg width="14" height="12" viewBox="0 0 30 25" fill="currentColor" aria-hidden>
-                  <path d="M25.56 24.916H29.83C29.83 19.63 26.94 15 22.62 12.46C26.94 9.91 29.83 5.29 29.83 0H25.56C25.56 5 21.89 9.19 17.07 10.17V0H12.8V10.17C7.95 9.2 4.3 5.02 4.3 0H0.04C0.04 5.29 2.93 9.91 7.25 12.46C2.93 15 0.04 19.63 0.04 24.916H4.3C4.3 19.9 7.95 15.71 12.8 14.75V24.92H17.07V14.75C21.91 15.71 25.56 19.9 25.56 24.916Z" />
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                  <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3" />
                 </svg>
                 kortix.com
               </a>
@@ -273,7 +274,7 @@ export default async function Home() {
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                   <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
                 </svg>
-                Kortix on GitHub · {formatStars(stars)} stars
+                20k+ stars
               </a>
             </div>
           </div>

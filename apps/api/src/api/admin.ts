@@ -11,7 +11,7 @@ import { hostname } from 'node:os';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { moveInvitation } from '../inviteState';
-import { hostCommands, hosts, sandboxes, templates } from '../db/schema';
+import { hostCommands, hosts, sandboxes, snapshots, templates } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -34,7 +34,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -48,6 +48,7 @@ import { rollupCoverage } from '../adminRollups';
 import { reconcileWallets, reconcileAccruals, reconcilePayments, cashLedgerRows,
          fetchProviderCashTxns, reconcileSegments, COMPARED_KINDS } from '../billingReconcile';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { forgetCreditGate } from '../creditGateCache';
 import { cutoverBlockers, performCutover, verifyCutover, cutoverActor } from '../billingCutover';
 import { cachedAnalytics } from '../analyticsCache';
 import { adminReadDb } from '../adminReadDb';
@@ -62,6 +63,7 @@ import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
+import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
@@ -463,6 +465,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .route('/', adminUserAgentsRoute)
   .route('/', adminGrowthRoute)
   .route('/', adminRunnersRoute)
+  .route('/', adminBrowsersRoute)
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
@@ -2184,6 +2187,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
     const row = (r as any[])[0];
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
+    forgetCreditGate(id);
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.postpaid_set', resourceType: 'org', resourceId: id,
@@ -2512,6 +2517,34 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // (b2) durable snapshots (snapshotsDurable.ts) outlive their sandbox, so the
+    //     deletes above keep them on the host. Reclaiming the org's storage takes
+    //     them too: each one's bill settled and its row removed in one
+    //     transaction, then its host told to remove the dir.
+    const durableRows = await db.execute(sql`
+      SELECT s.id, s.sandbox_id, COALESCE(s.host_id, sb.host_id) AS holder
+        FROM snapshots s JOIN sandboxes sb ON sb.id = s.sandbox_id
+       WHERE sb.org_id = ${orgId} AND s.durable`) as any[];
+    let durableDeleted = 0;
+    if (durableRows.length) {
+      const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+      const { shipKeys } = await import('../billingSettlementShip');
+      const meterCtx = await snapshotSettleCtx([orgId]);
+      for (const d of durableRows) {
+        const keys = await db.transaction(async (tx) => {
+          const owed = meterCtx ? await settleSnapshotTx(tx, d.id, Date.now(), meterCtx) : [];
+          await tx.delete(snapshots).where(eq(snapshots.id, d.id));
+          return owed;
+        });
+        if (keys.length) await shipKeys(keys);
+        if (d.holder) {
+          await enqueueHostCommand({ hostId: d.holder, sandboxId: d.sandbox_id, op: 'snapshot.delete', payload: { sandboxId: d.sandbox_id, snapshotId: d.id } });
+          commandsEnqueued++;
+        }
+        durableDeleted++;
+      }
+    }
+
     // (c) trailing cas.gc on every host we touched — reclaims the chunks the
     //     now-removed rootfs files uniquely referenced. Enqueued LAST so the
     //     evict/delete RemoveAll's land first (host processes its queue in order).
@@ -2528,6 +2561,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       dry_run: false,
       executed: {
         templates_deprecated: purgeTpls.length,
+        durable_snapshots_deleted: durableDeleted,
         sandboxes_deleted: sbxRows.length,
         host_commands_enqueued: commandsEnqueued,
         cas_gc_hosts: [...touchedHosts],
@@ -2804,7 +2838,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // docs/internal/drive-to-shared.md). A run in this process: `volumes` (ids)
   // or `org_ids` (in that order, smallest drive first), at most `max`,
   // `parallel` volumes at once. `rollback` moves converted ones back.
-  // `dry_run` lists what a run would take. GET …/:id reads a run; POST
+  // `dry_run` lists what a run would take; a volume named in `volumes` that
+  // has its own retention is listed with blocked "own_retention" (a run
+  // stops it at the check). GET …/:id reads a run; POST
   // …/:id/stop stops it after the volumes in flight.
   .post('/vol/drive-to-shared', async (c) => {
     const body = z.object({
@@ -3019,13 +3055,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // billing.mode moves several rows at once; the audit row records all of it.
       const change = key === K.BILLING_MODE ? await setBillingMode(body.value, by) : null;
       const { old, value } = change ?? await setConfig(key, body.value, by);
-      // Turning Browsers on is the only step: the pinned browser template is
-      // built with this admin's own authority if it is missing (a no-op when it
-      // is ready or already building). It runs in the background, ~1-2 min.
-      if (key === K.BROWSERS_ENABLED && value === true && auth) {
-        import('../browsers/service').then(({ buildTemplate }) => buildTemplate(auth))
-          .then((r) => { if (r.status >= 400) console.warn(`[browsers] template build on enable -> ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`); })
-          .catch((e) => console.warn(`[browsers] template build on enable: ${(e as Error).message}`));
+      // Turning Browsers on is the only step: every kind's pinned template
+      // (headless and headful) starts building if it is missing (a no-op for
+      // one that is ready or already building), as this admin, so the build's
+      // audit row names them. In the background, ~1-2 min. Only the home
+      // region builds (browsers/service.ts); its leader's keeper builds
+      // whatever this one did not.
+      if (key === K.BROWSERS_ENABLED && value === true) {
+        import('../browsers/service').then(({ buildBrowserTemplates }) => buildBrowserTemplates(auth ?? undefined))
+          .catch((e) => console.warn(`[browsers] template builds on enable: ${(e as Error).message}`));
       }
       // A secret's old and new values are never echoed or audited: only whether each is set.
       const secret = isSecretKey(key);
@@ -3073,6 +3111,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.set && Object.hasOwn(body.set, 'pools') &&
       (!Array.isArray(body.set.pools) || body.set.pools.some((p: unknown) => typeof p !== 'string' || !POOL_NAME_RE.test(p)))) {
       return c.json({ error: `pools must be an array of pool names (${POOL_NAME_MSG})` }, 400);
+    }
+    // Default pool (orgDefaultPool): one granted dedicated pool. A default outside the grant would be ignored
+    // at every create and come back on its own the day the pool is granted again, so the grant this patch
+    // leaves behind must hold the default it leaves behind: setting one, or changing pools under one.
+    if (body.set && Object.hasOwn(body.set, 'defaultPool')) {
+      const p = body.set.defaultPool;
+      if (typeof p !== 'string' || !POOL_NAME_RE.test(p) || p === 'general') {
+        return c.json({ error: `defaultPool must be one dedicated pool name (${POOL_NAME_MSG}), not 'general'; unset it for the general fleet` }, 400);
+      }
+    }
+    if (body.set && (Object.hasOwn(body.set, 'defaultPool') || Object.hasOwn(body.set, 'pools')) || (body.unset ?? []).includes('pools')) {
+      const unset: string[] = body.unset ?? [];
+      const stored = (cfgJson<Record<string, { defaultPool?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.defaultPool;
+      const dflt = body.set && Object.hasOwn(body.set, 'defaultPool') ? body.set.defaultPool
+        : unset.includes('defaultPool') ? null : (typeof stored === 'string' && stored ? stored : null);
+      const pools = unset.includes('pools') ? [] : body.set && Object.hasOwn(body.set, 'pools') ? body.set.pools : orgGrantedPools(orgId);
+      if (dflt && !(Array.isArray(pools) && pools.includes(dflt))) {
+        return c.json({ error: `defaultPool '${dflt}' would be outside this organization's pools grant; grant it ({"set":{"pools":["${dflt}"],"defaultPool":"${dflt}"}}) or unset defaultPool in the same patch`, code: 'pool_not_granted' }, 400);
+      }
     }
     const auth = c.get('auth');
     try {
@@ -3638,9 +3695,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/org-erasure/:orgId
+  // Where the DPA erasure of one org stands in THIS region (orgErasure.ts): the
+  // switch, whether the org is eligible and why not, its grace and deadline,
+  // its org_erasures row and what is left of it, counted now. Read-only.
+  .get('/org-erasure/:orgId', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('orgId');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid org id' }, 400);
+    const [org] = await db.execute(sql`SELECT 1 FROM bauth_organization WHERE id = ${orgId} LIMIT 1`) as any[];
+    if (!org) return c.json({ error: `org ${orgId} not found`, org_id: orgId }, 404);
+    const { orgErasurePlan } = await import('../orgErasure');
+    return c.json(await orgErasurePlan(orgId));
+  })
+
   // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
-  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
-  // nothing automatic ever will — an operator has to ask, twice.
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects unless an
+  // operator turns storage.org_erasure on, which runs the same reap daily
+  // (orgErasure.ts orphanBackupSweep) — an operator has to ask either way.
   .post('/orphan-backups/reap', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);

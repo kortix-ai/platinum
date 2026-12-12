@@ -29,10 +29,11 @@ function placement(cls: string) {
   return { top: rule(top), phone: rule(media) };
 }
 
-test('the layout puts exactly one element of its own in the grid: the automation note', () => {
-  const kids = gridChildren(LAYOUT);
-  assert.deepEqual(kids.map((k) => k.tag), ['aside']);
-  assert.match(kids[0].attrs, /aria-label="Automation guidance"/);
+test('the layout puts no element of its own in the grid, and the sidebar foot has no automation note', () => {
+  // The automation policy stays machine-facing (/automation.md, response headers); the docs page shows nothing of it.
+  assert.deepEqual(gridChildren(LAYOUT).map((k) => k.tag), []);
+  const footer = LAYOUT.slice(LAYOUT.indexOf('footer: ('), LAYOUT.indexOf('</DocsLayout>'));
+  assert.doesNotMatch(footer, /AUTOMATION_POLICY|Automation guidance/);
 });
 
 test('every element the layout puts in the grid has a cell from docs.css, on desktop and below md', () => {

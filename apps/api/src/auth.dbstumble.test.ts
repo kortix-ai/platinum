@@ -17,7 +17,7 @@
 // errors, where only two narrow classes were recognised and the rest became
 // unhandled 500s.
 
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -129,18 +129,37 @@ test('the request boundary answers 503 for it, before the auth branch', () => {
   expect(SERVER.slice(unavailable, authBranch)).toContain('503');
 });
 
-test('the API-key path gets the same answer through the request boundary', () => {
+test('the API-key path gets the same answer through the request boundary', async () => {
   // authenticateInner has no catch blocks, so its infrastructure errors arrive
   // raw. Before this they matched only two narrow classes and everything else
   // became an unhandled 500 during a pool stumble.
   // The request-boundary mapping lives in apiOnError.ts (server.ts and the
-  // compat dispatcher both install it).
-  const SERVER = readFileSync(join(import.meta.dir, 'apiOnError.ts'), 'utf8');
-  const i = SERVER.indexOf('isDatabaseUnavailableError(err)');
-  expect(i, 'the broad infrastructure branch must exist at the request boundary').toBeGreaterThan(-1);
-  const branch = SERVER.slice(i, i + 900);
-  expect(branch).toContain('503');
-  expect(branch).toContain("code: 'unavailable'");
-  // Reported, not swallowed. A 503 nobody sees is worse than a 500 that pages.
-  expect(branch).toContain('captureException');
+  // compat dispatcher both install it). It binds no port and opens no pool on
+  // import, so it is driven here rather than pinned by its text: a raw database
+  // error thrown where the API-key path would throw it answers 503 `unavailable`,
+  // and is reported. The same holds on a create the request is tracking
+  // (createCommit.ts), which only adds `retryable` when nothing was saved.
+  const { Hono } = await import('hono');
+  const { apiOnError } = await import('./apiOnError');
+  const { trackCreateCommit } = await import('./createCommit');
+  const observability = await import('./observability');
+  const reported = spyOn(observability, 'captureException').mockImplementation((() => {}) as any);
+  try {
+    for (const [sqlstate] of INFRA) {
+      if (!isDatabaseUnavailableError({ code: sqlstate })) continue;   // the read-only class answers in its own branch
+      for (const tracked of [false, true]) {
+        const app = new Hono();
+        app.post('/v1/x', (c) => {
+          if (tracked) trackCreateCommit(c as any);
+          throw Object.assign(new Error(`stumble ${sqlstate}`), { code: sqlstate });
+        });
+        app.onError(apiOnError);
+        const res = await app.request('/v1/x', { method: 'POST' });
+        const body = await res.json() as any;
+        expect([sqlstate, tracked, res.status, body.code]).toEqual([sqlstate, tracked, 503, 'unavailable']);
+      }
+    }
+    // Reported, not swallowed. A 503 nobody sees is worse than a 500 that pages.
+    expect(reported).toHaveBeenCalled();
+  } finally { reported.mockRestore(); }
 });

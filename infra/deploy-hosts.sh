@@ -21,6 +21,7 @@
 #   infra/deploy-hosts.sh                    # the configured fleet (see below)
 #   infra/deploy-hosts.sh host-a host-b      # explicit subset (ssh aliases verbatim)
 #   PT_HOST_FLEET="host-a host-b" infra/deploy-hosts.sh   # override the fleet
+#   PT_ROLL_PARALLEL=4 infra/deploy-hosts.sh h1 h2 h3 h4 h5   # opt-in: h1 alone (canary), then 4 at a time
 #
 # Fleet resolution (no-arg case), first match wins:
 #   1. $PT_HOST_FLEET            — space-separated ssh aliases
@@ -88,6 +89,16 @@ case "$LEGACY_VOLUME_CLEANUP" in
   *) echo "PT_LEGACY_VOLUME_CLEANUP must be 0 or 1"; exit 2 ;;
 esac
 [ "$LEGACY_VOLUME_CLEANUP" = 1 ] && log "legacy volume unit cleanup enabled for this roll"
+
+# How many hosts roll at once. 1 (the default) is the one-host-at-a-time loop
+# below, unchanged. N>1 (opt-in, 2..8) rolls the first host alone as a canary,
+# then the rest N at a time (infra/scripts/roll-batches.sh). Anything else is
+# refused before a host is touched.
+ROLL_PARALLEL="${PT_ROLL_PARALLEL:-1}"
+case "$ROLL_PARALLEL" in
+  1|2|3|4|5|6|7|8) ;;
+  *) echo "PT_ROLL_PARALLEL must be a whole number from 1 to 8 (got '$ROLL_PARALLEL'); nothing was rolled"; exit 2 ;;
+esac
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
 # deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
@@ -203,6 +214,21 @@ fleet_profile_gate() {  # $1=ssh destination → 0 roll it, 1 refuse it
   return 0
 }
 # ── end FLEET PROFILE GATE ─────────────────────────────────────────────────
+
+# ── canary, then batches (PT_ROLL_PARALLEL=N>1, opt-in) ─────────────────────
+# Each host is rolled by THIS script run again with that one host: the same
+# fleet profile gate, rsync, drain, restart, health gate, version proof and
+# soak as the loop below, in a process of its own, so concurrent hosts share no
+# shell state. The child sees one host and takes the loop below. The first host
+# rolls and soaks alone; the rest go N at a time, and a batch must pass on every
+# host before the next starts. A failure exits 1 naming the host(s).
+if [ "$ROLL_PARALLEL" -gt 1 ] && [ "${#HOSTS[@]}" -gt 1 ]; then
+  # shellcheck source=infra/scripts/roll-batches.sh
+  . "$REPO_ROOT/infra/scripts/roll-batches.sh"
+  roll_canary_then_batches "$ROLL_PARALLEL" "$REPO_ROOT/infra/$(basename "$0")" "${HOSTS[@]}"
+  ok "deploy-hosts.sh complete — all hosts rolled and passed the health gate"
+  exit 0
+fi
 
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
@@ -414,6 +440,12 @@ for H in "${HOSTS[@]}"; do
       /opt/platinum/infra/systemd/platinum-host-agent.service \
       /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-alert.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.service \
+      /opt/platinum/infra/systemd/platinum-edge-direct-watchdog.timer \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.service \
+      /opt/platinum/infra/systemd/platinum-direct-fleet.timer \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.service \
       /opt/platinum/infra/systemd/platinum-edge-watchdog.timer \
@@ -465,9 +497,26 @@ for H in "${HOSTS[@]}"; do
     # Direct tcp exposures (apps/edge/src/directTcp.ts) are accepted by this
     # edge on PT_TCP_PORT_RANGE; the host input chain drops that range until opened.
     sudo bash /opt/platinum/infra/scripts/ensure-direct-tcp-firewall.sh
+    # The direct TLS listener's per-source connection cap (apps/edge/src/directListener.ts), in
+    # place before an operator turns the listener on for this host.
+    sudo bash /opt/platinum/infra/scripts/ensure-direct-listener-firewall.sh
+    # The edge's control-plane TLS port (apps/edge/src/cpTls.ts, EDGE_CP_TLS_PORT in edge-proxy.env)
+    # to the control plane's addresses only, before the edge restarts and publishes it: a host
+    # without the control plane's chain fails its roll here instead of publishing a port the
+    # control plane cannot reach. No port set: removes any rule, changes nothing else.
+    sudo bash /opt/platinum/infra/scripts/ensure-edge-cp-tls-firewall.sh
+    # The fleet addresses' timer (ensure-direct-fleet-set.sh) is linked under the direct listener
+    # (WantedBy= it, BindsTo= it): it runs only where the listener runs, which fills the set itself
+    # before it starts (ExecStartPre). Enabling it here starts nothing.
+    sudo systemctl enable platinum-direct-fleet.timer 2>/dev/null \
+      || echo \"    WARN: platinum-direct-fleet.timer not linked under the direct listener\"
     # mq-deadline on NVMe, so the host-agent ionice is honored. Hosts from the
     # served installer ran the none scheduler before 01-bootstrap.sh pinned it.
     { sudo sh /opt/platinum/infra/scripts/pin-io-scheduler.sh 2>&1 || echo 'io scheduler pin skipped on this host (see above)'; } | sed 's/^/    /'
+    # The CPU governor the host's host.env asks for (PT_CPU_GOVERNOR; unset = the kernel's, nothing changes),
+    # now and at each boot: a host installed before pin-cpu-performance.sh gets the boot unit here. Changes no
+    # running VM; never fails the roll.
+    { sudo sh /opt/platinum/infra/scripts/pin-cpu-performance.sh 2>&1 || echo 'cpu governor pin skipped on this host (see above)'; } | sed 's/^/    /'
     # root's subordinate ids for PT_BUILD_USERNS=1 template builds. A roll never
     # reruns host-install.sh, so hosts installed before it get the range here.
     # Inert until the flag is set; a flag-on build refuses a host without it.
@@ -498,6 +547,34 @@ for H in "${HOSTS[@]}"; do
       *) echo \"    GATE FAIL: edge loopback returned HTTP \$edge_code\"; exit 16;;
     esac
     echo \"    edge gate: active, listening on :80, loopback HTTP \$edge_code\"
+    # The direct listener (apps/edge/src/directListener.ts): the same edge code in its own process,
+    # the one tenants reach with no control plane in front, so it must run what this roll ships.
+    # Only on a host that runs it (enabled or active). PartOf= restarted it with the proxy if it
+    # was running; one that did not restart then (down, failed) is restarted now, and the roll gates
+    # on its close socket answering, as :80's gate above.
+    if sudo systemctl is-enabled --quiet platinum-edge-direct 2>/dev/null || sudo systemctl is-active --quiet platinum-edge-direct; then
+      proxy_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-proxy 2>/dev/null)
+      direct_t=\$(systemctl show -p ActiveEnterTimestampMonotonic --value platinum-edge-direct 2>/dev/null)
+      if ! sudo systemctl is-active --quiet platinum-edge-direct || [ \"\${direct_t:-0}\" -lt \"\${proxy_t:-0}\" ]; then
+        sudo systemctl reset-failed platinum-edge-direct || true
+        sudo systemctl restart platinum-edge-direct
+      fi
+      direct_sock=\$(sudo sed -n 's/^EDGE_DIRECT_CONTROL_SOCKET=//p' /etc/platinum/edge-proxy.env 2>/dev/null | tail -1)
+      direct_sock=\${direct_sock:-/var/lib/platinum-edge/direct-control.sock}
+      direct_ok=0
+      for i in \$(seq 1 20); do
+        if sudo curl -fsS --max-time 2 --unix-socket \"\$direct_sock\" http://direct-control.pt.invalid/health >/dev/null 2>&1; then direct_ok=1; break; fi
+        sleep 1
+      done
+      if [ \"\$direct_ok\" != 1 ]; then
+        sudo systemctl status platinum-edge-direct --no-pager --full || true
+        echo \"    GATE FAIL: the direct listener is enabled but its close socket does not answer\"; exit 39
+      fi
+      echo \"    direct listener gate: restarted with this roll, close socket answering\"
+    fi
+    # Its watchdog (infra/scripts/edge-watchdog.sh, as the proxy's): idle on a host without it.
+    sudo systemctl enable --now platinum-edge-direct-watchdog.timer \
+      || echo \"    WARN: platinum-edge-direct-watchdog.timer not enabled: a hung or failed direct listener on this host will not be restarted\"
     # The edge watchdog (infra/scripts/edge-watchdog.sh, #3249) restarts an edge
     # that stops answering routed requests. Armed only after the gate above, so
     # a roll never points it at an edge that did not come up.

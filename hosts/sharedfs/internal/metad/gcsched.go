@@ -12,6 +12,8 @@ package metad
 //     volume with no write since its last collection is skipped.
 //   - TrimOps: deletes idempotency records older than the cutoff (and
 //     OpRetain), except those of clients that hold a lease.
+//   - TrimLocks: deletes the expired lock entries, rows and lock leases of
+//     clients that are gone (locks.go).
 //
 // A volume whose history the retention pass collects (it has clock marks,
 // ("clk", ns), written by Retain on every pass) gets TrimOps only: Retain
@@ -30,12 +32,14 @@ import (
 type gcSchedStats struct {
 	passes, volumes, skippedIdle, skippedRetain, errs  atomic.Int64
 	deleted, collapsed, logTrimmed, opsTrimmed, lastNs atomic.Int64
+	sweeps, sweepDeleted, sweepGarbage, sweepHeld      atomic.Int64 // chunk-row sweep (blobgc.go)
 }
 
 func (g *gcSchedStats) out() map[string]int64 {
 	return map[string]int64{"passes": g.passes.Load(), "volumes": g.volumes.Load(), "skipped_idle": g.skippedIdle.Load(),
 		"skipped_retain": g.skippedRetain.Load(), "errors": g.errs.Load(), "deleted": g.deleted.Load(), "collapsed": g.collapsed.Load(),
-		"log_trimmed": g.logTrimmed.Load(), "ops_trimmed": g.opsTrimmed.Load(), "last_pass_ns": g.lastNs.Load()}
+		"log_trimmed": g.logTrimmed.Load(), "ops_trimmed": g.opsTrimmed.Load(), "last_pass_ns": g.lastNs.Load(),
+		"sweeps": g.sweeps.Load(), "sweep_deleted": g.sweepDeleted.Load(), "sweep_garbage": g.sweepGarbage.Load(), "sweep_held": g.sweepHeld.Load()}
 }
 
 // gcPassKey: the unix ns of the last pass's start, store-wide.
@@ -134,6 +138,31 @@ func (s *Server) gcPass(keep time.Duration) {
 	g.opsTrimmed.Add(ops)
 	log.Printf("metad gc: pass keep=%v cutoff=%x volumes=%d deleted=%d collapsed=%d log=%d ops=%d in %v",
 		keep, cut, len(seen), del, coll, logs, ops, time.Since(t0).Round(time.Millisecond))
+	if s.claims {
+		s.sweepPass(keep)
+	}
+}
+
+// sweepPass runs the chunk-row sweep (blobgc.go) after the history GC, its
+// deletes held until claims have been on for keep.
+func (s *Server) sweepPass(keep time.Duration) {
+	g := &s.gcStats
+	t0 := time.Now()
+	st, err := SweepChunkRows(s.kv, s.cfg.Prefix, SweepOpts{Grace: keep})
+	if err != nil {
+		log.Printf("metad gc: chunk-row sweep: %v", err)
+		g.errs.Add(1)
+		return
+	}
+	g.sweeps.Add(1)
+	g.sweepDeleted.Add(st.Deleted)
+	g.sweepGarbage.Store(st.Garbage)
+	if st.Held != "" {
+		g.sweepHeld.Add(1)
+	}
+	log.Printf("metad gc: chunk-row sweep: volumes=%d inodes=%d blocks=%d candidates=%d garbage=%d deleted=%d claimed=%d claims_trimmed=%d shards=%d held=%q in %v",
+		st.Volumes, st.Inodes, st.ListBlocks, st.Candidates, st.Garbage, st.Deleted, st.Claimed, st.ClaimsTrimmed, st.Shards, st.Held,
+		time.Since(t0).Round(time.Millisecond))
 }
 
 // GCVolume collects one volume up to cutoff as the scheduled pass does
@@ -182,6 +211,9 @@ func GCVolume(kv KV, prefix, vol string, cutoff []byte, g *gcSchedStats) (delete
 		}
 	}
 	opRows, err = TrimOps(kv, prefix, vol, cutoff)
+	if err == nil {
+		_, err = TrimLocks(kv, prefix, vol, time.Now().UnixNano())
+	}
 	return deleted, collapsed, logRows, opRows, err
 }
 

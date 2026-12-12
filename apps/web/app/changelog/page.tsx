@@ -6,6 +6,8 @@ import './changelog.css';
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
 import { SiteShell } from '../_site/site-chrome';
+import Row from '../_landing/row';
+import CtaRow from '../_landing/cta-row';
 import { changesByWeek, weekLabel, type Change } from '@/lib/changelog';
 import { formatDate } from '@/lib/blog';
 
@@ -25,7 +27,7 @@ function Entry({ c }: { c: Change }) {
   return (
     <li className="pt-cl-item">
       <p className="pt-cl-tags">
-        <span className="pt-cl-kind" data-kind={c.kind}><span aria-hidden className="pt-cl-sq" />{c.kind}</span>
+        <span className="pt-cl-kind" data-kind={c.kind}>{c.kind}</span>
         <span>{c.area}</span>
       </p>
       <h3>{c.link ? <a href={c.link.href} className="pt-cl-title"><Inline text={c.title} /></a> : <Inline text={c.title} />}</h3>
@@ -41,28 +43,38 @@ function Entry({ c }: { c: Change }) {
 export default function ChangelogPage() {
   const weeks = changesByWeek();
   return (
-    <SiteShell current="changelog">
-      <div className="pt-site-wrap">
-        <h1 className="pt-hero-h1 pt-metal pt-cl-h1">What shipped.</h1>
-        <p className="pt-cl-lead">
-          Changes to Platinum, newest first. Each one is live in production; the numbers are the pull requests it came from.
-        </p>
-        <div className="pt-cl-weeks">
-          {weeks.map(({ week, changes }) => (
-            <section key={week} id={`week-${week}`} className="pt-cl-week" aria-labelledby={`week-${week}-h`}>
-              <div className="pt-cl-when">
-                <h2 id={`week-${week}-h`} className="tabular-nums">
-                  <a href={`#week-${week}`} className="hit-area-y-3">{weekLabel(week)}</a>
-                </h2>
-                <p className="tabular-nums">{changes.length} change{changes.length === 1 ? '' : 's'}</p>
-              </div>
-              <ol className="pt-cl-list">
-                {changes.map((c) => <Entry key={`${c.date}-${c.prs[0]}`} c={c} />)}
-              </ol>
-            </section>
-          ))}
+    <SiteShell current="changelog" grid>
+      <Row>
+        <div className="pt-cl-head">
+          <span className="pt-eyebrow">Changelog</span>
+          <h1 className="pt-section-h">What <strong>shipped.</strong></h1>
+          <p className="pt-cl-lead">
+            Changes to Platinum, newest first. Each one is live in production; the numbers are the pull requests it came from.
+          </p>
         </div>
-      </div>
+      </Row>
+      {weeks.map(({ week, changes }) => (
+        <Row key={week}>
+          <section id={`week-${week}`} className="pt-cl-week" aria-labelledby={`week-${week}-h`}>
+            <div className="pt-cl-when">
+              <h2 id={`week-${week}-h`} className="tabular-nums">
+                <a href={`#week-${week}`} className="hit-area-y-3">{weekLabel(week)}</a>
+              </h2>
+              <p className="tabular-nums">{changes.length} change{changes.length === 1 ? '' : 's'}</p>
+            </div>
+            <ol className="pt-cl-list">
+              {changes.map((c) => <Entry key={`${c.date}-${c.prs[0]}`} c={c} />)}
+            </ol>
+          </section>
+        </Row>
+      ))}
+      <CtaRow
+        eyebrow="Get started"
+        title={<>Try what <strong>shipped this week.</strong></>}
+        lead="Every change above is live. Create a sandbox and pay only for the seconds it runs."
+        primary={{ label: 'Start building', href: '/dashboard?ref=changelog' }}
+        secondary={{ label: 'Read the docs', href: '/docs' }}
+      />
     </SiteShell>
   );
 }

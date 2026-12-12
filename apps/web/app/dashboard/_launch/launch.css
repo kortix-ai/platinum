@@ -1,16 +1,23 @@
 /* ───────────────────────────────────────────────────────────────────────
- * Sign-in split screen. The left pane mirrors the landing's journey pane
- * 1:1 — 42% wide, hairline divider, wordmark in the 60px top band, a SCALE
+ * Sign-in split screen, on the site's cell grid: the scene and the form are
+ * two rounded cells 1px apart on the lighter ground. The left pane is 42%
+ * wide, wordmark in the 60px top band, a SCALE
  * readout mirrored across it, quiet link + quote on the bottom baseline —
  * so "Sign in →" on the landing lands in the same world.
  * Dark-only by design (the sign-in screen never takes the light theme).
  * ─────────────────────────────────────────────────────────────────────── */
 
 .pt-login {
+  /* the site's cells (grid.css): dark cards with 8px corners, 1px apart on a lighter ground */
+  --pl-gap: #1f1f23;
+  --pl-cell: #0a0a0c;
+  --pl-r: 8px;
   display: flex;
+  gap: 1px;
+  padding: 1px;
   min-height: 100vh;
   min-height: 100dvh;
-  background: #0a0a0c;
+  background: var(--pl-gap);
 }
 
 .pt-login-main {
@@ -21,20 +28,26 @@
   align-items: center;
   justify-content: center;
   padding: 48px 20px;
+  min-height: calc(100vh - 2px);
+  min-height: calc(100dvh - 2px);
+  border-radius: var(--pl-r);
+  overflow: clip;
+  /* plain cell, no gradient (the owner's call, 2026-11-30) */
+  background: var(--pl-cell);
 }
 
 .pt-launch {
   position: sticky;
-  top: 0;
+  top: 1px;
   width: 42%;
-  height: 100vh;
-  height: 100dvh;
+  height: calc(100vh - 2px);
+  height: calc(100dvh - 2px);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #0a0a0c;
-  border-right: 1px solid #1e1e22;
+  background: var(--pl-cell);
+  border-radius: var(--pl-r);
   font-family: var(--font-obel), var(--font-mono), ui-monospace, Menlo, monospace;
   letter-spacing: -0.005em;
 }
@@ -124,10 +137,10 @@
   font-size: 12px;
   letter-spacing: 0.02em;
   color: #c2c2c9;
-  border-bottom: 1px solid #3c3c42;
-  transition: color 0.16s ease, border-color 0.16s ease;
+  /* no underline (the owner's call, 2026-11-30): the arrow already says it is a link */
+  transition: color 0.16s ease;
 }
-.pt-launch-cta:hover { color: #f4f4f7; border-color: #d6d6db; }
+.pt-launch-cta:hover { color: #f4f4f7; }
 .pt-launch-quote {
   min-width: 0;
   font-size: 15px;
@@ -167,8 +180,8 @@
   z-index: 1;
   width: 100%;
   height: 100%;
-  border-right-color: transparent;
-  transition: width 0.9s cubic-bezier(0.65, 0, 0.35, 1), border-color 0.4s ease;
+  border-radius: 0;
+  transition: width 0.9s cubic-bezier(0.65, 0, 0.35, 1), border-radius 0.4s ease;
 }
 .pt-login.is-launching .pt-login-main {
   position: absolute;

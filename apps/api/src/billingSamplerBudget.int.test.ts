@@ -25,6 +25,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { db } from './db/client';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
+import { readBillingCycleGauges } from './billingCycleGauges';
 import { sampleUptime } from './billing';
 import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import type { GateFlags } from './billingGate';
@@ -163,13 +164,11 @@ dbTest('a STOPPED sandbox with unbilled storage shows up in a health gauge', asy
   const org = await newOrg();
   // Deliberately far enough back that no ordinary lag could produce it.
   await seed(org, { state: 'stopped', secsAgo: 7200 });
-  resetBillingHealthCache();
-  const h = await readBillingHealth(db);
 
   // The compute gauge cannot see it and MUST NOT: a stopped sandbox burns no
   // vCPU, so widening that gauge would make every stopped box look like a
   // settlement failure. The point is that the storage half exists at all.
-  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeGreaterThanOrEqual(7200);
+  expect(Math.max(0, (await readBillingCycleGauges(db)).storageAgeRawS ?? 0)).toBeGreaterThanOrEqual(7200);
 });
 
 // ── 2. a shape that meters nothing must not pin the compute gauge ──────────
@@ -213,7 +212,7 @@ dbTest('a warm-pool VM two days behind pins neither the gauges nor the unsettled
   resetBillingHealthCache();
   const h = await readBillingHealth(db);
   expect(Number(h.oldest_unsettled_compute_s ?? 0)).toBeLessThan(86_400);
-  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeLessThan(86_400);
+  expect(Math.max(0, (await readBillingCycleGauges(db)).storageAgeRawS ?? 0)).toBeLessThan(86_400);
   const g = await gather(pg!, readConfig({}));
   expect(g.failed).toEqual([]);
   expect(g.metrics.billingUnsettledSec).toBeLessThan(86_400);

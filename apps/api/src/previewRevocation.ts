@@ -13,7 +13,62 @@ import { sql } from './db/client';
 import { extractPreviewToken, previewTokenSignedFor } from '../../edge/src/previewToken';
 import { previewTokenSecret } from './hmac';
 
-export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string): Promise<Response | null> {
+// replica-local: concurrent lookups of one token share one query. A Kortix App
+// page sends ~200 requests at once with the same token, and each ran its own
+// SELECT on the shared pool: the pool queued them past the 2 s deadline and
+// prod answered 503 revocation-unavailable to up to half of a page load
+// (2026-12-03). An entry lives only while its query runs and no answer is kept,
+// so a request that starts after a lookup finished runs a fresh one ("no stale
+// allow caching", sandboxProxy.revocation.test.ts).
+const lookups = new Map<string, Promise<boolean>>();
+
+/** Whether `token` is on token_revocations: one query per token at a time, no answer kept, a
+ *  rejection when the database did not answer in 2 s. The direct-routing admission asks it too
+ *  (directRouting.ts), so the two paths judge revocation the same way. */
+export function tokenRevoked(token: string): Promise<boolean> {
+  const running = lookups.get(token);
+  if (running) return running;
+  const lookup = (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
+      const rows = await Promise.race([
+        query,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('preview revocation lookup timed out'));
+            try { void Promise.resolve(query.cancel?.()).catch(() => {}); } catch {}
+          }, 2000);
+        }),
+      ]);
+      return rows.some((row: any) => row.revoked === true);
+    } finally {
+      clearTimeout(timer);
+    }
+  })().finally(() => {
+    if (lookups.get(token) === lookup) lookups.delete(token);
+  });
+  lookups.set(token, lookup);
+  return lookup;
+}
+
+/** A revocation read started before the route was read (flags.browser_fast_cdp_connect: an upgrade whose
+ *  token this CP signed for the Host's sandbox, sandboxProxy.ts signedPreviewGrant): the token, the sandbox
+ *  its signature names, and the read's answer. */
+export type EarlyRevocation = { token: string; sbxId: string; revoked: Promise<boolean> };
+
+/** Starts the revocation read of `token` now, for previewRevocationDenial to answer from. Its own read, made
+ *  for this request (shared, like any, with a read of the same token already running): never an answer kept
+ *  from an earlier request. */
+export function startRevocationRead(token: string, sbxId: string): EarlyRevocation {
+  const revoked = tokenRevoked(token);
+  revoked.catch(() => {}); // judged (or left unread) by previewRevocationDenial
+  return { token, sbxId, revoked };
+}
+
+/** `early`: a read startRevocationRead started for this request. Used only for the very token and sandbox
+ *  judged here, once the same signature check has passed; else the read is made now, as without it. */
+export async function previewRevocationDenial(req: Request, isPublic: boolean, sandboxId: string, early?: EarlyRevocation): Promise<Response | null> {
   if (isPublic) return null;
   const token = extractPreviewToken(req.headers, new URL(req.url));
   if (!token) return null; // The edge rejects missing/invalid signatures.
@@ -23,9 +78,23 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean, s
   if (token.length > 8192) return denied(404, 'bad-token');
   const secret = previewTokenSecret();
   if (!secret || !(await previewTokenSignedFor(token, secret, sandboxId))) return null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const query = sql`SELECT true AS revoked FROM token_revocations WHERE token = ${token} LIMIT 1`;
+    const revoked = early && early.token === token && early.sbxId === sandboxId ? early.revoked : tokenRevoked(token);
+    return (await revoked) ? denied(404, 'bad-token') : null;
+  } catch {
+    // Never turn an unavailable revocation catalogue into authorized traffic.
+    return denied(503, 'revocation-unavailable');
+  }
+}
+
+/** Which of `tokens` are on token_revocations, in one query (directRouting.ts sync). Rejects when
+ *  the database did not answer in 2 s: never an empty set taken for "none revoked". */
+export async function revokedAmong(tokens: string[]): Promise<Set<string>> {
+  const uniq = [...new Set(tokens)].filter((t) => t.length <= 8192);
+  if (!uniq.length) return new Set();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const query = sql`SELECT token FROM token_revocations WHERE token = ANY(${uniq})`;
+  try {
     const rows = await Promise.race([
       query,
       new Promise<never>((_, reject) => {
@@ -35,11 +104,6 @@ export async function previewRevocationDenial(req: Request, isPublic: boolean, s
         }, 2000);
       }),
     ]);
-    return rows.some((row: any) => row.revoked === true) ? denied(404, 'bad-token') : null;
-  } catch {
-    // Never turn an unavailable revocation catalogue into authorized traffic.
-    return denied(503, 'revocation-unavailable');
-  } finally {
-    clearTimeout(timer);
-  }
+    return new Set(rows.map((r: any) => String(r.token)));
+  } finally { clearTimeout(timer); }
 }

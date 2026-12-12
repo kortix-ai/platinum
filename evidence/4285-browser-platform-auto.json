@@ -1,0 +1,161 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-platform-auto",
+ "pr": 4285,
+ "commit": "6990a8979308",
+ "claim": "With browserPlatformAuto a refused browser switches platform: on Dev Yelp (Windows) 0/6 to 3/6 passed, Edina Realty (Linux) 0/6 to 6/6 served.",
+ "metrics": [
+  {
+   "name": "Yelp search (DataDome) passed within 45 s, Windows persona, walls.ts Playwright client that never sends input",
+   "unit": "%",
+   "before": 0.0,
+   "after": 50.0,
+   "n_before": 6,
+   "n_after": 6,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/run-pa.sh (wallsp.ts): 2 rounds x 3 visits, managed US exit, captcha auto, org grants captchaSlide + browserBlockRecovery + browserBlockDirect + captchaClick, fingerprint.platform windows. Before: main's agent and CDP proxy as Dev deploys them (out/pa-before.jsonl): 5/6 t=bv bans, 1/6 t=fe then recovery, 0 passed. After: this branch's agent (490ff55a74a1) and CDP proxy (5d763b6d4b96), the cut before review fixes, written into each fresh guest with the rung's config drawn by this branch's code (out/pa-after.jsonl)"
+  },
+  {
+   "name": "Yelp pages, Windows persona, that DataDome answered with its CAPTCHA (t=fe) rather than a ban after the device check",
+   "unit": "%",
+   "before": 0.0,
+   "after": 83.3,
+   "n_before": 6,
+   "n_after": 6,
+   "where": "dev",
+   "source": "the same runs' guest agent logs: before, no browser left Windows (5 banned t=bv, 1 challenged at the first request before any device check); after, 6/6 'windows -> linux (datadome_device_ban)', then 5/6 the slider (3 passed in 6.5 to 7.6 s, 2 rejected) and 1/6 still banned"
+  },
+  {
+   "name": "Edina Realty (Cloudflare rule refusing a Linux desktop) served within 45 s, Linux persona",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 6,
+   "n_after": 6,
+   "where": "dev",
+   "source": "the same run-pa.sh rounds, default (Linux) fingerprint: before 6/6 the 403 'looks like an automated program'; after 6/6 'linux -> windows (cloudflare_ua_block)' and the page, 7.1 to 11.7 s from navigation (median 7.5 s)"
+  },
+  {
+   "name": "Yelp passed and Edina Realty served, the head's agent and CDP proxy (after the review fixes)",
+   "unit": "%",
+   "after": 83.3,
+   "n": 6,
+   "where": "dev",
+   "source": "wallsp.ts SWAP=1, one round each, same grants and exits: Yelp Windows 2/3 with agent 04ab8756a3fd + proxy 191e81781520 (2/2 device-check bans switched to Linux, both slides passed, 6.3 and 6.8 s; 1/3 a first-request t=fe, no device check: recovery's; out/pa-head3.jsonl); Edina Linux 3/3 with agent 3980e2eb86f1 + that proxy, 7.0 to 10.7 s (out/pa-head.jsonl). That agent's Yelp round: 0/3 (2 switched, both slides rejected; 1 ban not read as the device check's, which the head's read at a frame's attach covers)"
+  },
+  {
+   "name": "page load, guest page with 12 cross-site frames, platform rung off vs on with nothing to switch (Linux persona)",
+   "unit": "ms",
+   "before": 315.6,
+   "after": 320.2,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/overhead-pa.ts (FIELD=platform): one managed US browser, this branch's agent restarted with platform_auto absent and present in alternating blocks of 10, medians; p90 345 off, 361.6 on"
+  },
+  {
+   "name": "page load, example.com through the managed exit, platform rung off vs on",
+   "unit": "ms",
+   "before": 28.9,
+   "after": 29.8,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/tools/overhead-pa.ts, same browser and blocks as above, medians; p90 40.2 off, 37 on"
+  },
+  {
+   "name": "Yelp Windows browsers that DataDome banned after its device check, and Linux ones (why the switch goes to Linux)",
+   "unit": "count",
+   "after": 20.0,
+   "n": 21,
+   "where": "dev",
+   "source": "~/.cache/browser-walls-fp/out/persona-r1..r3.jsonl and walls runs 2026-12-07 (docs/browsers-identity.md 'Pick a platform', #4278): Windows 18/19 and macOS 2/2 t=bv; Linux got the slider 12/15"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-platform.e2e.test.ts (5 tests, real Chromium, a DataDome-shaped and a Cloudflare-rule-shaped local site)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-platform.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs and cdp-proxy.cjs: 1 pass, 4 fail (nothing switches and each page stays refused for 30 s; the one that passes asserts that nothing switches without the grant)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-persona.e2e.test.ts (real Chromium started with the Windows --user-agent: switched to Linux on the same client and tab; a new tab's first request sends the Linux User-Agent and hints; a nonce the proxy cannot remove is no second switch)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-persona.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's cdp-proxy.cjs: 0 pass, 1 fail (no persona switch: the next document still sends and reads Windows). With this branch's proxy before the review fixes: 0 pass, 1 fail (a new tab's first request sent the Windows User-Agent with Linux hints)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-platform.rung.test.ts (13 tests, a fake CDP client: one switch per refused document, recovery when the rung cannot switch, bounds after a restart, the device check's host and document, the guest's apply rollback)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-platform.rung.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: 3 pass, 10 fail. With this branch's agent before the review fixes: 1 pass, 12 fail (recovery waited on for good when the switch could not go on; the old document's ban switched the exit too; a restarted agent switched to the wrong identity)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-platform.test.ts + apps/api/src/browsers/platformAuto.test.ts (13 tests: signals and non-signals, identity swap, alternates from the seed, memory TTL/cap/forget/per-org, key names no org)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-platform.test.ts src/browsers/platformAuto.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "captcha-agent-platform.test.ts with gh/main's captcha-agent.cjs: 0 pass, 6 fail (no platformSignal, refusedAgain, withIdentity, rung state); platformAuto.test.ts does not load without platformAuto.ts"
+  },
+  {
+   "id": "apps/api/src/api/browserLive.int.test.ts (a handoff holds a browser created with captcha.platform_auto, as it does click and slide)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/browserLive.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's live.ts (holding only click and slide): 10 pass, 1 fail (no hold written for a platform_auto browser)"
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (POST /v1/browser-captcha/platform remembers and forgets per org and host, another org sees nothing, 409 platform_auto_off without the rung; 38 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_platform_auto.py::browsers.platform_auto",
+   "kind": "giga",
+   "command": "python3 ~/.cache/browser-walls-fp/giga/flow2.py verify/giga agent-pa.cjs proxy-pa.cjs: the check's _serve, _title_ms, _frame_until and _log_until through giga's Ctx against Dev, each browser with this branch's agent and CDP proxy written into its guest (the grant step needs an operator credential), a control browser with main's",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's agent and proxy as Dev deploys them: /realty still 'Page blocked' after 15 s. With this branch's: Linux -> Windows 'Homes' in 3.1 s, remembered 3.0 s, Windows -> Linux frame reached t=fe"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "6990a8979308",
+   "detail": "This branch's guest agent and CDP proxy written into fresh Dev browsers (our org, managed US exit, captcha auto, slide and recovery granted) with the rung's config: Yelp Windows persona 3/6 passed vs 0/6 before (6/6 switched to Linux), Edina Realty Linux persona 6/6 vs 0/6 (switched to Windows); the giga page flow passed both directions and the memory",
+   "source": "~/.cache/browser-walls-fp/tools/run-pa.sh (out/pa-before.jsonl, out/pa-after.jsonl); python3 ~/.cache/browser-walls-fp/giga/flow2.py",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test's grant step (browserPlatformAuto through org overrides) and the control plane's memory end to end on Dev",
+   "why": "the grant needs the target's operator credential and Dev's control plane runs main, which has no platform route; the check's page flow ran on Dev through giga's Ctx with the agent, proxy and memory written in by hand, and the whole check runs on the lane from this PR's giga"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane gates Prod only, under the 12-06 rule; it runs after merge with the release"
+  },
+  {
+   "what": "macOS as a switch target, and screen, window and fonts switching",
+   "why": "the rung switches between Linux and Windows only (the two refusals measured); screen, window and fonts are fixed when Chromium starts and a restart would drop the client's CDP connection; DataDome's verdict followed the identity alone (4/4 t=fe for a Windows browser given the Linux identity)"
+  }
+ ],
+ "rollback": "Turn it off: limits.org_overrides[org].browserPlatformAuto = false, or browsers.platform_auto = false (the default). Revert the PR to drop the rung, the proxy's live switch and the route; no migration. The browser templates rebuild on that release (cdp-proxy.cjs is in the guest bundle).",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4285",
+  "docs/browsers-identity.md",
+  "verify/giga/checks_browsers_platform_auto.py"
+ ]
+}

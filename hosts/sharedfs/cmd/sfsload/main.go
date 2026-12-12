@@ -7,6 +7,8 @@
 //	sfsload probe   -vol big -n 200                      p50/p99 of the metadata ops
 //	sfsload mount   -vol big -n 5                        cold attach of a mount
 //	sfsload writers -vols 500 -sessions 200 -rate 55     commits from many sessions
+//	sfsload hostwriters -hosts 17 -writers 1700 -wrate 1 writers multiplexed per session
+//	sfsload verify  -acks a1,a2 -size 1024               read back every acked file
 //
 // Every tree is a pure function of (-seed, -files, -fan, -leafmin, -leafmax),
 // so probe and writers find the names tree and many created without listing.
@@ -49,6 +51,7 @@ type common struct {
 	payload                       string
 	maxRSS                        int
 	pprof                         string
+	reqTimeout                    time.Duration
 }
 
 // rssGuard exits the process when its anonymous resident memory passes
@@ -87,6 +90,7 @@ func (c *common) start() {
 func (c *common) flags(fs *flag.FlagSet) {
 	fs.IntVar(&c.maxRSS, "max-rss", 3000, "exit when resident memory passes this (MiB; 0 = no limit)")
 	fs.StringVar(&c.pprof, "pprof", "", "serve net/http/pprof on this addr")
+	fs.DurationVar(&c.reqTimeout, "req-timeout", 60*time.Second, "client request deadline (a mount's default is 15s)")
 	fs.StringVar(&c.metad, "metad", "127.0.0.1:7600", "metad ops addr (comma list)")
 	fs.StringVar(&c.http, "http", "127.0.0.1:7601", "metad chunk HTTP addr")
 	fs.StringVar(&c.cache, "cache", "/tmp/sfsload-cache", "client cache root (one subdir per client)")
@@ -117,7 +121,7 @@ func (c *common) client(vol, tag string, noLeases bool) (*client2.Client, error)
 		return nil, err
 	}
 	cfg := client2.Config{Metad: c.metad, HTTP: c.http, Vol: vol, Cache: dir, ID: id, Mountpoint: "/" + id,
-		CacheBytes: c.cacheMB << 20, NoLeases: noLeases, ReqTimeout: 60 * time.Second}
+		CacheBytes: c.cacheMB << 20, NoLeases: noLeases, ReqTimeout: c.reqTimeout}
 	cl, err := client2.New(cfg)
 	if err != nil {
 		return nil, err
@@ -324,7 +328,7 @@ func (l *lat) report(tag string) map[string]any {
 	ops := map[string]any{}
 	for op, ds := range l.m {
 		sort.Slice(ds, func(i, j int) bool { return ds[i] < ds[j] })
-		ops[op] = map[string]any{"n": len(ds), "p50_ms": pct(ds, .5), "p90_ms": pct(ds, .9), "p99_ms": pct(ds, .99), "max_ms": pct(ds, 1)}
+		ops[op] = map[string]any{"n": len(ds), "p50_ms": pct(ds, .5), "p90_ms": pct(ds, .9), "p99_ms": pct(ds, .99), "p999_ms": pct(ds, .999), "max_ms": pct(ds, 1)}
 	}
 	out["ops"] = ops
 	if len(l.e) > 0 {
@@ -883,7 +887,7 @@ var mu sync.Mutex
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers|mounts [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sfsload tree|many|probe|mount|writers|mounts|hostwriters|verify [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -900,6 +904,10 @@ func main() {
 		err = runWriters(os.Args[2:])
 	case "mounts":
 		err = runMounts(os.Args[2:])
+	case "hostwriters":
+		err = runHostWriters(os.Args[2:])
+	case "verify":
+		err = runVerify(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown mode %q", os.Args[1])
 	}

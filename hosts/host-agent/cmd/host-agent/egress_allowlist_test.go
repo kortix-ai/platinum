@@ -202,11 +202,43 @@ func TestEvidenceRedirectTargetsAreRefused(t *testing.T) {
 	}
 }
 
+// rescuePolicy is default-open with an address allow next to a narrower
+// explicit deny, and a transform rule so the proxy is armed. Under
+// default-deny the rescue below does not run at all: the guest's DNS answers
+// only allow-listed names, so a host lookup of a refused name would be a DNS
+// channel (TestDefaultDenyNeverResolvesARefusedName).
+func rescuePolicy(t *testing.T) *egresspolicy.Policy {
+	t.Helper()
+	pol, err := egresspolicy.Parse(egresspolicy.Wire{V: 2, Proxy: true,
+		Allow: []string{"8.8.8.8/32"}, Deny: []string{"8.8.4.4/32"},
+		Rules: []egresspolicy.Rule{{Host: "api.example.com", Headers: map[string]string{"X-Tenant": "acme"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pol
+}
+
+// TestDefaultDenyNeverResolvesARefusedName: under default-deny, a refused
+// server name is not looked up on the host, even when the policy has an
+// address allow its name might resolve to. The guest reaches 8.8.8.8 by
+// address; claiming a name buys it no lookup it could encode data in.
+func TestDefaultDenyNeverResolvesARefusedName(t *testing.T) {
+	ent := secEntry(t, "sbx_allowlist_norescue", "10.42.9.212", allowlistPolicy(t))
+	origin := newTLSSpliceOrigin(t, ent.ca, "must-not-arrive")
+	up := installStubUpstream(t, origin.addr, map[string][]netip.Addr{"dns.google": {netip.MustParseAddr("8.8.8.8")}})
+	if spliced, _ := guestTLS(t, ent, "dns.google", netip.MustParseAddrPort("8.8.4.4:443")); spliced {
+		t.Fatal("a refused name was admitted through a host-side lookup under default-deny")
+	}
+	if dials, lookups := up.recorded(); len(dials)+len(lookups) != 0 {
+		t.Fatalf("default-deny resolved or dialed a refused name: dials=%v lookups=%v", dials, lookups)
+	}
+}
+
 // TestNamedTLSIsDialedAtAnAllowedAddressItsNameResolvesTo is item 3. Without
 // decideConn, a guest whose resolver ranked 8.8.4.4 first was refused for a
 // name whose other address is allowed.
 func TestNamedTLSIsDialedAtAnAllowedAddressItsNameResolvesTo(t *testing.T) {
-	ent := secEntry(t, "sbx_allowlist_rescue", "10.42.9.203", allowlistPolicy(t))
+	ent := secEntry(t, "sbx_allowlist_rescue", "10.42.9.203", rescuePolicy(t))
 	origin := newTLSSpliceOrigin(t, ent.ca, "dns.google")
 	for _, answer := range [][]netip.Addr{
 		{netip.MustParseAddr("8.8.4.4"), netip.MustParseAddr("8.8.8.8")},
@@ -331,7 +363,7 @@ func (r *plainRig) get(t *testing.T, host string) *http.Response {
 // Each request on a parsed connection is decided on its own; the rescued
 // address must not carry over to the next request.
 func TestPlainHTTPIsDialedAtAnAllowedAddressItsHostResolvesTo(t *testing.T) {
-	ent := secEntry(t, "sbx_allowlist_http_rescue", "10.42.9.206", allowlistPolicy(t))
+	ent := secEntry(t, "sbx_allowlist_http_rescue", "10.42.9.206", rescuePolicy(t))
 	origin := echoOrigin(t, nil, "ok")
 	up := installStubUpstream(t, origin.addr, map[string][]netip.Addr{
 		"dns.google": {netip.MustParseAddr("8.8.4.4"), netip.MustParseAddr("8.8.8.8")},

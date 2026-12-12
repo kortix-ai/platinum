@@ -9,12 +9,12 @@ class FakeStore {
   async list(o: { prefix: string; delimiter?: string; continuationToken?: string; maxKeys: number }) {
     const keys = [...this.objects.keys()].filter((k) => k.startsWith(o.prefix)).sort();
     const max = Math.min(o.maxKeys, this.perPage);
-    const contents: Array<{ key: string }> = [], commonPrefixes: Array<{ prefix: string }> = [];
+    const contents: Array<{ key: string; size: number }> = [], commonPrefixes: Array<{ prefix: string }> = [];
     let i = o.continuationToken ? Number(o.continuationToken) : 0;
     while (i < keys.length && contents.length + commonPrefixes.length < max) {
       const rest = keys[i]!.slice(o.prefix.length);
       const j = o.delimiter ? rest.indexOf(o.delimiter) : -1;
-      if (j < 0) { contents.push({ key: keys[i++]! }); continue; }
+      if (j < 0) { const key = keys[i++]!; contents.push({ key, size: this.objects.get(key)!.byteLength }); continue; }
       const p = o.prefix + rest.slice(0, j + 1);
       commonPrefixes.push({ prefix: p });
       while (i < keys.length && keys[i]!.startsWith(p)) i++;
@@ -76,4 +76,56 @@ test('a staged part is counted as it streams: past its cap the write fails and n
   const ok = await mp.putPart('org_a', 'vol_a', id, 2, body(5000), 5000);
   expect(ok.size).toBe(5000);
   expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
+});
+
+test('a completion reads the bytes of the part revision whose ETag it selected', async () => {
+  const id = idAt(Date.now(), 9);
+  const bytes = (s: string) => new Response(s).body!;
+  const text = async (s: ReadableStream<Uint8Array>) => new TextDecoder().decode(new Uint8Array(await new Response(s).arrayBuffer()));
+  const a = await mp.putPart('org_a', 'vol_a', id, 1, bytes('AAAA'), 100);
+  // A replacement whose sidecar write fails: the part is still A, and A's bytes are A's.
+  const write = store.write.bind(store);
+  store.write = async (k: string, d: string | Response) => {
+    if (k.endsWith('.json')) throw new Error('store unavailable');
+    return write(k, d);
+  };
+  await expect(mp.putPart('org_a', 'vol_a', id, 1, bytes('BBBB'), 100)).rejects.toThrow();
+  store.write = write;
+  const [p] = await mp.partInfos('org_a', 'vol_a', id);
+  expect(p!.etag).toBe(a.etag);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, p!))).toBe('AAAA');
+  // A replacement that lands while a completion holds A's sidecar: never C's bytes under A's ETag.
+  await mp.putPart('org_a', 'vol_a', id, 1, bytes('CCCC'), 100);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, p!))).not.toBe('CCCC');
+  const [q] = await mp.partInfos('org_a', 'vol_a', id);
+  expect(await text(mp.partStream('org_a', 'vol_a', id, q!))).toBe('CCCC');
+  // No revision is left behind but the current one.
+  expect([...store.objects.keys()].filter((k) => k.includes('/parts/')).length).toBe(2);
+});
+
+test('parts that arrive together share one listing of the volume\'s staging folder', async () => {
+  const id = idAt(Date.now(), 11);
+  for (let n = 1; n <= 3; n++) await store.write(`s3-multipart/org_c/vol_c/${id}/parts/${String(n).padStart(5, '0')}.ab.bin`, 'x'.repeat(100));
+  const before = mp.__stagedListingsForTests();
+  const all = await Promise.all(Array.from({ length: 16 }, () => mp.stagedBytes('org_c', 'vol_c')));
+  expect(mp.__stagedListingsForTests() - before).toBe(1);
+  for (const s of all) expect(s.total).toBe(300);
+  expect(mp.uploadStaged(all[0]!, id, 2)).toBe(200);
+});
+
+test('a dropped upload\'s parts are not counted after the drop, even when a part\'s check listed them during it', async () => {
+  const id = idAt(Date.now(), 12);
+  for (let n = 1; n <= 3; n++) await mp.putPart('org_d', 'vol_d', id, n, new Response('y'.repeat(100)).body!, 1000);
+  expect((await mp.stagedBytes('org_d', 'vol_d')).total).toBe(300);
+  const del = store.delete.bind(store);
+  let checked = false;
+  store.delete = async (k: string) => {
+    // Another request's part check, between the drop's listing and its deletes.
+    if (!checked && k.includes('/parts/')) { checked = true; expect((await mp.stagedBytes('org_d', 'vol_d')).total).toBeGreaterThan(0); }
+    return del(k);
+  };
+  await mp.dropUpload('org_d', 'vol_d', id);
+  store.delete = del;
+  expect(checked).toBe(true);
+  expect((await mp.stagedBytes('org_d', 'vol_d')).total).toBe(0);
 });

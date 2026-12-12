@@ -3,7 +3,12 @@ import { and, eq, inArray, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { egressCidr } from './egressCidr';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { isPlaceholder } from '../orgSecrets/placeholder';
-import { RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured } from '../residentialProxy';
+import {
+  configuredResidentialProviders, RESIDENTIAL_DEFAULT_BYPASS, ResidentialProxyUnavailable, residentialProxyConfigured, ResidentialTargetingUnsupported,
+} from '../residentialProxy';
+import { normalizeTarget, ResidentialTargetInvalid, targetFields, targetingRefusal, targetOf } from '../residentialTargeting';
+import { isoCountryProblem } from '../isoCountry';
+import { publicApiUrl } from '../publicUrl';
 
 // Per-sandbox network policy — the E2B-shaped surface (allow_out / deny_out /
 // rules / allow_internet_access) normalized into ONE canonical wire shape the
@@ -203,7 +208,19 @@ const ResidentialZ = z.union([
   z.boolean(),
   z.object({
     country: z.string().max(8).optional(),
+    // Targeting beyond the country (residentialTargeting.ts): ISO 3166-2, a city name, an ASN,
+    // the mobile pool. Refused when no configured provider serves the combination.
+    state: z.string().max(16).optional(),
+    city: z.string().max(200).optional(),
+    asn: z.union([z.number(), z.string().max(16)]).optional(),
+    network: z.enum(['residential', 'mobile']).optional(),
+    // Refuse an exit the control plane's lookup places outside the state or city (residentialExit.ts).
+    strict_target: z.boolean().optional(),
     bypass: z.array(z.string().max(300)).max(32).optional(),
+    // Read-only: GET shows it for a managed-proxy browser's sandbox, whose policy keeps it
+    // whatever a POST says (browserNetworkUpdate). Accepted so the read-back can be sent back;
+    // it asks for nothing.
+    web_only: z.boolean().optional(),
   }).strict(),
 ]);
 
@@ -252,14 +269,18 @@ export interface NetworkPolicy {
   proxy: boolean;
   /** Residential proxy (residentialProxy.ts). Absent = off. `bypass` is the
    *  complete list of hosts dialed directly: defaults plus the caller's. Holds
-   *  no credential: the host fetches the proxy URL separately. */
-  residential?: { country: string | null; bypass: string[] };
+   *  no credential: the host fetches the proxy URL separately. `webOnly`: a
+   *  browser's sandbox (browserResidential), never a caller's. */
+  residential?: { country: string | null; bypass: string[]; webOnly?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true };
 }
 
 /** Resolvers baked into every Platinum guest image's /etc/resolv.conf
  *  (infra/scripts/template-from-docker.sh). Auto-allowed on :53 when domain
  *  filtering is on, otherwise a default-deny policy would break DNS and the
- *  domain allow-list could never resolve anything. */
+ *  domain allow-list could never resolve anything. A host at netPolicyV >= 4
+ *  ignores this under default-deny: it redirects every :53 query to its own
+ *  resolver, which answers allow-listed names only (host-agent egressdns.go).
+ *  It is still sent for older hosts. */
 export const GUEST_RESOLVERS = ['1.1.1.1/32', '8.8.8.8/32'];
 
 export const ALL_TRAFFIC = '0.0.0.0/0';
@@ -418,9 +439,84 @@ function normalizeResidential(raw: z.infer<typeof ResidentialZ> | undefined): Ne
   if (country !== null && !/^[a-z]{2}$/.test(country)) {
     throw new Error(`residential_proxy.country must be an ISO 3166-1 alpha-2 code such as "us" (got ${JSON.stringify(opts.country)})`);
   }
+  // Two letters is not a country: `uk` would reach the provider, which targets by ISO code.
+  const notIso = country === null ? null : isoCountryProblem(opts.country!.trim());
+  if (notIso) throw new Error(`residential_proxy.country: ${notIso}`);
+  // A state, city, ASN or the mobile pool: normalized, then refused unless a configured
+  // provider serves the combination (a state may also give the country).
+  let target;
+  try { target = normalizeTarget({ country, state: opts.state, city: opts.city, asn: opts.asn, network: opts.network, strict_target: opts.strict_target }); }
+  catch (e) { if (e instanceof ResidentialTargetInvalid) throw new Error(`residential_proxy.${e.message}`); throw e; }
+  const refused = targetingRefusal(configuredResidentialProviders(), target);
+  if (refused) throw new ResidentialTargetingUnsupported(`residential_proxy: ${refused}`);
   const bypass = uniq([...RESIDENTIAL_DEFAULT_BYPASS, ...(opts.bypass ?? []).map(normalizeDomain)]);
   if (bypass.length > MAX_LIST) throw new Error(`residential_proxy.bypass: too many hosts (${MAX_LIST - RESIDENTIAL_DEFAULT_BYPASS.length} max)`);
-  return { country, bypass };
+  return { country: target.country, bypass, ...targetFields(target) };
+}
+
+/**
+ * The residential proxy of a managed-proxy browser's sandbox: the browsers service's create
+ * (sandboxes.ts serviceMetadataOf; browsers/proxy.ts sandboxNetwork), never a caller's, so a
+ * plain sandbox's residential proxy keeps its documented shape. Measured on Dev 2026-12-03, a
+ * managed browser with the plain shape loaded http://portquiz.net:8080 from the datacenter
+ * address while :443 left residential, held Google's GCM connection on :5228 from it in 4 of 4
+ * browsers, resolved over 1.1.1.1/8.8.8.8 from it, and dialed github.com directly. So:
+ *
+ * - `webOnly` (host egresspolicy.Wire.WebOnly, netPolicyV 5): the guest sends nothing past the
+ *   egress proxy (TCP :80/:443, through the exit) but DNS to the image's own resolvers. An
+ *   older host ignores the field and enforces the rest; placement does not wait for it.
+ * - those resolvers in `allowDns`, which webOnly leaves open. Chromium resolves over HTTPS
+ *   through the exit (image.ts DOH_POLICY); the guest's plain DNS stays because the exit check
+ *   (browsers/proxy.ts), the request signer and Chromium's one lookup of its DoH server use it.
+ * - no bypass but the platform's own API (platformApiHost): every name a page loads goes
+ *   through the exit, also the package hosts and *.platinum.dev (any tenant serves pages from a
+ *   preview URL there) a plain sandbox dials directly. The API host serves no tenant content, so
+ *   a page learns nothing from reaching it, and the request signer (browsers/webBotAuthGuest.ts)
+ *   holds a site's first request while it asks the API: through the exit that wait grew.
+ *
+ * A caller's address allow is refused: the host refuses webOnly beside one (an allowed address
+ * on every port is what webOnly closes), so it would fail the apply instead.
+ *
+ * `direct`: hosts an auto browser (browsers/auto.ts) keeps on the datacenter address while on the
+ * exit, because they block residential exits (Google search) or already loaded directly. Only the
+ * control plane's own decision puts a host here; POST /:id/network never does (browserNetworkUpdate
+ * passes none), so a caller still cannot open a bypass on a managed browser.
+ */
+export function browserResidential(p: NetworkPolicy, apiHost: string | null = platformApiHost(), direct: readonly string[] = []): NetworkPolicy {
+  if (!p.residential) return p;
+  if (p.allow.length) {
+    throw new Error('a managed-proxy browser\'s sandbox takes no address in allow_out: its traffic leaves through the residential exit, on ports 80 and 443 only');
+  }
+  return {
+    ...p,
+    allowDns: uniq([...p.allowDns, ...GUEST_RESOLVERS]),
+    // Its targeting (a state, city, ASN, the mobile pool) rides along: the sandbox's exit is the one asked for.
+    residential: { country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: uniq([...(apiHost ? [apiHost] : []), ...direct.map(normalizeDomain)]), webOnly: true },
+  };
+}
+
+/** The platform API's host (publicUrl.ts publicApiUrl, where the browser's request signer
+ *  asks), the one host a managed-proxy browser's sandbox dials directly; null when that URL
+ *  names no domain (an address, or no URL at all). */
+export function platformApiHost(): string | null {
+  try { return normalizeDomain(new URL(publicApiUrl()).hostname); } catch { return null; }
+}
+
+/**
+ * POST /:id/network on a browser's sandbox (its metadata.browser_id, which only the browsers
+ * service sets). A residential proxy in the request gets the browser's shape whatever the
+ * request says of it (browserResidential), so re-sending GET's `owned` block keeps webOnly and
+ * the bypass. A request without one, on a sandbox that has the managed proxy, is refused: it
+ * would move the browser's traffic to the datacenter address. `direct`: the hosts an auto browser
+ * on the exit keeps on the datacenter address (browsers/auto.ts autoDirectFor), kept in the bypass.
+ */
+export function browserNetworkUpdate(next: NetworkPolicy, stored: NetworkPolicy | null, direct: readonly string[] = []): { policy: NetworkPolicy } | { refused: string } {
+  if (next.residential) return { policy: browserResidential(next, platformApiHost(), direct) };
+  if (stored?.residential?.webOnly) {
+    return { refused: 'this sandbox is a browser\'s with the managed residential proxy, which its network policy keeps: '
+      + 'send residential_proxy with the rest of the policy, or create a browser without a managed proxy' };
+  }
+  return { policy: next };
 }
 
 /** The legacy {mode, cidrs} surface, expressed in the canonical model. */
@@ -452,9 +548,13 @@ export function legacyView(p: NetworkPolicy): { mode: 'allow' | 'deny'; cidrs: s
 
 /** Host-agent wire payload for `sandbox.egress_policy`. A host that predates
  *  `upstream` rejects proxy=true with no domains or rules, so it fails the
- *  apply closed instead of running the sandbox from its datacenter address. */
+ *  apply closed instead of running the sandbox from its datacenter address.
+ *  `webOnly` only when set, so every other payload is byte-identical to before. */
 export function toHostPayload(sandboxId: string, p: NetworkPolicy) {
-  return { sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [] };
+  return {
+    sandboxId, ...legacyView(p), ...p, upstream: !!p.residential, bypass: p.residential?.bypass ?? [],
+    ...(p.residential?.webOnly ? { webOnly: true as const } : {}),
+  };
 }
 
 /**
@@ -539,11 +639,16 @@ function ownedView(t: NetworkPolicy) {
 }
 
 /** The tenant's own bypass entries (defaults are re-added on every write, so
- *  echoing them would round-trip them into the caller's list). */
-function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[] } } {
+ *  echoing them would round-trip them into the caller's list). `web_only` only
+ *  for a managed-proxy browser's sandbox (browserResidential); the input takes
+ *  it back and asks nothing by it, so the round trip holds. */
+function residentialView(p: NetworkPolicy): { residential_proxy?: { country: string | null; bypass: string[]; web_only?: true; state?: string; city?: string; asn?: number; network?: 'mobile'; strict_target?: true } } {
   if (!p.residential) return {};
   const defaults = new Set(RESIDENTIAL_DEFAULT_BYPASS);
-  return { residential_proxy: { country: p.residential.country, bypass: p.residential.bypass.filter((d) => !defaults.has(d)) } };
+  return { residential_proxy: {
+    country: p.residential.country, ...targetFields(targetOf(p.residential)), bypass: p.residential.bypass.filter((d) => !defaults.has(d)),
+    ...(p.residential.webOnly ? { web_only: true as const } : {}),
+  } };
 }
 
 /**
@@ -599,7 +704,7 @@ function managedView(t: NetworkPolicy, eff: NetworkPolicy) {
  *  see ownedView for why that split is load-bearing rather than cosmetic.
  *  `managed` is READ-ONLY: no endpoint accepts it, and the input schema refuses
  *  the values it contains. */
-export function toPublicView(p: NetworkPolicy, appliedAt?: string, owned?: NetworkPolicy | null) {
+export function toPublicView(p: NetworkPolicy, appliedAt?: string | null, owned?: NetworkPolicy | null) {
   // Omitted ⇒ the caller has no separate tenant policy to show, which means the
   // policy IS the tenant's (the no-binding case, and the over-cap read-back that
   // reports the stored policy alone). Defaulting to `p` keeps `owned` present and
@@ -1327,4 +1432,71 @@ export function inheritedNetworkMetadata(
   // later attach/detach cycle.
   const { source: _source, ...network } = p as NetworkPolicy & { source?: string };
   return { network };
+}
+
+// ── Blocked connections (GET /v1/sandboxes/:id/network/blocked) ─────────────
+//
+// The host keeps, per sandbox and in memory, the egress its policy denied:
+// proxy refusals by SNI / Host name, firewall drops by destination address,
+// port and protocol (at most 10/s per deny rule, burst 20), and DNS refusals
+// by name. The buffer is cleared when the sandbox's TAP is (re)created and
+// lives in host-agent memory. Aggregated per
+// (destination, port, protocol) with a count and first/last seen, at most
+// BLOCKED_CAPACITY entries (the least recently seen is evicted). The host never
+// sends a URL path, a header, a body or a query string; this projection still
+// cuts every destination at the first character a hostname or address cannot
+// hold, so nothing that slipped through could reach a caller.
+
+/** Entries the host keeps per sandbox (egressblocked.go blockedCapacity). */
+export const BLOCKED_CAPACITY = 200;
+const BLOCKED_PROTOCOLS = new Set(['tcp', 'udp', 'icmp', 'icmpv6', 'dns', 'other']);
+const BLOCKED_VIA = new Set(['proxy', 'firewall', 'dns']);
+
+export interface BlockedConnection {
+  destination: string;
+  port: number;
+  protocol: 'tcp' | 'udp' | 'icmp' | 'icmpv6' | 'dns' | 'other';
+  via: 'proxy' | 'firewall' | 'dns';
+  count: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+const iso = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+
+/** A hostname or an IPv4/IPv6 literal, lowercased, cut at the first character
+ *  neither can contain, at most 253 characters. Empty when nothing is left. */
+export function blockedDestination(v: unknown): string {
+  if (typeof v !== 'string') return '';
+  const m = /^[a-z0-9._:*-]*/.exec(v.trim().toLowerCase());
+  return (m?.[0] ?? '').slice(0, 253);
+}
+
+/** The host's `sandbox.egress_blocked` result, validated and clamped: unknown
+ *  enum values and unparseable rows are dropped, newest first, capped. */
+export function blockedView(raw: unknown): { capacity: number; evicted: number; firewall_recording: boolean; entries: BlockedConnection[] } {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const out: BlockedConnection[] = [];
+  for (const e of Array.isArray(r.entries) ? r.entries : []) {
+    if (!e || typeof e !== 'object') continue;
+    const x = e as Record<string, unknown>;
+    const destination = blockedDestination(x.destination);
+    const protocol = String(x.protocol);
+    const via = String(x.via);
+    const first = iso(x.first_seen), last = iso(x.last_seen);
+    if (!destination || !BLOCKED_PROTOCOLS.has(protocol) || !BLOCKED_VIA.has(via) || !first || !last) continue;
+    const port = Number.isInteger(x.port) && (x.port as number) >= 0 && (x.port as number) <= 65535 ? x.port as number : 0;
+    const count = Number.isInteger(x.count) && (x.count as number) >= 1 ? x.count as number : 1;
+    out.push({ destination, port, protocol: protocol as BlockedConnection['protocol'], via: via as BlockedConnection['via'], count, first_seen: first, last_seen: last });
+  }
+  out.sort((a, b) => (a.last_seen < b.last_seen ? 1 : a.last_seen > b.last_seen ? -1 : 0));
+  const evicted = Number.isInteger(r.evicted) && (r.evicted as number) >= 0 ? r.evicted as number : 0;
+  // false: the host could not open its firewall log (NFLOG), so drops by
+  // address are still enforced but not recorded. Proxy and DNS refusals are.
+  const firewall_recording = r.firewall !== false;
+  return { capacity: BLOCKED_CAPACITY, evicted, firewall_recording, entries: out.slice(0, BLOCKED_CAPACITY) };
 }

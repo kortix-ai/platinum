@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  metadStatsUrls, nextBaseline, parseMetadStats, sharedfsHealthCheck, sharedfsHostAlerts, sharedfsMetadAlerts,
+  MAINTENANCE_MAX_MS, maintenanceUntil, metadStatsUrls, nextBaseline, parseMetadStats, sharedfsHealthCheck, sharedfsHostAlerts, sharedfsMetadAlerts,
   SHAREDFS_WINDOW_MS, type MetadSample,
 } from './sharedfsHealth';
 
@@ -48,6 +48,17 @@ describe('sharedfs metad alerts', () => {
     expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 10_010, renewErrors: 1 }), base))).toEqual(['sharedfs_error_rate:m/warning']);
     expect(sharedfsMetadAlerts('m', sample({ at: 300_000, opsTotal: 50, eio: 50 }), base)).toEqual([]);
   });
+  test('a slow metadata store pages while transactions run, never on an idle metad', () => {
+    const base = sample({ at: 0, kvUpdates: 1000 });
+    const kv = { commitMs: 100, grvMs: 50 };
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, commitEwmaUs: 150_000 }), base, kv))).toEqual(['sharedfs_kv_slow:m/warning']);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, grvP50Us: 300_000 }), base, kv))).toEqual(['sharedfs_kv_slow:m/critical']);
+    expect(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 2000, commitEwmaUs: 5_000, grvP50Us: 1_000 }), base, kv)).toEqual([]);
+    // idle (no transaction since the baseline), no baseline, or a baseline from a metad without the field
+    expect(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 1000, commitEwmaUs: 900_000 }), base, kv)).toEqual([]);
+    expect(sharedfsMetadAlerts('m', sample({ kvUpdates: 2000, commitEwmaUs: 900_000 }), undefined, kv)).toEqual([]);
+    expect(keys(sharedfsMetadAlerts('m', sample({ at: 300_000, kvUpdates: 5, commitEwmaUs: 150_000 }), sample({ at: 0 }), kv))).toEqual(['sharedfs_kv_slow:m/warning']);
+  });
   test('the baseline rolls once it is a window old, or after a restart', () => {
     const base = sample({ at: 0, opsTotal: 100 });
     expect(nextBaseline(sample({ at: 60_000, opsTotal: 200 }), base)).toBe(base);
@@ -57,7 +68,10 @@ describe('sharedfs metad alerts', () => {
   test('parses a real /stats shape', () => {
     const s = parseMetadStats({ ops_total: 9, eio: 1, live: { renew_errors: 2 },
       chunks: { s3_pending: 4, s3_stuck: 0, disk_free: 10, disk_total: 100, disk_low: 1 } }, 7)!;
-    expect(s).toEqual({ at: 7, s3Pending: 4, s3Stuck: 0, opsTotal: 9, eio: 1, renewErrors: 2, diskFree: 10, diskTotal: 100, diskLow: true });
+    expect(s).toEqual({ at: 7, s3Pending: 4, s3Stuck: 0, opsTotal: 9, eio: 1, renewErrors: 2, diskFree: 10, diskTotal: 100, diskLow: true,
+      kvUpdates: 0, commitEwmaUs: 0, grvP50Us: 0 });
+    const k = parseMetadStats({ chunks: {}, live: { commit_ewma_us: 4000 }, txn: { updates: 12, grv: { p50_us: 900, p99_us: 5000, n: 12 } } }, 1)!;
+    expect([k.kvUpdates, k.commitEwmaUs, k.grvP50Us]).toEqual([12, 4000, 900]);
     expect(parseMetadStats({ ops: {} }, 0)).toBeNull();
   });
   test('only http(s) URLs are read from the env', () => {
@@ -67,10 +81,11 @@ describe('sharedfs metad alerts', () => {
 
 describe('sharedfsHealthCheck', () => {
   // A fake postgres.js tag: answers by the statement's first words.
-  const fakeSql = (hosts: any[], state: any, saved: any[]) => {
+  const fakeSql = (hosts: any[], state: any, saved: any[], maint: any = null) => {
     const tag: any = (strings: TemplateStringsArray, ...vals: any[]) => {
       const q = strings.join('?');
       if (q.includes('FROM hosts')) return Promise.resolve(hosts);
+      if (q.includes('FROM region_state') && vals[0] === 'alert.sharedfs_maintenance') return Promise.resolve(maint ? [{ value: maint, updated_at: new Date(0) }] : []);
       if (q.includes('SELECT value FROM region_state')) return Promise.resolve(state ? [{ value: state }] : []);
       if (q.includes('INSERT INTO region_state')) { saved.push(vals[1]); return Promise.resolve([]); }
       return Promise.resolve([]);
@@ -90,5 +105,22 @@ describe('sharedfsHealthCheck', () => {
     const a = await sharedfsHealthCheck(fakeSql([{ id: 'h1', health: { restarts: 0, unmounted: 2, lost: 0, metadUp: true, at: 60 } }], null, []),
       { urls: [], now: () => 60_000 });
     expect(keys(a)).toEqual(['sharedfs_mount_down:h1/critical']);
+  });
+  test('a planned metad restart holds the metad-is-away alerts until its window ends, and nothing else', async () => {
+    const hosts = [{ id: 'h1', health: { restarts: 0, unmounted: 1, lost: 2, metadUp: false, at: 60 } }];
+    const until = new Date(60_000 + 10 * 60_000).toISOString();
+    const run = (now: number) => sharedfsHealthCheck(fakeSql(hosts.map((h) => ({ ...h, health: { ...h.health, at: now / 1000 } })), null, [], { until, reason: 'metad cutover' }),
+      { urls: ['http://m:7601/stats'], now: () => now, fetchStats: async () => { throw new Error('connect ECONNREFUSED'); } });
+    expect(keys(await run(60_000))).toEqual(['sharedfs_lost_ops:h1/critical']);
+    expect(keys(await run(60_000 + 11 * 60_000))).toEqual(['sharedfs_lost_ops:h1/critical', 'sharedfs_metad_down:m:7601/critical', 'sharedfs_metad_unreachable/critical', 'sharedfs_mount_down:h1/critical']);
+  });
+  test('a window is bounded, and a bad or past one is none', () => {
+    // Far in the future: ends MAINTENANCE_MAX_MS after the row was written, however often it is read.
+    expect(maintenanceUntil({ until: '2099-01-01T00:00:00Z' }, 1000, 2000)).toBe(1000 + MAINTENANCE_MAX_MS);
+    expect(maintenanceUntil({ until: '2099-01-01T00:00:00Z' }, 1000, 1000 + MAINTENANCE_MAX_MS)).toBeNull();
+    expect(maintenanceUntil({ until: 'soon' }, 0, 0)).toBeNull();
+    expect(maintenanceUntil({ until: new Date(5).toISOString() }, 0, 10)).toBeNull();
+    expect(maintenanceUntil(null, 0, 0)).toBeNull();
+    expect(maintenanceUntil({ until: '2099-01-01T00:00:00Z' }, NaN, 0)).toBeNull();
   });
 });

@@ -106,6 +106,8 @@ func (n *node) CopyFileRange(ctx context.Context, fhIn fs.FileHandle, offIn uint
 	}
 	if h, ok := fhOut.(*handle); ok && !h.write {
 		return 0, syscall.EBADF
+	} else if ok && h.writeLost() {
+		return 0, syscall.EIO // a lock taken through it was lost (locks.go)
 	}
 	if hi, ok1 := fhIn.(*handle); ok1 {
 		if ho, ok2 := fhOut.(*handle); ok2 {

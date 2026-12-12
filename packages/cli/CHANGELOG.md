@@ -1,5 +1,82 @@
 # @platinum-dev/cli changelog
 
+## Unreleased
+
+### Added
+- `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
+  `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
+  (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
+  `pt runner caches ls|rm <tag>`. `pt runner ssh` also takes a runner's own id.
+- `pt auth oidc exchange --token <jwt|@file|$ENV|-> [--org-id org]` (or `--github`) stores a short-lived key minted
+  from a CI job's OIDC token; `pt auth oidc trusts create|ls|rm` manage which tokens an organization accepts.
+- `pt sandbox create --ttl 1h`: a hard lifetime, after which the sandbox is deleted. `pt sandbox ttl <id> 2h` sets a new
+  one, counted from now.
+- `pt vol mount NAME DIR` mounts a volume as a folder on this machine (Linux: FUSE; macOS: the built-in NFS
+  client, no kernel extension), and `pt vol unmount DIR` unmounts it once pending writes are saved. A shared volume
+  mounts read-write and shows other machines' changes within seconds; a block volume, `--at REF` or a read-only key
+  mounts read-only. The `ptfs` binary is found on PATH or downloaded from its GitHub release and checked against
+  the release's SHA256SUMS.
+
+### Fixed
+- A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
+  became part of the command.
+
+## 0.10.0
+
+The CLI for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.9.0 lacked everything below.
+
+### Added
+- `pt browser create --captcha auto|manual|off [--captcha-max-solves n] [--captcha-max-spend usd]` and
+  `pt browser captcha solve <id>`; `--solve-captchas` clicks Cloudflare Turnstile checkboxes.
+- `pt browser live-url <id> --mode drive` also opens, closes and moves tabs; `--allowed-origins o1,o2`
+  (`--allow-subdomains`) keeps the pages on those origins while the link is connected.
+- Full profiles: `pt browser profile create --full`, and `pt browser save-profile <id> <profile> --full` saves the whole
+  profile directory as a new version (`--service-worker-cache` keeps service workers' Cache API storage).
+- `pt browser create --browser-profile <id> --persist` makes the browser save itself into the profile at every stop,
+  holding the profile until it is deleted. `pt browser load-profile <id> <profile-id>` loads a profile into a running browser, replacing
+  what it stores.
+- `pt browser create --start-url <url>` opens the URL in the browser's start tab before it prints the CDP URL.
+- `pt browser save-profile <id> <profile> --require-origins o1,o2 [--min-cookies n]`: a guarded save, refused (and the
+  profile kept) when the browser holds too few cookies for those origins.
+
+## 0.9.0
+
+The CLI as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.8.2 lacked everything below.
+
+### Added
+- Browser console events are off by default, so pages cannot tell a CDP client is attached. `pt browser create
+  --console-events` turns them on.
+- `pt browser profile create|list|get|rm|upload|download`, `pt browser save-profile <id> <profile>` and
+  `pt browser create --browser-profile bpf_…`: saved cookies and localStorage that a new browser starts with.
+- `pt browser live-url <id>` (`--mode view|control`, `--ttl`, `--cdp`) prints a link to the browser's screen;
+  `pt browser revoke-live-url` cuts one off. `pt browser handoff start|status|complete` hands the browser to a person
+  (2FA, a CAPTCHA) and holds the agent's input until it ends.
+- `pt browser create --headful`, `--cdp-access restricted` (CDP clients drive pages but cannot read cookies),
+  `--max-duration <minutes>` and `--on-expire pause|delete`.
+- `pt browser get` shows the browser's usage and estimated cost so far; `pt browser list` says when it is not showing
+  every browser.
+- `pt mcp start` serves the browser tools: an agent creates a Platinum browser and drives it (navigate, read, click,
+  type, screenshot, tabs) without CDP code, and `browser_captcha_detect` names a CAPTCHA on a tab. The opt-in `solve`
+  permission group adds `browser_captcha_solve` (Turnstile and the Cloudflare challenge page).
+- `pt vol create --type sharedfs|block`, and `--bucket` to start a volume from a bucket. `pt vol source
+  connect|sync|runs|disconnect` manage a volume's connected bucket.
+- `pt secret create --mode placeholder`: the sandbox env holds a `pt_secret_…` placeholder that the egress proxy swaps
+  for the value. `pt sandbox create --secret name=ENV_VAR` attaches one under that variable.
+- `pt sandbox network <id> --blocked` prints the connections the sandbox's policy blocked.
+- `pt runner ssh <job>` opens a shell in the VM running a GitHub Actions job.
+- `pt browser signing-key create|list|get|rotate|rm` manage your organization's own Web Bot Auth keys: generated, or
+  uploaded with `--private-key-file` (a PEM or JWK file, or `-` for stdin), never printed. `pt browser create --web-bot-auth`
+  signs every request under the platform key, `--web-bot-auth-key <id>` under one of your keys.
+- `pt browser create --metadata key=value` and `pt browser profile create <name> --metadata key=value` tag a browser or a
+  saved profile; `pt browser list --metadata key=value` and `pt browser profile list --metadata key=value` show only the
+  rows that carry every pair. Repeat the flag for more pairs.
+- `pt browser profile create <name> --sealed` and `pt browser profile seal <id>` make a sealed profile: browsers still load
+  it and save to it, and `download` is refused for every key. `pt browser profile list` shows a `sealed` column.
+- Full browser profiles: `pt browser profile create <name> --full` and `pt browser save-profile <id> <profile-id> --full`
+  keep a browser's whole Chromium profile directory (IndexedDB, service workers, saved passwords) as versions;
+  `pt browser profile upload|download <id> <file> --archive` move a tar.zst of it; `pt browser profile versions <id>` and
+  `pt browser profile rollback <id> <version>` list and restore versions.
+
 ## 0.8.2
 
 ### Fixed

@@ -3,7 +3,7 @@
 // Prod 2026-11-20 00:58:40: the outgoing colour of a blue-green swap, already drained and off its lease,
 // probed its own teardown, paged "status.api ... major_outage: unavailable", then failed to store it.
 import { beforeEach, expect, test } from 'bun:test';
-import { sampleOnce, stopStatusSampler, __resetStatusSamplerForTests, type Level } from './status';
+import { sampleOnce, sampleWithDeadline, stopStatusSampler, __resetStatusSamplerForTests, type Level } from './status';
 
 const comp = (key: string, status: Level, detail = status === 'operational' ? 'operational' : 'unavailable') =>
   ({ key, name: key, status, detail });
@@ -54,4 +54,16 @@ test('a sample whose probe ran into the shutdown is dropped, not stored or sent'
   const { events, d } = deps(outage, { stopWhileComputing: true });
   expect(await sampleOnce(d)).toBe('stopping');
   expect(events).toEqual(['compute']);
+});
+
+// Prod us-east 2026-11-29: a statement on a dead socket held the sampler for 16 min.
+test('a sample that never answers is abandoned at the deadline; one that answers is returned', async () => {
+  expect(await sampleWithDeadline(new Promise<'stored'>(() => {}), 20)).toBe('timeout');
+  expect(await sampleWithDeadline(Promise.resolve('stored' as const), 20)).toBe('stored');
+  await expect(sampleWithDeadline(Promise.reject(new Error('ETIMEDOUT')), 20)).rejects.toThrow('ETIMEDOUT');
+  // A failure after the deadline is logged, never an unhandled rejection.
+  let fail!: (e: Error) => void;
+  expect(await sampleWithDeadline(new Promise<'stored'>((_, rej) => { fail = rej; }), 10)).toBe('timeout');
+  fail(new Error('late'));
+  await Bun.sleep(5);
 });

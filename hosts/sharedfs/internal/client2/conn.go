@@ -37,12 +37,27 @@ type conn struct {
 	needConn chan struct{}
 	ai       atomic.Int64 // index into the metad list
 	cur      string       // metad of the live connection
+	curIdx   int          // its index in the metad list (wmu)
 	stamp    atomic.Value // string: last applied versionstamp (resume point)
 	hello    wire2.HelloOK
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
+	pingOut  atomic.Int64 // unix ns the last ping was written to the socket (health.go)
 	// batchMark: the server marks lease-batch events (HelloOK.BatchMark)
 	batchMark atomic.Bool
+	// chunkWait: lease batches may name chunks still being PUT
+	// (HelloOK.ChunkWait, wire2 ReqL.Needs)
+	chunkWait atomic.Bool
+	// lockDeleg: metad recalls a lease before another client's lock under
+	// it (HelloOK.LockDeleg): locks may be served under leases (dlocks.go)
+	lockDeleg atomic.Bool
 	credSent  string // the credential the live connection was given (wmu)
+	// storeID: the store the first connection was served (HelloOK.Store),
+	// sent on every later hello (dial only). refused: the last hello was
+	// refused as another store's (refusedStore).
+	storeID    string
+	refused    atomic.Bool
+	refusedAt  time.Time // last loud log of a refusal, and its reason (dial only)
+	refusedWhy string
 }
 
 type call struct {
@@ -57,6 +72,10 @@ type call struct {
 var (
 	errTimeout = errors.New("metad request timeout")
 	errClosed  = errors.New("client closed")
+	// errStoreRefused: metad serves another store than the one this client
+	// read, or one behind it (wire2.CodeStoreMismatch); calls fail with EIO
+	// until a metad serves the right one again
+	errStoreRefused = errors.New("metad serves another store, or one behind what this client read")
 )
 
 func newConn(c *Client) *conn {
@@ -76,25 +95,26 @@ func (k *conn) connected() bool {
 func (k *conn) dial() error {
 	cfg := &k.c.cfg
 	addrs := wire.Addrs(cfg.Metad) // comma list = failover set
-	addr := addrs[int(k.ai.Load()%int64(len(addrs)))]
-	nc, err := wire.DialTuned(addr, 5*time.Second)
+	idx := int(k.ai.Load() % int64(len(addrs)))
+	addr := addrs[idx]
+	nc, err := wire.Dial(addr, 5*time.Second, cfg.TLS)
 	if err != nil {
 		k.ai.Add(1)
 		return err
 	}
-	bw := bufio.NewWriterSize(nc, 1<<20)
-	br := bufio.NewReaderSize(nc, 1<<20)
 	from := k.stamp.Load().(string)
-	h := wire2.Hello{Volume: cfg.Vol, Org: cfg.Org, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from}
+	h := wire2.Hello{Volume: cfg.Vol, Org: cfg.Org, ClientID: cfg.ID, Epoch: k.c.epoch, Create: true, Subscribe: true, FromStamp: from, Store: k.storeID}
 	h.Interest, h.InterestDirs = k.c.interestSnapshot()
 	h.Cred = k.c.cred()
-	if err := wire.WriteFrame(bw, wire2.FHello, h); err == nil {
-		err = bw.Flush()
-	}
-	if err != nil {
+	// the hello goes out in one write before the connection's buffers are
+	// made: making them (2 MiB) takes a new process most of a millisecond,
+	// spent now while metad answers
+	if err := wire.WriteFrame(nc, wire2.FHello, h); err != nil {
 		nc.Close()
 		return err
 	}
+	bw := bufio.NewWriterSize(nc, 1<<20)
+	br := bufio.NewReaderSize(nc, 1<<20)
 	nc.SetReadDeadline(time.Now().Add(10 * time.Second))
 	typ, js, _, err := wire.ReadFrame(br)
 	nc.SetReadDeadline(time.Time{})
@@ -112,6 +132,9 @@ func (k *conn) dial() error {
 			k.c.setGone(em.Error)
 			return fmt.Errorf("metad: %s: %w", em.Error, errGone)
 		}
+		if em.Code == wire2.CodeStoreMismatch {
+			return k.refusedStore(addr, em.Error)
+		}
 		return fmt.Errorf("metad: %s", em.Error)
 	default:
 		nc.Close()
@@ -121,6 +144,18 @@ func (k *conn) dial() error {
 	if err := json.Unmarshal(js, &ok); err != nil {
 		nc.Close()
 		return err
+	}
+	// (no head check here: a host daemon's head may trail what this client
+	// applied from metad directly; metad itself checks Hello.FromStamp)
+	if ok.Store != "" && k.storeID != "" && ok.Store != k.storeID {
+		nc.Close()
+		return k.refusedStore(addr, fmt.Sprintf("store %s, this client was served store %s", ok.Store, k.storeID))
+	}
+	if ok.Store != "" && k.storeID == "" {
+		k.storeID = ok.Store // set once: a redial must not rewrite it while readers hold it
+	}
+	if k.refused.Swap(false) {
+		k.c.logf("metad=%s serves the store this client read again (store %s, head %s): resuming", addr, ok.Store, ok.Head)
 	}
 	if from == "" {
 		k.stamp.Store(ok.Head)
@@ -133,11 +168,14 @@ func (k *conn) dial() error {
 	k.hello = ok
 	k.credSent = h.Cred
 	k.batchMark.Store(ok.BatchMark)
+	k.chunkWait.Store(ok.ChunkWait && !k.c.noChunkWait.Load())
+	k.lockDeleg.Store(ok.LockDeleg)
 	k.nc, k.bw = nc, bw
 	k.gen++
 	gen := k.gen
 	k.up = true
 	k.upSince = time.Now()
+	k.curIdx = idx
 	k.pmu.Lock()
 	var re []*call
 	for _, cl := range k.inflight {
@@ -161,12 +199,28 @@ func (k *conn) dial() error {
 		return werr
 	}
 	k.cur = addr
+	k.c.st.follow(idx, len(addrs)) // chunk requests go where the ops connection is
 	k.c.logf("connected metad=%s vol=%s from=%q head=%s resent=%d epoch=%s", addr, cfg.Vol, from, ok.Head, len(re), k.c.epoch)
 	if ok.Access != nil {
 		k.c.credApplied(*ok.Access)
 	}
 	go k.reader(br, gen)
 	return nil
+}
+
+// refusedStore: a metad's store is not the one this client read. Nothing
+// of it is adopted (no head, root or event); the client keeps its own
+// state and keeps reconnecting, and calls with a deadline fail with EIO at
+// once meanwhile (doLD1).
+func (k *conn) refusedStore(addr, why string) error {
+	first := !k.refused.Swap(true)
+	if first || why != k.refusedWhy || time.Since(k.refusedAt) >= 30*time.Second {
+		k.refusedAt, k.refusedWhy = time.Now(), why
+		k.c.logf("REFUSED STORE: metad=%s vol=%s: %s. Not adopting it: every call fails with EIO until a metad serves the store this client read (check the metads' store: DSN, cluster file, migration)", addr, k.c.cfg.Vol, why)
+	}
+	k.c.stats.storeRefused.Add(1)
+	k.ai.Add(1) // another metad of the set may serve the right one
+	return fmt.Errorf("metad %s: %s: %w", addr, why, errStoreRefused)
 }
 
 func (k *conn) writeReq(cl *call) error {
@@ -405,6 +459,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	if k.c.isGone() {
 		return nil, errGone
 	}
+	if !deadline.IsZero() && k.refused.Load() && !k.connected() {
+		return nil, errStoreRefused
+	}
 	if req.WallNs == 0 {
 		req.WallNs = WallNow()
 	}
@@ -453,6 +510,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 			k.broken(gen, err)
 		} else {
 			k.wmu.Unlock()
+			if req.Op == wire2.OPing {
+				k.pingOut.Store(time.Now().UnixNano())
+			}
 		}
 	} else {
 		k.wmu.Unlock()
@@ -467,6 +527,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	case <-cl.done:
 		if cl.again.Load() && cl.resp != nil {
 			cl.resp.Resent = true
+		}
+		if cl.resp != nil && cl.resp.Errno == 0 && cl.resp.Stamp != "" {
+			k.c.noteAcked(cl.resp.Stamp)
 		}
 		return cl.resp, nil
 	case <-tc:

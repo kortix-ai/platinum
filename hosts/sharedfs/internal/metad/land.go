@@ -32,7 +32,7 @@ import (
 // reader can reach changes in one transaction (when it fits; Atomic in the
 // result), with all of the land's events.
 
-const landHolder = "metad-land"
+const landHolder = wire2.LandBy
 
 type landKey struct {
 	kind byte // 'd' dentry, 'i' inode, 'p' parent pointer, 'x' an inode's xattr row
@@ -603,6 +603,7 @@ func (c *txc) applyLand(cc *txc, ch landChange, lt *landTxn) {
 				c.tx.Set(c.k.cver(ino, t.Ver), []byte{1})
 			}
 		}
+		c.claimRefs(t)
 		c.vset(kI, ch.theirs, ino)
 		if ours != nil {
 			kind := wire2.EvAttr

@@ -56,10 +56,15 @@ const (
 const packTarget = volfmt.PackTarget
 
 // batchBytes: stored bytes of queued chunks one upload batch takes (its
-// metadata transactions are per batch, its packs per packTarget).
-const batchBytes = 32 << 20
+// packs are per packTarget). A worker holds its batch's chunks, so
+// packWorkers x batchBytes bounds what the upload reads back into memory:
+// 256 MiB, as with 8 workers of 32 MiB.
+const batchBytes = 8 << 20
 
-var zeroChunk = func() string { return shaHex(make([]byte, 1<<20)) }()
+// zeroChunk: the name of a 1 MiB chunk of zeros (shaHex), a constant: not
+// hashed at package init, which every pt-sharedfs command (a mount
+// included) would pay at start (TestZeroChunkName checks it).
+const zeroChunk = "30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58"
 
 func (s *S3) objKey(kind, sha string) string   { return s.Prefix + kind + "/" + sha[:2] + "/" + sha }
 func (s *S3) trashKey(kind, sha string) string { return s.Prefix + "trash/" + kind + "/" + sha }

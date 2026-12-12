@@ -94,17 +94,46 @@ describe('shared volumes in the block sweep', () => {
     expect(out.bill!.get('volS')).toBe(300 + 8000);
   });
 
-  test('a reach cut short aborts the sweep before it deletes anything', async () => {
+  test('a reach cut short on every try aborts the sweep before it deletes anything', async () => {
     const w = world();
     const io = fakeIO(w, (v) => sharedfsReach(v.id, async () => lines([w.c1, w.c2], false)));
-    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow('cut short');
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4, sharedReachRetryMs: [0, 0, 0] })).rejects.toThrow('cut short');
     for (const k of [okey('recipes', w.c9), okey('packs', w.p9), okey('packs', w.p2)]) expect(w.store.has(k)).toBe(true);
   });
 
-  test('a reach that cannot be fetched aborts the sweep', async () => {
+  test('a reach that cannot be fetched on any try aborts the sweep', async () => {
     const w = world();
     const io = fakeIO(w, (v) => sharedfsReach(v.id, async () => { throw new Error('connection refused'); }));
-    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 })).rejects.toThrow('reach not read');
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4, sharedReachRetryMs: [0, 0, 0] })).rejects.toThrow('reach not read');
+    expect(w.store.has(okey('packs', w.p9))).toBe(true);
+  });
+
+  test('a reach that fails or is cut short is read again; one read to its end completes the org', async () => {
+    for (const first of ['throws', 'cut short', 'service error'] as const) {
+      const w = world();
+      let tries = 0;
+      const io = fakeIO(w, (v) => sharedfsReach(v.id, async () => {
+        tries++;
+        if (tries === 1 && first === 'throws') throw new Error('the shared volume service could not complete the request; try again');
+        if (tries === 1 && first === 'cut short') return lines([w.c1], false);
+        if (tries < 3 && first === 'service error') throw new Error('503');
+        return lines([w.c1, w.c2]);
+      }));
+      const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4, sharedReachRetryMs: [0, 0, 0] });
+      expect(out.complete).toBe(true);
+      expect(tries).toBe(first === 'service error' ? 3 : 2);
+      // c2 and p2, which only the shared volume reaches, kept: the partial first read was not the reach.
+      for (const k of [okey('recipes', w.c2), okey('packs', w.p2), okey('packs', w.p1)]) expect(w.store.has(k)).toBe(true);
+      expect(w.store.has(okey('packs', w.p9))).toBe(false);
+    }
+  });
+
+  test('a reach is tried 1 + the number of waits times before the org aborts', async () => {
+    const w = world();
+    let tries = 0;
+    const io = fakeIO(w, (v) => sharedfsReach(v.id, async () => { tries++; return lines([w.c1], false); }));
+    await expect(sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4, sharedReachRetryMs: [0, 0, 0] })).rejects.toThrow('reach cut short (4 tries)');
+    expect(tries).toBe(4);
     expect(w.store.has(okey('packs', w.p9))).toBe(true);
   });
 

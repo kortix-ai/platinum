@@ -1,5 +1,280 @@
 # @platinum-dev/sdk changelog
 
+## 0.13.3
+
+- Large file writes stream to the sandbox while uploading (`PUT /files?stream=true`), ~1.5x faster for 128 MiB+.
+
+## Unreleased
+
+### Changed
+- `files.write()` of a body over one request (64 MiB, or the `max_bytes` an API's 413 states) sends each part with
+  `stream=true`. An API that has it writes the part into the sandbox while it uploads, instead of after the whole
+  part arrived: on Dev a 179 MB write's parts took 2.2 s instead of 4.1 s (83 instead of 44 MB/s). An API without it
+  ignores the parameter and writes as before. A part is a hidden scratch file that a failed write removes, so a
+  part left partly written by a failed upload changes nothing.
+
+## 0.13.2
+
+A create the API saved and then answered 503 is no longer sent again (#4377): such a create made a second sandbox or
+browser, up to `retries` times. A create's 503 is now re-sent only on an explicit retry signal or a code the API
+answers before anything is made. Needs the API release that carries #4377: its server half marks a database failure
+before a sandbox or browser create's COMMIT retryable, so those creates are still re-sent. (A learned create's 5xx
+that may have made something already stood in 0.13.1.) The 0.10 line gets the same change as 0.10.4.
+
+### Fixed
+- A create that the API answered with a 503 after it had saved the sandbox or browser was sent again, up to `retries`
+  times, each making another one: `sandboxes.create({ expose })` answered `tcp_ports_exhausted` (created without its
+  exposures), any create answered `unavailable` after a lost database commit acknowledgement, a browser create
+  answered `browser_not_ready`. A create POST (sandboxes, browsers, volumes, templates, forks, clones, snapshots,
+  backups, keys, webhooks, secrets, browser profiles, signing keys, extensions, credentials, worker versions) now
+  sends a 503 again only when the server marked it retryable or its code is one the API answers before a create makes
+  anything (`REFUSED_BEFORE_CREATE`: `capacity`, `spawn_busy`, `creation_disabled`, `overloaded`…). The API now marks
+  a database failure that came before a sandbox or browser create's COMMIT as retryable (`retryable: true`,
+  `Should-Retry: true`), so those creates are still sent again and succeed; an unmarked `unavailable` on them (a
+  COMMIT whose acknowledgement was lost) is not. Other create routes keep re-sending `unavailable` until the API marks
+  theirs. Every other request keeps the old rule.
+
+## 0.13.1
+
+Learned creates (#4371): a US caller's `browsers.create()` or `sandboxes.create()` that names no region goes straight
+to the region such creates land in, once the client has seen one land, instead of through `https://api.platinum.dev`,
+which forwards it. Also the volume S3 credentials and bucket configuration (#4322), resumable and verifiable volume
+source syncs (#4325), and the API types of the releases since 0.13.0. The 0.10 line gets learned creates as 0.10.3.
+
+### Added
+- Learned creates: with the default URL, a `browsers.create()` or `sandboxes.create()` that names no region goes to
+  `https://api.platinum.dev` until one such create has answered where they land; later ones (same token, any client in
+  the process) go straight to that region's host with the region named, which is where the default host would have
+  forwarded them, so the answer is the same. A browser lands in its organization's default browser region, a sandbox
+  in its template's (learned per template); sandbox creates with an image, volumes, a pool, a runner, GPUs, a parent
+  or an `Idempotency-Key` always go as written. Learned for 10 minutes (1 minute for a token that is not a `pt_live_`
+  key). A regional refusal of the region or a connection that never opened sends the create, as written, to the
+  default host once; so does a refusal made before anything was created (a 503 `capacity`, `spawn_busy`,
+  `creation_disabled`, `overloaded`…, or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands with no
+  retry anywhere, since the create may have been made. Measured on Prod from a us-east caller: a region-less
+  `sandboxes.create()` from a us-east template 265.0 → 42.4 ms p50 (n=10); a browser create whose default region is
+  us-east costs 443.2 ms p50 through the default host and 80.6 ms sent to us-east as a learned create sends it (n=12
+  each). `PLATINUM_REGIONAL_CREATES=0` turns it off.
+- `volumes.s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })`: credentials for
+  the volume S3 API (volumes are buckets, file paths are keys): this API key's own credential for every volume it may
+  reach, or, with `volume`, a scoped one for that bucket and `prefix`, `read` or `read-write`, expiring after
+  `ttlSeconds` (default 3600, at most 604800). `volumes.s3Config(nameOrId)` / `volumes.setS3Config(nameOrId, config |
+  null)` read and replace a volume's bucket configuration: CORS rules, lifecycle rules, upload limits
+  (`VolumeS3Config`). (#4322)
+- Volume sources (#4325): `vol.syncSource('verify')` compares the volume with its bucket (count, size, MD5 or SHA-256)
+  and writes neither; `vol.syncSource('import', { resume: true })` continues the last failed or cancelled import where
+  it stopped; `vol.cancelSourceSync()` stops the running sync. A source's credentials take a `sessionToken` (temporary
+  credentials), and a `custom` endpoint may carry the path its S3 API is served under. `VolumeSourceRun` gains
+  `scanned` / `scanned_bytes`, `resumable` and a verify run's `summary`; its `state` can be `canceled`, a source's
+  `verifying`.
+
+### Changed
+- API types (`src/generated/schema.d.ts`): `cdp_url_direct` on a browser's CDP URL and `url_direct` on a sandbox's
+  exposures, for an organization with direct routing (#4313); the ptfs symlink and chmod/mtime routes and versions in
+  shared-volume file listings (#4318); request and response schemas for the public endpoints that lacked them (#4359).
+
+## 0.13.0
+
+Regional routing (#4266): a call about a us-east sandbox or browser goes straight to `https://us-east.api.platinum.dev`
+instead of through `https://api.platinum.dev`, which forwards it. Measured on Prod from a us-east caller, p50 with a
+client made per call (0.12.0 → 0.13.0): `sandboxes.get(id)` 356 → 20 ms, `sandboxes.delete(id)` 299 → 88 ms,
+`sandboxes.create({ region: 'us-east' })` 800 → 566 ms, `browsers.delete(id)` 230 → 18 ms. It reads each region's host
+from `GET /v1/regions` (`api_url`, served from the release that carries #4266) and starts from `KNOWN_REGIONAL_HOSTS`.
+The 0.10 line gets the same change as 0.10.2. Also in this release: CI runners, the OIDC key exchange, hard lifetimes,
+volume retention and redaction, sandboxes from snapshots, and the two fixes below.
+
+### Added
+- Regional routing: with the default URL (`https://api.platinum.dev`), a create that names a region with its own API
+  host goes to that host (`us-east` → `https://us-east.api.platinum.dev`), and every later call about that sandbox or
+  browser, by handle or by bare id, from any client in the process, goes to the host of the region it lives in
+  instead of through the default host, which forwards it. A call that host cannot serve goes to the default host once.
+  Off for any other `apiUrl`; `regionalRouting: false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off,
+  `regionalRouting: true` turns it on for another URL. `RegionInfo.api_url` (from `GET /v1/regions`) names each
+  region's host; `KNOWN_REGIONAL_HOSTS` is the map the client starts from.
+- `runners.create({ size, image?, caches?, ttl_seconds? })` creates a CI runner VM and returns its id, deadline, cache
+  forks and a sandbox handle to run commands with; `{ idempotencyKey }` makes a retried create return the first runner
+  (`replayed: true`). `runners.finish(id, { success })` keeps or drops its cache writes, deletes it and returns each
+  cache's `outcome`; a finish whose only failure was the delete returns `deleted: false` instead of throwing.
+  `runners.delete(id)`; `runners.caches.list()` / `runners.caches.delete(tag)`. Cache tags, cache counts, `size_gb` and
+  `ttl_seconds` are checked against the API's own limits (`CACHE_TAG_PATTERN`, `MAX_CACHES_PER_RUNNER`,
+  `CACHE_SIZE_GB_MAX`, `TTL_MIN_SECONDS`/`TTL_MAX_SECONDS`) before a request is sent.
+- `auth.oidcExchange(jwt, { org_id? })` trades a CI job's OIDC token for a short-lived key (sent without the client's
+  key), and `Platinum.fromOidc(jwt, { org_id? })` returns a client holding it. `org_id` picks the organization when the
+  token matches trusts of more than one.
+- `SandboxState.expires_at`: the deadline of a sandbox with a hard lifetime.
+- `sandboxes.create({ ttl_seconds })` and `sandboxes.update(id, { ttl_seconds })`: a hard lifetime, after which the
+  sandbox is deleted.
+- `VolumeData.retention` and `VolumeRetention`: a block volume's own history retention, `{ mode: 'never_expire' }` (optional
+  `max_stored_bytes`) or `{ mode: 'window', days, keep_last }`, null for the default policy. `volumes.create(name, { retention })`
+  and `volumes.open(name, { retention })` set it on a new volume (an open of an existing volume with another one is a 409
+  `retention_mismatch`); `volumes.setRetention(nameOrId, retention | null)` changes it. A `403 quota_exceeded` with
+  `limit: "stored_bytes"` on a `never_expire` volume names the way out; when its `max_stored_bytes` holds the budget
+  down and the budget without it takes the write, `QuotaExceededError.maxWithoutMaxStoredBytes` (the body's
+  `max_without_max_stored_bytes`) is that budget.
+- `files.upload(fill, { base_id })` lands the upload only with that commit as its parent, on the volume's head: another
+  write that landed first raises a `ConflictError` (`head_moved`) and nothing changes. It is never merged. An API that does
+  not echo `base_id` in its plan answer is refused with `base_id_unsupported` and the plan is cancelled. It needs an
+  upload of one plan (10,000 files).
+- `volume.redact(commits, { reason, dryRun?, confirmDataLoss? })` removes, for good, the content block volume versions added
+  or changed; every other version reads as before. `dryRun: true` returns the plan and changes nothing. A kept version that
+  still serves the content is a 409 `content_still_live` naming it and the path. A named version that changed only content
+  its base already serves is a 422 `nothing_to_redact` naming `added_by`, the version to add. `volume.redaction(id)` reads a
+  redaction back (`VolumeRedaction`). `VolumeCommit.redacted_at` marks a redacted version's tombstone; every other read of it is a
+  410 `version_redacted`.
+- `client.sandboxes.fromSnapshot(snapshotId, { waitForRunning })`: a new sandbox from one of your organization's
+  snapshots (`POST /v1/sandboxes/from-snapshot`). With durable snapshots on for the organization it also works after the
+  snapshot's sandbox was deleted. `client.snapshots.get(id)` and `client.snapshots.delete(id)` find and delete a
+  snapshot by its id alone. Needs an API with these routes.
+
+### Fixed
+- `sbx.files.write()` writes a file of any size. A body over 64 MiB (`FILE_WRITE_PART_BYTES`) failed on the hosted API
+  with an HTML 413 from the edge, which refuses a request over 100 MB, and a body over a control plane's own per-write
+  limit failed with a JSON 413. Such a body now goes up in parts, up to four at a time, to hidden files next to the path,
+  and one exec joins them: in place for a plain write (the file keeps its inode and mode), or into a temp file that is
+  flushed and renamed for `atomic: true`. The parts are removed on failure.
+- `sandbox.resume()` returns once the sandbox is `running` (default wait 30 s, `{ waitTimeoutMs }` to change it), as
+  `pause()` returns once it is `stopped`. It used to return as soon as the API accepted the resume, so a command sent
+  right after it got `409 sandbox_not_running`. Restoring an archived sandbox can take longer than 30 s: pass a
+  larger `{ waitTimeoutMs }`.
+
+## 0.12.0
+
+The client for the API as main serves it from b1cc11a2c (2026-12-06), the release that follows 2fbe8a4ff. 0.11.0 lacked everything below: it drops `start_url`, `captcha` and the `saveProfile` options without a word.
+
+### Added
+- `browsers.create({ captcha: { solve: 'auto' | 'manual' | 'off', max_solves, max_spend_usd } })`: the browser solves
+  CAPTCHAs (each success billed, failures free); `browsers.captcha.solve(id, { type, action })` solves what is open now and
+  `browsers.captcha.get(id)` reports what it solved, passed and spent. Granted per organization. `solve_captchas: true`
+  clicks Cloudflare Turnstile checkboxes.
+- `browsers.create({ mode: 'auto' })`: the browser picks what the create leaves out (its egress, CAPTCHA solving) and
+  moves to the residential exit when a site blocks it; a browser carries `mode` and `auto`. Granted per organization.
+- The managed proxy takes a `state`, `city`, `asn`, `network: 'residential' | 'mobile'` and `strict_target`; a browser's
+  `proxy` reads `exit_city`, `exit_region`, `exit_asn` and `exit_in_target`.
+- `browsers.credentials.create|list|get|update|delete` (write-only usernames, passwords and TOTP secrets),
+  `browsers.create({ credentials })`, `browsers.login(id, { credential })`, `browsers.attachCredentials(id, names)` and
+  `browsers.detachCredential(id, credential)`.
+- `browsers.extensions.upload|list|get|delete` (a CRX or a zip, manifest_version 3) and `browsers.create({ extensions })`.
+- `browsers.liveUrl(id, { mode: 'drive' })` also opens, closes and moves tabs; `allowed_origins` and `allow_subdomains`
+  keep the pages on those origins while the link is connected.
+- `browsers.events(id)` and `browsers.allEvents()`: browser lifecycle events of the last 7 days.
+- Full profiles: `browsers.profiles.versions(id)`, `rollback`, `releaseLease`, the archive download and upload, and
+  `saveProfile(id, profileId, { format: 'full', serviceWorkerCache })`, which saves the whole profile directory.
+- `browsers.create({ profile_id, persist: true })` makes the browser save itself into the profile at every stop (pause,
+  delete, the idle timeout, `max_duration_minutes`), holding the profile as `exclusive` does. A browser carries `profile_id`, `persist`,
+  `last_persist_at` and `last_persist_error`. `browsers.loadProfile(id, profileId)` loads a profile into a running browser,
+  replacing what it stores. `browsers.delete` waits as long as `pause`, since a persist browser saves first.
+- `browsers.profiles.create(name | null, { external_id })`: your own id for a profile, unique in the organization. A create
+  that names one the organization already has returns that profile as it is (`created: false`), so a retry never makes a
+  second one. `profiles.list({ external_id })`, `profiles.findByExternalId(id)` and `profiles.update(id, { external_id })`
+  (`null` clears it). `BrowserProfile` gains `external_id` and, on a create that named one, `created`. Needs the
+  organization's browserAccounts grant (403 `browser_accounts_not_enabled` without it).
+- `browsers.create({ profile_id, exclusive: true })`: the browser holds the profile until it is deleted; any other
+  create from it answers 409 `profile_in_use` with the holder's `browser_id`. `BrowserProfile.exclusive_browser_id`
+  names the holder, and `BrowserUsage.final` says a deleted browser's usage no longer changes. Same grant.
+- `browsers.profiles.usage(id)`: what the browsers started from a profile sent (`BrowserProfileUsage`: `browsers`,
+  `egress_bytes`, `residential_bytes`, `estimated_cost_usd`), this region's, deleted ones included. Same grant.
+- `browsers.create({ start_url })`: the start tab opens an http(s) URL before `create` resolves, which it does once the
+  navigation committed. A navigation that fails fails the create (422 `start_url_failed`).
+- `browsers.saveProfile(id, profileId, { requireOrigins, minCookies })`: a guarded save. A browser whose cookie jar is
+  short of them is refused with a `ConflictError` (`profile_save_refused`, `missing_origins` on its body) and the
+  profile keeps what it had.
+- `browsers.downloads.list|read|delete` reach the files a browser's pages downloaded (kept by the browser itself, through
+  pause and resume); `browsers.uploads.create|list|delete` put files into a browser for a page to upload, each with its
+  `path` there; `browsers.setFileInput(cdp, selector, paths)` sets those paths on a file input over a CDP session you hold.
+- `browsers.create({ record: true })` records the tab the agent is on as an H.264 MP4 while the browser runs;
+  `browsers.recordings.list|get|delete` list a browser's recordings, give one with its MP4 `url`, and delete one.
+  `browsers.create({ viewport: { width, height } })` sets a headless browser's page viewport.
+- `browsers.extensions.upload|list|get|delete` manage your organization's Chrome extensions (a CRX or a zip, manifest_version 3,
+  at most 10 MiB), and `browsers.create({ extensions: [id] })` loads up to 5 into a browser. A browser carries `extensions`.
+
+## 0.11.0
+
+The client as the API on api.platinum.dev serves it on 2026-12-04 (commit 448caa576). 0.10.1 lacked everything below.
+
+### Added
+- A live link of a headful browser carries `screen_url`: its whole screen as RFB (VNC) in a WebSocket, for noVNC or any
+  RFB 3.8 client, pixels only. `null` for a headless browser, for a drive link, and while display streaming
+  (early access) is off for the organization.
+- A saved profile carries `fingerprint` (`{ platform }`, or null until a browser saves into it): the machine it is pinned to,
+  which every browser started from it presents unless `create({ fingerprint: { platform } })` names another.
+  `browsers.limits()` carries `default_platform`, what a create presents when neither it nor its profile names a platform.
+- `volumes.open(name, { type })` opens or creates a volume of the given type (`'sharedfs'` or `'block'`), sent as `create`
+  sends it. An existing volume opens as it is: `type` is ignored, so check `volume.type`.
+- `files.upload()` takes `up.remove(path)`: the upload's commit removes the path before it writes the upload's files and
+  folders, so a rename plus an edit is one commit. A folder goes with its contents. A path the volume lacks refuses the
+  commit (`409 path_not_found`) and nothing changes. An API that does not confirm the removes in its plan answer is
+  refused with a `ConflictError` (`removes_unsupported`) and the plan is cancelled.
+- Browsers: console events are off by default. Pages cannot tell a CDP client is attached, and the page's console calls and
+  uncaught errors no longer reach Playwright's and Puppeteer's `page.on('console')` and `page.on('pageerror')`.
+  `browsers.create({ console_events: true })` turns them on; pages can then tell a client is attached. The create's answer
+  carries `console_events`.
+- `browsers.create({ proxy: { type: 'managed', state, city, asn, network } })` targets the residential exit by ISO 3166-2
+  state, city, autonomous system number, or the mobile pool, where the deployment's providers serve it (400
+  `residential_targeting_unsupported` otherwise). A targeted proxy's read carries `exit_city`, `exit_region`,
+  `exit_asn` and `exit_in_target`. An exit in another network than `asn` fails the create (502
+  `proxy_exit_asn_mismatch`); `strict_target: true` fails one outside the state or city (502 `proxy_exit_outside_target`).
+- `browsers.profiles.create|list|get|update|delete|upload|download` (a Playwright `storageState`), `browsers.saveProfile(id,
+  profileId)` and `browsers.create({ profile_id })`: saved cookies and localStorage that a new browser starts with.
+  `BrowserStatus` gains `unresponsive`.
+- `browsers.create({ fingerprint, proxy })`: `fingerprint` sets `country`, `timezone`, `locale` and `platform` (or `false`
+  for none); `proxy` is your own (`{ server, username, password }`) or the managed residential one
+  (`{ type: 'managed', country }`). A browser carries `proxy` (exit IP, country, timezone, locale; never the credentials).
+  `web_bot_auth: true` signs every request under the platform key.
+- `browsers.limits()`: running browsers against what the organization's pool fits, the default idle timeout and the
+  longest `max_duration_minutes`. `browsers.get(id)` carries `usage`: running time, bytes and an estimated cost so far.
+- `client.volumes.create(name, { type: 'block' | 'sharedfs', source })`, `volume.type`, and a connected bucket per
+  volume: `connectSource`, `source`, `testSource`, `syncSource`, `sourceRuns`, `disconnectSource`
+  (`client.volumes.testSource(source)` checks one before a create).
+- Secrets placeholder mode: `client.secrets.create({ name, value, allow, mode: 'placeholder' })`; `env` on an attach entry
+  names the variable that holds the `pt_secret_…` placeholder.
+- `sandbox.createKey|listKeys|revokeKey`: an API key confined to the sandbox and its direct children, so each level of
+  an agent tree gets its own, narrower key.
+- `sandbox.runCode(code, { context, reset })` runs in a named Python interpreter that keeps its state between calls; the
+  result carries `results` and `exception`.
+- `exec`, `sh` and `runCode` take `resume: true`, which starts a stopped or archived sandbox first instead of a 409
+  `sandbox_not_running`.
+- `sandbox.stop({ memory: 'discard' })` stops without a memory image, so the next start cold-boots the kept disk. A
+  waited stop carries `memory_saved`.
+- `sandbox.getBlockedConnections()` lists the egress the sandbox's policy denied. An egress policy set on a stopped
+  sandbox answers `pending: true` and applies at its next start (`applied_at`).
+- `Template.stateful(when?, env?)` builds a stateful template from code.
+- `client.health.check()` reports the API's `version` and `commit`.
+- A Worker's Wrangler config may set `limits` (`cpu_ms` up to 300000, `subrequests` up to 10000000) and
+  `compatibility_flags`; the deploy writes them into the manifest and refuses values out of range.
+- A browser carries `started_in_ms`: how long its create took, from the request to taking CDP connections (null while it
+  starts, or when it never became ready).
+- `browsers.liveUrl(id, { mode: 'drive' })`: a live link that also opens, closes and moves tabs on the public web (an
+  address, back, forward, stop). `view` and `control` are unchanged.
+- `POST /v1/browsers/{id}/handoff/complete` takes `handoff_id` (in the generated types): it ends only that handoff.
+- `browsers.signingKeys.create|list|get|rotate|delete` manage your organization's own Web Bot Auth keys (Ed25519, generated or
+  uploaded, never returned), and `browsers.create({ web_bot_auth: { key_id } })` signs with one. A browser carries
+  `web_bot_auth_key_id`.
+- `browsers.create({ cdp_access: 'restricted' })` creates a browser whose CDP clients can drive pages but cannot read its
+  cookies, request bodies or files. The create's answer carries `cdp_access`.
+- `browsers.liveUrl(id, { mode })` mints a live link (`url` to show or embed, `cdp_url` for your own viewer) that only
+  watches (`view`) or also sends input (`control`); `browsers.revokeLiveUrl` cuts one off. `browsers.handoff.start|get|complete`
+  hands the browser to a person and holds the agent's input until it ends.
+- `browsers.create({ headful: true })` creates a headful browser: a real Chromium window on a virtual 1920x1080 display, with a
+  desktop font set and WebGL, instead of headless Chromium. A browser carries `headful`.
+- `VolumeCommit` carries `on_behalf_of` (`{ kind, id, label }`) and `message`: who a REST write, upload, copy, move,
+  removal, new folder or restore was made for and why, as the request named them (null otherwise). The SDK's own file
+  and restore calls do not send them yet.
+- `browsers.create({ metadata })` and `browsers.profiles.create(name, { metadata })` tag a browser or a saved profile with
+  string pairs that reads return; `browsers.list({ metadata })` and `browsers.profiles.list({ metadata })` keep the rows that
+  carry every pair. A browser and a profile carry `metadata`.
+- `browsers.profiles.create(name, { exportable: false })` and `browsers.profiles.update(id, { exportable: false })` make a
+  sealed profile: it loads and saves, and `download` is refused with 403 `profile_sealed`. A profile carries `exportable`.
+  `browsers.profiles.update(id, { metadata })` replaces a profile's metadata.
+- Full browser profiles: `browsers.profiles.create(name, { format: 'full' })` and
+  `browsers.saveProfile(id, profileId, { format: 'full' })` keep a browser's whole Chromium profile directory as versions
+  (the save restarts its Chromium: `chromium_restarted`). `browsers.profiles.uploadArchive`, `downloadArchive`, `versions` and
+  `rollback`. A profile carries `format` and `archive`.
+- `browsers.create({ max_duration_minutes: 60, on_expire: 'delete' })` caps how long a browser runs in one go: at
+  `expires_at` the server pauses it, or deletes it with `on_expire: 'delete'`. A browser carries `max_duration_minutes`,
+  `on_expire` and `expires_at`.
+- `browsers.limits()` carries `prices`: the dollars per GiB the managed (residential) proxy bills now,
+  `residential_gib_usd`, and egress, `egress_gib_usd`, which the proxy's bytes pay on top.
+
 ## 0.10.1
 
 ### Fixed

@@ -1,6 +1,7 @@
 // Sandbox lifecycle API.
 // Reference: BUILD.md §8.2.
 
+import { isLiveBrowserTemplate } from '../browsers/liveTemplate';
 import { convertRootAtStart, heldWaitMs, ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY } from '../vol/convert';
 import { PROC_IO_AUDIT_WINDOW_MS, procIoAuditRowFor } from '../procIoAuditFold';
 import { watchPollScript } from './filesWatch';
@@ -21,33 +22,40 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
+  blockedView, BLOCKED_CAPACITY, browserResidential, browserNetworkUpdate,
   type NetworkPolicy,
 } from './network';
 import { ResidentialProxyRequiresPayment, ResidentialProxyUnavailable } from '../residentialProxy';
-import { residentialProxyEnabled, residentialProxyPaidFor } from '../residentialGrants';
+import { MAX_RESIDENTIAL_SESSION, residentialBudgetRefusal, residentialProxyEnabled, residentialProxyPaidFor, residentialTargetingOff } from '../residentialGrants';
+import { checkResidentialExit, type SandboxExit } from '../residentialExit';
+import { hasTargeting, targetOf } from '../residentialTargeting';
 import { db } from '../db/client';
-import { inOrder, pipelinedTransaction } from '../db/pipeline';
+import { inOrder, pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline';
 import { claimResidentStart } from '../sandboxStartClaim';
 import { prepareResidentTerminal } from '../sandboxStartTerminal';
 import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
+import { UNLOCKED_ENV } from '../browsers/image';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
-import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { canonicalJson, sha256hex, idemActorKey, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
+import { claimProcKey, recordProcStart, releaseProcKey } from '../procIdempotency';
 import { deleteTailOptions, deleteTerminalTail } from '../billingDeleteTail';
+import { deleteTailAuditFirst, settleAfterAnswer, settleAfterAnswerRoom } from '../deleteSettlement';
 import { createAuditTail, deleteAuditTail, audit as writeAudit, auditRaw, ctxActor, type AuditRow } from '../audit';
 import { desc, inArray, isNull, ne, or, is } from 'drizzle-orm';
+import { inlineCreateMayRestore } from '../inlineRestore';
 import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck } from '../invmAgent';
+import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, forgetProxyRoute, proxyRouteCached, type ReadinessProxyRow, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
-  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
+  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait, rpcRequestNotSent,
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
@@ -55,6 +63,12 @@ import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
+import { bucketKey, claimMayFind, claimPooledSandbox, claimSlot, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
+import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
+import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
+import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
+import { isBrowserSandbox } from '../browsers/cdpClose';
+import { TTL_MAX_S, TTL_MIN_S, expiresAtFor, expiresAtJson, expiresAtSql, ttlRefusal, ttlSecondsSchema } from '../sandboxTtl';
 import { newLoadFence } from '../loadFence';
 import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
@@ -66,6 +80,7 @@ import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
+import { spoolWhileWriting, wantsStreamedPut } from '../filePutStream';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
@@ -82,7 +97,8 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
-  type CapacityReconcileDeferral,
+  newBurstSpread, settleBurstSpread, lastSpreadHost,
+  type CapacityReconcileDeferral, type ReservedHostFacts,
   templateDirFromRootfsPath, templateLocalityFor,
   resumeHostHops, resumeFlapHostCap,
   hostInflightUnarchiveCount, unarchiveHomeSpillMax,
@@ -90,7 +106,7 @@ import {
 import { withSpawnSlot, SpawnBusyError, spawnAdmissionCap } from '../spawnAdmission';
 import { requestPoolMax } from '../db/poolSize';
 import { admitInflight, consumeInflight, releaseInflight } from '../spawnInflightGate';
-import { effectiveOrgPool, orgPoolViolation, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
+import { effectiveOrgPool, orgPoolViolation, orgPoolUsageOf, orgPoolUsageStatement, poolViolationForUsage, poolExceededBody, regionSupply, type PoolRefusal } from '../orgPool';
 import { capacityRelocationEligible, startRelocateOnCapacity } from '../startCapacityRelocation';
 import { cpuFeaturesGate, cpuFeaturesMissing, cpuFeaturesOf, type CpuFeatures } from '../cpuFeatures';
 import { reserveResidentStart, startAdmissionEnabled, startAdmissionWaitMs } from '../startAdmission';
@@ -98,15 +114,19 @@ import { hostReportsWedged, wedgedStartDecision, wedgedRefusalBody, WEDGED_RETRY
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sheddingBrake';
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
-import { cellRuntimeEnabled, cfgBool, cfgNumber, orgLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled } from '../config';
+import { noteBoot } from '../bootOrgHint';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
+import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
+import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { normalizePool, poolFallbackSchema, poolNameSchema, poolPlacementOf, poolTiers } from '../hostPools';
 import { rejectedCellEnvKeys, celldEnvValueRefusal, celldRefusedEnvKeys, cellTemplateRefusal, cellRunnerName, defaultCellTemplate, storageIsHostManaged, templateRefusesRemovedCelldEnv, celldInternalPortRefusal, CELLD_INTERNAL_PORTS } from '../cellStorage';
 import { scopeAllows, workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from '../oauth';
-import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest } from '../defaultTemplate';
+import { defaultImageSpec, defaultTemplateName, isDefaultTemplateRequest, resolveOrgDefaultTemplate } from '../defaultTemplate';
 import { lookupTemplate } from '../templateLookup';
-import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate } from '../templateLookup';
+import { lookupFreshTemplate, hasFreshTemplateObservation, lookupGlobalReadyTemplate, lookupTemplateAhead } from '../templateLookup';
 import { consumeSandboxCreateOpening } from '../sandboxCreateOpening';
 import { snapshotRefusal } from '../snapshotRefusal';
 import { JsonBodyTooLargeError, readTextCapped } from '../jsonBodyCap';
@@ -119,13 +139,16 @@ import { previewHostname, previewRegionLabel } from '../previewHost';
 import { PT_REGION } from '../cpRegion';
 import { exposeReqSchema, pickTcpPublicPort, tcpPublicPortRange, tcpAllocationState, tcpExposuresPerOrg, TCP_EXPOSURES_PER_SANDBOX, TcpPortsExhausted, TcpExposureLimit, EXPOSURES_PER_SANDBOX, ExposureLimit } from '../tcpExpose';
 import { refreshTcpIngress } from '../tcpIngress';
-import { servedHere, forwardCreateToRegion, PROXY_HEADER } from '../crossRegionProxy';
+import { servedHere, forwardCreateToRegion, PROXY_HEADER, primeSandboxRegion } from '../crossRegionProxy';
 import { residencyFor, requestResidency, FAILED_RETRY_MS } from '../templateResidency';
 
 /** How long a client waits before retrying a create whose template is being copied to its region. */
 const TEMPLATE_COPY_RETRY_AFTER_S = 15;
 import { sandboxListPeers, regionalSandboxPages, mergeRows } from '../regionFanout';
 import { regionalCreate } from '../regionalCreate';
+import { trackCreateCommit } from '../createCommit';
+import type { ServiceMetadata } from '../compat/core/dispatch';
+import { browserPreferHostIds } from '../browsers/preferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
@@ -149,16 +172,20 @@ import { SANDBOX_LIST_COLUMNS, sandboxPage, sandboxChildPage } from '../sandboxI
 import { consumeSandboxListOpening } from '../sandboxListOpening';
 import { consumeSandboxGetOpening, sandboxGetAnnotations, sandboxGetMounts } from '../sandboxGetOpening';
 import { createEnvPayload, startEnvPayloadOfRow } from '../hostCommandEnv';
-import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { enqueueHostCommand, enqueueDeleteWithTombstone, enqueueSpawnAndCommit, cloneCommandInsert, policyFor, prepareHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
+import { holdStream, streamsFinishing } from '../streamHolds';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
+import { creditGateCached, creditGateCachedAt } from '../creditGateCache';
 import { isOverLimit } from '../spendLimits';
 import { isUserOverLimit } from '../userSpendLimits';
 import { suspendedResponse } from '../orgSuspension';
-import { err } from '../apiError';
-import { sharedfsServed } from '../vol/sharedfs';
-import { drainBeforeRefusal } from '../drainBody';
+import { deriveErrorCode, err } from '../apiError';
+import { apiOnError } from '../apiOnError';
+import { GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, sharedfsServed, templateGuestShares } from '../vol/sharedfs';
+import { discardUnreadBody, drainBeforeRefusal } from '../drainBody';
+import { browserExposeRefusal, browserSandboxSealed, pooledBrowserSandbox, sealedExposeRefusal, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { VolConflict } from '../vol/commits';
 import { withHoldCode as withCode } from '../vol/mountHolds';
 import { homeDiskFor, rootDiskFor, withRootDisks, workDiskFor, rootDisksFromRows, workDisksFromRows, homeDisksFromRows } from '../vol/rootDisk';
@@ -192,17 +219,19 @@ import {
 } from './network';
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { stopMemoryOption } from '../stopMemoryOption';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
-import { createPhaseClock } from '../createPhaseClock';
+import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
+import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -481,9 +510,11 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // names come from env_var_keys when the row has them, and the version is internal.
   // A row the backfill did not reach (keys NULL) still answers from env_vars when
   // the caller loaded it; LIST never does, so it reports [] there exactly as before.
-  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, ...s } = row as T & {
-    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null;
+  const { envVars, envVarKeys, envVersion: _envVersion, maxCostMicros, expiresAt, ...s } = row as T & {
+    envVars?: Record<string, string> | null; envVarKeys?: string[] | null; envVersion?: number; maxCostMicros?: number | null; expiresAt?: Date | string | null;
   };
+  // The hard lifetime (ttl_seconds), when the row was read with it.
+  const lifetime = Object.hasOwn(row as object, 'expiresAt') ? { expires_at: expiresAtJson(expiresAt) } : {};
   // The spend cap in the dollars it was set in (max_cost_usd); null = none.
   const max_cost_usd = maxCostMicros == null ? null : microsToUsd(Number(maxCostMicros));
   const env_var_keys = envVarKeys ? [...envVarKeys].sort() : Object.keys(envVars ?? {}).sort();
@@ -498,7 +529,7 @@ const withPublicRegion = <T extends { region?: string | null }>(row: T): Omit<T,
   // means the next start cold-boots the disk: every process is gone.
   // restart / agent_unready_since / heal_after_s: a guest that stopped
   // answering, and what is being done about it (boxRestart.ts).
-  return { ...s, env_var_keys, max_cost_usd, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
+  return { ...s, env_var_keys, max_cost_usd, ...lifetime, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason, memory_saved: memorySavedFromRow(s as any), ...publicRestartFields(s as any) } as any;
 };
 
 /**
@@ -737,24 +768,99 @@ const RESIZE_CPU_SCHEMA_MAX = 16;
 // browser_id marks the sandbox the browsers service made for a browser, and
 // deleting the browser deletes it (browsers/service.ts deleteSandboxes): a
 // caller's tag put any sandbox in the reach of a browsers:write key. The
-// service sets it through serviceMetadataOf below.
+// service sets it through serviceMetadataOf below. browser_profile_id is the
+// saved profile that browser started from, and picks its residential session
+// (residentialGrants.ts browserProfileOf): a caller's would put a sandbox on
+// another profile's exit IP. residentialProvider (and residentialProviderMovedAt)
+// is the residential provider a sandbox's grants come from, which keeps it
+// there: a caller's would pick the provider the operator chooses.
+// residentialSession is which exit of its residential session a sandbox has
+// (residentialGrants.ts residentialSessionOf), moved on by a managed browser whose exit was
+// outside its country; residentialExitKey is the session an exit race gave it (and
+// residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
+// browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
+// is handed out (billingHold.ts): a caller's would buy unbilled compute.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, ...rest } = m;
   return rest;
 }
 
 const BROWSER_ID = /^brw_[0-9A-HJKMNP-TV-Z]{26}$/;
+const BROWSER_PROFILE_ID = /^bpf_[0-9A-HJKMNP-TV-Z]{26}$/;
+/** The furthest ahead an exit race's deadline may be (browsers/exitRace.ts EXIT_RACE_HOLD_MS is 3 s). */
+const EXIT_RACE_UNTIL_MAX_AHEAD_MS = 10_000;
+/**
+ * The bucket a sandbox warm-pool fill names (sandboxPool.ts routeDeps), or null. Read from the request's env,
+ * which only the in-process dispatcher fills (compat/core/dispatch.ts internalRequest's `service`): an HTTP
+ * request's env is the Bun server, so no caller can mark its own create. Its own channel, apart from the
+ * browsers service's (serviceMetadataOf), whose presence the create reads as a browser's.
+ */
+/** The host-pool request a copy (fork, clone) of `sbx` sends: the source's own, so it is placed like the box
+ *  was, while its org may still use that pool (grantedPoolsFrom over `overrides`). A pool whose grant is gone,
+ *  or an org default since removed (orgDefaultPool), is not asked for again: the copy is then a create that names
+ *  no pool, never a 403 pool_not_enabled for a pool its caller did not name. */
+export function inheritedPoolFrom(overrides: unknown, sbx: { orgId: string; pool?: string | null; poolFallback?: string | null })
+  : { pool?: string; pool_fallback?: 'any' | 'none' } {
+  const src = poolPlacementOf(sbx);
+  if (!src.pool || (src.pool !== 'general' && !grantedPoolsFrom(overrides, sbx.orgId).includes(src.pool))) return {};
+  return { pool: src.pool, pool_fallback: src.poolFallback };
+}
+
+export function sandboxPoolMarkOf(c: { env?: unknown }): string | null {
+  const k = (c.env as { __serviceMetadata?: { sandbox_pool?: unknown } } | undefined)?.__serviceMetadata?.sandbox_pool;
+  return typeof k === 'string' && parseBucketKey(k) ? k : null;
+}
+
 /**
  * The reserved metadata an in-process service asked a create to carry
  * (compat/core/dispatch.ts internalRequest's `service`), or null. Read from the
  * request's env, which only that dispatcher fills: an HTTP request's env is the
- * Bun server. Only browser_id, in the shape the browsers service mints.
+ * Bun server. Only browser_id, and with it the browser's browser_profile_id and
+ * residentialSession (the exit its profile last kept, browsers/exitSession.ts), each in the
+ * shape the browsers service mints, and an exit race's deadline (residentialExitRaceUntil,
+ * epoch ms, at most 10 s ahead) for a browser without a profile, and `pool` for a warm-pool
+ * browser without one.
  */
-export function serviceMetadataOf(c: { env?: unknown }): { browser_id: string } | null {
-  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown } } | undefined)?.__serviceMetadata;
-  const id = s && typeof s === 'object' ? s.browser_id : undefined;
-  return typeof id === 'string' && BROWSER_ID.test(id) ? { browser_id: id } : null;
+export function serviceMetadataOf(c: { env?: unknown }, now = Date.now()): ServiceMetadata | null {
+  const s = (c.env as { __serviceMetadata?: { browser_id?: unknown; browser_profile_id?: unknown; residentialSession?: unknown; residentialExitRaceUntil?: unknown; pool?: unknown; browserBillingHeld?: unknown; hostFloor?: unknown } } | undefined)?.__serviceMetadata;
+  if (!s || typeof s !== 'object') return null;
+  const { browser_id: id, browser_profile_id: profile, residentialSession: session, residentialExitRaceUntil: until, pool, browserBillingHeld: held, hostFloor } = s;
+  if (typeof id !== 'string' || !BROWSER_ID.test(id)) return null;
+  const hasProfile = typeof profile === 'string' && BROWSER_PROFILE_ID.test(profile);
+  const race = !hasProfile && typeof until === 'number' && Number.isSafeInteger(until) && until > now && until <= now + EXIT_RACE_UNTIL_MAX_AHEAD_MS;
+  return {
+    browser_id: id,
+    ...(hasProfile ? { browser_profile_id: profile as string } : {}),
+    ...(typeof session === 'number' && Number.isSafeInteger(session) && session > 0 && session <= MAX_RESIDENTIAL_SESSION ? { residentialSession: session } : {}),
+    ...(race ? { residentialExitRaceUntil: until as number } : {}),
+    // A warm-pool browser (browsers/warmPool.ts) has no profile: its sandbox is platform inventory
+    // (metadata.pool) until a create claims it.
+    ...(pool === true && !hasProfile ? { pool: true as const } : {}),
+    // A starting browser's sandbox, not billed until the browser is handed out (billingHold.ts).
+    ...(held === true ? { browserBillingHeld: true as const } : {}),
+    // A warm-pool fill keeping its bucket's floor off the preferred hosts (browsers/preferHosts.ts).
+    ...(hostFloor === true && pool === true && !hasProfile ? { hostFloor: true as const } : {}),
+  };
 }
+
+/**
+ * A restricted browser whose guest is not recorded at the current restricted CDP generation
+ * (browsers/restrictedGate.ts) is started only by the browsers service's own resume, which marks
+ * its call with the browser's id (service metadata, in-process only): never by the host edge's
+ * wake-on-connect, nor the owner's /start, /resume or ?resume=true, each of which would bring the
+ * older filter and policy back with every URL minted for it working. 403 for the edge, one of the
+ * statuses it takes as a definitive refusal; 409 for anyone else.
+ */
+async function restrictedStartRefusal(c: any, sbx: { id: string; envVarKeys?: string[] | null; envVars?: Record<string, string> | null; state: string }): Promise<Response | null> {
+  if (!await restrictedWakeRefused(sbx, serviceMetadataOf(c)?.browser_id)) return null;
+  return c.json({ error: 'this restricted browser is brought up to date before it is woken; resume it with POST /v1/browsers/{id}/resume',
+    code: 'browser_restricted_stale', state: sbx.state }, c.get('auth')?.role === 'host' ? 403 : 409);
+}
+/** A create from a global live browser template (browsers/liveImage.ts LIVE_TEMPLATE_PREFIX) that is
+ *  not the browsers service's own: refused (the create route). An org's own template of such a name
+ *  is the org's, and is not one. */
+export const liveBrowserTemplateRefusal = (t: { name?: string | null; orgId?: string | null }, service: { browser_id: string } | null): boolean =>
+  isLiveBrowserTemplate(t) && !service;
 
 /** The create's ceilings on auto_stop_minutes and on auto_archive_days / auto_delete_days. */
 const AUTO_STOP_MAX_MINUTES = 43200;
@@ -791,10 +897,10 @@ const CreateBody = z.object({
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
   // Keep it small; upload bulk data with the /files API instead.
   metadata: z.record(z.string(), z.unknown()).default({}).refine(
-    (m) => JSON.stringify(m).length <= 16 * 1024,
-    { message: 'metadata too large (16 KiB max)' },
+    metadataFits,
+    { message: METADATA_TOO_LARGE },
   ).transform((m) => {
-    return stripReservedMetadata(m as Record<string, unknown>);
+    return dropLifetime(stripReservedMetadata(m as Record<string, unknown>));
   }),
   envVars: z.record(z.string(), z.string()).default({}),
   env: z.record(z.string(), z.string()).optional(),   // E2B-style key
@@ -835,6 +941,13 @@ const CreateBody = z.object({
   // Disposable CI jobs do not need periodic recovery snapshots. Opt-in field:
   // omission preserves the existing 60-minute policy for every other caller.
   backup_interval_min: z.number().int().min(0).max(43200).optional(),
+  // Hard lifetime: past it the sandbox is deleted (sandboxTtl.ts). Written by
+  // the create's INSERT (expires_at), in the create transaction; a runner
+  // create's comes from its plan (runners/apiRunner.ts planRunner).
+  ttl_seconds:        ttlSecondsSchema.optional(),
+  // The runner shorthand: expanded by the wrapper into the fields above before
+  // this parse, so a body here never carries it (runners/apiRunner.ts planRunner).
+  runner:             z.unknown().optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
   // inherit the template's region, else anywhere. Validated against the region
@@ -849,9 +962,10 @@ const CreateBody = z.object({
   // Host pool (src/hostPools.ts) — e.g. 'fast'. Placed on a host in that pool
   // when one has room; otherwise `pool_fallback` decides: 'any' (the default)
   // places on the general fleet, 'none' refuses with the no-capacity 503.
-  // Omitted (or 'general') = the general fleet only; a dedicated pool is never
-  // used for a create that does not name it. A dedicated pool needs a per-org
-  // grant (limits.org_overrides[org].pools). Not to be confused with the
+  // 'general' = the general fleet only. Omitted = the general fleet, or the
+  // org's default pool when an operator set one with its grant (orgDefaultPool,
+  // fallback 'any'). A dedicated pool needs a per-org grant
+  // (limits.org_overrides[org].pools). Not to be confused with the
   // reserved metadata.pool key below, which marks warm-pool VMs.
   pool:               poolNameSchema.optional(),
   pool_fallback:      poolFallbackSchema.optional(),
@@ -957,11 +1071,23 @@ const SandboxKeyBody = z.object({
   expires_at: z.string().datetime({ offset: true }).optional(),
 }).strict();
 
+/**
+ * The largest timeout_ms the exec routes ACCEPT. Not what applies: every
+ * accepted value is clamped to the request budget (MAX_EXEC_TIMEOUT_MS, ~85 s)
+ * and the response says so. It used to be 300000, refused with a 400 above
+ * that, which contradicts the clamp's own rule (admit a generous timeout, shrink
+ * the deadline): a benchmark harness that passes 600000 as a safety margin for
+ * a command that finishes in seconds got a 400 on every call (a benchmark client's
+ * cpu, fs-io and dax sandbox benchmarks, Dev 2026-12-04). One hour bounds the
+ * field to a sane number without refusing such callers.
+ */
+export const EXEC_TIMEOUT_FIELD_MAX_MS = 3_600_000;
+
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
   ),
-  timeout_ms: z.number().int().min(100).max(300000).default(30000),
+  timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
 });
 
 /**
@@ -1041,20 +1167,104 @@ const MIN_QUEUED_EXEC_MS = 1_000;
  * It is a ceiling, not the deadline: a request that has already spent part of
  * the budget gets what is left of it, which is what makes the total hold.
  *
+ * The exception is an org with long commands on (flags.exec_long_stream,
+ * execLongStreamEnabled; off by default): there an over-budget `timeout_ms`
+ * streams instead (STREAMED_EXEC_MAX_MS below), and a call at or under this is
+ * answered exactly as for every other org.
+ *
  * Work that genuinely needs longer belongs on POST /:id/processes, whose
  * deadline is enforced in the guest and needs no HTTP request held open.
  */
 export const MAX_EXEC_TIMEOUT_MS = EXEC_REQUEST_BUDGET_MS - EXEC_RPC_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
 
 /**
- * Stamp the request deadline. Called as the first thing a synchronous exec
- * handler does, because the budget is spent from the moment the request is
- * accepted — not from the moment we get around to running the command.
+ * LONG COMMANDS OVER ONE REQUEST: the longest command a streamed /exec runs.
+ * Per org, off by default: flags.exec_long_stream, or the org's own
+ * limits.org_overrides[org].execLongStream (execLongStreamEnabled). Off, a
+ * timeout_ms over MAX_EXEC_TIMEOUT_MS is clamped to it as it always was.
+ *
+ * A command asked to run longer than MAX_EXEC_TIMEOUT_MS used to be clamped to
+ * it and killed there: on Dev (2026-12-05) `sleep 100; echo done` with
+ * timeout_ms 150000 came back `timed_out` at 85.2 s. That is how a build step
+ * of a benchmark (or a customer's npm install) failed over /exec, the one call
+ * every SDK and adapter already makes, through adapters we cannot change.
+ *
+ * What binds at the edge is time to the first byte, not the length of the
+ * response: the proxy in front of the CP waits 90 s for response HEADERS
+ * (infra/caddy/Caddyfile response_header_timeout) and flushes every write
+ * (flush_interval -1); the CDN waits ~100 s between two reads. So such a call
+ * answers 200 at once, writes one space every STREAMED_EXEC_KEEPALIVE_MS until
+ * the outcome is known, then the JSON body the synchronous path would have sent
+ * (JSON allows leading whitespace). See streamExec.
+ *
+ * 290 s keeps the guest RPC (the command's deadline + EXEC_RPC_SLACK_MS) under
+ * the host-agent's backstop on the vsock connection exec travels
+ * (execVsockDeadline, 305 s, hosts/host-agent/cmd/host-agent/vsockrpc.go). A
+ * longer `timeout_ms` (the field accepts up to 3600000) is clamped to it, with the
+ * usual echo. src/exec.longstream.test.ts pins both numbers. Work that needs
+ * longer, or its output while it runs, belongs on POST /:id/processes.
  */
-function execBudget(startedAt: number = Date.now()) {
-  const deadlineAt = startedAt + EXEC_REQUEST_BUDGET_MS;
-  return { deadlineAt, remainingMs: () => deadlineAt - Date.now() };
+export const STREAMED_EXEC_MAX_MS = 290_000;
+
+/**
+ * The streamed call's own budget, for the same one-budget rule as the
+ * synchronous path (EXEC_REQUEST_BUDGET_MS): the direct attempt and a queued
+ * re-dispatch after a lost dial both spend out of it. Sized so a command handed
+ * STREAMED_EXEC_MAX_MS at the start of the budget fits with the guest RPC slack
+ * and the response reserve after it, as MAX_EXEC_TIMEOUT_MS fits the edge's.
+ */
+const STREAMED_EXEC_BUDGET_MS = STREAMED_EXEC_MAX_MS + EXEC_RPC_SLACK_MS + EXEC_RESPONSE_RESERVE_MS;
+
+/**
+ * How often a streamed exec writes its keepalive space. Far under both cuts it
+ * keeps alive (the proxy's 90 s, the CDN's ~100 s between reads) and under
+ * Bun's own idle timeout, so one late tick never costs the call.
+ * PT_EXEC_STREAM_KEEPALIVE_MS overrides it, read on every call, for tests.
+ */
+const STREAMED_EXEC_KEEPALIVE_MS = 15_000;
+function streamedExecKeepaliveMs(): number {
+  const n = Number(process.env.PT_EXEC_STREAM_KEEPALIVE_MS);
+  return Number.isFinite(n) && n > 0 ? n : STREAMED_EXEC_KEEPALIVE_MS;
 }
+
+/**
+ * How soon after dispatch a streamed call's lost connection still counts as a
+ * dial that never landed. isRetryableExecFailure reads a reset or a refused
+ * connection as "never delivered", which holds for a call that fails at once.
+ * A streamed command can fail that way 200 s into its run (a host-agent
+ * restart), and re-queueing it then runs it a second time. Within 5 s the
+ * command cannot have meaningfully run; past it the call answers exec_transport
+ * ("may still be running") instead of re-queueing. The synchronous path keeps
+ * its rule unchanged.
+ */
+const STREAMED_REQUEUE_WINDOW_MS = 5_000;
+
+/**
+ * The visibility timeout of a streamed call's queued row. sandbox.exec's own is
+ * 60 s (hostCommandPolicy.ts), after which the reaper fails an in_progress row:
+ * fine for a synchronous call, which never queues a command longer than its
+ * ~85 s budget allows, but it would fail a 240 s streamed command at 60 s. So
+ * the row is given its command's deadline, the host's dispatch slack, and this
+ * margin, never less than the op's default.
+ */
+const STREAMED_QUEUED_VISIBILITY_SLACK_S = 15;
+function streamedQueuedVisibilityS(queuedTimeoutMs: number): number {
+  return Math.max(policyFor('sandbox.exec').visibilityTimeoutS,
+    Math.ceil((queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS) / 1000) + STREAMED_QUEUED_VISIBILITY_SLACK_S);
+}
+
+/**
+ * Stamp a deadline. A synchronous exec handler calls this as the first thing it
+ * does, because the edge's budget is spent from the moment the request is
+ * accepted — not from the moment we get around to running the command. A
+ * streamed exec stamps its own (STREAMED_EXEC_BUDGET_MS) when its stream
+ * starts: from then on the edge is held by the keepalive, not by this clock.
+ */
+function execBudget(startedAt: number = Date.now(), totalMs: number = EXEC_REQUEST_BUDGET_MS) {
+  const deadlineAt = startedAt + totalMs;
+  return { deadlineAt, totalMs, remainingMs: () => deadlineAt - Date.now() };
+}
+type ExecBudget = ReturnType<typeof execBudget>;
 
 /**
  * The command deadline this request can still honour: what the caller asked
@@ -1092,15 +1302,54 @@ function clampEcho(clamped: boolean, timeoutMs: number) {
  * answered plain-text "error code: 502" and a bodiless 504, nothing an SDK
  * could surface. Not retryable: asking again runs the command again.
  */
-function execOutputTooLarge(): { error: string; code: 'output_too_large'; max_bytes: number } {
+function execOutputTooLarge(maxBytes?: number): { error: string; code: 'output_too_large'; max_bytes: number } {
+  // An org's own cap (execOutputMaxMiB) when its call was refused by one; every other call, 16 MiB as always.
+  const max = Number.isSafeInteger(maxBytes) && maxBytes! > 0 ? maxBytes! : MAX_RPC_REPLY_BYTES;
   return {
-    error: `the command ran, but its output (stdout and stderr together) is larger than the ${MAX_RPC_REPLY_BYTES / (1024 * 1024)} MiB one call can return, `
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${max / (1024 * 1024)} MiB one call can return, `
       + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
       + '(`cmd > /tmp/out.log 2>&1`) and download it with GET /v1/sandboxes/:id/files, or start it as a managed '
       + 'process (POST /v1/sandboxes/:id/processes) and page through its logs.',
     code: 'output_too_large',
-    max_bytes: MAX_RPC_REPLY_BYTES,
+    max_bytes: max,
   };
+}
+
+/**
+ * The 500 body of an /exec whose command ran but whose reply was not returned:
+ * cut off, not a valid reply, or refused when it started (ExecOutputBusy).
+ * Every one says the command ran and that sending it again is not a retry.
+ */
+function execRanNotReturnedBody(error: string, code: string, extra: Record<string, unknown>): Record<string, unknown> {
+  return { error, code, command_ran: true, retryable: false, ...extra };
+}
+
+/** A large reply refused when it started (execReplyBudget.ts): which bound, and how many it allows. */
+function execOutputBusyBody(e: ExecOutputBusy, extra: Record<string, unknown>): Record<string, unknown> {
+  return execRanNotReturnedBody(e.message, e.code, { limit_scope: e.scope, ...(e.limit !== null ? { limit: e.limit } : {}), ...extra });
+}
+
+/**
+ * /exec's 200 for a reply over 16 MiB: the guest's JSON passed through as it
+ * arrives, validated chunk by chunk, spliced into the answer (execLargeReply.ts),
+ * never held or parsed. The status goes out now, the body as the client reads
+ * it. A reply cut or turned invalid on the way, or a client below the minimum
+ * read rate, aborts the response (and stops the host and the guest).
+ */
+function largeExecResponse(c: any, reply: StreamedExecReply, extra: Record<string, unknown>): Response {
+  // The drain is ending every open stream (streamHolds.ts): this one would be
+  // cut at once after its 200, so it is refused before it, saying so.
+  if (streamsFinishing()) {
+    reply.body.cancel(new Error('the control plane is restarting')).catch(() => {});
+    return c.json(execOutputBusyBody(execOutputBusy('restarting', null), extra), EXEC_REPLY_CUT_STATUS);
+  }
+  const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  // Registered with the drain (streamHolds.ts), as a streamed call is: a deploy
+  // waits for it, bounded, and cuts it if it is still going.
+  let releaseHold = () => {};
+  const body = largeReplyBody(reply, extra, (failed) => { releaseHold(); restoreIdle(failed); }, undefined,
+    (cut) => { releaseHold = holdStream(() => cut(new Error('the control plane restarted while the exec reply was being sent'))); });
+  return c.body(body, 200, { 'content-type': 'application/json' });
 }
 
 // ── managed processes: request bodies ───────────────────────────────────────
@@ -1217,8 +1466,26 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
   return Number.isFinite(v) && v >= 2;
 }
 
+/** How long GET /:id/network/blocked waits for the host's answer. */
+const BLOCKED_READ_WAIT_MS = 5_000;
+
+type NetworkApplyResult =
+  /** `owned`: the tenant policy as stored (a runner's carries its mandatory deny entries too). */
+  | { ok: true; wire: NetworkPolicy; owned: NetworkPolicy; warning?: string; pending: boolean }
+  | { ok: false; response: Response };
+
+/** 409 for a sandbox whose state is moving: no stored policy can be promised to
+ *  the boot already in flight, and the caller can repeat the request once the
+ *  state settles. Same code and fields as before, plus `retryable`. */
+function policyStateBusy(c: any, state: string): Response {
+  return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state, retryable: true }, 409);
+}
+
 /**
- * Apply a network policy to a RUNNING sandbox and persist it.
+ * Apply a network policy to a RUNNING sandbox and persist it, or STORE it for a
+ * settled, not-running one (POLICY_STORE_STATES) so its next boot applies it.
+ * Every other state is a retryable 409: a boot or a stop is in flight, and no
+ * stored policy could be promised to it.
  *
  * The single write path behind both POST /:id/network and the legacy
  * POST /:id/egress-policy, so the two surfaces can never drift into enforcing
@@ -1259,9 +1526,7 @@ function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boole
  * leaked preview-URL token — is one of them. Losing that bump makes a revoked
  * token valid again.
  */
-async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
-  { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
-> {
+async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<NetworkApplyResult> {
   const auth = c.get('auth');
   // Capped concurrency, wrapping the WHOLE entry. This transaction stays open
   // across a host round trip AND asks the pool for a second connection from
@@ -1273,9 +1538,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     return await withPolicyApplySlot(String(auth?.orgId ?? ''), async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
-  return db.transaction(async (tx): Promise<
-    { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
-  > => {
+  return db.transaction(async (tx): Promise<NetworkApplyResult> => {
     await lockSandboxPolicy(tx, id);
 
     // Re-read on the locked handle rather than through loadSbx: loadSbx is a
@@ -1286,8 +1549,16 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     if (!sbx || sbx.deletedAt) {
       return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
     }
-    if (sbx.state !== 'running') {
-      return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
+    const storeOnly = (POLICY_STORE_STATES as readonly string[]).includes(sbx.state);
+    if (sbx.state !== 'running' && !storeOnly) return { ok: false, response: policyStateBusy(c, sbx.state) };
+    // A runner VM made with `runner` keeps its mining-pool deny entries through
+    // every replace (runners/apiRunner.ts runnerPolicy): they are stored and
+    // pushed with the caller's own, and a policy that would drop or override
+    // them is refused before anything is written.
+    if (isApiRunner(sbx.metadata)) {
+      const kept = runnerPolicy(policy);
+      if ('status' in kept) return { ok: false, response: c.json(kept.body, kept.status as any) };
+      policy = kept;
     }
 
     // Merge CP-owned transforms onto the requested tenant base before applying
@@ -1307,6 +1578,34 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
         }, 409) };
       }
       throw e;
+    }
+    // ── NOT RUNNING: store now, apply at the next boot ─────────────────────
+    // There is no TAP to push to. The row IS the policy the next boot gets:
+    // every fresh-TAP command reads `metadata` when it is enqueued
+    // (withEgressReplay), and every boot is enqueued after a claim UPDATE that
+    // moves the row out of POLICY_STORE_STATES. This UPDATE re-checks the state
+    // on the row it locks, so the two serialize: the policy commits first and
+    // the claim's command carries it, or the claim commits first and this
+    // matches nothing and answers a retryable 409. Never stored-but-skipped.
+    //
+    // `applied_at: null` marks it pending. The boot that carries it clears the
+    // mark (settlePendingPolicy, after the host reports `running`).
+    if (storeOnly) {
+      const stored = JSON.stringify({ network: { ...policy, applied_at: null } });
+      const rows = await tx.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET metadata = (coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb
+         WHERE ${sandboxes.id} = ${id}
+           AND ${sandboxes.state} IN (${sqlExpr.join(POLICY_STORE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)})
+           AND ${sandboxes.deletedAt} IS NULL
+        RETURNING ${sandboxes.id} AS id`) as unknown as unknown[];
+      if (!rows.length) {
+        const [now] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+        if (!now || now.deletedAt) return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
+        return { ok: false, response: policyStateBusy(c, now.state) };
+      }
+      return { ok: true, wire, owned: policy, pending: true };
     }
     // Enqueued on `db`, NOT on `tx`: the host reads host_commands from its own
     // connection, so a command inserted inside this transaction stays invisible
@@ -1349,7 +1648,7 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     await tx.update(sandboxes)
       .set({ metadata: sqlExpr`(coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'egress') || ${stored}::jsonb` })
       .where(eq(sandboxes.id, id));
-    return { ok: true, wire, warning };
+    return { ok: true, wire, owned: policy, warning, pending: false };
   }).catch((e: any) => {
     if (e instanceof PolicyLockBusyError) {
       return { ok: false as const, response: c.json({ error: e.message, code: 'policy_apply_busy' }, 409) };
@@ -1396,13 +1695,15 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number, 
  * the org's per-sandbox caps. The same checks as /resize, minus the
  * admin bypass (the range is shown to the org).
  */
-function liveLimits(row: { orgId?: string }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
+function liveLimits(row: { orgId?: string; metadata?: unknown }, root: boolean, tplMin: { cpu?: number | null; ramMb?: number | null } | null) {
   const lim = row.orgId ? orgSpecLimits(row.orgId) : null;
   const m = sandboxSpecMin();
+  // An API runner VM: its runner size limit too, as /resize holds it to.
+  const runnerMax = row.orgId && isApiRunner(row.metadata) ? apiRunnerCaps(row.orgId).maxVcpu : Infinity;
   return {
     minCpu: Math.max(m.cpu, tplMin?.cpu ?? 0),
     minRamMb: Math.max(m.ramMb, tplMin?.ramMb ?? 0),
-    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX),
+    maxCpu: Math.min(RESIZE_CPU_SCHEMA_MAX, lim?.maxCpu ?? RESIZE_CPU_SCHEMA_MAX, runnerMax),
     maxRamMb: Math.min(root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB, lim?.maxRamMb ?? Infinity),
   };
 }
@@ -1481,6 +1782,111 @@ async function lockedPoolRecheck(
   if (pv) throw new PoolRefusedError(pv);
 }
 
+// ── CLONE AND FORK WITH FEWER ROUND TRIPS (org setting spawnFewerRoundTrips) ──
+//
+// WHY. POST /:id/clone answered in 887-914 ms on prod (2026-12-05) while its
+// host needed ~500 ms: about fifteen sequential database round trips at ~20 ms
+// each (one more for a write), most of them reads that depend on nothing but
+// the request. Fork pays the same chain around its snapshot.
+//
+// WHAT CHANGES, for an org with the setting (and nothing for any other):
+//   - once the source row is loaded and authorised, the reads that follow it
+//     (the credit gate, the org pool, the root-volume and mount probes, the
+//     snapshot, the template) are sent together instead of one after another
+//     (copyReadsAhead): the same queries, each still judged at its own place, in
+//     the original order, so which refusal wins when two apply is unchanged and
+//     a read whose turn never comes is dropped. A missing or foreign source
+//     costs its one read, and a memory fork none of these;
+//   - the insert transaction sends its spawn-lock, its locked pool count and
+//     BEGIN as one flight, then the child row, its host command and its billing
+//     anchor with COMMIT as a second (copyInsertPipelined). The order on the
+//     wire, and so on the connection, is the order the awaits had, and the
+//     count still runs only once the lock is held (statements on one connection
+//     run in order; each takes its own snapshot under READ COMMITTED);
+//   - the command's egress-replay read of the row inserted a statement earlier
+//     is replaced by that row's own values (hostCommandPolicy.ts
+//     cloneCommandInsert); and the first vsock cid is drawn without a probe, the
+//     unique index arbitrating as it already does for the race the probe cannot
+//     close (scheduler.ts writeWithVsockCid).
+
+/** The source template's whole row for clone and fork: the base path and the
+ *  spawnFewerRoundTrips read-ahead read it through this one site, once per
+ *  request either way (dbEgress.guard counts code sites of whole-row reads). */
+function copySourceTemplateRow(templateId: string) {
+  return db.select().from(templates).where(eq(templates.id, templateId)).limit(1);
+}
+
+/**
+ * The pre-transaction reads of a clone or fork, sent together once the source
+ * row is loaded and authorised (loadSbx scopes it to the caller): a missing or
+ * foreign id costs the one read it always did. The same queries the route
+ * sends one after another, each awaited at its own place.
+ */
+function copyReadsAhead(auth: AuthCtx, id: string, sbx: { orgId: string; cpu: number; ramMb: number; diskGb: number; templateId: string },
+  opts: { snapshot?: { id: string | null }; template?: boolean }) {
+  const quiet = <T>(p: Promise<T>): Promise<T> => { p.catch(() => {}); return p; };
+  return {
+    credit: auth.role !== 'admin' ? quiet(creditGateCached(auth.orgId)) : null,
+    pool: quiet(poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb)),
+    root: quiet(import('../vol/rootVolume').then((m) => m.isRootSandbox(id))),
+    blocking: quiet(mountsBlockingMemoryClone(id)),
+    snapshot: opts.snapshot ? quiet(Promise.resolve(opts.snapshot.id
+      ? db.select().from(snapshots).where(and(eq(snapshots.id, opts.snapshot.id), eq(snapshots.sandboxId, id))).limit(1)
+      : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1))) : null,
+    template: opts.template ? quiet(Promise.resolve(copySourceTemplateRow(sbx.templateId))) : null,
+  };
+}
+
+/**
+ * lockedPoolRecheck with the lock and the count sent as one flight. The count
+ * is behind the lock on the same connection, so it runs once the lock is held
+ * and counts what every earlier holder committed, exactly as when it waited
+ * for the lock's reply first.
+ */
+async function lockedPoolRecheckPipelined(
+  tx: { send: (q: any[]) => Promise<any[]> },
+  sbx: { orgId: string; region: string | null; cpu: number; ramMb: number; diskGb: number },
+): Promise<void> {
+  const key = `sbx-spawn:${sbx.orgId}:${normalizeToPublicRegion(sbx.region) ?? 'any'}`;
+  const pool = effectiveOrgPool(sbx.orgId, await regionSupply());
+  const [, usage] = await tx.send([sqlExpr`select pg_advisory_xact_lock(hashtext(${key}))`, orgPoolUsageStatement(sbx.orgId)]);
+  const pv = poolViolationForUsage(pool, orgPoolUsageOf(usage), sbx.cpu, sbx.ramMb, sbx.diskGb);
+  if (pv) throw new PoolRefusedError(pv);
+}
+
+/**
+ * The clone/fork insert transaction in two flights (see above): the locked pool
+ * re-check, then the child row, its sandbox.clone command and its billing
+ * anchor with COMMIT. Returns the vsock cid the child got.
+ */
+function copyInsertPipelined(
+  sbx: { orgId: string; region: string | null; cpu: number; ramMb: number; diskGb: number; hostId: string | null },
+  // The child's values, as the ordinary transaction inserts them (region may be SQL).
+  row: (cid: number) => { id: string; metadata: Record<string, unknown>; [column: string]: unknown },
+  payload: (cid: number) => Record<string, unknown>,
+  // Where the child goes (a clone: the source's host; a create from a durable snapshot: the snapshot's), and
+  // the snapshot that must still be there when the child is written (FOR SHARE until the commit, as the
+  // ordinary transaction's read: gone, the transaction rolls back and SnapshotGoneError is thrown).
+  at: { hostId?: string; snapshotId?: string | null } = {},
+): Promise<number> {
+  const hostId = at.hostId ?? sbx.hostId!;
+  const snapshotHeld = at.snapshotId
+    // The detail names a column (held.n): a constant one is folded when the statement is planned, and the
+    // refusal's cast then fails whatever the condition says.
+    ? sqlExpr`SELECT ${refuseWhen(sqlExpr`held.n = 0`, sqlExpr`'snapshot_gone ' || held.n::text`)} AS refused
+        FROM (SELECT count(*) AS n FROM (SELECT 1 FROM snapshots WHERE id = ${at.snapshotId} FOR SHARE) s) held`
+    : null;
+  return writeWithVsockCid(hostId, (cid) => pipelinedTransaction(db, async (tx) => {
+    await lockedPoolRecheckPipelined(tx, sbx);
+    const values = row(cid);
+    const command = await cloneCommandInsert({
+      hostId, sandboxId: values.id, op: 'sandbox.clone', payload: payload(cid),
+      replayKnown: { metadata: values.metadata, hasLiveSecrets: false, hasVolMounts: false, secretPolicyV: null },
+    }, tx);
+    await tx.send([...(snapshotHeld ? [snapshotHeld] : []), tx.insert(sandboxes).values(values as typeof sandboxes.$inferInsert), command.insert, ensureWatermarkStatement(values.id, new Date())], { commit: true });
+  }).catch((e) => { if (snapshotHeld && refusalDetail(e)?.startsWith('snapshot_gone')) throw new SnapshotGoneError(); throw e; }), { firstUnprobed: true });
+}
+
 // Reject path inputs that escape the intended subtree. The actual filesystem
 // is jailed to the VM, so an attacker can't read host files via these — but
 // `..` lets a sandbox user reach across `/workspace` into `/etc` or `/root`
@@ -1515,14 +1921,80 @@ function sanitiseGuestPath(p: string | undefined, fallback = '/'): string {
 const EXEC_RETRY_NEVER = /timeout|timed out|deadline|abort/i;
 const EXEC_RETRY_TRANSPORT = /ECONNREFUSED|ECONNRESET|EPIPE|ENOENT|connection refused|connection reset|socket hang up|unreachable|not ready/i;
 
+const execErrorText = (err: unknown): string => {
+  const e = err as any;
+  return `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
+};
+
 /** Exported for tests: the classification is pure, the transport is not. */
 export function isRetryableExecFailure(err: unknown): boolean {
   // The guest ran the command and answered; the answer was too big to carry.
   if (isRpcReplyTooLarge(err)) return false;
-  const e = err as any;
-  const text = `${e?.name ?? ''} ${e?.code ?? ''} ${e?.message ?? (typeof err === 'string' ? err : '')}`;
+  // The reply had begun to arrive, so the command ran (isExecReplyCut), or the
+  // request had reached the guest and no reply came back, so it may have run
+  // (isExecOutcomeUnknown). A reset there reads ECONNRESET exactly like a dial
+  // that never landed, and sending it again ran the command twice.
+  if (rpcReplyStarted(err) || rpcRequestDelivered(err)) return false;
+  const text = execErrorText(err);
   if (EXEC_RETRY_NEVER.test(text)) return false;
   return EXEC_RETRY_TRANSPORT.test(text);
+}
+
+/**
+ * The command ran and its reply was cut on the way back: the host agent had
+ * answered 2xx (it writes its status line only once it holds the guest's whole
+ * reply, and the guest replies only once the command has exited), or, on the
+ * same-box path, the guest had sent a byte, and then the connection reset or
+ * the body came up short. Answered exec_reply_cut, never sent again. A timeout
+ * or abort keeps its own answer (exec_timeout), as before.
+ */
+export function isExecReplyCut(err: unknown): boolean {
+  return rpcReplyStarted(err) && !isRpcReplyTooLarge(err) && !EXEC_RETRY_NEVER.test(execErrorText(err));
+}
+
+/**
+ * The request reached the guest and the connection was lost before any reply
+ * byte came back: the host agent's "vsock read header:" 502 (its write to the
+ * guest had succeeded), or, on the same-box path, a completed send. The command
+ * may have run, or may still be running. Answered exec_transport with
+ * command_ran: null, never sent again. A timeout keeps exec_timeout. The dial
+ * and the write are unmarked and still go to the queue.
+ */
+export function isExecOutcomeUnknown(err: unknown): boolean {
+  return rpcRequestDelivered(err) && !rpcReplyStarted(err) && !isRpcReplyTooLarge(err)
+    && !EXEC_RETRY_NEVER.test(execErrorText(err));
+}
+
+/**
+ * HTTP status of exec_reply_cut and exec_transport (and of a large reply that was not valid or had no
+ * stream slot: exec_reply_invalid, exec_output_busy). 500, not 502: Cloudflare in front of the API
+ * replaces a 502's body with its own text/plain "error code: 502" (and a 504's
+ * with nothing), which would hide `command_ran: true` from every caller; a
+ * 500's body passes through. Not 503, which tells clients to retry.
+ */
+export const EXEC_REPLY_CUT_STATUS = 500;
+export const EXEC_TRANSPORT_STATUS = 500;
+
+/** One line of an exec transport error, for the journal. */
+const execLogText = (e: any): string => String(e?.message ?? e).replace(/\s+/g, ' ').trim().slice(0, 160);
+
+/**
+ * exec_transport: the command was sent and no answer came back, so whether it
+ * ran is unknown (command_ran: null). Never sent again: it may still be running.
+ */
+function execTransport(error: string): { error: string; code: 'exec_transport'; retryable: false; command_ran: null } {
+  return { error, code: 'exec_transport', retryable: false, command_ran: null };
+}
+
+/** The body of a cut reply: the command ran, so asking again runs it again. */
+function execReplyCut(): { error: string; code: 'exec_reply_cut'; retryable: false; command_ran: true } {
+  return {
+    error: 'the command ran in the sandbox, but its reply was cut off on the way back, so its output and exit code are lost. '
+      + 'It was not run again; sending the call again runs the command again.',
+    code: 'exec_reply_cut',
+    retryable: false,
+    command_ran: true,
+  };
 }
 
 // Wrap execInvm with one retry, but ONLY for the never-delivered case above.
@@ -1636,6 +2108,40 @@ function bumpActivity(sandboxId: string): void {
   // Setting a timestamp to now is safe to repeat after a dropped connection.
   retryIdempotentWrite(() => db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`))
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
+}
+
+// The region's supply as a create reads it (the org pool's share ceiling,
+// orgPool.ts). An entry at least half its 30 s TTL old is answered as it is and
+// read again in the background (regionSupply `ahead`), so under steady traffic
+// no create waits for that read; before, one create per 30 s per control plane
+// paid it in line. The answer is the cached supply either way, never older than
+// the TTL.
+const createSupply = () => regionSupply(db, Date.now(), true);
+
+// A create's template last_used_at bump (seedBaker's use-driven resolution).
+// THROTTLED IN SQL: it only writes when the stamp is over 2 minutes old, so a
+// burst of spawns from one hot template collapses to a single row write instead
+// of N row-lock contentions — the baker only needs minute-granularity recency.
+// THROTTLED HERE TOO: the SQL throttle still cost every create a request-pool
+// connection and a round trip (~55 ms for a write on prod) to change nothing.
+// This process sends it at most once per template per 2 minutes; the SQL
+// throttle stays for the other control planes. A send that fails is forgotten,
+// so the next create sends it again, as before.
+const TEMPLATE_USE_BUMP_MS = 120_000;
+const templateUseBumped = new Map<string, number>();
+function bumpTemplateLastUsed(tplId: string): void {
+  const now = Date.now();
+  if (now - (templateUseBumped.get(tplId) ?? 0) < TEMPLATE_USE_BUMP_MS) return;
+  if (templateUseBumped.size > 10_000) templateUseBumped.clear();   // unbounded-growth backstop
+  templateUseBumped.set(tplId, now);
+  fireForget('bump-last-used',
+    dbGlobal.update(templates).set({ lastUsedAt: new Date() })
+      .where(sqlExpr`${templates.id} = ${tplId} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
+      .then(() => undefined)
+      .catch((e: any) => {
+        if (templateUseBumped.get(tplId) === now) templateUseBumped.delete(tplId);
+        console.warn(`[spawn] last_used bump ${tplId}: ${e?.message ?? e}`);
+      }));
 }
 
 // Wrap fire-and-forget promises so failures land in journalctl instead of
@@ -2160,8 +2666,15 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * Markers other services find their own sandboxes by: `browser_id` is the
  * browser a sandbox was made for, and deleting the browser deletes every live
  * sandbox carrying it (browsers/service.ts deleteSandboxes), so a copy that
- * carried it would be deleted with someone else's browser. `probationProbe`
- * marks a host-probation probe, which probation.ts evaluates and removes.
+ * carried it would be deleted with someone else's browser. `browser_profile_id`
+ * is that browser's saved profile, which keys its residential session
+ * (residentialGrants.ts browserProfileOf); a copy is no browser and gets its
+ * own. `probationProbe` marks a host-probation probe, which probation.ts
+ * evaluates and removes. `residentialProvider` (and `residentialProviderMovedAt`)
+ * is the provider the source's residential grants come from (residentialGrants.ts);
+ * a copy has its own session and gets its provider on its own first grant.
+ * `residentialSession` is which exit of the source's session it had; a copy's
+ * session starts at its own first exit.
  *
  * Restart and heal records (boxRestart.ts): `restart` is the box's restart in
  * progress, which the reconciler drives (advanceRestarts) and GET /:id shows;
@@ -2173,14 +2686,18 @@ function parseRootForkBody(c: any, raw: unknown): RootForkOpts | Response {
  * which the reconciler deletes once its builder stops beating.
  */
 const UNCARRIED_METADATA = new Set([
-  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res',
+  'pool', 'maintenance', 'vmDisk', 'diskGrow', 'liveResize', 'liveResizeRange', 'res', 'browserBillingHeld',
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
   'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
+  LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
-  'browser_id', 'probationProbe',
+  'browser_id', 'browser_profile_id', 'probationProbe',
+  'residentialProvider', 'residentialProviderMovedAt', 'residentialSession', 'residentialExitKey', 'residentialExitRaceUntil',
+  // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
+  'runner', 'runner_size', 'runner_image',
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -2314,6 +2831,199 @@ async function growRootDiskLive(c: any, auth: AuthCtx, sbx: SandboxRow, newDisk:
   return c.json({ ...base, applies_at: 'pending', message: 'the host has not finished the grow yet; it is sent again until it lands' }, 202);
 }
 
+/** One of the caller's org's snapshots (an operator: any org's), with its sandbox, deleted or not. */
+async function loadOrgSnapshot(auth: AuthCtx, snapId: string) {
+  const [r] = await db.select({ snap: snapshots, sbx: sandboxes }).from(snapshots)
+    .innerJoin(sandboxes, eq(sandboxes.id, snapshots.sandboxId))
+    .where(and(eq(snapshots.id, snapId), orgScope(auth, sandboxes))).limit(1);
+  return r ?? null;
+}
+
+/**
+ * Delete one snapshot: settle its storage bill and remove its row in one
+ * transaction, then tell the host holding it to remove the dir. Shared by
+ * DELETE /:id/snapshots/:snapId and DELETE /snapshots/:snapId.
+ */
+async function deleteSnapshotRow(c: any, auth: AuthCtx, sbx: typeof sandboxes.$inferSelect, snap: typeof snapshots.$inferSelect): Promise<Response> {
+  const id = sbx.id;
+  const snapId = snap.id;
+  // A user snapshot is billed up to the moment it goes: its tail settles in
+  // the transaction that removes the row, so there is no unbilled gap and no
+  // row left for the sweep to find. That runs BEFORE the host is told to
+  // remove the blob: a settle that cannot run (an enforcement lookup throws
+  // rather than forgive the debit) leaves the row, the blob and the bill as
+  // they were, and the caller retries. The other order removed the blob of a
+  // snapshot the API still listed. A crash after the commit leaves only the
+  // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
+  const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
+  const { shipKeys } = await import('../billingSettlementShip');
+  let keys: string[];
+  // Whether THIS request's DELETE removed the row (RETURNING gave it back).
+  // Two concurrent deletes both find the row above; only one removes it.
+  let removed = false;
+  try {
+    const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
+    keys = await db.transaction(async (tx) => {
+      const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
+      const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
+      removed = gone.length > 0;
+      return owed;
+    });
+  } catch (e: any) {
+    console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
+    return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
+  }
+  // The host that holds it: recorded on the row (a sandbox that resumed on
+  // another host left its snapshots behind), else the sandbox's own.
+  const holder = snap.hostId ?? sbx.hostId;
+  if (holder) {
+    await enqueueHostCommand({
+      hostId: holder,
+      sandboxId: id,
+      op: 'snapshot.delete',
+      payload: { sandboxId: id, snapshotId: snapId },
+    });
+  }
+  if (keys.length) await shipKeys(keys);
+  // snapshot.removed, once, by the request whose DELETE removed the row. Not
+  // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
+  // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
+  // A durable snapshot of a deleted sandbox announces its removal now: the
+  // sandbox's delete did not (snapshotsDurable.ts).
+  if (removed && (!sbx.deletedAt || snap.durable)) {
+    import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
+      fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
+  }
+  await audit(auth, 'snapshot.delete', snapId, c);
+  return c.json({ id: snapId, deleted: true });
+}
+
+/** The snapshot a from-snapshot restores was deleted before its child was written. */
+class SnapshotGoneError extends Error {}
+/** Tests only: a step run just before a restore's child is written (a concurrent snapshot delete, in its window). */
+export const restoreSnapshotHook: { beforeWrite: null | (() => Promise<void>) } = { beforeWrite: null };
+
+/**
+ * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
+ * the shared tail of POST /:id/clone and POST /from-snapshot
+ * (snapshotsDurable.ts). Reserves capacity on that host, then writes the child
+ * row, its sandbox.clone command and its billing anchor in one transaction.
+ * The source may be deleted (a durable snapshot): nothing here reads it beyond
+ * its row, and the host restores from the snapshot's own dir.
+ */
+async function restoreSnapshotAsNewSandbox(
+  c: any, auth: AuthCtx, sbx: SandboxRow, snapId: string, hostId: string, meta: Record<string, unknown>,
+  // ahead: the clone route's prefetch (spawnFewerRoundTrips): its template read, and the pipelined
+  // insert, which only a clone onto the source's own host takes (from-snapshot re-checks the
+  // snapshot inside its transaction, and may place on the snapshot's host).
+  // ahead.pipelined: the same two-flight insert for a create from a durable snapshot (its org's
+  // spawnFewerRoundTrips), onto the snapshot's host, with the snapshot held in the second flight.
+  opts: { requireSnapshot?: boolean; ahead?: { template?: Promise<any> | null; pipelined?: boolean } | false | null;
+    // The caller's [restore-timing] clock (POST /from-snapshot): marks `reserve`, `insert` (the template read and
+    // the insert transaction) and `audit` (the clone's audit row, written while the host boots).
+    timing?: PhaseClock } = {},
+): Promise<{ ok: true; id: string } | { ok: false; res: Response }> {
+  const newId = `sbx_${ulid()}`;
+  // A `sandbox:<id>` key's clone is born a child of its scope root, as its
+  // create would be — otherwise the key cannot read or delete what it just
+  // made (confinedCopyParent). Null for every unconfined caller: no change.
+  const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
+  // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
+  // clone (or a fork loop) can't overcommit the source host into OOM.
+  const ok = await reserveCapacity(hostId, {
+    cpu: sbx.cpu,
+    ramMb: sbx.ramMb,
+    diskGb: sbx.diskGb,
+    newPlacement: true,
+  });
+  opts.timing?.mark('reserve');
+  if (!ok) return { ok: false, res: c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503) };
+  const ahead = opts.ahead || null;
+  const [tpl2] = await (ahead ? ahead.template! : copySourceTemplateRow(sbx.templateId));
+  if (!tpl2) {
+    await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    return { ok: false, res: c.json({ error: 'template missing' }, 500) };
+  }
+  // Re-roll the vsock cid if a concurrent same-host placement grabbed it
+  // between allocation and write. The child row and host command are one
+  // transaction per attempt: no billed orphan child can escape if the
+  // enqueue fails.
+  let newCid: number;
+  await regionSupply();   // lockedPoolRecheck: warm before the lock
+  // The child row, ONE definition for both insert transactions below.
+  const cloneRow = (cid: number) => ({
+    id: newId,
+    // Operators may act across orgs. The child always belongs to its
+    // source sandbox's org.
+    orgId: sbx.orgId,
+    createdBy: auth.userId ?? null,
+    templateId: sbx.templateId,
+    // The host that holds the snapshot: the source's own for a clone, the
+    // snapshot's recorded host for a create from a durable snapshot.
+    hostId,
+    region: childRegion(sbx),
+    state: 'resuming',
+    lifecycleClaimedAt: sqlExpr`NOW()`,
+    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+    vsockCid: cid,
+    ...copiedLifecycle(sbx),
+    ...(cloneParent ? { parentId: cloneParent } : {}),
+    metadata: { ...meta, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
+  });
+  const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
+    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath });
+  // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
+  // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
+  // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
+  if (completePipelinedCloneEnabled(sbx.orgId)) noteBoot(newId, sbx.orgId);
+  try {
+    // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
+    // onto the source's own host only.
+    if (restoreSnapshotHook.beforeWrite) await restoreSnapshotHook.beforeWrite();
+    if (ahead && hostId === sbx.hostId && !opts.requireSnapshot) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload);
+    else if (ahead && ahead.pipelined) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload, { hostId, snapshotId: opts.requireSnapshot ? snapId : null });
+    else newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
+      await lockedPoolRecheck(tx, sbx);
+      // from-snapshot: the snapshot must still be there when the child is
+      // written (FOR SHARE holds off a concurrent delete until the commit).
+      if (opts.requireSnapshot) {
+        const [still] = await tx.select({ id: snapshots.id }).from(snapshots).where(eq(snapshots.id, snapId)).limit(1).for('share');
+        if (!still) throw new SnapshotGoneError();
+      }
+      await tx.insert(sandboxes).values(cloneRow(cid));
+      await enqueueHostCommand({
+        hostId,
+        sandboxId: newId,
+        op: 'sandbox.clone',
+        payload: clonePayload(cid),
+      }, tx);
+      // The billing anchor, in the SAME transaction as the child row — the
+      // pattern POST /v1/sandboxes was already moved to. After the commit it
+      // was a window: the sampler INNER JOINs this table, so a crash or a DB
+      // blip between the commit and the call minted a RUNNING clone billing $0
+      // until the reconciler's repair sweep adopted it at now(), forfeiting
+      // everything it had run. The error was swallowed by a .catch, so nothing
+      // even said so.
+      await ensureWatermark(newId, new Date(), tx);
+    }));
+  } catch (error: any) {
+    await releaseCapacity(hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    if (error instanceof PoolRefusedError) return { ok: false, res: c.json(poolExceededBody(error.refusal), 429) };
+    if (error instanceof SnapshotGoneError) return { ok: false, res: err(c, 404, 'snapshot_not_found', 'snapshot not found') };
+    return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
+  }
+  opts.timing?.mark('insert');
+  wakeHost(hostId);
+  await audit(auth, 'sandbox.clone', newId, c);
+  opts.timing?.mark('audit');
+  // Clone and fork used to write NO billing anchor: no sandbox.create row and
+  // no watermark, so the sampler fell back to created_at for them and the
+  // "emitCreate always writes a row" comment in billing.ts was false for two
+  // production paths.
+  fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+  return { ok: true, id: newId };
+}
+
 /**
  * Clone or fork of a sandbox whose root disk is a volume: no memory image is
  * involved. A running source commits its root disk first, the head is forked
@@ -2388,9 +3098,11 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
   const copyParent = confinedCopyParent(sbx, confinementRoots(auth));
   if (copyParent) body.parent_id = copyParent;
   // Same host-pool request as the source, so a fork of a pooled box is placed
-  // like the box was.
-  const srcPool = poolPlacementOf(sbx);
-  if (srcPool.pool) { body.pool = srcPool.pool; body.pool_fallback = srcPool.poolFallback; }
+  // like the box was, while the org may still use that pool. A pool whose grant is
+  // gone (or an org default since removed, orgDefaultPool) is not re-asked for: the
+  // copy is then a create that names no pool (403 pool_not_enabled otherwise, for a
+  // pool the caller never named).
+  Object.assign(body, inheritedPoolFrom(cfgJson<unknown>(K.ORG_OVERRIDES), sbx));
   const qs = c.req.query('wait_for_state') ? `?wait_for_state=${encodeURIComponent(c.req.query('wait_for_state'))}` : '';
   // The source's network policy rides in the context, as the root-volume grant
   // does: the create applies it to the TAP before the copy boots, so a copy of
@@ -2409,6 +3121,10 @@ async function forkRootVolumeSandbox(c: any, auth: AuthCtx, sbx: SandboxRow, via
         mounts: paths,
       }, res.status);
     }
+    // The fork exists whatever the create answered (the reaper removes it): sent again, this copy
+    // would fork the root disk again, so a refusal the SDKs would otherwise re-send says not to
+    // (a 503 `capacity`, or the create's own `retryable: true` for a database failure before its COMMIT).
+    if (res.status === 429 || res.status >= 500) return c.json({ ...out, retryable: false }, res.status);
     return c.json(out, res.status);
   }
   await audit(auth, via === 'clone' ? 'sandbox.clone' : 'sandbox.fork', String(out.id ?? ''), c);
@@ -2448,6 +3164,9 @@ type ExposedPort = {
   /** tcp + direct only: the same port on the sandbox's own host, one hop and no
    *  control plane in the path. It follows the host: re-read it after a move. */
   direct?: boolean; direct_host?: string; direct_url?: string;
+  /** http, private: the same URL on the sandbox's own host (direct routing, directUrl.ts), when its
+   *  org holds the grant and the host serves it. */
+  url_direct?: string;
 };
 /**
  * What exposePorts' unlocked fast path reads: metadata.exposures and
@@ -2516,6 +3235,20 @@ export async function mintExposedPortUrl(
   sbxId: string, port: number, ttlSeconds: number,
 ): Promise<{ url: string; expiresAt: Date } | null> {
   const [cur] = await db.select(EXPOSE_FAST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+  return mintFromExposure(sbxId, port, ttlSeconds, cur);
+}
+
+/** The exposure columns (EXPOSE_FAST_COLUMNS) of one sandbox, as read. */
+export type ExposureRow = { exposures: Record<string, any> | null; revokedGenerations: Record<string, any> | null; exposedPorts: number[] | null; region: string | null };
+
+/**
+ * mintExposedPortUrl from a row the caller already read (EXPOSE_FAST_COLUMNS, inside the transaction
+ * that wrote the exposure: browsers/warmPool.ts claimPooled with a fast claim): the same checks, the
+ * same token. Null when the port is not exposed privately at an unrevoked generation.
+ */
+export async function mintFromExposure(
+  sbxId: string, port: number, ttlSeconds: number, cur: ExposureRow | undefined,
+): Promise<{ url: string; expiresAt: Date } | null> {
   const e = cur?.exposures?.[String(port)] as { public?: unknown; protocol?: unknown; generation?: unknown } | undefined;
   if (!cur || !(cur.exposedPorts ?? []).includes(port) || !e || typeof e !== 'object') return null;
   if (e.public !== false || e.protocol === 'tcp' || typeof e.generation !== 'number' || !Number.isInteger(e.generation)) return null;
@@ -2524,6 +3257,84 @@ export async function mintExposedPortUrl(
   const expiresAt = new Date((Math.floor(Date.now() / 1000) + ttlSeconds) * 1000);
   const token = await mintHmacToken(sbxId, port, ttlSeconds, e.generation);
   return { url: `${httpBaseUrl(hostFor(port, regionLabelOf(cur.region)))}?t=${token}`, expiresAt };
+}
+
+// The pieces of exposePorts' write that a create's own INSERT shares (createExposures), so the
+// two cannot drift: a port's next generation, the cap, an http port's record and its answer.
+/** A port's next generation: its current one, never below its last revoke. */
+function nextExposureGeneration(meta: any, port: number): number {
+  const prev = meta.exposures[String(port)] ?? {};
+  const revokedGen = meta.revoked_generations?.[String(port)] ?? 0;
+  return Math.max(prev.generation ?? 0, revokedGen);
+}
+/** Whether exposing `reqs` takes the sandbox past EXPOSURES_PER_SANDBOX. */
+function overExposureCap(exposures: Record<string, unknown>, reqs: ExposeReq[]): boolean {
+  const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in exposures)));
+  return adding.size > 0 && Object.keys(exposures).length + adding.size > EXPOSURES_PER_SANDBOX;
+}
+/** An http port's metadata.exposures record: exactly what the unchanged fast path reads as its own. */
+function httpExposureRecord(req: ExposeReq, generation: number) {
+  const isPublic = req.public ?? false;
+  return { public: isPublic, has_token: !isPublic, generation };
+}
+/** An http port's answer: its URL on `host`, with a token for a private one. */
+async function httpExposedPort(sbxId: string, req: ExposeReq, generation: number, host: string, httpBaseUrl: (host: string) => string): Promise<ExposedPort> {
+  const isPublic = req.public ?? false;
+  let url = httpBaseUrl(host);
+  let token: string | undefined;
+  if (!isPublic) {
+    token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
+    url = `${url}?t=${token}`;
+  }
+  return { port: req.port, url, token, public: isPublic, protocol: 'http' };
+}
+
+/**
+ * A create's http exposures, written by its own INSERT instead of by exposePorts after the host's
+ * running report: that was a read, then a locked read, an UPDATE and a COMMIT, 4 sequential round
+ * trips between the report and the answer of every create that exposes a port (every browser create:
+ * its CDP port). exposePorts' locked write applied to the row being inserted (`metadata` is that row's,
+ * a caller's own exposures and revoked generations included), so the row is the one exposePorts
+ * would leave. Null (exposePorts after the report, as before) for any tcp port, which takes a lock all
+ * of a region's tcp exposes share, and for a list over EXPOSURES_PER_SANDBOX, which is refused there.
+ * `generations` is each request's, in order, for createdExposures.
+ *
+ * One difference from exposing after the report: a waited create that does not end running (its wait
+ * ran out, 202, or the box failed to start) keeps the exposures it asked for, and answers no URL. Before,
+ * it exposed nothing. A private port still takes a token only the API mints (POST /:id/expose, which then
+ * writes nothing), and the edge never wakes a failed box.
+ */
+type CreateExposures = { metadata: Record<string, unknown>; exposedPorts: number[]; generations: number[] };
+function createExposures(metadata: Record<string, unknown>, reqs: ExposeReq[]): CreateExposures | null {
+  if (!reqs.length || reqs.some((r) => r.protocol === 'tcp')) return null;
+  const meta: any = { ...metadata };
+  meta.exposures = { ...(meta.exposures ?? {}) };
+  if (overExposureCap(meta.exposures, reqs)) return null;
+  const ports = new Set<number>();
+  const generations: number[] = [];
+  for (const req of reqs) {
+    ports.add(req.port);
+    const generation = nextExposureGeneration(meta, req.port);
+    meta.exposures[String(req.port)] = httpExposureRecord(req, generation);
+    generations.push(generation);
+  }
+  return { metadata: meta, exposedPorts: Array.from(ports), generations };
+}
+
+/**
+ * The answer's `exposed` for exposures createExposures wrote, once the box runs: what exposePorts
+ * answers for them, from the row's region as the create's transaction read it, with no database
+ * read. The tokens are minted now, so a URL's ttl_seconds counts from the answer, as before.
+ */
+async function createdExposures(sbxId: string, reqs: ExposeReq[], generations: number[], region: string | null): Promise<ExposedPort[]> {
+  const { regionLabelOf, hostFor, httpBaseUrl } = previewUrlParts(sbxId);
+  const regionLabel = regionLabelOf(region);
+  const out: ExposedPort[] = [];
+  for (const [i, req] of reqs.entries()) out.push(await httpExposedPort(sbxId, req, generations[i]!, hostFor(req.port, regionLabel), httpBaseUrl));
+  // As exposePorts after its write. The row was born with these exposures, so any route read of it has
+  // them; this only keeps the step exposePorts took.
+  forgetRoute(sbxId);
+  return out;
 }
 
 async function exposePorts(
@@ -2629,15 +3440,13 @@ async function exposePorts(
       const [h] = await tx.execute(sqlExpr`SELECT h.public_ip AS public_ip FROM sandboxes s JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}`) as unknown as Array<{ public_ip: string | null }>;
       return (hostIp = h?.public_ip ?? null);
     };
-    const adding = new Set(reqs.map((r) => String(r.port)).filter((p) => !(p in meta.exposures)));
-    if (adding.size > 0 && Object.keys(meta.exposures).length + adding.size > EXPOSURES_PER_SANDBOX) {
+    if (overExposureCap(meta.exposures, reqs)) {
       throw new ExposureLimit(`a sandbox can hold at most ${EXPOSURES_PER_SANDBOX} exposed ports`);
     }
     for (const req of reqs) {
       ports.add(req.port);
       const prev = meta.exposures[String(req.port)] ?? {};
-      const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
-      const generation = Math.max(prev.generation ?? 0, revokedGen);
+      const generation = nextExposureGeneration(meta, req.port);
       const host = hostFor(req.port, regionLabel);
       if (req.protocol === 'tcp') {
         // Re-exposing keeps the address: a game server's players keep theirs.
@@ -2675,15 +3484,9 @@ async function exposePorts(
         });
         continue;
       }
-      const isPublic = req.public ?? false;
-      let url = httpBaseUrl(host);
-      let token: string | undefined;
-      if (!isPublic) {
-        token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
-        url = `${url}?t=${token}`;
-      }
-      meta.exposures[String(req.port)] = { public: isPublic, has_token: !isPublic, generation };
-      out.push({ port: req.port, url, token, public: isPublic, protocol: 'http' });
+      const exposedPort = await httpExposedPort(sbxId, req, generation, host, httpBaseUrl);
+      meta.exposures[String(req.port)] = httpExposureRecord(req, generation);
+      out.push(exposedPort);
     }
     // One UPDATE covers exposedPorts + metadata for all requested ports.
     await tx.update(sandboxes).set({
@@ -2728,8 +3531,13 @@ function normalizeWaitTarget(target: string | undefined): string | undefined {
   return target === 'paused' ? 'stopped' : target;
 }
 
+/** The state maybeWait waits for on this request, if any. */
+function waitTargetOf(c: any, bodyWait?: boolean): string | undefined {
+  return normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+}
+
 async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean, opts: WaitOpts = {}): Promise<string> {
-  const target = normalizeWaitTarget(c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined));
+  const target = waitTargetOf(c, bodyWait);
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000, opts.maxMs ?? 60000);
   return waitForSandboxTarget(sbxId, currentState, target, timeoutMs, opts);
@@ -3123,6 +3931,17 @@ export async function sandboxEnvCached(
  * per call, but writes are rare and exec is the hot path, so the cost lands on
  * the right side.
  */
+/** Tests only: hold a row for this sandbox in the cache as loadSbxCached would (the `${orgId}:${id}` bucket). */
+export function __primeSbxCacheForTests(orgId: string, id: string): void {
+  sbxCache.set(`${orgId}:${id}`, { row: undefined, expires: Date.now() + 60_000 });
+}
+/** Tests only: whether any org bucket still holds a cached row for this sandbox. */
+export function __sbxCachedForTests(id: string): boolean {
+  const suffix = `:${id}`;
+  for (const k of sbxCache.keys()) if (k.endsWith(suffix)) return true;
+  return false;
+}
+
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
@@ -3135,6 +3954,89 @@ export function invalidateSbx(id: string): void {
   // a lifecycle write must not be signed with the state from before it.
   forgetPreviewRoute(id);
 }
+
+/**
+ * flags.exec_route_prime: what a host's running report hands the exec path. The
+ * transition UPDATE in api/hosts.ts returns the row (every column but env_vars,
+ * as loadSbxCached reads it) and its host's address and region in the same
+ * statement, so storing them costs no round trip.
+ *
+ * WHY. Under a burst a client creates sandboxes and runs one command on each as
+ * soon as the create answers. That first exec found every per-sandbox cache
+ * cold and waited for three reads in a row before it dialled the host: the
+ * host region (sandboxRegionRouter), the row (loadSbxCached), the host address
+ * (vsockProxyURLFor). Prod 2026-12-07, 100 creates each followed by one exec:
+ * exec p50 403 ms, p95 671 ms against ~60 ms alone, on a pool every request
+ * was queueing for.
+ *
+ * CORRECTNESS. Each entry is what its own read would have returned at that
+ * commit, stored for that read's own TTL (CACHE_TTL_MS, 5 s, 30 s). The row goes
+ * through sbxFence like a read: a lifecycle write that ran invalidateSbx after
+ * the UPDATE was armed wins and nothing is stored. A report that moves the
+ * sandbox to any other state drops the row and the address (dropExecRoute).
+ */
+export type ExecRoutePrime = { row: SandboxRow; route: (ReadinessProxyRow & { host_region?: string | null }) | null };
+
+/**
+ * Arm a prime of `id` BEFORE the transaction whose UPDATE may record it
+ * running, and call what this returns once that transaction has settled: with
+ * what the UPDATE returned after COMMIT, with undefined when it wrote nothing,
+ * failed or the org has the setting off. Call it exactly once.
+ */
+export function armExecRoutePrime(id: string): (primed: ExecRoutePrime | undefined) => void {
+  let settle!: (primed: ExecRoutePrime | undefined) => void;
+  const committed = new Promise<ExecRoutePrime | undefined>((r) => { settle = r; });
+  sbxFence.load(id, () => committed, (p) => { if (p) storeExecRoute(id, p); }).catch(() => {});
+  return settle;
+}
+
+function storeExecRoute(id: string, p: ExecRoutePrime): void {
+  const { row, route } = p;
+  if (row.id !== id || row.state !== 'running' || row.deletedAt || sbxCache.size >= 10_000) return;
+  // The org's own bucket, the one an org caller's loadSbxCached reads. The
+  // cross-org '*' bucket is never primed: an admin's exec reads the row.
+  sbxCache.set(`${row.orgId}:${id}`, { row, expires: Date.now() + CACHE_TTL_MS });
+  if (!route) return;
+  // The report is the newest word on where the sandbox runs: it replaces an
+  // address cached before it (a start that moved the sandbox to another host).
+  // A host outside this control plane's region throws: no address is cached.
+  forgetProxyRoute(id);
+  try { primeReadinessProxy(id, route); } catch { /* the dial's own lookup refuses it */ }
+  primeSandboxRegion(id, route.host_region ?? row.region ?? null);
+}
+
+/**
+ * flags.exec_route_prime for a warm-pool claim (POST /v1/sandboxes answered from the org's pool): the claimed
+ * sandbox has been running since it was pooled, so no host report primes it, and its first exec waited for the
+ * same three reads in a row a fresh one did (prod 2026-12-09, a bench org: first exec 93-118 ms in the control
+ * plane against ~50 ms for the next ones). The claim's own statement returned the host address and region at its
+ * commit (sandboxPool.ts Claimed.route): stored as the dial and the region router would have read them, for their
+ * own TTLs. The row is read now, without waiting, through the same fenced load the exec does (loadSbxCached), so
+ * the exec that follows the 201 finds it; a lifecycle write after the claim wins as for any read.
+ */
+function primeClaimedExecRoute(auth: AuthCtx, id: string, route: ClaimedRoute): void {
+  forgetProxyRoute(id);
+  try { primeReadinessProxy(id, route); } catch { /* a host outside this region: the dial's own lookup refuses it */ }
+  primeSandboxRegion(id, route.host_region ?? null);
+  const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
+  sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+    (row) => { if (row && sbxCache.size < 10_000) sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }); }).catch(() => {});
+}
+
+/** A host report moved `id` off running: drop the row and the address an earlier prime may hold. */
+export function dropExecRoute(id: string): void {
+  invalidateSbx(id);
+  forgetProxyRoute(id);
+}
+
+/** Does loadSbxCached hold this request's row right now ([exec-timing]). */
+function sbxRowCached(c: any): boolean {
+  const auth = c.get('auth');
+  return (sbxCache.get(`${isCrossOrgActor(auth) ? '*' : auth.orgId}:${c.req.param('id')}`)?.expires ?? 0) > Date.now();
+}
+
+/** An exec that waited this long (ms, from the request's arrival) before its RPC logs its [exec-timing] line. */
+const execTimingSlowMs = () => envInt('PT_EXEC_TIMING_SLOW_MS', 100);
 
 // The path AS THE GATE TABLE SPELLS IT: `/<id>/<rest>`, independent of where
 // this router happens to be mounted. Derived from the matched :id rather than
@@ -3222,6 +4124,102 @@ export function liveUtil(sbx: any): {
     disk_used_mb: diskUsedMb,
     at: resFresh ? res.at : vmDisk.at,
   };
+}
+
+/**
+ * States a sandbox passes through on its way to `running`. A call that lands in
+ * one of them is not refused at once: it waits, bounded, for the sandbox it was
+ * aimed at.
+ *
+ * Why: POST /:id/resume and /start answer before the guest runs (without
+ * ?wait_for_state), and so does the SDK's resume(). A client that resumes and
+ * then runs a command, which is what every "pause and resume" test does, got
+ * 409 sandbox_not_running for a sandbox a few hundred ms from running.
+ * A benchmark client's pause-resume benchmark does exactly that through
+ * a published SDK adapter and scored 0 on Dev (2026-12-04).
+ *
+ * Off by default: an org opts in (execWaitComingUpEnabled, flags.exec_wait_coming_up).
+ */
+const COMING_UP_STATES = new Set(['provisioning', 'starting', 'resuming', 'restoring']);
+/** The longest one call waits for a coming-up sandbox. Read per call (tests). */
+function comingUpWaitMs(): number {
+  const n = Number(process.env.PT_EXEC_COMING_UP_WAIT_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 30_000;
+}
+/** What the call keeps of its request budget for its own work after the wait. */
+const COMING_UP_RESERVE_MS = 20_000;
+
+/** How often the shared poll of a coming-up sandbox reads its row. */
+const COMING_UP_POLL_MS = 100;
+
+/** What a poll of a coming-up sandbox last read: its state, or null once it is gone or deleted. */
+type ComingUpSeen = { state: string } | null;
+interface ComingUpPoll {
+  /** Settles with the first read, so a call never answers from nothing. */
+  first: Promise<void>;
+  last: ComingUpSeen;
+  /** The latest deadline of any call waiting on it: the poll stops reading there. */
+  until: number;
+  /** Settles with the read that ended the poll. */
+  done: Promise<ComingUpSeen>;
+}
+
+/**
+ * ONE POLL PER SANDBOX, whatever the number of calls waiting on it. Each call
+ * reading on its own made 50 parallel execs at one resuming sandbox 500 row
+ * reads a second; they now share a single read every COMING_UP_POLL_MS.
+ */
+const comingUpPolls = new Map<string, ComingUpPoll>();
+
+function comingUpPoll(id: string, until: number): ComingUpPoll {
+  const live = comingUpPolls.get(id);
+  if (live) {
+    live.until = Math.max(live.until, until);
+    return live;
+  }
+  let firstRead!: () => void;
+  const poll: ComingUpPoll = { first: new Promise<void>((r) => { firstRead = r; }), last: null, until, done: null as any };
+  comingUpPolls.set(id, poll);
+  poll.done = (async () => {
+    try {
+      for (;;) {
+        const [r] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+          .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+        poll.last = !r || r.deletedAt ? null : { state: r.state };
+        firstRead();
+        if (!poll.last || !COMING_UP_STATES.has(poll.last.state) || Date.now() >= poll.until) return poll.last;
+        await Bun.sleep(COMING_UP_POLL_MS);
+      }
+    } finally {
+      if (comingUpPolls.get(id) === poll) comingUpPolls.delete(id);
+      firstRead();
+    }
+  })();
+  // Every waiter sees a failed read through its own race; this only keeps one
+  // that outlived all of them from being an unhandled rejection.
+  poll.done.catch(() => {});
+  return poll;
+}
+
+/**
+ * Wait until sandbox `id` leaves the coming-up states, reading the row fresh
+ * (the request cache would keep answering the state it cached) through the
+ * sandbox's shared poll. Returns the state it reached, or null once the row is
+ * gone or deleted. The caller already read this row through its org scope.
+ */
+async function waitComingUp(id: string, maxMs: number): Promise<string | null> {
+  const deadline = Date.now() + maxMs;
+  for (;;) {
+    const poll = comingUpPoll(id, deadline);
+    await poll.first;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<'timeout'>((r) => { timer = setTimeout(() => r('timeout'), Math.max(0, deadline - Date.now())); });
+    const seen = await Promise.race([poll.done, timedOut]).finally(() => clearTimeout(timer));
+    if (seen === 'timeout') return poll.last ? poll.last.state : null;
+    if (!seen || !COMING_UP_STATES.has(seen.state) || Date.now() >= deadline) return seen ? seen.state : null;
+    // The poll stopped at its deadline just before this call joined it with a
+    // later one: read on with a new poll.
+  }
 }
 
 // ── resume on call (`?resume=true`) ─────────────────────────────────────────
@@ -3360,10 +4358,17 @@ const PROC_STREAM_MAX_FAILURES = 5;
 // Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
 // below that edge; SDKs spend longer caller budgets as consecutive slices.
 const PROC_HTTP_WAIT_MAX_MS = 55_000;
-// How long a create waits for its inline-image build: inside the idle timeout
-// the create holds for it (DRAIN_IDLE_TIMEOUT_S, Bun's 255 s cap), so the
-// caller gets an answer instead of a closed socket.
-const INLINE_BUILD_WAIT_MS = (DRAIN_IDLE_TIMEOUT_S - 15) * 1000;
+// How long a create waits for its inline-image build. Bun's held idle timeout
+// (DRAIN_IDLE_TIMEOUT_S, 255 s) is not the binding limit for hosted callers:
+// the edge answers its own 504 page at ~90-100 s (the reason exec budgets
+// EXEC_REQUEST_BUDGET_MS = 88 s). An uncached image build runs 66 s p50 / 146 s
+// p90, so on Dev (2026-12-04) the first `{"image":"node:22"}` create came back
+// as Cloudflare's HTML 504. Wait inside the edge's budget, less the create's
+// own work after the build, and past it answer a retryable 503
+// (image_build_pending): the SDKs retry it, and the retry joins the same build.
+/** The pause a create answered image_build_pending asks for before its retry. */
+const INLINE_BUILD_RETRY_AFTER_S = 5;
+const INLINE_BUILD_WAIT_MS = Math.min((DRAIN_IDLE_TIMEOUT_S - 15) * 1000, 70_000);
 
 // Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
 // execve's environ is NUL-terminated: a value containing one would silently
@@ -3534,15 +4539,21 @@ function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Pr
 // Admins keep their existing full bypass.
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
-  const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey } = await import('../rateLimit');
-  const ip = rateIpKey(clientIp(c.req.raw.headers));
-  const r = spawnAdmit(
-    auth.orgId, ip,
+  const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey, spawnIpKey } = await import('../rateLimit');
+  // The org's own limits (limits.org_overrides, then its tier) over the platform
+  // defaults. An org with its own per-IP limits gets its own IP bucket.
+  const lim = orgSpawnLimits(
+    auth.orgId,
     cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
     spawnRatePerS(), spawnBurst(),
   );
+  const ip = rateIpKey(clientIp(c.req.raw.headers));
+  const r = spawnAdmit(
+    auth.orgId, spawnIpKey(ip, auth.orgId, lim.ipOwnBucket),
+    lim.orgRatePerS, lim.orgBurst, lim.ipRatePerS, lim.ipBurst,
+  );
   if (r.ok) return null;
-  const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
+  const auditKey = r.key;
   if (shouldAuditThrottle(auditKey)) {
     // Audit-logged so the admin UI can build a leaderboard. Sampled to one row
     // per bucket key per 10s, so treat it as an occurrence signal, not a count.
@@ -3756,31 +4767,53 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   }
   const mode = requestedMode ?? 0o644;
   const signal = c.req.raw.signal;
+  const writeOpts = { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) };
   let spool: FileUploadSpool | undefined;
   let upload: ReadableStream<Uint8Array> | undefined;
-  try {
-    // Receive the whole body into a bounded disk spool first. Only a complete,
-    // length-checked spool reaches write_file: the guest truncates its
-    // destination before copying, so replaying an interrupted client body
-    // would corrupt an existing file.
-    spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
-    const whole = spool;
+  // A host-agent restart (every host roll) refuses new connections and cuts
+  // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
+  // uploads in the second the fast host's agent restarted; lane: 25 of 853).
+  // The write is sent again from the complete spool, so the guest's file
+  // ends whole either way: a cut write is replaced by the full one. Only
+  // while the host heartbeats, within the restart budget.
+  const writeWhole = async (whole: FileUploadSpool): Promise<WriteFileAck | undefined> => {
     let ack: WriteFileAck | undefined;
-    // A host-agent restart (every host roll) refuses new connections and cuts
-    // the ones in flight: both answered 500 (prod 2026-11-05 03:51:45, nine
-    // uploads in the second the fast host's agent restarted; lane: 25 of 853).
-    // The write is sent again from the complete spool, so the guest's file
-    // ends whole either way: a cut write is replaced by the full one. Only
-    // while the host heartbeats, within the restart budget.
     await retryWhileHostAgentRestarts(async () => {
       upload = await whole.openReadable();
-      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, { atomic, ...(requestedMode === undefined ? {} : { setMode: true }) });
+      ack = await writeFileStream(sbx.id, path, upload, whole.size, mode, 120000, signal, {}, writeOpts);
     }, {
       what: `write_file ${sbx.id}`, hostHeartbeating: hostHeartbeating(sbx.id),
       budgetMs: RESTART_RETRY_BUDGET_MS, delayMs: RESTART_RETRY_DELAY_MS, alsoRetry: isConnectionReset,
     });
+    return ack;
+  };
+  try {
+    let ack: WriteFileAck | undefined;
+    let streamed = false;
+    if (wantsStreamedPut(c.req.query('stream'), atomic, declaredLen)) {
+      // A scratch file the caller removes on failure (filePutStream.ts): the
+      // guest writes from the spool as it grows, alongside the upload.
+      const out = await spoolWhileWriting({
+        body: c.req.raw.body, size: declaredLen, signal, orgId: c.get('auth')?.orgId,
+        write: (source, sig) => writeFileStream(sbx.id, path, source, declaredLen, mode, 120000, sig, {}, writeOpts),
+        rewrite: writeWhole,
+      });
+      spool = out.spool;
+      ack = out.ack;
+      streamed = !out.rewritten;
+    } else {
+      // Receive the whole body into a bounded disk spool first. Only a complete,
+      // length-checked spool reaches write_file: the guest truncates its
+      // destination before copying, so replaying an interrupted client body
+      // would corrupt an existing file.
+      spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      ack = await writeWhole(spool);
+    }
     const fileMode = await writtenFileMode(sbx.id, path, ack);
-    return c.json({ ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }), ...(atomic ? { atomic: true } : {}) });
+    return c.json({
+      ok: true, size: spool.size, ...(fileMode === null ? {} : { mode: fileMode.toString(8) }),
+      ...(atomic ? { atomic: true } : {}), ...(streamed ? { streamed: true } : {}),
+    });
   } catch (e: any) {
     // A guest that predates replace_file answers `unknown op: replace_file`.
     // Nothing is broken — the request reached a healthy agent that does not
@@ -3910,7 +4943,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -3944,6 +4977,16 @@ const memoryForkBusy = (c: any) => {
   return err(c, 409, 'memory_fork_in_progress',
     'a memory fork of this sandbox is still starting from its stop image; retry in a few seconds');
 };
+// A browser's memory is one running Chromium, its own random generators included: a memory image
+// restored into many guests resumes the same crypto.getRandomValues() and Math.random() in each
+// (browsers/image.ts CAPTURE_HOLD, which captures the browser template before Chromium starts for
+// exactly that reason). With flags.fork_stop_keeps_memory a browser's stop saves its memory, so a
+// memory fork of one would hand one Chromium's state to every fork. Refused for both sources.
+const browserMemoryForkRefusal = (c: any, sbx: any): Response | null =>
+  typeof (sbx?.metadata as Record<string, unknown> | null | undefined)?.browser_id === 'string'
+    ? err(c, 409, 'memory_fork_unsupported',
+      "a browser's sandbox cannot be memory-forked: every fork would continue the same Chromium, with the same random state; create another browser instead")
+    : null;
 const memoryForkHolds = async (id: string) =>
   !!((await db.execute(sqlExpr`SELECT ${memoryForkPending(id)} AS held`)) as any[])[0]?.held;
 
@@ -3982,6 +5025,8 @@ async function forkFromRunningMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser; // before the stop: a refused fork never pauses the browser
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4033,6 +5078,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   if (!cfgBool(K.MEMORY_CLONE)) {
     return err(c, 403, 'memory_clone_not_enabled', 'memory forks are not enabled; fork without "memory" for a disk fork');
   }
+  const browser = browserMemoryForkRefusal(c, sbx);
+  if (browser) return browser;
   const count = body.count === undefined ? 1 : body.count;
   if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > MEMORY_CLONE_MAX) {
     return err(c, 400, 'invalid_count', `count must be an integer from 1 to ${MEMORY_CLONE_MAX}`);
@@ -4148,8 +5195,50 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     return next();
   })
 
-  .post('/', async (c) => {
+  // A browser that holds a sealed profile's state (browsers/sealedSandbox.ts): every route that
+  // reads, writes or copies its sandbox's disk, or runs code in it, is refused for every key, an
+  // admin key included, and recorded. The in-process dispatcher mounts this router, so the compat
+  // planes meet it too. Same cached row as the gate above; a sandbox that is no browser's costs nothing.
+  .use('/:id/*', async (c, next) => {
+    const expose = c.req.method === 'POST' && /^\/[^/]+\/expose$/.test(gatePathOf(c));
+    const what = sealedRouteFor(c.req.method, gatePathOf(c)) ?? (expose ? 'exposing a port' : null);
+    if (!what) return next();
+    const { sbx, id } = await loadSbxCached(c);
+    // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) is no caller's until a create
+    // claims it: nothing reaches its guest, and nothing is exposed, before. The browsers service's own
+    // guest steps go to the guest agent directly, and the claim's expose comes after the mark is gone.
+    if (sbx && pooledBrowserSandbox(sbx.metadata)) {
+      await discardUnreadBody(c.req.raw);
+      return c.json({ error: 'sandbox not found', code: 'not_found' }, 404);
+    }
+    // Any browser's sandbox, sealed or not: its ports are the browsers service's to expose
+    // (browsers/sealedSandbox.ts browserExposeRefusal). Its own call names the browser in service metadata.
+    if (expose && sbx) {
+      const refusal = await browserExposeRefusal(sbx, serviceMetadataOf(c));
+      if (refusal) {
+        await discardUnreadBody(c.req.raw);
+        await writeAudit(c, 'sandbox.browser_expose_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code } });
+        return c.json(refusal.body, refusal.status);
+      }
+    }
+    if (sealedRouteFor(c.req.method, gatePathOf(c)) === null) return next();
+    if (!sbx || !(await browserSandboxSealed(id, sbx.metadata, { touch: true }))) return next();
+    const refusal = sealedRefusal(what);
+    await discardUnreadBody(c.req.raw);
+    await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: refusal.body.code, what } });
+    return c.json(refusal.body, refusal.status);
+  })
+
+  // A `runner` body is the wrapper's (runners/apiRunner.ts): it becomes an ordinary create body, and the create below is unchanged.
+  .post('/', (c) => withRunnerCreate(c, async () => {
     const auth = c.get('auth');
+    // Where this create's point of no return is (createCommit.ts): a database
+    // failure before it answers 503 `retryable: true`, one after it does not.
+    // The sandbox row is written only in the spawn transaction below, or taken
+    // by a warm-pool claim: `sent` once either may have reached the database.
+    const createCommit = trackCreateCommit(c as any);
+    let poolClaimSent = false;
+    let rootVolumeMade = false;
     const waitSince = Date.now(); // maybeWait: our own write starts here
     // One [create-timing] line per cold create; see createPhaseClock.ts.
     const timing = createPhaseClock();
@@ -4175,7 +5264,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
-    const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
+    const actorKey = idemActorKey(auth);
     // Reject an oversized body before parsing it, so a single 100 MiB JSON
     // payload can never be turned into a JS object for the GC to walk. The
     // global Bun cap is the outer safety net; this is the inner one.
@@ -4225,10 +5314,29 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof JsonBodyTooLargeError) return c.json(spawnTooLarge, 413);
       throw e;
     }
+    // ttl_seconds answers its own code and bounds, before the schema's generic refusal.
+    const ttlBad = createJson && typeof createJson === 'object' && !Array.isArray(createJson)
+      ? ttlRefusal((createJson as Record<string, unknown>).ttl_seconds) : null;
+    if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', min: TTL_MIN_S, max: TTL_MAX_S }, 400);
     const raw = CreateBody.parse(createJson);
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
+    // A browser's maximum run time (browsers/lifetimeKey.ts): kept only on the browsers service's create.
+    const lifetime = serviceMeta ? serviceLifetime(createJson) : null;
+    // A starting browser's billing hold rides on its watermark (billingHold.ts), not its metadata.
+    const billingHeld = serviceMeta?.browserBillingHeld === true;
+    if (billingHeld) delete (raw.metadata as Record<string, unknown>).browserBillingHeld;
+    // A placement hint (browsers/preferHosts.ts), never the sandbox's own metadata.
+    if (serviceMeta?.hostFloor) delete (raw.metadata as Record<string, unknown>).hostFloor;
+    // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
+    // sandbox) until a create claims it, keyed by its bucket.
+    const poolMark = sandboxPoolMarkOf(c);
+    if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
+    // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
+    // and written by the INSERT itself, so no committed sandbox ever lacks it.
+    const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
+    if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {
@@ -4244,9 +5352,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Only the answer is early: both gates still refuse at their own place in
     // the order (a replay first, then the inline build's gate, then p_credit).
     const createOpening = auth.role === 'org' ? await consumeSandboxCreateOpening(c.req.raw, auth.orgId, raw, actorKey) : undefined;
-    const creditGateAsked = createOpening?.creditAsked ?? Date.now();
+    // Decided once per request: every round trip this create skips for an org
+    // with spawnFewerRoundTrips (config.ts flags.spawn_fewer_round_trips) is
+    // keyed on this one answer, so a flip mid-request cannot mix the two paths.
+    const fewerRoundTrips = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId);
+    // When the answer's query was SENT (wall ms): every reuse below is aged from
+    // here. A cached answer (fewerRoundTrips) was sent before this request, and
+    // says when (creditGateCachedAt), so the 2 s bound holds end to end.
+    let creditGateAsked = createOpening?.creditAsked ?? Date.now();
+    // The template lookups below, with refresh-ahead for such an org (templateLookup.ts).
+    const lookupTpl = (key: string) => fewerRoundTrips ? lookupTemplateAhead(key, auth, true) : lookupTemplate(key, auth);
     const creditGateEarly = auth.role !== 'admin'
-      ? (createOpening ? createOpening.credit() : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
+      ? (createOpening ? createOpening.credit()
+        : fewerRoundTrips ? creditGateCachedAt(auth.orgId).then((a) => { creditGateAsked = a.askedAt; return a.reason; })
+        : creditGateBlockReason(auth.orgId)) : Promise.resolve(null);
     creditGateEarly.catch(() => {}); // a refusal above the gates never reads it
     // Volumes: parsed and validated before anything is reserved. Resolving them
     // to images (and building a sub_path image) happens just before the spawn
@@ -4286,8 +5405,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // other memory image is ever paired with it (rootVolume.ts
         // exclusiveBootRefusal, the routes' exclusiveMountRefusal).
       }
+      // Only the mounts no grant covers are graded: a create whose every mount
+      // is a copy made for it (a runner's cache copies) needs no volumes scope.
       const graded = mountSpecs.filter((m) => !grants.includes(m.volume));
-      if (!mountScopeAllowed(auth, graded)) {
+      if (graded.length && !mountScopeAllowed(auth, graded)) {
         const required = `volumes:${graded.some((m) => !m.readOnly) ? 'write' : 'read'}`;
         return c.json({ error: `mounting volumes needs the ${required} scope`, code: 'insufficient_scope', required }, 403);
       }
@@ -4305,6 +5426,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // source's (asCaller's inheritedNetwork). It is checked below exactly
       // like a policy the caller sent.
       netPolicy = normalizeNetwork(raw) ?? c.get('inheritedNetwork') ?? null;
+      // A managed-proxy browser's sandbox (only the browsers service's create carries the
+      // service channel): its residential proxy carries the browser's web traffic and nothing
+      // else, with no bypass (network.ts browserResidential).
+      if (serviceMeta && netPolicy?.residential) netPolicy = browserResidential(netPolicy);
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e), code: e instanceof ResidentialProxyUnavailable ? e.code : 'network_policy_invalid' }, 400);
     }
@@ -4312,6 +5437,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    // Targeting waits for residential.targeting_enabled: an older node grants the country alone.
+    const targetingOff = residentialTargetingOff(netPolicy?.residential, auth.orgId);
+    if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
 
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
     // Deliberately placed HERE: after the body parse (we hash the parsed body,
@@ -4324,7 +5452,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: raw,
+          b: c.get('runnerCreate')?.hashBody ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -4334,14 +5462,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const resolveReplay = async (sandboxId: string, stored: Record<string, unknown> | null) => {
       const [row] = await db.select({
         id: sandboxes.id, name: sandboxes.name, state: sandboxes.state,
-        hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt,
+        hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, expiresAt: sandboxes.expiresAt,
       }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (!row || row.deletedAt || TERMINAL_FAIL_STATES.has(row.state)) return null;
       const state = await maybeWait(c, row.id, row.state, raw.wait);
       // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
       // a mutation that returns without audit() lands an unaudited_mutation row.
       await audit(auth, 'sandbox.create.replayed', row.id, c);
-      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), id: row.id, state, replayed: true };
+      // expires_at as it is now: a PATCH since the first answer moved it.
+      const lifetimeNow = row.expiresAt ? { expires_at: expiresAtJson(row.expiresAt) } : {};
+      const replay = { ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }), ...lifetimeNow, id: row.id, state, replayed: true };
       return createWaitExpired(c, raw.wait, state)
         ? c.json({ ...replay, wait_timed_out: true }, 202, { 'Retry-After': '5' })
         : c.json(replay, 200);
@@ -4363,7 +5493,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const mountedOpening = freshNamedCaps ? await createOpening?.mounts?.(mountSpecs) : undefined;
     const tplEarly = tplEarlyKey ? (freshNamedCaps ? (mountedOpening ? createOpening!.template() : lookupFreshTemplate(tplEarlyKey, auth))
       : createOpening && createOpening.key === tplEarlyKey
-        ? createOpening.template() : lookupTemplate(tplEarlyKey, auth)) : null;
+        ? createOpening.template() : lookupTpl(tplEarlyKey)) : null;
     tplEarly?.catch(() => {}); // a replay or a refusal before p_template never reads it
     // For an explicit template id, BOTH read-only mount prerequisites can go
     // with the first template/key wave. Moving volume resolution alone leaves
@@ -4430,6 +5560,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // under the advisory lock deletes it and proceeds to a genuine create.
       }
     }
+    // A runner create the wrapper passed as a replay was not expanded or
+    // capped (runners/apiRunner.ts replayOnly): if its sandbox went between
+    // the two lookups, it never becomes a create here. The retry plans afresh.
+    if (c.get('runnerCreate')?.replayOnly) {
+      return c.json({ error: 'the sandbox this Idempotency-Key created is gone; retry to create a new one', code: 'idempotency_replay_gone' }, 409);
+    }
     // Replay missed (or pointed at a corpse) → this is a genuine create, so the
     // operator kill-switch applies after all.
     if (createDisabled) {
@@ -4445,6 +5581,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (netPolicy?.residential && !(await residentialProxyPaidFor(auth.orgId))) {
       const e = new ResidentialProxyRequiresPayment();
       return c.json({ error: e.message, code: e.code }, 402);
+    }
+    // The deployment's residential spend ceiling (residentialBudget.ts): at it,
+    // every grant is refused, so a new residential sandbox would only fail its
+    // web connections. Same place as the payment rule, for the same reasons.
+    if (netPolicy?.residential) {
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
+    }
+    // A TARGETED residential proxy's exit is looked up before anything is made
+    // (residentialExit.ts): the sandbox's id is minted here, so the lookup asks the
+    // provider for the very session the host's grant will carry. An exit outside the
+    // ASN (or, with strict_target, the state or city) refuses the create. A browser's
+    // sandbox is not looked up here: the browser checks its exit in its guest.
+    let presetSbxId: string | null = null;
+    let residentialExit: SandboxExit | null = null;
+    if (netPolicy?.residential && hasTargeting(targetOf(netPolicy.residential)) && !serviceMeta?.browser_id) {
+      presetSbxId = `sbx_${ulid()}`;
+      const checked = await checkResidentialExit({ id: presetSbxId, orgId: auth.orgId, metadata: raw.metadata ?? null }, netPolicy.residential);
+      if (checked?.refusal) {
+        return c.json({ error: `residential_proxy: ${checked.refusal.message}`, code: checked.refusal.code, residential_exit: checked.exit }, 502);
+      }
+      residentialExit = checked?.exit ?? null;
     }
 
     // ── org secrets, attached in the same request that creates the box ───────
@@ -4638,8 +5796,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!raw.image && isDefaultTemplateRequest(raw.template)) {
       platformTemplate = true;
       const named = raw.template?.trim() || defaultTemplateName();
-      const registered = await lookupTemplate(defaultTemplateName(), auth)
-        ?? (named !== defaultTemplateName() ? await lookupTemplate(named, auth) : null);
+      // One org's own default (its defaultTemplate setting; none = exactly as
+      // before): the same lookup, its own row first, then a global one, never
+      // another org's. A name with nothing usable behind it falls through to
+      // the environment's default. A bare ADMIN_TOKEN create has no org of its own.
+      const orgOwn = isCrossOrgActor(auth) ? null
+        : await resolveOrgDefaultTemplate(auth.orgId, orgDefaultTemplate(auth.orgId), lookupTpl);
+      // The org's own template stays an org template for a sandbox-scoped key
+      // (the confinement below the parent check), whoever made it the default.
+      if (orgOwn?.orgId) platformTemplate = false;
+      const registered = orgOwn ?? await lookupTpl(defaultTemplateName())
+        ?? (named !== defaultTemplateName() ? await lookupTpl(named) : null);
       // A registered default that is still building answers as before (409
       // not ready); only a missing or dead one falls back to the image.
       if (registered && (registered.state === 'ready' || registered.state === 'building')) raw.template = registered.id;
@@ -4658,6 +5825,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (raw.template) {
         return c.json({ error: 'pass either `template` or `image`, not both' }, 400);
       }
+      const inlineSpec = { ...raw.image, region: raw.region };
+      // spawnFewerRoundTrips: the inline template's read goes out now, beside
+      // the credit gate's answer, from THE INLINE LOOKUP CACHE (api/templates.ts)
+      // when it holds the row. Only the read is early: the gate below still
+      // refuses first, and the build or any write waits for it.
+      const inlineEarly = fewerRoundTrips ? import('./templates').then((m) => m.readInlineTemplate(inlineSpec, auth, 'cached')) : undefined;
+      inlineEarly?.catch(() => {}); // a refusal by the gate never reads it
       // Credit gate BEFORE the inline-image build. resolveImageSpecToTemplate
       // runs podman on the shared build fleet, and this handler's own credit
       // gate (creditGateBlockReason, further down pre-tx) fires only AFTER the
@@ -4676,7 +5850,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
         }
       }
-      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError } = await import('./templates');
+      const { resolveImageSpecToTemplate, InlineBuildFailedError, InlineSpecRejectedError, InlineBuildPendingError } = await import('./templates');
       // A build that misses the cache (the first default create on a new
       // install, 66 s p50 / 146 s p90) sends nothing while it runs, and Bun's
       // 60 s idleTimeout closed the connection mid-build: the caller saw a
@@ -4684,8 +5858,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // for the build, and stop waiting before the held timeout does.
       const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
       try {
-        const { templateId } = await resolveImageSpecToTemplate({ ...raw.image, region: raw.region }, auth,
-          { waitTimeoutMs: INLINE_BUILD_WAIT_MS });
+        let { templateId, cached } = await resolveImageSpecToTemplate(inlineSpec, auth,
+          { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: inlineEarly });
+        // A kept answer is re-checked by the by-id lookup the template is judged
+        // with below (p_template, which then finds it in that lookup's cache):
+        // a template gone, not ready or redirected since is read again, uncached.
+        // A lookup that fails leaves the kept answer to p_template, whose own
+        // lookup (a failure is never cached) then fails as it always did.
+        if (cached) {
+          const live = await lookupTpl(templateId).then((row) => ({ row }), () => null);
+          if (live && (!live.row || live.row.id !== templateId || live.row.state !== 'ready')) {
+            const { readInlineTemplate } = await import('./templates');
+            ({ templateId } = await resolveImageSpecToTemplate(inlineSpec, auth,
+              { waitTimeoutMs: INLINE_BUILD_WAIT_MS, read: readInlineTemplate(inlineSpec, auth, 'fresh') }));
+          }
+        }
         raw.template = templateId;
         platformTemplate = true;
       } catch (e) {
@@ -4709,6 +5896,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           if (!defaultedImage) return c.json(e.body, e.status as any);
           return c.json({ error, code: 'image_build_unavailable', retryable: false, detail: e.body.error ?? e.message }, 503);
         }
+        // The build is still running (or its row went away): nothing failed, and
+        // a retry joins the build or starts it again. Say so in a status whose
+        // body reaches the caller, with the pause the SDKs honour.
+        if (e instanceof InlineBuildPendingError) {
+          c.header('Retry-After', String(INLINE_BUILD_RETRY_AFTER_S));
+          return c.json({
+            error: 'the image is still building; retry the create',
+            code: 'image_build_pending', retryable: true, retry_after: INLINE_BUILD_RETRY_AFTER_S,
+            template_id: e.templateId, detail: e.message,
+          }, 503);
+        }
         return c.json({ error, detail: (e as Error).message }, 502);
       } finally {
         // Re-arms the held timeout from now, for the create that follows.
@@ -4724,7 +5922,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
     let tpl = await (tplEarly && raw.template === tplEarlyKey ? tplEarly
-      : createOpening && raw.template === createOpening.key ? createOpening.template() : lookupTemplate(raw.template, auth));
+      : createOpening && raw.template === createOpening.key ? createOpening.template()
+        : fewerRoundTrips ? lookupTemplateAhead(raw.template, auth, true) : lookupTemplate(raw.template, auth));
     if (!tpl) {
       // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
       // sandbox row — so it was invisible to every dashboard and alert we have.
@@ -4763,6 +5962,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const tplRefusal = cellTemplateRefusal(runtime, tpl.name ?? raw.template);
     if (tplRefusal) {
       return c.json({ error: tplRefusal, code: 'runtime_template_mismatch', runtime }, 400);
+    }
+    // A live browser template's image holds a running Chromium and CDP proxy (browsers/liveImage.ts):
+    // every sandbox restored from it continues their memory, so their address-space layout and their
+    // user-space random state are the same in each. Only the browsers service creates from one (its
+    // browser_id), whose guest decides what of that may serve; a sandbox of the caller's own from it
+    // would hand it a copy to read. Admins included: the platform makes its builders elsewhere.
+    if (liveBrowserTemplateRefusal(tpl, serviceMeta)) {
+      return err(c, 403, 'template_reserved', 'this template is reserved for Platinum Browsers; create a browser with POST /v1/browsers');
     }
     // THE RUNNER IS PLATINUM'S. A by-name lookup ranks the org's own row first,
     // so an org template named pt-celld made every new cell of the org, in any
@@ -4857,15 +6064,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
-    // gate the spawn on it. THROTTLED: only writes when the timestamp is stale
-    // (>2 min) so a burst of spawns from one hot template collapses to a single
-    // row write instead of N row-lock contentions — the baker only needs
-    // minute-granularity recency, not per-spawn precision.
-    fireForget('bump-last-used',
-      dbGlobal.update(templates).set({ lastUsedAt: new Date() })
-        .where(sqlExpr`${templates.id} = ${tpl.id} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
-        .then(() => undefined)
-        .catch((e: any) => console.warn(`[spawn] last_used bump ${tpl.id}: ${e?.message ?? e}`)));
+    // gate the spawn on it. Throttled twice: see bumpTemplateLastUsed.
+    bumpTemplateLastUsed(tpl.id);
 
     // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
     // the WARM-POOL spec for this template name above the template's own
@@ -4883,6 +6083,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
       disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
+    // Only a create that waits for running exposes its ports (after the wait, below): such a create's
+    // http exposures ride its INSERT (createExposures). One that does not wait exposes nothing, as before.
+    const createWaitsForRunning = waitTargetOf(c, body.wait) === 'running';
     // Retention clamp (offload, not delete). auto_archive_days resolved in the
     // CreateBody.transform above (persistent default 7, ephemeral 7, or an
     // explicit caller value) is capped here to the org's retention max — which
@@ -5019,12 +6222,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // Host pool. Normalized so 'general' is the same request as no pool, and
     // the fallback is only meaningful (and only stored) alongside a pool.
-    const reqPool = normalizePool(body.pool);
-    if (!reqPool && body.pool_fallback) {
+    const askedPool = normalizePool(body.pool);
+    if (!askedPool && body.pool_fallback) {
       return c.json({ error: 'pool_fallback is only meaningful with a pool', code: 'bad_request' }, 400);
     }
-    const reqPoolFallback = reqPool ? (body.pool_fallback ?? 'any') : null;
-    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool)) {
+    // THE ORG'S DEFAULT POOL (orgDefaultPool, off unless granted): a create that names no pool at all goes to the
+    // org's granted default pool when it has room, else the general fleet ('any': a default never refuses a create).
+    // Its warm-pool fills (poolMark) follow it, so pooled sandboxes sit where its creates would. Not a browser's
+    // sandbox (its own placement, browsers/preferHosts.ts), a runner's (runners.host_pool), or a cross-org actor's;
+    // a caller that names 'general' keeps the general fleet.
+    const defaultPool = body.pool === undefined && !serviceMeta && !c.get('runnerCreate') && !isCrossOrgActor(auth)
+      ? orgDefaultPool(auth?.orgId) : null;
+    const reqPool = askedPool ?? defaultPool;
+    const reqPoolFallback = askedPool ? (body.pool_fallback ?? 'any') : defaultPool ? 'any' : null;
+    // A runner create's pool is runners.host_pool, which every org's runner VMs may use (runners/apiRunner.ts).
+    if (reqPool && !isCrossOrgActor(auth) && !orgMayUsePool(auth?.orgId, reqPool) && c.get('runnerCreate')?.pool !== reqPool) {
       return c.json({
         error: `host pool '${reqPool}' is not enabled for this organization`,
         code: 'pool_not_enabled',
@@ -5082,7 +6294,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // legibly rather than bouncing between two control planes.
     if (!servedHere(landingRegion) && c.req.header(PROXY_HEADER) !== '1') {
       const origin = apiOriginForRegion(landingRegion);
-      if (origin) return forwardCreateToRegion(c, origin);
+      if (origin) return forwardCreateToRegion(c, origin, landingRegion);
     }
 
     // Can a host in that region READ this template? A host materializes only
@@ -5157,8 +6369,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // implies paying would fix it. One query, two distinct answers.
     // The early answer stands unless this request has run long enough (an inline
     // image build) for the balance to have moved since: then ask again.
+    // With fewerRoundTrips the early answer is judged once it has arrived (its
+    // send time comes with it) and is never reused past CREDIT_GATE_REUSE_MS of
+    // that send; an older one asks again, through the cache, which serves
+    // nothing older either.
     const gateReason = auth.role !== 'admin'
-      && await (Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? creditGateEarly : creditGateBlockReason(auth.orgId));
+      && await (fewerRoundTrips
+        ? creditGateEarly.then((r) => (Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? r : creditGateCached(auth.orgId)))
+        : Date.now() - creditGateAsked < CREDIT_GATE_REUSE_MS ? creditGateEarly : creditGateBlockReason(auth.orgId));
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -5168,6 +6386,65 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     timing.mark('p_credit');
+    // The org's sandbox warm pool (sandboxPool.ts; limits.org_overrides[org].sandboxWarmPool, off unless
+    // granted): a plain create (poolRefusal) of this control plane's own region notes its bucket and takes a
+    // ready sandbox of it, answering at once. None ready, no room, or any refusal: the regular path below.
+    const poolOwnRegion = PT_REGION ? normalizeToPublicRegion(landingRegionFor(null, PT_REGION)) : null;
+    const poolBucketRegion = effectiveRegion ?? poolOwnRegion;
+    const poolQuery = Object.keys(c.req.query()).some((k) => k !== 'wait_for_state' && k !== 'wait_timeout_ms');
+    if (!poolMark && !serviceMeta && sandboxWarmPoolGranted(auth.orgId)
+      && (!poolOwnRegion || poolBucketRegion === poolOwnRegion)
+      && !poolRefusal(createJson as Record<string, unknown>, { idempotencyKey: !!idemKey, service: false, query: poolQuery })
+      && !mountSpecs.length && !netPolicy && !attachSet.length && !askedPool && !worker && runtime === DEFAULT_RUNTIME && !body.gpus
+      // A parent the handler set (a sandbox-scoped key's create is born a child of its scope root): the claim
+      // writes no parent, so such a create takes the regular path, or its key could not see what it made.
+      && !body.parent_id) {
+      const bucket = { templateId: tpl.id, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, region: poolBucketRegion };
+      noteDemand(auth.orgId, bucket);
+      // An org with windows only has nothing pooled outside them: no claim, so no admission lock taken for nothing.
+      // Only as many claims at once as the keeper last found ready (sandboxPool.ts claimSlot): the rest go on at once.
+      const slot = claimMayFind(auth.orgId, bucket, Date.now()) ? claimSlot(auth.orgId, bucket) : null;
+      let claimed: Awaited<ReturnType<typeof claimPooledSandbox>> = null;
+      // A claim that fails may still have taken a pooled sandbox for this org (its answer lost): from the
+      // moment it is sent this create may exist (createCommit). One that answers "none" took nothing.
+      let claimFailed = false;
+      // Given back on every way out, a throw while the claim's own inputs are read included.
+      if (slot) try {
+        const caps = effectiveOrgPool(auth.orgId, await createSupply());
+        poolClaimSent = true; createCommit.sent = true;
+        claimed = await claimPooledSandbox(auth.orgId, bucketKey(bucket), {
+          name: body.name ?? null, metadata: body.metadata ?? {}, createdBy: auth.userId ?? null,
+          autoStopMinutes: body.auto_stop_minutes ?? null, autoArchiveDays: body.auto_archive_days ?? null,
+          autoDeleteDays: body.auto_delete_days ?? null, autoResume: body.auto_resume ?? true, expiresAt: ttlExpiresAt,
+          caps,
+          withRoute: execRoutePrimeEnabled(auth.orgId),
+        }).catch((e) => { claimFailed = true; console.warn(`[sandbox-pool] claim for ${auth.orgId} failed: ${(e as Error).message}`); return null; });
+        if (!claimed && !claimFailed) { poolClaimSent = false; createCommit.sent = rootVolumeMade; }
+      } finally { slot.done(!!claimed); }
+      if (claimed) {
+        timing.mark('pool_claim');
+        // A row cached while it was pooled would answer the caller's first exec or files 404 (pooledBrowserSandbox).
+        invalidateSbx(claimed.id);
+        if (claimed.route) primeClaimedExecRoute(auth, claimed.id, claimed.route);
+        kickSandboxPool();
+        await audit(auth, 'sandbox.create', claimed.id, c);
+        fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
+          fireWebhook(auth.orgId, 'sandbox.created', {
+            sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
+            cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, via: 'pool',
+          })));
+        const timingLine = timing.line();
+        const poolTimingLog = `[create-timing] ${claimed.id} org=${auth.orgId} host=${claimed.hostId} pool ${timingLine}`;
+        console.log(poolTimingLog);
+        recordCreateTiming({ sandboxId: claimed.id, orgId: auth.orgId, hostId: claimed.hostId ?? '', line: timingLine });
+        const region = poolBucketRegion ?? publicRegionForDatacenter(claimed.region);
+        return c.json({
+          id: claimed.id, name: body.name ?? null, state: 'running', host_id: claimed.hostId, via: 'pool',
+          region, api_url: apiOriginForRegion(region), pool: claimed.pool, pool_fallback: claimed.poolFallback, placed_pool: claimed.placedPool,
+          ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
+        }, 201);
+      }
+    }
     // Booting an existing volume as the root disk: its preparation is reads
     // only (the volume, its live mounts, its head), so it starts here, beside
     // the mounts' below, instead of after them. Only when every check the
@@ -5251,6 +6528,21 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false, ...(p.share ? { share: p.share } : {}) }, why, mayWriteVolumes(auth)));
           }
           preparedMounts = preparedMounts.filter((p) => !p.optional || !mismatch(p));
+          // A shared volume on a template whose guest agent predates shared
+          // volumes (its caps, as observed, lack the share cap) and cannot be
+          // moved onto the host's agent: the guest answers every share mount
+          // 'unknown op'. Refused up front; an optional one is held failed and
+          // the create goes on.
+          if (preparedMounts.some((p) => p.sharedfs) && (await templateGuestShares(tpl.guestCaps)) === false) {
+            if (preparedMounts.some((p) => p.sharedfs && !p.optional)) {
+              return err(c, 409, GUEST_LACKS_SHARE as any, `template ${tpl.name ?? tpl.id}: ${GUEST_LACKS_SHARE_MSG}`, { template_id: tpl.id });
+            }
+            const why = withCode(new VolConflict(409, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG), GUEST_LACKS_SHARE);
+            for (const p of preparedMounts.filter((q) => q.sharedfs)) {
+              heldMounts.push(await holdFor(auth.orgId, { mountPath: p.mountPath, volume: p.vol.id, readOnly: p.readOnly, subdir: p.subPath, required: false }, why, mayWriteVolumes(auth)));
+            }
+            preparedMounts = preparedMounts.filter((p) => !p.sharedfs);
+          }
         }
         // With a root volume the placement is worked out once, below, over
         // all of them: two passes were four round trips in a row.
@@ -5291,6 +6583,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (opt !== true && opt.volume !== c.get('rootVolumeGrant') && !mountScopeAllowed(auth, [{ readOnly: false }])) {
           return c.json({ error: 'booting an existing volume as the root disk needs the volumes:write scope', code: 'insufficient_scope', required: 'volumes:write' }, 403);
         }
+        // `root_volume: true` makes and commits a volume here, before the spawn transaction: from now on a
+        // re-send would make another one (createCommit.ts).
+        if (opt === true) { rootVolumeMade = true; createCommit.sent = true; }
         preparedMounts = [await (earlyRoot ?? prepareRootMount(auth.orgId, opt, tpl as any, body.disk_gb, rootAuthor)), ...preparedMounts];
         // Placement goes where the volume's blocks are warm, like any mount.
         mountNeeds = { ...mountPlacement(preparedMounts), preferHostIds: (await volumeAffinityHosts(preparedMounts)).preferHostIds, preferYieldsAtRamLine: true };
@@ -5342,7 +6637,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // while holding the per-org advisory lock.
       | { kind: 'replay'; sandboxId: string; stored: Record<string, unknown> | null }
       | { kind: 'idem_mismatch' }
-      | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; placedPool: string | null };
+      | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; placedPool: string | null;
+          // The placed host's region as this transaction saw it (undefined: not read).
+          hostRegion?: string | null;
+          // The http exposures the sandbox's INSERT carried (createExposures), for the answer once it runs.
+          exposures?: CreateExposures | null };
 
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
@@ -5362,6 +6661,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // find anything the first did not, and an unbounded loop under a spawn flood
     // is its own outage.
     let reconcileRetriesLeft = 1;
+    // One more admission after pooled browsers made room (browsers/service.ts evictPooledFor), below.
+    let poolEvictionsLeft = 1;
 
     const inflightExceeded = (inflight: number, cap: number) =>
       c.json({ error: `too many starts in flight (${inflight}/${cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight, cap }, 429);
@@ -5411,7 +6712,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // publishes a stateful template's config from its background capture), and
     // a create that admitted terminally with no config then found one inside its
     // spawn transaction committed the sandbox and answered 500 (2026-11-13).
-    const poolPref = snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId);
+    // A create with env or secrets from an inline-image template cold-boots (templates.ts inlineCreateMayRestore).
+    const mayRestore = inlineCreateMayRestore(tpl.name, Object.keys((body as { envVars?: Record<string, unknown> }).envVars ?? {}).length, attachSet.length);
+    const poolPref = mayRestore ? snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId) : undefined;
     const preferSnapshotName =
       poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
         // A stateful cfg is resolved by id, so its templateId is tpl.id by
@@ -5423,6 +6726,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A placeholder-mode secret needs a host that resolves guest-written
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
+    // THE BURST-SPREAD PICK (org setting schedBurstSpread, off by default;
+    // scheduler.ts reserveSpread). Decided once per create. While on, this
+    // create's placements count in each host's depth for every later pick of
+    // this process until it settles below: when its spawn transaction ends.
+    const burstSpread = schedBurstSpreadEnabled(auth.orgId) ? newBurstSpread() : null;
+    // PER-ORG RAM OVERCOMMIT (org setting ramOvercommit, unset = 1; scheduler.ts
+    // ramOvercommitOf). Decided once per create, so the early reservation, the
+    // in-transaction placement and the refusal's diagnosis judge the same line.
+    const ramOvercommit = orgRamOvercommit(auth.orgId);
+    // BROWSERS PREFER HOSTS (browsers.prefer_hosts, browsers/preferHosts.ts): a browser create or a
+    // warm-pool fill of an org with preferred hosts ranks them first (a fill keeping its bucket's floor
+    // ranks the other hosts first instead). Only a ranking: the hosts placement may take are the same,
+    // so a full, cordoned, draining or unhealthy preferred host is simply not one. Not over a volume's
+    // own locality, nor for a Worker's cells. Unset (the default): nothing changes.
+    const browserPrefer = serviceMeta && worker === null && !mountNeeds.preferHostIds?.length
+      ? await browserPreferHostIds(auth.orgId, { floor: serviceMeta.hostFloor === true, region: effectiveRegion })
+        .catch((e) => { console.warn(`[browsers] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
+      : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -5436,8 +6757,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       guestKernel: tpl.guestKernel,
       preferSnapshotName, minSecretPolicyV, runtime,
       ...mountNeeds,
+      ...(browserPrefer ? { preferHostIds: browserPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
+      burstSpread,
+      ramOvercommit,
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -5452,7 +6776,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Prod 2026-10-28 ([create-timing], 30 min): schedule p50 519 ms / p90 3.7 s
     // on the one-host fast pool, 74-114 ms p50 elsewhere; a whole CI burst lands
     // on that one row. Run first as its own statement, the reservation is the
-    // same SELECT .. FOR UPDATE + UPDATE (so a burst still spreads: the next
+    // same SELECT .. FOR NO KEY UPDATE + UPDATE (so a burst still spreads: the next
     // create sees this allocation committed) but its lock ends when it returns.
     //
     // Only the unpinned path: no worker (its host comes from workerFleetHost
@@ -5479,9 +6803,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       && requestPoolMax() >= 3 && poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }).length === 1
       && !raw.parent_id && attachSet.length === 0 && !netPolicy && !scratchReq
       && ((preparedMounts.length === 0 && heldMounts.length === 0) || terminalPrivateMounts)
-      && !poolPref;
-    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await regionSupply()) : null;
-    let early: { id: string; pool: string } | null | undefined;
+      && !poolPref
+      // Its placement is one statement inside the transaction, chosen in SQL:
+      // the burst-spread pick chooses in this process, so it takes the ordinary path.
+      && !burstSpread;
+    const terminalPool = terminalGates ? effectiveOrgPool(auth.orgId, await createSupply()) : null;
+    // hosts.complete_pipelined: this org's boot completes in one round trip if its command is noted
+    // (bootOrgHint.ts). A mounted create's completion carries its mounts: the ordinary path's.
+    const notePipelined = !preparedMounts.length && !heldMounts.length && completePipelinedEnabled(auth.orgId);
+    let early: { id: string; pool: string; facts?: ReservedHostFacts } | null | undefined;
     let earlyKept = false;
     // Set once a spawn transaction has begun; see the finally.
     let spawnTxBegan = false;
@@ -5513,16 +6843,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Owned by the request, not a transaction callback: read-only backend and
     // connection retries must never acquire a second admission/reservation.
     const acquireGates = () => gates ??= (async (): Promise<Response | null> => {
+      // The two halves of `reserve`, side by side, each timed to when it settled (timing.note: shown, not summed),
+      // so a burst's reserve queue says which half it is: the org admission or the host reservation.
+      const reserveT0 = performance.now();
+      const settledAt = (name: string) => () => timing.note(name, performance.now() - reserveT0);
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
-          const pool = effectiveOrgPool(auth.orgId, await regionSupply());
+          const pool = effectiveOrgPool(auth.orgId, await createSupply());
+          settledAt('supply')();
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
           });
-        })(),
-        reserveEarly ? reserveHost(unpinnedPlacement(undefined, null)) : Promise.resolve(undefined),
+        })().finally(settledAt('admit')),
+        // An org with spawnFewerRoundTrips gets the reserved host's facts back
+        // from the reservation itself (reservedFactsAttempt, in the transaction).
+        (reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
+          : Promise.resolve(undefined)).finally(settledAt('resv')),
       ]);
       if (reservation.status === 'fulfilled') early = reservation.value;
       const adm = admission.status === 'fulfilled' ? admission.value : null;
@@ -5587,13 +6925,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const spawnBody = <A extends unknown[], T>(fn: (...a: A) => Promise<T>) => async (...a: A): Promise<T> => {
       spawnBodyDone = false;
       spawnCommitDispatched = false;
+      // A re-run follows only a proven rollback (alsoRetry below): nothing of the last attempt stands,
+      // but a pool claim or a root volume made before this transaction does.
+      createCommit.sent = poolClaimSent || rootVolumeMade;
       committedAudit = undefined;
       committedMountsRead = undefined;
       committedSecretsRead = undefined;
       const r = await fn(...a);
       spawnBodyDone = true;
+      createCommit.sent = true;   // COMMIT follows: a drop from here may have kept the sandbox
       return r;
     };
+    const spawnBurst = orgSpawnBurstQueue(auth.orgId);
     try { await withSpawnSlot(() => withRetry(async () => {
       // A classified admission SQL failure can fall back only after its entire
       // transaction has rolled back, never on a command/row/ambiguous COMMIT error.
@@ -5684,7 +7027,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // rollback the unchanged authoritative lookup resolves replay/mismatch
           // or deletes a corpse. Never speculate past a hit in this transaction.
           ...(idemKey ? [sqlExpr`SELECT sandbox_spawn_terminal_key_miss(${auth.orgId}, ${actorKey}, ${idemKey})`] : []),
-          attempts[0]!.statement, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
+          ...attempts[0]!.reservation.statements, sqlExpr`SELECT sandbox_spawn_terminal_host()`]);
         const first = Promise.all(queries);
         first.catch(() => {});
         terminalPending = Promise.allSettled(queries).then(() => first);
@@ -5859,12 +7202,36 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
         && attachSet.length === 0 && !netPolicy && !scratchReq
         && !poolPref);
-      plainIdentityAttempt = plainIdentity;
+      // RESERVED FACTS (org setting spawnFewerRoundTrips). Everything that keeps
+      // a create off the plain path above except its warm-snapshot config: the
+      // restore decision needs the placed host's snapshot list, so these creates
+      // paid a whole flight here (BEGIN + the cid probe + the host row + the name
+      // probe) before any write could go out. The reservation already locked and
+      // updated that row, and returned its facts (scheduler.ts
+      // HOST_FACTS_RETURNING: the same columns and metadata subset placedReads
+      // reads). So, with the plain path's other choices: the vsock cid is drawn
+      // without a probe (sandboxes_host_vsock_cid_uniq and the retry below
+      // arbitrate, and a retry takes the probed path), and a name is left to
+      // sandboxes_org_name_uniq (409 name_taken after the rollback, the
+      // reservation given back: plainIdentityAttempt). The writes then go out
+      // with BEGIN as the transaction's first and only flight. The facts are the
+      // host as of its reservation, a few ms before this transaction would have
+      // read it; a snapshot evicted in between is the case the restore's cold
+      // fallback (restoreColdFallback.ts) exists for, exactly as for one evicted
+      // just after a read here.
+      const reservedFactsAttempt = !plainIdentity && fewerRoundTrips && !!early?.facts && firstSpawnAttempt
+        && (!idemKey || overlapKeyGates)
+        && skipSpawnLock && inflightGated && cfgBool(K.COLLAPSE_SPAWN_TX)
+        && attachSet.length === 0 && !netPolicy && !scratchReq;
+      plainIdentityAttempt = plainIdentity || reservedFactsAttempt;
       let placement: Awaited<ReturnType<typeof schedule>>;
       let placed: Awaited<ReturnType<typeof placedReads>>;
       if (plainIdentity) {
         placement = { hostId: early!.id, pool: early!.pool, vsockCid: 100 + Math.floor(Math.random() * 1000000) };
         placed = [[], [undefined]];
+      } else if (reservedFactsAttempt) {
+        placement = { hostId: early!.id, pool: early!.pool, vsockCid: 100 + Math.floor(Math.random() * 1000000) };
+        placed = [[early!.facts!], [undefined]];
       } else if (early) {
         // Reserved before this transaction, so the host is already known: its
         // vsock-cid probe rides the same pipelined round trip as the two reads.
@@ -5936,7 +7303,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
         return;
       }
-      const sbxId = `sbx_${ulid()}`;
+      const sbxId = presetSbxId ?? `sbx_${ulid()}`;
+      // For the host's completion of this boot (bootOrgHint.ts, hosts.complete_pipelined): noted before its
+      // command is built, which notes its own id on it. Only for an org with the setting, never a mounted create.
+      if (notePipelined) noteBoot(sbxId, auth.orgId);
       const terminalMountPlan = terminalGates && terminalPrivateMounts && optimisticMounts
         ? terminalCreateMountPlan(sbxId, auth.orgId, placement.hostId, preparedMounts) : null;
       optimisticMountAttempt = !!terminalMountPlan;
@@ -5968,6 +7338,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         } : {}),
       };
       if (body.max_cost_usd != null) noteOrgCap(auth.orgId);
+      // The http ports a create that waits for running exposes, written with the row (createExposures):
+      // after the host's report the answer only signs their tokens. Null: exposePorts after the report.
+      const insertExposures = createWaitsForRunning && body.expose?.length ? createExposures(sbxMetadata, body.expose) : null;
       const sandboxInsertBase = tx.insert(sandboxes).values({
         id: sbxId,
         name: body.name ?? null,
@@ -5995,6 +7368,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         autoResume:       body.auto_resume ?? true,
         maxCostMicros:    body.max_cost_usd == null ? null : usdToMicros(body.max_cost_usd),
         backupIntervalMin: body.backup_interval_min ?? 60,
+        expiresAt:        ttlExpiresAt,
         lastActivityAt:   new Date(),
         language:         body.language ?? null,
         envVars:          body.envVars,
@@ -6003,7 +7377,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // lease"; shipping the rows at 0 would leave the first lease cycle with
         // an epoch it already believes it holds.
         ...(attachSet.length ? { secretsEpoch: 1 } : {}),
-        metadata: sbxMetadata,
+        metadata: insertExposures ? insertExposures.metadata : sbxMetadata,
+        ...(insertExposures ? { exposedPorts: insertExposures.exposedPorts } : {}),
       });
       const sandboxInsert = plainIdentity
         ? sandboxInsertBase.returning({ region: sandboxes.region, placedPool: sandboxes.placedPool, hostId: sandboxes.hostId })
@@ -6026,8 +7401,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const orderedSecretWrites = !!earlyLockedSecrets;
       const mountedSandboxWrite = orderedMountedWrites || orderedSecretWrites ? inOrder(tx, [sandboxInsert])[0]! : null;
       const watermarkWrite = orderedMountedWrites || orderedSecretWrites
-        ? inOrder(tx, [ensureWatermarkStatement(sbxId)])[0]!
-        : ensureWatermark(sbxId, new Date(), tx);
+        ? inOrder(tx, [ensureWatermarkStatement(sbxId, new Date(), { held: billingHeld })])[0]!
+        : ensureWatermark(sbxId, new Date(), tx, { held: billingHeld });
       mountedSandboxWrite?.catch(() => {});
       watermarkWrite.catch(() => {});
       // The in-flight admission ends in the SAME commit that makes this row
@@ -6421,6 +7796,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Keep the ordinary entry point for its existing failure/retry hooks.
       const dispatchingCommit = () => {
         spawnCommitDispatched = true;
+        createCommit.sent = true;
         const tail = createAuditTail(c, sbxId);
         // The live response SELECT follows COMMIT, not a precommit snapshot.
         // Waiting creates still read after their wait and host mount reports.
@@ -6468,6 +7844,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
+              // An org with restoreFastNet: the host skips the shell MAC stamp for
+              // a native agent (host-agent restoreCloneOpts). Sent only when on,
+              // so every other restore's payload is what it was.
+              ...(restoreFastNetEnabled(auth.orgId) ? { fastNet: true } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared
@@ -6545,7 +7925,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       timing.mark('writes');
 
       const inserted = plainInserted ? (await plainInserted)[0] : null;
-      outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null };
+      outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null,
+        hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined, exposures: insertExposures };
       } finally {
         // Also drain a binding INSERT if snapshot/mount/policy construction
         // failed before enqueue; the original binding SQL error wins.
@@ -6569,7 +7950,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         terminalGates = false; early = undefined; inflightGated = false; return true;
       }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
-    } })); } catch (e: any) {
+    } }), { burst: spawnBurst }); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
       early = undefined;
       outcome = { kind: 'no_capacity', pinnedHostId: null };
@@ -6583,6 +7964,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The early reservation became the committed sandbox's allocation; any other
     // outcome committed no sandbox, so it is returned now.
     if (terminalGates) early = undefined;
+    // The committed create's host command now counts in the depth key itself;
+    // any other outcome committed nothing for its placements.
+    settleBurstSpread(burstSpread, outcome?.kind === 'cold' ? outcome.placement.hostId : null);
     if (outcome?.kind === 'cold') earlyKept = true;
     else if (early) {
       await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
@@ -6597,6 +7981,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await reconcileHostCapacity(null).catch(() => {});
       deferral = newCapacityReconcileDeferral();
       continue;
+    }
+    // NO ROOM, BUT POOLED BROWSERS HOLD SOME. A warm-pool browser (browsers/warmPool.ts) is platform
+    // inventory, no one's until a create claims it, so a create comes first: the fewest pooled browsers
+    // on one host are retired, the hosts' allocation is recomputed from the rows (their deleted_at is
+    // set), and the admission runs once more. Never for a warm-pool fill itself.
+    // Not for a GPU create either: no browser runs on a GPU host.
+    if (outcome?.kind === 'no_capacity' && poolEvictionsLeft > 0 && !serviceMetadataOf(c)?.pool && !(body.gpus > 0)) {
+      poolEvictionsLeft--;
+      const pinned = outcome.pinnedHostId;
+      const evicted = await import('../browsers/service')
+        .then(({ evictPooledFor }) => evictPooledFor({ cpu: body.cpu, ramMb: body.ram_mb, pool: askedPool, region: effectiveRegion, hostId: pinned }))
+        .catch((e) => { console.warn(`[sandboxes] pooled browsers could not be evicted for a create: ${(e as Error).message}`); return 0; });
+      if (evicted > 0) {
+        await reconcileHostCapacity(null).catch(() => {});
+        deferral = newCapacityReconcileDeferral();
+        continue;
+      }
     }
     break;
     }
@@ -6718,6 +8119,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // this reservation is the only allocation for. Releasing it would undercount
       // the host, which admits more than fits; keeping it overcounts until the
       // reconciler's per-cycle recompute, which is the safe direction.
+      // The burst-spread notes follow the reservation: nothing committed, dropped.
+      // A transaction that may have committed settles as committed now: a later
+      // read counts that host command only if it exists.
+      settleBurstSpread(burstSpread, !spawnTxBegan || keyOnlyTransaction ? null : lastSpreadHost(burstSpread));
       if (early && !earlyKept && (!spawnTxBegan || keyOnlyTransaction)) await releaseCapacity(early.id, body.cpu, body.ram_mb, placeDiskGb, body.gpus).catch(() => {});
       else if (early && !earlyKept) console.warn(`[spawn] reservation on ${early.id} kept after a spawn transaction threw; the reconciler's recompute settles it`);
     }
@@ -6818,6 +8223,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         pinnedHostId: outcome.pinnedHostId,
         pool: reqPool, poolFallback: reqPoolFallback,
         vol: mountNeeds,
+        ramOvercommit,
       }).catch(() => []);
       const shortfall = capacityShortfall(excluded);
       // Capture the best-effort post-refusal diagnosis before returning it.
@@ -6850,7 +8256,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
 
     // cold-boot post-tx side effects
-    const { sbxId, placement, useRestore, placedPool } = outcome;
+    const { sbxId, placement, useRestore, placedPool, hostRegion, exposures: insertedExposures } = outcome;
     if (body.ssh_keys.length > 0) {
       (async () => {
         const deadline = Date.now() + 30000;
@@ -6891,7 +8297,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // The metering watermark is seeded INSIDE the create transaction above, not
     // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
     // net for the deploy window, where the old color still serves creates.
-    fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
+    // its org gets no webhook for it.
+    if (!serviceMeta?.pool && !poolMark) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
@@ -6935,7 +8343,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const lines = Object.entries(body.envVars)
         .filter(([k]) => ENV_KEY_RE.test(k))
         .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
+      // Replaced atomically (the agent's replace_file: a temp file, then rename): the host wrote
+      // this file a moment ago and a restored browser's guest reads it now; a truncate-then-write
+      // gave that reader a torn file, and about 1 browser in 8 ran with no fingerprint (e2e
+      // 2026-12-03). A guest agent without replace_file gets the plain write, as before.
+      const envBytes = new TextEncoder().encode(lines);
+      await writeFileStream(sbxId, '/etc/pt-env', new Blob([envBytes]).stream(), envBytes.byteLength, 0o644, 120000, undefined, {}, { atomic: true })
+        .catch((e) => {
+          // Only an agent without replace_file gets the plain write; any other failure is reported, not redone.
+          if (!isUnknownOpError({ ok: false, error: e?.message ?? String(e) })) throw e;   // as PUT /files does
+          return writeFile(sbxId, '/etc/pt-env', envBytes, 0o644);
+        })
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
         execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)
@@ -6944,7 +8362,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      try { exposed = (await exposePorts(sbxId, body.expose)).ports; }
+      // Exposures the INSERT carried (createExposures) are only signed now: no round trip. A region
+      // this transaction did not read, or any other list, goes through exposePorts as before.
+      try {
+        exposed = insertedExposures && hostRegion !== undefined
+          ? await createdExposures(sbxId, body.expose, insertedExposures.generations, hostRegion)
+          : (await exposePorts(sbxId, body.expose)).ports;
+      }
       catch (e) {
         // The sandbox exists; only its ports did not open. Say so and let the
         // caller retry POST /:id/expose rather than 500 a successful create.
@@ -6961,16 +8385,22 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // sandbox's handle silently talked to the apex. `effectiveRegion` is the
     // public region when the caller or template named one; otherwise the placed
     // host says where it landed.
-    const placedRegion = effectiveRegion ?? await (async () => {
+    // For an org with spawnFewerRoundTrips, the region this create's own
+    // transaction read for the host (the sandbox row was stamped with it) instead
+    // of a read after COMMIT that the response waited a round trip for.
+    const placedRegion = effectiveRegion ?? (fewerRoundTrips && hostRegion !== undefined ? publicRegionForDatacenter(hostRegion) : await (async () => {
       const rows = await db.execute(sqlExpr`SELECT region FROM hosts WHERE id = ${placement.hostId} LIMIT 1`) as Array<{ region: string | null }>;
       return publicRegionForDatacenter(rows[0]?.region ?? null);
-    })();
+    })());
     const created = {
       id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot',
       region: placedRegion, api_url: apiOriginForRegion(placedRegion),
       // Host pool: what was asked for and where it landed (pool 'fast' +
       // placed_pool 'general' = spilled to the general fleet).
       pool: reqPool, pool_fallback: reqPoolFallback, placed_pool: placedPool,
+      // Where the control plane's lookup saw a targeted residential exit (residentialExit.ts).
+      ...(residentialExit ? { residential_exit: residentialExit } : {}),
+      ...(ttlExpiresAt ? { expires_at: expiresAtJson(ttlExpiresAt) } : {}),
       ...(preparedMounts.length || heldMounts.length ? await createdMounts(auth.orgId, sbxId, heldMounts, waitedMountsRead ?? createMountsRead) : {}),
     };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
@@ -7003,7 +8433,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // without letting an unused read's failure replace the original answer.
       await Promise.allSettled([createOpening?.drainSecrets?.(), tplEarly, earlyMountCaps, openingAffinity?.read, ...resolvedVolumes.values()]);
     }
-  })
+  }))
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
   //
@@ -7088,8 +8518,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       runtimeFilter ? eq(sandboxes.runtime, runtimeFilter) : sqlExpr`true`,
       workerFilter ? eq(sandboxes.worker, workerFilter) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
-      // them only when explicitly asking for cross-org.
+      // them only when explicitly asking for cross-org. So is an org's own
+      // warm-pool browser (metadata.pool, browsers/warmPool.ts) until a create
+      // claims it: it is no caller's yet.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`(metadata->>'pool') IS DISTINCT FROM 'true'`,
     );
     const childPage = !adminCrossOrg && parentQ !== undefined && parentQ !== 'none' && parentQ !== 'null';
     let annotated = true;
@@ -7404,7 +8837,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const [current] = await tx.select({
         envVars: sandboxes.envVars, metadata: sandboxes.metadata,
         runtime: sandboxes.runtime, templateId: sandboxes.templateId,
-        state: sandboxes.state, deletedAt: sandboxes.deletedAt,
+        state: sandboxes.state, deletedAt: sandboxes.deletedAt, orgId: sandboxes.orgId,
       }).from(sandboxes).where(and(eq(sandboxes.id, id), orgScope(auth, sandboxes))).limit(1).for('update');
       if (!current || current.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       const stored = current.envVars ?? {};
@@ -7488,6 +8921,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           ? sqlExpr`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{envUnset}', ${JSON.stringify(unset)}::jsonb)`
           : sqlExpr`coalesce(${sandboxes.metadata}, '{}'::jsonb) - 'envUnset'`,
       }).where(eq(sandboxes.id, id));
+      // The unlocked browser (browsers/unlocked.ts): a browser's guest starts Chromium with site isolation off from this
+      // key at its next cold boot, and keeps it until the boot after a removal. Setting it marks the browser for good,
+      // as a granted create does (browsers.unlocked_at, never cleared), so load-profile refuses it however the env moves
+      // later (review of #4385). The browser is found by its sandbox, or by the browser_id its sandbox carries from the
+      // create on (the row's sandbox_id is written only once the sandbox is up), in the sandbox's own org. Not a
+      // browser's sandbox: no row, nothing changes.
+      if (typeof added[UNLOCKED_ENV] === 'string') {
+        const browserId = (current.metadata as { browser_id?: unknown } | null)?.browser_id;
+        await tx.update(browserRows).set({ unlockedAt: new Date() }).where(and(
+          isNull(browserRows.unlockedAt), eq(browserRows.orgId, current.orgId),
+          typeof browserId === 'string' ? or(eq(browserRows.sandboxId, id), eq(browserRows.id, browserId)) : eq(browserRows.sandboxId, id),
+        ));
+      }
       return { envKeys: Object.keys(next).sort(), state: current.state, removedKeys };
     });
     if (updated instanceof Response) return updated;
@@ -7550,6 +8996,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       maxCostMicros = v === null ? null : usdToMicros(v);
     }
+    // ttl_seconds: a new hard lifetime counted from now (sandboxTtl.ts expiresAtSql), 60..86400.
+    let ttlSeconds: number | undefined;
+    if ('ttl_seconds' in body) {
+      const refused = body.ttl_seconds === undefined ? 'ttl_seconds must be an integer' : ttlRefusal(body.ttl_seconds);
+      if (refused) return c.json({ error: 'invalid body', code: 'invalid_ttl', detail: refused }, 400);
+      ttlSeconds = body.ttl_seconds as number;
+    }
     const renames = 'name' in body;
     let newName: string | null = sbx.name ?? null;
     if (renames) {
@@ -7562,8 +9015,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
+    // A new lifetime always writes: it is counted from now, so it differs every time.
+    const ttlChanges = ttlSeconds !== undefined;
     // Nothing to change — return the current row unchanged (idempotent PATCH).
-    if (!nameChanges && !autoResumeChanges && !maxCostChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if (!nameChanges && !autoResumeChanges && !maxCostChanges && !ttlChanges) return c.json({ ...withPublicRegion(sbx as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
     if (nameChanges && newName) {
       const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
         eq(sandboxes.orgId, sbx.orgId),
@@ -7578,8 +9033,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (autoResumeChanges) patch.autoResume = autoResume;
     if (maxCostChanges) patch.maxCostMicros = maxCostMicros;
     if (maxCostChanges && maxCostMicros != null) noteOrgCap(sbx.orgId);
+    // ONE statement for every field, the lifetime included: a refused rename
+    // (409 above or the unique-index backstop below) changes nothing at all.
+    // The lifetime is counted on the database's clock (the sweep's) and only
+    // on a live row: a sandbox the sweep or its owner already deleted is a 404,
+    // never a lifetime that outlives the delete.
+    let lifetime: { expiresAt: Date } | Record<string, never> = {};
     try {
-      await db.update(sandboxes).set(patch).where(eq(sandboxes.id, id));
+      const [row] = await db.update(sandboxes)
+        .set({ ...patch, ...(ttlChanges ? { expiresAt: expiresAtSql(ttlSeconds!) } : {}) })
+        .where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt)))
+        .returning({ expiresAt: sandboxes.expiresAt });
+      if (!row) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      if (ttlChanges && row.expiresAt) lifetime = { expiresAt: row.expiresAt };
     } catch (e: any) {
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
@@ -7593,8 +9059,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (nameChanges) fireForget('audit', audit(auth, 'sandbox.rename', id, c));
     if (autoResumeChanges) fireForget('audit', audit(auth, 'sandbox.auto_resume.update', id, c, { auto_resume: autoResume }));
     if (maxCostChanges) fireForget('audit', audit(auth, 'sandbox.max_cost.update', id, c, { max_cost_usd: maxCostMicros == null ? null : microsToUsd(maxCostMicros) }));
-    return c.json({ ...withPublicRegion({ ...sbx, ...patch } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
+    if ('expiresAt' in lifetime) fireForget('audit', audit(auth, 'sandbox.ttl.update', id, c, { ttl_seconds: ttlSeconds, expires_at: lifetime.expiresAt.toISOString() }));
+    return c.json({ ...withPublicRegion({ ...sbx, ...patch, ...lifetime } as any), root_disk: await safeRootDisk(id), work_disk: await safeWorkDisk(id) });
   })
+
+  // POST /v1/sandboxes/:id/runner/finish — end a runner VM made with `runner`:
+  // keep (success) or discard its caches' copies, then delete it (runners/apiRunner.ts).
+  .post('/:id/runner/finish', (c) => runnerFinish(c))
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
   .get('/:id/terminal', async (c) => {
@@ -7618,9 +9089,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // ONE deadline for the whole request, stamped before anything is read off
     // the wire. Every wait below — the guest RPC, the queued re-dispatch — is
     // derived from what is left of it, never from a fresh `timeout_ms + n`.
-    const { remainingMs } = execBudget();
+    const budget = execBudget();
     const body = ExecBody.parse(await c.req.json());
+    // [exec-timing]: where a slow exec's time went (execTimingSlowMs).
+    const tHandler = performance.now();
+    const rowCached = sbxRowCached(c);
     let { sbx, auth, id } = await loadSbxCached(c);
+    const tRow = performance.now();
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running' && resumeRequested(c)) {
       const refused = await resumeForCall(c, id);
@@ -7628,8 +9103,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ({ sbx, auth, id } = await loadSbxCached(c));
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     }
+    // The sandbox flood guard runs after the state check, so a 409 spends no
+    // token. A call about to wait for a coming-up sandbox is charged first
+    // instead: a flood at a resuming sandbox is refused at once rather than
+    // parking every call for up to 30 s, and the bucket bounds how many wait.
+    // Its one cost: such a call that then finds the sandbox not running has
+    // spent a token on its 409.
+    let floodChecked = false;
+    if (sbx.state !== 'running' && COMING_UP_STATES.has(sbx.state) && execWaitComingUpEnabled(auth.orgId)) {
+      if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+      floodChecked = true;
+      const reached = await waitComingUp(id, Math.min(comingUpWaitMs(), Math.max(0, budget.remainingMs() - COMING_UP_RESERVE_MS)));
+      if (reached === null) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      // The cached row still says the state the call arrived in.
+      invalidateSbx(id);
+      // Any other state is the one the wait read, not the one the call came in
+      // with (a sandbox that went resuming -> stopped reported "resuming").
+      if (reached !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: reached }, 409);
+      ({ sbx, auth, id } = await loadSbxCached(c));
+      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-    if (execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
+    if (!floodChecked && execFlood(id, auth)) { await brakeShed('ratelimit'); return sbxRpcRefusal(c, 'exec'); }
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -7638,7 +9133,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // (envArgv). From the version-keyed env cache, not the row: the row cache
     // carries no env_vars (see sandboxEnvCached). Keys a PATCH removed are unset
     // first: the guest's boot environment still carries them (sandboxEnvExec.ts).
+    const tEnv0 = performance.now();
     const ev = await sandboxEnvCached(sbx);
+    const tEnv = performance.now();
     let cmdToRun = body.cmd;
     try {
       cmdToRun = [...envArgv(ev ?? {}, envUnsetKeys(sbx.metadata, ev ?? {})), ...body.cmd];
@@ -7647,118 +9144,54 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       throw e;
     }
 
-    // Accept whatever deadline the caller asked for and bring it inside what is
-    // left of the budget, rather than refusing it. Past the budget the command
-    // is stopped by the guest and answered with the product's own timeout
-    // result; without the clamp the edge would answer instead, with an HTML
-    // page. The lookup and the guards above have already been paid for, so this
-    // is what the command can actually be given.
-    const { timeoutMs, clamped } = clampExecTimeout(body.timeout_ms, remainingMs());
-
-    // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
-    if (sbx.internalIp) {
-      // Bump activity BEFORE the call so a long-running exec (heavy CUDA
-      // init, ML inference) is treated as "user is here" by the phantom
-      // reaper even while invm-agent is too busy to answer pingInvm. Without
-      // this, a 90-s torch.cuda.init() returning slowly leads to no activity
-      // bump until completion, and the reaper kills the live sandbox mid-call.
-      bumpActivity(id);   // throttled; covers the reaper's 90s window
-      try {
-        const result = await execInvm(sbx.id, cmdToRun, timeoutMs);
-        fireForget('audit', audit(auth, 'sandbox.exec', id, c));
-        return c.json({ result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) });
-      } catch (e: any) {
-        // The command ran; its output is over the reply cap. Typed 413, never
-        // the 504 below (it did not time out) and never the queue (it would
-        // run the command a second time).
-        if (isRpcReplyTooLarge(e)) return c.json({ ...execOutputTooLarge(), ...clampEcho(clamped, timeoutMs) }, 413);
-        // Fall through to the queued path ONLY on a real vsock failure (CH
-        // crash, agent restart) — i.e. one where the request provably never
-        // reached the guest. A TIMEOUT is the opposite: the command WAS
-        // delivered and may still be running, so re-dispatching it through the
-        // queue executes the payload a SECOND time. Measured in prod
-        // 2026-07-31: one `POST /exec` carrying `setsid nohup cargo test &`
-        // ran twice, 32s apart (the 30s guest deadline + 2s RPC slack), and
-        // took 67s to return a failure it already knew about at 33s. Every
-        // `op='sandbox.exec'` row in host_commands is one of these re-runs,
-        // which is why they are 100% failures.
-        if (!isRetryableExecFailure(e)) {
-          return c.json({
-            error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
-            code: 'exec_timeout',
-            ...clampEcho(clamped, timeoutMs),
-          }, 504);
-        }
-        // Transport failed, so the queue is about to be tried. Re-run the two
-        // front-door guards on an UNCACHED row first. The fallback is for a VM
-        // that is still alive (invm-agent's listener rebinding after a
-        // pause/resume, a host-agent restart); it must not fire for one that is
-        // gone because the sandbox's own lifecycle moved underneath this call.
-        // Prod 2026-09-19, sbx_01M2XADCCGB1EZAH73G4Y4M7F8: DELETE enqueues
-        // sandbox.delete before its transaction commits deleted_at, an exec
-        // landed in that window on a legitimately fresh 'running' row (NOT the
-        // 2026-07-30 stale-cache case), the host answered "guest vsock …
-        // unreachable after 5s: no such file or directory" because the jaildir
-        // was already torn down — and this route then queued a SECOND exec
-        // against a row that had carried deleted_at for 4s. Another 5s dial of
-        // the same missing socket, a host_commands row doomed by construction,
-        // and a cmd_failed page for a sandbox that was deleted on request. The
-        // caller waited 10s for an answer we had at 5s. loadSbx, not
-        // loadSbxCached: a cached hit here would be the very row that let us in.
-        // The narrow by-id read (id, state, internal_ip, deleted_at) under the
-        // same org scope: the guards read only state and deletedAt, and the
-        // full row carries env_vars (Kortix sandboxes: ~175 KB, billed
-        // PlanetScale egress on every fallback).
-        const fresh = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
-        if (!fresh || fresh.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-        if (fresh.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state }, 409);
+    const run: ExecRun = { sbx, auth, id, cmd: cmdToRun, requestedMs: body.timeout_ms };
+    // An org with execOutputMaxMiB may get up to that much back
+    // (orgExecOutputMaxBytes); every other org gets 16 MiB and none of this
+    // runs. Nothing is refused before the command runs: a reply that turns out
+    // large takes a stream slot when it starts, or is refused right then
+    // (500 exec_output_busy, execReplyBudget.ts); small replies take none.
+    const maxReplyBytes = orgExecOutputMaxBytes(sbx.orgId);
+    if (maxReplyBytes > MAX_RPC_REPLY_BYTES && sbx.internalIp) { run.maxReplyBytes = maxReplyBytes; run.org = sbx.orgId; }
+    // A command asked to outlast the edge's budget streams when the caller's
+    // org has long commands on (off by default): 200 now, keepalive whitespace,
+    // then the same JSON body (STREAMED_EXEC_MAX_MS, streamExec). Everything up
+    // to here, refusals included, is answered as it always was. Without the
+    // guest's address there is no direct attempt to hold the connection for,
+    // so such a call stays synchronous (queued, clamped), as does every call of
+    // an org without the setting.
+    if (sbx.internalIp && body.timeout_ms > MAX_EXEC_TIMEOUT_MS && execLongStreamEnabled(auth.orgId)) {
+      // The drain is about to end every open stream (streamHolds.ts): a new
+      // one would be cut at once, so it goes to the next control plane, with
+      // the drain gate's own answer (server.ts).
+      if (streamsFinishing()) {
+        c.header('Retry-After', '5');
+        c.header('Connection', 'close');
+        return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
       }
+      // One slot of the cap on long-held guest calls, decided before the 200,
+      // so a refusal is the same 429 those calls answer.
+      const hold = await holdOr429(c, sbx.id, 'exec_stream', auth, STREAMED_EXEC_BUDGET_MS + SANDBOX_HOLD_STREAM_GRACE_MS);
+      if (hold instanceof Response) return hold;
+      return streamExec(c, run, hold);
     }
-
-    // Fallback: command-queue path (original v1 behavior).
-    //
-    // It shares the SAME budget. Whatever the vsock attempt above spent is
-    // gone, and what remains has to cover the host-agent's dispatch, the
-    // command itself and the response — so the deadline handed to the host is
-    // taken out of the remainder, not restated from the caller's `timeout_ms`.
-    // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
-    // for it is how this path still handed the caller an edge error page with
-    // no error code: the clamp bounded the command, nothing bounded the request.
-    //
-    // The floor is checked against the BUDGET, not the command: a 500 ms
-    // command with 80 s left is exactly what this path is for. Only a request
-    // too close to its deadline to wait for anything is refused here.
-    const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
-    if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
-      // Too little left to be worth a second execution of the payload nobody
-      // will be waiting for. Answer with the shape a timed-out exec has always
-      // had, while the answer is still ours to give.
-      return c.json({
-        error: `exec exhausted its ${EXEC_REQUEST_BUDGET_MS}ms request budget before the host command queue could run it`,
-        code: 'exec_timeout',
-        ...clampEcho(clamped, timeoutMs),
-      }, 504);
+    const addrCached = proxyRouteCached(id);
+    const tRun = performance.now();
+    const outcome = await runExecUnderBudget(c, run, budget);
+    const tEnd = performance.now();
+    // One line per exec that waited execTimingSlowMs before its RPC, not per
+    // exec (~238k a day on prod) and not per long command: the command's own
+    // time is in run. mw is everything before the handler (auth, gates, the
+    // region router's read, the body); run is the host address lookup (addr=miss
+    // on the proxy path) plus the guest RPC.
+    const reqStart = c.get('reqStart' as never) as number | undefined;
+    const total = tEnd - (reqStart ?? tHandler);
+    if (tRun - (reqStart ?? tHandler) >= execTimingSlowMs()) {
+      const ms = (v: number) => Math.round(v);
+      console.log(`[exec-timing] ${id} org=${sbx.orgId} status=${outcome.status} total=${ms(total)} mw=${ms(reqStart === undefined ? 0 : tHandler - reqStart)} `
+        + `row=${ms(tRow - tHandler)}${rowCached ? '' : '+read'} wait=${ms(tEnv0 - tRow)} env=${ms(tEnv - tEnv0)} pre=${ms(tRun - tEnv)} run=${ms(tEnd - tRun)} addr=${addrCached ? 'hit' : 'miss'}`);
     }
-    const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
-    const queuedClamped = queuedTimeoutMs < body.timeout_ms;
-    const cmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.exec',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: queuedTimeoutMs },
-    });
-    // The insert above is awaited and takes real time (a slow or contended
-    // pool), so the wait is sized from what is left NOW, not from the reading
-    // taken before it: whatever the enqueue cost comes out of the wait, and
-    // the wait still ends by the deadline minus the response reserve.
-    const queuedWaitMs = Math.max(0, Math.min(
-      queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
-      remainingMs() - EXEC_RESPONSE_RESERVE_MS,
-    ));
-    const cmd = await waitForCommand(cmdId, queuedWaitMs, 25);
-    if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
-    await audit(auth, 'sandbox.exec', id, c);
-    return c.json({ result: cmd.result, error: cmd.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) });
+    if (outcome.stream) return largeExecResponse(c, outcome.stream.reply, outcome.stream.extra);
+    return c.json(outcome.body, outcome.status);
   })
 
   // ── guest logs ─────────────────────────────────────────────────────────
@@ -7891,6 +9324,28 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const unsetKeys = envUnsetKeys(sbx.metadata, merged);
     const procCmd = unsetKeys.length ? [...envArgv({}, unsetKeys), ...body.cmd] : body.cmd;
 
+    // Idempotency-Key (procIdempotency.ts): claimed before the guest is asked,
+    // so a retry of a start whose answer was lost never starts a second process.
+    const idemKey = c.req.header('idempotency-key')?.trim() || null;
+    const idem = idemKey ? { key: idemKey, actor: idemActorKey(auth) } : null;
+    if (idem) {
+      if (idemKeyInvalid(idem.key)) {
+        return err(c, 400, 'idempotency_key_invalid', `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} printable ASCII characters`);
+      }
+      const claim = await claimProcKey(sbx.id, idem.actor, idem.key, sha256hex(canonicalJson(body)));
+      if (claim.kind === 'mismatch') {
+        return err(c, 422, 'idempotency_key_reused', 'this Idempotency-Key was already used to start a different process in this sandbox');
+      }
+      if (claim.kind === 'pending') {
+        return err(c, 409, 'idempotency_in_progress',
+          'a start with this Idempotency-Key has no recorded answer yet (still starting, or its outcome was lost); no second process was started',
+          { idempotency_key: idem.key });
+      }
+      if (claim.kind === 'replay') {
+        return c.json({ handle: claim.handle, pid: claim.pid, pty: claim.pty, replayed: true, idempotency_key: idem.key }, 200);
+      }
+    }
+
     let r: Awaited<ReturnType<typeof procStart>>;
     try {
       r = await procStart(sbx.id, {
@@ -7904,15 +9359,31 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // the frame always matches the value the API validated.
         timeoutMs: body.timeout_ms,
       });
-    } catch (e: any) { return guestTransportError(c, e); }
+    } catch (e: any) {
+      // A request that never left for the guest cannot have started anything: its
+      // key is released, so a retry starts it. Any other failure may have started
+      // the process: the claim stays, and a retry is 409, never a second start.
+      if (idem && rpcRequestNotSent(e)) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return guestTransportError(c, e);
+    }
     // A fork that failed (`no such file or directory`, exit 127) is the caller's
     // mistake, not a bad gateway — hence the 400 fallback.
-    if (!r.ok) return procError(c, r, { status: 400, code: 'process_start_failed' });
+    if (!r.ok) {
+      if (idem) await releaseProcKey(sbx.id, idem.actor, idem.key).catch(() => {});
+      return procError(c, r, { status: 400, code: 'process_start_failed' });
+    }
+    if (idem && r.handle) {
+      const rec = { handle: r.handle, pid: r.pid ?? null, pty: body.pty === true };
+      // Twice: an unrecorded start leaves the key answering 409 (safe, but no replay).
+      await recordProcStart(sbx.id, idem.actor, idem.key, rec)
+        .catch(() => recordProcStart(sbx.id, idem.actor, idem.key, rec))
+        .catch((e: any) => console.warn(`[proc] ${sbx.id}: recording the start of key ${idem.key} failed: ${e?.message ?? e}`));
+    }
 
     fireForget('audit', audit(auth, 'sandbox.proc_start', id, c));
     // 201: this created a server-side resource with its own URL, and every other
     // create in this file (sandbox, clone, snapshot) answers 201 too.
-    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true }, 201);
+    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true, ...(idem ? { replayed: false, idempotency_key: idem.key } : {}) }, 201);
   })
 
   // GET /:id/processes — every record the registry holds, INCLUDING exited ones
@@ -8352,6 +9823,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // ── file ops (streaming via invm-agent) ──
   // GET   /v1/sandboxes/:id/files?path=/etc/hostname        → download file
   // PUT   /v1/sandboxes/:id/files?path=/tmp/x.txt           → upload file (raw body)
+  //       ...&stream=true: the guest writes while the body arrives (scratch files; filePutStream.ts)
   // GET   /v1/sandboxes/:id/files/stat?path=/etc/hostname   → JSON stat
   // GET   /v1/sandboxes/:id/files/list?path=/tmp            → JSON dir listing
   // DELETE /v1/sandboxes/:id/files?path=/tmp/x&recurse=true → delete
@@ -9356,6 +10828,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // egress per stop, prod 2026-11-05).
     const { sbx } = await loadSbxLite(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const memory = await stopMemoryOption(c);
+    if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
@@ -9367,7 +10841,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // stop's S3 upload, then its late failure changed an already-stopped row
     // back to running.  A statement snapshot must now see either running with
     // no new command, or stopping with its pending stop command -- never half.
-    const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
+    const stopCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
     if (!stopCommandId) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id); // transaction committed before cache invalidation and host wake
     await audit(auth, 'sandbox.stop', id, c);
@@ -9442,6 +10916,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
+    if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
     // jailDir (rootfs + stop-snap) is kept on the host (stopVMKeepDisk +
@@ -9502,8 +10977,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND deleted_at IS NULL AND ${notDeletingSql()}
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
          AND NOT ${memoryForkPending(id)}
@@ -9530,6 +11005,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       console.log(`[start-timing] ${id} org=${sbx!.orgId} host=${hostId} state=${finalState} mw=${middlewareMs} ${timing.line()}`);
       return waitedLifecycleResponse(c, { id, state: finalState, host_id: hostId, ...restore }, START_JOINABLE_STATES);
     };
+    // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
+    // its completion may then commit in one round trip. Only for an org with the setting.
+    if (completePipelinedEnabled(sbx.orgId)) noteBoot(id, sbx.orgId);
     const terminal = is(db, PgDatabase) ? await prepareResidentTerminal(sbx).catch(() => undefined) : undefined;
     const readyAt = Date.now();
     const residentBatch = sbx.state !== 'archived' && is(db, PgDatabase)
@@ -9541,6 +11019,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(claimed as any[]).length) {
       // A memory fork still pinning this box's stop image holds the claim.
       if (sbx.state === 'stopped' && await memoryForkHolds(id)) return memoryForkBusy(c);
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a start in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       // Lost the race to another /start (or the box moved): join the winner.
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
@@ -10560,6 +12040,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk, rootVol);
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
+      // An API runner VM is also held to its runner size limit (apiRunnerCaps), as its
+      // create is (runners/apiRunners.ts apiRunnerAdmission): a resize cannot grow it past.
+      const runnerMax = isApiRunner(sbx.metadata) ? apiRunnerCaps(sbx.orgId).maxVcpu : null;
+      if (runnerMax !== null && newCpu > runnerMax && newCpu > sbx.cpu) {
+        return err(c, 403, 'runner_size_over_cap', `a runner of ${newCpu} vCPUs is over this organization's runner limit (${runnerMax} vCPUs); ask support to raise it`, { field: 'cpu', requested: newCpu, cap: runnerMax });
+      }
     }
     {
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
@@ -10811,6 +12297,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
+    // Decided once, here: both inserts of the row (below and hosts.ts) read it,
+    // the other from the command payload, so a setting flipped mid-snapshot
+    // cannot give one snapshot two answers (snapshotsDurable.ts). Only on a host
+    // whose agent keeps durable snapshots: an older one would delete the dir. The
+    // host read runs only for an org with the setting.
+    const capturedDurable = durableSnapshotsEnabled(sbx.orgId) && !!sbx.hostId
+      && await hostKeepsDurableSnapshots(db, sbx.hostId);
     let capture: { cmdId: string; hostId: string };
     try {
       capture = await db.transaction(async (tx) => {
@@ -10835,6 +12328,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             // path enqueues the same op without it, so the completion handler
             // (hosts.ts), which also inserts the row, can tell the two apart.
             snapshotKind: 'user',
+            durable: capturedDurable ? true : undefined,
             scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
             clearTmp: body.clear_tmp === true ? true : undefined,
             clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
@@ -10883,10 +12377,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         ...snapshotMeterFields(r, true),
+        ...snapshotPlacementFields(capture.hostId, capturedDurable),
       }).onConflictDoNothing().returning({ id: snapshots.id });
       if (inserted.length) {
         import('../snapshotWebhooks').then(({ fireSnapshotCreated }) =>
-          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api' })).catch(() => {});
+          fireSnapshotCreated({ snapshotId: snapId, sandboxId: id, sizeBytes, via: 'api', durable: capturedDurable })).catch(() => {});
       }
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -10932,50 +12427,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       eq(snapshots.sandboxId, id),
     )).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
-    // A user snapshot is billed up to the moment it goes: its tail settles in
-    // the transaction that removes the row, so there is no unbilled gap and no
-    // row left for the sweep to find. That runs BEFORE the host is told to
-    // remove the blob: a settle that cannot run (an enforcement lookup throws
-    // rather than forgive the debit) leaves the row, the blob and the bill as
-    // they were, and the caller retries. The other order removed the blob of a
-    // snapshot the API still listed. A crash after the commit leaves only the
-    // blob, reclaimed with the sandbox's snapshot dir when it is deleted.
-    const { snapshotSettleCtx, settleSnapshotTx } = await import('../snapshotMetering');
-    const { shipKeys } = await import('../billingSettlementShip');
-    let keys: string[];
-    // Whether THIS request's DELETE removed the row (RETURNING gave it back).
-    // Two concurrent deletes both find the row above; only one removes it.
-    let removed = false;
-    try {
-      const meterCtx = snap.kind === 'user' ? await snapshotSettleCtx([sbx.orgId]) : null;
-      keys = await db.transaction(async (tx) => {
-        const owed = meterCtx ? await settleSnapshotTx(tx, snapId, Date.now(), meterCtx) : [];
-        const gone = await tx.delete(snapshots).where(eq(snapshots.id, snapId)).returning({ id: snapshots.id });
-        removed = gone.length > 0;
-        return owed;
-      });
-    } catch (e: any) {
-      console.error(`[snapshots] delete ${snapId} not settled, nothing changed: ${e?.message ?? e}`);
-      return err(c, 503, 'unavailable', 'the snapshot could not be settled right now; nothing was deleted, retry', { retryable: true });
-    }
-    if (sbx.hostId) {
-      await enqueueHostCommand({
-        hostId: sbx.hostId,
-        sandboxId: id,
-        op: 'snapshot.delete',
-        payload: { sandboxId: id, snapshotId: snapId },
-      });
-    }
-    if (keys.length) await shipKeys(keys);
-    // snapshot.removed, once, by the request whose DELETE removed the row. Not
-    // for a snapshot of a deleted sandbox: DELETE /v1/sandboxes/:id announced
-    // it already, with reason sandbox_deleted (snapshotWebhooks.ts).
-    if (removed && !sbx.deletedAt) {
-      import('../snapshotWebhooks').then(({ fireSnapshotRemoved }) =>
-        fireSnapshotRemoved(sbx.orgId, snapId, id, 'deleted')).catch(() => {});
-    }
-    await audit(auth, 'snapshot.delete', snapId, c);
-    return c.json({ id: snapId, deleted: true });
+    return deleteSnapshotRow(c, auth, sbx, snap);
   })
 
   .post('/:id/restore', async (c) => {
@@ -11101,10 +12553,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
+    // Same gate as create: an admin acting on another org's sandbox follows the base path.
+    const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
+      ? copyReadsAhead(auth, id, sbx, { snapshot: { id: body.snapshot_id ?? null }, template: true }) : null;
     // Prepaid-credit gate — a clone is a brand-new billed VM.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    const gateReason = auth.role !== 'admin' && await (ahead ? ahead.credit! : creditGateBlockReason(auth.orgId));
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -11118,10 +12574,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A clone is a new sandbox in the org's pool, for every role and both clone
     // kinds (orgPool.ts): without this a clone loop grew an org past any limit.
     {
-      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      const pv = await (ahead ? ahead.pool : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
-    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
+    if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
       const opts = parseRootForkBody(c, rawBody);
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
@@ -11129,7 +12585,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
-    const blocking = await mountsBlockingMemoryClone(id);
+    const blocking = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
     if (blocking.some((m) => m.exclusive)) {
       // One that cannot be detached either: it is the volume's one writer.
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a clone', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blocking });
@@ -11140,94 +12596,121 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     let snapId = body.snapshot_id;
     if (!snapId) {
-      const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
+      const [latest] = await (ahead ? ahead.snapshot! : db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1));
       if (!latest) return c.json({ error: 'no snapshot to clone from' }, 404);
       snapId = latest.id;
     } else {
       // A caller-supplied snapshot_id must belong to THIS sandbox (snapshots
       // have no orgId — ownership is via the parent sandbox). Reject foreign ids.
-      const [own] = await db.select().from(snapshots)
-        .where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1);
+      const [own] = await (ahead ? ahead.snapshot! : db.select().from(snapshots)
+        .where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1));
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
-    // Schedule new sandbox with same shape on same host (later: any host)
-    const newId = `sbx_${ulid()}`;
-    // A `sandbox:<id>` key's clone is born a child of its scope root, as its
-    // create would be — otherwise the key cannot read or delete what it just
-    // made (confinedCopyParent). Null for every unconfined caller: no change.
-    const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
-    // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
-    // clone (or a fork loop) can't overcommit the source host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, {
-      cpu: sbx.cpu,
-      ramMb: sbx.ramMb,
-      diskGb: sbx.diskGb,
-      newPlacement: true,
-    });
-    if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    if (!tpl2) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-      return c.json({ error: 'template missing' }, 500);
-    }
-    // Re-roll the vsock cid if a concurrent same-host placement grabbed it
-    // between allocation and write. The child row and host command are one
-    // transaction per attempt: no billed orphan child can escape if the
-    // enqueue fails.
-    let newCid: number;
-    await regionSupply();   // lockedPoolRecheck: warm before the lock
-    try {
-      newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
-        await lockedPoolRecheck(tx, sbx);
-        await tx.insert(sandboxes).values({
-          id: newId,
-          // Operators may act across orgs. The child always belongs to its
-          // source sandbox's org.
-          orgId: sbx.orgId,
-          createdBy: auth.userId ?? null,
-          templateId: sbx.templateId,
-          hostId: sbx.hostId,
-          region: childRegion(sbx),
-          state: 'resuming',
-          lifecycleClaimedAt: sqlExpr`NOW()`,
-          cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-          vsockCid: cid,
-          ...copiedLifecycle(sbx),
-          ...(cloneParent ? { parentId: cloneParent } : {}),
-          metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
-        });
-        await enqueueHostCommand({
-          hostId: sbx.hostId!,
-          sandboxId: newId,
-          op: 'sandbox.clone',
-          payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-                     kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
-        }, tx);
-        // The billing anchor, in the SAME transaction as the child row — the
-        // pattern POST /v1/sandboxes was already moved to. After the commit it
-        // was a window: the sampler INNER JOINs this table, so a crash or a DB
-        // blip between the commit and the call minted a RUNNING clone billing $0
-        // until the reconciler's repair sweep adopted it at now(), forfeiting
-        // everything it had run. The error was swallowed by a .catch, so nothing
-        // even said so.
-        await ensureWatermark(newId, new Date(), tx);
-      }));
-    } catch (error: any) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
-      if (error instanceof PoolRefusedError) return c.json(poolExceededBody(error.refusal), 429);
-      return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
-    }
-    wakeHost(sbx.hostId!);
-    await audit(auth, 'sandbox.clone', newId, c);
-    // Clone and fork used to write NO billing anchor: no sandbox.create row and
-    // no watermark, so the sampler fell back to created_at for them and the
-    // "emitCreate always writes a row" comment in billing.ts was false for two
-    // production paths.
-    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, sbx.hostId!, { clonedFrom: id, snapshotId: snapId }, { ahead });
+    if (!made.ok) return made.res;
+    const newId = made.id;
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
     }, 201);
+  })
+
+  // POST /v1/sandboxes/from-snapshot { snapshot_id } — a new sandbox from one of
+  // the org's user snapshots, on the host that holds it. Also after the
+  // snapshot's sandbox is deleted, when the snapshot is durable
+  // (snapshotsDurable.ts). The same admission as a clone: credit gate, spawn
+  // budget, the org's pool. ?wait_for_state=running waits like a create.
+  .post('/from-snapshot', async (c) => {
+    const auth = c.get('auth');
+    // One [restore-timing] line per create from a snapshot that reaches its host; see createPhaseClock.ts. The
+    // host's own part (its clone, the cold boot of the snapshot's disk, the guest's answer) is `audit` + `wait`,
+    // less the completion's commit (the audit row is written while the host boots); the rest is this control
+    // plane's.
+    const timing = createPhaseClock();
+    const middlewareMs = Math.round(performance.now() - ((c as any).get('reqStart') ?? performance.now()));
+    const parsed = z.object({ snapshot_id: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return err(c, 400, 'bad_request', 'snapshot_id is required');
+    const snapId = parsed.data.snapshot_id;
+    const found = await loadOrgSnapshot(auth, snapId);
+    timing.mark('snap');
+    if (!found || found.snap.kind !== 'user') return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    const { snap, sbx } = found;
+    // The checks below read independent rows: sent together, one round trip instead of five before the restore
+    // is dispatched (prod 2026-12-07: 282 ms of an 831 ms restore went by before the host had the command). They
+    // are still answered in the same order, so the first refusal is the same one as before.
+    const hostId = snap.hostId ?? sbx.hostId;
+    // The source's template too (restoreSnapshotAsNewSandbox's `ahead`): read beside them, not after the
+    // host's capacity is reserved. A refusal below leaves it unread.
+    // A native promise (as copyReadsAhead's): a drizzle query runs again on every then.
+    const tplAhead = Promise.resolve(copySourceTemplateRow(sbx.templateId));
+    tplAhead.catch(() => {});
+    const [sealed, gateReason, pv, rootVol, hostRows] = await Promise.all([
+      browserSandboxSealed(sbx.id, sbx.metadata),
+      auth.role !== 'admin' ? creditGateBlockReason(auth.orgId) : Promise.resolve(false as const),
+      poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb),
+      import('../vol/rootVolume').then((m) => m.isRootSandbox(sbx.id)),
+      hostId ? db.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, hostId)).limit(1) : Promise.resolve([]),
+    ]);
+    timing.mark('reads');
+    // A snapshot of a browser's sandbox that holds a sealed profile's state copies that state
+    // (browsers/sealedSandbox.ts): refused for every key, as a template from it is (api/templates.ts).
+    // Its sandbox's row, read above: a sandbox that is no browser's costs nothing here.
+    if (sealed) {
+      const refusal = sealedRefusal('starting a sandbox from its snapshot');
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: sbx.id, status: 'denied', metadata: { code: refusal.body.code, what: 'from-snapshot', snapshot_id: snapId } });
+      return c.json(refusal.body, refusal.status);
+    }
+    if (sbx.deletedAt && !snap.durable) {
+      return err(c, 410, 'snapshot_gone', 'the snapshot was removed with its sandbox; an organization with durable snapshots keeps them after the sandbox is deleted');
+    }
+    if (gateReason === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
+    }
+    // After the credit gate, as before: a refused create spends no spawn token.
+    const throttled = await spawnThrottled(c, auth);
+    timing.mark('throttle');
+    if (throttled) return throttled;
+    if (pv) return c.json(poolExceededBody(pv), 429);
+    if (rootVol) {
+      return err(c, 409, 'root_volume', 'a sandbox whose root disk is a volume has no disk snapshots to start from: fork its root volume (POST /v1/volumes/:v/fork) instead');
+    }
+    const [host] = hostRows;
+    // The host's disk is the snapshot's only copy: a host that is gone took it.
+    if (!hostId || !host || host.state === 'gone') {
+      return err(c, 410, 'snapshot_gone', 'the host that held this snapshot is gone, and the snapshot with it; delete it to stop its storage bill');
+    }
+    if (host.state !== 'ready') {
+      return err(c, 503, 'snapshot_host_unavailable', 'the host that holds this snapshot is not available right now; retry later', { retryable: true });
+    }
+    // Unlike clone, no volume_busy refusal: a user snapshot is a disk image only,
+    // and a sandbox booted from it carries none of the source's mounts.
+    const made = await restoreSnapshotAsNewSandbox(c, auth, sbx, snapId, hostId, { fromSnapshot: snapId, snapshotOf: sbx.id }, { requireSnapshot: true, ahead: { template: tplAhead, pipelined: auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId) }, timing });
+    if (!made.ok) return made.res;
+    const state = await maybeWait(c, made.id, 'resuming');
+    timing.mark('wait');
+    console.log(`[restore-timing] ${made.id} org=${sbx.orgId} host=${hostId} snapshot=${snapId} state=${state} mw=${middlewareMs} ${timing.line()}`);
+    return c.json({ id: made.id, snapshot_id: snapId, snapshot_of: sbx.id, state }, 201);
+  })
+
+  // GET /v1/sandboxes/snapshots/:snapId — one of the org's snapshots by id,
+  // also a durable one whose sandbox is gone.
+  .get('/snapshots/:snapId', async (c) => {
+    const auth = c.get('auth');
+    const found = await loadOrgSnapshot(auth, c.req.param('snapId'));
+    if (!found || (found.sbx.deletedAt && !found.snap.durable)) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    return c.json({ ...publicSnapshot(auth, found.snap), sandbox_deleted: !!found.sbx.deletedAt });
+  })
+
+  // DELETE /v1/sandboxes/snapshots/:snapId — delete a snapshot by its id alone,
+  // also a durable one whose sandbox is gone.
+  .delete('/snapshots/:snapId', async (c) => {
+    const auth = c.get('auth');
+    const found = await loadOrgSnapshot(auth, c.req.param('snapId'));
+    // As GET: a snapshot that went with its sandbox is not found here.
+    if (!found || (found.sbx.deletedAt && !found.snap.durable)) return err(c, 404, 'snapshot_not_found', 'snapshot not found');
+    return deleteSnapshotRow(c, auth, found.sbx, found.snap);
   })
 
   // POST /:id/fork — one-shot snapshot+clone: snapshot the running sandbox, immediately
@@ -11239,10 +12722,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // spawnFewerRoundTrips: the reads before the snapshot go out together
+    // (copyReadsAhead), unless the body asks for a memory fork, which reads
+    // none of them; the template is read after the snapshot wait, as before.
+    // The body is read here only for that question: Hono keeps it for the read below.
+    const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
+      && ((await c.req.json().catch(() => ({}))) as Record<string, unknown> | null)?.memory !== true
+      ? copyReadsAhead(auth, id, sbx, {}) : null;
     // A fork is a new sandbox in the org's pool, for every role and both fork
     // kinds (orgPool.ts). Checked first, so a refusal costs no snapshot.
     {
-      const pv = await poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      const pv = await (ahead ? ahead.pool : poolViolation(db, sbx.orgId, sbx.cpu, sbx.ramMb, sbx.diskGb));
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
@@ -11250,8 +12740,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
       return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
     }
-    if (await (await import('../vol/rootVolume')).isRootSandbox(id)) {
-      const gate = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
+      const gate = auth.role !== 'admin' && await (ahead ? ahead.credit! : creditGateBlockReason(auth.orgId));
       if (gate === 'insufficient_credits') return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
       if (gate === 'org_suspended') return suspendedResponse(c, auth.orgId);
       if (gate === 'org_deleted') return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
@@ -11263,7 +12753,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     // A deleted organization must not be told it is short of credits: that
     // implies paying would fix it. One query, two distinct answers.
-    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    const gateReason = auth.role !== 'admin' && await (ahead ? ahead.credit! : creditGateBlockReason(auth.orgId));
     if (gateReason === 'org_deleted') {
       return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
     }
@@ -11284,7 +12774,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (throttledFork) return throttledFork;
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked before the snapshot so a refusal costs nothing.
-    const blockingFork = await mountsBlockingMemoryClone(id);
+    const blockingFork = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
     if (blockingFork.some((m) => m.exclusive)) {
       const e = (await import('../vol/rootVolume')).exclusiveMountRefusal('a fork', 'a copy would be a second writer of the volume; fork the volume (POST /v1/volumes/:v/fork) and mount the copy in a new sandbox', { mounts: blockingFork });
       return err(c, e.status, e.code, e.message, e.extra);
@@ -11344,6 +12834,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // "duplicate key value violates snapshots_pkey" when the host-agent's
     // complete RPC lands first. Whichever insert gets the row back fires
     // snapshot.created (via 'fork'), so it fires once (snapshotWebhooks.ts).
+    // spawnFewerRoundTrips: the source re-check and the template below go out
+    // with this INSERT; each is still judged at its own place.
+    const afterWait = ahead ? {
+      stillThere: Promise.resolve(db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
+        .from(sandboxes).where(eq(sandboxes.id, id)).limit(1)),
+      template: Promise.resolve(copySourceTemplateRow(sbx.templateId)),
+    } : null;
+    afterWait?.template.catch(() => {});
+    afterWait?.stillThere.catch(() => {});
     const forkSnapInserted = await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
       manifestKey: snapResult.path ?? `local://${id}/${snapId}`,
@@ -11373,8 +12872,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // collision in the first place, and the deferral does not help a delete that
     // has ALREADY completed during the wait. Checked before reserveCapacity so
     // the refusal books nothing it would have to give back.
-    const [stillThere] = await db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
-      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    const [stillThere] = await (afterWait ? afterWait.stillThere : db.select({ deletedAt: sandboxes.deletedAt, state: sandboxes.state })
+      .from(sandboxes).where(eq(sandboxes.id, id)).limit(1));
     if (!stillThere || stillThere.deletedAt) {
       console.warn(`[fork] ${id}: source deleted during the snapshot wait — not cloning from it`);
       return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -11394,35 +12893,46 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       diskGb: sbx.diskGb,
       newPlacement: true,
     });
-    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
-    const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    // NOT retryable, and said so. The snapshot is taken; a retry of POST /fork
+    // would take another one, and the SDKs retry a 503 by default: on Dev
+    // (2026-12-04) a client's fork retries stacked 64 snapshots on one source in
+    // ~90 s. The retry that costs nothing is a clone of snapshot_id.
+    if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId,
+      retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
+    const [tpl3] = await (afterWait ? afterWait.template : copySourceTemplateRow(sbx.templateId));
     if (!tpl3) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing', snapshot_id: snapId }, 500);
     }
     await regionSupply();   // lockedPoolRecheck: warm before the lock
+    // The child row, ONE definition for both insert transactions below.
+    const forkRow = (cid: number) => ({
+      id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
+      region: childRegion(sbx),
+      state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
+      forkedFromId: id,
+      ...(forkParent ? { parentId: forkParent } : {}),
+      language: sbx.language ?? null,
+      // Bindings are per sandbox and a fork gets none, so a placeholder-mode
+      // secret's variable would be a dead token here (orgSecrets/placeholderEnv.ts).
+      envVars: withoutPlaceholderEnv((sbx as any).envVars),
+      lastActivityAt: new Date(),
+      ...copiedLifecycle(sbx),
+      metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
+    });
+    const forkPayload = (cid: number) => ({ sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
+      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath });
     try {
-      await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+      // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined).
+      // The pool re-check is still the first thing it does, under the spawn lock.
+      if (ahead) await copyInsertPipelined(sbx, forkRow, forkPayload);
+      else await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
         // The early check above ran before a wait of up to 180 s.
         await lockedPoolRecheck(tx, sbx);
-        await tx.insert(sandboxes).values({
-          id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
-          region: childRegion(sbx),
-          state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
-          forkedFromId: id,
-          ...(forkParent ? { parentId: forkParent } : {}),
-          language: sbx.language ?? null,
-          // Bindings are per sandbox and a fork gets none, so a placeholder-mode
-          // secret's variable would be a dead token here (orgSecrets/placeholderEnv.ts).
-          envVars: withoutPlaceholderEnv((sbx as any).envVars),
-          lastActivityAt: new Date(),
-          ...copiedLifecycle(sbx),
-          metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
-        });
+        await tx.insert(sandboxes).values(forkRow(cid));
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
-          payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-                     kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath },
+          payload: forkPayload(cid),
         }, tx);
         // Same commit as the child row — see the clone route above for why the
         // post-commit call was a $0-billing window rather than a tidiness point.
@@ -11431,7 +12941,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     } catch (error: any) {
       await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       // The snapshot stays, as on the capacity 503 above: clone it later.
-      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId }, 429);
+      if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId,
+        retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 429);
       return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
     }
     wakeHost(sbx.hostId!);
@@ -11460,7 +12971,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // payload then "ran" through python3 -c with a confusing SyntaxError.
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
-      timeout_ms: z.number().int().min(100).max(300000).default(30000),
+      timeout_ms: z.number().int().min(100).max(EXEC_TIMEOUT_FIELD_MAX_MS).default(30000),
       // A named Python interpreter that keeps its state between calls (codeContext.ts).
       context: z.string().regex(CODE_CONTEXT_RE, 'context: 1-64 of a-z, 0-9, _ and -, starting with a letter or digit').optional(),
       // Start the context's interpreter fresh before this cell.
@@ -11573,12 +13084,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const memory = await stopMemoryOption(c);
+    if (!memory) return err(c, 400, 'invalid_memory', 'memory must be "keep" or "discard"');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     // Same claim+enqueue invariant as /stop above.  /pause is an alias that
     // emits the identical host operation, so leaving it split would preserve
     // the same reconciler race through a second public route.
-    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId! });
+    const pauseCommandId = await claimAndEnqueueSandboxStop(db, { sandboxId: id, hostId: sbx.hostId!, hints: { discardMemory: memory === 'discard' } });
     if (!pauseCommandId) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     invalidateSbx(id);
     await audit(auth, 'sandbox.pause', id, c);
@@ -11622,6 +13135,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (auth?.role === 'host' && sbx.autoResume === false) {
       return c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx.state }, 403);
     }
+    if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
     // A resume (= start) already in flight is joined, a running box answers 200:
@@ -11698,11 +13212,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       WITH prev AS (SELECT billable_since FROM ${sandboxes} WHERE id = ${id})
       UPDATE ${sandboxes}
          SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
-             lifecycle_claimed_at = NOW()
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+             lifecycle_claimed_at = NOW(), ${clockRestartSql()}
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL AND ${notDeletingSql()}
        RETURNING id, state, lifecycle_claimed_at, extract(epoch from lifecycle_claimed_at)::text AS claim_token,
                  (SELECT billable_since FROM prev) AS prev_billable_since`);
     if (!(resumeClaim as any[]).length) {
+      // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
+      if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
@@ -12295,6 +13811,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const res = await applyNetworkPolicy(c, id, policyFromLegacy(body.mode, cidrs));
     if (!res.ok) return res.response;
     await audit(auth, 'sandbox.egress_policy', id, c);
+    // The original surface's answer stays byte-for-byte what it always was
+    // (callers compare it whole). Whether a stored policy is pending is on
+    // GET /:id/network.
     return c.json({ ok: true, mode: body.mode, cidrs });
   })
 
@@ -12312,11 +13831,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const p = storedPolicy(sbx);
     const appliedAt = (sbx.metadata as any)?.network?.applied_at;
+    // Pending: stored while the sandbox was not running (applied_at is an
+    // explicit null), not yet carried by a boot the host confirmed.
+    const pending = !!p && appliedAt === null;
     try {
       // `p` is passed as `owned` so the read-back can separate what the tenant
       // wrote from what the bindings added — see toPublicView.
       const effective = await effectivePolicy(db, id, p);
-      return c.json(toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p));
+      return c.json({ ...toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p), pending });
     } catch (e: any) {
       // Unreachable through the API — bind and POST both refuse an over-cap
       // merge — so this is a hand-edited row, and a read is the wrong place to
@@ -12325,11 +13847,37 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (e instanceof PolicyCapError) {
         return c.json({
           ...toPublicView(p ?? policyFromLegacy('allow', []), appliedAt, p),
+          pending,
           warning: `${e.message}; secret transform rules are not being applied`,
         });
       }
       throw e;
     }
+  })
+
+  // GET /:id/network/blocked — the egress this sandbox's policy denied, read
+  // from the host's in-memory buffer (api/network.ts blockedView). Same auth
+  // and org scope as GET /:id/network. Only a running sandbox has a host
+  // holding the buffer; any other state answers `live: false` with no host
+  // call, and a host that predates the op answers `host_unsupported`.
+  .get('/:id/network/blocked', async (c) => {
+    const id = c.req.param('id');
+    // The lite row: state and host_id are all this reads, and env_vars has a
+    // frozen full-row budget (dbEgress.guard.test.ts).
+    const { sbx } = await loadSbxLite(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const empty = { sandbox_id: id, live: false, state: sbx.state, capacity: BLOCKED_CAPACITY, evicted: 0, firewall_recording: false, entries: [] };
+    if (sbx.state !== 'running' || !sbx.hostId) return c.json({ ...empty, reason: 'sandbox_not_running' });
+    const cmdId = await enqueueHostCommand({
+      hostId: sbx.hostId, sandboxId: id, op: 'sandbox.egress_blocked', payload: { sandboxId: id },
+    });
+    const cmd = await waitForCommand(cmdId, BLOCKED_READ_WAIT_MS, 25);
+    if (!cmd) return c.json({ error: 'the host did not answer in time', code: 'blocked_read_timeout' }, 504);
+    if (cmd.status === 'failed') {
+      if (/^unknown op:/.test(String(cmd.errorMessage ?? ''))) return c.json({ ...empty, reason: 'host_unsupported' });
+      return c.json({ error: 'the host could not read the blocked connections', code: 'blocked_read_failed' }, 502);
+    }
+    return c.json({ sandbox_id: id, live: true, state: 'running', ...blockedView(cmd.result) });
   })
 
   // POST /:id/network — E2B's updateNetwork. REPLACE semantics, not merge: the
@@ -12369,14 +13917,41 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const e = new ResidentialProxyUnavailable();
       return c.json({ error: e.message, code: e.code }, 400);
     }
+    // A browser's sandbox (metadata.browser_id, which only the browsers service sets) keeps
+    // the browser's residential shape whatever the request says of it (network.ts
+    // browserNetworkUpdate). browser_id never changes, so the unlocked read is enough.
+    const lite = await loadSbxLite(c);
+    if (lite.sbx && !lite.sbx.deletedAt && typeof (lite.sbx.metadata as any)?.browser_id === 'string') {
+      let upd: ReturnType<typeof browserNetworkUpdate>;
+      const direct = policy.residential ? await (await import('../browsers/auto')).autoDirectFor((lite.sbx.metadata as any).browser_id) : [];
+      try { upd = browserNetworkUpdate(policy, storedPolicy(lite.sbx), direct); }
+      catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400); }
+      if ('refused' in upd) return c.json({ error: upd.refused, code: 'browser_managed_proxy' }, 409);
+      policy = upd.policy;
+    }
     // Same paid-org rule as create, asked of the SANDBOX's org: that is the org
     // the host's grant re-check asks about. A missing or deleted row falls
     // through to applyNetworkPolicy's own 404.
+    let residentialExit: SandboxExit | null = null;
     if (policy.residential) {
-      const { sbx } = await loadSbxLite(c);
+      const { sbx } = lite;
+      // Targeting is the sandbox's org's to have (residential.targeting_enabled or its override).
+      const targetingOff = residentialTargetingOff(policy.residential, sbx?.orgId ?? auth.orgId);
+      if (targetingOff) return c.json({ error: targetingOff.message, code: targetingOff.code }, 400);
       if (sbx && !sbx.deletedAt && !(await residentialProxyPaidFor(sbx.orgId))) {
         const e = new ResidentialProxyRequiresPayment();
         return c.json({ error: e.message, code: e.code }, 402);
+      }
+      const e = await residentialBudgetRefusal();
+      if (e) return c.json({ error: e.message, code: e.code }, 503);
+      // A targeted exit is looked up through this sandbox's own session before the policy is
+      // applied (residentialExit.ts), and refused like a create's.
+      if (sbx && !sbx.deletedAt) {
+        const checked = await checkResidentialExit({ id: sbx.id, orgId: sbx.orgId, metadata: sbx.metadata }, policy.residential);
+        if (checked?.refusal) {
+          return c.json({ error: `residential_proxy: ${checked.refusal.message}`, code: checked.refusal.code, residential_exit: checked.exit }, 502);
+        }
+        residentialExit = checked?.exit ?? null;
       }
     }
     const res = await applyNetworkPolicy(c, id, policy);
@@ -12387,7 +13962,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // supplied. `policy` (what was STORED) rides along as `owned`, so a client
     // that re-POSTs the response's `owned` block sends back exactly what it just
     // set instead of freezing the derived half into its own policy.
-    return c.json({ ok: true, ...toPublicView(res.wire, new Date().toISOString(), policy), ...(res.warning ? { warning: res.warning } : {}) });
+    // A stored-only apply (stopped / archived / failed-start) answers the same
+    // view with `applied_at: null, pending: true`: the next boot applies it.
+    return c.json({
+      ok: true, ...toPublicView(res.wire, res.pending ? null : new Date().toISOString(), res.owned),
+      pending: res.pending,
+      ...(res.warning ? { warning: res.warning } : {}),
+      ...(residentialExit ? { residential_exit: residentialExit } : {}),
+    });
   })
 
   .post('/:id/expose', async (c) => {
@@ -12404,6 +13986,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // database egress).
     const sbx = await sandboxRunningRowById(auth, id);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // A sealed browser's sandbox (browsers/sealedSandbox.ts) publishes its own CDP port, privately,
+    // and nothing else (Chromium's own DevTools port would hand out its cookies). After the org-scoped read.
+    // The browser's own port, privately, is never asked about (the browsers service re-exposes it).
+    const sealed = sealedExposeRefusal(body);
+    if (sealed && await browserSandboxSealed(id, undefined, { touch: true })) {
+      await writeAudit(c, 'sandbox.sealed_refused', { resourceType: 'sandbox', resourceId: id, status: 'denied', metadata: { code: sealed.body.code, what: 'expose' } });
+      return c.json(sealed.body, sealed.status);
+    }
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     // celld's internal listener on a cell is never published. The runtime is
     // read only for those two ports, so the narrow row every re-expose reads
@@ -12439,6 +14029,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (c.get('orgExposeCharged' as any) && auth.orgId) orgExposeRefund(auth.orgId, id);
     } else fireForget('audit', audit(auth, 'sandbox.expose', id, c));
     if (out.protocol === 'tcp') refreshTcpIngress();
+    // A private http port's URL on the sandbox's own host, when its org holds direct routing and the
+    // host serves it (directUrl.ts). The org is known: one without the grant costs no read.
+    if (out.protocol === 'http' && !out.public && out.token) {
+      const direct = (await import('../directUrl').then(({ directTwinFor }) => directTwinFor(id, auth.orgId ?? undefined)).catch(() => null))?.(out.url) ?? null;
+      if (direct) out = { ...out, url_direct: direct };
+    }
     return c.json({ ...out, sandbox_id: id });
   })
 
@@ -12600,6 +14196,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // travels with the terminal writes, not during authentication. A local
     // transaction fence makes every write a no-op when admission refuses.
     const scopeRoots = scopedSandboxIds(auth.scopes);
+    // The expiry sweep's delete (sandboxTtl.ts) names the expires_at it saw.
+    // Only the in-process dispatcher can set it: an HTTP request's env is the
+    // Bun server. With it, the row is locked as it is read (FOR UPDATE) and the
+    // delete is admitted only while expires_at is still that value and past: a
+    // PATCH that extended the lifetime after the sweep looked either committed
+    // first (refused here, 409 sandbox_expiry_changed) or waits for this
+    // transaction and then finds the sandbox deleted (404).
+    const expiryGuard = (c.env as { __deleteIfExpiresAt?: unknown } | undefined)?.__deleteIfExpiresAt;
+    const expectExpiresAt = typeof expiryGuard === 'string' ? expiryGuard : null;
     // Set deleted_at NOW (not just state='stopping'). If the host-agent's
     // 'deleted' completion is lost, a stopping + deleted_at-null row would be
     // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
@@ -12648,8 +14253,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               'id', id, 'orgId', org_id, 'createdBy', created_by,
               'state', state, 'deletedAt', deleted_at, 'stoppedAt', stopped_at,
               'metadata', metadata, 'cpu', cpu, 'ramMb', ram_mb, 'diskGb', disk_gb,
-              'hostId', host_id) AS row, deleted_at
+              'hostId', host_id) AS row, deleted_at,
+              ${expectExpiresAt === null ? sqlExpr`true`
+                : sqlExpr`(expires_at = ${expectExpiresAt}::timestamptz AND expires_at <= now())`} AS expiry_due
               FROM sandboxes WHERE id = ${id} AND ${isCrossOrgActor(auth) ? sqlExpr`true` : sqlExpr`org_id = ${auth.orgId}`}
+              ${expectExpiresAt === null ? sqlExpr`` : sqlExpr`FOR UPDATE`}
           ), children AS MATERIALIZED (
             SELECT COALESCE(jsonb_agg(id), '[]'::jsonb) AS ids
               FROM sandboxes WHERE parent_id = ${id} AND deleted_at IS NULL
@@ -12658,8 +14266,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           )
           SELECT (SELECT row FROM target) AS sandbox, (SELECT ids FROM children) AS children,
             (SELECT held FROM memory_forks) AS memory_fork_held,
+            (SELECT expiry_due FROM target) AS expiry_due,
             set_config('pt.delete_admitted', CASE
-              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL)
+              WHEN EXISTS (SELECT 1 FROM target WHERE deleted_at IS NULL AND expiry_due)
                AND NOT ${scopeRoots.includes(id)} AND jsonb_array_length((SELECT ids FROM children)) = 0
                AND NOT (SELECT held FROM memory_forks)
               THEN ${id} ELSE '' END, true) AS admitted
@@ -12669,6 +14278,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Resolve replay protection without holding DELETE's connection. The SQL
     // tail resolves enforcement's org scope at settlement, on its own checkout.
     const terminalOptions = auth.orgId && !isCrossOrgActor(auth) ? await deleteTailOptions() : null;
+    // flags.delete_settle_after_answer (per org): answer once the tombstone, its command and its audit
+    // row are durable, and let the accumulator settlement behind the COMMIT finish after the answer
+    // (deleteSettlement.ts). Only the one-batch settlement path; every other delete is as before. The
+    // audit row then goes first behind the COMMIT (deleteTailAuditFirst), and the transaction answers
+    // at its acknowledged COMMIT (answerAtCommit) while the checkout stays the tail's until it drains.
+    const settleLater = terminalOptions !== null && deleteSettleAfterAnswerEnabled(auth.orgId);
     let terminalDone: Promise<boolean> | undefined;
     let terminalAudit: (() => Promise<void>) | undefined;
     try {
@@ -12708,10 +14323,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // A backend retry cancels its earlier speculative owner before replacing it.
         if (billingPreparation) void billingPreparation.cancel();
         billingPreparation = !terminal && auth.orgId && !isCrossOrgActor(auth) ? prepareDeleteInterval(id, auth.orgId) : undefined;
-        if (terminal && auditTail) {
-          const replies = tx.setCommitTail(auditTail.token, [
-            ...terminal.queries, auditTail.query,
-          ]);
+        if (terminal && auditTail && settleLater) ({ settled: terminalDone, audit: terminalAudit } = deleteTailAuditFirst(tx, auditTail, terminal));
+        else if (terminal && auditTail) {
+          const replies = tx.setCommitTail(auditTail.token, [...terminal.queries, auditTail.query]);
           terminalDone = replies.then(r => terminal.finish(r.slice(0, terminal.queries.length)));
           // Audit is independently autocommitted AFTER the financial COMMIT,
           // including after a failed financial transaction's ROLLBACK.
@@ -12727,7 +14341,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           payload: { sandboxId: id },
           admission,
         }, tx, tombstone);
-      });
+      }, { answerAtCommit: settleLater });
       const sbx = prev?.sandbox;
       const children: string[] = prev?.children ?? [];
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
@@ -12742,10 +14356,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         detail: `${children.length} live child sandbox(es) must be deleted first`, children,
       }, 409);
       if (prev?.memory_fork_held) return memoryForkBusy(c);
+      if (expectExpiresAt !== null && prev?.expiry_due !== true) return err(c, 409, 'sandbox_expiry_changed',
+        'the sandbox lifetime changed after the expiry sweep read it; nothing was deleted');
       // Wake only after the terminal batch made tombstone and command durable.
       const hostId: string | null = prev?.host_id ?? null;
       if (hostId) wakeHost(hostId);
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
+      // A browser's open CDP sockets close now (browsers/cdpClose.ts): judged
+      // again against the deleted route, which grants nothing. Its guest is
+      // going away, and they would hang with every command timing out.
+      if (isBrowserSandbox(sbx.metadata)) forgetRoute(id);
       // The audit row and the terminal flush below need nothing from each other: the row goes in
       // beside the flush, and the answer still waits for it (as /start does). One round trip fewer.
       const audited = terminalAudit ? terminalAudit() : audit(auth, 'sandbox.delete', id, c);
@@ -12770,55 +14390,71 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
       // transaction rolls back whole) and the reconciler's close-out sweep bills
       // the residual on a later cycle — so it is logged, not swallowed, and the
-      // delete itself still succeeds.
-      try {
-        // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
-        // org. The sampler and the reconciler's close-out both skip them, so the
-        // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
-        // against our own internal org. Nobody real is billed either way; this just
-        // keeps the internal ledger free of noise. The watermark is still CLOSED, so
-        // no later cycle can pick the sandbox up.
-        const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
-          || sbx.orgId === BUILDER_ORG_ID;
-        const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
-          ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
-        // Unsupported generation/missing watermark/failed tail retries through
-        // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
-        const settledInTail = terminalDone ? await terminalDone : false;
-        const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
-          spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                  cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-          // A non-running box with no stopped_at has no honest interval end; bill
-          // nothing rather than inventing now() (that was the original over-bill).
-          // A pool VM gets the same treatment: close the meter, bill nothing.
-          endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
-          computeUntil: isPoolVm ? false : wasCompute,
-          terminal: true,
-          ...(wasArchived && !isPoolVm ? { fromArchived: {
-            since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
-          shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
-        });
-        // A deferral does not stamp finalized_at either, so the watermark is left
-        // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
-        // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
-        // and counted, because a silent one reads exactly like "nothing owed".
-        if (flush.deferred) {
-          noteDeferredSettlement(id, 'delete');
-        } else if (flush.billed) {
-          console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
-                      `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      // delete itself still succeeds. With delete_settle_after_answer the same work,
+      // read the same way, runs after the answer instead (deleteSettlement.ts).
+      const settle = async (): Promise<void> => {
+        try {
+          // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+          // org. The sampler and the reconciler's close-out both skip them, so the
+          // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+          // against our own internal org. Nobody real is billed either way; this just
+          // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+          // no later cycle can pick the sandbox up.
+          const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+            || sbx.orgId === BUILDER_ORG_ID;
+          const finish = (args: Parameters<typeof finalizeInterval>[0]) => billingPreparation
+            ? billingPreparation.finish(args, prev?.billing_alive ?? []) : finalizeInterval(args);
+          // Unsupported generation/missing watermark/failed tail retries through
+          // the original awaited finalizer. Its CAS makes an ambiguous tail safe.
+          const settledInTail = terminalDone ? await terminalDone : false;
+          const flush = settledInTail ? { billed: false, deferred: false, computeSecs: 0, storageSecs: 0, micros: 0, debitedMicros: 0 } : await finish({
+            spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                    cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+            // A non-running box with no stopped_at has no honest interval end; bill
+            // nothing rather than inventing now() (that was the original over-bill).
+            // A pool VM gets the same treatment: close the meter, bill nothing.
+            endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+            computeUntil: isPoolVm ? false : wasCompute,
+            terminal: true,
+            ...(wasArchived && !isPoolVm ? { fromArchived: {
+              since: prev?.prev_billable_since ? new Date(prev.prev_billable_since) : null } } : {}),
+            shipLater: true,   // the response is 'stopping' either way; keep the home-database round trip off it
+          });
+          // A deferral does not stamp finalized_at either, so the watermark is left
+          // OPEN on a tombstoned sandbox: the reconciler close-out is the only thing
+          // that can still bill it, and only for RESIDUAL_BILL_MAX_AGE_HOURS. Loud
+          // and counted, because a silent one reads exactly like "nothing owed".
+          if (flush.deferred) {
+            noteDeferredSettlement(id, 'delete');
+          } else if (flush.billed) {
+            console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                        `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+          }
+        } catch (e: any) {
+          console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
         }
-      } catch (e: any) {
-        console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+      };
+      if (settleLater && terminalDone && settleAfterAnswerRoom()) {
+        // Durable before the answer: the tombstone with its command (one COMMIT) and the audit
+        // row (first behind that COMMIT). The settlement queued behind them finishes after the
+        // answer; its interval ends at deleted_at whenever it runs. Tracked (and so counted
+        // against the bound) before the await, so concurrent DELETEs cannot overshoot it.
+        settleAfterAnswer(settle());
+        await audited;
+      } else {
+        await settle();
+        await audited;
       }
-      await audited;
-      import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
+      // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
+      // its retirement tells the org nothing, as its create did not.
+      const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;
+      if (!pooled) import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
       // Its snapshots end with it (the host removes them; the meter stops at
       // deleted_at): snapshot.removed, reason sandbox_deleted, for each. Reads
       // them only when the org listens for it (snapshotWebhooks.ts).
-      import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
+      if (!pooled) import('../snapshotWebhooks').then(({ fireSandboxSnapshotsRemoved }) =>
         fireSandboxSnapshotsRemoved(sbx.orgId, id)).catch(() => {});
       return c.json({ id, state: hostId ? 'stopping' : 'deleted' });
     } finally {
@@ -12873,6 +14509,442 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // `sandbox:<id>` key (the credential inside the box) satisfies. Mounted at '/'
   // so the paths stay relative to /v1/sandboxes like every route above.
   .route('/', sandboxAgentRoute);
+
+// ── POST /:id/exec: one routine, two ways to answer ─────────────────────────
+//
+// Defined after the route chain (function declarations are hoisted), next to
+// the other helpers the handlers share.
+
+/**
+ * What one /exec decided: the status the synchronous route answers with, and
+ * its body. A streamed call has sent its 200 before this exists, so it writes
+ * the body alone (streamedExecOutcome).
+ */
+type ExecOutcome = {
+  status: 200 | 404 | 409 | 413 | 500 | 502 | 503 | 504; body: Record<string, unknown>;
+  /**
+   * A reply over 16 MiB (run.maxReplyBytes), passed through as it arrives:
+   * each path writes it spliced into its answer with `extra`
+   * (execLargeReply.ts). `body` is empty then.
+   */
+  stream?: { reply: StreamedExecReply; extra: Record<string, unknown> };
+};
+
+/** The sandbox and command one /exec runs, once the route's guards have passed. */
+type ExecRun = {
+  sbx: { id: string; hostId: string | null; vsockCid: number | null; internalIp: string | null };
+  auth: AuthCtx;
+  id: string;
+  cmd: string[];
+  requestedMs: number;
+  /** Set only for an org allowed a reply over 16 MiB (orgExecOutputMaxBytes); absent, the run is what it always was. */
+  maxReplyBytes?: number;
+  /** That org: its large replies take its stream slots (execReplyBudget.ts). */
+  org?: string;
+};
+
+
+
+/**
+ * What only a streamed call changes in the shared routine; the synchronous path
+ * passes none, so its run is exactly what it was.
+ */
+type StreamedExecOpts = {
+  /** Every deadline handed out and whether it moved, for an answer the routine does not give (exec_interrupted). */
+  onDeadline: (timeoutMs: number, clamped: boolean) => void;
+  /** A lost dial later than this after dispatch may have run the command: answer exec_transport, never re-queue. */
+  requeueWithinMs: number;
+  /** The queued row's visibility timeout for its command deadline. */
+  queuedVisibilityS: (queuedTimeoutMs: number) => number;
+};
+
+/**
+ * POST /:id/exec's direct-then-queued run under ONE budget (#336,
+ * src/exec.timeoutcap.test.ts). The synchronous path passes the edge's
+ * (EXEC_REQUEST_BUDGET_MS, stamped when the request was accepted); a streamed
+ * call passes its own (STREAMED_EXEC_BUDGET_MS, stamped when its stream starts).
+ * Every stage below spends what is LEFT of that one budget, whichever it is.
+ *
+ * Returns the outcome; throws only on a fault (the database), which the caller's
+ * error boundary answers.
+ */
+async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, streamed?: StreamedExecOpts): Promise<ExecOutcome> {
+  const { sbx, auth, id, cmd, requestedMs } = run;
+  const { remainingMs } = budget;
+
+  // Accept whatever deadline the caller asked for and bring it inside what is
+  // left of the budget, rather than refusing it. Past the budget the command
+  // is stopped by the guest and answered with the product's own timeout
+  // result; without the clamp the edge would answer instead, with an HTML
+  // page. The lookup and the guards before this have already been paid for, so
+  // this is what the command can actually be given.
+  const { timeoutMs, clamped } = clampExecTimeout(requestedMs, remainingMs());
+  streamed?.onDeadline(timeoutMs, clamped);
+
+  // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
+  if (sbx.internalIp) {
+    // Bump activity BEFORE the call so a long-running exec (heavy CUDA
+    // init, ML inference) is treated as "user is here" by the phantom
+    // reaper even while invm-agent is too busy to answer pingInvm. Without
+    // this, a 90-s torch.cuda.init() returning slowly leads to no activity
+    // bump until completion, and the reaper kills the live sandbox mid-call.
+    bumpActivity(id);   // throttled; covers the reaper's 90s window
+    const dispatchedAt = streamed ? Date.now() : 0;
+    const large = run.maxReplyBytes !== undefined && run.maxReplyBytes > MAX_RPC_REPLY_BYTES;
+    try {
+      if (large) {
+        const r = await execInvmLargeReply(sbx.id, cmd, timeoutMs, run.maxReplyBytes!, run.org ?? '');
+        fireForget('audit', audit(auth, 'sandbox.exec', id, c));
+        if (isStreamedExecReply(r)) return { status: 200, body: {}, stream: { reply: r, extra: clampEcho(clamped, timeoutMs) } };
+        return { status: 200, body: { result: r, error: r.ok ? undefined : r.error, ...clampEcho(clamped, timeoutMs) } };
+      }
+      const result = await execInvm(sbx.id, cmd, timeoutMs);
+      fireForget('audit', audit(auth, 'sandbox.exec', id, c));
+      return { status: 200, body: { result, error: result.ok ? undefined : result.error, ...clampEcho(clamped, timeoutMs) } };
+    } catch (e: any) {
+      // A large reply with no stream slot when it started (the org's, this
+      // process's, the host's): the command ran and its output was not kept.
+      // Refused at once, never waited for, never re-queued.
+      if (e instanceof ExecOutputBusy) return { status: EXEC_REPLY_CUT_STATUS, body: execOutputBusyBody(e, clampEcho(clamped, timeoutMs)) };
+      // The guest answered and its reply was cut off on the way: the command
+      // ran. Never re-queued (it would run twice).
+      if (e instanceof ExecReplyCut) {
+        return { status: EXEC_REPLY_CUT_STATUS, body: execRanNotReturnedBody(
+          `${e.message}. Sending the call again runs the command again.`, e.code, clampEcho(clamped, timeoutMs)) };
+      }
+      // The guest answered, with something that is not an exec reply (an org's
+      // own guest can send anything): refused unparsed, never re-queued.
+      if (e instanceof ExecReplyInvalid) {
+        return { status: EXEC_REPLY_CUT_STATUS, body: execRanNotReturnedBody(
+          `the command ran, but ${e.message}; it was not returned. Sending the call again runs the command again.`, e.code, clampEcho(clamped, timeoutMs)) };
+      }
+      // The command ran; its output is over the reply cap. Typed 413, never
+      // the 504 below (it did not time out) and never the queue (it would
+      // run the command a second time). An org with its own cap is told the
+      // cap that refused it (an older host or guest holds it to 16 MiB).
+      if (isRpcReplyTooLarge(e)) return { status: 413, body: { ...execOutputTooLarge(large ? e?.maxBytes : undefined), ...clampEcho(clamped, timeoutMs) } };
+      // The command ran and its reply was cut after the host began answering
+      // (isExecReplyCut). It read as a lost dial (ECONNRESET) and went to the
+      // queue below, which ran the command a second time and answered 200 from
+      // that second run.
+      if (isExecReplyCut(e)) {
+        console.warn(`[exec] ${id}: reply cut after the host answered (${execLogText(e)}); exec_reply_cut, not re-sent`);
+        return { status: EXEC_REPLY_CUT_STATUS, body: { ...execReplyCut(), ...clampEcho(clamped, timeoutMs) } };
+      }
+      // The request reached the guest and no reply came back (isExecOutcomeUnknown):
+      // the host's "vsock read header: … connection reset" read as a lost dial too.
+      if (isExecOutcomeUnknown(e)) {
+        console.warn(`[exec] ${id}: lost after the command reached the sandbox, before any reply (${execLogText(e)}); exec_transport, not re-sent`);
+        return { status: EXEC_TRANSPORT_STATUS, body: {
+          ...execTransport('exec lost its connection to the sandbox after the command was sent and before it answered; '
+            + 'the command may have run or may still be running, so it was not sent again'),
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // Fall through to the queued path ONLY on a real vsock failure (CH
+      // crash, agent restart) — i.e. one where the request provably never
+      // reached the guest. A TIMEOUT is the opposite: the command WAS
+      // delivered and may still be running, so re-dispatching it through the
+      // queue executes the payload a SECOND time. Measured in prod
+      // 2026-07-31: one `POST /exec` carrying `setsid nohup cargo test &`
+      // ran twice, 32s apart (the 30s guest deadline + 2s RPC slack), and
+      // took 67s to return a failure it already knew about at 33s. Every
+      // `op='sandbox.exec'` row in host_commands is one of these re-runs,
+      // which is why they are 100% failures.
+      if (!isRetryableExecFailure(e)) {
+        return { status: 504, body: {
+          error: `exec timed out after ${timeoutMs}ms (the command may still be running in the sandbox)`,
+          code: 'exec_timeout',
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // A streamed command's connection can drop long after it started (see
+      // STREAMED_REQUEUE_WINDOW_MS): past the window it may have run, so it
+      // is not sent again.
+      const lostAfterMs = streamed ? Date.now() - dispatchedAt : 0;
+      if (streamed && lostAfterMs > streamed.requeueWithinMs) {
+        return { status: EXEC_TRANSPORT_STATUS, body: {
+          ...execTransport(`exec lost its connection to the sandbox ${Math.round(lostAfterMs / 1000)}s after the command was sent; `
+            + 'the command may still be running in the sandbox, so it was not sent again'),
+          ...clampEcho(clamped, timeoutMs),
+        } };
+      }
+      // Transport failed, so the queue is about to be tried. Re-run the two
+      // front-door guards on an UNCACHED row first. The fallback is for a VM
+      // that is still alive (invm-agent's listener rebinding after a
+      // pause/resume, a host-agent restart); it must not fire for one that is
+      // gone because the sandbox's own lifecycle moved underneath this call.
+      // Prod 2026-09-19, sbx_01M2XADCCGB1EZAH73G4Y4M7F8: DELETE enqueues
+      // sandbox.delete before its transaction commits deleted_at, an exec
+      // landed in that window on a legitimately fresh 'running' row (NOT the
+      // 2026-07-30 stale-cache case), the host answered "guest vsock …
+      // unreachable after 5s: no such file or directory" because the jaildir
+      // was already torn down — and this route then queued a SECOND exec
+      // against a row that had carried deleted_at for 4s. Another 5s dial of
+      // the same missing socket, a host_commands row doomed by construction,
+      // and a cmd_failed page for a sandbox that was deleted on request. The
+      // caller waited 10s for an answer we had at 5s. loadSbx, not
+      // loadSbxCached: a cached hit here would be the very row that let us in.
+      // The narrow by-id read (id, state, internal_ip, deleted_at) under the
+      // same org scope: the guards read only state and deletedAt, and the
+      // full row carries env_vars (Kortix sandboxes: ~175 KB, billed
+      // PlanetScale egress on every fallback).
+      const fresh = await sandboxRunningRowById(auth, id);
+      if (!fresh || fresh.deletedAt) return { status: 404, body: { error: 'sandbox not found', code: 'sandbox_not_found' } };
+      if (fresh.state !== 'running') return { status: 409, body: { error: 'sandbox not running', code: 'sandbox_not_running', state: fresh.state } };
+      console.warn(`[exec] ${id}: direct call failed before the host answered (${execLogText(e)}); re-sent through the host command queue`);
+    }
+  }
+
+  // Fallback: command-queue path (original v1 behavior).
+  //
+  // It shares the SAME budget. Whatever the vsock attempt above spent is
+  // gone, and what remains has to cover the host-agent's dispatch, the
+  // command itself and the response — so the deadline handed to the host is
+  // taken out of the remainder, not restated from the caller's `timeout_ms`.
+  // Re-dispatching a clamped 85s command and then waiting a fresh 85s + 5s
+  // for it is how this path still handed the caller an edge error page with
+  // no error code: the clamp bounded the command, nothing bounded the request.
+  //
+  // The floor is checked against the BUDGET, not the command: a 500 ms
+  // command with 80 s left is exactly what this path is for. Only a request
+  // too close to its deadline to wait for anything is refused here.
+  const queueBudgetMs = remainingMs() - QUEUED_DISPATCH_SLACK_MS - EXEC_RESPONSE_RESERVE_MS;
+  if (queueBudgetMs < MIN_QUEUED_EXEC_MS) {
+    // Too little left to be worth a second execution of the payload nobody
+    // will be waiting for. Answer with the shape a timed-out exec has always
+    // had, while the answer is still ours to give.
+    return { status: 504, body: {
+      error: `exec exhausted its ${budget.totalMs}ms request budget before the host command queue could run it`,
+      code: 'exec_timeout',
+      ...clampEcho(clamped, timeoutMs),
+    } };
+  }
+  const queuedTimeoutMs = Math.min(timeoutMs, queueBudgetMs);
+  const queuedClamped = queuedTimeoutMs < requestedMs;
+  streamed?.onDeadline(queuedTimeoutMs, queuedClamped);
+  const cmdId = await enqueueHostCommand({
+    hostId: sbx.hostId!,
+    sandboxId: id,
+    op: 'sandbox.exec',
+    payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd, timeoutMs: queuedTimeoutMs },
+    ...(streamed ? { visibilityTimeoutS: streamed.queuedVisibilityS(queuedTimeoutMs) } : {}),
+  });
+  // The insert above is awaited and takes real time (a slow or contended
+  // pool), so the wait is sized from what is left NOW, not from the reading
+  // taken before it: whatever the enqueue cost comes out of the wait, and
+  // the wait still ends by the deadline minus the response reserve.
+  const queuedWaitMs = Math.max(0, Math.min(
+    queuedTimeoutMs + QUEUED_DISPATCH_SLACK_MS,
+    remainingMs() - EXEC_RESPONSE_RESERVE_MS,
+  ));
+  const done = await waitForCommand(cmdId, queuedWaitMs, 25);
+  if (!done) return { status: 504, body: { error: 'exec timed out (host agent not responding)' } };
+  await audit(auth, 'sandbox.exec', id, c);
+  return { status: 200, body: { result: done.result, error: done.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) } };
+}
+
+const EXEC_KEEPALIVE_BYTE = new Uint8Array([0x20]);
+
+/** The final body of a stream the drain ended (streamHolds.ts finishStreams). */
+const EXEC_INTERRUPTED_ERROR = 'the control plane restarted while the command ran; it may still be running in the sandbox';
+
+/**
+ * POST /:id/exec for a `timeout_ms` over MAX_EXEC_TIMEOUT_MS (see
+ * STREAMED_EXEC_MAX_MS). Answers 200 at once, then writes:
+ *
+ *   - one space straight away, so the status and headers leave now. That also
+ *     carries them through the proxy's `encode`: a first write this small is
+ *     never compressed, so the response passes through it as written;
+ *   - one space every keepalive, each also bumping the sandbox's activity (the
+ *     phantom reaper's window is 90 s, and the run may last 290 s);
+ *   - exactly one JSON body: the one the synchronous path would have sent, from
+ *     the same routine under a STREAMED_EXEC_BUDGET_MS budget, or, when the
+ *     control plane's drain ends the stream first, exec_interrupted.
+ *
+ * The caller holds the sandbox hold (`releaseHold`, kind exec_stream) taken
+ * before the 200; it is released when the run settles, since the guest RPC is
+ * held until then. The stream is registered with the drain (holdStream) for as
+ * long as the connection is open. Bun's idle timeout on the connection is held
+ * and restored. A client that goes away stops the writes, not the command: as
+ * for a dropped synchronous call, the command runs to its deadline and is
+ * audited.
+ */
+function streamExec(c: any, run: ExecRun, releaseHold: () => void): Response {
+  // auditSafetyNet (audit.ts) runs when this handler returns, long before the
+  // outcome is known. The call writes its own row once it is.
+  c.set('audited', true);
+  const restoreIdle = suspendServerIdleTimeout(c.env, c.req.raw);
+  const deadline = { timeoutMs: 0, clamped: false };
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let tick: ReturnType<typeof setInterval> | undefined;
+  let open = true;
+  let answered = false;
+  let releaseStreamHold: () => void = () => {};
+  // A reply over 16 MiB being passed through (answerStream): its pipe from the
+  // host, cancelled (the host and the guest stop) if the connection ends first.
+  let pipe: ReplyPipe | null = null;
+  // The connection's end: the keepalive stops, the idle timeout goes back, and
+  // the drain stops waiting for it.
+  const end = (failed: boolean) => {
+    if (!open) return;
+    open = false;
+    clearInterval(tick);
+    pipe?.cancel(new Error('the exec stream ended'));
+    pipe = null;
+    restoreIdle(failed);
+    releaseStreamHold();
+  };
+  const write = (bytes: Uint8Array) => {
+    if (!open || !ctrl) return;
+    try { ctrl.enqueue(bytes); } catch { open = false; }
+  };
+  // The one JSON body this stream ends with; whichever comes first wins.
+  const answer = (out: Record<string, unknown>) => {
+    if (answered) return;
+    answered = true;
+    let json: string;
+    try { json = JSON.stringify(out); } catch { json = JSON.stringify({ error: 'the exec result could not be encoded', code: 'internal' }); }
+    write(new TextEncoder().encode(json));
+    if (open && ctrl) { try { ctrl.close(); } catch { /* the client went away */ } }
+    end(false);
+  };
+  // A passed-through reply goes out a piece at a time, one more each time the
+  // client has taken the last (pull), so a slow client slows the host and the
+  // guest instead of filling a buffer. An enqueue can call pull, and so this,
+  // before it returns: a call made from inside one does nothing.
+  let pumping = false;
+  const pump = async () => {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (pipe && open && ctrl && (ctrl.desiredSize ?? 0) > 0) {
+        const piece = await pipe.next();
+        if (!open) return;
+        if (!piece) {
+          pipe = null;
+          try { ctrl.close(); } catch { /* the client went away */ }
+          end(false);
+          return;
+        }
+        write(piece);
+      }
+    } catch (e) {
+      // Cut or turned invalid after the 200: the response is aborted.
+      cut(e instanceof Error ? e.message : String(e));
+    } finally { pumping = false; }
+  };
+  // A passed-through reply cannot be ended with a well-formed body halfway
+  // through a string, so it is cut: the stream errors and the connection ends,
+  // and the client sees a failed transfer, never JSON that looks whole.
+  const cut = (why: string) => {
+    try { ctrl?.error(new Error(why)); } catch { /* already over */ }
+    end(true);
+  };
+  // The answer for a reply over 16 MiB (execLargeReply.ts): the same JSON the
+  // synchronous path sends, after the keepalive spaces already written.
+  const answerStream = (st: NonNullable<ExecOutcome['stream']>) => {
+    // Answered already (the drain), or the client is gone: the reply is stopped at its source.
+    if (answered || !open) { st.reply.body.cancel(new Error('nobody reads it')).catch(() => {}); return; }
+    answered = true;
+    // No keepalive from here on: a space between two pieces of a string would change it.
+    clearInterval(tick);
+    pipe = new ReplyPipe(st.reply, st.extra, () => cut('the client read the exec reply below the minimum rate'));
+    void pump();
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      ctrl = controller;
+      write(EXEC_KEEPALIVE_BYTE);
+      tick = setInterval(() => {
+        try { bumpActivity(run.id); } catch { /* never at the cost of the keepalive */ }
+        write(EXEC_KEEPALIVE_BYTE);
+      }, streamedExecKeepaliveMs());
+      // A deploy's drain asks for the answer now: the command may still be
+      // running, and the caller is told so, typed, before the process exits.
+      releaseStreamHold = holdStream(() => {
+        // A large reply still going out is cut rather than left to hold the drain.
+        if (answered) { if (pipe) cut('the control plane restarted while the exec reply was being sent'); return; }
+        auditStreamedExecFailure(c, run.id, 'exec_interrupted');
+        answer({ error: EXEC_INTERRUPTED_ERROR, code: 'exec_interrupted', ...clampEcho(deadline.clamped, deadline.timeoutMs) });
+      });
+      // Not awaited: start() returns at once, so the stream is readable while
+      // the command runs, and each write above goes out as it is made.
+      const opts: StreamedExecOpts = {
+        onDeadline: (timeoutMs, clamped) => { deadline.timeoutMs = timeoutMs; deadline.clamped = clamped; },
+        requeueWithinMs: STREAMED_REQUEUE_WINDOW_MS,
+        queuedVisibilityS: streamedQueuedVisibilityS,
+      };
+      void streamedExecOutcome(c, run, opts)
+        .catch((): StreamedOutcome => ({ status: 500, body: { error: 'internal error', code: 'internal' } }))
+        .then(({ status, body, stream }) => {
+          // The drain answered first: the caller has its answer, and a reply is stopped at its source.
+          if (answered) { stream?.reply.body.cancel(new Error('answered already')).catch(() => {}); return; }
+          if (stream) { answerStream(stream); return; }
+          if (status === 200) { answer(body); return; }
+          // Its status is overtaken by the stream's 200, so the body keeps its
+          // `code`: the one the route set, or the status-derived one
+          // ensureErrorCode (apiError.ts) adds to a synchronous answer that had none.
+          const code = typeof body.code === 'string' ? body.code : deriveErrorCode(status);
+          // A 409 is a refusal that changed nothing; auditSafetyNet records none for it either.
+          if (status !== 409) auditStreamedExecFailure(c, run.id, code);
+          answer({ ...body, code });
+        })
+        .finally(releaseHold);
+    },
+    pull() { void pump(); },
+    cancel() { end(true); },
+  });
+  return new Response(stream, { status: 200, headers: {
+    'content-type': 'application/json',
+    // no-transform: an intermediary that compresses holds what it compresses,
+    // and a keepalive held in a compressor keeps nothing alive downstream.
+    'cache-control': 'no-store, no-transform',
+    'x-pt-exec-streamed': '1',
+  } });
+}
+
+/**
+ * The row the synchronous path gets from the safety net for a failed call,
+ * under this route's own action.
+ */
+function auditStreamedExecFailure(c: any, id: string, code: string): void {
+  fireForget('audit', writeAudit(c, 'sandbox.exec', {
+    resourceType: 'sandbox', resourceId: id, status: 'error', metadata: { code, streamed: true }, sync: false,
+  }));
+}
+
+/**
+ * A streamed exec's outcome: the routine's, under the streamed budget, or, on a
+ * fault, what apiOnError (the boundary a synchronous call would have reached)
+ * answers. Never rejects.
+ */
+type StreamedOutcome = { status: number; body: Record<string, unknown>; stream?: ExecOutcome['stream'] };
+
+async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts): Promise<StreamedOutcome> {
+  try {
+    return await runExecUnderBudget(c, run, execBudget(Date.now(), STREAMED_EXEC_BUDGET_MS), opts);
+  } catch (e) {
+    let status = 500;
+    let body: Record<string, unknown> = { error: 'internal error', code: 'internal' };
+    try {
+      // The handler's context has already answered: a header set on it would
+      // re-wrap the response whose body is being sent. So the boundary gets the
+      // request and the auth, and builds its answer on a context of its own.
+      const own = {
+        req: c.req,
+        get: (k: string) => c.get(k),
+        header: () => {},
+        json: (o: unknown, s?: number) => new Response(JSON.stringify(o), { status: s ?? 200 }),
+      };
+      const res = await apiOnError(e, own);
+      const parsed = await res.json();
+      status = res.status;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) body = parsed as Record<string, unknown>;
+    } catch { /* keep the generic body */ }
+    return { status, body };
+  }
+}
 
 // Thin shim over the central helper so ~28 call-sites keep their shape.
 // Hot-path events (exec/run_code/rename — the ones already fireForget'd

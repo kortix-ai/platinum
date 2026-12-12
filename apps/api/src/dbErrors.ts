@@ -73,6 +73,23 @@ function isReadOnlyLink(err: unknown): boolean {
 }
 
 /**
+ * A failure the Postgres client itself raised: its own connection codes
+ * (postgres.js CONNECTION_ENDED / CLOSED / DESTROYED, CONNECT_TIMEOUT) or a
+ * SQLSTATE the server sent. Unlike isTransientDbConnectionError, never a bare
+ * runtime socket error (ECONNRESET, EPIPE, "Socket is closed"): those can come
+ * from any connection in the request, a cross-region fetch included, so they
+ * say nothing about which side of a database COMMIT a failure fell on.
+ */
+export function isPostgresClientFailure(err: unknown): boolean {
+  return anyLink(err, (e) => {
+    const x = e as { code?: unknown; name?: unknown } | null | undefined;
+    if (typeof x?.code !== 'string') return false;
+    return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(x.code)
+      || (x.name === 'PostgresError' && /^[0-9A-Z]{5}$/.test(x.code));
+  });
+}
+
+/**
  * The pooled connection went away underneath us. A fresh connection succeeds,
  * so the correct answer is a retryable 503 rather than a 500 — these are reaped
  * idle connections and pooler episodes, not bugs.

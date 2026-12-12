@@ -1,6 +1,6 @@
 // planTree: what a pass does to the shared side, from the two listings alone.
 import { describe, expect, test } from 'bun:test';
-import { deviceless, planTree, pool, type TreeEntry } from './driveToShared';
+import { deviceless, driveBlocker, planTree, pool, type TreeEntry } from './driveToShared';
 
 const f = (path: string, size = 1, mtime = 1000, mode = 0o100644): TreeEntry => ({ path, type: 'file', size, mtime, mode });
 const d = (path: string, mtime = 1000, mode = 0o40755): TreeEntry => ({ path, type: 'dir', size: 0, mtime, mode });
@@ -86,5 +86,16 @@ describe('pool', () => {
     expect((err as Error).message).toBe('full');
     expect(running).toBe(0); // nothing still writing once pool answered
     expect(started.length).toBeLessThanOrEqual(5); // the 4 first items, at most one more taken before the failure
+  });
+});
+
+describe('driveBlocker', () => {
+  const drive = { syncMode: 'drive', mountPath: null, driver: 'vold', deletedAt: null } as const;
+  test('a drive with no retention of its own can move', () => {
+    expect(driveBlocker({ ...drive, retention: null })).toBeNull();
+  });
+  test('a drive with its own retention stays block: a shared volume keeps the default policy', () => {
+    expect(driveBlocker({ ...drive, retention: { mode: 'never_expire' } })).toBe('own_retention');
+    expect(driveBlocker({ ...drive, retention: { mode: 'window', days: 30, keep_last: 200 } })).toBe('own_retention');
   });
 });

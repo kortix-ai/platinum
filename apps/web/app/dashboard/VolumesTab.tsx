@@ -193,10 +193,24 @@ async function fetchVolumes(api: any, opts: { before?: string | null; q?: string
 }
 const mergeRows = (a: any[], b: any[]) => { const seen = new Set(a.map(v => v.id)); return [...a, ...b.filter(v => !seen.has(v.id))]; };
 
-type Usage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large?: boolean; failed?: boolean };
-/** A block volume's usage is on its row; a shared volume's comes from GET /usage. */
-const rowUsage = (v: any): Usage | null => isShared(v) ? null
-  : { used_bytes: Number(v.logical_bytes ?? 0), file_count: Number(v.file_count ?? 0), last_change_at: v.last_commit_at ?? null };
+type Usage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large?: boolean; failed?: boolean; pending?: boolean };
+/** The most entries GET /usage walks (the API's SFS_USAGE_MAX_ENTRIES); past it the walk only answers too_large. */
+const USAGE_WALK_MAX = 20_000;
+/** A shared volume small enough for GET /usage to walk to its last change. */
+const walkable = (v: any) => isShared(v) && Number(v.file_count ?? 0) <= USAGE_WALK_MAX;
+/**
+ * Usage from the volume row, for both types. A block volume's counters come from
+ * its head commit; a shared volume's bytes and file count are written onto its
+ * row every minute by the meter (api vol/sharedfsMeter.ts). A shared volume has
+ * no last-change time on its row: `walked` (its GET /usage) supplies it, and a
+ * volume too big to walk shows it as unknown.
+ */
+const rowUsage = (v: any, walked?: Usage | null): Usage => {
+  const u: Usage = { used_bytes: Number(v.logical_bytes ?? 0), file_count: Number(v.file_count ?? 0), last_change_at: isShared(v) ? null : v.last_commit_at ?? null };
+  if (!isShared(v)) return u;
+  if (!walkable(v)) return { ...u, too_large: true };
+  return { ...u, last_change_at: walked?.last_change_at ?? null, pending: !walked };
+};
 
 /**
  * GET /v1/volumes/:id/usage for the shared volumes on screen, four at a time,
@@ -207,7 +221,7 @@ function useSharedUsage(api: any, rows: any[], gen: number) {
   const asked = useRef<Set<string>>(new Set());
   useEffect(() => { asked.current = new Set(); setGot({}); }, [gen]);
   useEffect(() => {
-    const need = rows.filter((v) => isShared(v) && !asked.current.has(v.id)).map((v) => v.id as string);
+    const need = rows.filter((v) => walkable(v) && !asked.current.has(v.id)).map((v) => v.id as string);
     if (!need.length) return;
     need.forEach((id) => asked.current.add(id));
     let next = 0;
@@ -295,7 +309,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const [pageRows, setPageRows] = useState<any[]>([]);
   const shared = useSharedUsage(api, pageRows, listGen);
   const rows = useMemo(() => visible.map((v) => {
-    const u = rowUsage(v) ?? shared[v.id] ?? null;
+    const u = rowUsage(v, shared[v.id]);
     return { ...v, _u: u, _used: u?.used_bytes ?? -1, _changed: u?.last_change_at ?? '' };
   }), [visible, shared]);
   const { sorted, sort, onSort } = useSorted(rows, 'created_at', 'desc');
@@ -430,7 +444,10 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                     h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
                     h('td', { className: 'whitespace-nowrap' }, h(MountsCell, { v })),
                     h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v._changed) },
-                      v._u ? (v._changed ? fmtDate(v._changed) : h('span', { className: 'text-zinc-600' }, 'none')) : h('span', { className: 'skeleton skel-line inline-block', style: { width: 48 } })),
+                      v._u.pending ? h('span', { className: 'skeleton skel-line inline-block', style: { width: 48 } })
+                        : v._changed ? fmtDate(v._changed)
+                        : v._u.too_large ? h('span', { className: 'text-zinc-600', title: 'Too many files to find the last change here' }, '—')
+                        : h('span', { className: 'text-zinc-600' }, 'none')),
                     h('td', { className: 'text-right whitespace-nowrap' },
                       h(ActionMenu, {
                         label: `actions for ${v.name}`,
@@ -474,8 +491,12 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
   const [nonce, setNonce] = useState(0);                   // bumps after every change this page makes
   const [cwd, setCwd] = useState('/');
   const [attaching, setAttaching] = useState(false);
-  const [usage, setUsage] = useState<Usage | null>(initial ? rowUsage(initial) : null);
+  // A shared volume's GET /usage answer: only its last change is read from it.
+  const [walked, setWalked] = useState<Usage | null>(null);
   const shared = isShared(v);
+  const row = v ?? initial ?? null;
+  const usage = row ? rowUsage(row, walked) : null;
+  const canWalk = !!row && walkable(row);
 
   const load = useCallback(async () => {
     try { setV(await api.get(volPath(volume), { quiet: true })); setErr(''); }
@@ -489,20 +510,20 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
     return () => clearInterval(t);
   }, [load]);
   const loadUsage = useCallback(async () => {
-    try { setUsage(await api.get(volPath(volume, '/usage'), { quiet: true })); }
-    catch { setUsage((u) => u ?? { used_bytes: null, file_count: null, last_change_at: null, failed: true }); }
+    try { setWalked(await api.get(volPath(volume, '/usage'), { quiet: true })); }
+    catch { setWalked((u) => u ?? { used_bytes: null, file_count: null, last_change_at: null, failed: true }); }
   }, [api, volume]);
-  // Block usage is on the volume itself; a shared volume's is counted, so it is
-  // read on open, after this page changes something, on focus and every 15 s.
-  useEffect(() => { if (v && !shared) setUsage(rowUsage(v)); }, [v, shared]);
-  useEffect(() => { if (shared) loadUsage(); }, [shared, loadUsage, nonce]);
+  // Bytes and files come from the volume row (reloaded every 5 s). A shared
+  // volume's last change is walked on open, after this page changes something,
+  // on focus and every 15 s; one too big to walk is never asked.
+  useEffect(() => { if (canWalk) loadUsage(); }, [canWalk, loadUsage, nonce]);
   useEffect(() => {
-    if (!shared) return;
+    if (!canWalk) return;
     const tick = () => { if (document.visibilityState === 'visible') loadUsage(); };
     const t = setInterval(tick, 15_000);
     window.addEventListener('focus', tick);
     return () => { clearInterval(t); window.removeEventListener('focus', tick); };
-  }, [shared, loadUsage]);
+  }, [canWalk, loadUsage]);
 
   const head = v?.head_commit_id ?? null;
   const committed = useCallback(() => { setAt(null); setNonce(n => n + 1); onChanged?.(); }, [onChanged]);
@@ -551,13 +572,12 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
           const [num, unit] = fmtVolBytes(usage.used_bytes).split(' ');
           return h(React.Fragment, null, h('span', { className: 'text-[26px] leading-none tabular-nums' }, num), h('span', { className: 'text-[13px] text-zinc-500' }, unit));
         })()),
-      usage?.too_large && h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Too many files to count here.'),
       h('dl', { className: 'grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 mt-4 text-[12.5px]' },
         h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Calendar, 13, 'text-zinc-600'), 'Created'),
         h('dd', { className: 'text-right text-zinc-300', title: absTime(v?.created_at) }, v?.created_at ? fmtDate(v.created_at) : '—'),
         h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Clock, 13, 'text-zinc-600'), 'Last change'),
         h('dd', { className: 'text-right text-zinc-300', title: absTime(usage?.last_change_at) },
-          !usage ? '—' : usage.last_change_at ? fmtDate(usage.last_change_at) : usage.used_bytes == null ? '—' : 'none'),
+          !usage || usage.pending || usage.too_large || usage.failed ? '—' : usage.last_change_at ? fmtDate(usage.last_change_at) : 'none'),
         usage?.file_count != null && h(React.Fragment, null,
           h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(FileIcon, 13, 'text-zinc-600'), 'Files'),
           h('dd', { className: 'text-right text-zinc-300 tabular-nums' }, usage.file_count.toLocaleString())),

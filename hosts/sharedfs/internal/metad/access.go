@@ -371,6 +371,69 @@ func (s *Server) chunkAccess(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// chunkPutAccess: what a chunk PUT chunkAccess admitted must also meet; a
+// refused one is answered here. replica: the PUT is a peer metad's replica
+// copy (X-Sfs-Replica: stored as sent, with no admission and no copy on to
+// the peer), which only a request carrying peerCred may claim to be. A
+// credential that verifies must be one that writes (a read-only one is
+// refused) and, naming an org, must name its store: the base store (no ?o=)
+// takes no org's chunks. A request admitted with no verified credential
+// (the rollout, see chunkAccess) is checked no further. With no key nothing
+// is checked.
+func (s *Server) chunkPutAccess(w http.ResponseWriter, r *http.Request) (replica, ok bool) {
+	replica = r.Header.Get("X-Sfs-Replica") != ""
+	if s.keys == nil {
+		return replica, true
+	}
+	var cl access.Claims
+	verified := false
+	if tok := r.Header.Get(wire2.AccessHeader); tok != "" {
+		if c, err := s.keys.Verify(tok, time.Now()); err == nil {
+			cl, verified = c, true
+		}
+	}
+	why := ""
+	switch {
+	case replica && (!verified || cl.Vol != peerVol):
+		why = "a replica PUT carries the peer credential"
+	case !verified || cl.Vol == peerVol:
+	case cl.ReadOnly():
+		why = "the credential is read-only"
+	case cl.Org != "" && r.URL.Query().Get("o") == "":
+		why = "the credential's org has its own store (?o=)"
+	}
+	if why != "" {
+		s.stats.access.chunkRefused.Add(1)
+		http.Error(w, "access: "+why, http.StatusForbidden)
+		return false, false
+	}
+	return replica, true
+}
+
+// legacyBlobOK: a chunk GET (already admitted by chunkAccess) may be served
+// a small file's legacy blob row (smallfiles.go blobKey), which carries no
+// org: only a caller proven a member of the org the request names may
+// have it. That is metad's own host (the file API, which checks the
+// volume itself), a peer metad, or a credential of that same org (an org
+// credential on the base store, or one naming no org, proves nothing). A
+// request admitted without a verified credential during the rollout gets
+// its org's own blob rows, never the legacy ones. With no key nothing is
+// checked, as everywhere.
+func (s *Server) legacyBlobOK(r *http.Request) bool {
+	if s.keys == nil {
+		return true
+	}
+	tok := r.Header.Get(wire2.AccessHeader)
+	if tok == "" {
+		return fromThisHost(r)
+	}
+	cl, err := s.keys.Verify(tok, time.Now())
+	if err != nil {
+		return false
+	}
+	return cl.Vol == peerVol || cl.Org == r.URL.Query().Get("o")
+}
+
 // writeCredAcks writes queued FCredOK frames (writer goroutine).
 func writeCredAcks(bw io.Writer, acks []wire2.Access) error {
 	for _, a := range acks {

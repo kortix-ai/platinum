@@ -44,7 +44,9 @@ _OLD_BOOT = re.compile(r'(?<![\w-])400 ?ms(?![\w-])')   # the copy's claim, not 
 
 def changelog_problems(body: str) -> list[str]:
     """What /changelog is missing; [] = right."""
-    probs = [f"missing {m!r}" for m in ("<title>Changelog", "What shipped.") if m not in body]
+    # the heading's key word sits in <strong> (the landing's head style), so its words are read with tags removed
+    text = re.sub(r"<[^>]+>", "", body)
+    probs = [f"missing {m!r}" for m in ("<title>Changelog", "What shipped.") if m not in (body if m.startswith("<") else text)]
     if not _WEEK.search(body):
         probs.append("no week row (section#week-YYYY-MM-DD)")
     n = len(_ITEM.findall(body))

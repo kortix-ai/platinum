@@ -20,13 +20,16 @@
 //
 // docs/internal/volume-s3-api.md has the op-by-op mapping and what is left out.
 import { createHash, createHmac, randomBytes } from 'node:crypto';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { authenticateApiKeyPrefix, type AuthCtx } from '../auth';
 import { db } from '../db/client';
-import { apiKeys } from '../db/schema';
+import { apiKeys, volumes } from '../db/schema';
 import { internalRequest } from '../internalRequest';
+import { auditAs } from '../audit';
 import { SigV4BodyError, credentialKey, parseSigV4, signingKeyIfValid, verifiedBody, type SigV4Request } from '../sigv4';
-import { orgWriteDecision } from '../writeLimit';
+import { orgS3WriteDecision } from '../writeLimit';
+import { S3Err, archiveBinding, archiveRequest } from '../vol/s3Archive';
+import { scopedVolumeIds } from '../volumeScope';
 import { scopeAllows } from '../scopes';
 import { orgVolumesEnabled, volumesAvailable } from '../config';
 import { getOrgSuspension } from '../orgSuspension';
@@ -35,13 +38,26 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
-import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
+import { VOLUME_ID_RE } from '../vol/paths';
+import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
-  BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, uploadMeta, validUploadId,
+  BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, stagedBytes, uploadMeta, uploadStaged, validUploadId, volumeStagedExcept,
   type PartInfo,
 } from '../vol/s3Multipart';
+import { apiKeys as apiKeysTable } from '../db/schema';
+import { compositeChecksum, isChecksumAlgo, type ChecksumAlgo } from '../s3Checksum';
+import {
+  S3ConfigError, contentTypeAllowed, corsFromXml, corsHeaders, corsRuleFor, corsToXml, lifecycleFromXml, lifecycleToXml, type S3Config,
+} from '../vol/s3Config';
+import {
+  MetadataTooLarge, forgetDeleted, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
+  type S3Checksum, type S3ObjectMeta,
+} from '../vol/s3Objects';
+import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
+import type { VolumeRecord } from '../vol/commits';
+import { LAT_MAX_BYTES, recordS3Answer } from '../vol/volApiStats';
 
 export const VOLUME_S3_PATH = '/v1/s3';
 const NS = 'http://s3.amazonaws.com/doc/2006-03-01/';
@@ -79,10 +95,6 @@ export async function volumeS3Credential(apiKeyId: string): Promise<{ access_key
 }
 
 // ── errors and XML ──────────────────────────────────────────────────────────
-
-class S3Err extends Error {
-  constructor(readonly status: number, readonly code: string, message: string, readonly headers: Record<string, string> = {}) { super(message); }
-}
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 /** A character reference names a Unicode scalar value, or the document is MalformedXML (never a RangeError's 500). */
@@ -137,13 +149,34 @@ async function fromApi(res: Response, what: 'key' | 'bucket' | 'upload' = 'key')
     case 422: return new S3Err(501, 'NotImplemented', msg);
     case 429: return new S3Err(503, 'SlowDown', msg, later);
     case 503: return new S3Err(503, 'ServiceUnavailable', msg, later);
-    default: return new S3Err(500, 'InternalError', msg);
+    default: return Object.assign(new S3Err(500, 'InternalError', msg), { cause: `${dispatchedCall.get(res) ?? 'the files API'} answered ${res.status}${code ? ` ${code}` : ''}` });
   }
+}
+
+/**
+ * What a log line says of an error the S3 front answers 500 for: its name,
+ * code and message, its cause's (two deep), and where it was thrown. The
+ * object store's own errors carry little else ("an unexpected error has
+ * occurred"), so the name, code and frames are what tell one apart. Fields
+ * are picked, never the whole object: nothing here holds a credential.
+ */
+export function describeError(e: unknown, depth = 0): string {
+  if (!(e instanceof Error) && (typeof e !== 'object' || e === null)) return String(e);
+  const x = e as { name?: unknown; code?: unknown; errno?: unknown; syscall?: unknown; message?: unknown; cause?: unknown; stack?: unknown };
+  const tags = [x.code, x.errno, x.syscall].filter((v) => v !== undefined && v !== null && v !== '').map(String);
+  let out = `${String(x.name ?? 'Error')}${tags.length ? ` [${tags.join(' ')}]` : ''}: ${String(x.message ?? '')}`;
+  if (depth === 0 && typeof x.stack === 'string') {
+    const frames = x.stack.split('\n').filter((l) => /^\s+at /.test(l)).slice(0, 3).map((l) => l.trim());
+    if (frames.length) out += ` (${frames.join(' < ')})`;
+  }
+  if (x.cause !== undefined && depth < 2) out += `; cause: ${describeError(x.cause, depth + 1)}`;
+  return out;
 }
 
 // ── the request ─────────────────────────────────────────────────────────────
 
-type Target = { bucket: string; key: string };
+const ARCHIVE_PATH = '/v1/s3-archive';
+type Target = { archive?: boolean; bucket: string; key: string };
 
 /** Whether `host` (a Host header, port and all) is the S3 host, s3.<domain>, where every path is /<bucket>/<key>. Pure. */
 export function isS3Host(host: string): boolean {
@@ -154,28 +187,67 @@ export function isS3Host(host: string): boolean {
 function s3Target(req: Request): Target | null {
   const url = new URL(req.url);
   let path: string;
-  if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
+  const archive = url.pathname.startsWith(ARCHIVE_PATH + '/') && !isS3Host(req.headers.get('host') ?? url.host);
+  if (archive) path = url.pathname.slice(ARCHIVE_PATH.length);
+  else if (isS3Host(req.headers.get('host') ?? url.host)) path = url.pathname;
   else if (url.pathname === VOLUME_S3_PATH || url.pathname.startsWith(`${VOLUME_S3_PATH}/`)) path = url.pathname.slice(VOLUME_S3_PATH.length) || '/';
   else return null;
   const rest = path.replace(/^\//, '');
   const i = rest.indexOf('/');
   try {
-    return { bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
+    return { archive, bucket: decodeURIComponent(i < 0 ? rest : rest.slice(0, i)), key: i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)) };
   } catch {
-    return { bucket: '\0', key: '' };
+    return { archive, bucket: '\0', key: '' };
   }
 }
 
 type Ctx = {
   req: Request; q: URLSearchParams; auth: AuthCtx; dispatch: Dispatch; sig: SigV4Request; signingKey: Buffer;
   bucket: string; key: string; rid: string; fwd: Headers;
+  /** A scoped credential's grant (vol/s3Credentials.ts); null for an API key's own credential. */
+  grant: VolumeS3Grant | null;
+  /** The call's bucket as a volume, read once (null: no such live volume). */
+  volume: () => Promise<VolumeRecord | null>;
+  /** That read, when it is done, found the volume and is at most VOLUME_READ_MAX_AGE_MS old; else null. Never reads. */
+  volumeRead: () => VolumeRecord | null;
 };
+
+/**
+ * How long one read of the call's volume serves it. A call this short reads
+ * the row once; a longer one (a paced DeleteObjects, a large Complete) reads
+ * it again this often, so what it acts on, and hands the files API, is never
+ * older than this.
+ */
+export const VOLUME_READ_MAX_AGE_MS = 1_000;
+
+/** The call's bucket as a volume, read at most once per VOLUME_READ_MAX_AGE_MS. */
+function volumeOnce(orgId: string, bucket: string, now: () => number = performance.now.bind(performance)): Pick<Ctx, 'volume' | 'volumeRead'> {
+  let p: Promise<VolumeRecord | null> | null = null;
+  let at = 0;
+  let done: VolumeRecord | null = null;
+  const volume = () => {
+    if (p && now() - at <= VOLUME_READ_MAX_AGE_MS) return p;
+    at = now();
+    done = null;
+    const mine: Promise<VolumeRecord | null> = bucket ? resolveVolume(orgId, bucket) : Promise.resolve(null);
+    p = mine;
+    mine.then((v) => { if (p === mine) done = v; }, () => { if (p === mine) p = null; });
+    return mine;
+  };
+  return { volume, volumeRead: () => (done && now() - at <= VOLUME_READ_MAX_AGE_MS ? done : null) };
+}
+
+async function liveVolume(ctx: Ctx): Promise<VolumeRecord> {
+  const v = await ctx.volume();
+  if (!v) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
+  return v;
+}
 
 /** The client's own headers an audit row reads (its address, its agent), carried onto each internal request. */
 const FORWARDED = ['x-pt-peer-ip', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'user-agent'];
 
 /** One files-API request for this S3 call, on `bucket` (default: the call's own). */
-function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string } = {}): Promise<Response> {
+function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string; auditedBySender?: boolean } = {}): Promise<Response> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query)) if (v !== undefined) qs.set(k, String(v));
   const headers = new Headers(ctx.fwd);
@@ -184,8 +256,21 @@ function api(ctx: Ctx, method: string, sub: string, query: Record<string, string
   if (init.json !== undefined) { body = JSON.stringify(init.json); headers.set('content-type', 'application/json'); }
   const bucket = init.bucket ?? ctx.bucket;
   const path = `/v1/volumes${bucket ? `/${encodeURIComponent(bucket)}` : ''}${sub}${qs.size ? `?${qs}` : ''}`;
-  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth)));
+  // The volume this call just read goes with the request, and the files API
+  // takes it rather than reading the row again; but not to a block volume's
+  // read, which answers at the head the row names, and is often sent right
+  // after this call's own write moved it.
+  // (`bucket` may be another call's, a copy's source: the files API takes the
+  // record only for the volume the path names, internalRequest.ts.)
+  const vol = ctx.volumeRead();
+  const known = vol && (method !== 'GET' || isSharedfs(vol)) ? vol : undefined;
+  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { volume: known, auditedBySender: init.auditedBySender }))).then((res) => {
+    if (res.status >= 500) dispatchedCall.set(res, `${method} ${path.split('?')[0]}`);
+    return res;
+  });
 }
+/** The files-API call a 5xx answered, for the log line that names it (its own stack is logged by the files API, under that path). */
+const dispatchedCall = new WeakMap<Response, string>();
 
 async function apiJson(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: Parameters<typeof api>[4] = {}, what: 'key' | 'bucket' = 'key'): Promise<any> {
   const res = await api(ctx, method, sub, query, init);
@@ -216,70 +301,429 @@ function bucketOk(b: string): void {
   if (!BUCKET_RE.test(b)) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
 }
 
+const OBJECT_LOCK_HEADERS = ['x-amz-bucket-object-lock-enabled', 'x-amz-bypass-governance-retention', 'x-amz-object-lock-mode', 'x-amz-object-lock-retain-until-date', 'x-amz-object-lock-legal-hold'];
+
 const SUBRESOURCES_SERVED = new Set([
   'list-type', 'prefix', 'delimiter', 'continuation-token', 'start-after', 'max-keys', 'encoding-type', 'fetch-owner', 'marker',
   'uploads', 'uploadId', 'partNumber', 'part-number-marker', 'max-parts', 'max-uploads', 'key-marker', 'upload-id-marker',
-  'delete', 'location', 'versioning', 'x-id', 'versionId',
+  'delete', 'location', 'versioning', 'x-id', 'versionId', 'cors', 'lifecycle', 'object-lock',
   'response-content-type', 'response-content-disposition', 'response-content-encoding', 'response-content-language',
   'response-cache-control', 'response-expires',
   'X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders', 'X-Amz-Signature', 'X-Amz-Security-Token',
+  // What S3 clients (the JavaScript S3 SDK v3 from 3.729) put on a presigned
+  // URL: the payload mode, and the checksum headers hoisted into the query.
+  // A query checksum is a declared checksum, verified as a header's is (sigv4.ts).
+  'X-Amz-Content-Sha256', 'x-amz-checksum-mode', 'x-amz-sdk-checksum-algorithm',
+  'x-amz-checksum-crc32', 'x-amz-checksum-crc32c', 'x-amz-checksum-sha1', 'x-amz-checksum-sha256', 'x-amz-checksum-crc64nvme',
+  // Hoisted the same way; refused (noObjectLock), as S3 refuses them on a bucket without Object Lock.
+  ...OBJECT_LOCK_HEADERS,
 ]);
+
+/**
+ * A bucket here never has Object Lock (nothing could hold a lock: a volume's
+ * files change through mounts too), and S3 refuses a lock asked of a bucket
+ * without one rather than writing the object unlocked.
+ */
+function noObjectLock(ctx: Ctx): void {
+  const asked = OBJECT_LOCK_HEADERS.some((h) => ctx.req.headers.has(h) || (ctx.sig.presigned && ctx.q.has(h)));
+  if (asked) throw new S3Err(400, 'InvalidRequest', 'Bucket is missing Object Lock Configuration');
+}
 
 /** Hono middleware: an S3 request is answered here; any other passes on. */
 export function volumeS3Front(dispatch: Dispatch) {
   return async (c: any, next: () => Promise<void>) => {
     const t = s3Target(c.req.raw);
     if (!t) return next();
+    const started = performance.now();
     const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
+    noteAnswer(c.req.raw, res, performance.now() - started);
     // Errors, listings and 304s too: nothing the S3 front answers is a page.
     for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
     return res;
   };
 }
 
+/** Answers that are a throttle (503 SlowDown): the client's to slow down, not our failure. */
+const throttled = new WeakSet<Response>();
+
+/** A size header as a byte count, or null when absent or not a number. */
+const sizeOf = (v: string | null) => (v !== null && /^\d+$/.test(v) ? Number(v) : null);
+
+/**
+ * Count one answer for alerting (vol/volApiStats.ts). Latency is the time to
+ * the answer's headers, sampled only for a GET/HEAD/PUT of at most
+ * LAT_MAX_BYTES: a big object's time is its size, not our health.
+ */
+export function noteAnswer(req: Request, res: Response, ms: number, now = Date.now()): void {
+  const m = req.method;
+  let small = false;
+  if (m === 'HEAD') small = true;
+  else if (m === 'GET') {
+    // An error answer is a short XML body that carries no length here.
+    const n = sizeOf(res.headers.get('content-length'));
+    small = n !== null ? n <= LAT_MAX_BYTES : res.status >= 400;
+  }
+  else if (m === 'PUT') {
+    const n = sizeOf(req.headers.get('x-amz-decoded-content-length')) ?? sizeOf(req.headers.get('content-length'));
+    small = n !== null && n <= LAT_MAX_BYTES;
+  }
+  recordS3Answer(res.status, throttled.has(res), small ? ms : null, now);
+}
+
 async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: AuthCtx) => void): Promise<Response> {
   const rid = randomBytes(8).toString('hex').toUpperCase();
   const url = new URL(req.url);
   const resource = `/${t.bucket}${t.key ? `/${t.key}` : ''}`;
-  const fail = (e: S3Err) => req.method === 'HEAD'
-    ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...e.headers } })
-    : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...e.headers });
+  // CORS answer headers for this call, once its bucket's rules are known.
+  let cors: Record<string, string> = {};
+  const fail = (e: S3Err) => {
+    const res = req.method === 'HEAD'
+      ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
+      : xmlResponse(errorXml(e, resource, rid), e.status, { 'x-amz-request-id': rid, ...cors, ...e.headers });
+    if (e.code === 'SlowDown') throttled.add(res);
+    return res;
+  };
+  if (t.archive && (unsigned(req) || req.method === 'OPTIONS')) return fail(new S3Err(403, 'AccessDenied', 'signed archive requests only'));
+  if (req.method === 'OPTIONS') {
+    try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
+  }
   try {
+    if (unsigned(req)) return await anonymousRead(req, t, dispatch, rid, (h) => { cors = h; });
     const sig = parseSigV4(req, { presign: true, streaming: true });
     if (!sig) throw new S3Err(403, 'AccessDenied', 'the request is not signed with AWS Signature Version 4, or its signature has expired');
     const write = req.method !== 'GET' && req.method !== 'HEAD';
     let signingKey: Buffer | null = null;
-    const auth = await authenticateApiKeyPrefix(sig.accessKeyId, write, req, (k) => (signingKey = signingKeyIfValid(sig, volumeS3Secret(k))) !== null);
+    let grant: VolumeS3Grant | null = null;
+    let auth: AuthCtx | null;
+    if (isScopedAccessKey(sig.accessKeyId)) {
+      // A scoped credential: its minting key, narrowed (vol/s3Credentials.ts).
+      grant = parseVolumeS3AccessKey(sig.accessKeyId);
+      if (!grant || grant.expiresAt * 1000 <= Date.now()) {
+        throw new S3Err(403, grant ? 'ExpiredToken' : 'InvalidAccessKeyId', grant ? 'the scoped credential has expired' : 'the access key id is not a credential this endpoint issued');
+      }
+      const g = grant;
+      auth = await authenticateApiKeyPrefix(g.apiKeyPrefix, write, req, (k) =>
+        k.id === g.apiKeyId && k.orgId === g.orgId && (signingKey = signingKeyIfValid(sig, scopedVolumeS3Secret(sig.accessKeyId))) !== null);
+    } else {
+      auth = await authenticateApiKeyPrefix(sig.accessKeyId, write, req, (k) => (signingKey = signingKeyIfValid(sig, volumeS3Secret(k))) !== null);
+    }
     if (!auth || !signingKey || auth.role !== 'org') {
       throw new S3Err(403, 'SignatureDoesNotMatch', 'the signature does not match, or the access key is not a live API key; make credentials with POST /v1/volumes/s3-credentials');
     }
     seen(auth);
-    for (const k of url.searchParams.keys()) if (!SUBRESOURCES_SERVED.has(k)) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
+    const { volume, volumeRead } = volumeOnce(auth.orgId, t.bucket);
+    if (t.archive) {
+      const deny = () => new S3Err(403, 'AccessDenied', 'archive access denied');
+      if (grant || sig.presigned || !volumesAvailable() || !orgVolumesEnabled(auth.orgId) ||
+          !Array.isArray(auth.scopes) || !scopeAllows(auth.scopes, 'volumes', write ? 'write' : 'read')) throw deny();
+      const { b, admin } = await archiveBinding(auth.orgId, t.bucket, auth.apiKeyId);
+      const ids = scopedVolumeIds(auth.scopes);
+      if (ids.length && !ids.includes(b.volumeId)) throw deny();
+      const ctx: Ctx = { req, q: url.searchParams, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key,
+        rid, fwd: new Headers(), grant, volume, volumeRead };
+      if (write && !orgS3WriteDecision(auth.orgId).ok) throw new S3Err(503, 'SlowDown', 'too many writes');
+      if (!write && await getOrgSuspension(auth.orgId)) throw deny();
+      const vol = write ? await writableVolume(ctx, true) : await volume();
+      if (!vol || vol.id !== b.volumeId || (req.headers.has('x-amz-copy-source') && configOf(vol).upload)) throw deny();
+      let res: Response | undefined;
+      try {
+        res = await archiveRequest(b, admin, t.key, req, sig, signingKey, (n, type) => uploadAllowed(ctx, n, type));
+      } finally {
+        if (write) await auditAs(auth, req.headers, 'volume.s3.archive', {
+          resourceType: 'volume', resourceId: vol.id, status: res?.ok ? 'ok' : 'error',
+          metadata: { method: req.method, key: t.key, operation: [...ctx.q.keys()].filter(k => ['versioning', 'object-lock', 'lifecycle', 'retention', 'legal-hold'].includes(k)),
+            version: ctx.q.get('versionId') ?? res?.headers.get('x-amz-version-id'), bypass: req.headers.get('x-amz-bypass-governance-retention') === 'true' },
+        });
+      }
+      for (const [k, v] of Object.entries(guardObjectHeaders(Object.fromEntries(res.headers)))) res.headers.set(k, v);
+      res.headers.set('x-amz-request-id', rid);
+      return res;
+    }
+    const origin = req.headers.get('origin');
+    if (origin && t.bucket) {
+      cors = await volume().then((v) => {
+        const rule = v ? corsRuleFor(configOf(v).cors, origin, req.method) : null;
+        return rule ? corsHeaders(rule, origin) : {};
+      }).catch(() => ({}));
+    }
+    // A presigned PUT carries its x-amz-meta-* in the query (the SDK hoists them there); they are the object's metadata.
+    for (const k of url.searchParams.keys()) {
+      if (!SUBRESOURCES_SERVED.has(k) && !(sig.presigned && k.startsWith('x-amz-meta-'))) throw new S3Err(501, 'NotImplemented', `?${k} is not served by the volume S3 API`);
+    }
     const q = url.searchParams;
-    versionOk(q.get('versionId'));
+    for (const id of q.getAll('versionId')) versionOk(id);
     const fwd = new Headers();
     for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
-    const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd };
-    // One S3 call is one write against the org's mutation budget, however many
-    // files-API requests it takes (those are exempt: server.ts), but for
-    // DeleteObjects, which charges each key it deletes. A part's bytes are
-    // exempt, as a block upload's are; a copied part (UploadPartCopy) is a
-    // server-side copy and is charged.
+    const ctx: Ctx = { req, q, auth, dispatch, sig, signingKey, bucket: t.bucket, key: t.key, rid, fwd, grant, volume, volumeRead };
+    if (grant) await withinGrant(ctx, grant);
+    noObjectLock(ctx);
+    if (req.method === 'PUT' || req.method === 'POST') {
+      const match = req.headers.get('if-match');
+      const none = req.headers.get('if-none-match');
+      if (match !== null && (match === '"absent"' || !/^(?:\*|"[^",*]+")$/.test(match))) throw new S3Err(400, 'InvalidRequest', 'expected If-Match: * or one quoted ETag');
+      if (none !== null && (none !== '*' || match !== null)) throw new S3Err(400, 'InvalidRequest', 'expected If-None-Match: * alone');
+    }
+    // One S3 call is one write against the org's S3 object write budget
+    // (writeLimit.ts orgS3WriteDecision; never the mutation budget a sandbox
+    // create draws from), however many files-API requests it takes (those are
+    // exempt: server.ts), but for DeleteObjects, which charges each key it
+    // deletes. A part's bytes are exempt, as a block upload's are; a copied
+    // part (UploadPartCopy) is a server-side copy and is charged.
     const partUpload = req.method === 'PUT' && q.has('uploadId') && !req.headers.has('x-amz-copy-source');
     if (write && !partUpload) {
-      const d = orgWriteDecision(auth.orgId, req.method, '/v1/volumes');
+      const d = orgS3WriteDecision(auth.orgId);
       if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`, { 'retry-after': String(d.retryAfterS) });
     }
     const res = await route(ctx);
     res.headers.set('x-amz-request-id', rid);
+    for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
     return res;
   } catch (e) {
-    if (e instanceof S3Err) return fail(e);
+    // An answer that failed before the bucket's rules were read (a credential
+    // refused, a grant exceeded) carries them when its preflight just read them
+    // (credentialBucket's cache), so a page reads the S3 error rather than an
+    // opaque network failure. Never a database read here: a refused request
+    // costs nothing it would not have cost without an Origin.
+    const origin = req.headers.get('origin');
+    if (origin && t.bucket && !Object.keys(cors).length) {
+      const akid = new URL(req.url).searchParams.get('X-Amz-Credential')?.split('/')[0];
+      const vol = akid ? credentialBucketCached(akid, t.bucket) : undefined;
+      const rule = vol ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
+      if (rule) cors = corsHeaders(rule, origin);
+    }
+    if (e instanceof S3Err) {
+      if (e.status === 500) console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))} -> 500 ${e.code} (${rid}): ${logSafe(describeError(e))}`);
+      return fail(e);
+    }
+    if (e instanceof S3ConfigError) return fail(new S3Err(e.code === 'NotImplemented' ? 501 : 400, e.code, e.message));
+    if (e instanceof MetadataTooLarge) return fail(new S3Err(400, 'MetadataTooLarge', e.message));
     if (e instanceof SigV4BodyError) return fail(new S3Err(400, e.code, e.message));
     if (e instanceof StagingUnavailable) return fail(new S3Err(503, 'ServiceUnavailable', e.message));
     if (e instanceof PartTooLarge) return fail(new S3Err(400, 'EntityTooLarge', e.message));
-    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))}: ${logSafe((e as any)?.message ?? e)}`);
+    console.warn(`[volume-s3] ${logSafe(req.method)} ${logSafe(resource.slice(0, 200))} -> 500 (${rid}): ${logSafe(describeError(e))}`);
     return fail(new S3Err(500, 'InternalError', 'internal error'));
+  }
+}
+
+const configOf = (v: Pick<VolumeRecord, 's3Config'>): S3Config => (v.s3Config ?? {}) as S3Config;
+
+// ── public-read volumes ─────────────────────────────────────────────────────
+
+/** A request that carries no credential at all: no Authorization header, no presigned query. */
+const unsigned = (req: Request) => !req.headers.has('authorization') && !new URL(req.url).searchParams.has('X-Amz-Credential') && !new URL(req.url).searchParams.has('X-Amz-Signature');
+
+/** How long a CDN or browser may keep an anonymous read, unless the object was written with its own Cache-Control. */
+export const PUBLIC_READ_CACHE_CONTROL = 'public, max-age=300';
+
+/**
+ * The live volume `id` names, when its S3 configuration says public_read;
+ * else null. By id only: a name is unique within its org alone, and an
+ * unsigned request names no org.
+ */
+async function publicVolume(id: string): Promise<VolumeRecord | null> {
+  if (!VOLUME_ID_RE.test(id)) return null;
+  const [row] = await db.select({ orgId: volumes.orgId }).from(volumes).where(eq(volumes.id, id)).limit(1);
+  const vol = row ? await resolveVolume(row.orgId, id) : null;
+  return vol && configOf(vol).public_read === true ? vol : null;
+}
+
+/**
+ * An unsigned GET or HEAD of one object in a public-read volume, at
+ * /<volume id>/<key>. Read through the files API as the volume's org with
+ * volumes:read only, so its gates (volumes switched off, the org's file rate)
+ * hold. Nothing else is answered unsigned: no listing, no write, no bucket
+ * call. A volume that is missing, private, or not named by id is refused
+ * with one answer, the same for each; a missing key of a public volume is
+ * NoSuchKey. The query is ignored (a cache-buster is not an error), so a
+ * response-* override cannot change what a public object is served as.
+ */
+async function anonymousRead(req: Request, t: Target, dispatch: Dispatch, rid: string, setCors: (h: Record<string, string>) => void): Promise<Response> {
+  const noStore = { 'cache-control': 'no-store' };
+  const refused = new S3Err(403, 'AccessDenied', 'Access Denied', noStore);
+  if ((req.method !== 'GET' && req.method !== 'HEAD') || !t.key) throw refused;
+  const vol = await publicVolume(t.bucket);
+  if (!vol) throw refused;
+  const origin = req.headers.get('origin');
+  const rule = origin ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
+  if (rule) setCors(corsHeaders(rule, origin!));
+  const auth: AuthCtx = { orgId: vol.orgId, apiKeyId: null, role: 'org', scopes: ['volumes:read'] };
+  const fwd = new Headers();
+  for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }
+  const ctx: Ctx = {
+    req, q: new URLSearchParams(), auth, dispatch, sig: { presigned: false } as SigV4Request, signingKey: Buffer.alloc(0),
+    bucket: vol.id, key: t.key, rid, fwd, grant: null, volume: async () => vol, volumeRead: () => vol,
+  };
+  let res: Response;
+  try {
+    res = await getObject(ctx, req.method === 'HEAD');
+  } catch (e) {
+    if (e instanceof S3Err && e.code === 'NoSuchBucket') throw refused;
+    if (e instanceof S3Err) Object.assign(e.headers, noStore);
+    throw e;
+  }
+  if (!res.headers.has('cache-control')) res.headers.set('cache-control', PUBLIC_READ_CACHE_CONTROL);
+  return res;
+}
+
+/**
+ * The bucket a credential names, without its signature (a preflight carries
+ * none): the org of a live API key whose public prefix it is, and its volume
+ * `bucket`. A scoped credential's grant is read unverified, so it counts only
+ * when its minting key is a live key of the org it names and its volume is
+ * that bucket: a made-up grant names no org's bucket.
+ */
+async function credentialBucket(accessKeyId: string, bucket: string): Promise<VolumeRecord | null> {
+  const g = isScopedAccessKey(accessKeyId) ? parseVolumeS3AccessKey(accessKeyId) : null;
+  const prefix = g ? g.apiKeyPrefix : accessKeyId;
+  // A credential that cannot be a key's prefix, or a name no bucket has, asks nothing.
+  if (!/^pt_live_[A-Za-z0-9]{1,64}$/.test(prefix) || !BUCKET_RE.test(bucket)) return null;
+  const k = await liveKeyOf(prefix);
+  if (!k || (g && (g.apiKeyId !== k.id || g.orgId !== k.orgId))) return null;
+  const vol = await orgBucket(k.orgId, bucket);
+  return vol && (!g || vol.id === g.volumeId) ? vol : null;
+}
+
+/**
+ * A small LRU of answers a moment each: a full one drops its oldest entry,
+ * never the rest, so a flood of new keys costs the flood's own entries only.
+ */
+class Recent<V> {
+  private m = new Map<string, { v: V; until: number }>();
+  constructor(private ttlMs: number, private max: number) {}
+  get(k: string): { v: V } | undefined {
+    const e = this.m.get(k);
+    if (!e) return undefined;
+    if (e.until <= Date.now()) { this.m.delete(k); return undefined; }
+    this.m.delete(k); this.m.set(k, e);
+    return { v: e.v };
+  }
+  set(k: string, v: V): void {
+    this.m.delete(k);
+    if (this.m.size >= this.max) this.m.delete(this.m.keys().next().value!);
+    this.m.set(k, { v, until: Date.now() + this.ttlMs });
+  }
+  clear(): void { this.m.clear(); }
+}
+
+/**
+ * credentialBucket's answers, a moment each: a preflight costs at most one
+ * key lookup a credential prefix, and one volume lookup an org's bucket, a
+ * CORS_LOOKUP_TTL_MS, however many arrive. A preflight is unauthenticated, so
+ * an unknown prefix is cached apart from live keys (a flood of made-up ones
+ * evicts only its own), and a bucket is looked up only under a live key's org
+ * (made-up bucket names under a made-up prefix cost nothing past the first).
+ * A bucket configuration written in this process clears the buckets
+ * (forgetCorsLookups); one written in another lands within CORS_LOOKUP_TTL_MS.
+ */
+const CORS_LOOKUP_TTL_MS = 10_000;
+const CORS_LOOKUP_MAX = 10_000;
+type LiveKey = { id: string; orgId: string };
+const liveKeys = new Recent<LiveKey>(CORS_LOOKUP_TTL_MS, CORS_LOOKUP_MAX);
+const unknownKeys = new Recent<true>(CORS_LOOKUP_TTL_MS, CORS_LOOKUP_MAX);
+const orgBuckets = new Recent<VolumeRecord | null>(CORS_LOOKUP_TTL_MS, CORS_LOOKUP_MAX);
+let keyQueries = 0;
+
+async function liveKeyOf(prefix: string): Promise<LiveKey | null> {
+  const hit = liveKeys.get(prefix);
+  if (hit) return hit.v;
+  if (unknownKeys.get(prefix)) return null;
+  keyQueries++;
+  const [k] = await db.select({ id: apiKeysTable.id, orgId: apiKeysTable.orgId }).from(apiKeysTable).where(and(eq(apiKeysTable.prefix, prefix), isNull(apiKeysTable.revokedAt))).limit(1);
+  if (k?.orgId) { liveKeys.set(prefix, { id: k.id, orgId: k.orgId }); return { id: k.id, orgId: k.orgId }; }
+  unknownKeys.set(prefix, true);
+  return null;
+}
+
+async function orgBucket(orgId: string, bucket: string): Promise<VolumeRecord | null> {
+  const ck = `${orgId}\0${bucket.toLowerCase()}`;
+  const hit = orgBuckets.get(ck);
+  if (hit) return hit.v;
+  const vol = await resolveVolume(orgId, bucket);
+  orgBuckets.set(ck, vol);
+  return vol;
+}
+
+/** What credentialBucket last answered for this credential and bucket, without asking again; undefined when it was not asked lately. */
+function credentialBucketCached(accessKeyId: string, bucket: string): VolumeRecord | null | undefined {
+  const g = isScopedAccessKey(accessKeyId) ? parseVolumeS3AccessKey(accessKeyId) : null;
+  const k = liveKeys.get(g ? g.apiKeyPrefix : accessKeyId)?.v;
+  if (!k || (g && (g.apiKeyId !== k.id || g.orgId !== k.orgId))) return undefined;
+  const vol = orgBuckets.get(`${k.orgId}\0${bucket.toLowerCase()}`);
+  if (!vol) return undefined;
+  return vol.v && (!g || vol.v.id === g.volumeId) ? vol.v : null;
+}
+/** Drop every cached bucket answer: a bucket's S3 configuration changed. */
+export function forgetCorsLookups(): void { orgBuckets.clear(); }
+export function __clearCorsLookupsForTests(): void { orgBuckets.clear(); liveKeys.clear(); unknownKeys.clear(); }
+/** api_keys lookups preflights have made in this process. */
+export const __corsKeyQueriesForTests = () => keyQueries;
+
+/**
+ * A CORS preflight, answered before any credential as S3 does: by the rules
+ * of the bucket the URL names. A bucket name is an org's own, so the org is
+ * the one the URL's presigned credential (X-Amz-Credential) names; a preflight
+ * without one names no bucket and is refused. The answer says only whether
+ * this origin may send this request; the request itself is still signed.
+ */
+async function preflight(req: Request, t: Target, rid: string): Promise<Response> {
+  const origin = req.headers.get('origin');
+  const method = req.headers.get('access-control-request-method');
+  if (!origin || !method) throw new S3Err(400, 'BadRequest', 'Insufficient information. Origin request header needed.');
+  const asked = (req.headers.get('access-control-request-headers') ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+  const refused = new S3Err(403, 'AccessForbidden', 'CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource\'s CORS spec.');
+  // A browser preflights a presigned URL: its query names the credential. A
+  // request signed in a header has none, and names no org's bucket (bucket
+  // names are an org's own): it is refused, and browsers upload by presigned URL.
+  const cred = new URL(req.url).searchParams.get('X-Amz-Credential')?.split('/')[0];
+  const vol = cred && t.bucket ? await credentialBucket(cred, t.bucket) : null;
+  const rule = vol ? corsRuleFor(configOf(vol).cors, origin, method, asked) : null;
+  // No such credential, no such bucket, no rules, or none for this origin: one answer, the same for each.
+  if (!rule) throw refused;
+  return new Response(null, { status: 200, headers: { 'x-amz-request-id': rid, ...corsHeaders(rule, origin, { method, headers: asked }) } });
+}
+
+const denied = (why: string) => new S3Err(403, 'AccessDenied', `Access Denied: ${why}`);
+
+/**
+ * A scoped credential's bounds on this call: its bucket (the volume it was
+ * minted for, by id), its key prefix, read or read-write, and no bucket
+ * administration. Keys a call names in its body (DeleteObjects) and a copy's
+ * source are checked where they are read.
+ */
+async function withinGrant(ctx: Ctx, g: VolumeS3Grant): Promise<void> {
+  const { req, q, bucket, key } = ctx;
+  const read = req.method === 'GET' || req.method === 'HEAD';
+  if (!read && g.access !== 'read-write') throw denied('the credential is read-only');
+  if (!bucket) return;   // ListBuckets lists the granted bucket only
+  const vol = await ctx.volume();
+  if (!vol || vol.id !== g.volumeId) throw denied('the credential does not reach this bucket');
+  if (!key) {
+    if (req.method === 'PUT' || req.method === 'DELETE' || q.has('cors') || q.has('lifecycle')) throw denied('a scoped credential cannot change a bucket');
+    if (req.method === 'GET' && !q.has('location') && !q.has('versioning') && !grantReaches(g, q.get('prefix') ?? '')) {
+      throw denied(`a scoped credential lists only under its prefix ${JSON.stringify(g.prefix)}`);
+    }
+    return;
+  }
+  if (!grantReaches(g, key)) throw denied(`the credential reaches only keys under ${JSON.stringify(g.prefix)}`);
+}
+
+/**
+ * The bounds on an object written through S3: the bucket's upload limits
+ * (s3_config.upload) and a scoped credential's, both. `size` null: not known yet.
+ */
+async function uploadAllowed(ctx: Ctx, size: number | null, contentType: string | null | undefined): Promise<void> {
+  const vol = await ctx.volume();
+  const lim = vol ? configOf(vol).upload : undefined;
+  const g = ctx.grant;
+  if (size !== null) {
+    for (const max of [lim?.max_object_bytes, g?.maxObjectBytes]) {
+      if (max !== undefined && size > max) throw new S3Err(400, 'EntityTooLarge', `Your proposed upload exceeds the maximum allowed size: this bucket takes objects of at most ${max} bytes`);
+    }
+  }
+  if (contentType !== undefined) {
+    for (const types of [lim?.content_types, g?.contentTypes]) {
+      if (!contentTypeAllowed(types, contentType)) throw denied(`Content-Type ${JSON.stringify(contentType ?? '')} is not one this bucket takes (${types!.join(', ')})`);
+    }
   }
 }
 
@@ -292,6 +736,8 @@ function route(ctx: Ctx): Promise<Response> {
   }
   bucketOk(bucket);
   if (!key) {
+    if (q.has('object-lock')) return objectLockConfig(ctx);
+    if (q.has('cors') || q.has('lifecycle')) return bucketConfig(ctx, q.has('cors') ? 'cors' : 'lifecycle');
     if (m === 'GET') {
       if (q.has('location')) return bucketLocation(ctx);
       if (q.has('versioning')) return Promise.resolve(xmlResponse(xmlDoc(`<VersioningConfiguration xmlns="${NS}"/>`)));
@@ -339,7 +785,7 @@ async function smallBody(ctx: Ctx): Promise<string> {
  * failed its digest errors the write it feeds, and the S3 answer must name the
  * digest, not the write's failure.
  */
-function watchedBody(ctx: Ctx): { body: ReadableStream<Uint8Array>; length: number | null; failure: () => unknown } {
+function watchedBody(ctx: Ctx): { body: ReadableStream<Uint8Array>; length: number | null; failure: () => unknown; algo: ChecksumAlgo | null; checksum: () => { algo: ChecksumAlgo; value: string } | null } {
   const v = verifiedBody(ctx.req, ctx.sig, ctx.signingKey);
   let failed: unknown = null;
   const reader = v.body.getReader();
@@ -352,7 +798,7 @@ function watchedBody(ctx: Ctx): { body: ReadableStream<Uint8Array>; length: numb
     },
     cancel(r) { return reader.cancel(r); },
   });
-  return { body, length: v.length, failure: () => failed };
+  return { body, length: v.length, failure: () => failed, algo: v.algo, checksum: v.checksum };
 }
 
 function bodyFailure(e: unknown): S3Err | null {
@@ -364,7 +810,12 @@ function bodyFailure(e: unknown): S3Err | null {
 async function listBuckets(ctx: Ctx): Promise<Response> {
   const rows: Array<{ name: string; created_at: string }> = [];
   let before: string | undefined;
-  for (let i = 0; i < 50; i++) {
+  if (ctx.grant) {
+    // A scoped credential sees its own bucket, while it is the volume it was minted for.
+    const v = await resolveVolume(ctx.auth.orgId, ctx.grant.volumeId);
+    if (v && v.id === ctx.grant.volumeId) rows.push({ name: v.name ?? ctx.grant.bucket, created_at: new Date(v.createdAt as any).toISOString() });
+  }
+  for (let i = 0; i < 50 && !ctx.grant; i++) {
     const page = await apiJson({ ...ctx, bucket: '' }, 'GET', '', { limit: 200, before });
     rows.push(...page.volumes);
     if (!page.next_cursor) break;
@@ -386,9 +837,39 @@ async function headBucket(ctx: Ctx): Promise<Response> {
   return new Response(null, { status: 200 });
 }
 
+/** ?object-lock: a bucket has none (noObjectLock), and cannot be given one: it is never versioned. */
+async function objectLockConfig(ctx: Ctx): Promise<Response> {
+  await rootPeek(ctx);
+  if (ctx.req.method === 'GET') throw new S3Err(404, 'ObjectLockConfigurationNotFoundError', 'Object Lock configuration does not exist for this bucket');
+  if (ctx.req.method === 'PUT') throw new S3Err(409, 'InvalidBucketState', "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration");
+  throw new S3Err(405, 'MethodNotAllowed', `${ctx.req.method} is not served on ?object-lock`);
+}
+
 async function bucketLocation(ctx: Ctx): Promise<Response> {
   await rootPeek(ctx);
   return xmlResponse(xmlDoc(`<LocationConstraint xmlns="${NS}"></LocationConstraint>`));
+}
+
+/**
+ * GET/PUT/DELETE ?cors and ?lifecycle: the bucket's rules, read and set through
+ * the files API's own route (PUT /v1/volumes/:v/s3-config), so its scope,
+ * audit and validation hold. One section changes; the others stay.
+ */
+async function bucketConfig(ctx: Ctx, section: 'cors' | 'lifecycle'): Promise<Response> {
+  const m = ctx.req.method;
+  const missing = section === 'cors'
+    ? new S3Err(404, 'NoSuchCORSConfiguration', 'The CORS configuration does not exist')
+    : new S3Err(404, 'NoSuchLifecycleConfiguration', 'The lifecycle configuration does not exist');
+  if (m === 'GET') {
+    const cfg: S3Config = (await apiJson(ctx, 'GET', '/s3-config', {}, {}, 'bucket')) ?? {};
+    const rules = cfg[section];
+    if (!rules?.length) throw missing;
+    return xmlResponse(xmlDoc(section === 'cors' ? corsToXml(rules as any) : lifecycleToXml(rules as any)));
+  }
+  if (m !== 'PUT' && m !== 'DELETE') throw new S3Err(405, 'MethodNotAllowed', `${m} is not served on ?${section}`);
+  const rules = m === 'PUT' ? (section === 'cors' ? corsFromXml(await smallBody(ctx)) : lifecycleFromXml(await smallBody(ctx))) : null;
+  await apiJson(ctx, 'PATCH', '/s3-config', {}, { json: { [section]: rules } }, 'bucket');
+  return new Response(null, { status: m === 'PUT' ? 200 : 204 });
 }
 
 /** A volume of the type a create that names none gets (vol/sharedfs.ts createFsType). */
@@ -626,11 +1107,22 @@ const RESPONSE_OVERRIDES: Array<[string, string]> = [
   ['response-cache-control', 'cache-control'], ['response-expires', 'expires'],
 ];
 
+/** The S3 record of the object `o` names, at its current version (null: none, or the file changed since). */
+async function metaOf(ctx: Ctx, path: string, st: Stat, bucket = ctx.bucket): Promise<S3ObjectMeta | null> {
+  const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
+  return vol ? objectMeta(vol.id, path, st.version) : null;
+}
+
+/** x-amz-checksum-<algo> and its type, as S3 answers them. Pure. */
+const checksumHeaders = (c: S3Checksum): Record<string, string> => ({ [`x-amz-checksum-${c.algo}`]: c.value, 'x-amz-checksum-type': c.type });
+
 async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   const o = await objectAt(ctx, ctx.key);
   const etag = etagOf(o);
+  const meta = o.folder ? null : await metaOf(ctx, o.path, o.st);
   const headers: Record<string, string> = {
-    etag, 'last-modified': httpDate(o.st.mtime), 'content-type': contentType(ctx.key, o.folder), 'accept-ranges': 'bytes',
+    etag, 'last-modified': httpDate(o.st.mtime), 'content-type': meta?.contentType ?? contentType(ctx.key, o.folder), 'accept-ranges': 'bytes',
+    ...(meta?.headers ?? {}),
   };
   for (const [qk, hk] of RESPONSE_OVERRIDES) { const v = ctx.q.get(qk); if (v !== null) headers[hk] = v; }
   guardObjectHeaders(headers);
@@ -641,16 +1133,62 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   const len = range ? range.end - range.start + 1 : size;
   headers['content-length'] = String(len);
   if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${size}`;
+  // The whole object's checksum, asked for: a part of it has none.
+  const mode = ctx.req.headers.get('x-amz-checksum-mode') ?? (ctx.sig.presigned ? ctx.q.get('x-amz-checksum-mode') : null);
+  if (meta?.checksum && !range && mode?.toUpperCase() === 'ENABLED') Object.assign(headers, checksumHeaders(meta.checksum));
   if (head || o.folder || len === 0) return new Response(head ? null : '', { status: range ? 206 : 200, headers });
   const res = await api(ctx, 'GET', '/files/content', { path: o.path, at: o.st.at }, range ? { headers: { range: `bytes=${range.start}-${range.end}` } } : {});
   if (!res.ok) throw await fromApi(res);
-  return new Response(res.body, { status: range ? 206 : 200, headers });
+  // Bun's server sends a streamed body chunked, dropping the Content-Length
+  // set on it, and S3 clients read an object's size from that header (the SDK's
+  // ContentLength; an app's "at most N bytes" guard before reading the body).
+  // A body up to GET_BUFFER_MAX_BYTES is read whole first and sent with its
+  // length, within GET_BUFFERED_MAX_BYTES across the process; a larger one, or
+  // one past that budget, streams (HEAD and Content-Range still carry its size).
+  const release = len <= GET_BUFFER_MAX_BYTES ? takeGetBuffer(len) : null;
+  if (!release) return new Response(res.body, { status: range ? 206 : 200, headers });
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await res.arrayBuffer());
+  } catch (e) {
+    release();
+    throw e;
+  }
+  if (bytes.byteLength !== len) { release(); throw new S3Err(500, 'InternalError', `the volume answered ${bytes.byteLength} of ${len} bytes`); }
+  // Held until the bytes are sent, as far as the server says: Bun gives no
+  // signal for a sized body's last write, so the share is held for the time
+  // the body takes at GET_BUFFER_SEND_FLOOR (a slower reader keeps its bytes
+  // past it), or until the client goes.
+  const held = setTimeout(release, Math.min(GET_BUFFER_HOLD_MAX_MS, Math.max(GET_BUFFER_HOLD_MIN_MS, (len / GET_BUFFER_SEND_FLOOR) * 1000)));
+  held.unref?.();
+  ctx.req.signal?.addEventListener('abort', () => { clearTimeout(held); release(); }, { once: true });
+  return new Response(bytes, { status: range ? 206 : 200, headers });
+}
+
+/** The send rate a held GET buffer is reckoned at (bytes/s), and the hold's bounds. */
+const GET_BUFFER_SEND_FLOOR = 1024 * 1024;
+const GET_BUFFER_HOLD_MIN_MS = 250;
+const GET_BUFFER_HOLD_MAX_MS = 30_000;
+
+/** The largest GET body sent with its Content-Length (read whole before it is sent). */
+export const GET_BUFFER_MAX_BYTES = 8 * 1024 * 1024;
+/** GET bodies held whole at once, across the process. */
+export const GET_BUFFERED_MAX_BYTES = 256 * 1024 * 1024;
+let getBuffered = 0;
+/** A share of the buffered-GET budget (call the release once sent), or null when the budget is spent. */
+function takeGetBuffer(n: number): (() => void) | null {
+  if (getBuffered + n > GET_BUFFERED_MAX_BYTES) return null;
+  getBuffered += n;
+  let done = false;
+  return () => { if (!done) { done = true; getBuffered -= n; } };
 }
 
 async function putObject(ctx: Ctx): Promise<Response> {
   const { path, folder } = objectPath(ctx.key);
   const w = watchedBody(ctx);
   if (w.length === null) throw new S3Err(411, 'MissingContentLength', 'a PUT needs a Content-Length');
+  const written = metaFromRequest(writeHeaders(ctx));
+  if (!folder) await uploadAllowed(ctx, w.length, written.contentType);
   if (folder) {
     if (w.length > 0) throw new S3Err(400, 'InvalidRequest', 'a key ending in "/" is a folder: it holds no bytes');
     await w.body.cancel().catch(() => {});
@@ -666,13 +1204,45 @@ async function putObject(ctx: Ctx): Promise<Response> {
   if (broken) throw broken;
   if (!res.ok) throw await fromApi(res);
   const b: any = await res.json();
-  return new Response(null, { status: 200, headers: { etag: quoted(String(b.version ?? b.commit_id)) } });
+  const version = String(b.version ?? b.commit_id);
+  const ck = w.checksum();
+  const checksum: S3Checksum | null = ck ? { ...ck, type: 'FULL_OBJECT' } : null;
+  await remember(ctx, path, version, { ...written, checksum });
+  return new Response(null, { status: 200, headers: { etag: quoted(version), ...(checksum ? checksumHeaders(checksum) : {}) } });
 }
 
-async function deleteOne(ctx: Ctx, key: string): Promise<void> {
+/**
+ * Keep what an object was written as (vol/s3Objects.ts). The file is already
+ * written: a record that cannot be kept is logged, and reads answer as for a
+ * file with none, rather than failing a write that happened.
+ */
+async function remember(ctx: Ctx, path: string, version: string, m: S3ObjectMeta, bucket = ctx.bucket): Promise<void> {
+  try {
+    const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
+    // Only while the file is still this write's: a later write that recorded
+    // first must not have its record replaced by this older one.
+    if (vol && (await statObject(ctx, path, bucket)).version === version) await recordObject(vol.id, path, version, m);
+  } catch (e) {
+    console.warn(`[volume-s3] ${logSafe(bucket + path)} written, its S3 record not kept: ${logSafe((e as any)?.message ?? e)}`);
+  }
+}
+
+/**
+ * Delete one key. Its S3 record is dropped by `forget` when given (a
+ * DeleteObjects drops its keys' records together, forgetDeleted), else here.
+ * `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes.
+ */
+async function deleteOne(ctx: Ctx, key: string, forget?: (volumeId: string, path: string) => void, inBatch = false): Promise<void> {
   const { path } = objectPath(key);
-  const res = await api(ctx, 'DELETE', '/files', { path });
-  if (res.ok) return;
+  // Read first: the files API then takes this read (api) rather than one of its own.
+  const vol = await ctx.volume().catch(() => null);
+  const res = await api(ctx, 'DELETE', '/files', { path }, { auditedBySender: inBatch });
+  if (res.ok) {
+    if (!vol) return;
+    if (forget) forget(vol.id, path);
+    else await forgetObjects(vol.id, [path]).catch(() => {});
+    return;
+  }
   const e = await fromApi(res);
   // Deleting what is not there succeeds, in S3; so does a folder key whose
   // folder still holds files (the files are the folder).
@@ -689,13 +1259,13 @@ const DELETE_MAX = 1000;
 const DELETES_IN_FLIGHT = 8;
 
 /**
- * DeleteObjects and the org's write budget. Each key is a commit and an audit
- * row, so one call used to be up to 1000 of each for a single write token
- * (20 calls/s = 20k commits/s for one org). Now every DELETE_KEYS_PER_TOKEN
- * keys draw one more org write (the call's own charge, in serve, covers the
- * first block): a 1000-key delete draws 100, so a bulk `aws s3 rm --recursive`
- * runs at ~200 keys/s sustained past the burst, 100x below the old ceiling
- * and near its old speed. A block waits for its token rather than being
+ * DeleteObjects and the org's S3 write budget. Each key is a commit and an
+ * audit row, so one call used to be up to 1000 of each for a single write
+ * token (20 calls/s = 20k commits/s for one org). Now every
+ * DELETE_KEYS_PER_TOKEN keys draw one more S3 write (the call's own charge, in
+ * serve, covers the first block): a 1000-key delete draws 100, so a bulk
+ * `aws s3 rm --recursive` runs at ~2,000 keys/s sustained past the burst at
+ * the default 200/s (orgS3WriteDecision), 10x below the old ceiling. A block waits for its token rather than being
  * refused: SDKs do not retry a per-key error inside a DeleteResult (boto3
  * hands it back in Errors and the object stays). Blocks take their tokens in
  * order; only keys whose block is still waiting at the deadline answer
@@ -707,7 +1277,7 @@ export function __setDeletePaceDeadlineForTests(ms: number): void { deletePaceDe
 
 async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
   for (;;) {
-    const d = orgWriteDecision(ctx.auth.orgId, 'DELETE', '/v1/volumes');
+    const d = orgS3WriteDecision(ctx.auth.orgId);
     if (d.ok) return;
     const step = Math.max(10, Math.ceil(1000 / Math.max(1, d.ratePerS)));
     if (Date.now() + step > deadline) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`);
@@ -715,9 +1285,69 @@ async function deleteWriteToken(ctx: Ctx, deadline: number): Promise<void> {
   }
 }
 
+/** Records dropped a statement by a DeleteObjects; a call of more drops them as it goes. */
+export const FORGET_BATCH_KEYS = 100;
+
+/**
+ * A DeleteObjects' deleted keys' S3 records, dropped FORGET_BATCH_KEYS a
+ * statement rather than one each. Each key keeps the time its file was
+ * deleted, and its record goes only if no S3 write recorded it since
+ * (forgetDeleted): a PUT of the key that lands while the batch fills keeps
+ * its record. A failed drop is left to the record GC (gcS3Objects), as the
+ * per-key drop's was: a record whose file is gone answers nothing.
+ */
+function forgetBatcher() {
+  let pending: Array<{ volumeId: string; path: string; deletedAt: Date }> = [];
+  const inFlight: Promise<void>[] = [];
+  const send = () => {
+    const batch = pending;
+    pending = [];
+    const byVolume = new Map<string, Array<{ path: string; deletedAt: Date }>>();
+    for (const r of batch) byVolume.set(r.volumeId, [...(byVolume.get(r.volumeId) ?? []), r]);
+    for (const [volumeId, rows] of byVolume) inFlight.push(forgetDeleted(volumeId, rows).catch(() => {}));
+  };
+  return {
+    add: (volumeId: string, path: string) => {
+      pending.push({ volumeId, path, deletedAt: new Date(Date.now()) }); // the time the file went, for forgetDeleted: no row is deleted here
+      if (pending.length >= FORGET_BATCH_KEYS) send();
+    },
+    flush: async () => { if (pending.length) send(); await Promise.all(inFlight); },
+  };
+}
+
+/** Keys an audit row of a DeleteObjects names; the counts cover all of them. */
+const DELETE_AUDIT_KEYS = 10;
+
+/**
+ * One audit row for a DeleteObjects, not one per key: at the org's S3 write
+ * budget a row per key was ~1,900 rows/s, past what the per-org retention trims
+ * (auditRetention.ts). Its per-key deletes write none of their own (deleteOne).
+ */
+async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S3Err | null }>): Promise<void> {
+  const errors: Record<string, number> = {};
+  let failed = 0;
+  for (const r of results) if (r.err) { failed++; errors[r.err.code] = (errors[r.err.code] ?? 0) + 1; }
+  const vol = await ctx.volume().catch(() => null);
+  await auditAs(ctx.auth, ctx.fwd, 'volume.file.remove', {
+    resourceType: 'volume', resourceId: vol?.id ?? null,
+    status: failed === results.length ? 'error' : 'ok',
+    metadata: {
+      s3: 'DeleteObjects', bucket: ctx.bucket, keys: results.length, deleted: results.length - failed, failed,
+      ...(failed ? { errors } : {}),
+      paths: results.slice(0, DELETE_AUDIT_KEYS).map((r) => `/${r.key}`),
+    },
+  });
+}
+
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
+  // This small parser accepts only the SDK subset. Validate the entire
+  // document before dispatch so a historical delete cannot target a live file.
+  if (xml.includes('<!')) throw new S3Err(400, 'MalformedXML', 'unsupported XML construct');
+  if (/<(?:[^<>\s:]+:)?VersionId\b/.test(xml.replaceAll('<VersionId>null</VersionId>', ''))) {
+    throw new S3Err(400, 'InvalidArgument', 'Invalid version id specified');
+  }
   const quiet = /<Quiet>\s*true\s*<\/Quiet>/i.test(xml);
   const keys: string[] = [];
   for (const m of xml.matchAll(/<Object>([\s\S]*?)<\/Object>/g)) {
@@ -729,6 +1359,7 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
   const deadline = Date.now() + deletePaceDeadlineMs;
   const work = async (): Promise<string> => {
     const results: Array<{ key: string; err: S3Err | null }> = keys.map((key) => ({ key, err: null }));
+    const forgetting = forgetBatcher();
     // Block b's gate resolves once blocks 1..b each drew their token, in order.
     const gates: Promise<void>[] = [Promise.resolve()];
     const gate = (b: number): Promise<void> => {
@@ -740,14 +1371,17 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
       for (let i = next++; i < results.length; i = next++) {
         try {
           objectPath(results[i]!.key);
+          if (ctx.grant && !grantReaches(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
-          await deleteOne(ctx, results[i]!.key);
+          await deleteOne(ctx, results[i]!.key, forgetting.add, true);
         } catch (e) {
           results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
+    await forgetting.flush();
+    await auditDeleteObjects(ctx, results);
     let out = `<DeleteResult xmlns="${NS}">`;
     for (const r of results) {
       if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
@@ -833,19 +1467,44 @@ function slots(n: number) {
  * read at all.
  */
 async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const vol = await resolveVolume(ctx.auth.orgId, bucket);
+  // The call's own bucket is the record this call already read (volumeOnce), not one more read.
+  const vol = bucket === ctx.bucket ? await ctx.volume() : await resolveVolume(ctx.auth.orgId, bucket);
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
-  const c = { ...ctx, bucket };
+  return writeToVolume({ ...ctx, bucket }, vol, path, segments, blocks);
+}
+
+/** writeWhole once the volume is known; `c.bucket` is the volume. */
+async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: string, segments: readonly Segment[], blocks: string[] | null): Promise<string> {
   const size = segments.reduce((n, sg) => n + sg.size, 0);
-  const whole = () => concat(segments.map((sg) => sg.open));
+  // The sources' openers, taken once: the whole file reopened always reads
+  // them, never a segment list that now holds `whole` itself (that reopened
+  // itself without end and held the event loop).
+  const match = c.req.headers.get('if-match');
+  const none = c.req.headers.get('if-none-match');
+  const overwrite = none === null;
+  const sources = segments.map((sg) => sg.open);
+  const whole = () => concat(sources);
   if (isSharedfs(vol) || size <= SINGLE_PUT_MAX_BYTES) {
-    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: 'true' }, { headers: { 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
+    const b = await apiJson(c, 'PUT', '/files/content', { path, overwrite: String(overwrite) }, { headers: { ...(match !== null ? { 'if-match': match } : {}), 'content-length': String(size), 'content-type': 'application/octet-stream' }, body: whole() });
     return String(b.version ?? b.commit_id);
   }
+  let base: string | undefined;
+  if (match !== null) {
+    const st = await statObject(c, path);
+    if (!st.at || !match.split(',').some(v => ['*', quoted(st.version)].includes(v.trim()))) {
+      throw new S3Err(412, 'PreconditionFailed', 'the destination changed');
+    }
+    base = st.at;
+  }
+  if (!overwrite) {
+    base = (await statObject(c, '/')).at;
+    if (!base) throw new S3Err(409, 'ConditionalRequestConflict', 'no base for create-only upload');
+  }
+  let send = segments;
   if (!blocks) {
     blocks = [];
     for await (const b of blocksOf(whole())) blocks.push(sha256(b));
-    segments = [{ open: whole, size }];
+    send = [{ open: whole, size }];
   }
   const all = blocks;
   // A plan can be lost under us (its gateway restarted, its lease lapsed): the
@@ -853,14 +1512,19 @@ async function writeWhole(ctx: Ctx, bucket: string, path: string, segments: Segm
   // the new plan asks only for the rest.
   for (let attempt = 1; ; attempt++) {
     try {
-      await sendPlan(c, path, size, segments, all);
-      break;
+      return await sendPlan(c, path, size, send, all, overwrite, base);
     } catch (e) {
       if (!(e instanceof PlanLost) || attempt >= PLAN_ATTEMPTS) throw e instanceof PlanLost ? e.cause : e;
-      console.warn(`[volume-s3] upload plan for ${logSafe(bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
+      console.warn(`[volume-s3] upload plan for ${logSafe(c.bucket + path)} lost (${logSafe((e.cause as any)?.message ?? e.cause)}); planning again`);
     }
   }
-  return (await statObject(ctx, path, bucket)).version;
+
+}
+
+/** writeToVolume on a stand-in files API (`dispatch`), for tests. */
+export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
+  const c = { req: new Request('http://localhost'), dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
+  return writeToVolume(c, vol, path, segments, blocks);
 }
 
 /** A plan the gateway no longer has: planning again picks up where it stopped. */
@@ -884,8 +1548,8 @@ async function putBlock(c: Ctx, id: string, sha: string, b: Uint8Array): Promise
 }
 
 /** Plan the file, send the blocks the store lacks (segments read side by side), commit. */
-async function sendPlan(c: Ctx, path: string, size: number, segments: Segment[], all: string[]): Promise<void> {
-  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite: true, files: [{ path, size, blocks: all }] } });
+async function sendPlan(c: Ctx, path: string, size: number, segments: readonly Segment[], all: string[], overwrite: boolean, base?: string): Promise<string> {
+  const plan = await apiJson(c, 'POST', '/files/upload', {}, { json: { overwrite, base_id: base, files: [{ path, size, blocks: all }] } });
   const missing = new Set<string>(plan.missing ?? []);
   const id = encodeURIComponent(String(plan.upload_id));
   const putSlots = slots(BLOCK_PUTS_IN_FLIGHT);
@@ -927,11 +1591,15 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: Segment[],
     const settled = await Promise.allSettled(work);
     const failed = settled.find((r) => r.status === 'rejected');
     if (failed) throw (failed as PromiseRejectedResult).reason;
-    const res = await api(c, 'POST', `/files/upload/${id}/commit`);
+    const res = await api(c, 'POST', `/files/upload/${id}/commit`, {}, { json: { base_id: base } });
     if (!res.ok) {
       const e = await fromApi(res);
       throw res.status === 404 || res.status === 410 ? new PlanLost(e) : e;
     }
+    const { commit_id } = await res.json() as { commit_id: string };
+    if (!commit_id) throw new S3Err(500, 'InternalError', 'missing upload commit');
+    const st = await apiJson(c, 'GET', '/files/stat', { path, at: commit_id });
+    return String(st.version ?? commit_id);
   } catch (e) {
     await api(c, 'DELETE', `/files/upload/${id}`).catch(() => {});
     throw e;
@@ -977,7 +1645,7 @@ function copySource(ctx: Ctx): { bucket: string; key: string } {
   let raw = ctx.req.headers.get('x-amz-copy-source') ?? '';
   const qi = raw.indexOf('?');
   if (qi >= 0) {
-    versionOk(new URLSearchParams(raw.slice(qi + 1)).get('versionId'));
+    for (const id of new URLSearchParams(raw.slice(qi + 1)).getAll('versionId')) versionOk(id);
     raw = raw.slice(0, qi);
   }
   let s: string;
@@ -986,7 +1654,11 @@ function copySource(ctx: Ctx): { bucket: string; key: string } {
   if (i <= 0 || i === s.length - 1) throw new S3Err(400, 'InvalidArgument', 'x-amz-copy-source must name /bucket/key');
   const bucket = s.slice(0, i);
   bucketOk(bucket);
-  return { bucket, key: s.slice(i + 1) };
+  const key = s.slice(i + 1);
+  // A scoped credential copies only from where it may read.
+  const g = ctx.grant;
+  if (g && (bucket.toLowerCase() !== ctx.bucket.toLowerCase() || !grantReaches(g, key))) throw denied('the copy source is outside what the credential reaches');
+  return { bucket, key };
 }
 
 /** The source file's bytes (a range of them) as of the version just read. */
@@ -1024,8 +1696,23 @@ async function copyObject(ctx: Ctx): Promise<Response> {
   const src = copySource(ctx);
   const dst = objectPath(ctx.key);
   if (dst.folder) throw new S3Err(400, 'InvalidRequest', 'a copy must name a file key, not a folder');
+  // The destination's volume, read first: every files-API call on it below takes this read (api).
+  await ctx.volume().catch(() => null);
   const from = await objectAt(ctx, src.key, src.bucket);
   if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key, not a folder');
+  // x-amz-metadata-directive: COPY (the default) keeps the source's
+  // Content-Type, headers and metadata; REPLACE takes this request's. The
+  // bytes are the source's either way, and so is a whole-object checksum.
+  const directive = (ctx.req.headers.get('x-amz-metadata-directive') ?? 'COPY').toUpperCase();
+  if (directive !== 'COPY' && directive !== 'REPLACE') throw new S3Err(400, 'InvalidArgument', 'x-amz-metadata-directive is COPY or REPLACE');
+  const srcMeta = await metaOf(ctx, from.path, from.st, src.bucket);
+  const kept = directive === 'REPLACE' ? metaFromRequest(writeHeaders(ctx)) : { contentType: srcMeta?.contentType ?? null, headers: srcMeta?.headers ?? {} };
+  const dstMeta: S3ObjectMeta = { ...kept, checksum: srcMeta?.checksum?.type === 'FULL_OBJECT' ? srcMeta.checksum : null };
+  await uploadAllowed(ctx, from.st.size, kept.contentType ?? (directive === 'COPY' ? contentType(src.key, false) : null));
+  const answer = async (version: string) => {
+    await remember(ctx, dst.path, version, dstMeta);
+    return `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`;
+  };
   const streamed = () => {
     if (from.st.size > COPY_OBJECT_MAX_BYTES) {
       throw new S3Err(400, 'InvalidRequest', `The specified copy source is larger than the maximum allowable size for a copy source: ${COPY_OBJECT_MAX_BYTES}; copy it with a multipart upload (UploadPartCopy by range)`);
@@ -1035,23 +1722,24 @@ async function copyObject(ctx: Ctx): Promise<Response> {
   };
   const sameVolume = src.bucket.toLowerCase() === ctx.bucket.toLowerCase();
   // Refused before the answer starts: a too-large or over-slot copy is a plain error, not one inside a 200.
-  if (!sameVolume) {
-    const run = streamed();
-    return slowXml(ctx, run.then((version) => `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`));
-  }
+  if (!sameVolume || ctx.req.headers.has('if-match') || ctx.req.headers.has('if-none-match')) return slowXml(ctx, streamed().then(answer));
   const work = (async () => {
     let version: string;
     if (from.path === dst.path) {
-      version = from.st.version;   // onto itself: nothing to copy (no metadata here to replace)
+      version = from.st.version;   // onto itself: the bytes stay; with REPLACE, the record changes
     } else {
       // The volume's own copy (a block volume shares the blocks); a shared
       // volume has none (422) and is streamed.
       const res = await api(ctx, 'POST', '/files/copy', {}, { json: { src: from.path, dst: dst.path, overwrite: true } });
-      if (res.ok) version = (await statObject(ctx, dst.path)).version;
-      else if (res.status === 422) version = await streamed();
+      if (res.ok) {
+        const { commit_id } = await res.json() as { commit_id: string };
+        if (!commit_id) throw new S3Err(500, 'InternalError', 'missing copy commit');
+        const st = await apiJson(ctx, 'GET', '/files/stat', { path: dst.path, at: commit_id });
+        version = String(st.version ?? commit_id);
+      } else if (res.status === 422) version = await streamed();
       else throw await fromApi(res);
     }
-    return `<CopyObjectResult xmlns="${NS}">${el('LastModified', iso(Date.now()))}${el('ETag', quoted(version))}</CopyObjectResult>`;
+    return answer(version);
   })();
   return slowXml(ctx, work);
 }
@@ -1072,7 +1760,9 @@ async function writableVolume(ctx: Ctx, opening = false) {
     const why = await creditGateBlockReason(a.orgId);
     if (why) throw new S3Err(403, 'AccessDenied', why === 'insufficient_credits' ? 'insufficient credits; add credits to write to volumes' : 'this organization cannot write volumes');
   }
-  const vol = await resolveVolume(a.orgId, ctx.bucket);
+  // The record this call reads once (volumeOnce): uploadAllowed, writeWhole and
+  // remember read the same one, not one more each.
+  const vol = await ctx.volume();
   if (!vol) throw new S3Err(404, 'NoSuchBucket', 'the bucket (volume) does not exist');
   return vol;
 }
@@ -1089,9 +1779,15 @@ async function createMultipart(ctx: Ctx): Promise<Response> {
   const { folder } = objectPath(ctx.key);
   if (folder) throw new S3Err(400, 'InvalidRequest', 'a key ending in "/" is a folder: it holds no bytes');
   const vol = await writableVolume(ctx, true);
-  const id = await createUpload(vol.orgId, vol.id, ctx.key);
+  const written = metaFromRequest(writeHeaders(ctx));
+  await uploadAllowed(ctx, null, written.contentType);
+  const algoRaw = ctx.req.headers.get('x-amz-checksum-algorithm')?.trim().toLowerCase();
+  if (algoRaw && !isChecksumAlgo(algoRaw) && algoRaw !== 'crc64nvme') throw new S3Err(400, 'InvalidRequest', `x-amz-checksum-algorithm ${algoRaw} is not one of CRC32, CRC32C, SHA1, SHA256`);
+  const checksumAlgo = algoRaw && isChecksumAlgo(algoRaw) ? algoRaw : undefined;
+  const id = await createUpload(vol.orgId, vol.id, ctx.key, { contentType: written.contentType, headers: written.headers, ...(checksumAlgo ? { checksumAlgo } : {}) });
   if (!id) throw new S3Err(503, 'SlowDown', 'this volume has too many multipart uploads open; complete or abort some');
-  return xmlResponse(xmlDoc(`<InitiateMultipartUploadResult xmlns="${NS}">${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('UploadId', id)}</InitiateMultipartUploadResult>`));
+  return xmlResponse(xmlDoc(`<InitiateMultipartUploadResult xmlns="${NS}">${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('UploadId', id)}</InitiateMultipartUploadResult>`),
+    200, checksumAlgo ? { 'x-amz-checksum-algorithm': checksumAlgo.toUpperCase(), 'x-amz-checksum-type': 'COMPOSITE' } : {});
 }
 
 /** S3's own largest part: a copied part (a whole source, or its range) past it is EntityTooLarge. */
@@ -1137,8 +1833,37 @@ function partNumber(ctx: Ctx): number {
   return n;
 }
 
+/** A write's headers, with the x-amz-meta-* a presigned URL carries in its query as headers. */
+function writeHeaders(ctx: Ctx): Headers {
+  if (!ctx.sig.presigned) return ctx.req.headers;
+  const h = new Headers(ctx.req.headers);
+  for (const [k, v] of ctx.q) if (k.startsWith('x-amz-meta-') && !h.has(k)) h.set(k, v);
+  return h;
+}
+
+const XML_ALGO: Record<ChecksumAlgo, string> = { crc32: 'ChecksumCRC32', crc32c: 'ChecksumCRC32C', sha1: 'ChecksumSHA1', sha256: 'ChecksumSHA256' };
+const partChecksumXml = (p: PartInfo) => (p.checksum ? el(XML_ALGO[p.checksum.algo], p.checksum.value) : '');
+
+/**
+ * A part of `size` bytes may be staged: with this upload's other parts it is
+ * no bigger than the largest object the bucket takes, and with every part
+ * staged under the volume's open uploads it fits the volume's size. Returns
+ * the most bytes the part may then hold (putPart's cap).
+ */
+async function partFits(ctx: Ctx, vol: VolumeRecord, id: string, n: number, size: number): Promise<number> {
+  const staged = await stagedBytes(vol.orgId, vol.id);
+  await uploadAllowed(ctx, uploadStaged(staged, id, n) + size, undefined);
+  const cap = volumeSizeCap(vol);
+  if (!(cap > 0)) return Infinity;
+  const room = cap - volumeStagedExcept(staged, id, n);
+  if (size > room) {
+    throw new S3Err(403, 'QuotaExceeded', `the volume's open multipart uploads would stage more than its size (${cap} bytes); complete or abort some`);
+  }
+  return room;
+}
+
 async function uploadPart(ctx: Ctx): Promise<Response> {
-  const { vol, id } = await liveUpload(ctx);
+  const { vol, id, meta } = await liveUpload(ctx);
   const n = partNumber(ctx);
   if (ctx.req.headers.has('x-amz-copy-source')) {
     // UploadPartCopy: the part's bytes from a file (a range of one).
@@ -1146,37 +1871,45 @@ async function uploadPart(ctx: Ctx): Promise<Response> {
     const from = await objectAt(ctx, src.key, src.bucket);
     if (from.folder) throw new S3Err(400, 'InvalidRequest', 'a copy source must be a file key');
     const range = partCopyRange(ctx.req.headers.get('x-amz-copy-source-range'), from.st.size);
+    const room = await partFits(ctx, vol, id, n, range.end - range.start + 1);
     const release = takePartSlot(vol.orgId, 'copy');
-    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)(), PART_COPY_MAX_BYTES)
-      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}</CopyPartResult>`)
+    const work = putPart(vol.orgId, vol.id, id, n, sourceStream(ctx, src.bucket, from.path, from.st, range)(), Math.min(PART_COPY_MAX_BYTES, room), meta.checksumAlgo)
+      .then((p) => `<CopyPartResult xmlns="${NS}">${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}${partChecksumXml(p)}</CopyPartResult>`)
       .finally(release);
     return slowXml(ctx, work);
   }
   const w = watchedBody(ctx);
   if (w.length === null) throw new S3Err(411, 'MissingContentLength', 'a part needs a Content-Length');
+  const room = await partFits(ctx, vol, id, n, w.length);
+  // The upload's algorithm, else the one this part declares: what a composite is made of.
+  const algo = meta.checksumAlgo ?? w.algo;
+  if (meta.checksumAlgo && w.algo && w.algo !== meta.checksumAlgo) {
+    throw new S3Err(400, 'InvalidRequest', `the upload was created with checksum algorithm ${meta.checksumAlgo.toUpperCase()}; this part carries ${w.algo.toUpperCase()}`);
+  }
   const release = takePartSlot(vol.orgId, 'upload');
   let p: PartInfo;
   try {
     // Counted here too: the ingress cap is the only other bound on a part's bytes.
-    p = await putPart(vol.orgId, vol.id, id, n, w.body, MAX_REQUEST_BODY_BYTES);
+    p = await putPart(vol.orgId, vol.id, id, n, w.body, Math.min(MAX_REQUEST_BODY_BYTES, room), algo);
   } catch (e) {
     throw bodyFailure(w.failure()) ?? e;
   } finally {
     release();
   }
-  return new Response(null, { status: 200, headers: { etag: quoted(p.etag) } });
+  return new Response(null, { status: 200, headers: { etag: quoted(p.etag), ...(p.checksum ? { [`x-amz-checksum-${p.checksum.algo}`]: p.checksum.value } : {}) } });
 }
 
 async function completeMultipart(ctx: Ctx): Promise<Response> {
-  const { vol, id } = await liveUpload(ctx);
+  const { vol, id, meta } = await liveUpload(ctx);
   const { path } = objectPath(ctx.key);
   const xml = await smallBody(ctx);
-  const asked: Array<{ n: number; etag: string }> = [];
+  const asked: Array<{ n: number; etag: string; checksum?: string }> = [];
   for (const m of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
     const n = /<PartNumber>\s*(\d+)\s*<\/PartNumber>/.exec(m[1]!);
     const e = /<ETag>([\s\S]*?)<\/ETag>/.exec(m[1]!);
     if (!n || !e) throw new S3Err(400, 'MalformedXML', 'each <Part> needs a <PartNumber> and an <ETag>');
-    asked.push({ n: Number(n[1]), etag: unquoted(unesc(e[1]!)) });
+    const c = /<Checksum(?:CRC32C?|SHA1|SHA256)>([\s\S]*?)<\/Checksum(?:CRC32C?|SHA1|SHA256)>/.exec(m[1]!);
+    asked.push({ n: Number(n[1]), etag: unquoted(unesc(e[1]!)), ...(c ? { checksum: unesc(c[1]!).trim() } : {}) });
   }
   if (!asked.length) throw new S3Err(400, 'MalformedXML', 'a CompleteMultipartUpload names at least one part');
   for (let i = 1; i < asked.length; i++) if (asked[i]!.n <= asked[i - 1]!.n) throw new S3Err(400, 'InvalidPartOrder', 'parts must be listed in ascending order');
@@ -1184,17 +1917,28 @@ async function completeMultipart(ctx: Ctx): Promise<Response> {
   const parts = asked.map((a) => {
     const p = have.get(a.n);
     if (!p || p.etag !== a.etag) throw new S3Err(400, 'InvalidPart', `part ${a.n} was not uploaded with that ETag`);
+    if (a.checksum !== undefined && p.checksum?.value !== a.checksum) throw new S3Err(400, 'InvalidPart', `part ${a.n} was not uploaded with that checksum`);
     return p;
   });
   const size = parts.reduce((s, p) => s + p.size, 0);
+  await uploadAllowed(ctx, size, undefined);
+  // The composite checksum, when every part has one of one algorithm (S3's: the
+  // algorithm over the parts' digests, then "-<parts>").
+  const algo = parts[0]!.checksum?.algo;
+  const checksum: S3Checksum | null = algo && parts.every((p) => p.checksum?.algo === algo)
+    ? { algo, value: compositeChecksum(algo, parts.map((p) => p.checksum!.value)), type: 'COMPOSITE' }
+    : null;
+  if (meta.checksumAlgo && !checksum) throw new S3Err(400, 'InvalidRequest', `the upload was created with checksum algorithm ${meta.checksumAlgo.toUpperCase()}, and not every part carries one`);
   // The parts' own block hashes are the file's when every part but the last
   // is a whole number of blocks (every common client's part size is).
   const aligned = parts.every((p, i) => i === parts.length - 1 || p.size % BLOCK === 0);
   const blocks = aligned ? parts.flatMap((p) => p.blocks) : null;
   const work = (async () => {
-    const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p.n), size: p.size })), blocks);
+    const version = await writeWhole(ctx, ctx.bucket, path, parts.map((p) => ({ open: () => partStream(vol.orgId, vol.id, id, p), size: p.size })), blocks);
+    await remember(ctx, path, version, { contentType: meta.contentType ?? null, headers: meta.headers ?? {}, checksum });
     await dropUpload(vol.orgId, vol.id, id).catch((e) => console.warn(`[volume-s3] upload ${id} written, its parts not deleted: ${logSafe(e?.message ?? e)}`));
-    return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}</CompleteMultipartUploadResult>`;
+    const ck = checksum ? `${el(XML_ALGO[checksum.algo], checksum.value)}${el('ChecksumType', 'COMPOSITE')}` : '';
+    return `<CompleteMultipartUploadResult xmlns="${NS}">${el('Location', `/${ctx.bucket}/${ctx.key}`)}${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('ETag', quoted(version))}${ck}</CompleteMultipartUploadResult>`;
   })();
   return slowXml(ctx, work);
 }
@@ -1215,15 +1959,197 @@ async function listParts(ctx: Ctx): Promise<Response> {
   let out = `<ListPartsResult xmlns="${NS}">${el('Bucket', ctx.bucket)}${el('Key', ctx.key)}${el('UploadId', id)}${el('PartNumberMarker', marker)}`;
   if (page.length) out += el('NextPartNumberMarker', page[page.length - 1]!.n);
   out += `${el('MaxParts', max)}${el('IsTruncated', truncated)}`;
-  for (const p of page) out += `<Part>${el('PartNumber', p.n)}${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}${el('Size', p.size)}</Part>`;
+  for (const p of page) out += `<Part>${el('PartNumber', p.n)}${el('LastModified', iso(p.at))}${el('ETag', quoted(p.etag))}${el('Size', p.size)}${partChecksumXml(p)}</Part>`;
   return xmlResponse(xmlDoc(`${out}</ListPartsResult>`));
 }
 
 async function listUploads(ctx: Ctx): Promise<Response> {
   const vol = await writableVolume(ctx);
   const prefix = ctx.q.get('prefix') ?? '';
-  const ups = (await openUploads(vol.orgId, vol.id)).filter((u) => u.meta && u.meta.key.startsWith(prefix));
+  const ups = (await openUploads(vol.orgId, vol.id)).filter((u) => u.meta && u.meta.key.startsWith(prefix) && (!ctx.grant || grantReaches(ctx.grant, u.meta.key)));
   let out = `<ListMultipartUploadsResult xmlns="${NS}">${el('Bucket', ctx.bucket)}<KeyMarker></KeyMarker><UploadIdMarker></UploadIdMarker>${el('MaxUploads', 1000)}${el('IsTruncated', false)}`;
   for (const u of ups) out += `<Upload>${el('Key', u.meta!.key)}${el('UploadId', u.id)}${el('Initiated', iso(u.meta!.created))}<StorageClass>STANDARD</StorageClass></Upload>`;
   return xmlResponse(xmlDoc(`${out}</ListMultipartUploadsResult>`));
+}
+
+// ── lifecycle and the record GC ─────────────────────────────────────────────
+//
+// A volume's lifecycle rules (vol/s3Config.ts) applied by the region leader.
+// Only S3 objects expire: a key S3 wrote (a volume_s3_objects row) whose file
+// is still the version S3 wrote, aged by when S3 wrote it, as S3 ages an
+// object by its creation. A file a mount or the files API wrote, or changed
+// since S3 wrote it, never expires, whatever its mtime (tar, cp -p and rsync
+// keep old ones; PATCH sets one). The deletion is the files API's own (as the
+// volume's org: audited and versioned as any other), and the org pays for it
+// as DeleteObjects does: every DELETE_KEYS_PER_TOKEN deletions draw one S3
+// write, waited for, so a sweep never runs past the org's S3 write budget. A
+// multipart upload older than AbortIncompleteMultipartUpload.Days is dropped
+// (every upload is dropped at 24 h regardless, vol/s3Multipart.ts).
+//
+// Bounded a run: LIFECYCLE_DELETES_PER_RUN in all, LIFECYCLE_DELETES_PER_VOLUME
+// a volume, LIFECYCLE_RUN_MAX_MS; volumes take turns, so one busy bucket never
+// keeps the rest from theirs, and a volume with more to expire goes on next run.
+//
+// The same loop runs the record GC (gcS3Objects): the rows of deleted volumes,
+// GC_FORGET_PER_RUN a run, and GC_VERIFY_PER_RUN rows of live volumes checked
+// against their file (gone, or another version: the row goes), walking the
+// table in key order a batch a run.
+
+export const LIFECYCLE_EVERY_MS = 10 * 60_000;
+export const LIFECYCLE_DELETES_PER_RUN = 5_000;
+export const LIFECYCLE_DELETES_PER_VOLUME = 1_000;
+/** A run stops starting new work after this; the next run goes on from there. */
+export const LIFECYCLE_RUN_MAX_MS = 5 * 60_000;
+let lifecycleRunMaxMs = LIFECYCLE_RUN_MAX_MS;
+export function __setLifecycleRunMaxMsForTests(ms: number): void { lifecycleRunMaxMs = ms; }
+export const GC_FORGET_PER_RUN = 20_000;
+export const GC_VERIFY_PER_RUN = 1_000;
+const LIFECYCLE_PAGE = 500;
+const DAY_MS = 86_400_000;
+/** The volume a run starts at: runs take turns. */
+let lifecycleStart = 0;
+/** Where the record GC's walk stopped: (volume, path), '' to start over. */
+let gcCursor = { volumeId: '', path: '' };
+
+export type LifecycleRun = { volumes: number; deleted: number; aborted: number; failed: number; kept: number; paced_ms: number };
+export type GcRun = { forgotten_deleted_volumes: number; verified: number; forgotten_stale: number };
+
+/** A system context for the volume `v` of its org, for the files API. */
+function systemCtx(dispatch: Dispatch, v: { id: string; orgId: string }, vol?: VolumeRecord): Ctx {
+  const auth = { orgId: v.orgId, apiKeyId: null, role: 'org' } as AuthCtx;
+  const fwd = new Headers({ 'user-agent': 'platinum-s3-lifecycle' });
+  // volumeRead: none, so the files API reads the volume itself (`v` may be only its id and org).
+  return { dispatch, auth, bucket: v.id, fwd, grant: null, volume: () => Promise.resolve(vol ?? (v as unknown as VolumeRecord)), volumeRead: () => null } as unknown as Ctx;
+}
+
+/** The file's version now, or null when there is no file there. */
+async function versionNow(ctx: Ctx, path: string): Promise<string | null> {
+  try {
+    const st = await statObject(ctx, path);
+    return st.type === 'file' ? st.version : null;
+  } catch (e) {
+    if (e instanceof S3Err && (e.code === 'NoSuchKey' || e.code === 'NoSuchBucket')) return null;
+    throw e;
+  }
+}
+
+/** One pass over every volume in this region with lifecycle rules. `now` is the clock the ages are read against. */
+export async function sweepS3Lifecycle(dispatch: Dispatch, now = Date.now()): Promise<LifecycleRun> {
+  const out: LifecycleRun = { volumes: 0, deleted: 0, aborted: 0, failed: 0, kept: 0, paced_ms: 0 };
+  const rows = await db.select({ id: volumes.id, orgId: volumes.orgId, name: volumes.name, s3Config: volumes.s3Config }).from(volumes)
+    .where(and(isNull(volumes.deletedAt), eq(volumes.driver, 'vold'), sql`${volumes.s3Config} -> 'lifecycle' IS NOT NULL`));
+  rows.sort((a, b) => (a.id < b.id ? -1 : 1));
+  const first = rows.length ? lifecycleStart++ % rows.length : 0;
+  const deadline = Date.now() + lifecycleRunMaxMs;
+  for (const v of [...rows.slice(first), ...rows.slice(0, first)]) {
+    if (out.deleted >= LIFECYCLE_DELETES_PER_RUN || Date.now() > deadline) break;
+    const rules = (v.s3Config as S3Config | null)?.lifecycle?.filter((r) => r.enabled) ?? [];
+    if (!rules.length) continue;
+    out.volumes++;
+    const ctx = systemCtx(dispatch, v);
+    const budget = { left: Math.min(LIFECYCLE_DELETES_PER_VOLUME, LIFECYCLE_DELETES_PER_RUN - out.deleted), drawn: 0 };
+    for (const [i, r] of rules.entries()) {
+      try {
+        if (r.expiration_days !== undefined) await expireRule(ctx, v.id, r.prefix, new Date(now - r.expiration_days * DAY_MS), out, budget, deadline);
+        if (r.abort_incomplete_multipart_upload_days !== undefined) {
+          const cutoff = now - r.abort_incomplete_multipart_upload_days * DAY_MS;
+          for (const u of await openUploads(v.orgId, v.id).catch(() => [])) {
+            if (u.meta && u.meta.key.startsWith(r.prefix) && u.meta.created < cutoff) {
+              await dropUpload(v.orgId, v.id, u.id).then(() => out.aborted++, () => out.failed++);
+            }
+          }
+        }
+      } catch (e) {
+        out.failed++;
+        console.warn(`[volume-s3] lifecycle of volume ${v.id} rule ${i}: ${logSafe((e as any)?.message ?? e)}`);
+      }
+    }
+  }
+  return out;
+}
+
+/** The org write a block of DELETE_KEYS_PER_TOKEN sweep deletions costs, waited for; false once the run's deadline would pass. */
+async function lifecycleWriteToken(ctx: Ctx, deadline: number, out: LifecycleRun): Promise<boolean> {
+  const t0 = Date.now();
+  try {
+    await deleteWriteToken(ctx, deadline);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    out.paced_ms += Date.now() - t0;
+  }
+}
+
+async function expireRule(ctx: Ctx, volumeId: string, prefix: string, cutoff: Date, out: LifecycleRun, budget: { left: number; drawn: number }, deadline: number): Promise<void> {
+  let after = '';
+  for (;;) {
+    const page = await objectsWrittenBefore(volumeId, `/${prefix}`, cutoff, after, LIFECYCLE_PAGE);
+    for (const row of page) {
+      if (budget.left <= 0 || Date.now() > deadline) return;
+      after = row.path;
+      // Still the file S3 wrote? Changed or gone outside S3: not an S3 object any more; the file stays.
+      const now = await versionNow(ctx, row.path);
+      if (now !== row.version) {
+        out.kept++;
+        await forgetIfVersion(volumeId, row.path, row.version).catch(() => {});
+        continue;
+      }
+      // Paced as DeleteObjects is: one org write per DELETE_KEYS_PER_TOKEN deletions.
+      if (budget.drawn % DELETE_KEYS_PER_TOKEN === 0 && !(await lifecycleWriteToken(ctx, deadline, out))) return;
+      budget.drawn++;
+      try {
+        const res = await api(ctx, 'DELETE', '/files', { path: row.path }, { headers: { 'x-pt-if-version': row.version } });
+        if (res.status === 412 || res.status === 409) { out.kept++; continue; }
+        if (!res.ok) throw await fromApi(res);
+        await forgetIfVersion(volumeId, row.path, row.version).catch(() => {});
+        out.deleted++;
+        budget.left--;
+      } catch {
+        out.failed++;
+      }
+    }
+    if (page.length < LIFECYCLE_PAGE) return;
+  }
+}
+
+/**
+ * One bounded pass of the record GC: rows of deleted volumes (up to
+ * GC_FORGET_PER_RUN), then GC_VERIFY_PER_RUN rows of live volumes checked
+ * against their file, from where the last pass stopped.
+ */
+export async function gcS3Objects(dispatch: Dispatch): Promise<GcRun> {
+  const out: GcRun = { forgotten_deleted_volumes: 0, verified: 0, forgotten_stale: 0 };
+  out.forgotten_deleted_volumes = await forgetDeletedVolumesObjects(GC_FORGET_PER_RUN);
+  const rows = await objectsAfter(gcCursor, GC_VERIFY_PER_RUN);
+  gcCursor = rows.length < GC_VERIFY_PER_RUN ? { volumeId: '', path: '' } : { volumeId: rows[rows.length - 1]!.volumeId, path: rows[rows.length - 1]!.path };
+  for (const r of rows) {
+    out.verified++;
+    try {
+      const now = await versionNow(systemCtx(dispatch, { id: r.volumeId, orgId: r.orgId }), r.path);
+      if (now !== r.version) { await forgetIfVersion(r.volumeId, r.path, r.version); out.forgotten_stale++; }
+    } catch {
+      // Unknown (the volume did not answer): kept; the next cycle asks again.
+    }
+  }
+  return out;
+}
+
+/** Run sweepS3Lifecycle, then gcS3Objects, every LIFECYCLE_EVERY_MS while this process is the region leader. */
+export function startVolumeS3LifecycleLoop(isLeader: () => boolean, dispatch: Dispatch, everyMs = LIFECYCLE_EVERY_MS): () => void {
+  let running = false;
+  const t = setInterval(() => {
+    if (running || !isLeader()) return;
+    running = true;
+    (async () => {
+      const r = await sweepS3Lifecycle(dispatch);
+      if (r.deleted || r.aborted || r.failed) console.log(`[volume-s3] lifecycle: ${r.deleted} expired, ${r.kept} kept (changed outside S3), ${r.aborted} uploads aborted, ${r.failed} failed, over ${r.volumes} volumes, ${r.paced_ms} ms waiting on the write budget`);
+      const g = await gcS3Objects(dispatch);
+      if (g.forgotten_deleted_volumes || g.forgotten_stale) console.log(`[volume-s3] record GC: ${g.forgotten_deleted_volumes} rows of deleted volumes, ${g.forgotten_stale} of ${g.verified} checked stale`);
+    })()
+      .catch((e) => console.warn(`[volume-s3] lifecycle run failed: ${logSafe((e as any)?.message ?? e)}`))
+      .finally(() => { running = false; });
+  }, everyMs);
+  t.unref?.();
+  return () => clearInterval(t);
 }

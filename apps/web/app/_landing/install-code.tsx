@@ -40,7 +40,8 @@ const tabs: { id: Tab; label: string }[] = [
   { id: 'py',  label: 'Python'     },
 ];
 
-export default function InstallCode({ html }: { html: Record<Tab, string> }) {
+/** `onTab` reports the shown tab, so a neighbour (the landing's live sandbox window) can follow it. */
+export default function InstallCode({ html, onTab }: { html: Record<Tab, string>; onTab?: (t: Tab) => void }) {
   const [active, setActive] = useState<Tab>('cli');
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -63,7 +64,7 @@ export default function InstallCode({ html }: { html: Record<Tab, string> }) {
             key={t.id}
             type="button"
             aria-pressed={active === t.id}
-            onClick={() => { setActive(t.id); setCopied(false); }}
+            onClick={() => { setActive(t.id); setCopied(false); onTab?.(t.id); }}
             className="pt-code-tab px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors inline-flex items-center gap-2"
             style={{
               color: active === t.id ? 'var(--pt-100)' : 'var(--pt-500)',

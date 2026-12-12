@@ -2,7 +2,8 @@
 
 One check walks what a user's agent does: create (retry-safe), speak CDP through the tokened
 URL, be refused without the token, time a heavy page's load and a screenshot from inside the
-guest, pause, fail to wake it without the token, resume, rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
+guest, pause (closing a CDP connection held open), fail to wake it without the token, resume (the
+URL from before the pause works again), rotate the URL, delete. Where browsers are switched off and the target gives no operator credential, it
 asserts the off contract instead: the routes answer 404 exactly like a route that does not exist.
 
 A second creates a browser, kills its Chromium inside it and waits for it to come back
@@ -13,9 +14,11 @@ credential, browsers_on() switches them on for these checks.
 """
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import ssl
 import struct
@@ -25,6 +28,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime
 
+import gutil as g
+from checks_deep_network import _expose
 from core import Fail, Skip, check, clock
 
 
@@ -204,7 +209,7 @@ def _lifecycle(ctx):
                             headers={"Idempotency-Key": key})
     answered = time.time()
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
+        raise Skip("the browser template is still being built on this target")
     if code != 201 or not isinstance(made, dict) or not str(made.get("id", "")).startswith("brw_"):
         raise Fail(f"create -> {code}: {str(made)[:200]}")
     created_ms = (clock() - t0) * 1000
@@ -215,6 +220,11 @@ def _lifecycle(ctx):
     try:
         if made.get("status") != "running" or not url.startswith(("wss://", "ws://")):
             raise Fail(f"create returned status={made.get('status')!r} cdp_url={url[:24]!r}")
+        # The create says how long it took (ready_at less created_at): never more than the call itself.
+        took = made.get("started_in_ms")
+        if not isinstance(took, int) or took < 0 or took > (answered - sent) * 1000 + 1000:
+            raise Fail(f"create's started_in_ms={took!r}, the call took {round((answered - sent) * 1000)} ms")
+        ctx.time("browser_started_in", took)
         _record_create_phases(ctx, sid, sent, answered)
         if created_ms > BROWSER_CREATE_MAX_MS:
             raise Fail(f"create took {created_ms:.0f} ms, over {BROWSER_CREATE_MAX_MS}")
@@ -241,8 +251,21 @@ def _lifecycle(ctx):
         ctx.metric("cdp_checked", edge)
         _page_speed(ctx, sid)
 
-        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
-        _want(code, b, "paused", "pause")
+        # A pause closes every open CDP connection at once (docs/browsers-manage.md, Pause and resume a browser). It
+        # used to leave the socket open, every command timing out, for 65-120 s. The URL stays valid.
+        held = _Cdp(url) if edge else None
+        try:
+            if held and held.call("Browser.getVersion") is None:
+                raise Fail("a CDP connection opened for the pause did not answer before it")
+            code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+            _want(code, b, "paused", "pause")
+            if held:
+                held.call("Browser.getVersion", timeout=10)
+                if not held.closed:
+                    raise Fail("a CDP connection open before the pause is still open after it")
+        finally:
+            if held:
+                held.close()
         if edge:
             with contextlib.suppress(Fail):
                 _refused(_without_token(url))
@@ -253,9 +276,12 @@ def _lifecycle(ctx):
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
         _want(code, b, "running", "resume")
         ctx.time("browser_resume", (clock() - t0) * 1000)
-        url = b.get("cdp_url") or ""
+        before_pause, url = url, b.get("cdp_url") or ""
         if not url:
             raise Fail("resume returned no cdp_url")
+        # The pause took nothing from the URL a client already held: it reaches the browser again.
+        if edge and "Chrome" not in _cdp_version(before_pause):
+            raise Fail("the CDP URL from before the pause does not reach the resumed browser")
 
         code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"rotate": True, "ttl_seconds": 300})
         fresh = isinstance(b, dict) and b.get("cdp_url") or ""
@@ -470,14 +496,15 @@ def _wait_template(ctx, deadline):
 
 
 @contextlib.contextmanager
-def browsers_on(ctx):
+def browsers_on(ctx, template=True):
     """Browsers switched on for the length of a check, and back to how they were after.
 
     Already on: nothing is changed. Off: the target's operator credential turns the flag on
     (which also starts the browser template build), the namespace is waited for, and the flag is
     put back in a finally. No credential: Skip. Either way it returns once a browser template is
-    ready. A template it caused to be built stays. The flag is global, so a check using this is
-    serial: an off-contract check must never run while it is on."""
+    ready (template=False: a check that starts no browser does not wait for one). A template it
+    caused to be built stays. The flag is global, so a check using this is serial: an
+    off-contract check must never run while it is on."""
     code, _, _ = ctx.req("GET", "/v1/browsers?limit=1", retry_503=False)
     restore = None
     key = None
@@ -496,7 +523,8 @@ def browsers_on(ctx):
                 if time.monotonic() > end:
                     raise Fail(f"{FLAG} is on but /v1/browsers still answers 404 after {FLAG_OPEN_S} s")
                 time.sleep(2)
-        _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
+        if template:
+            _wait_template(ctx, time.monotonic() + TEMPLATE_READY_S)
         yield
     finally:
         if restore is False:
@@ -505,14 +533,17 @@ def browsers_on(ctx):
 
 # Chromium's browser process (not a renderer or helper) and the CDP proxy on :3000, found by their
 # command lines (apps/api/src/browsers/image.ts). The brackets keep each pattern from matching the
-# exec's own shell. An empty command line is skipped: a zombie (an exited child its parent has not
-# reaped yet) keeps its comm but loses its cmdline, so a dead Chromium helper read as a second browser
-# process. Release gate e6d93b410 (2026-11-23 11:39): browsers.survive "want one Chromium browser
-# process in the guest, found ['330', '417']".
+# exec's own shell. The browser process is the chromium process with a command line, without
+# --type=, whose parent is not chromium. A zombie (an exited child its parent has not reaped yet)
+# keeps its comm but loses its cmdline, and a child Chromium has just forked carries the parent's
+# command line until it execs; neither is a second browser process. Release gate e6d93b410
+# (2026-11-23 11:39): browsers.survive "want one Chromium browser process in the guest, found
+# ['330', '417']".
 def _chromium_pid_cmd(proc="/proc"):
     return (f"for d in {proc}/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = chromium ] || continue; "
-            "c=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); [ -n \"$c\" ] || continue; "
-            f"printf '%s' \"$c\" | grep -q -- '--[t]ype=' || echo ${{d#{proc}/}}; done; true")
+            "case \"$(tr '\\0' ' ' <$d/cmdline 2>/dev/null)\" in ''|*--[t]ype=*) continue;; esac; "
+            "pp=$(awk '/^PPid:/{print $2}' $d/status 2>/dev/null); "
+            f"[ \"$(cat {proc}/$pp/comm 2>/dev/null)\" = chromium ] || echo ${{d#{proc}/}}; done; true")
 
 
 def _proxy_pid_cmd(proc="/proc"):
@@ -534,10 +565,8 @@ def browsers_survive(ctx):
 def _survive(ctx):
     bid, sid, _ = _create_watched(ctx)
     try:
-        before, _, _ = ctx.exec(sid, _CHROMIUM_PID)
-        if len(before.split()) != 1:
-            raise Fail(f"want one Chromium browser process in the guest, found {before.split()}")
-        ctx.exec(sid, f"kill -9 {before.split()[0]}")
+        before = _one_pid(ctx, sid, "chromium")
+        ctx.exec(sid, f"kill -9 {before}")
         t0 = clock()
         seen = set()
         while True:
@@ -545,7 +574,7 @@ def _survive(ctx):
             status = b.get("status") if isinstance(b, dict) else code
             seen.add(status)
             after, _, _ = ctx.exec(sid, _CHROMIUM_PID, check_rc=False)
-            if status == "running" and after.strip() and after.split() != before.split():
+            if status == "running" and len(after.split()) == 1 and after.split() != [before]:
                 break
             if clock() - t0 > 90:
                 raise Fail(f"the browser did not come back within 90 s after Chromium was killed (seen {sorted(map(str, seen))})")
@@ -566,6 +595,213 @@ def _survive(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+@check("browsers.resume_twice", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_resume_twice(ctx):
+    """A browser comes back from every pause, not only the first, with what it wrote kept.
+
+    A restored browser's pause keeps only its disk (the guest is torn down with / mounted), so each
+    resume is a cold boot of it. On Dev 2026-12-03 every one died on its SECOND resume, 15 of 15
+    (failed-start, "guest not ready post-resume (disk-only boot)"): the host wrote the boot env into
+    a disk whose journal still had to be replayed, and the kernel's replay at mount undid it. The
+    first cold boot's session writes nothing after boot, as an agent that only reads a page does: the
+    boot's own transaction is then still the journal's to replay, and any later write moves the
+    journal's start past it and hides the bug (the same sequence with one `echo > file` passed, 2 of 2).
+    So the disk write that proves a pause keeps data comes in the second session.
+
+    Only a disk-only pause leads to that cold boot. With flags.fork_stop_keeps_memory on (default
+    off), a browser's pause keeps its memory and the resume restores it (browsers.pause_keeps_tabs),
+    so a first or second pause that saved memory is a Skip: that run never booted the kept disk."""
+    with browsers_on(ctx), failure_metric(ctx):
+        bid, sid, _ = _create_running(ctx)
+        try:
+            for n in (1, 2, 3):
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                if code != 200 or (b or {}).get("status") != "paused":
+                    raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                if n <= 2:
+                    _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+                    if (row or {}).get("memory_saved") is True:
+                        raise Skip(f"pause {n} kept the browser's memory (flags.fork_stop_keeps_memory is on), so "
+                                   f"resume {n} restores it instead of cold-booting the kept disk: the journal replay "
+                                   "this check is for is not reached")
+                t0 = clock()
+                code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                if code != 200 or (b or {}).get("status") != "running":
+                    _, row, _ = ctx.req("GET", f"/v1/browsers/{bid}")
+                    raise Fail(f"resume {n} -> {code} {str((b or {}).get('code') or b)[:100]}; "
+                               f"the browser reads {(row or {}).get('status')} {str((row or {}).get('last_error') or '')[:120]}")
+                code, c, _ = ctx.req("POST", f"/v1/browsers/{bid}/cdp-url", {"ttl_seconds": 300})
+                url = isinstance(c, dict) and c.get("cdp_url") or ""
+                if code != 200 or not url:
+                    raise Fail(f"cdp-url after resume {n} -> {code}: {str(c)[:160]}")
+                if _resolves(url) and "Chrome" not in _cdp_version(url):
+                    raise Fail(f"CDP does not answer after resume {n}")
+                if n == 2:
+                    # Written on a cold-booted disk and NOT synced: the pause must keep it.
+                    ctx.exec(sid, "echo kept > /var/tmp/giga-resume-mark")  # a failed write fails here, as itself
+                if n == 3:
+                    kept, _, _ = ctx.exec(sid, "cat /var/tmp/giga-resume-mark 2>&1", check_rc=False)
+                    if "kept" not in kept:
+                        raise Fail(f"after resume 3 the disk lost what was written before pause 3: {kept[:120]!r}")
+            ctx.metric("resumes", 3)
+        except Fail:
+            _record_browser_log(ctx, sid)
+            raise
+        finally:
+            ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+
+
+# In the guest: open tabs once, stamp a JS global in each, then (with "check") report which of
+# those tabs still exist and still hold their stamp. Raw DevTools on :9222, which a browser
+# restored from the template image does not answer when its create does: the create hands it out
+# once the CDP proxy listens ("without waiting for Chromium"), and the proxy holds its own clients
+# until Chromium is up, but nothing holds a client of :9222 itself. The lane's first run opened
+# tabs before Chromium listened ("TypeError: fetch failed", 2026-12-04), so both modes first wait
+# for /json/version, up to TABS_DEVTOOLS_WAIT_S; a resume that cold-booted is waited for the same
+# way, and then reports the tabs it lost instead of a fetch error.
+TABS_DEVTOOLS_WAIT_S = 45
+_TABS_JS = r"""
+const [mode, want] = process.argv.slice(2);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const devtoolsUp = async () => {
+  const end = Date.now() + __WAIT_S__ * 1000;
+  for (;;) {
+    try { if ((await fetch('http://127.0.0.1:9222/json/version')).ok) return; } catch {}
+    if (Date.now() > end) throw new Error('Chromium DevTools (127.0.0.1:9222) did not answer within __WAIT_S__ s');
+    await sleep(250);
+  }
+};
+const list = async () => (await (await fetch('http://127.0.0.1:9222/json/list')).json()).filter((t) => t.type === 'page');
+const ev = (url, expression) => new Promise((res) => {
+  const ws = new WebSocket(url); const done = (v) => { try { ws.close(); } catch {} res(v); };
+  ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, returnByValue: true } }));
+  ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id === 1) done(d.result?.result?.value ?? null); };
+  ws.onerror = () => done(null); setTimeout(() => done(null), 8000);
+});
+(async () => {
+  await devtoolsUp();
+  if (mode === 'open') {
+    for (let i = 0; i < 3; i++) await fetch('http://127.0.0.1:9222/json/new?about:blank', { method: 'PUT' });
+    const tabs = await list();
+    for (const t of tabs) await ev(t.webSocketDebuggerUrl, `window.__giga = ${JSON.stringify(t.id)}; 1`);
+    console.log(JSON.stringify(tabs.map((t) => t.id).sort()));
+  } else {
+    const tabs = await list(); const kept = [];
+    for (const t of tabs) if ((await ev(t.webSocketDebuggerUrl, 'window.__giga || null')) === t.id) kept.push(t.id);
+    console.log(JSON.stringify(kept.sort()));
+  }
+  process.exit(0);
+})().catch((e) => { console.log(JSON.stringify({ error: String(e) })); process.exit(0); });
+""".replace("__WAIT_S__", str(TABS_DEVTOOLS_WAIT_S))
+# The guest exec's own budget: the DevTools wait plus the tab work.
+TABS_EXEC_MS = (TABS_DEVTOOLS_WAIT_S + 45) * 1000
+FORK_FLAG = "flags.fork_stop_keeps_memory"
+
+
+def _fork_keep_memory_of_host(ctx, key, sid):
+    """(host id, forkKeepMemoryV) of the host running sid, or None when the admin reads do not say.
+    An agent that honours keepForkMemory sends forkKeepMemoryV on every beat, and the control plane
+    drops it when an agent rolled back past it, so 0 (absent) is an agent that predates it."""
+    hdr = {"Authorization": f"Bearer {key}"}
+    code, b, _ = ctx.req("GET", f"/internal/admin/sandboxes.json?q={sid}&limit=5", headers=hdr)
+    rows = b.get("rows") if code == 200 and isinstance(b, dict) else None
+    hid = next((r.get("hostId") for r in rows or [] if isinstance(r, dict) and r.get("id") == sid), None)
+    if not hid:
+        return None
+    code, hosts, _ = ctx.req("GET", "/internal/admin/hosts.json", headers=hdr)
+    host = next((h for h in hosts if isinstance(h, dict) and h.get("id") == hid), None) \
+        if code == 200 and isinstance(hosts, list) else None
+    if host is None:
+        return None
+    v = (host.get("metadata") or {}).get("forkKeepMemoryV")
+    return hid, v if isinstance(v, int) else 0
+
+
+def _memory_not_saved(ctx, key, sid, n, saved):
+    """A pause that saved only the disk: Skip when the host's agent predates keepForkMemory (the
+    hosts roll apart from the control plane), Fail otherwise."""
+    why = f"pause {n} did not save memory (memory_saved={saved!r}): the host stopped the fork disk-only"
+    host = _fork_keep_memory_of_host(ctx, key, sid)
+    if host is None:
+        raise Fail(why + "; the host's agent version could not be read, so it may lack keepForkMemory "
+                   "(an agent older than this check ignores the hint)")
+    hid, v = host
+    if v < 1:
+        raise Skip(f"host {hid} runs an agent without keepForkMemory (no forkKeepMemoryV in its heartbeat): "
+                   "roll the hosts, then rerun")
+    raise Fail(why + f" on host {hid}, whose agent honours keepForkMemory (forkKeepMemoryV={v}): "
+               "the restore marker or the prefault confirmation was missing (host journal: 'warm-fork origin' / 'prefault')")
+
+
+@check("browsers.pause_keeps_tabs", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_pause_keeps_tabs(ctx):
+    """A paused browser comes back with Chromium and its open tabs alive (flags.fork_stop_keeps_memory).
+
+    A browser is a warm fork (restored from the template's memory image), and a fork's stop was
+    disk-only: every pause dropped Chromium and its tabs, and every resume was a ~4 s cold boot (Dev
+    2026-12-03). With the flag on, the host takes a memory image once the restore's prefault is
+    confirmed, and the resume restores it. The check turns the flag on for itself with the operator
+    credential and puts it back; it runs three pause/resume cycles (the second and third re-snapshot
+    a VM that was itself resumed from a memory image) and asserts the same tabs, each still holding
+    the JS value stamped in it before the first pause, and memory_saved on every stop. It puts the
+    flag back to False, its default, never to what it read: an overlapping run's True must not
+    outlive both. A pause that saved only the disk on a host whose agent predates keepForkMemory
+    (hosts.metadata.forkKeepMemoryV) is a Skip, not a Fail."""
+    key = _operator_key(ctx)
+    if not key:
+        raise Skip("needs the operator credential (meta.admin_key_file) to turn on " + FORK_FLAG)
+    with browsers_on(ctx), failure_metric(ctx):
+        code, b, _ = ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": True}, retry_503=False,
+                             headers={"Authorization": f"Bearer {key}"})
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"PUT {FORK_FLAG} -> {code}: {str(b)[:160]}")
+        old = b.get("old")  # what the flag was before this run (restored below)
+        try:
+            time.sleep(25)  # every control-plane instance reads config again within ~20 s
+            bid, sid, _ = _create_running(ctx)
+            try:
+                put = "echo " + base64.b64encode(_TABS_JS.encode()).decode() + " | base64 -d > /tmp/giga-tabs.js"
+                out, _, _ = ctx.exec(sid, f"{put} && node /tmp/giga-tabs.js open", timeout_ms=TABS_EXEC_MS)
+                tabs = json.loads(out.strip().splitlines()[-1])
+                if not isinstance(tabs, list) or len(tabs) < 3:
+                    raise Fail(f"opening tabs in the guest: {out[-200:]!r}")
+                for n in (1, 2, 3):
+                    t0 = clock()
+                    code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=180)
+                    ctx.time(f"browser_pause_{n}", (clock() - t0) * 1000)
+                    if code != 200 or (b or {}).get("status") != "paused":
+                        raise Fail(f"pause {n} -> {code}: {str(b)[:160]}")
+                    _, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+                    if (row or {}).get("memory_saved") is not True:
+                        _memory_not_saved(ctx, key, sid, n, (row or {}).get("memory_saved"))
+                    t0 = clock()
+                    code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=180)
+                    ctx.time(f"browser_resume_{n}", (clock() - t0) * 1000)
+                    if code != 200 or (b or {}).get("status") != "running":
+                        raise Fail(f"resume {n} -> {code}: {str((b or {}).get('code') or b)[:160]}")
+                    out, _, _ = ctx.exec(sid, "node /tmp/giga-tabs.js check", timeout_ms=TABS_EXEC_MS, check_rc=False)
+                    try:
+                        kept = json.loads(out.strip().splitlines()[-1])
+                    except (ValueError, IndexError):
+                        raise Fail(f"after resume {n} the tab check printed {out[-200:]!r}")
+                    if kept != tabs:
+                        raise Fail(f"after resume {n} the tabs that kept their page state are {kept}, wanted {tabs}")
+                ctx.metric("tabs_kept", len(tabs))
+            except Fail:
+                _record_browser_log(ctx, sid)
+                raise
+            finally:
+                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        finally:
+            # Put back only what this run changed: a flag that was already on (a deliberate rollout)
+            # stays on; one this run turned on goes back off. An overlapping run that read our True
+            # leaves it on until this run's restore, which turns it off.
+            if old is not True:
+                ctx.req("PUT", f"/internal/admin/config/{FORK_FLAG}", {"value": False}, retry_503=False,
+                        headers={"Authorization": f"Bearer {key}"})
 
 
 # A state in Playwright's storageState shape. Nothing here is fetched: loading and
@@ -677,7 +913,8 @@ _MEM_PROCS = (
     "for d in /proc/[0-9]*; do p=${d#/proc/}; c=$(cat $d/comm 2>/dev/null) || continue; "
     "a=$(cat $d/oom_score_adj 2>/dev/null); l=$(tr '\\0' ' ' <$d/cmdline 2>/dev/null); "
     "case \"$c\" in chromium|chrome) case \"$l\" in *--type=renderer*) echo \"renderer $p $a\";; "
-    "*--type=*|'') ;; *) echo \"browser $p $a\";; esac;; esac; "
+    "*--type=*|'') ;; *) pp=$(awk '/^PPid:/{print $2}' $d/status 2>/dev/null); "
+    "[ \"$(cat /proc/$pp/comm 2>/dev/null)\" = chromium ] || echo \"browser $p $a\";; esac;; esac; "
     "case \"$l\" in node\\ *cdp-proxy.js*) echo \"server $p $a\";; esac; done; true")
 # The guard's lines since the start, the kernel's OOM kills, the memory pressure.
 _MEM_LOOK = ("tail -n +$(( {n} + 1 )) /run/pt/events 2>/dev/null; echo ---; "
@@ -949,12 +1186,14 @@ def _memory_pressure(ctx):
         ctx.metric("killed_by", "guard" if any(v == "stopped" for v, _, _ in acts) else "kernel")
         ctx.metric("memory_full_avg10", psi)
         ctx.metric("kills", len(_mem_kills(acts, kills, kernel_before)))
+        ctx.metric("guard_acts", [f"{v} {c} {p}" for v, c, p in acts][-5:])
         verdict = _mem_verdict(before, after, renderers, acts, kills, log, kernel_before=kernel_before)
         if verdict:
             raise Fail(verdict)
         code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}")
         if code != 200 or not isinstance(b, dict) or b.get("status") != "running":
-            raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running")
+            raise Fail(f"after the tab died the browser reads {code} {str(b)[:160]}, want running "
+                       f"(memory full avg10 {psi} at the last look; guard: {acts[-3:]})")
     except Fail:
         _record_browser_log(ctx, sid)
         raise
@@ -1019,19 +1258,98 @@ def _create_watched(ctx):
     raise Fail(f"the browser runs the previous image, on the newest template too (browser templates: {_template_states(ctx)})")
 
 
-def _create_running(ctx):
-    """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url)."""
+def _create_running(ctx, extra=None):
+    """A new browser, its sandbox adopted at once (so it is deleted whatever happens): (id, sandbox id, cdp url).
+    `extra` adds create options."""
     ctx.reserve()
-    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}"},
+    code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-{os.urandom(4).hex()}", **(extra or {})},
                             timeout=240, retry_503=False)
     if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable":
-        raise Skip("the browser template is not built on this target")
+        raise Skip("the browser template is still being built on this target")
     sid = made.get("sandbox_id") if isinstance(made, dict) else None
     if sid:
         ctx.adopt(sid)
     if code != 201 or not isinstance(made, dict) or made.get("status") != "running" or not sid:
         raise Fail(f"create -> {code}: {str(made.get('code') if isinstance(made, dict) else made)[:120]}")
     return made["id"], sid, made.get("cdp_url") or ""
+
+
+def _template_shape(ctx, template):
+    """The target's shape, raised to the template's own minimum where the catalogue lists one: its defaults (a
+    create below them is 400; pt-celld, Dev's net template, is 2 vCPU and 4 GiB)."""
+    cpu, ram, disk = ctx.t.shape
+    code, b, _ = ctx.req("GET", "/v1/templates", timeout=30)
+    rows = (b if isinstance(b, list) else (b or {}).get("templates") or []) if code == 200 else []
+    t = next((r for r in rows if isinstance(r, dict) and r.get("name") == template), {})
+    return max(cpu, t.get("defaultCpu") or 0), max(ram, t.get("defaultRamMb") or 0), max(disk, t.get("defaultDiskGb") or 0)
+
+
+def _public_site(ctx, sid, port, server, args=(), wait_s=30):
+    """(origin, helper): the https origin (no trailing slash) of a site the check serves on `port` from a
+    helper sandbox of its own, and that helper's id. The browser in sandbox `sid` reaches it the way any site
+    on the web is reached: the helper's public preview URL, through the edge. The site never runs in the
+    browser's own guest: the sandbox API refuses every key's expose of a browser's sandbox (403
+    browser_sandbox_expose_refused, #4268), and a restricted browser's Chromium may not open a connection to
+    its guest's own loopback or addresses (restrictedNetScript in apps/api/src/browsers/image.ts), so a
+    check's site is never a name mapped to 127.0.0.1 either.
+
+    `server` is a python3 script, run as `python3 site.py <port> <args...>`, that listens on every interface.
+    The helper is made the way browsers.proxy makes its upstream's (ctx.create on meta.net_template, at that
+    template's minimum shape): tagged metadata.giga_run, so the sweep finds it, and deleted by the runner
+    whatever happens; the caller deletes it sooner, in its own finally. Returns once a request from the
+    browser's guest through that URL gets the site's 200."""
+    template = ctx.t.meta.get("net_template") or ctx.t.template
+    helper, _ = ctx.create(template=template, shape=_template_shape(ctx, template))
+    src = base64.b64encode(server.encode()).decode()
+    argv = " ".join(shlex.quote(str(a)) for a in (port, *args))
+    listening = (f"python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1); "
+                 f"sys.exit(s.connect_ex((\"127.0.0.1\",{port})))'")
+    # setsid: the server outlives the exec session that starts it. Then wait until it listens, so the
+    # expose below never fronts a port with nothing behind it.
+    out, _, _ = ctx.exec(helper, f"echo {src} | base64 -d > /tmp/giga-site.py"
+                                 f" && (setsid python3 /tmp/giga-site.py {argv} </dev/null >/tmp/giga-site.out 2>&1 &)"
+                                 f" && {g.sh_wait_port(port)}; {listening} && echo up || (echo down; tail -c 400 /tmp/giga-site.out)",
+                         timeout_ms=30000, check_rc=False)
+    if "up" not in str(out).split():
+        raise Fail(f"the helper's site is not listening on {port}: {str(out)[:300]}")
+    url = _expose(ctx, helper, port, public=True)["url"].split("?", 1)[0].rstrip("/")
+    out, _, _ = ctx.exec(sid, f"end=$(($(date +%s) + {wait_s})); while :; do"
+                              f" c=$(curl -s -o /dev/null -m 5 -w '%{{http_code}}' '{url}/');"
+                              " [ \"$c\" = 200 ] || [ $(date +%s) -ge $end ] && break; sleep 0.5; done; echo \"$c\"",
+                         timeout_ms=(wait_s + 15) * 1000, check_rc=False)
+    if out.split()[-1:] != ["200"]:
+        guest = out.strip()[-80:]
+        # A target whose network gives a guest no route back to its own public address (no hairpin: the PR
+        # lane and the preprod gate's load lane, 2026-12-06) says so (core.Target.preview_route): there a
+        # browser cannot reach a preview on the target. Anywhere else it is a failure. The runner's own GET
+        # of the same URL goes in either message: what the preview answered from outside.
+        _, runner = _runner_gets_200(f"{url}/")
+        if not ctx.t.preview_route():
+            raise Skip(f"{ctx.t.name} declares no route from a guest to its own public preview ({url}: guest {guest!r}, runner {runner})")
+        raise Fail(f"the helper's site on {port}, asked from the browser's guest, did not answer 200 through its public preview "
+                   f"{url} in {wait_s} s: {guest!r}; the runner's GET: {runner}")
+    return url, helper
+
+
+def _runner_gets_200(url, timeout=5, wait_s=20):
+    """(ok, detail): whether the giga runner's own GET of url answers 200 within wait_s (tried again
+    every second), and what the last try got: a status, or the error. A User-Agent, since the edge
+    refuses Python's default."""
+    end = time.monotonic() + wait_s
+    while True:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "giga-eval/1"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                detail = f"HTTP {r.status}"
+                if r.status == 200:
+                    return True, detail
+        except urllib.error.HTTPError as e:
+            detail = f"HTTP {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            detail = f"{type(e).__name__}: {str(getattr(e, 'reason', e))[:120]}"
+        if time.monotonic() >= end:
+            return False, detail
+        time.sleep(1)
 
 
 def _one_pid(ctx, sid, which, wait_s=30):
@@ -1228,3 +1546,279 @@ def _large_screenshot(ctx):
         code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     if code != 200:
         raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# ── files: a page's downloads, and files put in for a page to upload ─────────
+
+FILES_PORT = 18126
+FILES_BYTES = 300_000
+UPLOAD_DIR = "/var/lib/pt-browser-files/uploads"
+
+# The form page's read(): the chosen file's name, size and bytes (base64), for the check to hash. Not
+# crypto.subtle: a page that is not a secure context (a site over plain http) has no crypto.subtle
+# (a digest there threw, the promise never settled, and Runtime.evaluate's awaitPromise never answered).
+# Whatever goes wrong answers {"error": ...}: a pending promise would only read as a timeout.
+_FILES_FORM_READ = (
+    'window.read = () => new Promise((res) => { const f = document.getElementById("f").files[0]; if (!f) return res(null);'
+    ' f.arrayBuffer().then((b) => { const u = new Uint8Array(b); let s = "";'
+    ' for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000));'
+    ' res(JSON.stringify({ name: f.name, size: f.size, base64: btoa(s) })); })'
+    '.catch((e) => res(JSON.stringify({ error: String(e) }))); });'
+)
+_FILES_FORM_PAGE = f"<input type=file id=f><script>{_FILES_FORM_READ}</script>"
+
+# Runs in the site's helper sandbox (_public_site), detached: `python3 site.py <port> <seed> <name>`, a site
+# with a download (deterministic bytes from a seed, as _files_bytes makes them) and a form with a file input
+# whose page reads the chosen file (_FILES_FORM_READ).
+_FILES_SERVER = r"""
+import http.server, sys
+port, seed, name = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+body = bytes((i * 31 + seed) & 255 for i in range(%d))
+form = %s.encode()
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def do_GET(self):
+        if self.path == '/file':
+            return self.answer(body, 'application/octet-stream', 'attachment; filename="' + name + '"')
+        if self.path == '/again':
+            return self.answer(b'again', 'text/plain', 'attachment; filename="again.crdownload"')
+        if self.path == '/form':
+            return self.answer(form, 'text/html')
+        self.answer(b'<a id=d href=/file>get</a><a id=a href=/again>again</a>', 'text/html')
+
+    def answer(self, data, ctype, disposition=None):
+        self.send_response(200)
+        self.send_header('content-type', ctype)
+        if disposition:
+            self.send_header('content-disposition', disposition)
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+http.server.ThreadingHTTPServer(('0.0.0.0', port), H).serve_forever()
+""" % (FILES_BYTES, repr(_FILES_FORM_PAGE))
+
+
+def _files_page_read(value):
+    """What the form page's read() answered (a Runtime.evaluate value), as {name, size, sha256}; or
+    the page's own answer (None, {"error": ...}) when it read no file."""
+    seen = json.loads(value or "null")
+    if not isinstance(seen, dict) or not isinstance(seen.get("base64"), str):
+        return seen
+    return {"name": seen.get("name"), "size": seen.get("size"), "sha256": hashlib.sha256(base64.b64decode(seen["base64"])).hexdigest()}
+
+
+def _files_bytes(seed):
+    return bytes((i * 31 + seed) & 255 for i in range(FILES_BYTES))
+
+
+def _files_restricted(ctx):
+    """A restricted browser, its sandbox adopted at once. A 503 while the current template builds
+    is waited out (restricted CDP needs the current image)."""
+    end = time.monotonic() + TEMPLATE_READY_S
+    while True:
+        try:
+            return _create_running(ctx, {"cdp_access": "restricted"})
+        except Skip:
+            if time.monotonic() > end:
+                raise
+            time.sleep(15)
+
+
+@check("browsers.files", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_files(ctx):
+    """A browser's files, as an agent with only a restricted CDP URL and its owner with the API see them:
+    a page's download (the agent sets nothing up) is listed with its sha256 and read back byte for byte,
+    and is still there after a pause and a resume; a file the owner uploads is set on a page's file
+    input over that CDP URL and the page reads the same bytes, while any other path in a file input
+    is refused; a client that set a download behavior and left sends no later download outside the
+    API's folder; names that try to leave the directory are refused; both files can be deleted."""
+    with browsers_on(ctx), failure_metric(ctx):
+        _files(ctx)
+
+
+def _files(ctx):
+    bid, sid, cdp_url = _files_restricted(ctx)
+    c = helper = None
+    try:
+        tag, seed = os.urandom(4).hex(), int.from_bytes(os.urandom(1), "big")
+        name, want = f"giga-{tag} report.bin", _files_bytes(seed)
+        # The site runs in a helper sandbox and is reached on its public preview URL: a browser's own
+        # sandbox has no expose, and a restricted browser's Chromium cannot reach its guest's own loopback.
+        site, helper = _public_site(ctx, sid, FILES_PORT, _FILES_SERVER, (seed, name))
+
+        # The agent: a page on the site, a click on its download link. It sets no download behavior.
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        if not s:
+            raise Fail("no page session through the restricted CDP URL")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
+        time.sleep(1.5)
+        t0 = clock()
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('d').click()"}, session=s)
+        listed = None
+        while clock() - t0 < 30:
+            code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+            if code != 200 or not isinstance(l, dict):
+                raise Fail(f"GET downloads -> {code}: {str(l)[:200]}")
+            listed = next((f for f in l.get("downloads", []) if f.get("name") == name), None)
+            if listed:
+                break
+            time.sleep(0.5)
+        if not listed:
+            raise Fail(f"the page's download was not listed within 30 s: {[f.get('name') for f in l.get('downloads', [])]}")
+        ctx.time("download_listed_after_click", (clock() - t0) * 1000)
+        sha = hashlib.sha256(want).hexdigest()
+        if (listed.get("size"), listed.get("sha256"), listed.get("mime")) != (FILES_BYTES, sha, "application/octet-stream"):
+            raise Fail(f"the listing says {listed}, want size {FILES_BYTES}, sha256 {sha[:12]}…, application/octet-stream")
+        path = f"/v1/browsers/{bid}/downloads/{urllib.parse.quote(name, safe='')}"
+        code, got, ms = ctx.req("GET", path, raw=True, timeout=120)
+        ctx.time("download_read", ms)
+        if code != 200 or got != want:
+            raise Fail(f"GET {path} -> {code}, {len(got) if isinstance(got, bytes) else got!r} bytes, not the {FILES_BYTES} the site sent")
+
+        # The owner puts a file in; the agent sets it on the page's file input; the page reads it.
+        up_bytes = (f"giga {tag} upload\n" * 4000).encode()
+        code, up, ms = ctx.req("POST", f"/v1/browsers/{bid}/uploads?name=giga-{tag}.txt", data=up_bytes,
+                               headers={"Content-Type": "application/octet-stream"}, timeout=120)
+        ctx.time("upload", ms)
+        if code != 201 or not isinstance(up, dict) or up.get("path") != f"{UPLOAD_DIR}/giga-{tag}.txt" \
+                or up.get("sha256") != hashlib.sha256(up_bytes).hexdigest():
+            raise Fail(f"POST uploads -> {code}: {str(up)[:200]}")
+        c.call("Page.navigate", {"url": f"{site}/form"}, session=s)
+        time.sleep(1.5)
+        root = ((c.call("DOM.getDocument", {"depth": 0}, session=s) or {}).get("root") or {}).get("nodeId")
+        node = (c.call("DOM.querySelector", {"nodeId": root, "selector": "#f"}, session=s) or {}).get("nodeId")
+        if not node:
+            raise Fail("no file input on the form page")
+        tried = {p: c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [p]}, session=s, error=True)
+                 for p in ("/var/lib/platinum-browser/profile/Default/Cookies", f"/var/lib/platinum-browser/downloads/{name}",
+                           f"{UPLOAD_DIR}/../../platinum-browser/profile/Default/Cookies")}
+        let_in = [p for p, a in tried.items() if not (isinstance(a, dict) and 'cdp_access "restricted"' in str((a.get("error") or {}).get("message", "")))]
+        ctx.metric("file_input_other_paths_refused", f"{len(tried) - len(let_in)}/{len(tried)}")
+        if let_in:
+            raise Fail(f"a restricted client set a file input to {let_in}")
+        set_up = c.call("DOM.setFileInputFiles", {"nodeId": node, "files": [up["path"]]}, session=s, error=True)
+        if set_up != {}:
+            raise Fail(f"DOM.setFileInputFiles with the uploaded file's path -> {set_up}")
+        read = c.call("Runtime.evaluate", {"expression": "window.read()", "awaitPromise": True, "returnByValue": True}, session=s) or {}
+        seen = _files_page_read((read.get("result") or {}).get("value"))
+        if seen != {"name": f"giga-{tag}.txt", "size": len(up_bytes), "sha256": hashlib.sha256(up_bytes).hexdigest()}:
+            raise Fail(f"the page read {str(seen)[:200]} from its file input")
+        ctx.metric("page_read_upload", True)
+        c.close()
+        c = None
+
+        # A client that sets a download behavior and leaves (Playwright's connectOverCDP does): Chromium puts
+        # the default context back to its own behavior, and a later download must still be the API's, under a
+        # name it lists (the site asks for one ending in .crdownload), with nothing in Chromium's own folder.
+        other = _Cdp(cdp_url)
+        other.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": "/tmp/giga-pw", "eventsEnabled": True})
+        other.close()
+        time.sleep(3)
+        c = _Cdp(cdp_url)
+        target = c.call("Target.createTarget", {"url": "about:blank"}) or {}
+        s = (c.call("Target.attachToTarget", {"targetId": target.get("targetId"), "flatten": True}) or {}).get("sessionId")
+        c.call("Runtime.enable", session=s)
+        c.call("Page.navigate", {"url": f"{site}/"}, session=s)
+        time.sleep(1.5)
+        c.call("Runtime.evaluate", {"expression": "document.getElementById('a').click()"}, session=s)
+        t0, names = clock(), []
+        while clock() - t0 < 30 and "again.download" not in names:
+            time.sleep(0.5)
+            names = [f.get("name") for f in (ctx.req("GET", f"/v1/browsers/{bid}/downloads")[1] or {}).get("downloads", [])]
+        if "again.download" not in names:
+            raise Fail(f"after a client set a download behavior and left, a page's download was not listed as again.download: {names}")
+        out, _, _ = ctx.exec(sid, "ls -A /var/lib/platinum-browser/Downloads 2>/dev/null | wc -l", check_rc=False)
+        if out.strip() not in ("", "0"):
+            raise Fail(f"{out.strip()} file(s) in Chromium's own download folder, which the API neither lists nor deletes")
+        ctx.metric("kept_after_client_reset", True)
+        c.close()
+        c = None
+        ctx.req("DELETE", f"/v1/browsers/{bid}/downloads/again.download")
+
+        # Names that try to leave the directory.
+        bad = {f"/v1/browsers/{bid}/downloads/..%2F..%2Fetc%2Fpasswd": "GET", f"/v1/browsers/{bid}/downloads/.bashrc": "GET",
+               f"/v1/browsers/{bid}/uploads?name=..%2Fprofile%2Fx": "POST"}
+        answers = {p: ctx.req(m, p, data=b"x" if m == "POST" else None, headers={"Content-Type": "application/octet-stream"})[0] for p, m in bad.items()}
+        if any(v != 400 for v in answers.values()):
+            raise Fail(f"a name that leaves the directory was not refused with 400: {answers}")
+
+        # A pause keeps them: refused while paused, there again after the resume.
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/pause", {}, timeout=120)
+        _want(code, b, "paused", "pause")
+        code, b, _ = ctx.req("GET", f"/v1/browsers/{bid}/downloads")
+        if code != 409 or (b or {}).get("code") != "browser_not_running":
+            raise Fail(f"GET downloads of a paused browser -> {code}: {str(b)[:160]}")
+        code, b, _ = ctx.req("POST", f"/v1/browsers/{bid}/resume", {}, timeout=240)
+        _want(code, b, "running", "resume")
+        code, got, _ = ctx.req("GET", path, raw=True, timeout=120)
+        if code != 200 or got != want:
+            raise Fail(f"after a pause and a resume GET {path} -> {code}, not the same bytes")
+        code, l, _ = ctx.req("GET", f"/v1/browsers/{bid}/uploads")
+        if code != 200 or f"giga-{tag}.txt" not in [f.get("name") for f in (l or {}).get("uploads", [])]:
+            raise Fail(f"after a pause and a resume the upload is not listed: {code} {str(l)[:160]}")
+        ctx.metric("kept_through_pause", True)
+
+        for p in (path, f"/v1/browsers/{bid}/uploads/giga-{tag}.txt"):
+            code, b, _ = ctx.req("DELETE", p)
+            if code != 200 or (b or {}).get("deleted") is not True:
+                raise Fail(f"DELETE {p} -> {code}: {str(b)[:160]}")
+        code, got, _ = ctx.req("GET", path, raw=True)
+        if code != 404:
+            raise Fail(f"a deleted download still reads ({code})")
+    except Fail:
+        _record_browser_log(ctx, sid)
+        raise
+    finally:
+        if c:
+            c.close()
+        code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+        if helper:
+            ctx.delete(helper)
+    if code != 200:
+        raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+# An id no browser has: the routes below answer for it without a browser host.
+FILES_NOBODY = "brw_01KX0000000000000000000000"
+
+
+@check("browsers.files_contract", "browsers", kind="correctness", cost="light", serial=True)
+def browsers_files_contract(ctx):
+    """The files routes' request contract, without making a browser (browsers.files makes one): a name that
+    leaves the directory, is hidden or is a partial download is refused with 400 bad_name on every route
+    before the browser is looked up, an upload with no name with 400 bad_request, and an unknown browser's
+    downloads and uploads answer the route's own 404, not the router's "no such route"."""
+    nobody = f"/v1/browsers/{FILES_NOBODY}"
+    octets = {"Content-Type": "application/octet-stream"}
+    want = {
+        "download name leaving the directory": ("GET", f"{nobody}/downloads/..%2F..%2Fetc%2Fpasswd", None, 400, "bad_name"),
+        "hidden download name": ("GET", f"{nobody}/downloads/.bashrc", None, 400, "bad_name"),
+        "delete a partial download": ("DELETE", f"{nobody}/downloads/report.crdownload", None, 400, "bad_name"),
+        "delete a hidden upload": ("DELETE", f"{nobody}/uploads/.env", None, 400, "bad_name"),
+        "upload name leaving the directory": ("POST", f"{nobody}/uploads?name=..%2Fprofile%2Fx", b"x", 400, "bad_name"),
+        "upload with no name": ("POST", f"{nobody}/uploads", b"x", 400, "bad_request"),
+        "downloads of an unknown browser": ("GET", f"{nobody}/downloads", None, 404, "not_found"),
+        "uploads of an unknown browser": ("GET", f"{nobody}/uploads", None, 404, "not_found"),
+        "upload into an unknown browser": ("POST", f"{nobody}/uploads?name=giga.txt", b"x", 404, "not_found"),
+    }
+    # It starts no browser, so it does not wait for a browser template.
+    with browsers_on(ctx, template=False), failure_metric(ctx):
+        got = {}
+        for name, (method, path, data, status, code) in want.items():
+            st, b, _ = ctx.req(method, path, data=data, headers=octets if data is not None else None, retry_503=False)
+            got[name] = st
+            b = b if isinstance(b, dict) else {}
+            if st != status or b.get("code") != code or b.get("error") == "no such route":
+                raise Fail(f"{name}: {method} {path} -> {st}: {str(b)[:160]} (want {status} {code}, the route's own answer)")
+        ctx.metric("contract", got)

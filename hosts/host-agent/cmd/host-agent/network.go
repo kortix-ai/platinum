@@ -149,6 +149,10 @@ func allocIP() (int, string, string, error) {
 			if len(stopClaims[n]) > 0 {
 				continue
 			}
+			// Nor one a snapshot template's forks wake up holding (template_ip_claims.go).
+			if templateIPClaims[n] {
+				continue
+			}
 			if pass == 0 && cpClaimed[n>>3]&(1<<(n&7)) != 0 {
 				continue
 			}
@@ -274,6 +278,10 @@ func setupTAP(tapName, mac, ip string) error {
 	if err := createTapLink(tapName); err != nil {
 		return err
 	}
+	if err := fairShareAttachTap(tapName, mac); err != nil {
+		teardownTAP(tapName)
+		return err
+	}
 	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
 	if err := joinTapBridge(tapName); err != nil {
 		teardownTAP(tapName)
@@ -312,6 +320,7 @@ func joinTapBridge(tapName string) error {
 // tapNet is prepareTapNetwork's steps, swapped in tests to prove the ordering.
 var tapNet = struct {
 	createLink      func(tap string) error
+	shape           func(tap, mac string) error
 	joinBridge      func(tap string) error
 	releaseBindings func(tap string)
 	stageBindings   func(tap string, b l2iso.Binding)
@@ -320,6 +329,7 @@ var tapNet = struct {
 	teardown        func(tap string)
 }{
 	createLink:      createTapLink,
+	shape:           fairShareAttachTap,
 	joinBridge:      joinTapBridge,
 	releaseBindings: releaseTapBindings,
 	stageBindings:   func(tap string, b l2iso.Binding) { stageTapBindings(tap, b) },
@@ -349,13 +359,23 @@ var tapNet = struct {
 // link. On any error everything is torn down, after every step has finished.
 // policyErr is the egress policy's error, linkErr the link's or the bridge's.
 func prepareTapNetwork(sandboxID, tap, mac, ip string, egress *egresspolicy.Wire, clearZombies bool) (linkErr, policyErr error) {
+	// A new run of the guest starts its blocked log over (egressblocked.go).
+	forgetBlocked(sandboxID)
 	if clearZombies {
 		// The link first, then the meter's final read of it, as teardownTAP does.
 		delLinkIfPresent(tap)
 		meterReleaseTap(tap)
 	}
 	linkDone := make(chan error, 1)
-	go func() { linkDone <- tapNet.createLink(tap) }()
+	go func() {
+		err := tapNet.createLink(tap)
+		if err == nil {
+			// Fair sharing (vm_fairshare.go), a no-op while off: the TAP is
+			// shaped before it joins the bridge and before its VM starts.
+			err = tapNet.shape(tap, mac)
+		}
+		linkDone <- err
+	}()
 	policyDone := make(chan error, 1)
 	go func() {
 		if clearZombies {
@@ -424,6 +444,11 @@ func setupTAPDetached(tapName, mac string) error {
 	); err != nil {
 		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
 	}
+	if err := fairShareAttachTap(tapName, mac); err != nil {
+		delLinkIfPresent(tapName)
+		fairShareDetachTap(tapName)
+		return err
+	}
 	return nil
 }
 
@@ -449,6 +474,8 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 
 func teardownTAP(tapName string) {
 	delLinkIfPresent(tapName)
+	// Its fair-share classes (vm_fairshare.go); its TAP filter went with it.
+	fairShareDetachTap(tapName)
 	// Final egress read for this lifecycle, AFTER the link is gone so the guest
 	// can send nothing more into it. Spooled, then the counter is deleted.
 	meterReleaseTap(tapName)

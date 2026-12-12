@@ -9,7 +9,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
-  api, exec, listTmux, loadLayout, saveLayout, killTmux,
+  api, exec, listTmux, loadLayout, saveLayout, killTmux, getTerm,
   type Sandbox, type Tab, type TabDesc,
 } from '@/components/tabs/lib';
 import { TerminalTab } from '@/components/tabs/terminal-tab';
@@ -414,7 +414,7 @@ export default function TabsPage() {
   // ── keyboard shortcuts ─────────────────────────────────────────────────────────
   // Alt-based + capture phase so they fire even while the terminal owns focus (xterm
   // only sees a key we don't claim). Alt avoids the browser's reserved Cmd/Ctrl combos.
-  // Alt+T new · Alt+W close · Alt+[ / Alt+] prev/next · Alt+1..9 jump. e.code so an
+  // Alt+T new · Alt+W close · Alt+K clear · Alt+[ / Alt+] prev/next · Alt+1..9 jump. e.code so an
   // Option-produced glyph (macOS) doesn't matter.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -426,6 +426,7 @@ export default function TabsPage() {
       switch (e.code) {
         case 'KeyT': addTab(); break;
         case 'KeyW': if (activeKey) requestClose(activeKey); break;
+        case 'KeyK': { const t = tabs[idx]; if (t?.kind === 'terminal') getTerm(t.session)?.clear(); else hit = false; break; }
         case 'BracketLeft': if (tabs.length) go(tabs[(idx - 1 + tabs.length) % tabs.length]); break;
         case 'BracketRight': if (tabs.length) go(tabs[(idx + 1) % tabs.length]); break;
         default:

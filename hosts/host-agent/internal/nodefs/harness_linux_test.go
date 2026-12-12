@@ -151,6 +151,9 @@ func (l *link) dial(ctx context.Context) (net.Conn, error) {
 	l.srv, l.cli, l.dialed = sfd, cfd, true
 	l.dials.Add(1) // after the fds: a kill that saw this dial cuts this connection
 	l.mu.Unlock()
+	if dialWrap != nil {
+		cli = dialWrap(cli)
+	}
 	go func() {
 		s, err := l.hub.ServeConn(context.Background(), srv, l.peer)
 		if err == nil {
@@ -285,6 +288,7 @@ func pair(t testing.TB, opts Options) (root string, a, b *guest) {
 func TestGuestRelayCopyIsCurrent(t *testing.T) {
 	for _, c := range []struct{ ours, theirs string }{
 		{"internal/nodefsrelay/relay_linux.go", "../../../invm-agent/internal/nodefsrelay/relay_linux.go"},
+		{"internal/nodefsrelay/lease_linux.go", "../../../invm-agent/internal/nodefsrelay/lease_linux.go"},
 		{"nodefswire/wire.go", "../../../invm-agent/internal/nodefswire/wire.go"},
 	} {
 		ours, err := os.ReadFile(c.ours)

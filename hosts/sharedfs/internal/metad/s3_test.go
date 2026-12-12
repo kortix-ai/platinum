@@ -278,3 +278,74 @@ func TestS3StalledPutIsRetried(t *testing.T) {
 		t.Fatalf("GET past a held request: %v in %v", err, time.Since(t0))
 	}
 }
+
+// An fsync of one chunk (-durability s3) waits for its upload batch, and
+// that batch must not sit out a fill window when no other PUT is on its way:
+// lone PUTs never wait for the fill timer. PUTs that arrive together still
+// share packs.
+func TestS3AckBatchFill(t *testing.T) {
+	_, url := newFakeS3(t)
+	cs, quit := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(quit)
+	for i := 0; i < 20; i++ {
+		b := randChunk(64 << 10)
+		if err := cs.putReplicated(shaHex(b), b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cs.fillWaits.Load(); n != 0 {
+		t.Fatalf("lone durable PUTs waited for the fill timer %d times", n)
+	}
+	if n := cs.arriving.Load(); n != 0 {
+		t.Fatalf("arriving = %d after every PUT returned", n)
+	}
+	packs := cs.packPuts.Load()
+	const burst = 32
+	errs := make(chan error, burst)
+	// as the PUT handler does: counted from the request's arrival, its
+	// body still on its way
+	arrived := make([]func(), burst)
+	for i := range arrived {
+		arrived[i] = cs.arrival()
+	}
+	for i := 0; i < burst; i++ {
+		b := randChunk(64 << 10)
+		go func() { defer arrived[i](); errs <- cs.putReplicatedA(shaHex(b), b, false, nil, arrived[i]) }()
+	}
+	for i := 0; i < burst; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cs.packPuts.Load() - packs; n > burst/4 {
+		t.Fatalf("a burst of %d PUTs took %d packs: arrivals were not batched", burst, n)
+	}
+	if n := cs.arriving.Load(); n != 0 {
+		t.Fatalf("arriving = %d after every PUT returned", n)
+	}
+}
+
+// A batch's chunk PUT through another metad of the store (-durability s3,
+// no peer: the client's ops connection failed over, its chunks did not)
+// counts as stored here: it is in S3. Before, this metad answered "chunks
+// not yet stored" for as long as it held no copy, and the holder's lease
+// was recalled and broken with every op queued behind the batch.
+func TestS3NeedsStoredThroughOtherMetad(t *testing.T) {
+	_, url := newFakeS3(t)
+	a, qa := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(qa)
+	b, qb := s3Store(t, t.TempDir(), url, "s3", 0)
+	defer close(qb)
+	c := randChunk(4000)
+	sha := shaHex(c)
+	if err := a.putReplicated(sha, c); err != nil {
+		t.Fatal(err)
+	}
+	a.noteAcked(sha)
+	if !b.needsStored([]string{sha}, 50*time.Millisecond) {
+		t.Fatal("a chunk stored in S3 through the other metad is not stored for this one")
+	}
+	if b.needsStored([]string{shaHex(randChunk(4000))}, 50*time.Millisecond) {
+		t.Fatal("a chunk stored nowhere counts as stored")
+	}
+}

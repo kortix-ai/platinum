@@ -106,7 +106,7 @@ function sitemapEntries(pages: typeof PAGES, lastmod: LastmodManifest) {
 
 test('app/sitemap.ts dates every marketing URL by its own route and every docs page by its source file', () => {
   const marketing = sitemapMarketing();
-  assert.deepEqual(marketing.map((m) => m.path), ['/', '/contact', '/design-system', '/docs']);
+  assert.deepEqual(marketing.map((m) => m.path), ['/', '/pricing', '/contact', '/design-system', '/docs']);
   for (const m of marketing) assert.equal(m.route, m.path, `${m.path} is dated by its own sources`);
   assert.deepEqual(Object.keys(ROUTE_SOURCES), marketing.map((m) => m.path), 'every marketing URL has sources to date it');
   const sitemap = src('app/sitemap.ts');
@@ -246,11 +246,12 @@ test('the visible date reads "Last updated Mon D, YYYY" with the machine date be
   // In UTC, like the ISO value, whatever the server's zone.
   assert.equal(formatUpdated('2026-11-17T23:30:00Z'), 'Nov 17, 2026');
   assert.equal(formatUpdated('2026-09-05T00:00:00Z'), 'Sep 5, 2026');
-  // Styled as the docs' muted mono label in both themes (docs.css tokens, no hex).
+  // Styled as a quiet muted line in the docs' one face, Inter (owner call 2026-11-30: mono is for code only), in both
+  // themes (docs.css tokens, no hex).
   const css = src('app/docs/(guides)/docs.css');
   const rule = css.slice(css.indexOf('.pt-updated {'), css.indexOf('}', css.indexOf('.pt-updated {')));
-  assert.match(rule, /font-family: var\(--font-obel/);
+  assert.match(rule, /font-family: var\(--pt-docs-sans\)/);
   assert.match(rule, /color: var\(--color-fd-muted-foreground\)/);
-  assert.match(rule, /text-transform: uppercase/);
+  assert.doesNotMatch(rule, /text-transform: uppercase|--font-obel/);
   assert.doesNotMatch(rule, /#[0-9a-f]{3,6}\b|white-space: nowrap/i);
 });

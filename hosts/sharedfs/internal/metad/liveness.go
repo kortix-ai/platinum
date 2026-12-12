@@ -46,8 +46,8 @@ var (
 )
 
 type liveness struct {
-	shared *dynSem // global shared-mode admission (AIMD limit)
-	groups aimd    // concurrent group-commit transactions per volume
+	shared *fairSem // global shared-mode admission (AIMD limit), fair across orgs (orgfair.go)
+	groups aimd     // concurrent group-commit transactions per volume
 
 	renewN, renewErr, renewSlow atomic.Int64 // slow: > renewBound
 	renewMaxUs                  atomic.Int64
@@ -108,9 +108,8 @@ func (q *sessq) release(k string) {
 }
 
 func (l *liveness) init() {
-	l.shared = &dynSem{}
-	l.shared.lim.init(int64(sharedSlots), 8, int64(sharedSlots))
-	l.shared.c = sync.NewCond(&l.shared.mu)
+	l.shared = &fairSem{}
+	l.shared.init(int64(sharedSlots), 8, int64(sharedSlots))
 	l.groups.init(int64(groupConc), 2, int64(groupConc))
 	l.kq.m = map[string]*kqEntry{}
 	go l.control()
@@ -139,9 +138,7 @@ func (l *liveness) control() {
 			l.groups.dec()
 			l.shared.lim.dec()
 		}
-		l.shared.mu.Lock()
-		l.shared.c.Broadcast()
-		l.shared.mu.Unlock()
+		l.shared.grant()
 	}
 }
 
@@ -214,37 +211,6 @@ func (a *aimd) limit() int64         { return a.cur.Load() }
 func (a *aimd) dec()                 { a.cur.Store(max(a.lo.Load(), a.cur.Load()*3/4)) }
 func (a *aimd) inc()                 { a.cur.Store(min(a.hi.Load(), a.cur.Load()+1)) }
 
-// dynSem: a counting semaphore whose limit moves.
-type dynSem struct {
-	mu  sync.Mutex
-	c   *sync.Cond
-	n   int64
-	lim aimd
-}
-
-// acquire waits for a slot up to wait (the control loop wakes waiters every
-// 200 ms); false = shed.
-func (s *dynSem) acquire(wait time.Duration) bool {
-	end := time.Now().Add(wait)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for s.n >= s.lim.limit() {
-		if time.Now().After(end) {
-			return false
-		}
-		s.c.Wait()
-	}
-	s.n++
-	return true
-}
-
-func (s *dynSem) release() {
-	s.mu.Lock()
-	s.n--
-	s.c.Signal()
-	s.mu.Unlock()
-}
-
 // renewBegin records a renew in flight from t0; call the result when it
 // ends. The controller sees a renew that is slow before it finishes.
 func (l *liveness) renewBegin(t0 time.Time) (end func()) {
@@ -305,8 +271,9 @@ func (l *liveness) out() map[string]any {
 }
 
 // admitShared runs fn under the global shared-mode limit and, for
-// mutations, the per-key queues of the keys it writes.
-func (v *Volume) admitShared(cid, ep string, req *wire2.Req, fn func()) bool {
+// mutations, the org's write budget and the per-key queues of the keys it
+// writes. false: shed, nothing done (*shedResp, when set, is the answer).
+func (v *Volume) admitShared(cid, ep string, req *wire2.Req, shedResp **wire2.Resp, fn func()) bool {
 	l := &v.srv.live
 	t0 := time.Now()
 	sk := cid + "\x00" + ep
@@ -333,11 +300,21 @@ func (v *Volume) admitShared(cid, ep string, req *wire2.Req, fn func()) bool {
 		return false
 	}
 	defer l.sess.release(sk)
+	org := v.tenant()
 	var keys []string
 	if isMutation(req.Op) {
+		// the org's write budget before any shared resource: an org over it
+		// waits (or is shed) holding no key queue and no slot
+		if resp, ok := v.admitWrite(); !ok {
+			*shedResp = resp
+			return false
+		}
+		// key queues per volume: inode numbers and the root's names repeat
+		// in every volume, and a key shared across volumes made one org's
+		// queued op wait for another org's
 		for _, k := range conflictKeys(req) {
 			if k.mode == 'W' || k.mode == 'C' {
-				keys = append(keys, k.k)
+				keys = append(keys, v.name+"\x00"+k.k)
 			}
 		}
 		sort.Strings(keys)
@@ -347,15 +324,19 @@ func (v *Volume) admitShared(cid, ep string, req *wire2.Req, fn func()) bool {
 		}
 	}
 	// key queues first, then a slot: waiters for a hot key do not hold
-	// commit-path slots
-	ok := l.shared.acquire(sharedMaxWait)
+	// commit-path slots. A grouped mutation takes no slot of its own: its
+	// group transaction holds one (sgroup.go)
+	ok := true
+	if !isMutation(req.Op) || !v.sharedGroupOn() {
+		ok = l.shared.acquire(org, sharedMaxWait)
+	}
 	l.sharedWaitUs.Add(time.Since(t0).Microseconds())
 	defer func() {
 		for i := len(keys) - 1; i >= 0; i-- {
 			l.kq.unlock(keys[i])
 		}
-		if ok {
-			l.shared.release()
+		if ok && (!isMutation(req.Op) || !v.sharedGroupOn()) {
+			l.shared.release(org)
 		}
 	}()
 	if !ok {

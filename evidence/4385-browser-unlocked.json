@@ -1,0 +1,145 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-unlocked",
+  "pr": 4385,
+  "commit": "923007c414448f1de47269255f723a070c57b918",
+  "claim": "A granted org's unlocked browsers run with site isolation off in their own VM: a page with six cross-site iframes takes 1785 ms of Chromium CPU, not 2300 ms, with 3 renderers, not 10.",
+  "metrics": [
+    {
+      "name": "cross_site_iframe_page_chromium_cpu_p50",
+      "unit": "ms",
+      "before": 2300,
+      "after": 1785,
+      "n": 8,
+      "where": "dev",
+      "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcunlreal.ts tpl_01M9EEFRJRRJWHNC2YVAA27PEE 8: restores of a global Dev template built from this commit's BROWSER_TEMPLATE_BUILD (wctest-unl-browser-3d8e0ae1-9a1d3d1b, the recipe hash of browser-3d8e0ae1-9a1d3d1b), PT_BROWSER_UNLOCKED=1 or unset; a data: page with six cross-site iframes opened on Chromium's own port until load + 1 s; utime+stime of all Chromium processes over it."
+    },
+    {
+      "name": "cross_site_iframe_page_load_p50",
+      "unit": "ms",
+      "before": 1096,
+      "after": 946,
+      "n": 8,
+      "where": "dev",
+      "source": "Same runs: Page.navigate to the load event. p95 1187 without, 1073 with."
+    },
+    {
+      "name": "cross_site_iframe_page_renderers",
+      "unit": "processes",
+      "before": 10,
+      "after": 3,
+      "n": 8,
+      "where": "dev",
+      "source": "Same runs: Chromium processes with --type=renderer after the load (p50)."
+    },
+    {
+      "name": "cross_site_iframe_page_chromium_pss",
+      "unit": "MB",
+      "before": 486,
+      "after": 423,
+      "n": 8,
+      "where": "dev",
+      "source": "Same runs: the sum of Pss over every Chromium process's smaps_rollup after the load (p50)."
+    },
+    {
+      "name": "throughput_loop_actions_per_s_p50",
+      "unit": "actions/s",
+      "before": 2.75,
+      "after": 2.72,
+      "n": 20,
+      "where": "dev",
+      "source": "EMULATION (switches put on fresh 2 vCPU Dev browsers, Xeon E5-2640 v3 host, Chromium restarted): wcab.ts 20 base,f:nozyg,f:nosi,p:sb,noka,f:nozyg+f:nosi+p:sb+noka,bypass (ab-iso.jsonl), the third-party throughput loop: paired task ratio 1.015, 95% CI 0.965-1.074; task p50 3634 -> 3682, p95 5250 -> 5020. Wikipedia has no cross-site frame. The left-out layers: --no-zygote 1.042, Safe Browsing off 1.029, keepalive stopped 1.020, the four together 0.995, the CDP proxy bypassed 1.218."
+    },
+    {
+      "name": "chromium_cpu_first_10s_of_a_start_p50",
+      "unit": "ms",
+      "before": 1440,
+      "after": 1375,
+      "n": 8,
+      "where": "dev",
+      "source": "EMULATION on one 2 vCPU Dev browser: wcstart2.ts 8 base,f:nozyg,f:nosi,p:sb,noka,f:nozyg+f:nosi+p:sb+noka (startcpu-iso.jsonl), Chromium restarted on each list, idle 10 s. Left out: --no-zygote 1585, Safe Browsing off 1415; the keepalive stopped takes the guest's busy CPU from 985 to 800 ms per 10 s."
+    },
+    {
+      "name": "headful_outer_minus_inner_height",
+      "unit": "px",
+      "before": 87,
+      "after": 87,
+      "n": 2,
+      "where": "dev",
+      "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wccamo.ts base,f:nosi, WC_EXTRA={\"headful\":true,\"viewport\":null}, run twice (2026-12-09 23:36 UTC): a fresh headful Dev browser per variant (camoWave3/4 org, Windows fingerprint), the site-isolation-off switches put on and Chromium restarted; outerHeight - innerHeight on https://example.com/. Every other read (UA, brands, webdriver, lies, scrollbar, autoplay, stack frames, screen) identical apart from each browser's drawn GPU; renderers on the iframe page 6 -> 3."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/image.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the file does not load: SyntaxError Export named 'UNLOCKED_ENV' not found in image.ts (the unlocked lists and the supervisor's refusal for a restricted browser do not exist)."
+    },
+    {
+      "id": "apps/api/src/browsers/unlocked.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/unlocked.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main the file does not load: Cannot find module './unlocked'. On 8ef7529a9 (before the review fix) it fails: unlockInputOf is not exported, and service.ts asks browserUnlockedFor twice (guestSteps with only restricted and pool)."
+    },
+    {
+      "id": "apps/api/src/api/browsers.persist.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_test_unlocked bun test src/api/browsers.persist.int.test.ts (a throwaway DB migrated with bun src/db/migrate.ts; CI's Postgres in the blocking suite)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "37 pass here. The new test (load-profile refuses a browser that started unlocked) run on 8ef7529a9 with the same migrated DB: (fail) expect(received).not.toBeNull(), Received: null: the create never set browsers.unlocked_at, and the load-profile into the unlocked browser answered 200."
+    },
+    {
+      "id": "verify/giga/test_browsers_unlocked.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_unlocked",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against main's image.ts: test_switches_and_override_are_the_apis errors, UNLOCKED_SWITCHES is not in image.ts. test_load_refusal fails on 8ef7529a9: BROWSER_UNLOCKED is not in unlocked.ts."
+    },
+    {
+      "id": "verify/giga/checks_browsers_unlocked.py::browsers.unlocked",
+      "kind": "giga",
+      "command": "grantrun.py (scratch, in a Dev sandbox): the check's guest read, verdict() and camouflage probe()/problems() on Dev browsers of our org running this commit's supervisor with PT_BROWSER_UNLOCKED=1 in the create's env: full PASS 2 of 2 (site isolation off, camouflage clean), restricted with that env PASS 2 of 2 (locked), off PASS 2 of 2. Lane: giga.py run --check browsers.unlocked",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a Dev browser of gh/main (its own supervisor), expecting a full unlocked browser: FAIL full: Chromium runs without site isolation off (--disable-site-isolation-trials, IsolateOrigins, site-per-process)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e8b5e59085d662183c1746862f9e22223bfbe9b7",
+      "result": "pass",
+      "detail": "This commit's browser template (recipe hash 9a1d3d1b) built as a global Dev template and captured on Dev hosts: 8 restores with PT_BROWSER_UNLOCKED=1 ran Chromium with site isolation off, 8 without ran it on, and 8 with PT_BROWSER_UNLOCKED=1 and PT_BROWSER_CDP_ACCESS=restricted ran it on (the guest's refusal).",
+      "source": "~/dev/sbx-bench/repo/benchmarks/browser/local/wcunlreal.ts; template tpl_01M9EEFRJRRJWHNC2YVAA27PEE"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "35d46597c2692a2de1e1a008e256b27cd2636745",
+      "result": "pass",
+      "detail": "This commit's browser supervisor (BROWSER_SUPERVISOR rendered from its image.ts in a Dev sandbox) started in fresh Dev browsers of our org in place of the template's, with the create's env plus PT_BROWSER_UNLOCKED=1: a full browser ran with site isolation off and read clean to the camouflage probe (2 of 2), a restricted one with the same env stayed locked (2 of 2), one without it stayed locked (2 of 2).",
+      "source": "scratchpad grantrun.py + swap.sh (the branch's supervisor started in place of the template's), results dyn/unlocked.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the check's grant step and load-profile refusal on a control plane running this head",
+      "why": "Dev's control plane runs main until this merges, so the org override PATCH, unlocked_at and the 409 browser_unlocked were not driven end to end there; unlocked.test.ts and browsers.persist.int.test.ts cover them and the pre-prod gate runs the whole check"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run by hand; the gate runs at release on the candidate."
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].browserUnlocked (flags.browser_unlocked stays off, the default) and delete the browsers with unlocked_at set, then revert the PR: the refusal of a profile load lives only in this code, and an unlocked browser keeps its env.",
+  "links": [
+    "apps/api/src/browsers/unlocked.ts",
+    "apps/api/src/browsers/image.ts"
+  ]
+}

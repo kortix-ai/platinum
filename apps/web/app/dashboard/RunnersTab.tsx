@@ -316,10 +316,13 @@ export function RunnersSubnav({ api, active, onOpen }) {
     const tabs = shownTabs(k, setup);
     return tabs.length ? row(k, label, curGroup === k, () => go(tabs[0][0])) : null;
   };
-  const running = setup?.running || 0, queued = setup?.queued || 0;
-  const connected = setup?.connected !== false;
+  // Nothing until the org's setup is known. Guessing "connected" drew every page for a moment, then cut the list
+  // to "Get started" for an org with no GitHub linked (owner report 12-07).
+  if (!setup) return null;
+  const running = setup.running || 0, queued = setup.queued || 0;
+  const connected = setup.connected;
   return h('ul', { className: 'dx-rail-sub', 'aria-label': 'Runners' },
-    setup && !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
+    !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
     connected && RAIL.flat().map(slot),
     connected && row('settings', 'Settings', curGroup === 'settings', () => go('repositories')),
     connected && row('migrate', 'Migrate a repository', s.section === 'migrate', () => go('migrate')),
@@ -425,7 +428,7 @@ const START_CSS = `
 .rn-step-t .rn-push { margin-left: auto; font: 12px var(--font-mono); color: var(--color-zinc-500); }
 .rn-step-b { grid-column: 2; margin-top: 12px; display: flex; flex-direction: column; gap: 12px; }
 .rn-gh { display: inline-flex; align-items: center; gap: 10px; height: 38px; padding: 0 16px; background: var(--color-zinc-100); color: var(--color-zinc-950); font-size: 13.5px; font-weight: 500; }
-.rn-gh:hover { background: #fff; } .rn-gh:disabled { opacity: .5; cursor: not-allowed; }
+.rn-gh:hover { background: var(--color-zinc-50); } .rn-gh:disabled { opacity: .5; cursor: not-allowed; }
 .rn-mach { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 8px; }
 .rn-mc { border: 1px solid var(--color-zinc-800); padding: 10px 12px; text-align: left; display: flex; flex-direction: column; gap: 3px; transition: border-color .15s; }
 .rn-mc:hover { border-color: var(--color-zinc-600); }
@@ -1389,9 +1392,17 @@ function LivePage({ api, ui }) {
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
+  // A machine is named by the job it ran; its runner name is only an id.
+  const vmTitle = (v) => {
+    const j = v.job;
+    if (!j) return h('span', { className: 'p' }, v.state === 'busy' ? 'Running a job' : 'Waiting for a job');
+    const text = [j.workflow, j.name].filter(Boolean).join(' / ');
+    return j.url ? h('a', { className: 'p', href: j.url, target: '_blank', rel: 'noreferrer', title: v.runner_name }, text)
+      : h('span', { className: 'p', title: v.runner_name }, text);
+  };
   const vmCell = (v, extra) => h('div', { className: 'rn-cell' },
-    h('span', { className: 'p mono' }, v.runner_name),
-    h('span', { className: 's' }, [sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, short(v.repo), extra].filter(Boolean).join(' / ')));
+    vmTitle(v),
+    h('span', { className: 's' }, [short(v.repo), v.job?.branch, sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, extra].filter(Boolean).join(' / ')));
   return h('div', { className: 'rn-page' }, head,
     recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
       h(UiAlert, { variant: 'destructive',

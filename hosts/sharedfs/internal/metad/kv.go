@@ -31,7 +31,7 @@ type KV interface {
 	UpdateHi(fn func(Tx) (any, error)) (res any, stamp []byte, attempts int, err error)
 	ReadHi(fn func(Tx) (any, error)) (any, error)
 	// ReadAt runs fn read-only at a read version requested no earlier than
-	// notBefore (unix ns), shared with other reads (readver.go); it returns
+	// notBefore (monoNs), shared with other reads (readver.go); it returns
 	// the version read.
 	ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, error)
 	// Watch returns a channel that is closed once key's value differs from cur
@@ -106,9 +106,8 @@ type memKV struct {
 	lo      sync.Mutex
 	LoDelay atomic.Int64 // ns; tests only
 	data    map[string][]byte
-	sorted  []string // sorted keys (rebuilt lazily)
-	adds    []string // keys added since the list was last read (mergeAdds)
-	dirty   bool
+	index   keyIndex // data's keys in order (kvindex.go)
+	dirty   bool     // data was changed directly (tests): rebuild index before use
 	version uint64
 	watches map[string][]chan struct{}
 
@@ -220,20 +219,21 @@ func (t *memTx) GetRangeRev(begin, end []byte, limit int) RangeFuture {
 func (t *memTx) GetRange(begin, end []byte, limit int) RangeFuture {
 	kv := t.kv
 	kv.sortKeys()
-	i := sort.SearchStrings(kv.sorted, string(begin))
 	if limit > 0 && len(t.cleared) == 0 && len(t.write) == 0 {
 		// nothing of this transaction's own to merge: the first limit keys
 		// as stored (a page of a large range without copying all of it)
 		var out []KVPair
-		for ; i < len(kv.sorted) && kv.sorted[i] < string(end) && len(out) < limit; i++ {
-			out = append(out, KVPair{Key: []byte(kv.sorted[i]), Value: append([]byte(nil), kv.data[kv.sorted[i]]...)})
-		}
+		kv.index.ascend(string(begin), string(end), func(k string) bool {
+			out = append(out, KVPair{Key: []byte(k), Value: append([]byte(nil), kv.data[k]...)})
+			return len(out) < limit
+		})
 		return memRange{out}
 	}
 	m := map[string][]byte{}
-	for ; i < len(kv.sorted) && kv.sorted[i] < string(end); i++ {
-		m[kv.sorted[i]] = kv.data[kv.sorted[i]]
-	}
+	kv.index.ascend(string(begin), string(end), func(k string) bool {
+		m[k] = kv.data[k]
+		return true
+	})
 	for _, r := range t.cleared {
 		for k := range m {
 			if k >= string(r[0]) && k < string(r[1]) {
@@ -324,23 +324,21 @@ func (t *memTx) SetVersionstampedValue(key []byte, val []byte, off int) {
 	t.mut(memOp{kind: 'v', key: key, val: append([]byte(nil), val...), off: off})
 }
 
+// sortKeys rebuilds the index when data was changed behind it (tests).
 func (kv *memKV) sortKeys() {
-	if !kv.dirty && kv.sorted != nil {
-		kv.mergeAdds()
+	if !kv.dirty {
 		return
 	}
-	kv.adds = kv.adds[:0]
-	kv.sorted = kv.sorted[:0]
+	keys := make([]string, 0, len(kv.data))
 	for k := range kv.data {
-		kv.sorted = append(kv.sorted, k)
+		keys = append(keys, k)
 	}
-	sort.Strings(kv.sorted)
-	kv.dirty = false
+	kv.index, kv.dirty = buildIndex(keys), false
 }
 
 func (kv *memKV) set(k string, v []byte) {
-	if _, ok := kv.data[k]; !ok {
-		kv.sortedAdd(k)
+	if _, ok := kv.data[k]; !ok && !kv.dirty {
+		kv.index.insert(k)
 	}
 	old := kv.data[k]
 	kv.data[k] = v
@@ -352,62 +350,10 @@ func (kv *memKV) set(k string, v []byte) {
 func (kv *memKV) del(k string) {
 	if _, ok := kv.data[k]; ok {
 		delete(kv.data, k)
-		kv.sortedDel(k)
+		if !kv.dirty {
+			kv.index.remove(k)
+		}
 		kv.fire(k)
-	}
-}
-
-// sortedAdd / sortedDel keep the sorted key list current while it is valid
-// (a range read after every write no longer re-sorts every key).
-func (kv *memKV) sortedAdd(k string) {
-	if kv.dirty || kv.sorted == nil {
-		kv.dirty = true
-		return
-	}
-	kv.adds = append(kv.adds, k) // merged in one pass before the next range read
-}
-
-// mergeAdds folds the keys added since the last range read into the sorted
-// list: O(n + k log k) per read instead of an O(n) copy per inserted key
-// (a 10k-file land inserted 30k keys into a list of ~100k, one copy each).
-func (kv *memKV) mergeAdds() {
-	if len(kv.adds) == 0 {
-		return
-	}
-	if len(kv.adds) <= 4 { // a few keys: insert in place
-		for _, k := range kv.adds {
-			i := sort.SearchStrings(kv.sorted, k)
-			kv.sorted = append(kv.sorted, "")
-			copy(kv.sorted[i+1:], kv.sorted[i:])
-			kv.sorted[i] = k
-		}
-		kv.adds = kv.adds[:0]
-		return
-	}
-	sort.Strings(kv.adds)
-	out := make([]string, 0, len(kv.sorted)+len(kv.adds))
-	i, j := 0, 0
-	for i < len(kv.sorted) || j < len(kv.adds) {
-		if j == len(kv.adds) || (i < len(kv.sorted) && kv.sorted[i] < kv.adds[j]) {
-			out = append(out, kv.sorted[i])
-			i++
-		} else {
-			out = append(out, kv.adds[j])
-			j++
-		}
-	}
-	kv.sorted, kv.adds = out, kv.adds[:0]
-}
-
-func (kv *memKV) sortedDel(k string) {
-	if kv.dirty || kv.sorted == nil {
-		kv.dirty = true
-		return
-	}
-	kv.mergeAdds()
-	i := sort.SearchStrings(kv.sorted, k)
-	if i < len(kv.sorted) && kv.sorted[i] == k {
-		kv.sorted = append(kv.sorted[:i], kv.sorted[i+1:]...)
 	}
 }
 
@@ -430,15 +376,10 @@ func (kv *memKV) commit(t *memTx) []byte {
 			kv.del(string(op.key))
 		case 'r':
 			kv.sortKeys()
-			// the keys are one run of the sorted list: cut it out once (one
-			// sortedDel per key copied the list's tail per key)
-			i := sort.SearchStrings(kv.sorted, string(op.key))
-			j := i
-			for ; j < len(kv.sorted) && kv.sorted[j] < string(op.end); j++ {
-				delete(kv.data, kv.sorted[j])
-				kv.fire(kv.sorted[j])
+			for _, k := range kv.index.cut(string(op.key), string(op.end)) {
+				delete(kv.data, k)
+				kv.fire(k)
 			}
-			kv.sorted = append(kv.sorted[:i], kv.sorted[j:]...)
 		case 'a':
 			kv.set(string(op.key), leBytes(leInt(kv.data[string(op.key)])+op.delta))
 		case 'm':
@@ -471,6 +412,10 @@ func (kv *memKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, er
 	for attempts := 1; ; attempts++ {
 		res, stamp, err, retry := kv.attempt(fn, hi)
 		if !retry {
+			txStats.updates.Add(1) // /stats "txn": transactions per op on this store too
+			if attempts > 1 {
+				txStats.retries.Add(int64(attempts - 1))
+			}
 			return res, stamp, attempts, err
 		}
 	}
@@ -568,6 +513,20 @@ func (kv *memKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
 }
 
 func (kv *memKV) Close() {}
+
+// Clone: tests only: a copy of every key and of the version, as a store
+// copy that carries the heads over and starts its target at or above the
+// source's version (metad-kvcopy) leaves it.
+func (kv *memKV) Clone() KV {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	c := NewMemKV()
+	for k, v := range kv.data {
+		c.data[k] = append([]byte(nil), v...)
+	}
+	c.dirty, c.version = true, kv.version
+	return c
+}
 
 func (kv *memKV) ReadVersion() (int64, error) {
 	kv.mu.Lock()

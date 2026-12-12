@@ -35,6 +35,9 @@ writes that are only in its journal.
 
 ## Running metad
 
+This section is metad on Postgres. metad on its own FoundationDB cluster (build, boxes, backups,
+cutover) is `docs/internal/sharedfs-fdb-runbook.md`.
+
 `/etc/platinum/sharedfs-metad.env`, mode 0600:
 
 ```
@@ -56,7 +59,9 @@ can override them):
   commits/h.
 
 Ports: 7600 ops (clients), 7601 chunk HTTP (clients), 7602 file API (the control plane's
-`PT_SHAREDFS_FILES_URL`). All private network only; `-allow` filters all three.
+`PT_SHAREDFS_FILES_URL`). All private network only; `-allow` filters all three. Nothing in code keeps
+them private, and the hosts are at other providers than the metads: turn on TLS (Encryption in
+transit, below).
 
 Hosts name metad with `PT_SHAREDFS_METAD` in `host.env`, a comma list (`a:7600,b:7600`). A
 client's chunk store uses port 7601 on each host of that list, starting with the metad its ops
@@ -93,6 +98,93 @@ runs without it:
    file API refuses the bearer token alone.
 
 Rolling back is the reverse: drop `cred` from `-allow` first.
+
+## Encryption in transit (TLS)
+
+Every sharedfs network leg can run over TLS 1.3 with a pinned certificate
+(`hosts/sharedfs/internal/sfstls`). Off by default; with it off nothing changes on the wire.
+
+Legs and what they carry:
+
+| Leg | Port | Carries | Encrypted by |
+|---|---|---|---|
+| host client → metad ops | 7600 | names, attributes, files up to 8 KiB, the volume credential, the change stream | host `PT_SHAREDFS_TLS_PINS` |
+| host client → metad chunks | 7601 | file contents (chunk GET/PUT), the credential header | host `PT_SHAREDFS_TLS_PINS` |
+| host client catch-up → metad ops | 7600 | the volume log | host `PT_SHAREDFS_TLS_PINS` |
+| metad → peer metad chunks (`-peer`) | 7601 | file contents (replica copies), the peer credential | `-peer https://...` + `-tls-pins` |
+| control plane → metad file API | 7602 | file contents, bearer token, per-call credential | `https://` in `PT_SHAREDFS_FILES_URL` + CP `PT_SHAREDFS_TLS_PINS` |
+| control plane alert poller → metad `/stats` | 7601 | counters | `https://` in `PT_ALERT_SHAREDFS_METAD_STATS` + CP pins |
+| file API → its own metad (loopback) | 7600, 7601 | file contents | automatic when metad runs `-tls` (pinned to its own certificate) |
+| `pt-sharedfs versions` / `restore` | 7600, 7601 | names, file contents | `-tls-pins` (default `$PT_SHAREDFS_TLS_PINS`) |
+
+Not changed here: metad → Postgres (`sslmode` in `SFS_PG_DSN`), metad → FoundationDB (FDB's own TLS),
+metad → S3 (the endpoint's scheme). `hostd` is not in the shipped binary.
+
+**Trust.** Each metad has its own P-256 key, made on its box and never copied:
+`pt-sharedfs tls-cert -dir /etc/platinum/sharedfs-tls` writes `metad.key` (0600) and `metad.crt`
+(self-signed, 5 years, one name `metad.sharedfs.pt.invalid`, under `.invalid` so no public CA can
+issue it) and prints the certificate. The lane's **pins file** is the concatenation of its metads'
+certificates, mode 0644 or stricter (a pins file anyone else can write is refused: it would be a man
+in the middle). A client trusts a metad only if the certificate it presents is one of the pins, byte
+for byte (Go: `RootCAs` plus an exact-match check; Bun: `ca` plus a throwing `checkServerIdentity` on
+the SHA-256, on Bun 1.4 or later only). A client with pins never falls back to plaintext: a metad that
+does not complete a pinned handshake gets no byte of the hello, and the control plane upgrades every
+`http://` address to `https://` once its pins are set. Client authentication stays what it was: the
+control plane's per-volume credential, now inside TLS.
+
+Every reader re-reads its pins file when it changes (within 2 s, at the next connection): adding or
+removing a pin needs no restart. Replace the file atomically (write a temporary file, then `mv`); a
+file that is unreadable, half written, writable by others or not owned by root (or the reader's user)
+keeps the last good set (logged). A change applies to new connections only. After a metad key is
+**stolen**, removing its pin is not enough, because an impersonator keeps the connections it already
+holds: remove the pin, then make every reader reconnect. On hosts, write the new pins file to a new
+path and point `PT_SHAREDFS_TLS_PINS` at it, then restart the agent; that hands every client over to a
+new one. Restart the control plane's API and the metads.
+
+Addresses carry explicit ports (`:7600`, `:7601`, `:7602`): the control plane upgrades `http://` to
+`https://` without adding one.
+
+**The switch.**
+
+- metad: `-tls off|prefer|require` (`$SFS_TLS`), `-tls-dir` (`$SFS_TLS_DIR`), `-tls-pins` for an https
+  peer (`$SFS_TLS_PINS`). One port serves both protocols, told apart by the first byte (a TLS record
+  starts with 0x16; no wire2 frame or HTTP request can). `prefer` serves both and logs each plaintext
+  source once a minute; `require` answers a plaintext connection with a one-line refusal (wire2 error
+  frame, or HTTP 426) and closes it. A metad on `require` refuses to start with an `http://` peer.
+- `/stats` → `tls`: `mode`, `cert_sha256`, `not_after` (unix s), `peer_tls`, and per port (`ops`, `http`,
+  `files`) `tls`, `plain`, `plain_refused`, `handshake_failed`, `probes`, `plain_live`, `tls_live`.
+- host: `PT_SHAREDFS_TLS_PINS=<pins file>` in `host.env`. The agent starts clients with `-tls-pins`, refuses
+  to start one if the binary lacks the flag, and hands every running client whose setting differs over
+  to a new one (the binary handover: no remount).
+- control plane: `PT_SHAREDFS_TLS_PINS` (inline PEM or a path) and `https://` addresses. An `https://`
+  address without usable pins fails its calls; it is never tried unverified.
+
+**Rollout** (node by node; a cluster is mixed until the last step):
+
+1. Ship the binaries (host roll, metad install, CP deploy). Nothing changes: TLS is off.
+2. On each metad box: `pt-sharedfs tls-cert`. Build the lane's pins file from the printed certificates.
+   Put it on every metad box, every host and the control plane before any metad serves TLS.
+3. Each metad in turn: add `-tls prefer` to `METAD_ARGS`, restart (planned restart: the maintenance window
+   above). A pair keeps `-peer http://` until both of its metads run `prefer`; then each in turn gets
+   `-tls-pins <pins>` and `-peer https://...` (`install-metad.sh --peer` renders https once the pins are
+   in the flags or the env file) and restarts. Check
+   `curl --cacert <pins> --resolve metad.sharedfs.pt.invalid:7601:<ip> https://metad.sharedfs.pt.invalid:7601/stats`
+   and `tls.mode` = `prefer`.
+4. Control plane: `PT_SHAREDFS_TLS_PINS`, then `https://` in `PT_SHAREDFS_FILES_URL` and
+   `PT_ALERT_SHAREDFS_METAD_STATS`. Check `tls.files.tls` rising, file API calls green.
+5. Hosts, a canary first, then the rest: `PT_SHAREDFS_TLS_PINS` in `host.env`, restart the agent; its
+   clients are handed over (`journalctl -u platinum-host-agent | grep 'sharedfs: handover of'`).
+6. When `tls.<port>.plain_live` is 0 on every port of every metad and `plain` stops rising for a day:
+   `-tls require` on each metad in turn.
+
+Roll back in reverse: metads to `prefer` first, then hosts and the control plane, then `off`.
+Replacing a metad's key: add its new certificate to every pins file first (readers pick it up within
+2 s), then switch the metad to it, then drop the old certificate from the pins. Alert on
+`tls.not_after` 60 days ahead.
+
+**Cost** (measured locally, see the PR that added it): one extra round trip per new connection for the
+TLS 1.3 handshake, and AES-GCM on every byte. Ops and chunk connections are long-lived, so the steady
+cost is CPU on bulk chunk transfers.
 
 ## Several metads on one store
 
@@ -146,10 +238,13 @@ What you must configure, or it is not safe:
    between two hosts was not measured: the rig's tunnels between hosts stalled under load.
 2. **The writer cap is per process** (`admit.go:8-21`): N metads admit N×100 writing mounts per
    volume. The control plane's fleet-wide cap is what holds.
-3. **The control plane's file API is one URL** (`apps/api/src/vol/sharedfsFiles.ts:48`). Run
-   `-files` on every metad and point `PT_SHAREDFS_FILES_URL` at one of them, or at an address that
-   moves. If it is down, the dashboard and API file calls answer 503 while mounts keep working.
-   The CP does not fail over yet.
+3. **The control plane's file API takes a list.** Run `-files` on every metad and set
+   `PT_SHAREDFS_FILES_URL` to all of them, comma separated (`apps/api/src/vol/sharedfsFiles.ts`,
+   `withFailover`). A call moves to the next address when a connect fails (or, with more than one
+   address, a TCP probe does after 15 s without an answer), and the failed address is skipped for
+   30 s. A read is also resent after any failure before its answer; a write only when it cannot have
+   reached the first address. With every address down, file calls answer 503 while mounts keep
+   working.
 4. **Postgres connections:** the code defaults are 16 + 4 per metad (`SFS_PG_CONNS`, `SFS_PG_HICONNS`,
    `kv_pg.go:211-215`), but the unit sets 6 + 2 for a store shared with the control plane. Run ONE
    metad until the CP's pool and metad's are sized together, and alert at 85 of 97 backends.
@@ -292,6 +387,24 @@ To ship a new metad: install the binary (`install` to a temp name, then `mv -f`)
 `systemctl restart platinum-sharedfs-metad`, one metad at a time. Clients reconnect and resend
 unanswered ops with their ids, which metad deduplicates. Ship metad before the clients that need
 it.
+
+### Silencing a planned metad restart
+
+A metad restart or store cutover pages `sharedfs_metad_unreachable`, `sharedfs_metad_down:<addr>`
+and `sharedfs_mount_down:<host>` while clients reconnect. To hold those three back, write a window
+to the region's database before the restart:
+
+```sql
+INSERT INTO region_state (key, value, updated_by)
+VALUES ('alert.sharedfs_maintenance', jsonb_build_object('until', (now() + interval '20 minutes')::text, 'reason', 'metad cutover'), '<you>')
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by;
+```
+
+alert-cron logs each held alert. Every other shared-volume alert (lost ops, chunk disk, S3,
+error rates) still pages. The window ends at `until`, and never more than 2
+hours after the row was written, so a forgotten row cannot hide an outage. End it early with
+`DELETE FROM region_state WHERE key = 'alert.sharedfs_maintenance';`. Code:
+`apps/api/src/sharedfsHealth.ts` (`MAINTENANCE_STATE_KEY`).
 
 ## History GC
 

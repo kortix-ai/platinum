@@ -393,6 +393,14 @@ const FAILOVER_STATUS = (s: number) => s >= 500 || [401, 402, 403, 404, 408, 409
 const STREAM_COMMIT_MS = 10_000;
 
 /**
+ * A served stream whose upstream sends nothing for this long gets an SSE
+ * comment, so no proxy on the way cuts it as idle: Cloudflare, in front of
+ * the API, ends a response after 100 s without a byte (524). Bedrock sends
+ * nothing while Ergo reasons (2026-12-02: 21 s for 9,488 reasoning tokens).
+ */
+const streamKeepaliveMs = () => Number(process.env.PT_INFERENCE_STREAM_KEEPALIVE_MS) || 15_000;
+
+/**
  * How long a streamed request waits for an upstream's response headers before
  * trying the next upstream. Streams answer headers before the prefill, so a
  * silent upstream is a hung one. The last upstream has no limit: the caller's
@@ -447,12 +455,34 @@ function estimatedSettle(model: InferenceModel, req: UpstreamRequest, inChars: n
   return s && { ...s, estimated: true };
 }
 
-/** Platinum's price on `usage` (`usage.cost`, USD); upstream-only fields removed. */
+// The `usage` keys a caller may see: OpenAI's, plus `cost` (Platinum's price,
+// set below) and `cache_write_tokens` (billed at its own rate). Everything else
+// an upstream provider adds (its own cost, account flags, a block named after
+// itself) is dropped, whatever it is called.
+const USAGE_KEYS = new Set(['prompt_tokens', 'completion_tokens', 'total_tokens', 'prompt_tokens_details', 'completion_tokens_details']);
+const USAGE_DETAIL_KEYS: Record<string, Set<string>> = {
+  prompt_tokens_details: new Set(['cached_tokens', 'audio_tokens', 'cache_write_tokens']),
+  completion_tokens_details: new Set(['reasoning_tokens', 'audio_tokens', 'accepted_prediction_tokens', 'rejected_prediction_tokens']),
+};
+
+/** Keeps only the allowed `usage` keys, in place; detail objects keep only their numeric allowed keys. */
+function allowListUsage(usage: Record<string, any>): void {
+  for (const k of Object.keys(usage)) {
+    if (!USAGE_KEYS.has(k)) { delete usage[k]; continue; }
+    const allowed = USAGE_DETAIL_KEYS[k];
+    if (!allowed) continue;
+    const d = usage[k];
+    if (!d || typeof d !== 'object' || Array.isArray(d)) { delete usage[k]; continue; }
+    for (const dk of Object.keys(d)) if (!allowed.has(dk) || typeof d[dk] !== 'number') delete d[dk];
+  }
+}
+
+/** Platinum's price on `usage` (`usage.cost`, USD); every key outside the allow-list removed. */
 function settleUsage(usage: Record<string, any>, model: InferenceModel, req: UpstreamRequest): Settled | null {
   const tokens = tokenCounts(usage);
   const step = req.step;
   const reported = typeof usage.cost === 'number' ? usage.cost * 1_000_000 : null;
-  delete usage.cost; delete usage.cost_details; delete usage.is_byok;
+  allowListUsage(usage);
   if (!tokens) return null;
   const charge = costMicros(tokens, model.price);
   usage.cost = Number((charge / 1_000_000).toFixed(9));
@@ -463,7 +493,7 @@ function settleUsage(usage: Record<string, any>, model: InferenceModel, req: Ups
 /** One response object as the caller sees it: public model id, Platinum price, no upstream identity. */
 // Upstream names that must never reach a caller. Platinum Inference is the
 // provider; which vendor served a request is internal (logged, never returned).
-const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api)\b/gi;
+const UPSTREAM_NAMES = /\b(open ?router|morph(?:llm)?|open ?code(?: zen)?|zen|deep ?infra|fireworks(?:\.ai)?|together(?:\.ai)?|parasail|modal|crusoe|novita|silicon ?flow|inference\.net|near ?ai|prime ?intellect|venice|makora|wafer|cloudflare|z\.ai|zhipu|deepseek platform|groq|inworld|google ?vertex|google ai studio|generativelanguage(?:\.googleapis\.com)?|gemini api|(?:amazon )?bedrock)\b/gi;
 const scrubUpstreamNames = (text: string) => text.replace(UPSTREAM_NAMES, 'the provider');
 
 /**
@@ -611,13 +641,25 @@ function relayStream(reader: Reader, peeked: Uint8Array[],
           continue;
         }
         let r: ReadResult;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          r = await (pending ?? reader.read());
+          const reading = pending ?? reader.read();
+          pending = reading;
+          const idle = new Promise<'idle'>((resolve) => { timer = setTimeout(() => resolve('idle'), streamKeepaliveMs()); });
+          const next = await Promise.race([reading, idle]);
+          if (next === 'idle') {
+            // Between whole events: `push` holds back a partial one in `tail`.
+            ctrl.enqueue(enc.encode(': keepalive\n\n'));
+            return;
+          }
+          r = next;
           pending = null;
         } catch (e) {
           report('error');
           ctrl.error(e);
           return;
+        } finally {
+          clearTimeout(timer);
         }
         if (r.done) {
           push(ctrl, dec.decode(), true);

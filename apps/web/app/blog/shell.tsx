@@ -2,16 +2,18 @@
 // column, on the landing's tokens. A component, not app/blog/layout.tsx: with no post /blog renders the site 404,
 // which brings its own header, and a layout would wrap that in a second one.
 import '../_landing/landing.css';
+import '../_landing/grid.css';
 import './blog.css';
 import { SiteShell } from '../_site/site-chrome';
 import { blogCoverPath } from '@/lib/blog-routes';
 import type { BlogFrontmatter } from '@/lib/blog-schema';
 import type { ReactNode } from 'react';
 
+/** Both blog pages sit on the landing's cell grid, with the footer in its last cell. */
 export function BlogShell({ children }: { children: ReactNode }) {
   return (
-    <SiteShell current="blog" className="pt-blog">
-      <div className="pt-site-wrap">{children}</div>
+    <SiteShell current="blog" className="pt-blog" grid>
+      {children}
     </SiteShell>
   );
 }

@@ -315,6 +315,59 @@ func TestConditionalWrites(t *testing.T) {
 	}
 }
 
+// A conditional write checked the version, then renamed over the file in
+// a second step: writers from the same version could all pass the check
+// and all be acknowledged while one overwrote the others. The check is
+// now part of the rename's transaction. "*" (exists) on a missing file
+// fails instead of creating it.
+func TestConditionalWritesAreAtomic(t *testing.T) {
+	r := newRig(t)
+	if x := r.put("va", "/missing.txt", []byte("x"), url.Values{"if": {"*"}}); x.status != 412 {
+		t.Fatalf("if=* on a missing file: %d %s", x.status, x.body)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/missing.txt"}}, nil); got.status != 404 {
+		t.Fatalf("if=* created the file: %d", got.status)
+	}
+	x := r.put("va", "/f.txt", []byte("base"), nil)
+	if x.status != 201 {
+		t.Fatalf("create: %d %s", x.status, x.body)
+	}
+	if x := r.put("va", "/f.txt", []byte("star"), url.Values{"if": {"*"}}); x.status != 201 {
+		t.Fatalf("if=* on an existing file: %d %s", x.status, x.body)
+	}
+	fp := r.put("va", "/f.txt", []byte("base"), nil).json(t)["entry"].(map[string]any)["fp"].(string)
+	const n = 16
+	var wg sync.WaitGroup
+	won := make(chan string, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			body := fmt.Sprintf("writer %d", i)
+			x := r.put("va", "/f.txt", []byte(body), url.Values{"if": {fp}})
+			switch x.status {
+			case 201:
+				won <- body
+			case 412:
+			default:
+				t.Errorf("writer %d: %d %s", i, x.status, x.body)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(won)
+	var wins []string
+	for b := range won {
+		wins = append(wins, b)
+	}
+	if len(wins) != 1 {
+		t.Fatalf("%d writers from one version acknowledged (%v), want exactly 1", len(wins), wins)
+	}
+	if got := r.do("GET", "va", "read", url.Values{"path": {"/f.txt"}}, nil); string(got.body) != wins[0] {
+		t.Fatalf("the file holds %q, the acknowledged write was %q", got.body, wins[0])
+	}
+}
+
 // Reads at a stamp see the volume as it was then.
 func TestReadAtStamp(t *testing.T) {
 	r := newRig(t)
@@ -421,6 +474,46 @@ func TestSymlinkAndFolderAttrs(t *testing.T) {
 	}
 	if d := es["/d"]; int64(d["mode"].(float64))&0o7777 != 0o700 || int64(d["mtime"].(float64)) != 1600000000000 {
 		t.Fatalf("the folder: %v", d)
+	}
+}
+
+// chmod and touch -m from a mount outside our hosts: the attributes change,
+// the file's bytes and fingerprint do not; a missing path is a 404, a link
+// takes no mode.
+func TestSetattr(t *testing.T) {
+	r := newRig(t)
+	put := r.put("va", "/a/run.sh", []byte("#!/bin/sh\n"), nil).json(t)
+	fp := put["entry"].(map[string]any)["fp"]
+	attr := func(path string, q url.Values) resp {
+		q.Set("path", path)
+		return r.do("POST", "va", "attr", q, nil)
+	}
+	x := attr("/a/run.sh", url.Values{"mode": {"755"}, "mtime_ms": {"1700000000456"}})
+	if x.status != 200 {
+		t.Fatalf("attr: %d %s", x.status, x.body)
+	}
+	e := x.json(t)["entry"].(map[string]any)
+	if int64(e["mode"].(float64))&0o7777 != 0o755 || int64(e["mtime"].(float64)) != 1700000000456 || e["fp"] != fp {
+		t.Fatalf("after attr: %v (fp before %v)", e, fp)
+	}
+	if b := r.do("GET", "va", "read", url.Values{"path": {"/a/run.sh"}}, nil); string(b.body) != "#!/bin/sh\n" {
+		t.Fatalf("the bytes changed: %q", b.body)
+	}
+	if x := attr("/a", url.Values{"mode": {"700"}}); x.status != 200 {
+		t.Fatalf("a folder: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/missing", url.Values{"mode": {"600"}}); x.status != 404 {
+		t.Fatalf("a missing path: %d %s", x.status, x.body)
+	}
+	if x := attr("/a/run.sh", url.Values{}); x.status != 400 {
+		t.Fatalf("nothing to set: %d", x.status)
+	}
+	r.do("POST", "va", "symlink", url.Values{"path": {"/a/l"}, "target": {"run.sh"}}, nil)
+	if x := attr("/a/l", url.Values{"mode": {"600"}}); x.status != 400 {
+		t.Fatalf("a link's mode: %d", x.status)
+	}
+	if x := attr("/a/l", url.Values{"mtime_ms": {"1600000000000"}}); x.status != 200 {
+		t.Fatalf("a link's mtime: %d %s", x.status, x.body)
 	}
 }
 

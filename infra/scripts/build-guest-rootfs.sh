@@ -24,9 +24,14 @@ curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/x86_64/alpine-m
   | tar xz -C "$WORK"
 
 # Configure essentials
+# options: a lost UDP reply costs glibc its default 5 s timeout before it
+# asks again (prod 2026-11-29: 2 of 3,194 fresh API calls from a sandbox
+# stalled 5.03 s in name lookup, everything else ~4 ms). timeout:1 makes
+# that ~1 s; attempts:3 keeps the total before giving up near the default.
 cat > "$WORK/etc/resolv.conf" << 'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
+options timeout:1 attempts:3
 EOF
 echo "aec-sandbox" > "$WORK/etc/hostname"
 cat > "$WORK/etc/inittab" << 'EOF'

@@ -88,9 +88,12 @@ test('an operator-exported PT_INTERNAL_IP lands in host.env, so registration mat
   expect(run({ PT_HOST_IP: '' })).toBe('');
 });
 
-test('without a bundled vmlinux the installer stages the GRUB-pinned kernel, not uname -r', () => {
-  const start = INSTALL.indexOf('  PINNED_KVER=');
-  const end = INSTALL.indexOf('\nfi\n', INSTALL.indexOf('  if [ -n "\\$PINNED_KVER" ]')) + '\n  fi'.length;
+// Only the first host of a control plane without dist/vmlinux stages its own kernel
+// (no fleet kernel exists yet); every later one stages the fleet's or stops
+// (installGuestKernel.guards.test.ts).
+test('the first host without a bundled vmlinux stages the GRUB-pinned kernel, not uname -r', () => {
+  const start = INSTALL.indexOf('    PINNED_KVER=');
+  const end = INSTALL.indexOf('\n    fi\n', INSTALL.indexOf('    if [ -n "\\$PINNED_KVER" ]')) + '\n    fi'.length;
   expect(start).toBeGreaterThan(-1);
   // Render the block as bash sees it, against a temp root with a stub get-vmlinux.sh.
   const block = INSTALL.slice(start, end).replace(/\\\$/g, '$').replace(/\\\\/g, '\\');
@@ -98,13 +101,13 @@ test('without a bundled vmlinux the installer stages the GRUB-pinned kernel, not
     const dir = mkdtempSync(join(tmpdir(), 'guestk-'));
     mkdirSync(join(dir, 'infra', 'scripts'), { recursive: true });
     mkdirSync(join(dir, 'boot'));
-    writeFileSync(join(dir, 'infra', 'scripts', 'get-vmlinux.sh'), 'printf "%s" "${PT_GUEST_KVER:-uname}"\n');
+    writeFileSync(join(dir, 'infra', 'scripts', 'get-vmlinux.sh'), 'printf "GV=%s\\n" "${PT_GUEST_KVER:-uname}"\n');
     writeFileSync(join(dir, 'grub'), grubDefault === null ? '' : `GRUB_DEFAULT="${grubDefault}"\n`);
     if (bootKver) writeFileSync(join(dir, 'boot', `vmlinuz-${bootKver}`), '');
     const script = block.replaceAll('/etc/default/grub', join(dir, 'grub')).replaceAll('"/boot/', `"${dir}/boot/`);
     const out = Bun.spawnSync(['bash', '-c', script], { cwd: dir }).stdout.toString();
     rmSync(dir, { recursive: true, force: true });
-    return out;
+    return out.match(/^GV=(.*)$/m)?.[1] ?? out;
   };
   const pinned = 'Advanced options for Ubuntu>Ubuntu, with Linux 6.8.0-88-generic';
   expect(run(pinned, '6.8.0-88-generic')).toBe('6.8.0-88-generic');

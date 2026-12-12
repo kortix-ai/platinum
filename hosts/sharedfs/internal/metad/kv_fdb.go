@@ -6,8 +6,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log"
 	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,29 +38,147 @@ func init() {
 		}
 		return memRetryable(err)
 	}
-	RegisterKV("fdb", func(arg string) (KV, error) {
-		var err error
-		fdbAPIOnce.Do(func() { err = fdb.APIVersion(730) })
-		if err != nil {
-			return nil, err
-		}
-		var db fdb.Database
-		if arg == "" {
-			db, err = fdb.OpenDefault()
-		} else {
-			db, err = fdb.OpenDatabase(arg)
-		}
-		if err != nil {
-			return nil, err
-		}
-		// 5 s per attempt; bounded retries so a sick cluster surfaces as EIO.
-		db.Options().SetTransactionTimeout(5000)
-		db.Options().SetTransactionRetryLimit(100)
-		return &fdbKV{db: db}, nil
-	})
+	RegisterKV("fdb", openFDB)
 }
 
-type fdbKV struct{ db fdb.Database }
+// FoundationDB client threads.
+//
+// A libfdb_c client runs every transaction of a database handle on one
+// network thread; at a few thousand transactions a second that thread is
+// the limit of the whole process. With client_threads_per_version = N the
+// library loads N copies of an external client, each with its own thread,
+// and serves each database handle on one of them, round robin. metad opens
+// N handles and starts each transaction on the next one.
+//
+// Spreading transactions over handles keeps every guarantee metad relies
+// on, because each is a property of the cluster, not of a handle: a read
+// version includes every commit acknowledged before it was requested,
+// whichever client asked for it (readver.go); versions and versionstamps
+// are cluster-wide, so a read version one handle got can be set on a
+// transaction of another (ReadAt, the liveness lane); a watch fires on any
+// writer's change.
+//
+// SFS_FDB_CLIENTS sets N (default: half the CPUs, at most 4; 1 = one
+// handle on the library's own thread). The external client is the
+// libfdb_c this process loaded; without one it falls back to 1.
+var fdbClients = envInt("SFS_FDB_CLIENTS", min(4, max(1, runtime.NumCPU()/2)))
+
+// fdbThreads: client threads the network was set up with (1 = local client).
+var fdbThreads = 1
+
+func openFDB(arg string) (KV, error) {
+	var err error
+	fdbAPIOnce.Do(func() {
+		if err = fdb.APIVersion(730); err != nil || fdbClients <= 1 {
+			return
+		}
+		lib := loadedFDBLib()
+		if lib == "" {
+			log.Printf("fdb: libfdb_c path not found; 1 client thread")
+			return
+		}
+		o := fdb.Options()
+		if e := o.SetExternalClientLibrary(lib); e != nil {
+			log.Printf("fdb: external client %s: %v; 1 client thread", lib, e)
+			return
+		}
+		if e := o.SetClientThreadsPerVersion(int64(fdbClients)); e != nil {
+			log.Printf("fdb: client_threads_per_version %d: %v", fdbClients, e)
+			return
+		}
+		fdbThreads = fdbClients
+		log.Printf("fdb: %d client threads (external client %s)", fdbThreads, lib)
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The binding caches the handle per cluster file, so only the first one
+	// comes from the file (and keeps it current when coordinators change);
+	// the others are opened from its connection string.
+	var db fdb.Database
+	if arg == "" {
+		db, err = fdb.OpenDefault()
+	} else {
+		db, err = fdb.OpenDatabase(arg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	dbs := []fdb.Database{db}
+	if fdbThreads > 1 {
+		cs, err := clusterString(arg)
+		if err != nil {
+			return nil, err
+		}
+		for len(dbs) < fdbThreads {
+			d, err := fdb.OpenWithConnectionString(cs)
+			if err != nil {
+				return nil, err
+			}
+			dbs = append(dbs, d)
+		}
+	}
+	for _, d := range dbs {
+		// 5 s per attempt; bounded retries so a sick cluster surfaces as EIO.
+		d.Options().SetTransactionTimeout(5000)
+		d.Options().SetTransactionRetryLimit(100)
+	}
+	return &fdbKV{dbs: dbs}, nil
+}
+
+// loadedFDBLib: the path of the libfdb_c this process mapped.
+func loadedFDBLib() string {
+	b, err := os.ReadFile("/proc/self/maps")
+	if err != nil {
+		return ""
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		if i := strings.IndexByte(ln, '/'); i >= 0 && strings.Contains(ln[i:], "/libfdb_c") {
+			return strings.TrimSpace(ln[i:])
+		}
+	}
+	return ""
+}
+
+// clusterString reads the connection string of a cluster file ("" = the
+// client's default: $FDB_CLUSTER_FILE, ./fdb.cluster, the system file).
+func clusterString(path string) (string, error) {
+	if path == "" {
+		path = os.Getenv("FDB_CLUSTER_FILE")
+	}
+	if path == "" {
+		path = "/etc/foundationdb/fdb.cluster"
+		if _, err := os.Stat("fdb.cluster"); err == nil {
+			path = "fdb.cluster"
+		}
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		if ln = strings.TrimSpace(ln); ln != "" && ln[0] != '#' {
+			return ln, nil
+		}
+	}
+	return "", fmt.Errorf("fdb: no connection string in %s", path)
+}
+
+// waitInTxn: an open FoundationDB transaction holds no locks (chunkwait.go).
+func (k *fdbKV) waitInTxn() bool { return true }
+
+type fdbKV struct {
+	dbs  []fdb.Database
+	next atomic.Uint32
+}
+
+// db: the handle (client thread) for the next transaction.
+func (k *fdbKV) db() fdb.Database {
+	if len(k.dbs) == 1 {
+		return k.dbs[0]
+	}
+	return k.dbs[k.next.Add(1)%uint32(len(k.dbs))]
+}
 
 type fdbTx struct {
 	rt     fdb.ReadTransaction
@@ -131,11 +252,15 @@ func (t *fdbTx) SnapGet(key []byte) Future {
 	return fdbFut{t.rt.Snapshot().Get(fdb.Key(key))}
 }
 
+// txnLifeVersions: a transaction's read version trails its commit by at
+// most 5 s of versions (FDB's write transaction lifetime); twice that.
+func (k *fdbKV) txnLifeVersions() int64 { return 10_000_000 }
+
 // VersionClock: FDB versions advance ≈ 1e6 per second of wall time.
 func (k *fdbKV) VersionClock() bool { return true }
 
 func (k *fdbKV) ReadVersion() (int64, error) {
-	tr, err := k.db.CreateTransaction()
+	tr, err := k.db().CreateTransaction()
 	if err != nil {
 		return 0, err
 	}
@@ -198,7 +323,7 @@ func (k *fdbKV) UpdateHi(fn func(Tx) (any, error)) (any, []byte, int, error) {
 }
 
 func (k *fdbKV) ReadHi(fn func(Tx) (any, error)) (any, error) {
-	tr, err := k.db.CreateTransaction()
+	tr, err := k.db().CreateTransaction()
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +352,7 @@ func (k *fdbKV) ReadHi(fn func(Tx) (any, error)) (any, error) {
 }
 
 func (k *fdbKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, error) {
-	tr, err := k.db.CreateTransaction()
+	tr, err := k.db().CreateTransaction()
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -266,7 +391,7 @@ func (k *fdbKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, err
 			return nil, err
 		} else {
 			readStats.grvs.Add(1)
-			noteRV(v, t0.UnixNano())
+			noteRV(v, monoNs(t0))
 			prevRV = v
 		}
 		t1 := time.Now()
@@ -324,14 +449,14 @@ func (k *fdbKV) update(fn func(Tx) (any, error), hi bool) (any, []byte, int, err
 
 func (k *fdbKV) Read(fn func(Tx) (any, error)) (any, error) {
 	readStats.grvs.Add(1)
-	return k.db.ReadTransact(func(rt fdb.ReadTransaction) (any, error) {
+	return k.db().ReadTransact(func(rt fdb.ReadTransaction) (any, error) {
 		return fn(&fdbTx{rt: rt, ro: true})
 	})
 }
 
 func (k *fdbKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
 	ch := make(chan struct{})
-	r, err := k.db.Transact(func(tr fdb.Transaction) (any, error) {
+	r, err := k.db().Transact(func(tr fdb.Transaction) (any, error) {
 		v, err := tr.Get(fdb.Key(key)).Get()
 		if err != nil {
 			return nil, err
@@ -353,11 +478,15 @@ func (k *fdbKV) Watch(key, cur []byte) (<-chan struct{}, func()) {
 	return ch, func() { w.Cancel() }
 }
 
-func (k *fdbKV) Close() { k.db.Close() }
+func (k *fdbKV) Close() {
+	for i := range k.dbs {
+		k.dbs[i].Close()
+	}
+}
 
 // Locate returns the storage servers holding key.
 func (k *fdbKV) Locate(key []byte) ([]string, error) {
-	r, err := k.db.Transact(func(tr fdb.Transaction) (any, error) {
+	r, err := k.db().Transact(func(tr fdb.Transaction) (any, error) {
 		return tr.LocalityGetAddressesForKey(fdb.Key(key)).Get()
 	})
 	if err != nil {
@@ -368,7 +497,7 @@ func (k *fdbKV) Locate(key []byte) ([]string, error) {
 
 // Shards returns the shard boundary keys inside [b, e).
 func (k *fdbKV) Shards(b, e []byte) ([][]byte, error) {
-	ks, err := k.db.LocalityGetBoundaryKeys(fdb.KeyRange{Begin: fdb.Key(b), End: fdb.Key(e)}, 0, 0)
+	ks, err := k.db().LocalityGetBoundaryKeys(fdb.KeyRange{Begin: fdb.Key(b), End: fdb.Key(e)}, 0, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +523,7 @@ func logConflict(tr fdb.Transaction) {
 	}
 }
 
-// most recent read version this process obtained, and when
+// most recent read version this process obtained, and when (monoNs)
 type rvAt struct{ v, at int64 }
 
 var lastRVp atomic.Pointer[rvAt]
@@ -449,7 +578,7 @@ func (k *fdbKV) cachedRV(notBefore int64, force bool) (int64, error) {
 		t0 := time.Now()
 		rvFlight = ch
 		rvMu.Unlock()
-		tr, err := k.db.CreateTransaction()
+		tr, err := k.db().CreateTransaction()
 		if err == nil {
 			v, err = tr.GetReadVersion().Get()
 		}
@@ -457,7 +586,7 @@ func (k *fdbKV) cachedRV(notBefore int64, force bool) (int64, error) {
 		readStats.fresh.Add(1)
 		txStats.grv.add(time.Since(t0))
 		if err == nil {
-			noteRV(v, t0.UnixNano())
+			noteRV(v, monoNs(t0))
 		}
 		rvMu.Lock()
 		rvFlight = nil
@@ -475,7 +604,7 @@ func (k *fdbKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, e
 			last = err
 			continue
 		}
-		tr, err := k.db.CreateTransaction()
+		tr, err := k.db().CreateTransaction()
 		if err != nil {
 			return nil, 0, err
 		}
@@ -504,5 +633,5 @@ func (k *fdbKV) ReadAt(notBefore int64, fn func(Tx) (any, error)) (any, int64, e
 
 func recentRV() (int64, bool) {
 	v, at := lastRVGet()
-	return v, v > 0 && time.Since(time.Unix(0, at)) < time.Second
+	return v, v > 0 && monoNs(time.Now())-at < int64(time.Second)
 }

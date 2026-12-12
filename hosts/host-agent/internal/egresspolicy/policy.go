@@ -13,10 +13,17 @@
 // first-match-wins, so that is expressed purely by emission order:
 //
 //  1. drop  → the sandbox /16          (cross-tenant, never overridable)
-//  2. accept→ DNS resolvers, port 53   (only when domain filtering is on)
+//  2. accept→ DNS resolvers, port 53   (only a policy that is NOT default-deny;
+//     under default-deny every :53 packet is
+//     redirected to the host's resolver,
+//     see DNSRedirectRules)
 //  3. accept→ every Allow CIDR         (allow wins because it is emitted first)
-//  4. drop  → every Deny CIDR          ('0.0.0.0/0' here = default-deny)
-//  5. accept                           (terminal: absent policy, egress is open)
+//  4. drop  → every Deny CIDR          ('0.0.0.0/0' here = default-deny), each
+//     preceded by a rate-limited NFLOG copy
+//     when the caller asks for one
+//  5. accept                           (terminal: absent policy, egress is open;
+//     a WebOnly policy drops here instead,
+//     after a rate-limited NFLOG copy)
 //
 // ── Why the host re-validates ───────────────────────────────────────────────
 // Every CIDR reaches `nft ... ip daddr <cidr> ...` in root argv, where nft
@@ -58,6 +65,14 @@ type Wire struct {
 	// the control plane hands out (upstream.go), except for Bypass hosts.
 	Upstream bool     `json:"upstream"`
 	Bypass   []string `json:"bypass"`
+	// WebOnly (requires Upstream): the sandbox reaches the internet through
+	// the egress proxy alone, TCP :80/:443. Every other packet it sends is
+	// dropped, except DNS to the AllowDNS resolvers. The control plane sets it
+	// for a managed-proxy browser (apps/api/src/api/network.ts
+	// browserResidential): without it Chromium's other ports (a page on :8080,
+	// Google's GCM on :5228) and its DNS left from this host's address. An
+	// agent that predates the field ignores it and leaves those open, as before.
+	WebOnly bool `json:"webOnly"`
 }
 
 // Rule is a per-host request transform.
@@ -91,6 +106,9 @@ type Policy struct {
 	// to a host matching Bypass (same domain syntax as Domains).
 	Upstream bool
 	Bypass   []string
+	// WebOnly: nothing leaves the sandbox past the egress chain but DNS to
+	// AllowDNS; its :80/:443 are redirected to the proxy before the chain.
+	WebOnly bool
 
 	// raw copies, kept so the nft builder emits exactly the strings that were
 	// validated rather than re-formatting a netip.Prefix into something subtly
@@ -216,10 +234,10 @@ func Parse(w Wire) (*Policy, error) {
 			return nil, fmt.Errorf("mode must be allow|deny")
 		}
 		w.Domains, w.AllowDNS, w.Rules, w.Proxy = nil, nil, nil, false
-		w.Upstream, w.Bypass = false, nil
+		w.Upstream, w.Bypass, w.WebOnly = false, nil, false
 	}
 
-	p := &Policy{Proxy: w.Proxy, Upstream: w.Upstream}
+	p := &Policy{Proxy: w.Proxy, Upstream: w.Upstream, WebOnly: w.WebOnly}
 	var err error
 	if p.Allow, p.allowRaw, err = parseCIDRList(w.Allow, "allow"); err != nil {
 		return nil, err
@@ -294,6 +312,15 @@ func Parse(w Wire) (*Policy, error) {
 			return nil, fmt.Errorf("bypass: %w", err)
 		}
 		p.Bypass = append(p.Bypass, n)
+	}
+	// WebOnly is a narrowing of the upstream's datapath: on its own there is no
+	// proxy to carry :80/:443, and an address allow would read as "this address
+	// on every port" while the chain's terminal drop refuses it.
+	if w.WebOnly && !w.Upstream {
+		return nil, fmt.Errorf("webOnly requires upstream")
+	}
+	if w.WebOnly && len(p.Allow) > 0 {
+		return nil, fmt.Errorf("webOnly admits no address allow (%d given)", len(p.Allow))
 	}
 	// Domain filtering without a default-deny is a no-op that READS like a
 	// restriction. The CP rejects it; refuse it here too rather than install a
@@ -458,8 +485,63 @@ func (p *Policy) AllowsDomainAddress(addr netip.Addr) bool {
 //     arms the proxy but grants no DNS. There, a lookup per refused server
 //     name would let the guest make the HOST query any name it likes, which
 //     is a DNS channel out of a sandbox whose policy grants none.
+//
+// Under default-deny the guest's DNS is the host resolver, which answers only
+// allow-listed names (DNSRedirectRules). A host lookup of a guest-chosen server
+// name would then be the one DNS channel left, so it is refused whatever
+// AllowDNS says: a CIDR-allowed host is reached by address under default-deny.
 func (p *Policy) ResolvesRefusedNames() bool {
-	return p != nil && len(p.Allow) > 0 && (len(p.AllowDNS) > 0 || !p.defaultDeny())
+	return p != nil && len(p.Allow) > 0 && !p.defaultDeny()
+}
+
+// DomainAddressOK reports whether a name the policy admits may be answered
+// with, or dialed at, addr. It is the one test shared by the host resolver's
+// answers (what the guest learns) and the proxy's domain dial (what the host
+// connects to), so the two cannot disagree. Under default-deny an address must
+// be public, or inside an explicit address allow: an allow-listed name whose
+// DNS points at a private, loopback, link-local or CGNAT address is a DNS
+// rebinding attempt, and the guest could not reach that address directly
+// either. A default-open policy keeps CheckDialable's parity with the forward
+// path, which reaches RFC 1918 space.
+func (p *Policy) DomainAddressOK(addr netip.Addr) bool {
+	if p == nil || CheckDialable(addr) != nil || !p.AllowsDomainAddress(addr) {
+		return false
+	}
+	if !p.defaultDeny() {
+		return true
+	}
+	addr = canonical(addr)
+	for _, a := range p.Allow {
+		if a.Contains(addr) {
+			return true
+		}
+	}
+	return IsPublicAddr(addr)
+}
+
+// IsPublicAddr reports whether addr is a globally routable IPv4 or IPv6
+// unicast address: not private, CGNAT, loopback, link-local, multicast,
+// documentation-free reserved space or the sandbox bridge.
+func IsPublicAddr(a netip.Addr) bool {
+	a = canonical(a)
+	if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || CheckDialable(a) != nil {
+		return false
+	}
+	for _, p := range nonPublic {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
+}
+
+// nonPublic is what IsGlobalUnicast and IsPrivate leave out: shared, IETF and
+// benchmarking space that no public name should resolve to.
+var nonPublic = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("2001:db8::/32"),
 }
 
 // AllowedAddress returns the first of addrs that an explicit address allow
@@ -708,7 +790,25 @@ func canonical(a netip.Addr) netip.Addr {
 //
 // Emission order IS the policy (see the package comment). Rule 1 is the
 // cross-tenant drop and is not overridable by anything a tenant can express.
-func (p *Policy) FilterRules() [][]string {
+func (p *Policy) FilterRules() [][]string { return p.FilterRulesLogged("") }
+
+// DropLogGroup is the NFLOG group the per-sandbox chains copy dropped packets
+// to. The host agent is its only listener (cmd/host-agent/egressblocked.go).
+const DropLogGroup = 4210
+
+// DropLogRule is the statement that copies a packet about to be dropped to the
+// host agent: at most 10 a second (burst 20) per rule, so a flood costs the
+// host a fixed amount whatever the guest sends. `log` is not a verdict; the
+// drop that follows it still runs for every packet.
+func DropLogRule(prefix string) []string {
+	return []string{"limit", "rate", "10/second", "burst", "20", "packets",
+		"log", "group", fmt.Sprint(DropLogGroup), "prefix", fmt.Sprintf("%q", prefix)}
+}
+
+// FilterRulesLogged is FilterRules with each deny drop preceded by a
+// DropLogRule carrying logPrefix. An empty prefix adds no log rule (no
+// listener on this host).
+func (p *Policy) FilterRulesLogged(logPrefix string) [][]string {
 	rules := [][]string{
 		{"ip", "daddr", BridgeSubnet.String(), "drop"},
 	}
@@ -724,7 +824,13 @@ func (p *Policy) FilterRules() [][]string {
 	// be looked up. Scoped to :53 rather than the whole address (which is what
 	// a blanket /32 allow would do) so it cannot double as a DNS-over-HTTPS
 	// tunnel to the same host on :443.
+	// Under default-deny :53 never reaches this chain: it is redirected to the
+	// host resolver (DNSRedirectRules), and an accept here would only reopen
+	// the resolvers as a tunnel if that redirect were ever missing.
 	for _, d := range p.dnsRaw {
+		if p.defaultDeny() {
+			break
+		}
 		rules = append(rules,
 			[]string{"ip", "daddr", d, "udp", "dport", "53", "accept"},
 			[]string{"ip", "daddr", d, "tcp", "dport", "53", "accept"},
@@ -734,11 +840,27 @@ func (p *Policy) FilterRules() [][]string {
 		rules = append(rules, []string{"ip", "daddr", a, "accept"})
 	}
 	for _, d := range p.denyRaw {
+		if logPrefix != "" {
+			rules = append(rules, append([]string{"ip", "daddr", d}, DropLogRule(logPrefix)...))
+		}
 		rules = append(rules, []string{"ip", "daddr", d, "drop"})
 	}
 	// Terminal verdict. Explicit rather than falling through to the generic
 	// forward chain so the chain's meaning is readable in `nft list ruleset`
 	// without knowing what follows the jump.
+	//
+	// WebOnly ends in a drop instead. Its :80/:443 never reach this chain (the
+	// nat redirect takes them to the proxy first, see RedirectRules), and DNS
+	// to its resolvers was accepted above, so what is left is TCP to any other
+	// port, ICMP and DNS to other resolvers: all of it would leave from this
+	// host's address, around the upstream. Parse refuses an address allow with
+	// it, so nothing above reopens another port.
+	if p.WebOnly {
+		if logPrefix != "" {
+			rules = append(rules, DropLogRule(logPrefix))
+		}
+		return append(rules, []string{"drop"})
+	}
 	rules = append(rules, []string{"accept"})
 	return rules
 }
@@ -761,6 +883,24 @@ func (p *Policy) RedirectRules(vmIP string, proxyPort int) [][]string {
 		"tcp", "dport", "{ 80, 443 }",
 		"redirect", "to", fmt.Sprintf(":%d", proxyPort),
 	}}
+}
+
+// DNSRedirectRules returns the nat prerouting rules that send every DNS query
+// of this sandbox, to any address, to the host resolver on dnsPort, or nil
+// when the policy is not default-deny. A default-deny policy grants names only
+// through its domain allow-list, and the host resolver is what enforces that
+// for DNS: it answers allow-listed names and refuses every other one, so a
+// query to 1.1.1.1, 8.8.8.8 or a resolver of the guest's choosing carries no
+// data out (no tunnel). An open or deny-list policy restricts no name, so its
+// DNS is left alone.
+func (p *Policy) DNSRedirectRules(vmIP string, dnsPort int) [][]string {
+	if !p.defaultDeny() {
+		return nil
+	}
+	return [][]string{
+		{"ip", "saddr", vmIP, "udp", "dport", "53", "redirect", "to", fmt.Sprintf(":%d", dnsPort)},
+		{"ip", "saddr", vmIP, "tcp", "dport", "53", "redirect", "to", fmt.Sprintf(":%d", dnsPort)},
+	}
 }
 
 // FingerprintHash is the only form of the fingerprint that may be logged,
@@ -822,6 +962,11 @@ func (p *Policy) Fingerprint() string {
 	w("r=", rs)
 	w("b=", p.Bypass)
 	fmt.Fprintf(&b, "u=%v;p=%v", p.Upstream, p.Proxy)
+	// Only when set, so every policy without it fingerprints exactly as before
+	// the field existed.
+	if p.WebOnly {
+		b.WriteString(";w=true")
+	}
 	return b.String()
 }
 

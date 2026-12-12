@@ -430,17 +430,36 @@ type Mount struct {
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
 	drainBps atomic.Int64
+	// fixedNs is an EWMA of the part of this mount's commits that does not
+	// scale with their bytes (noteFixed), nanoseconds; 0 until the first.
+	fixedNs atomic.Int64
 	// commitSince is when the commit try in flight began (a monoclock
 	// stamp; 0: none). Set and cleared by commitEpochFinish, under commitMu.
 	commitSince atomic.Int64
+	// failedAt is when the last commit try failed (noteFailure; a monoclock
+	// stamp, 0: none): a breach of the RPO alerts at once only after a try
+	// failed (breachDue), not while the first one still retries.
+	failedAt atomic.Int64
 	// rpoAlert throttles the vold.rpo_breach alert, rpoRiskAlert the
-	// vold.rpo_at_risk one and bpAlert vold.rpo_backpressure (unix nanos).
+	// vold.rpo_at_risk warning and bpAlert vold.rpo_backpressure (unix nanos).
 	rpoAlert     atomic.Int64
 	rpoRiskAlert atomic.Int64
 	bpAlert      atomic.Int64
+	// The backpressure episode (bp set until it lifts, setRate): whether
+	// its at-risk and backpressure warnings were raised (once an episode),
+	// when it began (monoclock; 0: none) and the most it held unsaved, for
+	// the line that says it lifted.
+	riskWarned, bpWarned atomic.Bool
+	bpSince              atomic.Int64
+	bpPeakAge            atomic.Int64
+	bpPeakDirty          atomic.Int64
 	// rpoCuts counts the cadence commits taken crash-consistently because
 	// the RPO's cut deadline passed (or the guest's sync timed out).
 	rpoCuts atomic.Int64
+	// fixed is when this mount's commits replayed a journal (no brake
+	// shortens that), replays what those replays cost (fixedcost.go).
+	fixed   fixedStages
+	replays replayCosts
 	// dropped is the warning of a close that dropped unsaveable changes: a
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.

@@ -1,0 +1,167 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-s3-write-budget",
+ "pr": 4343,
+ "commit": "a43216dd96437e083b520621c206ba488102142f",
+ "claim": "S3 object writes get a per-org budget of 200/s (burst 400) of their own: an org sustained 199.9 PutObject/s against 22/s before, and sandbox creates kept their tokens during an S3 flood.",
+ "metrics": [
+  {
+   "name": "PutObject/s one org sustains, offered 200/s for 30 s, default limits",
+   "unit": "ops/s",
+   "before": 22,
+   "after": 199.9,
+   "n_before": 6000,
+   "n_after": 6000,
+   "where": "bench",
+   "source": "bun lt/lt.ts RUN put 200 30 lt-a; before on origin/main 7c9bce0b0 (659 of 6000 answered 200, 5341 503 SlowDown), after on a43216dd9 (6000 of 6000 answered 200). Rig jang: scratch Postgres 16 (not prod), the control plane of the named commit, a sharedfs metad (FDB), shared-volume buckets; pg_stat_statements and pg_stat_database deltas."
+  },
+  {
+   "name": "sandbox creates and stops refused 429 by the org's write limit during an S3 PUT flood at 400/s",
+   "unit": "requests",
+   "before": 58,
+   "after": 0,
+   "n_before": 60,
+   "n_after": 60,
+   "where": "bench",
+   "source": "bun lt/lt.ts RUN mixed 400 30 lt-a: a create and a stop a second as the flooding org; origin/main 7c9bce0b0: 29 creates and 29 stops 429; a43216dd9: all 60 passed the limiter (404 template_not_found / sandbox_not_found). Rig jang: scratch Postgres 16 (not prod), the control plane of the named commit, a sharedfs metad (FDB), shared-volume buckets; pg_stat_statements and pg_stat_database deltas."
+  },
+  {
+   "name": "DeleteObjects keys/s one org sustains, 10 calls of 1000 keys in flight, default limits",
+   "unit": "keys/s",
+   "before": 221.9,
+   "after": 1944.2,
+   "n_before": 6000,
+   "n_after": 60000,
+   "where": "bench",
+   "source": "bun lt/lt.ts RUN del 10 1000 6000|60000 lt-del after seeding the keys; before origin/main 7c9bce0b0 (6000 keys), after a43216dd9 (60000 keys). Rig jang: scratch Postgres 16 (not prod), the control plane of the named commit, a sharedfs metad (FDB), shared-volume buckets; pg_stat_statements and pg_stat_database deltas."
+  },
+  {
+   "name": "Postgres client statements/s at the DeleteObjects ceiling (FK checks, sampler excluded)",
+   "unit": "statements/s",
+   "after": 3967,
+   "n": 60000,
+   "where": "bench",
+   "source": "pg_stat_statements calls over the a43216dd9 DeleteObjects run above: 2 statements a key (the files API's volume read, the per-key volume_s3_objects delete) and ~1908 audit rows/s; Postgres CPU 0.23 cores, WAL 1977 KiB/s, 0 lock-wait samples of 123. Rig jang: scratch Postgres 16 (not prod), the control plane of the named commit, a sharedfs metad (FDB), shared-volume buckets; pg_stat_statements and pg_stat_database deltas."
+  },
+  {
+   "name": "Postgres statements/s at PutObject 200/s",
+   "unit": "statements/s",
+   "after": 1017,
+   "n": 6000,
+   "where": "bench",
+   "source": "pg_stat_statements calls over the a43216dd9 put 200 run: 5 a PutObject (3 volume reads, the spend gate, the volume_s3_objects upsert); Postgres CPU 0.09 cores, WAL 268 KiB/s, 0 lock-wait samples of 120. Rig jang: scratch Postgres 16 (not prod), the control plane of the named commit, a sharedfs metad (FDB), shared-volume buckets; pg_stat_statements and pg_stat_database deltas."
+  },
+  {
+   "name": "audit_events rows one 1000-key DeleteObjects writes",
+   "unit": "rows",
+   "before": 1000,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/api/volumeS3.int.test.ts case 'a 1000-key DeleteObjects writes one audit row', counting volume.file.remove rows for the org after flushAudit: 1000 with the fix reverted (the 6633137 test against d09e5aa5f's volumeS3.ts, audit.ts, internalRequest.ts), 1 on 66331375268. Local scratch Postgres 16 on a Mac (not prod), a sharedfs metad built from source."
+  },
+  {
+   "name": "audit_events rows one retention pass deletes from an org 44,000 rows past its cap",
+   "unit": "rows",
+   "before": 20000,
+   "after": 44000,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/auditRetentionIndex.int.test.ts case 'one pass drains an org backlog of several batches': 45,000 rows, cap 1,000; d09e5aa5f's auditRetention.ts deletes one 20,000-row batch, 66331375268 deletes all 44,000 in one pass. Local scratch Postgres 16 on a Mac (not prod)."
+  },
+  {
+   "name": "rows/s the per-org trim statement deletes, 15 batches of 20,000 from a 310,000-row org at cap 10,000",
+   "unit": "rows/s",
+   "after": 612000,
+   "n": 15,
+   "where": "local",
+   "source": "psql \\timing over auditTrimOrgQuery's DELETE on a scratch Postgres 16 on a Mac, warm cache, audit_org_live_time_idx applied: 300,000 rows in 490 ms (19.6-51.5 ms a statement). Not prod: prod's Postgres reads its heap off disk, so this is the statement's floor, not its prod time."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/volumeS3.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://s3lt@127.0.0.1:55611/s3lt bun test src/api/volumeS3.int.test.ts src/writeLimit.test.ts src/orgMutLimits.test.ts src/orgMutationLimit.test.ts (43 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "The new case 'S3 object writes draw the org's S3 write budget, never its mutation budget' run against origin/main 7c9bce0b0 on the same rig: fail (11 lines differ: the PUTs after the first answer 503 SlowDown with the mutation budget at 1/1)"
+  },
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.object_roundtrip",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=~/s3lt/giga-targets.json python3 verify/giga/giga.py run --target local --check volume.s3.object_roundtrip (the rig control plane of a43216dd9)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.object_store",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=~/s3lt/giga-targets.json python3 verify/giga/giga.py run --target local --check volume.s3.object_store (the rig control plane of a43216dd9)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/api/volumeS3.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:5432/s3audit_scratch bun test src/api/volumeS3.int.test.ts -t '1000-key DeleteObjects' (1 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With d09e5aa5f's volumeS3.ts, audit.ts and internalRequest.ts: fail, Expected 1, Received 1000 audit rows"
+  },
+  {
+   "id": "apps/api/src/auditRetentionIndex.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:5432/s3audit_scratch bun test src/auditRetentionIndex.int.test.ts src/auditRetentionCadence.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With d09e5aa5f's auditRetention.ts the drain case fails: Expected 44000, Received 20000"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "a43216dd96437e083b520621c206ba488102142f",
+   "detail": "PutObject 200/s and 1000/s (per-org override), DeleteObjects at its ceiling, and a PUT flood with creates, against the rig control plane of this commit and against origin/main 7c9bce0b0; no errors other than the intended 503 SlowDown; 0 Postgres lock waits in every run",
+   "source": "bun lt/lt.ts on the jang rig (results.jsonl there), scratch Postgres 16",
+   "result": "pass"
+  },
+  {
+   "kind": "giga",
+   "commit": "a43216dd96437e083b520621c206ba488102142f",
+   "detail": "volume.s3.object_roundtrip and volume.s3.object_store PASS against the rig control plane of this commit (runs 20261209T120817-74d7f0 and 20261209T120818-926c56); not a lane or Dev run",
+   "source": "python3 verify/giga/giga.py run --target local --check volume.s3.object_roundtrip, then --check volume.s3.object_store",
+   "result": "pass"
+  },
+  {
+   "kind": "bench",
+   "commit": "66331375268990040bd1f9d1ac8dae1b08335b24",
+   "detail": "1000-key DeleteObjects: 1 audit row (1000 before); one retention pass drained 44,000 rows of one org (20,000 before); trim statement 612,000 rows/s on a local scratch Postgres 16",
+   "source": "bun test on a local scratch Postgres 16 (s3audit_scratch, dropped after) and psql \\timing; not the jang rig",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a giga check that fails without this change",
+   "why": "no check in verify/giga drives S3 writes past 20/s or a create during an S3 flood; the two S3 checks run pass on both sides, and the integration test above is the discriminating one"
+  },
+  {
+   "what": "pre-prod gate and a live-dev run",
+   "why": "measured on the jang rig only; the gate was not run on this head"
+  },
+  {
+   "what": "prod Postgres headroom",
+   "why": "the rig Postgres is local and not prod; prod's control-plane database is managed Postgres in another region, so these numbers are headroom indicators only. With a 20 ms round trip added (a TCP delay proxy) this commit's DeleteObjects ran at 1335 keys/s and 2730 statements/s"
+  },
+  {
+   "what": "the retention pass's statement time on prod's audit_events",
+   "why": "measured on a local scratch Postgres only. The pass keeps up with a 500/s org (30,000 rows a 60 s pass, two 20,000-row batches) while each trim statement finishes inside 10 s of its 20 s budget; on prod that statement time was not measured"
+  }
+ ],
+ "rollback": "Revert the PR, or set PT_ORG_S3_WRITE_RATE to a lower rate (0 disables the S3 budget) or a per-org s3MutRatePerS in limits.org_overrides; no migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4343",
+  "https://github.com/kortix-ai/platinum/pull/4344"
+ ]
+}

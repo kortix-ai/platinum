@@ -34,6 +34,11 @@ type freshChunk struct {
 	raw   []byte
 	bare  bool   // stored as its raw bytes because they do not compress
 	state []byte // sha256 state after raw (nil: unknown)
+	// base: the chunk a delta PUT laid its ranges over ("" none), and the
+	// extent [lo, hi) of the ranges: outside it raw is base's bytes, so
+	// the upload reuses base's FastCDC pieces there (delta.go reuseCuts)
+	base   string
+	lo, hi int
 }
 
 // freshMax bounds the raw bytes held for queued uploads, across every org
@@ -42,12 +47,24 @@ const freshMax = 256 << 20
 
 var freshTotal atomic.Int64
 
-func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
+// freshFull counts chunks not kept because freshMax was reached (their
+// upload reads them back).
+var freshFull atomic.Int64
+
+func (s *ChunkStore) addFresh(sha string, fc *freshChunk) { s.keepFresh(sha, fc) }
+
+// keepFresh is addFresh, reporting whether fc was kept (false: one is
+// kept already, or the budget is spent).
+func (s *ChunkStore) keepFresh(sha string, fc *freshChunk) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := int64(len(fc.raw))
-	if s.fresh[sha] != nil || freshTotal.Load()+n > freshMax {
-		return
+	if s.fresh[sha] != nil {
+		return false
+	}
+	if freshTotal.Load()+n > freshMax {
+		freshFull.Add(1)
+		return false
 	}
 	if s.fresh == nil {
 		s.fresh = map[string]*freshChunk{}
@@ -55,6 +72,7 @@ func (s *ChunkStore) addFresh(sha string, fc *freshChunk) {
 	s.fresh[sha] = fc
 	s.freshBytes += n
 	freshTotal.Add(n)
+	return true
 }
 
 // takeFresh hands the upload what the chunk's PUT kept, once.

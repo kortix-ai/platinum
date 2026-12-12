@@ -1,0 +1,95 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-cold-handout-one-trip",
+ "pr": 4448,
+ "commit": "524369023f03c3cfa76029ea13d4e80a0b272084",
+ "claim": "A cold browser create hands out its browser in 1 database round trip instead of 6: 5 fewer, about 48 ms at Prod us-east's 9.5 ms a round trip (7 -> 2 with a maximum run time).",
+ "metrics": [
+  {
+   "name": "sequential DB round trips from the ready mark to the answer, restored cold create",
+   "unit": "round trips",
+   "before": 6,
+   "after": 1,
+   "n": 5,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55923/pt_test_coldhandout_a242 bun test src/browsers/coldHandOut.int.test.ts (every DB reply held 10 ms, test/roundTrips.ts; before = the same create with the hand-out transaction made to fail, which takes the old steps)"
+  },
+  {
+   "name": "sequential DB round trips from the ready mark to the answer, cold-booted create",
+   "unit": "round trips",
+   "before": 6,
+   "after": 1,
+   "n": 5,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/coldHandOut.int.test.ts"
+  },
+  {
+   "name": "sequential DB round trips from the clock restart to the answer, create with max_duration_minutes",
+   "unit": "round trips",
+   "before": 7,
+   "after": 2,
+   "n": 5,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/coldHandOut.int.test.ts"
+  },
+  {
+   "name": "sequential DB round trips of the whole createBrowser call, restored cold create (sandbox layer faked)",
+   "unit": "round trips",
+   "before": 14,
+   "after": 9,
+   "n": 5,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/coldHandOut.int.test.ts"
+  },
+  {
+   "name": "median createBrowser time with every DB reply held 10 ms, restored cold create",
+   "unit": "ms",
+   "before": 160,
+   "after": 103,
+   "n": 5,
+   "where": "local",
+   "source": "cd apps/api && bun test src/browsers/coldHandOut.int.test.ts ([cold-hand-out] log line)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/coldHandOut.int.test.ts: one round trip from the hand-out to the answer; the same row, billing, events, clock, answer and CDP token as step by step; a browser deleted before or during the hand-out, or failed, answers and cleans up as step by step; a warm-pool fill",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/coldHandOut.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "service.ts reverted to main: 10 of 10 tests fail; the hand-out took 6, 6 and 7 round trips where 1, 1 and 2 are expected, and no hand-out transaction was sent (0 where 1 is expected)"
+  },
+  {
+   "id": "verify/giga/checks_browser_events.py::browsers.events",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py list registers it (correctness, browsers, heavy); python3 -m pytest verify/giga/test_browser_events.py: 5 passed. Live it creates a cold browser and asserts browser.created then browser.ready (seq 1, 2, its sandbox) through delete; it runs at the pre-prod gate",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "524369023f03c3cfa76029ea13d4e80a0b272084",
+   "result": "pass",
+   "detail": "Local CI-equivalent runs, one process per file, on a migrated throwaway Postgres 16 after merging main: the new file (10 tests) and 15 browser, warm-pool, events, lifecycle, persist, timing and guard suites (260 tests) pass; tsc --noEmit clean",
+   "source": "cd apps/api && printf '%s\\n' src/browsers/coldHandOut.int.test.ts src/browsers/warmPool.fastClaim.int.test.ts src/api/browsers.int.test.ts | bash scripts/test-files.sh /tmp/out 1"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a live run of browsers.events and browsers.lifecycle with this change, and the pre-prod gate on this head",
+   "why": "this change was made without touching Dev, Staging or Prod; the release gate runs both checks on staging's head with every merged change before promote-prod"
+  },
+  {
+   "what": "the Prod effect on POST /v1/browsers latency",
+   "why": "needs the release; read after it from the [browser-timing] rest= field and the create p50 in us-east"
+  }
+ ],
+ "rollback": "git revert the PR; no flag, no migration. A hand-out transaction that fails already takes the old steps one by one",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4448",
+  "apps/api/src/browsers/coldHandOut.int.test.ts"
+ ]
+}
