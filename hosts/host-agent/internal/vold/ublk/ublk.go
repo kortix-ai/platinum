@@ -74,7 +74,6 @@ const (
 
 	attrReadOnly      = 1 << 0
 	attrVolatileCache = 1 << 2
-	attrFUA           = 1 << 3
 
 	paramBasic   = 1 << 0
 	paramDiscard = 1 << 1
@@ -410,8 +409,6 @@ func Create(cfg Config, h Handler) (*Device, error) {
 	attrs := uint32(attrVolatileCache)
 	if cfg.ReadOnly {
 		attrs |= attrReadOnly
-	} else {
-		attrs |= attrFUA
 	}
 	p := params{Len: uint32(unsafe.Sizeof(params{})), Types: paramBasic}
 	p.Basic = paramBasicT{Attrs: attrs, LogicalBsShift: 9, PhysicalBsShift: 12, IOOptShift: 12, IOMinShift: 9,
