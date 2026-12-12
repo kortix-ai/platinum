@@ -1525,7 +1525,7 @@ function blockSides(vol: VolumeRecord): BlockSides {
  * does not fit the org's largest block volume.
  */
 async function blockClass(vol: VolumeRecord): Promise<{ gib: number; bytes: number; files: number } | { tooLarge: string }> {
-  const m = await retrying(() => sfsMeter(vol.id, 10_000));
+  const m = await sfsMeter(vol.id, 10_000);
   const { volNewGiB, volMaxGiB } = volLimits(vol.orgId);
   const gib = classFor(Number(m.bytes), Number(m.files), volNewGiB, volMaxGiB);
   if (gib === null) return { tooLarge: `it holds ${m.bytes} bytes in ${m.files} entries, more than a ${volMaxGiB} GiB block volume of this organization takes` };
@@ -1597,7 +1597,7 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   // 1: the block side's size, and its history.
   const born = !vol.headCommitId;
   try {
-    const want = await blockClass(vol);
+    const want = await retrying(() => blockClass(vol));
     if ('tooLarge' in want) return stop('blocked', 'check', `too_large: ${want.tooLarge}`);
     guard.check();
     if (born) {
