@@ -11,7 +11,11 @@ import { SINGLE_PUT_MAX_BYTES } from '../vol/limits';
 
 const MiB = 1024 * 1024;
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
-const sizes = process.argv.slice(2).map(Number);
+// --create-only: the S3 request carries If-None-Match: *, so the plan and its
+// commit are bound to the volume's head (base_id = stat('/').commit_id).
+const createOnly = process.argv.includes('--create-only');
+const sizes = process.argv.slice(2).filter((a) => !a.startsWith('--')).map(Number);
+const HEAD = 'c0ffee00head';
 
 function source(n: number, seed: number): Uint8Array {
   const b = new Uint8Array(n);
@@ -57,15 +61,20 @@ const dispatch = async (req: Request): Promise<Response> => {
     committed = true;
     return Response.json({ commit_id: 'mine' });
   }
-  if (req.method === 'GET' && p === '/files/stat') return Response.json({ type: 'file', size: all.byteLength, version: new URL(req.url).searchParams.get('at') === 'mine' ? 'v-new' : 'other-writer' });
+  if (req.method === 'GET' && p === '/files/stat') {
+    const q = new URL(req.url).searchParams;
+    if (q.get('path') === '/') return Response.json({ type: 'dir', size: 0, commit_id: HEAD });
+    return Response.json({ type: 'file', size: all.byteLength, version: q.get('at') === 'mine' ? 'v-new' : 'other-writer' });
+  }
   return new Response(`unexpected ${req.method} ${p}`, { status: 500 });
 };
 
 const segments = parts.map((p) => ({ open: () => new Response(p).body!, size: p.byteLength }));
-const version = await __writeToVolumeForTests(dispatch, { fsType: 'ext4' }, '/f.bin', segments, null);
+const version = await __writeToVolumeForTests(dispatch, { fsType: 'ext4' }, '/f.bin', segments, null, createOnly ? { 'if-none-match': '*' } : undefined);
 const missing = [...want].filter((s) => !got.has(s)).length;
-if (version !== 'v-new' || !committed || missing || got.size !== want.size) {
-  console.error(`version=${version} committed=${committed} missing=${missing} sent=${got.size}/${want.size}`);
+const wantBase = createOnly ? HEAD : null;
+if (version !== 'v-new' || !committed || missing || got.size !== want.size || planBase !== wantBase) {
+  console.error(`version=${version} committed=${committed} missing=${missing} sent=${got.size}/${want.size} plan base_id=${JSON.stringify(planBase)} want ${JSON.stringify(wantBase)}`);
   process.exit(1);
 }
 console.log('ok');

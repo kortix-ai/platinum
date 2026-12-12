@@ -1581,8 +1581,8 @@ async function writeToVolume(c: Ctx, vol: { fsType?: string | null }, path: stri
 }
 
 /** writeToVolume on a stand-in files API (`dispatch`), for tests. */
-export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null): Promise<string> {
-  const c = { req: new Request('http://localhost'), dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
+export function __writeToVolumeForTests(dispatch: Dispatch, vol: { fsType?: string | null }, path: string, segments: Segment[], blocks: string[] | null, headers?: Record<string, string>): Promise<string> {
+  const c = { req: new Request('http://localhost', { headers }), dispatch, auth: { orgId: 'org_test', apiKeyId: null }, bucket: 'vol', fwd: new Headers(), volumeRead: () => null } as unknown as Ctx;
   return writeToVolume(c, vol, path, segments, blocks);
 }
 
@@ -1614,9 +1614,9 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: readonly S
   const putSlots = slots(BLOCK_PUTS_IN_FLIGHT);
   const readSlots = slots(SEGMENTS_IN_FLIGHT);
   const claimed = new Set<string>();
-  const sendSegment = async (sg: Segment, base: number) => {
+  const sendSegment = async (sg: Segment, first: number) => {
     const count = Math.ceil(sg.size / BLOCK);
-    const mine = all.slice(base, base + count).filter((sha) => missing.has(sha) && !claimed.has(sha));
+    const mine = all.slice(first, first + count).filter((sha) => missing.has(sha) && !claimed.has(sha));
     if (!mine.length) return;
     for (const sha of mine) claimed.add(sha);
     const want = new Set(mine);
@@ -1624,8 +1624,8 @@ async function sendPlan(c: Ctx, path: string, size: number, segments: readonly S
     let failed = false;
     let j = 0;
     for await (const b of blocksOf(sg.open())) {
-      const sha = all[base + j]!;
-      const expect = Math.min(BLOCK, size - (base + j) * BLOCK);
+      const sha = all[first + j]!;
+      const expect = Math.min(BLOCK, size - (first + j) * BLOCK);
       j++;
       if (!want.delete(sha)) continue;
       if (b.byteLength !== expect) throw new S3Err(500, 'InternalError', 'the source does not match its declared size');
