@@ -346,6 +346,24 @@ def _create_refused(ctx, vols):
     raise_bad(bad)
 
 
+@check("volume.deep.shared_chunk_write", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def shared_chunk_write(ctx):
+    """Publishing a multi-chunk shared write keeps all bytes including the final partial chunk."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("chunkwrite", type="sharedfs")
+            data = os.urandom(16 * 1024 * 1024 + 71)
+            code, _, _ = put(ctx, v, "/payload", data)
+            if code != 201:
+                raise Fail(f"shared PUT returned {code}")
+            code, body, _ = get(ctx, v, "/payload")
+            if code != 200 or body != data:
+                raise Fail(f"shared GET returned {code}, expected identical bytes")
+        finally:
+            vols.cleanup()
+
+
 @check("volume.deep.files_api_matrix", "volume", needs=("fleet",))
 def files_api(ctx):
     """Files API with no sandbox: binary PUT (201 contract, ETag) and byte-exact GET, ranges (206,
