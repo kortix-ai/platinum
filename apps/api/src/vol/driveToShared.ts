@@ -719,7 +719,8 @@ async function reconcileMove(volumeId: string, lease: MoveLease) {
   if (vol) for (const s of row.slots) {
     try {
       if (lease.lost()) throw new Error('lost move lease');
-      const [sb] = await db.select().from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
+      const [sb] = await db.select({ state: sandboxes.state, hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt })
+        .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
       if (!sb || sb.deletedAt || sb.state === 'deleted') continue;
       if (sb.hostId) s.hostId = sb.hostId;
       const live = (await liveRows(volumeId)).find(r => r.sandbox_id === s.sandboxId && r.mount_path === s.mountPath);
