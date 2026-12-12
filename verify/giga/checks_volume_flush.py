@@ -34,7 +34,7 @@ def parallel_flush(ctx):
             name, _ = vols.make("flush")
             sid, _ = ctx.create(template=template, volumes={"/data": {"volume": name}})
             wait_mounted(ctx, sid, mount_of(ctx, sid, "/data")["id"])
-            out, rc, _ = ctx.exec(sid, "cd /data && python3 - <<'PY'\n" + WORKLOAD + "\nPY", timeout=120)
+            out, rc, _ = ctx.exec(sid, "cd /data && python3 - <<'PY'\n" + WORKLOAD + "\nPY", timeout_ms=120000)
             if rc or "512 flushes verified" not in out:
                 raise Fail("the parallel write, fsync and readback workload did not complete")
             return "512 flushes verified across 8 files"
