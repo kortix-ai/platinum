@@ -17,6 +17,7 @@
 
 import { API_SANDBOX_STATES } from '../sandboxState';
 import { METADATA_FILTER_MAX_KEYS, METADATA_KEY_MAX, METADATA_MAX_KEYS, METADATA_VALUE_MAX } from '../browsers/metadata';
+import { COMPUTER_ACTIONS, MAX_COORD, MAX_DURATION_S, MAX_KEY_CHARS, MAX_SCROLL_AMOUNT, MAX_SETTLE_MS, MAX_TYPE_CHARS, DEFAULT_SETTLE_MS } from '../computer/actions';
 
 type JSON = Record<string, unknown>;
 const ref = (name: string): JSON => ({ $ref: `#/components/schemas/${name}` });
@@ -1400,6 +1401,23 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'state'],
   },
+  // Computer use (computer/actions.ts).
+  ComputerResult: {
+    type: 'object',
+    description: 'The state after the action. 409 desktop_unavailable when the sandbox has no X display (not created from the pt-desktop template); 422 computer_action_failed when xdotool refused the action; 502 screenshot_failed or exec_failed when the guest did not answer.',
+    properties: {
+      action: { type: 'string', enum: [...COMPUTER_ACTIONS] },
+      cursor: { type: 'object', properties: { x: { type: 'integer' }, y: { type: 'integer' } }, required: ['x', 'y'], description: 'The pointer, in screen pixels.' },
+      display: { type: 'object', properties: { width: { type: 'integer' }, height: { type: 'integer' } }, required: ['width', 'height'], description: 'The screen size, with a screenshot.' },
+      screenshot: {
+        type: 'object', description: 'The screen after the action, unless screenshot was false (or the action was cursor_position).',
+        properties: { type: { type: 'string', enum: ['image/png'] }, data: { type: 'string', contentEncoding: 'base64' }, bytes: { type: 'integer' } },
+        required: ['type', 'data', 'bytes'],
+      },
+      duration_ms: { type: 'integer', description: 'Time spent in the guest call, settle included.' },
+    },
+    required: ['action', 'cursor', 'duration_ms'],
+  },
   ExecResponse: {
     type: 'object',
     properties: { result: ref('ExecResult'), error: { type: 'string' } },
@@ -2756,6 +2774,27 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/computer/action': {
+    type: 'object',
+    additionalProperties: false,
+    description: 'One computer-use action on the sandbox\'s desktop (the pt-desktop template), in the shape computer-use models emit as tool input: pass it through unchanged. Coordinates are screen pixels. Every action but cursor_position returns a screenshot taken settle_ms after it, unless screenshot is false.',
+    properties: {
+      action: { type: 'string', enum: [...COMPUTER_ACTIONS] },
+      coordinate: { ...{ type: 'array', items: { type: 'integer', minimum: 0, maximum: MAX_COORD }, minItems: 2, maxItems: 2 }, description: '[x, y]. mouse_move and left_click_drag need it; clicks, mouse down/up and scroll move there first when given.' },
+      start_coordinate: { ...{ type: 'array', items: { type: 'integer', minimum: 0, maximum: MAX_COORD }, minItems: 2, maxItems: 2 }, description: 'left_click_drag: where the drag starts.' },
+      text: { type: 'string', maxLength: MAX_TYPE_CHARS, description: `type: the text (at most ${MAX_TYPE_CHARS} characters). key and hold_key: X keysym names joined by "+", space-separated for a sequence ("ctrl+l", "Return", "ctrl+a Delete"; at most ${MAX_KEY_CHARS} characters). Clicks and scroll: modifiers to hold (shift, ctrl, alt, super joined by "+").` },
+      scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+      scroll_amount: { type: 'integer', minimum: 1, maximum: MAX_SCROLL_AMOUNT, default: 3 },
+      duration: { type: 'number', minimum: 0, maximum: MAX_DURATION_S, description: 'Seconds: wait and hold_key.' },
+      screenshot: { type: 'boolean', description: 'Return a screenshot after the action (default true; cursor_position never does).' },
+      settle_ms: { type: 'integer', minimum: 0, maximum: MAX_SETTLE_MS, default: DEFAULT_SETTLE_MS, description: 'Milliseconds between the action and its screenshot.' },
+    },
+    required: ['action'],
+  },
+  'POST /v1/sandboxes/{id}/computer/screenshot': {
+    type: 'object', additionalProperties: false, properties: {},
+    description: 'A screenshot of the sandbox\'s desktop. The body may be empty.',
+  },
   'POST /v1/sandboxes/{id}/keys': {
     type: 'object',
     description: 'Mint a key confined to this sandbox. A key that is itself confined to a sandbox mints only for that sandbox\'s direct children: 403 key_not_narrower for its own sandbox. 409 delegation_too_deep more than 15 levels below a root, sandbox_key_limit past 5 live keys per sandbox, delegated_key_limit past 1000 per organization.',
@@ -3481,6 +3520,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
+  'POST /v1/sandboxes/{id}/computer/action': { '200': ref('ComputerResult'), '400': ref('ApiError'), '409': ref('ApiError'), '422': ref('ApiError'), '502': ref('ApiError') },
+  'POST /v1/sandboxes/{id}/computer/screenshot': { '200': ref('ComputerResult'), '409': ref('ApiError'), '502': ref('ApiError') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {

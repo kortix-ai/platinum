@@ -73,6 +73,8 @@ const SEALED_ROUTES: ReadonlyArray<SealedRoute> = [
   { test: /^\/[^/]+\/processes(\/|$)/, what: 'running a process' },
   { test: /^\/[^/]+\/schedules(\/|$)/, what: 'scheduling a process' },
   { test: /^\/[^/]+\/terminal(\/|$)/, what: 'an interactive terminal' },
+  // Screenshots read the screen and input drives it, through the guest's exec (computer/actions.ts).
+  { test: /^\/[^/]+\/computer(\/|$)/, what: 'driving its screen' },
   { test: /^\/[^/]+\/files(\/|$)/, what: 'filesystem access' },
   { test: /^\/[^/]+\/ssh-keys$/, what: 'installing SSH keys' },
   // The env reaches every process the guest starts after it (LD_PRELOAD, NODE_OPTIONS): code, in effect.

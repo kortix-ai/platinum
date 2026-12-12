@@ -208,6 +208,7 @@ import {
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
+import { ComputerActionBody, ComputerInputError, ComputerScreenshotBody, parseReply, planAction, planScreenshot, type ComputerPlan } from '../computer/actions';
 import { SecretInputError } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
@@ -4320,6 +4321,41 @@ async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: st
   }
   bumpActivity(id);
   return { sbx, auth, id };
+}
+
+// ── computer use (computer/actions.ts) ──────────────────────────────────────
+//
+// POST /:id/computer/action and /:id/computer/screenshot drive the sandbox's X
+// desktop (the pt-desktop template, computer/desktop.ts). computer/actions.ts owns
+// the contract and turns the body into one fixed guest script plus argv; this runs
+// it through the same vsock exec as /exec (execInvmRetry: retried only when the
+// call never reached the guest, so a click is never sent twice), behind the same
+// guards as /processes (loadProcTarget: the caller's own row, running or resumed,
+// the shared exec flood bucket, the activity bump). Always on: a sandbox from
+// the pt-desktop template is the opt-in, and any other answers desktop_unavailable.
+async function computerCall(c: any, which: 'action' | 'screenshot'): Promise<Response> {
+  let plan: ComputerPlan;
+  let action: string;
+  try {
+    const raw = await c.req.json().catch(() => (which === 'screenshot' ? {} : undefined));
+    if (which === 'screenshot') { ComputerScreenshotBody.parse(raw ?? {}); plan = planScreenshot(); action = 'screenshot'; }
+    else { const b = ComputerActionBody.parse(raw); plan = planAction(b); action = b.action; }
+  } catch (e: any) {
+    if (e instanceof ComputerInputError) return err(c, 400, 'bad_request', e.message);
+    if (e instanceof z.ZodError) {
+      const i = e.issues[0];
+      return err(c, 400, 'bad_request', i ? `${i.path.join('.') || 'body'}: ${i.message}` : 'invalid body');
+    }
+    throw e;
+  }
+  const t = await loadProcTarget(c);
+  if (t instanceof Response) return t;
+  const started = performance.now();
+  const r = await execInvmRetry(t.id, plan.argv, plan.timeoutMs);
+  const out = parseReply(plan.mode, r);
+  fireForget('audit', audit(t.auth, 'sandbox.computer', t.id, c, { action, ok: out.ok }));
+  if (!out.ok) return err(c, out.status, out.code, out.error);
+  return c.json({ action, ...out.reply, duration_ms: Math.round(performance.now() - started) });
 }
 
 // stdin/resize audit is folded per process and window (procIoAuditFold.ts):
@@ -9212,6 +9248,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (outcome.stream) return largeExecResponse(c, outcome.stream.reply, outcome.stream.extra);
     return c.json(outcome.body, outcome.status);
   })
+
+  // Computer use: screenshot, mouse and keyboard on the desktop template (computerCall).
+  .post('/:id/computer/action', (c) => computerCall(c, 'action'))
+  .post('/:id/computer/screenshot', (c) => computerCall(c, 'screenshot'))
 
   // ── guest logs ─────────────────────────────────────────────────────────
   //
@@ -14971,6 +15011,8 @@ async function streamedExecOutcome(c: any, run: ExecRun, opts: StreamedExecOpts)
 // everything else commits before the response, as it did pre-helper.
 const BUFFERED_ACTIONS = new Set([
   'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+  // Computer use arrives at an agent loop's pace: a click, a key, a screenshot per step.
+  'sandbox.computer',
   // An org at its pool cap retries at its own rate (a CI fleet: thousands an hour).
   'sandbox.create.pool_exceeded',
   // Managed-process I/O arrives at keystroke rate (an interactive PTY sends one

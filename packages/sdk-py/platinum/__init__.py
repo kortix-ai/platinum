@@ -40,6 +40,7 @@ from urllib.parse import quote as _url_quote
 import httpx
 from ._retry import budget as retry_budget, delay as retry_delay, note_response, resendable, retries_option, runtime, should_retry
 from ._regional import KNOWN_REGIONAL_HOSTS, RegionalRoutes, create_region, is_bare_resource, regional_fallback, routed_id, routes_for as _routes_for
+from ._computer import SandboxComputer, AsyncSandboxComputer, png_bytes as computer_png_bytes  # noqa: F401
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
@@ -2469,6 +2470,9 @@ class Sandbox:
         # Managed processes — the only way to run something that outlives the
         # call that started it. `exec` SIGKILLs its process group on return.
         self.process = _SandboxProcesses(self)
+        #: The desktop of a sandbox made from the ``pt-desktop`` template:
+        #: screenshot, mouse and keyboard (``sbx.computer.action({...})``).
+        self.computer = SandboxComputer(self)
         #: Volumes mounted on this sandbox. ``sbx.volumes.get("/data").commit()``
         #: is one request: the handle itself makes none.
         self.volumes = _SandboxVolumes(self)
@@ -4409,6 +4413,7 @@ from ._volumes import (  # noqa: E402
 from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
 __all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+__all__ += ["SandboxComputer", "AsyncSandboxComputer"]
 
 # ── Workers: deploy a built module to the folder cells boot from ─────────────
 def parse_jsonc(text: str) -> Any:

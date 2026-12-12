@@ -85,12 +85,12 @@ The client's config holds the key, so mint one with only the scopes the agent ne
 
 ## Choose the tools
 
-The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 25 tools.
+The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 27 tools.
 
 | Group | Granted by default | Tools |
 | --- | --- | --- |
 | `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list` |
-| `exec` | yes | `run_command`, `run_code`, `runner_run` |
+| `exec` | yes | `run_command`, `run_code`, `computer_screenshot`, `computer_action`, `runner_run` |
 | `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
 | `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `runner_create`, `runner_finish` |
 

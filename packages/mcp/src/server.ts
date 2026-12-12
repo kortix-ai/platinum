@@ -22,7 +22,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
-  type CommitResult, type Volume,
+  type CommitResult, type Volume, type ComputerAction, type ComputerResult,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -61,7 +61,7 @@ export const SANDBOX_BOUND_TOOLS: string[] = [
   'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
   'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
   'sandbox_set_egress', 'sandbox_secrets_list', 'secret_bind',
-  'sandbox_volume_commit', 'sandbox_volume_pull',
+  'sandbox_volume_commit', 'sandbox_volume_pull', 'computer_screenshot', 'computer_action',
 ];
 
 export interface BuildServerOpts {
@@ -106,8 +106,9 @@ export function mcpFetch(base: typeof fetch = fetch): typeof fetch {
 }
 
 type TextContent = { type: 'text'; text: string };
+type ImageContent = { type: 'image'; data: string; mimeType: string };
 type ToolResult = {
-  content: TextContent[];
+  content: Array<TextContent | ImageContent>;
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
 };
@@ -577,6 +578,71 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms, signal: extra.signal })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  // ═══ Computer use ════════════════════════════════════════════════════════
+  // The desktop of a sandbox made from the pt-desktop template, driven by
+  // screenshot, mouse and keyboard (POST /v1/sandboxes/:id/computer/*). Always an
+  // explicit sandbox: the default sandbox (pt-base) has no display.
+
+  const computerResult = (id: string, notes: string[], r: ComputerResult): ToolResult => {
+    const lines = [...notes, `${r.action} on ${id}: cursor at (${r.cursor.x}, ${r.cursor.y})`];
+    if (r.display && r.screenshot) lines.push(`screen ${r.display.width}x${r.display.height}, png ${r.screenshot.bytes} bytes`);
+    return {
+      content: [text(lines.join('\n')), ...(r.screenshot ? [{ type: 'image' as const, data: r.screenshot.data, mimeType: r.screenshot.type }] : [])],
+      structuredContent: { sandbox_id: id, action: r.action, cursor: r.cursor, display: r.display ?? null, duration_ms: r.duration_ms },
+    };
+  };
+  const computerSandboxId = stableIdSchema.describe('A sandbox created from the pt-desktop template (sandbox_create with template "pt-desktop"). Others answer desktop_unavailable.');
+
+  if (enabled('exec')) server.registerTool('computer_screenshot', {
+    title: 'Screenshot the desktop',
+    description: 'Take a screenshot of a desktop sandbox (template pt-desktop): returns the screen as a PNG image, '
+      + 'its size and the cursor position. Coordinates for computer_action are pixels of this image.',
+    inputSchema: { sandbox_id: computerSandboxId },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async ({ sandbox_id }, extra) => {
+    const notes: string[] = [];
+    try {
+      const { id } = await resolveSandbox(sandbox_id, 'net', notes);
+      const { id: ranOn, value } = await withRecovery(id, true, true, notes,
+        (sbx) => sbx.computer.screenshot({ signal: extra.signal }));
+      return computerResult(ranOn, notes, value);
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('exec')) server.registerTool('computer_action', {
+    title: 'Mouse and keyboard on the desktop',
+    description: 'One mouse or keyboard action on a desktop sandbox (template pt-desktop), then a screenshot of the result. '
+      + 'Actions: mouse_move, left_click, right_click, middle_click, double_click, triple_click (coordinate optional: click where the pointer is), '
+      + 'left_click_drag (start_coordinate to coordinate), left_mouse_down, left_mouse_up, scroll (scroll_direction, scroll_amount), '
+      + 'key (text: xdotool key names like "Return", "ctrl+l", "ctrl+a Delete"), hold_key (text, duration), type (text), '
+      + 'cursor_position, wait (duration seconds), screenshot. For clicks and scroll, text holds modifiers ("shift", "ctrl").',
+    inputSchema: {
+      sandbox_id: computerSandboxId,
+      action: z.enum(['screenshot', 'cursor_position', 'mouse_move', 'left_click', 'right_click', 'middle_click', 'double_click',
+        'triple_click', 'left_click_drag', 'left_mouse_down', 'left_mouse_up', 'scroll', 'key', 'hold_key', 'type', 'wait']),
+      coordinate: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional().describe('[x, y] in screen pixels.'),
+      start_coordinate: z.tuple([z.number().int().min(0), z.number().int().min(0)]).optional().describe('left_click_drag: where the drag starts.'),
+      text: z.string().max(4000).optional(),
+      scroll_direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+      scroll_amount: z.number().int().min(1).max(50).optional(),
+      duration: z.number().min(0).max(30).optional().describe('Seconds, for wait and hold_key.'),
+      screenshot: z.boolean().optional().describe('Return a screenshot after the action (default true).'),
+    },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ sandbox_id, ...input }, extra) => {
+    const notes: string[] = [];
+    try {
+      const { id } = await resolveSandbox(sandbox_id, 'net', notes);
+      const { id: ranOn, value } = await withRecovery(id, true, true, notes,
+        (sbx) => sbx.computer.action(input as ComputerAction, { signal: extra.signal }));
+      return computerResult(ranOn, notes, value);
     } catch (e) {
       return toolError(e, sandbox_id);
     }

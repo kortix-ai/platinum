@@ -46,6 +46,8 @@ const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   secret_bind: { sandbox_id: B, secret: 'stripe', alias: 'stripe' },
   sandbox_volume_commit: { sandbox_id: B, mount_path: '/data' },
   sandbox_volume_pull: { sandbox_id: B, mount_path: '/data' },
+  computer_screenshot: { sandbox_id: B },
+  computer_action: { sandbox_id: B, action: 'screenshot' },
 };
 
 describe('T2 confinement', () => {
@@ -129,7 +131,7 @@ describe('T2 confinement', () => {
     // Volume tools reach org storage outside the box; only its own mounts stay reachable.
     expect(names.filter((n) => n.startsWith('volume_'))).toEqual([]);
     expect(names).toContain('sandbox_volume_commit');
-    expect(names.length).toBe(22);
+    expect(names.length).toBe(24);
     await close();
   });
 

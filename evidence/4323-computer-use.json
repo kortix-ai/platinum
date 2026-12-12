@@ -1,0 +1,158 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "computer-use",
+ "pr": 4323,
+ "commit": "ff076095016b8c96d4aecd013c1cadd4af9c73f2",
+ "claim": "Desktop sandboxes (pt-desktop) take computer-use actions and screenshots via /computer routes: click 22 ms, screenshot 73 ms p50 on prod guests.",
+ "metrics": [
+  {
+   "name": "p50 POST /exec true on the desktop sandbox (baseline for the rows below)",
+   "unit": "ms",
+   "after": 20,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 screenshot plan (1280x800 PNG, 100709 B p50 with Chromium open)",
+   "unit": "ms",
+   "after": 73,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 left_click plan without screenshot",
+   "unit": "ms",
+   "after": 22,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 left_click plan with the screenshot after it (settle 0)",
+   "unit": "ms",
+   "after": 78,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 key plan (Escape) without screenshot",
+   "unit": "ms",
+   "after": 42,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 type plan (20 characters) without screenshot",
+   "unit": "ms",
+   "after": 153,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "p50 scroll plan (3 clicks) without screenshot",
+   "unit": "ms",
+   "after": 82,
+   "n_after": 20,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  },
+  {
+   "name": "seconds from create (wait_for_state=running) to the first screenshot the plan returns",
+   "unit": "s",
+   "after": 3.7,
+   "n_after": 1,
+   "where": "prod",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6); display_up_ms_after_create=3713 (other runs: 1092, 1878, 2105, 3897)"
+  },
+  {
+   "name": "pt-desktop template build time on prod (from-spec, boot-test passed)",
+   "unit": "s",
+   "after": 101,
+   "n_after": 3,
+   "where": "prod",
+   "source": "bun prod-build.ts (a build script on the build box, not committed) apps/api/src/computer/desktop.ts NAME: POST /v1/templates/from-spec then poll GET /v1/templates/:id; cu-test-desktop 101 s, cu-test-desktop2 51 s, cu-test-desktop3 101 s; all three deleted after"
+  },
+  {
+   "name": "xdotool click 1 vs mousedown 1 mouseup 1 in the guest, per call",
+   "unit": "ms",
+   "before": 104,
+   "after": 4,
+   "n": 10,
+   "where": "local",
+   "source": "docker exec cu-test-run sh -c 'for i in $(seq 10); do DISPLAY=:1 xdotool click 1; done' vs the same with 'mousedown 1 mouseup 1' (image built from the recipe, 2 vCPU)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/computer/actions.test.ts (10 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/computer: 10 pass (bun 1.4.5)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's runtimeGate.ts and browsers/sealedSandbox.ts: 'computer routes are gated like /exec' fails (expected 501 on a cell, received undefined); without actions.ts the file does not load"
+  },
+  {
+   "id": "packages/sdk-ts/test/computer.test.ts (3 tests)",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/computer.test.ts: 3 pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-py/tests/test_computer.py (4 tests)",
+   "kind": "unit",
+   "command": "cd packages/sdk-py && python -m pytest tests (482 pass, 5 skipped, incl. test_computer.py 4 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/mcp/test/computer.test.ts (4 tests)",
+   "kind": "unit",
+   "command": "cd packages/mcp && bun test: 314 pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api audit-coverage, runtimeGate, openapi, processes, exec-stream, exec-retry, config tests",
+   "kind": "unit",
+   "command": "cd apps/api && bun test, one file at a time: src/api/audit-coverage.test.ts 7, src/runtimeGate.test.ts 21, src/openapi/generate.test.ts 9, src/openapi/requestBodies.test.ts 5, src/api/sandboxes.processes.test.ts 39, src/api/exec-stream.test.ts 29, src/api/exec-retry.test.ts 8, src/config.validate.test.ts 34 pass; NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit: clean",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-prod",
+   "commit": "ff076095016b8c96d4aecd013c1cadd4af9c73f2",
+   "result": "pass",
+   "detail": "guest side only (the control plane on prod runs main): sandboxes from the recipe opened a terminal from the taskbar with a planned left_click, typed 'echo hello-from-cu-prod | tee /tmp/cu.txt' + Return (file read back by exec), opened Chromium (own sandbox, no --no-sandbox), typed example.com and loaded it, 1920x1080 via PT_DESKTOP_RESOLUTION, and a pt-base sandbox answered exit 90 -> 409 desktop_unavailable; 0 failed actions in 140 timed calls",
+   "source": "bun prod-drive.ts (build-box driver, not committed) on api.platinum.dev, 2026-12-07 ~22:50Z: a sandbox from the pt-desktop recipe (org template cu-test-desktop2), each plan's argv from planAction() sent to POST /v1/sandboxes/:id/exec, reply read by parseReply(); client on a dev box, times include the public API round trip; recipe at ff0760950 less fonts-noto-cjk (added, re-verified in cu-test-6)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test verify/giga/checks_computer.py::computer.drive_desktop has not run",
+   "why": "it needs these routes on a control plane and a global pt-desktop template (apps/api/scripts/desktop-template.ts); neither exists on any environment yet. It registers (python3 import of checks_computer adds computer.drive_desktop)"
+  },
+  {
+   "what": "the /computer routes on a deployed control plane, and the pre-prod gate on this head",
+   "why": "not deployed; the guest side was driven on prod through /exec with the exact argv the routes build (/exec adds 'env --' for the sandbox's env vars, the routes do not)"
+  },
+  {
+   "what": "a model-driven agent loop end to end",
+   "why": "no model API key on the build box"
+  }
+ ],
+ "rollback": "Revert this PR: the /computer routes, the SDK and MCP methods go with it, and nothing else depends on them. A global pt-desktop template, if built, is removed with DELETE /v1/templates/:id; without that template no sandbox has a desktop to drive (409 desktop_unavailable).",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4323",
+  "apps/api/src/computer/actions.ts",
+  "apps/api/src/computer/desktop.ts",
+  "verify/giga/checks_computer.py"
+ ]
+}

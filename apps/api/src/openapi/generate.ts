@@ -86,6 +86,8 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
   'GET /v1/sandboxes/{id}/network/blocked': 'List the egress the network policy denied (in-memory, per sandbox)',
   'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
+  'POST /v1/sandboxes/{id}/computer/action':            'Run a computer-use action on the desktop (returns a screenshot)',
+  'POST /v1/sandboxes/{id}/computer/screenshot':        'Screenshot the sandbox desktop',
   'POST /v1/sandboxes/{id}/processes':                  'Start a managed process (outlives the request)',
   'GET /v1/sandboxes/{id}/processes':                   'List managed processes (incl. recently exited)',
   'GET /v1/sandboxes/{id}/processes/{handle}':          'Get one managed process (?wait_ms= to block until exit)',
