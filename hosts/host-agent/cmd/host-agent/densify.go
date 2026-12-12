@@ -338,8 +338,12 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 			return false, nil // all hole: nothing to rewrite
 		}
 		if n, err := densifyExtents(path); err == nil {
-			if n <= densifyCompactLimit(len(runs), data) {
-				return false, nil // already compact: a rewrite gains nothing
+			if limit := densifyCompactLimit(len(runs), data); n <= limit {
+				// A rewrite gains nothing. Said, so a capture that needed no
+				// rewrite reads differently from one never looked at.
+				log.Printf("[host-agent] densify %s already compact: %d extents for %d data runs (at most %d)",
+					templateName, n, len(runs), limit)
+				return false, nil
 			}
 			extentsBefore = n
 		}

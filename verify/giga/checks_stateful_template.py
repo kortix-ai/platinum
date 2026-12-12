@@ -9,6 +9,7 @@ so a marker that answers the first exec within a few seconds of the create came 
 from __future__ import annotations
 
 import re
+import shlex
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -283,9 +284,10 @@ def _compact_state(hk, snap):
 @check("template.stateful_compact_rootfs", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def stateful_compact_rootfs(ctx):
     """A stateful template over densify's dense caps (17 GiB disk), its org with templateDensify: the capture's
-    rootfs on its host ends compact (host-agent densify.go): its holes kept, at most one extent per data run plus
-    one per 32 MiB of data, never logged as skipped or failed, and a sandbox restored from it reads its disk.
-    Needs the operator credential and host access. Reports template_extents and template_data_runs."""
+    rootfs on its host ends compact (host-agent densify.go): the host logs that it compacted it (mode=compact) or
+    found it compact already, never that it skipped or failed it; its holes are kept, it has at most one extent per
+    data run plus one per 32 MiB of data, and a sandbox restored from it reads its disk. Needs the operator
+    credential and host access. Reports template_extents, template_data_runs and compact_rewrote."""
     from checks_browsers_dense_template import _on
     if not _admin_key(ctx):
         raise Skip("needs the operator credential (meta.admin_key_file) to turn templateDensify on for the run's org")
@@ -293,6 +295,7 @@ def stateful_compact_rootfs(ctx):
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the rootfs is read on its host")
     if ctx.created + 4 > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
+    since = int(time.time()) - 300  # the host's journal from before the build; its clock may differ a little
     restore_densify = _densify_on(ctx)
     name = f"giga-compact-{ctx.run_id.lower()}"[:64]
     tid = None
@@ -311,11 +314,19 @@ def stateful_compact_rootfs(ctx):
         ctx.delete(sid)
         snap = f"stateful-{tid}"
 
+        def journal():
+            return _on(hk, f"journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
+                           f"grep -F {shlex.quote('densify ' + snap)} || true").splitlines()
+
         def compact():
-            bad = _on(hk, "journalctl -u platinum-host-agent --since '-2h' --no-pager -o cat | "
-                          f"grep -F -e 'densify {snap} skipped' -e 'densify {snap}: ' || true")
+            lines = journal()
+            # A failed densify logs "(restores keep the sparse rootfs)"; "a newer capture wins" is a recapture
+            # landing mid-copy, whose own densify follows, and an fsync warning comes after a good swap.
+            bad = [ln for ln in lines if f"densify {snap} skipped" in ln
+                   or ("restores keep the sparse rootfs" in ln and "a newer capture wins" not in ln)]
             if bad:
-                raise Fail(f"the host did not compact {snap}: {bad.splitlines()[-1][:240]}")
+                raise Fail(f"the host did not compact {snap}: {bad[-1][:240]}")
+            done = any(f"densify {snap} mode=compact" in ln or f"densify {snap} already compact" in ln for ln in lines)
             cur = _compact_state(hk, snap)
             if cur is None:
                 raise Fail(f"{snap} has no rootfs on {hk[0]}, the host its restore ran on")
@@ -326,14 +337,14 @@ def stateful_compact_rootfs(ctx):
                 raise Fail(f"{snap} was captured without the densify-wanted marker: templateDensify did not reach the capture")
             ctx.note(f"{snap}: {cur['extents']} extents, {cur['runs']} data runs, {cur['data'] >> 20} MiB of data, "
                      f"{cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated")
-            return cur if cur["extents"] <= cur["limit"] else None
-        end = g.until(compact, COMPACT_WAIT_S, 15, f"{snap}'s rootfs compact on {hk[0]}")
+            return cur if done and cur["extents"] <= cur["limit"] else None
+        end = g.until(compact, COMPACT_WAIT_S, 15, f"{snap}'s rootfs compact on {hk[0]} (mode=compact or already compact)")
         if end["allocated"] >= end["apparent"]:
             raise Fail(f"{snap}: {end['allocated'] >> 20} of {end['apparent'] >> 20} MiB allocated: no holes left (a dense "
                        "build, or the copy filled them)")
-        perf = _on(hk, "journalctl -u platinum-host-agent --since '-2h' --no-pager -o cat | "
-                       f"grep -F 'densify {snap} mode=compact' || true")
+        perf = "\n".join(ln for ln in journal() if f"densify {snap} mode=compact" in ln)
         m = re.search(r"extents=(-?\d+)->(-?\d+) copy=(\d+)ms", perf)
+        ctx.metric("compact_rewrote", bool(m))
         ctx.metric("template_extents_as_captured", int(m.group(1)) if m else None)
         ctx.metric("compact_copy_ms", int(m.group(3)) if m else None)
         ctx.metric("template_extents", end["extents"])
