@@ -288,6 +288,10 @@ chmod 600 "$T/backup.env"
 cat > "$T/bin/fdbrestore" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$T/fdbrestore.calls"
+case "\$*" in
+  *" --incremental "*) [ ! -e "$T/replay-error" ] || exit 1 ;;
+  *" -w") if [ -f "$T/next" ]; then cp "$T/next" "$T/restorable"; echo $((1794400000 + 1800 - 60)) > "$T/canary"; fi ;;
+esac
 case "\$*" in *" -n"*) echo "Backup can be used to restore to version \$(cat "$T/restorable")" ;; esac
 exit 0
 EOF
@@ -315,7 +319,7 @@ chmod +x "$T/bin/date"
 rs() { PATH="$T/bin:$PATH" PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_BACKUP_SKIP_MODE_CHECK=1 \
        PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW= \
        bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" --metad-env "$T/metad.env" "$@" 2>&1; }
-prep_rs() { rm -f "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
+prep_rs() { rm -f "$T/next" "$T/replay-error" "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
             echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; echo 0 > "$T/missing"
             printf '%s\n' 'METAD_ARGS="-kv fdb -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root=r/vol -durability s3"' \
               'S3_ACCESS_KEY=AKX' 'S3_SECRET_KEY=SKX' > "$T/metad.env"; }
@@ -336,6 +340,14 @@ prep_rs; printf '`\\x02sfs\\x00'"'"'\n' > "$T/keys"; out=$(rs); echo "$out" | gr
   && pass "a destination holding keys is refused" || fail "non-empty dest: $out"
 prep_rs; echo '{"client":{"database_status":{"available":true}},"cluster":{"layers":{}}}' > "$T/status"; out=$(rs); echo "$out" | grep -q 'no backup_agent' \
   && pass "a destination without backup agents is refused" || fail "no agents: $out"
+prep_rs; echo 92000000000 > "$T/next"; out=$(rs --catch-up-latest); rc=$?
+[ "$rc" = 0 ] && grep -q -- '--incremental --begin-version 90000000000 -v 92000000000 -w$' "$T/fdbrestore.calls" \
+  && grep -q 'advanceversion 92100000000' "$T/fdbcli.calls" && echo "$out" | grep -q 'canary is 60 s older' \
+  && pass "latest catch-up applies only newer logs and verifies the new point" || fail "catch-up: $out"
+prep_rs; echo 92000000000 > "$T/next"; touch "$T/replay-error"; out=$(rs --catch-up-latest); rc=$?
+[ "$rc" != 0 ] && ! grep -q advanceversion "$T/fdbcli.calls" && pass "failed replay stops before version advance" || fail "failed replay: $out"
+prep_rs; out=$(rs --catch-up-latest --version 90000000000); rc=$?
+[ "$rc" != 0 ] && [ ! -e "$T/fdbrestore.calls" ] && pass "a pinned restore cannot move forward" || fail "pinned replay: $out"
 prep_rs; echo $((NOWU + 3600)) > "$T/canary"; out=$(rs); rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"newer than the restore point"* && "$out" != *"and verified"* ]] \
   && pass "a canary from the future fails verification" || fail "future canary: rc=$rc"

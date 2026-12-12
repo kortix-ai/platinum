@@ -6,7 +6,7 @@
 #   infra/fdb/fdb-restore.sh --dest-cluster-file /etc/foundationdb/fdb.cluster \
 #       [--timestamp 2026/11/29.10:00:00+0000 --target-unix 1795946400 | --version V] \
 #       [--max-canary-age 900] [--expect-min-inodes N] [--sharedfs-bin /usr/local/bin/pt-sharedfs]
-#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only]
+#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only] [--catch-up-latest]
 #
 # Steps, each of which stops the restore when it fails:
 #   1. the destination answers, has backup agents (fdb-backup.sh setup on its
@@ -53,7 +53,7 @@ ADVANCE=100000000
 MAX_AHEAD=600000000
 
 DEST="" TS="" TARGET_UNIX="" VER="" MAX_AGE=900 MIN_INODES=0 SFS=/usr/local/bin/pt-sharedfs
-METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0
+METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0 CATCH_UP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest-cluster-file) DEST=$2; shift 2 ;;
@@ -65,10 +65,14 @@ while [ $# -gt 0 ]; do
     --sharedfs-bin) SFS=$2; shift 2 ;;
     --metad-env) METAD_ENV=$2; shift 2 ;;
     --verify-read) VERIFY_READ=$2; shift 2 ;;
+    --catch-up-latest) CATCH_UP=1; shift ;;
     --metadata-only) METADATA_ONLY=1; shift ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
 done
+if [ "$CATCH_UP" = 1 ] && [ -n "$TS$VER$TARGET_UNIX" ]; then
+  fdb_die "--catch-up-latest requires an unpinned restore"
+fi
 [ -f "$DEST" ] || fdb_die "--dest-cluster-file must name the destination cluster's file"
 [ -z "$TS" ] || [ -z "$VER" ] || fdb_die "--timestamp or --version, not both"
 [ -z "$VER" ] || [[ "$VER" =~ ^[0-9]+$ ]] || fdb_die "--version must be a number"
@@ -130,9 +134,28 @@ D=$(read_version); [ -n "$D" ] || fdb_die "could not read the destination's vers
 [ "$D" -lt "$V" ] || fdb_die "the destination reads at $D, not below $V: it is not fresh. Wipe and configure it again (fdb-reset.sh), then restore"
 
 # 4. restore
+if [ "$CATCH_UP" = 1 ]; then
+  dest_id=$(fdb_sha256 "$DEST")
+fi
 "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" -v "$V" -w \
   || fdb_die "fdbrestore failed (fdbrestore status --dest-cluster-file $DEST)"
 fdb_log "restore done"
+
+# A slow replay can outlast the version window. On an offline destination
+# only, optionally follow the same continuous backup once. Never start an
+# incremental restore on an existing database supplied by the operator.
+if [ "$CATCH_UP" = 1 ]; then
+  out=$("$FDBRESTORE" start "${dry[@]}" 2>&1) || fdb_die "could not resolve the next restore point"
+  next=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9][0-9]*\).*/\1/p' | tail -1)
+  [ -n "$next" ] && [ "$next" -gt "$V" ] || fdb_die "the backup did not advance beyond $V"
+  target=${PT_FDB_RESTORE_NOW:-$(date +%s)}
+  [ "$(fdb_sha256 "$DEST")" = "$dest_id" ] || fdb_die "destination cluster file changed during restore"
+  # FDB applies mutations strictly newer than the per-key begin version.
+  fdb_log "catching up from $V to $next"
+  "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" \
+    --incremental --begin-version "$V" -v "$next" -w || fdb_die "incremental restore failed"
+  V=$next
+fi
 
 # 5. version clock
 cli "advanceversion $((V + ADVANCE))" >/dev/null || fdb_die "advanceversion failed"
