@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -161,7 +162,9 @@ func TestDensifySkipsWhenTheDataRootWouldRunLow(t *testing.T) {
 	}
 }
 
-func TestDensifySkipsARootfsOverTheSizeCaps(t *testing.T) {
+// Over the caps the holes are never filled; an all-hole rootfs has no data to
+// compact either.
+func TestDensifyNeverFillsTheHolesOfARootfsOverTheCaps(t *testing.T) {
 	useTestDensifySeams(t, 90<<30)
 	path := filepath.Join(t.TempDir(), "rootfs-template.ext4")
 	f, err := os.Create(path)
@@ -198,16 +201,17 @@ func TestDensifyLeavesADenseRootfsAlone(t *testing.T) {
 }
 
 // Densify is off by default: the boot sweep rewrites only a capture whose
-// control plane asked for it (densifyWantedMarker), and leaves every other
-// capture byte for byte and extent for extent as it was.
+// control plane asked for it (densifyWantedMarker, compactWantedMarker), and
+// leaves every other capture byte for byte and extent for extent as it was. A
+// compact-only capture keeps its holes.
 func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
 	useTestDensifySeams(t, 50<<30)
 	old := dataRoot
 	dataRoot = t.TempDir()
 	t.Cleanup(func() { dataRoot = old })
 	root := filepath.Join(dataRoot, "snapshot-templates")
-	asked, plain := filepath.Join(root, "tpl-asked"), filepath.Join(root, "tpl-plain")
-	for _, d := range []string{asked, plain} {
+	asked, plain, compact := filepath.Join(root, "tpl-asked"), filepath.Join(root, "tpl-plain"), filepath.Join(root, "tpl-compact")
+	for _, d := range []string{asked, plain, compact} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -215,11 +219,15 @@ func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
 	const size = 64 << 20
 	wantAsked := writeSparseRootfs(t, filepath.Join(asked, "rootfs-template.ext4"), size)
 	wantPlain := writeSparseRootfs(t, filepath.Join(plain, "rootfs-template.ext4"), size)
+	wantCompact := writeSparseRootfs(t, filepath.Join(compact, "rootfs-template.ext4"), size)
 	_, plainAllocBefore := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4"))
 	if plainAllocBefore >= size {
 		t.Skip("this filesystem does not keep holes")
 	}
 	if err := markDensifyWanted(asked); err != nil {
+		t.Fatal(err)
+	}
+	if err := markCompactWanted(compact); err != nil {
 		t.Fatal(err)
 	}
 
@@ -231,7 +239,11 @@ func TestDensifyBootSweepTouchesOnlyCapturesThatAskedForIt(t *testing.T) {
 	if _, alloc := densifyAllocated(t, filepath.Join(plain, "rootfs-template.ext4")); alloc != plainAllocBefore {
 		t.Fatalf("a capture that did not ask was rewritten: allocated %d, was %d", alloc, plainAllocBefore)
 	}
-	for path, want := range map[string][]byte{filepath.Join(asked, "rootfs-template.ext4"): wantAsked, filepath.Join(plain, "rootfs-template.ext4"): wantPlain} {
+	if _, alloc := densifyAllocated(t, filepath.Join(compact, "rootfs-template.ext4")); alloc >= size {
+		t.Fatalf("a compact-only capture was made dense: %d of %d bytes allocated", alloc, size)
+	}
+	for path, want := range map[string][]byte{filepath.Join(asked, "rootfs-template.ext4"): wantAsked, filepath.Join(plain, "rootfs-template.ext4"): wantPlain,
+		filepath.Join(compact, "rootfs-template.ext4"): wantCompact} {
 		got, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("%s: bytes changed (err %v)", path, err)
@@ -437,5 +449,277 @@ func TestDensifyRemovesALeftoverCopyBeforeTheFloor(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("the leftover copy was still there when the free-space floor was read")
+	}
+}
+
+// densifyOverTheCaps puts a 64 MiB test rootfs over the dense caps.
+func densifyOverTheCaps(t *testing.T) {
+	t.Helper()
+	ma, me := densifyMaxApparent, densifyMaxExtra
+	densifyMaxApparent, densifyMaxExtra = 32<<20, 16<<20
+	t.Cleanup(func() { densifyMaxApparent, densifyMaxExtra = ma, me })
+}
+
+// writeFragmentedRootfs writes a sparse rootfs whose four data runs are
+// fragmented the way a capture's are: each run is allocated 64 KiB at a time,
+// alternating with another file, so each 64 KiB can be its own extent (ext4
+// 2026-12-12: 79 extents in 4 runs). It skips the test where the filesystem
+// keeps no holes or keeps the runs whole anyway. Returns the bytes and the runs.
+func writeFragmentedRootfs(t *testing.T, path string, size int64) ([]byte, [][2]int64) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	other, err := os.Create(filepath.Join(t.TempDir(), "other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	runs := [][2]int64{{0, 1 << 20}, {size / 4, size/4 + 2<<20}, {size / 2, size/2 + 1<<20}, {size - 1<<20, size}}
+	const blk = 64 << 10
+	var at int64
+	for _, r := range runs {
+		for off := r[0]; off < r[1]; off += blk {
+			if err := syscall.Fallocate(int(f.Fd()), 0, off, blk); err != nil {
+				t.Skipf("no fallocate on this filesystem: %v", err)
+			}
+			if err := syscall.Fallocate(int(other.Fd()), 0, at, blk); err != nil {
+				t.Fatal(err)
+			}
+			at += blk
+		}
+	}
+	var data int64
+	for _, r := range runs {
+		// Bytes that differ with the offset: a run copied to the wrong place shows.
+		b := make([]byte, r[1]-r[0])
+		for i := range b {
+			b[i] = byte((r[0] + int64(i)) * 2654435761 >> 13)
+		}
+		if _, err := f.WriteAt(b, r[0]); err != nil {
+			t.Fatal(err)
+		}
+		data += r[1] - r[0]
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, alloc := densifyAllocated(t, path); alloc >= size {
+		t.Skip("this filesystem does not keep holes")
+	}
+	if n, err := densifyExtents(path); err == nil && n <= densifyCompactLimit(len(runs), data) {
+		t.Skipf("this filesystem kept the runs whole (%d extents): nothing to compact", n)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, runs
+}
+
+// Over the dense caps a fragmented rootfs is rewritten compact: the same bytes,
+// size, holes and data runs in about one extent per run, with the original's
+// mode and times, and a second pass leaves it alone (the boot sweep runs at
+// every start). Prod 2026-12-12: a 20 GiB stateful rootfs with ~1,800 extents
+// was skipped, and a 100-restore burst queued its reflinks to clone= p95 3,106 ms.
+func TestDensifyCompactsAFragmentedRootfsOverTheCaps(t *testing.T) {
+	useTestDensifySeams(t, 90<<30)
+	densifyOverTheCaps(t)
+	checkCompacts(t, densifyTemplateRootfs)
+}
+
+// compact-wanted (flags.template_compact, an org's templateCompact) compacts a
+// rootfs under the caps too, where densify-wanted would fill its holes: the same
+// copy, bytes, holes, runs, mode and times, about no disk beyond the data.
+func TestCompactOnlyCompactsAFragmentedRootfsUnderTheCaps(t *testing.T) {
+	useTestDensifySeams(t, 90<<30)
+	if 64<<20 > densifyMaxApparent || 64<<20 > densifyMaxExtra {
+		t.Fatal("the test rootfs must be under the dense caps")
+	}
+	checkCompacts(t, compactTemplateRootfs)
+}
+
+// checkCompacts runs rewrite on a fragmented 64 MiB rootfs and requires a compact
+// copy: swapped in, holes and runs and bytes kept, at most densifyCompactLimit
+// extents, the original's mode and times, and no rewrite on a second pass.
+func checkCompacts(t *testing.T, rewrite func(templateName, path string) (bool, error)) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	const size = 64 << 20
+	want, runs := writeFragmentedRootfs(t, path, size)
+	var data int64
+	for _, r := range runs {
+		data += r[1] - r[0]
+	}
+	limit := densifyCompactLimit(len(runs), data)
+	before, ferr := densifyExtents(path)
+	if ferr != nil {
+		t.Logf("no FIEMAP on this filesystem (%v): the extent counts are not asserted", ferr)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	orig, _ := os.Stat(path)
+
+	swapped, err := rewrite("stateful-tpl_big", path)
+	if err != nil && strings.Contains(err.Error(), "Invalid argument") {
+		t.Skipf("this filesystem refuses O_DIRECT: %v", err)
+	}
+	if err != nil || !swapped {
+		t.Fatalf("densify = %v, %v; want a compact copy swapped in", swapped, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Times first: reading the bytes below may move the atime.
+	st := fi.Sys().(*syscall.Stat_t)
+	if !fi.ModTime().Equal(old) || !time.Unix(0, st.Atim.Nano()).Equal(old) {
+		t.Fatalf("times mtime=%v atime=%v, want both %v: the reaper ages captures by atime", fi.ModTime(), time.Unix(0, st.Atim.Nano()), old)
+	}
+	if fi.Mode().Perm() != 0o644 || os.SameFile(fi, orig) {
+		t.Fatalf("mode %v, replaced=%v; want 0644 and a new inode", fi.Mode().Perm(), !os.SameFile(fi, orig))
+	}
+	if apparent, alloc := densifyAllocated(t, path); apparent != size || alloc < data || alloc > data+1<<20 {
+		t.Fatalf("%d bytes apparent, %d allocated; want %d and about %d: the holes must stay holes", apparent, alloc, int64(size), data)
+	}
+	if got, _, err := densifyDataRuns(path); err != nil || !slices.Equal(got, runs) {
+		t.Fatalf("data runs %v (err %v), want %v", got, err, runs)
+	}
+	if ferr == nil {
+		after, err := densifyExtents(path)
+		if err != nil || after > limit {
+			t.Fatalf("%d extents after compact (err %v), %d before: want at most %d for %d runs", after, err, before, limit, len(runs))
+		}
+		t.Logf("extents %d -> %d for %d data runs", before, after, len(runs))
+		// Compact now: the boot sweep's next pass must not rewrite it.
+		if again, err := rewrite("stateful-tpl_big", path); again || err != nil {
+			t.Fatalf("second densify = %v, %v; want it left alone", again, err)
+		}
+		if cur, _ := os.Stat(path); !os.SameFile(cur, fi) {
+			t.Fatal("a compact rootfs was rewritten")
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("compact changed the rootfs's bytes (err %v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, densifyTmpName)); !os.IsNotExist(err) {
+		t.Fatalf("the temporary copy is still there: %v", err)
+	}
+}
+
+// A capture that lands while the compact copy runs wins: the copy is dropped
+// (errDensifySuperseded) and the new capture stays, as in dense mode.
+func TestDensifyCompactNeverReplacesACaptureThatLandedDuringTheCopy(t *testing.T) {
+	useTestDensifySeams(t, 90<<30)
+	densifyOverTheCaps(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rootfs-template.ext4")
+	writeFragmentedRootfs(t, path, 64<<20)
+	newer := []byte("a newer capture")
+	realCopy, copied := densifyCompactCopy, false
+	t.Cleanup(func() { densifyCompactCopy = realCopy })
+	densifyCompactCopy = func(src, dst string, size int64, runs [][2]int64) ([]byte, error) {
+		out, err := realCopy(src, dst, size, runs)
+		copied = true
+		// What snapshotTemplate does: a new file at the same path.
+		tmp := filepath.Join(dir, "newer")
+		if err := os.WriteFile(tmp, newer, 0o644); err != nil {
+			t.Error(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Error(err)
+		}
+		return out, err
+	}
+
+	swapped, err := densifyTemplateRootfs("stateful-tpl_big", path)
+	if err != nil && strings.Contains(err.Error(), "Invalid argument") {
+		t.Skipf("this filesystem refuses O_DIRECT: %v", err)
+	}
+	if !copied || swapped || err != errDensifySuperseded {
+		t.Fatalf("densify copied=%v swapped=%v err=%v; want the copy dropped with errDensifySuperseded", copied, swapped, err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, newer) {
+		t.Fatalf("the newer capture was overwritten: %d bytes", len(got))
+	}
+	if _, err := os.Stat(filepath.Join(dir, densifyTmpName)); !os.IsNotExist(err) {
+		t.Fatalf("the temporary copy is still there: %v", err)
+	}
+}
+
+// The capture's marker picks the copy, after the capture and in the boot sweep
+// alike (densifyCapture): densify-wanted is dense under the caps, compact-wanted
+// is compact and never dense, both is dense (densify wins), neither is no work.
+func TestDensifyCaptureFollowsItsMarker(t *testing.T) {
+	useTestDensifySeams(t, 90<<30)
+	dense, compactCopy := densifyCopy, densifyCompactCopy
+	t.Cleanup(func() { densifyCompactCopy = compactCopy })
+	var used []string
+	densifyCopy = func(src, dst string) ([]byte, error) { used = append(used, "dense"); return dense(src, dst) }
+	densifyCompactCopy = func(src, dst string, size int64, runs [][2]int64) ([]byte, error) {
+		used = append(used, "compact")
+		return compactCopy(src, dst, size, runs)
+	}
+	const size = 64 << 20 // under the dense caps
+	for _, tc := range []struct {
+		name    string
+		markers []string
+		want    string
+	}{
+		{"densify", []string{densifyWantedMarker}, "dense"},
+		{"compact", []string{compactWantedMarker}, "compact"},
+		{"both", []string{densifyWantedMarker, compactWantedMarker}, "dense"},
+		{"neither", nil, ""},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "rootfs-template.ext4")
+		want, runs := writeFragmentedRootfs(t, path, size)
+		var data int64
+		for _, r := range runs {
+			data += r[1] - r[0]
+		}
+		for _, m := range tc.markers {
+			if err := markSnapDir(dir, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		orig, _ := os.Stat(path)
+		used = nil
+		swapped, err := densifyCapture("stateful-tpl_"+tc.name, dir)
+		if err != nil && strings.Contains(err.Error(), "Invalid argument") {
+			t.Skipf("this filesystem refuses O_DIRECT: %v", err)
+		}
+		if got := strings.Join(used, ","); err != nil || got != tc.want || swapped != (tc.want != "") {
+			t.Fatalf("%s: copies %q, swapped=%v, err=%v; want %q", tc.name, got, swapped, err, tc.want)
+		}
+		_, alloc := densifyAllocated(t, path)
+		switch tc.want {
+		case "dense":
+			if alloc < size {
+				t.Fatalf("%s: %d of %d bytes allocated, want dense", tc.name, alloc, int64(size))
+			}
+		case "compact":
+			if alloc < data || alloc > data+1<<20 {
+				t.Fatalf("%s: %d bytes allocated for %d of data: compact-only must keep the holes", tc.name, alloc, data)
+			}
+		default:
+			if cur, _ := os.Stat(path); !os.SameFile(cur, orig) {
+				t.Fatalf("%s: a capture with no marker was rewritten", tc.name)
+			}
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s: bytes changed (err %v)", tc.name, err)
+		}
 	}
 }

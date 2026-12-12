@@ -103,10 +103,14 @@ agents=$(printf '%s' "$st" | jq -r '.cluster.layers.backup.instances_running // 
 [ "$agents" -ge 1 ] || fdb_die "no backup_agent runs against the destination: run fdb-backup.sh setup on its boxes (the agents perform the restore)"
 # Every key but the destination's own canary (its fdb-watch writes one; stop
 # platinum-fdb-watch.timer on the destination boxes for the restore).
-if cli 'getrangekeys "" "\x01platinum/backup-canary" 1' 2>/dev/null | grep -q '^`' \
-  || cli 'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1' 2>/dev/null | grep -q '^`'; then
-  fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
-fi
+# A failed read is not proof of an empty range. Check the exit status separately.
+for query in 'getrangekeys "" "\x01platinum/backup-canary" 1' \
+             'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1'; do
+  keys=$(cli "$query" 2>/dev/null) || fdb_die "could not check whether the destination holds keys"
+  if grep -q '^`' <<< "$keys"; then
+    fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
+  fi
+done
 cli 'writemode on; clear "\x01platinum/backup-canary"' >/dev/null || fdb_die "could not clear the destination's canary"
 
 # 2. the version to restore to
@@ -149,7 +153,8 @@ elif [ -z "$canary" ]; then
 else
   target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
   age=$((target - canary))
-  if [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
+  if [ "$age" -lt 0 ]; then fdb_log "FAIL the canary is $((-age)) s newer than the restore point"; fail=1
+  elif [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
   else fdb_log "FAIL the canary is $age s older than the restore point (limit $MAX_AGE): the backup was behind"; fail=1; fi
 fi
 

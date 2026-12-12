@@ -403,10 +403,10 @@ async function restoreFromBlock(vol: VolumeRecord, to: string, path: string) {
 }
 
 /** Fork a shared volume at `at`: a new shared volume reading the source as of it; nothing copied. */
-export async function sfsFork(src: VolumeRecord, at: string | undefined, create: (forkedFrom: { volumeId: string; stamp: string }) => Promise<VolumeRecord>): Promise<VolumeRecord> {
+export async function sfsFork(src: VolumeRecord, at: string | undefined, create: (forkedFrom: { volumeId: string; stamp: string; mappedKeys?: string[] }) => Promise<VolumeRecord>): Promise<VolumeRecord> {
   const r = await sfsResolve(src, at);
   if (at && at.toLowerCase() !== 'head' && !r.stamp) throw new VolConflict(404, 'commit_not_found', `volume ${src.name} has no commit ${JSON.stringify(at)}`, { ref: at });
-  const fork = await create({ volumeId: src.id, stamp: r.stamp ?? '' });
+  const fork = await create({ volumeId: src.id, stamp: r.stamp ?? '', ...(src.s3Config?.mapped_keys ? { mappedKeys: src.s3Config.mapped_keys } : {}) });
   try {
     // the fork credential covers both volumes: both are the caller's org's
     if (fork.orgId !== src.orgId) throw new VolConflict(403, 'forbidden', 'a fork stays in its source\'s organization');

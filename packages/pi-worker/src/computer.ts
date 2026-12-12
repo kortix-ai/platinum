@@ -100,14 +100,19 @@ export class LocalComputer implements Computer {
   private async run(args: string[], opts: { cwd?: string; input?: Buffer | string; timeoutMs?: number; signal?: AbortSignal } = {}) {
     const [cmd, rest] = await this.argv(args);
     return new Promise<{ code: number; stdout: Buffer; stderr: string; timedOut: boolean }>((done, fail) => {
-      const child = spawn(cmd, rest, { cwd: opts.cwd ?? this.root, env: this.env });
+      // Its own process group: a timeout or an interrupt kills the command and
+      // everything it started. Killing only the shell leaves its children
+      // holding stdout, and the call would wait for them to finish.
+      const child = spawn(cmd, rest, { cwd: opts.cwd ?? this.root, env: this.env, detached: true });
       const out: Buffer[] = [];
       let stderr = '';
       let timedOut = false;
       child.stdout.on('data', (d: Buffer) => out.push(d));
       child.stderr.on('data', (d) => (stderr += d));
       child.on('error', fail);
-      const kill = () => child.kill('SIGKILL');
+      const kill = () => {
+        try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      };
       const timer = opts.timeoutMs ? setTimeout(() => { timedOut = true; kill(); }, opts.timeoutMs) : null;
       opts.signal?.addEventListener('abort', kill, { once: true });
       child.stdin.on('error', () => { /* the command exited before reading it all */ });
