@@ -1597,7 +1597,8 @@ async function rollbackLeased(volumeId: string, hooks: Hooks, lease: MoveLease, 
   // 1: the block side's size, and its history.
   const born = !vol.headCommitId;
   try {
-    const want = await retrying(() => blockClass(vol));
+    const source = vol;
+    const want = await retrying(() => blockClass(source));
     if ('tooLarge' in want) return stop('blocked', 'check', `too_large: ${want.tooLarge}`);
     guard.check();
     if (born) {
