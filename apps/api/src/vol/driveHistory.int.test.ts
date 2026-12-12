@@ -37,7 +37,7 @@ function entries(t: Map<string, F>) {
   for (const [p, f] of t) {
     const segs = p.split('/');
     for (let i = 1; i < segs.length; i++) dirs.add(segs.slice(0, i).join('/'));
-    out.push({ path: `/${p}`, type: 'file', size: Buffer.byteLength(f.body), mtime: f.mtime, mode: 0o100644, version: `v-${p}-${f.mtime}` });
+    out.push({ path: `/${p}`, type: 'file', size: Buffer.byteLength(f.body), mtime: f.mtime, mode: 0o100644, nlink: 1, version: `v-${p}-${f.mtime}` });
   }
   for (const d of dirs) out.push({ path: `/${d}`, type: 'dir', size: 0, mtime: 1, mode: 0o40755 });
   return out.sort((a, b) => a.path.localeCompare(b.path));
@@ -407,9 +407,11 @@ t('a move whose lease lapsed while another move of the volume emptied the copy d
   });
   expect(second).toMatchObject({ result: 'failed', step: 'copy' });
   expect(second.detail).toContain('own_retention: the shared copy is removed (1 root entry)');
-  // The head read just before the flip sees the emptied copy.
+  // The successor reconciles the fence before removing the copy. The
+  // stale run must refuse the flip even if the empty tree has no head.
   expect(a).toMatchObject({ result: 'failed', step: 'flip' });
-  expect(a.detail).toContain('the shared copy changed after the final pass');
+  expect(a.detail).toContain('this run no longer holds the move lease');
+  expect(await sharedPaths(id)).toEqual([]);
   const [row] = await pg`SELECT fs_type, head_commit_id FROM volumes WHERE id = ${id}`;
   expect(row).toEqual({ fs_type: 'block', head_commit_id: before!.head_commit_id });
 }, 180_000);
@@ -429,6 +431,7 @@ t('a move that lost its lease to another move does not empty the copy when it st
   await pg`DELETE FROM leader_lease WHERE scope = ${scope}`;
   expect(a).toMatchObject({ result: 'failed', step: 'flip' });
   expect(a.detail).toContain('own_retention: the shared copy is NOT removed (this run no longer holds the move lease: a renew found it expired, released or held by another run)');
+  expect(a.detail).toContain('recovery pending: lost move lease before recovery');
   expect(await sharedPaths(id)).toEqual(['/cfg.json']);
 }, 180_000);
 

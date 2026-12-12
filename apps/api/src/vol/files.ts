@@ -126,7 +126,7 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
     // build carries the old image, and so would every retry of it; its
     // intent ends with it.
     if (onHead) await releaseUploadIntent(intent.intentId, null, isHeadMoved(e) ? 'head_moved' : undefined).catch(() => {});
-    else if (e instanceof VolConflict && e.code === 'base_changed') await finishIntent(intent.intentId, 'released').catch(() => {});
+    else if (e instanceof VolConflict && (e.code === 'base_changed' || e.code === 'volume_converting')) await finishIntent(intent.intentId, 'released').catch(() => {});
     throw e;
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
