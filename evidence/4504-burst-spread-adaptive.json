@@ -2,8 +2,8 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "burst-spread-adaptive",
  "pr": 4504,
- "commit": "22826cd9a5ef55d5722d036415591e56e2a7284c",
- "claim": "flags.sched_burst_spread_adaptive spreads only burst creates over the fleet: Prod EU c100 TTI p50 2,209 -> 1,985 ms (mean of 2 runs each), max creates on one host 57/49 -> 24/22.",
+ "commit": "c33b6f3d20cdf3f430a90740297bd6805a84e3c8",
+ "claim": "flags.sched_burst_spread_adaptive spreads creates that are in flight at once over the fleet: Prod EU c100 TTI p50 2,209 -> 1,985 ms, max on one host 57/49 -> 24/22.",
  "metrics": [
   {
    "name": "Prod EU c100 TTI p50 (100 creates at once from a US-East runner), mean of 2 runs per arm",
@@ -45,12 +45,12 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/scheduler.burstSpread.test.ts: the adaptive flag spreads only a create that arrived in a burst; burst detection (first create not a burst, the next within 1 s is, creates further apart never are, 100-create burst = 1 + 99, no org no burst, bounded map)",
+   "id": "apps/api/src/scheduler.burstSpread.test.ts: the adaptive flag spreads only an in-burst create; burst = another create of the org in flight (serial creates 1 ms apart never are, 100 concurrent = 1 + 99, end() idempotent, a never-ended create stops counting after 30 s, bounded map)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/scheduler.burstSpread.test.ts",
+   "command": "cd apps/api && bun test src/scheduler.burstSpread.test.ts (23 pass)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "apps/api/src/config.ts reverted to main (schedBurstSpreadEnabled has no inBurst argument and no adaptive flag): 20 pass, 1 fail, 'the org setting > the adaptive flag spreads only a create that arrived in a burst'"
+   "without_change": "apps/api/src/scheduler.ts reverted to the time-window detector of 93545325a: the file fails (0 pass, 1 fail: no export BURST_INFLIGHT_MAX_MS, noteCreateArrival returns a boolean); with config.ts reverted to main: 'the org setting > the adaptive flag spreads only a create that arrived in a burst' fails"
   },
   {
    "id": "verify/giga/checks_placement_spread_adaptive.py::placement.burst_spread_adaptive",
@@ -63,9 +63,9 @@
  "eval": [
   {
    "kind": "giga",
-   "commit": "22826cd9a5ef55d5722d036415591e56e2a7284c",
+   "commit": "c33b6f3d20cdf3f430a90740297bd6805a84e3c8",
    "result": "pass",
-   "detail": "placement.burst_spread_adaptive on Development, as-is mode (no operator key on this box, and Dev has no such flag before this merges): 6 creates at once all ran and named their hosts; run 20261212T191912-dada1c, 2.7 s",
+   "detail": "placement.burst_spread_adaptive on Development, as-is mode (no operator key on this box, and Dev has no such flag before this merges): 6 creates at once all ran and named their hosts; runs 20261212T191912-dada1c and 20261212T193038-5d8b1a (after the review fixes)",
    "source": "GIGA_TARGETS=<scratch: the committed dev target with this box's Dev key file> python3 verify/giga/giga.py run --target dev --check placement.burst_spread_adaptive --cost heavy"
   },
   {
@@ -77,9 +77,9 @@
   },
   {
    "kind": "ci",
-   "commit": "22826cd9a5ef55d5722d036415591e56e2a7284c",
+   "commit": "c33b6f3d20cdf3f430a90740297bd6805a84e3c8",
    "result": "pass",
-   "detail": "bun 1.3.14: scheduler.burstSpread.test.ts 21 pass; tsc --noEmit (apps/api) exit 0",
+   "detail": "bun 1.3.14: scheduler.burstSpread.test.ts 23 pass; tsc --noEmit (apps/api) exit 0",
    "source": "cd apps/api && bun test src/scheduler.burstSpread.test.ts && bunx tsc --noEmit -p ."
   }
  ],
