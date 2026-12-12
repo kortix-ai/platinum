@@ -392,6 +392,11 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
   const resource = `/${t.bucket}${t.key ? `/${t.key}` : ''}`;
   // CORS answer headers for this call, once its bucket's rules are known.
   let cors: Record<string, string> = {};
+  const finish = (res: Response) => {
+    res.headers.set('x-amz-request-id', rid);
+    for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
+    return res;
+  };
   const fail = (e: S3Err) => {
     const res = req.method === 'HEAD'
       ? new Response(null, { status: e.status, headers: { 'x-amz-request-id': rid, ...cors, ...e.headers } })
@@ -404,7 +409,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
     try { return await preflight(req, t, rid); } catch (e) { return fail(e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error')); }
   }
   try {
-    if (unsigned(req)) return await anonymousRead(req, t, dispatch, rid, (h) => { cors = h; });
+    if (unsigned(req)) return finish(await anonymousRead(req, t, dispatch, rid, (h) => { cors = h; }));
     const sig = parseSigV4(req, { presign: true, streaming: true });
     if (!sig) throw new S3Err(403, 'AccessDenied', 'the request is not signed with AWS Signature Version 4, or its signature has expired');
     const write = req.method !== 'GET' && req.method !== 'HEAD';
@@ -490,10 +495,7 @@ async function serve(req: Request, t: Target, dispatch: Dispatch, seen: (a: Auth
       const d = orgS3WriteDecision(auth.orgId);
       if (!d.ok) throw new S3Err(503, 'SlowDown', `too many write requests for this org (${d.ratePerS}/s sustained); retry shortly`, { 'retry-after': String(d.retryAfterS) });
     }
-    const res = await route(ctx);
-    res.headers.set('x-amz-request-id', rid);
-    for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
-    return res;
+    return finish(await route(ctx));
   } catch (e) {
     // An answer that failed before the bucket's rules were read (a credential
     // refused, a grant exceeded) carries them when its preflight just read them
@@ -560,8 +562,11 @@ async function anonymousRead(req: Request, t: Target, dispatch: Dispatch, rid: s
   const vol = await publicVolume(t.bucket);
   if (!vol) throw refused;
   const origin = req.headers.get('origin');
-  const rule = origin ? corsRuleFor(configOf(vol).cors, origin, req.method) : null;
+  const rules = configOf(vol).cors;
+  const rule = origin ? corsRuleFor(rules, origin, req.method) : null;
   if (rule) setCors(corsHeaders(rule, origin!));
+  // Plain and unmatched public reads are cacheable variants of the same URL.
+  else if (rules?.length) setCors({ vary: 'Origin' });
   const auth: AuthCtx = { orgId: vol.orgId, apiKeyId: null, role: 'org', scopes: ['volumes:read'] };
   const fwd = new Headers();
   for (const h of FORWARDED) { const v = req.headers.get(h); if (v !== null) fwd.set(h, v); }

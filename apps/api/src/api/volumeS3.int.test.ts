@@ -615,6 +615,27 @@ dbTest('a public-read volume answers an unsigned GET or HEAD of an object by vol
   }
   expect((await call(s3, 'GET', `/${b}/img/a.png`)).status).toBe(200);
 
+  const origin = 'https://app.example';
+  const cors = [{ allowed_origins: [origin], allowed_methods: ['GET', 'HEAD'], expose_headers: ['ETag'] }];
+  expect((await s3Config({ cors })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const allowed = await anon(method, `/${id}/img/a.png`, { origin });
+    expect([allowed.status, await allowed.text()]).toEqual([200, method === 'HEAD' ? '' : 'hello world']);
+    expect(allowed.headers.get('access-control-allow-origin')).toBe(origin);
+    expect(allowed.headers.get('access-control-expose-headers')).toBe('ETag');
+    expect(allowed.headers.get('vary')).toContain('Origin');
+    expect(allowed.headers.get('x-amz-request-id')).toBeTruthy();
+  }
+  // A public response cached for a plain image tag must not hide CORS headers on a later fetch.
+  for (const headers of [undefined, { origin: 'https://other.example' }]) {
+    const plain = await anon('GET', `/${id}/img/a.png`, headers);
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get('vary')).toContain('Origin');
+    expect(plain.headers.has('access-control-allow-origin')).toBeFalse();
+  }
+
   expect((await s3Config({ public_read: false })).status).toBe(200);
-  expect(await refused(await anon('GET', `/${id}/img/a.png`))).toEqual(denied);
+  const closed = await anon('GET', `/${id}/img/a.png`, { origin });
+  expect(closed.headers.has('access-control-allow-origin')).toBeFalse();
+  expect(await refused(closed)).toEqual(denied);
 }, 60_000);
