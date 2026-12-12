@@ -20,7 +20,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   lastSpreadHost, newBurstSpread, pickSpread, reserveHost, reserveHostStatements, settleBurstSpread, uncommittedSpawns,
   SPAWN_NOTE_MAX_MS, type BurstSpread, type SpreadCandidate,
-  noteCreateArrival, __resetCreateArrivalsForTest, BURST_ARRIVAL_WINDOW_MS,
+  noteCreateArrival, __resetCreateArrivalsForTest, __createArrivalsSizeForTest, BURST_ARRIVAL_WINDOW_MS,
 } from './scheduler';
 import { __setConfigValueForTest, ORG_OVERRIDE_PATCH_FIELDS, schedBurstSpreadEnabled, validateOrgOverrides } from './config';
 import { waitForWork } from './commandWake';
@@ -496,12 +496,30 @@ describe('burst detection (noteCreateArrival)', () => {
     expect(flags[0]).toBe(false);
   });
 
-  test('no org, no burst; the map stays bounded', () => {
+  test('no org, no burst', () => {
     __resetCreateArrivalsForTest();
     expect(noteCreateArrival(null)).toBe(false);
     expect(noteCreateArrival(undefined)).toBe(false);
-    for (let i = 0; i < 10_050; i++) noteCreateArrival(`org_${i}`, 100_000 + i);
-    // long after: every old entry is forgotten, so a returning org starts fresh
-    expect(noteCreateArrival('org_5', 100_000 + 10_050 + 120_000)).toBe(false);
+    expect(__createArrivalsSizeForTest()).toBe(0);
+  });
+
+  test('the map stays bounded: stale orgs are dropped, a fresh one keeps its burst', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 9_999; i++) noteCreateArrival(`stale_${i}`, 0);
+    noteCreateArrival('fresh', 200_000);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    // the next new org finds the map full: every org older than the forget window goes
+    expect(noteCreateArrival('next', 200_001)).toBe(false);
+    expect(__createArrivalsSizeForTest()).toBe(2);
+    expect(noteCreateArrival('fresh', 200_002)).toBe(true);
+  });
+
+  test('the map stays bounded when every org is recent: it is cleared, never grows', () => {
+    __resetCreateArrivalsForTest();
+    for (let i = 0; i < 10_000; i++) noteCreateArrival(`busy_${i}`, 300_000 + i * 0.001);
+    expect(__createArrivalsSizeForTest()).toBe(10_000);
+    noteCreateArrival('one_more', 300_011);
+    expect(__createArrivalsSizeForTest()).toBe(1);
+    __resetCreateArrivalsForTest();
   });
 });

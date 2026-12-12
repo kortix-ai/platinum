@@ -1753,6 +1753,7 @@ export function noteCreateArrival(orgId: string | null | undefined, now = perfor
 }
 
 export function __resetCreateArrivalsForTest(): void { lastCreateArrival.clear(); }
+export function __createArrivalsSizeForTest(): number { return lastCreateArrival.size; }
 
 /** A note no create settled (a request that died) stops counting after this. */
 export const SPAWN_NOTE_MAX_MS = 30_000;
