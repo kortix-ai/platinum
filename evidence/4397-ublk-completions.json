@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "pr": 4397,
+  "feature": "ublk-completions",
+  "commit": "528996e9db73",
+  "claim": "Median single-tag flush dispatch and handler completion took 312.1 ns versus 343.2 ns across five Linux benchmark runs.",
+  "rollback": "Revert this change and roll the prior host agent. No disk format or flush contract changes.",
+  "metrics": [
+    {
+      "name": "Median single-tag flush dispatch and completion",
+      "unit": "ns/op",
+      "before": 343.2,
+      "after": 312.1,
+      "n": 5,
+      "where": "local",
+      "source": "cd hosts/host-agent && GOMAXPROCS=1 go test ./internal/vold/ublk -run \"^$\" -bench ^BenchmarkDispatchFlush -benchmem -benchtime=500000x -count=5 on Linux amd64. Base a32108e4b uses the same benchmark with the pending slice initialization omitted for its map."
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestDispatchSequenceWrap",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race ./internal/vold/ublk -run Dispatch -count=20",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On a32108e4b with the test and its map-backed fixture, sequence rollover issued untracked sequence zero. The candidate reserves zero."
+    },
+    {
+      "id": "verify/giga/checks_volume_flush.py::volume.parallel_flush",
+      "kind": "giga",
+      "command": "Run checks_volume_flush.WORKLOAD in a private Linux mount namespace on ext4 over the candidate ublk test device. The fleet wrapper still needs its preproduction run.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "528996e9db73",
+      "detail": "Linux amd64 with 500000 flushes in each of five runs. Three isolated ext4 runs verified 512 fsyncs each. The discarded worker pool measured 541.3 ns per operation at the median.",
+      "source": "cd hosts/host-agent && GOMAXPROCS=1 go test ./internal/vold/ublk -run \"^$\" -bench ^BenchmarkDispatchFlush -benchmem -benchtime=500000x -count=5",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Fleet and preproduction gate",
+      "why": "The kernel test used a disposable local device. The mounted sandbox wrapper needs the candidate host release on the lane."
+    },
+    {
+      "what": "Storage service latency",
+      "why": "The microbenchmark excludes kernel, network and disk latency."
+    }
+  ]
+}
