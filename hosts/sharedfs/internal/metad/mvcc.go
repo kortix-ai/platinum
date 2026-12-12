@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -180,6 +181,12 @@ func (c *txc) roCheck() error {
 
 // vset writes a live row and, on an MVCC volume, its history row.
 func (c *txc) vset(kd vkind, val []byte, parts ...any) {
+	if kd == kD && len(parts) == 2 {
+		if name, ok := parts[1].(string); ok && strings.HasPrefix(name, ".pt-put-") {
+			key := cat(c.k.p, pack("conversion-upload", parts[0], name))
+			c.tx.Set(key, []byte{1})
+		}
+	}
 	c.uncollapse(kd, parts...)
 	c.tx.Set(c.k.vcur(kd, parts...), val)
 	if !c.v.mvcc {
@@ -192,6 +199,12 @@ func (c *txc) vset(kd vkind, val []byte, parts ...any) {
 // vclear deletes: live row cleared (tombstoned in a fork, to hide the
 // parent's row), history tombstone.
 func (c *txc) vclear(kd vkind, parts ...any) {
+	if kd == kD && len(parts) == 2 {
+		if name, ok := parts[1].(string); ok && strings.HasPrefix(name, ".pt-put-") {
+			key := cat(c.k.p, pack("conversion-upload", parts[0], name))
+			c.tx.Clear(key)
+		}
+	}
 	c.uncollapse(kd, parts...)
 	if c.isFork() {
 		c.tx.Set(c.k.vcur(kd, parts...), tomb)

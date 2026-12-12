@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
@@ -211,6 +212,43 @@ func (a *API) adopt(vol, org string, parts []string, body adoptBody, size int64,
 // The metadata endpoint is loopback only. Require the same per-volume CP
 // credentials as any other change before forwarding a fence transition.
 func (a *API) hConversionFence(w http.ResponseWriter, r *http.Request) {
+	// Let PUT finish its temporary create + rename before freezing. Stop
+	// admitting local writers first so a busy volume can actually drain.
+	// The transactional check in metad covers writers on other servers.
+	if r.Method == http.MethodPost && r.URL.Query().Get("state") == "frozen" {
+		vol := r.PathValue("vol")
+		a.w.mu.Lock()
+		if a.w.draining[vol] {
+			a.w.mu.Unlock()
+			fail(w, errBusy)
+			return
+		}
+		if a.w.draining == nil {
+			a.w.draining = make(map[string]bool)
+		}
+		a.w.draining[vol] = true
+		a.w.mu.Unlock()
+		defer func() { a.w.mu.Lock(); delete(a.w.draining, vol); a.w.mu.Unlock() }()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for {
+			a.w.mu.Lock()
+			wr := a.w.vols[vol]
+			idle := wr == nil || wr.refs == 0
+			a.w.mu.Unlock()
+			if idle {
+				break
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-deadline.C:
+				fail(w, errBusy)
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
 	u := a.httpBase + "/vol/" + url.PathEscape(r.PathValue("vol")) + "/conversion-fence?" + r.URL.Query().Encode()
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, u, nil)
 	if err != nil {

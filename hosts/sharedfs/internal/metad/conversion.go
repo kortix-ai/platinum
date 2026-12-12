@@ -37,6 +37,7 @@ func readConversionFence(b []byte) conversionFence {
 }
 
 var errFenceChanged = errors.New("conversion fence changed")
+var errUploadBusy = errors.New("volume still has an unpublished upload or reserved name")
 var errFenceBusy = errors.New("volume still has a live writer lease")
 
 // Change the token even when the state does not change. A delayed release
@@ -75,7 +76,7 @@ func (s *Server) conversionHTTP(w http.ResponseWriter, r *http.Request) {
 		result, err = v.changeFence(q.Get("expected"), state == "frozen")
 	}
 	switch {
-	case errors.Is(err, errFenceChanged), errors.Is(err, errFenceBusy):
+	case errors.Is(err, errUploadBusy), errors.Is(err, errFenceChanged), errors.Is(err, errFenceBusy):
 		http.Error(w, err.Error(), 409)
 	case err != nil:
 		http.Error(w, err.Error(), 503)
@@ -101,6 +102,15 @@ func (v *Volume) changeFence(expected string, frozen bool) (any, error) {
 			return nil, errFenceChanged
 		}
 		if after.Frozen {
+			// Temporary names are indexed atomically with their directory
+			// entries across all file API replicas. A freeze must not strand
+			// a PUT between creation and rename. Never delete such names:
+			// mounts can also create them. The final walk checks older data.
+			lo, hi := prefixRange(cat(k.p, pack("conversion-upload")))
+			if len(mustRange(tx.GetRange(lo, hi, 1))) != 0 {
+				return nil, errUploadBusy
+			}
+
 			// A client with a delegation may have acknowledged local writes it
 			// has yet to flush. Don't trap those behind the fence.
 			now := time.Now().UnixNano()

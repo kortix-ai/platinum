@@ -635,6 +635,9 @@ func TestConversionFence(t *testing.T) {
 	if _, e := m.LibCreateFile(wire2.RootIno, ".pt-put-report", []byte("user file")); e != 0 {
 		t.Fatal(e)
 	}
+	// A writer outside this API also prevents the transaction from
+	// freezing between temporary creation and publication.
+	set(read(), "frozen", 409)
 	if x := r.do("GET", vol, "list", url.Values{"recursive": {"1"}, "conversion": {"1"}}, nil); x.status != 409 {
 		t.Fatalf("conversion silently filtered a reserved path: %d %s", x.status, x.body)
 	}

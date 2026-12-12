@@ -1271,6 +1271,12 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) { return m.switchEpochAs
 // switchEpochAs is switchEpoch; live marks a crash epoch of a guest that is
 // still running (see epoch.live).
 func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
+	return m.switchEpochAt(crash, live, 0)
+}
+
+// Set the cut before publishing the frozen epoch. The backpressure monitor
+// can read it through the layer set as soon as publish returns.
+func (m *Mount) switchEpochAt(crash, live bool, cut int64) (*epoch, error) {
 	t0 := time.Now()
 	// The records the image can hold copies of. Every caller has the guest
 	// frozen or not writing here, and a record goes in before its copy is
@@ -1299,6 +1305,7 @@ func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.cut = cut
 	frozen.live.Store(crash && live)
 	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()
