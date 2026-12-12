@@ -84,6 +84,7 @@ import {
 } from '../vol/source/service';
 import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, forgetCorsLookups, volumeS3Credential } from './volumeS3';
+import { mappedName } from '../vol/s3MappedKeys';
 import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
 import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
 import { forgetVolumeObjects } from '../vol/s3Objects';
@@ -825,9 +826,12 @@ export const volumesRoute = new Hono<Env>()
   .put('/:v/s3-config', wrap(async (c) => {
     const vol = await loadVolume(c);
     const cfg = parseS3ConfigOr400(await jsonObjectBody(c.req));
-    await db.update(volumes).set({ s3Config: cfg }).where(eq(volumes.id, vol.id));
+    await checkMappingSlots(vol, cfg?.mapped_keys);
+    const [saved] = await db.update(volumes).set({ s3Config: cfg })
+      .where(and(eq(volumes.id, vol.id), retainMappings(cfg))).returning({ id: volumes.id });
+    if (!saved) throw mappingConflict();
     forgetCorsLookups();
-    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg?.mapped_keys ? { ...cfg, mapped_keys: cfg.mapped_keys.length } : cfg } });
     return c.json(cfg ?? {});
   }))
 
@@ -839,16 +843,19 @@ export const volumesRoute = new Hono<Env>()
     // beside PutBucketLifecycleConfiguration) keeps its own.
     const set: Record<string, unknown> = {};
     const drop: string[] = [];
-    for (const k of ['cors', 'lifecycle', 'upload', 'public_read'] as const) {
+    for (const k of ['cors', 'lifecycle', 'upload', 'public_read', 'mapped_keys'] as const) {
       if (!(k in body)) continue;
       if (parsed?.[k] !== undefined) set[k] = parsed[k]; else drop.push(k);
     }
+    await checkMappingSlots(vol, parsed?.mapped_keys);
     const [row] = await db.update(volumes).set({
       s3Config: sql`nullif((coalesce(${volumes.s3Config}, '{}'::jsonb) - ${`{${drop.join(",")}}`}::text[]) || ${JSON.stringify(set)}::jsonb, '{}'::jsonb)`,
-    }).where(eq(volumes.id, vol.id)).returning({ s3Config: volumes.s3Config });
+    }).where(and(eq(volumes.id, vol.id), 'mapped_keys' in body ? retainMappings(parsed) : undefined))
+      .returning({ s3Config: volumes.s3Config });
+    if (!row) throw mappingConflict();
     const cfg = (row?.s3Config ?? null) as S3Config | null;
     forgetCorsLookups();
-    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg } });
+    await audit(c, 'volume.s3_config', { resourceType: 'volume', resourceId: vol.id, metadata: { s3_config: cfg?.mapped_keys ? { ...cfg, mapped_keys: cfg.mapped_keys.length } : cfg } });
     return c.json(cfg ?? {});
   }))
 
@@ -1687,6 +1694,27 @@ export const volumesRoute = new Hono<Env>()
   }));
 
 /** An S3 configuration body, or a 400 naming what is wrong with it. */
+// Never silently reinterpret an existing file or drop a key on concurrent
+// configuration edits. The containment check runs in the UPDATE itself.
+const retainMappings = (cfg: S3Config | null) =>
+  sql`coalesce(${volumes.s3Config}->'mapped_keys', '[]'::jsonb) <@ ${JSON.stringify(cfg?.mapped_keys ?? [])}::jsonb`;
+const mappingConflict = () => new VolConflict(409, 'conflict', 'keep all existing mapped_keys when updating S3 configuration');
+
+async function checkMappingSlots(vol: VolumeRecord, keys?: string[]) {
+  for (const key of keys ?? []) {
+    if (vol.s3Config?.mapped_keys?.includes(key)) continue;
+    const name = mappedName(key);
+    try {
+      if (isSharedfs(vol)) await sfsFiles.stat(vol.id, '/' + name);
+      else await statFile(vol, await refForRead(vol, undefined), name);
+    } catch (e) {
+      if ((e instanceof VolConflict || e instanceof GatewayError) && e.status === 404) continue;
+      throw e;
+    }
+    throw new VolConflict(409, 'conflict', 'a mapped key would shadow an existing volume entry');
+  }
+}
+
 function parseS3ConfigOr400(v: unknown): S3Config | null {
   try {
     return parseS3Config(v);

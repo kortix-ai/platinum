@@ -132,6 +132,106 @@ dbTest('an API key\'s S3 credential drives its org\'s shared volume: write, read
   expect(await code(await call(s3, 'GET', `/${b}?list-type=2`))).toBe('NoSuchBucket');
 }, 60_000);
 
+dbTest('mapped S3 keys preserve long filenames and slash objects alongside ordinary children', async () => {
+  if (!hasGo) return;
+  const { org, keyId, s3 } = await orgWithKey();
+  const b = `s3mapped-${process.pid}`;
+  expect((await call(s3, 'PUT', `/${b}`)).status).toBe(200);
+  const folder = 'photos/';
+  const stem = folder + 'x'.repeat(252);
+  const long = stem + '1.jpg';
+  // A 255-byte physical cursor falls inside the 4-byte code point.
+  const boundary = stem + '€';
+  const unicode = stem + '🌈.jpg';
+  const child = folder + 'child';
+  const object = (method: string, key: string, body?: string) => call(s3, method, `/${b}/${key}`, { body });
+  expect((await object('PUT', long, 'jpeg')).status).toBe(400);
+  expect((await object('PUT', folder, 'png')).status).toBe(400);
+
+  const configure = (keys: string[] | null, method = 'PUT') => app.fetch(internalRequest(`/v1/volumes/${b}/s3-config`, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mapped_keys: keys }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  // An existing ordinary file must never become a different object's backing file.
+  const backing = '.pt-s3-' + createHash('sha256').update(long).digest('hex');
+  expect((await object('PUT', backing, 'occupied')).status).toBe(200);
+  expect((await configure([long])).status).toBe(409);
+  expect(await (await object('GET', backing)).text()).toBe('occupied');
+  expect((await object('DELETE', backing)).status).toBe(204);
+  const config = await configure([long, unicode, folder]);
+  expect(config.status, await config.clone().text()).toBe(200);
+  expect((await object('PUT', stem + '2.jpg', 'other')).status).toBe(400);
+  const entries = [['photos.txt', 'text'], [folder, 'png'], [child, 'child'], [long, 'jpeg'], [boundary, 'regular'], [unicode, 'unicode'], ['z', 'last']] as const;
+  expect((await object('PUT', folder, 'png')).status).toBe(200);
+  expect(await code(await call(s3, 'DELETE', `/${b}`))).toBe('BucketNotEmpty');
+  for (const [key, body] of entries) {
+    if (key !== folder) expect((await object('PUT', key, body)).status).toBe(200);
+  }
+
+  // Removing mappings would turn the physical names into ordinary S3 keys.
+  expect((await configure([folder])).status).toBe(409);
+  expect((await configure(null, 'PATCH')).status).toBe(409);
+
+  // The original key is the only way to reach the data through S3.
+  expect((await object('GET', backing)).ok).toBe(false);
+  await object('DELETE', backing);
+  await object('DELETE', backing + '/');
+  await object('DELETE', 'photos');
+  for (const [key, body] of entries) expect(await (await object('GET', key)).text()).toBe(body);
+
+  const scoped = await app.fetch(internalRequest('/v1/volumes/s3-credentials', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ volume: b, prefix: folder, access: 'read' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(scoped.status).toBe(200);
+  const cred = await scoped.json() as { access_key_id: string; secret_access_key: string };
+  const reader = new AwsClient({ accessKeyId: cred.access_key_id, secretAccessKey: cred.secret_access_key, service: 's3', region: 'auto' });
+  expect(await (await call(reader, 'GET', `/${b}/${long}`)).text()).toBe('jpeg');
+  expect((await call(reader, 'GET', `/${b}/${backing}`)).status).toBe(403);
+  expect((await call(reader, 'GET', `/${b}?list-type=2`)).status).toBe(403);
+
+  expect((await call(reader, 'GET', `/${b}?list-type=2&prefix=photos%2F..%2F`)).status).toBe(400);
+
+  const fork = await app.fetch(internalRequest(`/v1/volumes/${b}/fork`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: b + '-fork' }),
+  }, { orgId: org, apiKeyId: keyId, role: 'org', scopes: ['*'] }));
+  expect(fork.status, await fork.clone().text()).toBe(201);
+  expect(await (await call(s3, 'GET', `/${b}-fork/${folder}`)).text()).toBe('png');
+  expect(await (await call(s3, 'GET', `/${b}-fork/${long}`)).text()).toBe('jpeg');
+  expect(await (await call(s3, 'GET', `/${b}-fork?list-type=2`)).text()).not.toContain('.pt-s3-');
+
+  // A single item per page forces both cursor formats to resume on the slash
+  // object and on the long name, without losing ordinary siblings.
+  for (const v2 of [false, true]) {
+    const keys: string[] = [];
+    let cursor = '';
+    for (let i = 0; i <= entries.length; i++) {
+      const page = await call(s3, 'GET', `/${b}?max-keys=1${v2 ? '&list-type=2' : ''}${cursor}`);
+      const xml = await page.text();
+      expect(page.status, xml).toBe(200);
+      expect(xml).not.toContain(backing);
+      const item = /<Key>([^<]*)</.exec(xml);
+      if (item) keys.push(item[1]!);
+      if (xml.includes('<IsTruncated>false<')) break;
+      expect(i).toBeLessThan(entries.length);
+      const next = (v2 ? /<NextContinuationToken>([^<]*)</ : /<NextMarker>([^<]*)</).exec(xml)?.[1];
+      expect(next, xml).toBeTruthy();
+      cursor = `&${v2 ? 'continuation-token' : 'marker'}=${encodeURIComponent(next!)}`;
+    }
+    expect(keys).toEqual(entries.map(([key]) => key));
+  }
+  const grouped = await (await call(s3, 'GET', `/${b}?list-type=2&delimiter=/`)).text();
+  expect(grouped.match(/<CommonPrefixes><Prefix>photos\/<\/Prefix>/g)).toHaveLength(1);
+  expect(grouped).not.toContain('<Key>photos/');
+  const prefixed = await (await call(reader, 'GET', `/${b}?list-type=2&prefix=photos/&delimiter=/`)).text();
+  expect([...prefixed.matchAll(/<Key>([^<]*)</g)].map(m => m[1])).toEqual([folder, child, long, boundary, unicode]);
+
+  const bulk = await call(s3, 'POST', `/${b}?delete`, {
+    body: `<Delete><Object><Key>${folder}</Key></Object><Object><Key>${long}</Key></Object></Delete>`,
+  });
+  expect((await bulk.text()).match(/<Deleted>/g)).toHaveLength(2);
+  for (const key of [folder, long]) expect(await code(await object('GET', key))).toBe('NoSuchKey');
+  expect(await (await object('GET', child)).text()).toBe('child');
+}, 60_000);
+
 dbTest('a credential reaches only its own org, dies with its key, and binds the body it signed', async () => {
   if (!hasGo) return;
   const a = await orgWithKey();
@@ -515,6 +615,49 @@ dbTest('a public-read volume answers an unsigned GET or HEAD of an object by vol
   }
   expect((await call(s3, 'GET', `/${b}/img/a.png`)).status).toBe(200);
 
+  const origin = 'https://app.example';
+  const cors = [{ allowed_origins: [origin], allowed_methods: ['GET', 'HEAD'], expose_headers: ['ETag'] }];
+  expect((await s3Config({ cors })).status).toBe(200);
+  for (const method of ['GET', 'HEAD']) {
+    const allowed = await anon(method, `/${id}/img/a.png`, { origin });
+    expect([allowed.status, await allowed.text()]).toEqual([200, method === 'HEAD' ? '' : 'hello world']);
+    expect(allowed.headers.get('access-control-allow-origin')).toBe(origin);
+    expect(allowed.headers.get('access-control-expose-headers')).toBe('ETag');
+    expect(allowed.headers.get('vary')).toContain('Origin');
+    expect(allowed.headers.get('x-amz-request-id')).toBeTruthy();
+  }
+  // A public response cached for a plain image tag must not hide CORS headers on a later fetch.
+  for (const headers of [undefined, { origin: 'https://other.example' }]) {
+    const plain = await anon('GET', `/${id}/img/a.png`, headers);
+    expect(plain.status).toBe(200);
+    expect(plain.headers.get('vary')).toContain('Origin');
+    expect(plain.headers.has('access-control-allow-origin')).toBeFalse();
+  }
+
+  // A replacement can change the cache policy. Revalidating the new object
+  // must not reset it to the public bucket's default freshness lifetime.
+  const expires = 'Thu, 01 Jan 1970 00:00:00 GMT';
+  expect((await call(s3, 'PUT', `/${b}/img/a.png`, { body: 'replacement', headers: { 'cache-control': 'no-store', expires } })).status).toBe(200);
+  const path = `/${id}/img/a.png`;
+  const fresh = await anon('GET', path, { 'if-none-match': etag });
+  expect([fresh.status, await fresh.text(), fresh.headers.get('cache-control')]).toEqual([200, 'replacement', 'no-store']);
+  const newTag = fresh.headers.get('etag')!;
+  const nextHead = await anon('HEAD', path);
+  const nextPart = await anon('GET', path, { range: 'bytes=0-2' });
+  expect([nextHead.status, nextHead.headers.get('cache-control'), nextPart.status, await nextPart.text(), nextPart.headers.get('cache-control')])
+    .toEqual([200, 'no-store', 206, 'rep', 'no-store']);
+  for (const r of [
+    await anon('GET', path + '?response-cache-control=public', { 'if-none-match': newTag }),
+    await anon('HEAD', path, { 'if-modified-since': fresh.headers.get('last-modified')! }),
+  ]) {
+    expect([r.status, r.headers.get('etag'), r.headers.get('cache-control'), r.headers.get('expires')]).toEqual([304, newTag, 'no-store', expires]);
+  }
+
+  const signed = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'if-none-match': newTag } });
+  expect([signed.status, signed.headers.get('cache-control')]).toEqual([304, 'max-age=0']);
+
   expect((await s3Config({ public_read: false })).status).toBe(200);
-  expect(await refused(await anon('GET', `/${id}/img/a.png`))).toEqual(denied);
+  const closed = await anon('GET', `/${id}/img/a.png`, { origin });
+  expect(closed.headers.has('access-control-allow-origin')).toBeFalse();
+  expect(await refused(closed)).toEqual(denied);
 }, 60_000);

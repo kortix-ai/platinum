@@ -784,8 +784,9 @@ func templateCaptureQuiesce(sandboxID, templateName string, freeze func() (stopQ
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards. keepPageCache
 // leaves the guest's page cache in the image (prepTemplateGuest); densify
-// densifies the capture's rootfs after the snapshot (densify.go).
-func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify bool) (_ any, err error) {
+// densifies the capture's rootfs after the snapshot, compact compacts it only
+// (densify.go).
+func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, compact bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -930,10 +931,15 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify boo
 	go warmOneSnapshot(snapDir)
 	// One extent instead of the sparse image's thousand, so a burst of restores
 	// does not queue on the source inode inside XFS (densify.go).
-	if densify {
-		// Only when the control plane asks (the template's org has templateDensify).
-		// The marker lets the boot sweep finish a copy a restart cut short.
-		if err := markDensifyWanted(snapDir); err != nil {
+	if densify || compact {
+		// Only when the control plane asks: densify (the template's org has
+		// templateDensify) wins over compact only (templateCompact). The marker
+		// lets the boot sweep finish a copy a restart cut short.
+		mark := markDensifyWanted
+		if !densify {
+			mark = markCompactWanted
+		}
+		if err := mark(snapDir); err != nil {
 			log.Printf("[host-agent] densify %s: marker: %v (restores keep the sparse rootfs)", templateName, err)
 		} else {
 			densifyTemplateRootfsAsync(templateName, snapDir)
@@ -1864,6 +1870,10 @@ type templateSnapshotReq struct {
 	// Densify the capture's rootfs after the snapshot (densify.go). Set by the
 	// control plane for an org with templateDensify; absent = no.
 	Densify bool `json:"densify"`
+	// Compact it only: holes kept, never dense (densify.go compactWantedMarker).
+	// Set by the control plane, without densify, for flags.template_compact or
+	// an org with templateCompact; absent = no. An older agent ignores it.
+	Compact bool `json:"compact"`
 }
 
 // prepTemplateGuest readies a template builder's guest for its snapshot.

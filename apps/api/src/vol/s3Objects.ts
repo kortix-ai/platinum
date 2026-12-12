@@ -16,7 +16,8 @@
 // its rows (forgetVolumeObjects); and the region leader's GC (api/volumeS3.ts
 // gcS3Objects) removes, a bounded batch a run, rows of deleted volumes and rows
 // whose file is gone or changed outside S3.
-import { and, asc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { mappedName } from './s3MappedKeys';
+import { notInArray, or, and, asc, eq, gt, inArray, isNull, lt, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { volumeS3Objects, volumes } from '../db/schema';
 import type { ChecksumAlgo } from '../s3Checksum';
@@ -131,13 +132,17 @@ export async function forgetDeleted(volumeId: string, deleted: Array<{ path: str
  * rule may expire. A row whose file changed since is still listed; the sweep
  * checks the version before deleting.
  */
-export async function objectsWrittenBefore(volumeId: string, pathPrefix: string, cutoff: Date, afterPath: string, limit: number): Promise<Array<{ path: string; version: string }>> {
+export async function objectsWrittenBefore(volumeId: string, pathPrefix: string, cutoff: Date, afterPath: string, limit: number, mapped: string[] = []): Promise<Array<{ path: string; version: string }>> {
+  const path = volumeS3Objects.path;
+  const ordinary = sql`left(${path}, length(${pathPrefix})) = ${pathPrefix}`;
+  const backing = (key: string) => '/' + mappedName(key);
+  const matching = mapped.filter(key => ('/' + key).startsWith(pathPrefix));
   return db.select({ path: volumeS3Objects.path, version: volumeS3Objects.version }).from(volumeS3Objects)
     .where(and(
       eq(volumeS3Objects.volumeId, volumeId), lt(volumeS3Objects.updatedAt, cutoff), gt(volumeS3Objects.path, afterPath),
       // Only what the S3 API wrote: an imported object is the bucket's copy, not an S3 write.
       isNull(volumeS3Objects.origin),
-      sql`left(${volumeS3Objects.path}, length(${pathPrefix})) = ${pathPrefix}`,
+      mapped.length ? or(and(ordinary, notInArray(path, mapped.map(backing))), inArray(path, matching.map(backing))) : ordinary,
     ))
     .orderBy(asc(volumeS3Objects.path)).limit(limit);
 }

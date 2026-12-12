@@ -288,7 +288,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // completePipelined: a host's running report of one org's create, restore or start commits in one round trip (completePipelinedEnabled).
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -368,6 +368,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'execRoutePrime',
   // The org's stateful-template captures get a dense rootfs on each host: templateDensifyEnabled().
   'templateDensify',
+  // The org's stateful-template captures get a compact rootfs, holes kept, on each host: templateCompactEnabled().
+  'templateCompact',
   // The org's restores skip the shell MAC stamp for a native agent: restoreFastNetEnabled().
   'restoreFastNet',
   // One org's creates placed by the burst-spread pick: flags.sched_burst_spread, schedBurstSpreadEnabled().
@@ -1425,6 +1427,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'db.background_pool': { type: 'boolean', default: false, category: 'flags', description: 'PERF: statements a timer, sweeper or leader loop sends from outside any request go to a small background pool (db/lane.ts, db/client.ts syncBackgroundPool) instead of the request pool, where they queued users behind them. Off: everything as before. Takes effect within one config refresh.' },
   'flags.restore_fast_net': { type: 'boolean', default: false, category: 'flags', description: 'A restore from a stateful capture skips the in-guest shell MAC stamp when the guest agent is native (its reconfigure_net sets the MAC by netlink). Dev 2026-12-05: reconf= was 110-183 ms of a 241-315 ms restore. Per org: limits.org_overrides[org].restoreFastNet (true/false) wins over this. OFF = the stamp runs, as before.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
+  'flags.template_compact': { type: 'boolean', default: false, category: 'flags', description: 'PERF: after a template capture, the host rewrites its rootfs compact (host-agent densify.go compact-wanted): every hole kept, each data run in one allocation, so a burst of restores reflinks it in ms instead of queueing on the extent map. Loop XFS 2026-12-12: 1,734 extents to 37, one reflink 172 ms to 2.6 ms. Unlike flags.template_densify it never fills the holes: about no disk beyond the data it rewrites. A capture asked to densify (templateDensify) is densified as before. Per org: limits.org_overrides[org].templateCompact (true/false) wins over this for that org\'s templates; platform templates follow this flag. Captures made before it was on stay as they are until their next capture. OFF = no compact-only captures, as before.' },
   'flags.browser_proxy_prestart': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a platform browser template is captured with its CDP proxy already started and parked (image.ts PROXY_PRESTART, guest/cdp-proxy.cjs): a create restored from it has its proxy listening within milliseconds of the release instead of starting node beside Chromium. us-east 2026-12-11: restore end to proxy listening ~350 ms of a cold create. Takes effect at each browser template capture (seedBaker builder env); captures made with it off keep starting the proxy after the release. Off: as before.' },
   'flags.browser_template_densify': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the platform browser templates (no org, so templateDensify never reached them) get a dense rootfs on each host after their capture (host-agent densify.go, O_DIRECT). Prod 2026-12-11: the headless template rootfs had 2,338 extents, one reflink took 144 ms against 4 ms dense, and a browser burst on one us-east host queued restores to clone= p95 1,727 ms. Costs up to 10 GiB of disk per browser template per host. Captures made before it was on stay sparse until their next capture. Off: browser captures stay sparse as before.' },
   'flags.spawn_fewer_round_trips': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a create, clone or fork takes fewer sequential database round trips (prod: ~20 ms each). (1) The credit gate\'s ADMIT answer is reused per org (creditGateCache.ts), aged from when its query was SENT and never past 2 s of that, end to end (the create\'s p_credit re-check included; the same 2 s a create already reused its own answer for), refreshed in the background once it is 1 s old; a refusal or a failed lookup is never kept. An org that runs out, is suspended (postpaid orgs too) or is deleted is refused within 2 s on every control plane, and at once on the one that wrote the suspension, tombstone or postpaid change. (2) A create\'s template lookup is refreshed in the background once its 5 s cache entry is half way, so steady traffic stops paying the miss; no entry is ever served past 5 s, as before. (3) A create placed by an early reservation takes the host facts (region, snapshot presence, policy versions, pool) from the reservation statement\'s RETURNING instead of re-reading the host in its transaction, draws its vsock cid without a probe (the unique index and the retry arbitrate, as on the plain path) and leaves a name collision to the unique index (409 name_taken, as on the plain path). (4) The create response\'s region comes from the facts the create already holds instead of a read after COMMIT. (5) Clone and fork, once the source is loaded and authorised, send their pre-transaction reads together (each still judged at its place, in the same order; none for a memory fork), and their insert transaction in two flights: the spawn lock with the locked pool count, then the child row, its host command (built without re-reading the row it inserts) and its billing anchor with COMMIT; the first vsock cid without a probe, as in (3). (6) A create with an image reads its inline template (`inline-<hash>`) beside the credit gate instead of after it (the gate still refuses first), and keeps a READY one per org and name for 5 s from when its read was sent (api/templates.ts, THE INLINE LOOKUP CACHE); a kept answer is re-checked by the by-id template lookup the create makes anyway, and one gone, not ready or redirected since is read again, uncached; a delete in the same process drops it at once. OFF (default) = every one of these exactly as before. Per org: limits.org_overrides[org].spawnFewerRoundTrips (true/false) wins over this for that org.' },
@@ -2145,6 +2148,7 @@ export const K = {
   EXEC_WAIT_COMING_UP: 'flags.exec_wait_coming_up',
   EXEC_ROUTE_PRIME: 'flags.exec_route_prime',
   TEMPLATE_DENSIFY: 'flags.template_densify',
+  TEMPLATE_COMPACT: 'flags.template_compact',
   BROWSER_PROXY_PRESTART: 'flags.browser_proxy_prestart',
   BROWSER_TEMPLATE_DENSIFY: 'flags.browser_template_densify',
   TEMPLATE_EVICTION_SERIALIZED: 'flags.template_eviction_serialized',
@@ -4027,6 +4031,24 @@ export function templateDensifyEnabled(orgId: string | null | undefined): boolea
     if (override === false) return false;
   }
   try { return cfgBool(K.TEMPLATE_DENSIFY); } catch { return false; }
+}
+
+/**
+ * Should a capture of this org's template be compacted on the host, holes kept
+ * and never densified? The org's own templateCompact (true/false), else
+ * flags.template_compact (default off). A platform template (no org) follows
+ * the flag. A capture that templateDensifyEnabled densifies is not asked for
+ * this too (seedBaker templateSnapshotPayload). Never throws.
+ */
+export function templateCompactEnabled(orgId: string | null | undefined): boolean {
+  if (orgId) {
+    let override: unknown;
+    try { override = (cfgJson<Record<string, { templateCompact?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.templateCompact; }
+    catch { override = undefined; }
+    if (override === true) return true;
+    if (override === false) return false;
+  }
+  try { return cfgBool(K.TEMPLATE_COMPACT); } catch { return false; }
 }
 
 /** Is a platform browser template captured with its CDP proxy prestarted (image.ts PROXY_PRESTART)?

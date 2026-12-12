@@ -177,7 +177,9 @@ cat > "$T/bin/fdbcli" <<EOF
 a="\$*"; printf '%s\n' "\$a" >> "$T/fdbcli.calls"
 case "\$a" in
   *"status json"*) cat "$T/status" ;;
-  *getrangekeys*) cat "$T/keys" 2>/dev/null ;;
+  *getrangekeys*)
+    if [ -f "$T/fail-range" ] && [ "\$(grep -c getrangekeys "$T/fdbcli.calls")" = "\$(cat "$T/fail-range")" ]; then exit 42; fi
+    [ ! -f "$T/keys" ] || cat "$T/keys" ;;
   *"configure new double ssd"*) echo "Database created" ;;
   *getversion*) cat "$T/version" ;;
   *"get \"\\\\x01platinum/backup-canary\""*) printf "\\\`\\\\x01platinum/backup-canary' is \\\`%s'\n" "\$(cat "$T/canary")" ;;
@@ -304,25 +306,39 @@ esac
 EOF
 chmod +x "$T/bin/fdbrestore" "$T/bin/pt-sharedfs"
 NOWU=1794400000
+# Simulate a slow restore without sleeping. Only the blocking restore advances time.
+cat > "$T/bin/date" <<EOF
+#!/usr/bin/env bash
+if grep -q -- ' -w$' "$T/fdbrestore.calls" 2>/dev/null; then echo $((NOWU + 1800)); else echo $NOWU; fi
+EOF
+chmod +x "$T/bin/date"
 rs() { PATH="$T/bin:$PATH" PT_FDB_BACKUP_ENV="$T/backup.env" PT_FDB_BLOB_CREDS="$T/creds.json" PT_FDB_BACKUP_SKIP_MODE_CHECK=1 \
-       PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW=$NOWU \
+       PT_FDBCLI="$T/bin/fdbcli" PT_FDBRESTORE="$T/bin/fdbrestore" PT_FDB_RESTORE_NOW= \
        bash "$F/fdb-restore.sh" --dest-cluster-file "$T/fdb.cluster" --sharedfs-bin "$T/bin/pt-sharedfs" --metad-env "$T/metad.env" "$@" 2>&1; }
 prep_rs() { rm -f "$T/fdbrestore.calls" "$T/sfs.calls" "$T/fdbcli.calls" "$T/keys"; echo "$avail" > "$T/status"; echo 5000000 > "$T/version"
             echo 90000000000 > "$T/restorable"; echo $((NOWU - 120)) > "$T/canary"; echo 1500 > "$T/inodes"; echo 0 > "$T/missing"
             printf '%s\n' 'METAD_ARGS="-kv fdb -s3-endpoint https://s3.example -s3-region fr-par -s3-bucket bkt -s3-prefix t/ -vol-root=r/vol -durability s3"' \
               'S3_ACCESS_KEY=AKX' 'S3_SECRET_KEY=SKX' > "$T/metad.env"; }
 prep_rs; out=$(rs --expect-min-inodes 1000); rc=$?
-[ $rc = 0 ] && echo "$out" | grep -q 'restored to version 90000000000 and verified' && pass "a restore into a fresh cluster verifies" || fail "restore: rc=$rc $out"
+[ $rc = 0 ] && echo "$out" | grep -q 'restored to version 90000000000 and verified' && pass "a 30-minute restore checks freshness at the resolved restore point" || fail "restore: rc=$rc $out"
 grep -q -- '-v 90000000000 -w$' "$T/fdbrestore.calls" && pass "it restores to exactly the version the dry run resolved, and waits" || fail "restore args: $(cat "$T/fdbrestore.calls")"
 grep -q 'advanceversion 90100000000' "$T/fdbcli.calls" && pass "then advances the version clock to V + 1e8" || fail "advance: $(cat "$T/fdbcli.calls")"
 grep -q 'writemode on; clear "\\x01platinum/backup-canary"' "$T/fdbcli.calls" && pass "it clears the destination's own canary before restoring" || fail "canary clear"
 grep -q -- '^metad-reach -kv fdb -cluster .* -all -count$' "$T/sfs.calls" && pass "it walks the restored store with metad-reach" || fail "reach: $(cat "$T/sfs.calls" 2>/dev/null)"
+for range in 1 2; do
+  prep_rs; echo "$range" > "$T/fail-range"; out=$(rs); rc=$?; rm "$T/fail-range"
+  [ "$rc" != 0 ] && [[ "$out" == *"could not check"* ]] && ! grep -q 'writemode' "$T/fdbcli.calls" && [ ! -f "$T/fdbrestore.calls" ] \
+    && pass "a failed read of range $range stops before any write or restore" || fail "failed range $range: rc=$rc"
+done
 prep_rs; echo 95000000000 > "$T/version"; out=$(rs); ! grep -q -- '-w$' "$T/fdbrestore.calls" 2>/dev/null && echo "$out" | grep -q 'not fresh' \
   && pass "a destination already past the restore version is refused before restoring" || fail "stale dest: $out"
 prep_rs; printf '`\\x02sfs\\x00'"'"'\n' > "$T/keys"; out=$(rs); echo "$out" | grep -q 'holds keys' && ! grep -q -- ' -w$' "$T/fdbrestore.calls" 2>/dev/null \
   && pass "a destination holding keys is refused" || fail "non-empty dest: $out"
 prep_rs; echo '{"client":{"database_status":{"available":true}},"cluster":{"layers":{}}}' > "$T/status"; out=$(rs); echo "$out" | grep -q 'no backup_agent' \
   && pass "a destination without backup agents is refused" || fail "no agents: $out"
+prep_rs; echo $((NOWU + 3600)) > "$T/canary"; out=$(rs); rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"newer than the restore point"* && "$out" != *"and verified"* ]] \
+  && pass "a canary from the future fails verification" || fail "future canary: rc=$rc"
 prep_rs; echo $((NOWU - 4000)) > "$T/canary"; out=$(rs); [ "$(echo "$out" | grep -c FAIL)" = 1 ] && echo "$out" | grep -q 'FAIL the canary is 4000 s older' \
   && pass "a restore older than --max-canary-age fails verification" || fail "old canary: $out"
 prep_rs; echo 10 > "$T/inodes"; out=$(rs --expect-min-inodes 1000); echo "$out" | grep -q 'FAIL metad-reach found 10 inodes' && pass "too few inodes fails verification" || fail "inodes: $out"

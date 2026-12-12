@@ -5,13 +5,13 @@
 PTXP (the Platinum Experience) is your development computer, on Platinum.
 You keep working as you do on your laptop: your terminal, your editor,
 `localhost`, your coding agents. The computer behind it runs on Platinum,
-sleeps when you are idle, and keeps your work through restarts.
+stays on until you run `ptxp stop`, and keeps your work through restarts.
 
 ## What it is made of
 
 - **Home** (`~`, which is `/home/dev`): your logins, agent sessions and memory, settings, shell history. It is a volume, and every machine sees the same one.
 - **Work** (`/work`): your repositories with their uncommitted changes. A repository keeps its path under your home, so `~/code/app` on your laptop is `/work/code/app`.
-- **Machines**: the CPU and RAM underneath. The system picks the primary machine, wakes it and puts it to sleep. You never have to name one. Add machines with fork or scale when one is not enough.
+- **Machines**: the CPU and RAM underneath. The system picks the primary machine and wakes it; it stays on until you stop it. You never have to name one. Add machines with fork or scale when one is not enough.
 - **This computer**: your laptop. New terminal windows open on your computer on Platinum, and its ports show up on your `localhost`.
 
 ## Start here

@@ -198,7 +198,7 @@ mount (E2E R4: 24 uploads under an open shell, all 24 seen and kept).
 | R25 | **One PTXP skill, everywhere, with perfect context.** The skill is installed wherever each agent discovers skills (Claude Code, Codex, opencode, pi, the cross-agent `.agents/skills`, global and per-repo), and it is resource aware: it tells the agent the box it runs on, its size and load, the other boxes, and when to fork or scale instead of overloading | see "The skill" |
 | R26 | **Start where you are.** `ptxp` run inside a project directory makes that repo the first one moved and the first window's working directory, and the box can read that directory over the link from the start | `cd ~/Projects/kortix/suna && ptxp` → the first box window opens in `/work/Projects/kortix/suna` (box paths keep the path under the home) |
 | R27 | **One shared workspace.** `/work` is a shared volume every box mounts: all sessions work on the same repos and worktrees at once, across boxes and nodes, without copying code | a worktree created in one session is usable in another box's session immediately; git stays consistent under the swarm benchmark |
-| R28 | **Fat machines, charged only for use.** Boxes are big by default (the plan's per-box maximum, up to 16 vCPU / 64 GB, with a 100 GB root disk that grows by itself up to 500 GB), billed per second only while running; idle boxes shrink (live resize) and sleep; `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
+| R28 | **Fat machines, charged only for use.** Boxes are big by default (the plan's per-box maximum, up to 16 vCPU / 64 GB, with a 100 GB root disk that grows by itself up to 500 GB), billed per second only while running; idle boxes shrink (live resize) and idle extra boxes sleep (the primary stays on until `ptxp stop`, 2026-12-12); `ptxp usage` shows exactly what was spent, per box and per kind, and what the month will cost | `ptxp usage` matches `/v1/billing/usage` to the cent; an idle box costs storage only within the idle window |
 | R29 | **Onboarding converges.** It does not hand over until everything works: migrate → verify (doctor + every moved repo's real dev flow) → repair → verify again, until green or a problem only the user can solve is left (named, with the one action). Existing boxes converge the same way with `ptxp upgrade` + `ptxp doctor --fix` | the author's box: `pnpm` matches `packageManager`, Docker reachable, `pnpm worktree create` preflight green, `pnpm dev` up, `open` reaches the Mac — without the author doing anything but the one yes |
 | R17 | **Login and configuration are perfect.** `ptxp login` signs into the user's account in the browser (loopback flow, org choice, `--no-browser` paste fallback), `--api-url` / `--lane dev|staging|prod` / profiles, `ptxp whoami`, `ptxp logout`, `ptxp config`; shares `~/.config/platinum` with `pt`; onboarding starts with login when needed | a fresh computer → `ptxp` → signed in and onboarded without reading docs; switching lanes works |
 
@@ -629,7 +629,7 @@ Decisions it makes, each overridable by a flag:
 |---|---|---|
 | What moves | every kind found (Desktop and gcloud included when present); agent history 30 days; repository secrets by class (`--skip-prod` holds production-grade ones back) | `--only`, `--skip`, `--history`, `--skip-prod` |
 | Code | the code folder found (`~/Projects`, `~/code`, `~/src`, `~/dev`, `~/Developer`); **selected:** repos active in the last 30 days and every repo with local-only commits or uncommitted work; older clean repos listed, not moved (`ptxp move` later); worktrees as worktrees. The plan shows the selection; the one answer may change it (agent path) or `e` edits it | `--repos <path,…>`, `--all-repos`, `--no-repos` |
-| Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`, disk `maxRootDiskGb`; up to 16c/64g: R28); when neither answers, 16c/64g; the disk starts at 100 GB (within the plan's root disk cap) and grows by itself, live, at 90% full up to that cap (500 GB on the largest plans); 4c/8g when the plan refuses that, and 8c/32g then 4c/8g when no host has room for the size right now (a capacity 503); idle stop after 60 min (`main`), 30 min (extra boxes) | `--box`, `--cpu`, `--ram` |
+| Box | `main`; your `[box]` default in `~/.config/platinum/ptxp.toml`, else the tier's largest box (`/v1/billing/tier` `maxCpu`/`maxRamMb`, for a member `/v1/auth/orgs/quota` `perSandbox`, disk `maxRootDiskGb`; up to 16c/64g: R28); when neither answers, 16c/64g; the disk starts at 100 GB (within the plan's root disk cap) and grows by itself, live, at 90% full up to that cap (500 GB on the largest plans); 4c/8g when the plan refuses that, and 8c/32g then 4c/8g when no host has room for the size right now (a capacity 503); no idle stop for the primary (it runs until `ptxp stop`: founder, 2026-12-12), 30 min for extra boxes | `--box`, `--cpu`, `--ram` |
 | Region | nearest to this computer: the one region the org may use, else the region API that answers a TCP connect first; the plan shows `eu-west (nearest)` | `--region` |
 | Start | the repo `ptxp` runs in moves first, new windows open in its `/work` path (R26) | run it elsewhere |
 | Terminal | shell hook installed, scoped to the moved repositories' folders (`ptxp hook rm\|off` undoes it) | `--no-hook` |
@@ -724,7 +724,7 @@ not built. Defaults (all configurable in `~/.config/platinum/ptxp.toml`,
 | New terminal window | opens on `main` (a new tab session). When `main` is busy it first asks whether to open on another box or a fresh `main-N` from the reference (below); `ptxp new` does it on request |
 | Load rises on a box | grows it: live (hotplug) when the platform supports it; otherwise only when no interactive session is attached, else suggests `ptxp scale` / opens new windows on a fresh box |
 | Load falls | shrinks back to the box's floor size (live only; never restarts a box to shrink) |
-| Extra box idle (no session, no process using CPU) for 20 min | stops it (its disk and the home are saved); `main` follows the platform's auto-stop |
+| Extra box idle (no session, no process using CPU) for 20 min | stops it (its disk and the home are saved); never the primary, which runs until `ptxp stop` |
 | Extra box stopped for 7 days | deletes it (its disk only; the reference and the home stay) |
 | Repeated setup work on boxes (same package installed on several) | suggests `ptxp save` so the reference has it |
 
@@ -934,8 +934,11 @@ per running hour, 8c/16g ≈ $0.43.
   wait on the machine. `--cpu/--ram` override; `ptxp.toml` sets a personal default.
 - **Pay for use:** autopilot keeps the floor small and the ceiling fat once live
   resize ships (boot 4c/8g with headroom to the tier max, grow on pressure,
-  shrink when idle); until then the box runs at its size and stops after the
-  idle window (`auto_stop_minutes`, default 30 for extra boxes, 60 for `main`).
+  shrink when idle); until then an extra box runs at its size and stops after
+  its idle window (`auto_stop_minutes` 30). The primary has none (0): it runs
+  until `ptxp stop` (founder, 2026-12-12, `ptxp/CONTEXT.md` "Idle"); the link
+  turns off the 60-minute timer of a primary made before that, once, at its
+  next prepare (`PATCH /v1/sandboxes/:id {auto_stop_minutes: 0}`).
   Platinum bills allocation, not utilisation: shrinking idle boxes is what makes
   the bill follow real use.
 - **What keeps a box awake** (`ptxp_term::hold::activity`, read by `ptxp agent`
@@ -943,9 +946,10 @@ per running hour, 8c/16g ≈ $0.43.
   input (a key, a paste, a window opened on it), output (≥ 1 KB in a minute),
   or its processes working (≥ 3% of a core, or ≥ 16 KB/s read and written,
   reaped children included). An open window, or `claude`, `vim` or a dev
-  server idle at its prompt, is not activity, so such a box sleeps within
-  25 min + its idle timer. No input in any session for 8 h lets a box sleep
-  whatever runs. A window over a box that went to sleep never wakes it: it
+  server idle at its prompt, is not activity, so such a box with an idle
+  timer (an extra box) sleeps within 25 min + its idle timer. No input in
+  any session for 8 h lets such a box sleep whatever runs; the primary has
+  no idle timer and never sleeps for either. A window over a box that went to sleep never wakes it: it
   says so and waits for a key. A box that has run 12 h tells the computer
   (a notification, with what it cost today); `ptxp status` and each window's
   title show `$X today`.

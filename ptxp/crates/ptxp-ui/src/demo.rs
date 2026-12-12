@@ -78,7 +78,7 @@ pub fn gallery(caps: &Caps) -> String {
     out.push(prompt::answered(caps, "What moves to your box?", &prompt::summary(&kinds, &[true, true, false, true])));
 
     title(&mut out, "notes");
-    out.push(note_line(caps, "boxes sleep after 60 minutes idle; nothing is lost"));
+    out.push(note_line(caps, "your computer stays on until ptxp stop; extra machines sleep after 30 idle minutes"));
     out.push(warn_line(caps, "node share is off: other boxes see home writes after a commit"));
     out.push(error_line(caps, "box main is failed-start: image pull timed out", Some("ptxp up main")));
     out.push(String::new());
@@ -190,7 +190,7 @@ pub fn demo() -> io::Result<()> {
         t.row([format!("bench-{i}").as_str(), "running", "4", "8 GB", "eu-west"]);
     }
     write_err(&format!("\n{}\n\n", t.render(&c)))?;
-    crate::note("boxes sleep after 60 minutes idle; nothing is lost");
+    crate::note("your computer stays on until ptxp stop; extra machines sleep after 30 idle minutes");
     crate::warn("node share is off: other boxes see home writes after a commit");
     crate::error("box bench-3 has no link", Some("ptxp link bench-3"));
     Ok(())

@@ -766,7 +766,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 	switch r.Op {
 	case wire2.OCreate:
 		in.Type, ev.Kind, in.Ver = "f", wire2.EvCreate, 1
-		if in.Mode == 0 {
+		if in.Mode == 0 && r.Set&wire2.SetMode == 0 {
 			in.Mode = 0o644
 		}
 		if len(r.Data) > 0 { // create + first publish in one txn
@@ -782,7 +782,7 @@ func (c *txc) create() (*wire2.Resp, error) {
 		}
 	case wire2.OMkdir:
 		in.Type, in.Nlink, ev.Kind = "d", 2, wire2.EvMkdir
-		if in.Mode == 0 {
+		if in.Mode == 0 && r.Set&wire2.SetMode == 0 {
 			in.Mode = 0o755
 		}
 	case wire2.OSymlink:

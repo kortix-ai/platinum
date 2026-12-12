@@ -68,7 +68,7 @@ fn an_extra_box_idle_for_the_window_is_stopped_main_never() {
     assert!(tick(&c, &vs, 0, &mut mem).is_empty(), "idle starts now");
     assert!(tick(&c, &vs, 19 * MIN, &mut mem).is_empty());
     let d = tick(&c, &vs, 20 * MIN, &mut mem);
-    assert_eq!(d, vec![Decision::Stop { r#box: "main-1".into(), idle_minutes: 20 }], "main follows the platform's auto-stop");
+    assert_eq!(d, vec![Decision::Stop { r#box: "main-1".into(), idle_minutes: 20 }], "main, the primary, is never stopped: it stays on until ptxp stop");
     // Work in between restarts the clock.
     let mut mem = Memory::default();
     tick(&c, &vs, 0, &mut mem);
