@@ -133,7 +133,7 @@ dbTest('an object imported into a shared volume answers S3 GET and HEAD with its
   expect(await (await call('GET', `/${name}/img/photo`)).text()).toBe('not-really-a-png');
   // No type at the source: no record; the key's extension answers, as for any file.
   expect((await call('HEAD', `/${name}/notes.txt`)).headers.get('content-type')).toStartWith('text/plain');
-  const rows = await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path`;
+  const rows = await pg`SELECT path FROM volume_s3_objects WHERE volume_id = ${vol!.id} ORDER BY path COLLATE "C"`;
   expect(rows.map((x: any) => x.path)).toEqual(['/' + mappedName('img/'), '/img/photo', '/reports/q3']);
 }, 120_000);
 
