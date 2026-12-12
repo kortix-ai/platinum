@@ -8,6 +8,7 @@ so a marker that answers the first exec within a few seconds of the create came 
 """
 from __future__ import annotations
 
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -246,6 +247,104 @@ def _stateful_burst_restore(ctx):
                        f"restores {[round(x) for x in restores]}")
     finally:
         drop_template(ctx, tid)
+
+
+# A rootfs over densify's dense caps (host-agent densifyMaxApparent, 16 GiB) is compacted instead of skipped: holes
+# kept, each data run in an allocation of its own. Prod us-node1 2026-12-12: a 20 GiB stateful rootfs with ~1,800
+# extents was skipped, and a 100-restore burst queued its reflinks to clone= p95 3,106 ms. 17 GiB is over the cap
+# and under the 20 GiB default org template limit.
+COMPACT_SIZE_MB = 17 << 10
+DENSE_CAP = 16 << 30
+COMPACT_EXTENT_BYTES = 32 << 20  # host-agent densifyCompactExtentBytes
+COMPACT_WAIT_S = 1800  # one densify at a time per host: it may queue behind a browser's 10 GiB dense copy
+# "<apparent> <512-byte blocks> <extents, one per FIEMAP extent> <data runs> <data bytes>", or "missing". filefrag's
+# own count merges extents that touch on disk, so -v's lines are counted; the runs are SEEK_DATA/SEEK_HOLE's.
+ROOTFS_STATE = ('[ -f "$f" ] || { echo missing; exit 0; }; '
+                'echo $(stat -c "%s %b" "$f") $(filefrag -v "$f" | grep -cE "^ *[0-9]+:") '
+                '$(xfs_io -r -c "seek -a -r 0" "$f" | awk -v sz="$(stat -c %s "$f")" '
+                '\'$1=="DATA"{d=$2;n++} $1=="HOLE"&&d!=""{t+=$2-d;d=""} END{if(d!="")t+=sz-d; print n+0, t+0}\')')
+
+
+def _compact_state(hk, snap):
+    from checks_browsers_dense_template import _on
+    out = _on(hk, f"f=/var/platinum/data/snapshot-templates/{snap}/rootfs-template.ext4; " + ROOTFS_STATE).split()
+    if out == ["missing"]:
+        return None
+    if len(out) != 5:
+        raise Fail(f"{snap}: unexpected rootfs state {' '.join(out)[:120]!r}")
+    apparent, blocks, extents, runs, data = map(int, out)
+    return {"apparent": apparent, "allocated": blocks * 512, "extents": extents, "runs": runs, "data": data,
+            "limit": runs + data // COMPACT_EXTENT_BYTES + 1}
+
+
+# serial: it sets an org override, as template.stateful_burst_restore does.
+@check("template.stateful_compact_rootfs", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_compact_rootfs(ctx):
+    """A stateful template over densify's dense caps (17 GiB disk), its org with templateDensify: the capture's
+    rootfs on its host ends compact (host-agent densify.go): its holes kept, at most one extent per data run plus
+    one per 32 MiB of data, never logged as skipped or failed, and a sandbox restored from it reads its disk.
+    Needs the operator credential and host access. Reports template_extents and template_data_runs."""
+    from checks_browsers_dense_template import _on
+    if not _admin_key(ctx):
+        raise Skip("needs the operator credential (meta.admin_key_file) to turn templateDensify on for the run's org")
+    if not g.target_hosts(ctx):
+        raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the rootfs is read on its host")
+    if ctx.created + 4 > ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    restore_densify = _densify_on(ctx)
+    name = f"giga-compact-{ctx.run_id.lower()}"[:64]
+    tid = None
+    try:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+            "name": name, "base_image": BASE_IMAGE, "size_mb": COMPACT_SIZE_MB, "default_ram_mb": 512, "capture": "stateful",
+        }, timeout=120)
+        tid = (b or {}).get("id") if isinstance(b, dict) else None
+        if code not in (200, 202) or not tid:
+            raise Fail(f"from-spec ({COMPACT_SIZE_MB} MB) -> {code}: {str(b)[:200]}")
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        sid = _warm_create(ctx, name)  # it restored, so its host holds the capture
+        hk = g.sandbox_host(ctx, sid)
+        ctx.delete(sid)
+        snap = f"stateful-{tid}"
+
+        def compact():
+            bad = _on(hk, "journalctl -u platinum-host-agent --since '-2h' --no-pager -o cat | "
+                          f"grep -F -e 'densify {snap} skipped' -e 'densify {snap}: ' || true")
+            if bad:
+                raise Fail(f"the host did not compact {snap}: {bad.splitlines()[-1][:240]}")
+            cur = _compact_state(hk, snap)
+            if cur is None:
+                raise Fail(f"{snap} has no rootfs on {hk[0]}, the host its restore ran on")
+            if cur["apparent"] <= DENSE_CAP:
+                raise Fail(f"{snap} is {cur['apparent'] >> 20} MiB apparent, not over the {DENSE_CAP >> 30} GiB dense cap: "
+                           "this check would prove nothing")
+            ctx.note(f"{snap}: {cur['extents']} extents, {cur['runs']} data runs, {cur['data'] >> 20} MiB of data, "
+                     f"{cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated")
+            return cur if cur["extents"] <= cur["limit"] else None
+        end = g.until(compact, COMPACT_WAIT_S, 15, f"{snap}'s rootfs compact on {hk[0]}")
+        if end["allocated"] >= end["apparent"]:
+            raise Fail(f"{snap}: {end['allocated'] >> 20} of {end['apparent'] >> 20} MiB allocated: the holes were filled")
+        perf = _on(hk, "journalctl -u platinum-host-agent --since '-2h' --no-pager -o cat | "
+                       f"grep -F 'densify {snap} mode=compact' || true")
+        m = re.search(r"extents=(-?\d+)->(-?\d+) copy=(\d+)ms", perf)
+        ctx.metric("template_extents_as_captured", int(m.group(1)) if m else None)
+        ctx.metric("compact_copy_ms", int(m.group(3)) if m else None)
+        ctx.metric("template_extents", end["extents"])
+        ctx.metric("template_data_runs", end["runs"])
+        t0 = clock()
+        sid = _warm_create(ctx, name)
+        ctx.time("compact_restore_create_ms", (clock() - t0) * 1000)
+        out, rc, _ = ctx.exec(sid, "dirname /a/b && cat /bin/ls >/dev/null && echo DISK_OK", timeout_ms=15000, check_rc=False)
+        if "DISK_OK" not in out:
+            raise Fail(f"{sid}, restored from the compacted capture, cannot read its disk (rc {rc}): {out[:120]}")
+    finally:
+        try:
+            if tid:
+                drop_template(ctx, tid)
+        finally:
+            restore_densify()
 
 
 # The org override behind a warm fork's memory-keeping stop (flags.sandbox_fork_stop_keeps_memory per org;

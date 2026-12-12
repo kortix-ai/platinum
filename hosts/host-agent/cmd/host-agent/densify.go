@@ -29,6 +29,20 @@ package main
 //     background heavy-op gate, one densify at a time per host, with O_DIRECT so
 //     it never fills the page cache (densifyCopy).
 //
+// COMPACT, for a rootfs over those caps (densifyMaxApparent, densifyMaxExtra),
+// which dense mode skipped. Prod us-node1 2026-12-12 (EPYC, XFS on md RAID): a
+// 100-restore burst from one stateful template, 20 GiB apparent, 1.6 GiB
+// written, ~1,800 extents, spent clone= p50 1,320 ms / p95 3,106 ms. In log
+// order the clones took 93, 186, 283, … 3,208 ms: one after another, ~100 ms
+// each, ~55 µs an extent. A reflink walks extents, not holes, so the compact
+// copy keeps every hole and gives each data run (SEEK_DATA/SEEK_HOLE) one
+// allocation of its own: about one extent per run, and no disk beyond the data.
+// A browser capture (pt-host-ams-4, 2026-12-11) had ~2,350 extents in ~37 data
+// runs; a holes-kept copy of it had 54 extents and reflinked in 7-8 ms. On a
+// loop XFS (reflink=1, 2026-12-12), a capture-shaped rootfs (20 GiB apparent,
+// 1,597 MiB in 37 runs, CoW-fragmented to 1,734 extents) compacted to 37 extents
+// in a 7.9 s copy: one FICLONE p50 172 → 2.6 ms, 32 at once p95 3,191 → 53 ms.
+//
 // The swap is the only step that touches the live path, and it takes the same
 // per-template lock a capture holds (snapTemplateLock "tplsnap:<name>"). It
 // renames only when the rootfs is still the inode the copy read: a capture that
@@ -46,28 +60,41 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	densifyTmpName = ".rootfs-template.densify.tmp"
 	// A private reflink of the rootfs the dense copy reads (densifySnapshot).
 	densifySrcName = ".rootfs-template.densify.src"
-	// The largest rootfs densified: a 25 GiB capture exists in the fleet
-	// (reaper.go), and writing that much on every host for one template is
-	// not a trade this makes blindly.
-	densifyMaxApparent = 16 << 30
-	// The most new disk one densify may take: the holes it fills. A browser
-	// template's disk is 10 GiB with about 2.2 GiB written, 7.8 GiB of holes, so
-	// 8 GiB skipped any browser capture with less than 2 GiB written.
-	densifyMaxExtra = 12 << 30
 	// The data root keeps at least this fraction free after the dense copy.
 	densifyMinFreeFrac = 0.20
+	// A compact copy may have one extent per data run, plus one per 32 MiB of
+	// data (the mean extent the dense copy's lane check allows, extent_limit in
+	// checks_browsers_dense_template.py: fragmented free space can split a run),
+	// plus one. A rootfs already within that is left alone, so the boot sweep
+	// never rewrites a compacted capture again (densifyCompactLimit).
+	densifyCompactExtentBytes = 32 << 20
 )
 
 var (
+	// The largest rootfs densified: a 25 GiB capture exists in the fleet
+	// (reaper.go), and writing that much on every host for one template is
+	// not a trade this makes blindly. Over it a rootfs is compacted instead, and
+	// it caps the data a compact copy writes. Vars only so tests can go over them.
+	densifyMaxApparent int64 = 16 << 30
+	// The most new disk one densify may take: the holes it fills. A browser
+	// template's disk is 10 GiB with about 2.2 GiB written, 7.8 GiB of holes, so
+	// 8 GiB skipped any browser capture with less than 2 GiB written.
+	densifyMaxExtra int64 = 12 << 30
+
 	errDensifySuperseded = errors.New("densify: the rootfs changed during the copy; a newer capture wins")
 	// One densify at a time per host: each is a sequential write of GiBs.
 	densifyMu sync.Mutex
@@ -90,6 +117,27 @@ var (
 			return nil, err
 		}
 		return lowPrioBuildCommand(append([]string{"dd"}, densifyDDArgs(src, dst)...)...).CombinedOutput()
+	}
+	// densifyCompactCopy writes src's data runs into dst at the same offsets and
+	// leaves every hole a hole (compact mode), a seam for tests. Each run is
+	// allocated whole first (densifyAllocateRuns), then the dense copy's dd fills
+	// it: O_DIRECT both ways, at idle priority, one dd per run in one shell that
+	// reads the runs on stdin (a capture's run list can outgrow one argv string).
+	// Never cp or copy_file_range: on XFS either may share src's extents, which
+	// is the fragmentation this removes.
+	densifyCompactCopy = func(src, dst string, size int64, runs [][2]int64) ([]byte, error) {
+		if err := densifyAllocateRuns(dst, size, runs); err != nil {
+			return nil, err
+		}
+		var in strings.Builder
+		for _, r := range runs {
+			// An O_DIRECT read needs a block-aligned length. Only a run that ends
+			// at an unaligned EOF lacks one, and dd stops at EOF.
+			fmt.Fprintf(&in, "%d %d\n", r[0], (r[1]-r[0]+4095)&^4095)
+		}
+		cmd := lowPrioBuildCommand("sh", "-c", densifyCompactScript, "sh", src, dst)
+		cmd.Stdin = strings.NewReader(in.String())
+		return cmd.CombinedOutput()
 	}
 	// densifySnapshot reflinks the rootfs to a private file for the copy to read,
 	// a seam for tests.
@@ -141,6 +189,100 @@ func densifyPreallocate(src, dst string) error {
 	return nil
 }
 
+// densifyCompactScript copies each "<offset> <length>" line of stdin from $1 to
+// $2 at that offset, with the dense copy's dd flags plus byte offsets. GNU dd
+// writes a run's last block, when shorter than bs, without O_DIRECT, then drops
+// it from the page cache and fsyncs: never more than 16 MiB of page cache.
+const densifyCompactScript = `while read -r off len; do ` +
+	`dd if="$1" of="$2" bs=16M iflag=direct,skip_bytes,count_bytes oflag=direct,seek_bytes ` +
+	`skip="$off" seek="$off" count="$len" conv=notrunc status=none || exit 1; done`
+
+// densifyAllocateRuns creates dst at size, all hole, and allocates each data run
+// in one fallocate (mode 0): XFS gives the run the longest free extent it has,
+// where a dd allocating as it writes interleaves with every other writer (the
+// dense copy's 540 extents, 2026-12-11). A filesystem without fallocate leaves
+// the allocation to dd (the copy still works, only in more extents).
+func densifyAllocateRuns(dst string, size int64, runs [][2]int64) error {
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+	for _, r := range runs {
+		if err := syscall.Fallocate(int(f.Fd()), 0, r[0], r[1]-r[0]); err == syscall.EOPNOTSUPP {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("allocating %d bytes at %d for %s: %w", r[1]-r[0], r[0], filepath.Base(dst), err)
+		}
+	}
+	return nil
+}
+
+// densifyDataRuns lists path's data as [start, end) runs (SEEK_DATA/SEEK_HOLE)
+// and their total bytes. A filesystem without holes reports one run, the file.
+func densifyDataRuns(path string) (runs [][2]int64, data int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	fd := int(f.Fd())
+	for off := int64(0); off < fi.Size(); {
+		start, err := unix.Seek(fd, off, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			break // a hole from off to the end
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		end, err := unix.Seek(fd, start, unix.SEEK_HOLE)
+		if err != nil {
+			return nil, 0, err
+		}
+		if end <= start {
+			return nil, 0, fmt.Errorf("SEEK_HOLE from %d answered %d", start, end)
+		}
+		runs = append(runs, [2]int64{start, end})
+		data += end - start
+		off = end
+	}
+	return runs, data, nil
+}
+
+// densifyExtents counts path's extents with FIEMAP: what a fork's reflink of it
+// walks, ~55 µs each on the hosts. An extent count of 0 asks the kernel only to
+// count; FIEMAP_FLAG_SYNC (1) maps data still in the page cache too.
+func densifyExtents(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	// struct fiemap without its extent array.
+	hdr := struct {
+		start, length                  uint64
+		flags, mapped, count, reserved uint32
+	}{length: ^uint64(0), flags: 1}
+	const fsIocFiemap = 0xc020660b // FS_IOC_FIEMAP: x/sys/unix has no wrapper
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(&hdr))); errno != 0 {
+		return 0, errno
+	}
+	return int(hdr.mapped), nil
+}
+
+// densifyCompactLimit is the most extents a compact copy of runs data runs
+// holding data bytes may have (densifyCompactExtentBytes).
+func densifyCompactLimit(runs int, data int64) int {
+	return runs + int(data/densifyCompactExtentBytes) + 1
+}
+
 // densifyTemplateRootfsAsync densifies a capture's rootfs in the background.
 func densifyTemplateRootfsAsync(templateName, snapDir string) {
 	go func() {
@@ -151,9 +293,10 @@ func densifyTemplateRootfsAsync(templateName, snapDir string) {
 	}()
 }
 
-// densifyTemplateRootfs replaces path with a dense copy of itself. It reports
-// whether it swapped; (false, nil) is a deliberate skip (already dense, too big,
-// not enough disk, or the file is gone).
+// densifyTemplateRootfs replaces path with a dense copy of itself, or a compact
+// one over the dense caps. It reports whether it swapped; (false, nil) is a
+// deliberate skip (already dense or compact, too much data, not enough disk, or
+// the file is gone).
 func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	densifyMu.Lock()
 	defer densifyMu.Unlock()
@@ -175,10 +318,31 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 		return false, nil // no holes: nothing to fill
 	}
 	extra := apparent - allocated
-	if apparent > densifyMaxApparent || extra > densifyMaxExtra {
-		log.Printf("[host-agent] densify %s skipped: %d MiB apparent, %d MiB of holes (caps %d / %d MiB)",
-			templateName, apparent>>20, extra>>20, densifyMaxApparent>>20, densifyMaxExtra>>20)
-		return false, nil
+	// Over the caps the holes stay and only the data is rewritten.
+	compact := apparent > densifyMaxApparent || extra > densifyMaxExtra
+	var runs [][2]int64
+	var data int64
+	extentsBefore := -1 // -1: no FIEMAP here
+	if compact {
+		if runs, data, err = densifyDataRuns(path); err != nil {
+			return false, fmt.Errorf("densify: data runs: %w", err)
+		}
+		// More data than blocks is a filesystem that reports no holes: the
+		// copy would be dense.
+		if data > allocated || data > densifyMaxApparent {
+			log.Printf("[host-agent] densify %s skipped: %d MiB apparent, %d MiB of data, %d MiB allocated (compact writes the data, at most %d MiB)",
+				templateName, apparent>>20, data>>20, allocated>>20, densifyMaxApparent>>20)
+			return false, nil
+		}
+		if len(runs) == 0 {
+			return false, nil // all hole: nothing to rewrite
+		}
+		if n, err := densifyExtents(path); err == nil {
+			if n <= densifyCompactLimit(len(runs), data) {
+				return false, nil // already compact: a rewrite gains nothing
+			}
+			extentsBefore = n
+		}
 	}
 	dir := filepath.Dir(path)
 	// Leftovers of a crashed run first: a preallocated copy holds the rootfs's
@@ -194,10 +358,15 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 		return false, fmt.Errorf("densify: statfs %s: %w", dir, err)
 	}
 	// The whole copy counts against the floor, not just the holes: clones still
-	// share the old extents, so they are not freed by the swap.
-	if float64(free)-float64(apparent) < densifyMinFreeFrac*float64(total) {
+	// share the old extents, so they are not freed by the swap. A compact copy
+	// allocates only what the rootfs has allocated.
+	need := apparent
+	if compact {
+		need = allocated
+	}
+	if float64(free)-float64(need) < densifyMinFreeFrac*float64(total) {
 		log.Printf("[host-agent] densify %s skipped: %d MiB more would leave the data root under %.0f%% free (%d of %d MiB free)",
-			templateName, apparent>>20, densifyMinFreeFrac*100, free>>20, total>>20)
+			templateName, need>>20, densifyMinFreeFrac*100, free>>20, total>>20)
 		return false, nil
 	}
 	// The original's times, read before the copy reads the file and may bump them.
@@ -217,6 +386,14 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 		} else {
 			_ = os.Remove(snap)
 		}
+		// A private reflink has path's data runs; were path replaced since
+		// they were read, the swap below refuses the copy.
+		if compact {
+			if out, err := densifyCompactCopy(from, tmp, apparent, runs); err != nil {
+				return fmt.Errorf("densify: compact copy: %w: %s", err, out)
+			}
+			return nil
+		}
 		if out, err := densifyCopy(from, tmp); err != nil {
 			return fmt.Errorf("densify: copy: %w: %s", err, out)
 		}
@@ -235,6 +412,25 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	}
 	if err := fsyncPath(tmp); err != nil {
 		return false, fmt.Errorf("densify: fsync copy: %w", err)
+	}
+	extentsAfter := -1
+	if compact {
+		// The same data runs, or a run was not written whole: an allocated,
+		// unwritten range reads as a hole. Then the extents the copy is for.
+		got, _, err := densifyDataRuns(tmp)
+		if err != nil {
+			return false, fmt.Errorf("densify: data runs of the copy: %w", err)
+		}
+		if !slices.Equal(got, runs) {
+			return false, fmt.Errorf("densify: the compact copy has %d data runs, the rootfs %d: not the same data", len(got), len(runs))
+		}
+		if n, err := densifyExtents(tmp); err == nil {
+			if limit := densifyCompactLimit(len(runs), data); n > limit {
+				return false, fmt.Errorf("densify: the compact copy has %d extents for %d data runs (at most %d): the data root's free space is too fragmented",
+					n, len(runs), limit)
+			}
+			extentsAfter = n
+		}
 	}
 	if err := os.Chmod(tmp, orig.Mode().Perm()); err != nil {
 		return false, fmt.Errorf("densify: chmod: %w", err)
@@ -261,6 +457,11 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 	}
 	if err := fsyncPath(dir); err != nil {
 		log.Printf("[host-agent] densify %s: fsync %s after the rename: %v", templateName, dir, err)
+	}
+	if compact {
+		log.Printf("[perf] densify %s mode=compact apparent=%dMiB data=%dMiB runs=%d extents=%d->%d copy=%dms",
+			templateName, apparent>>20, data>>20, len(runs), extentsBefore, extentsAfter, copyMs)
+		return true, nil
 	}
 	log.Printf("[perf] densify %s apparent=%dMiB was_allocated=%dMiB copy=%dms",
 		templateName, apparent>>20, allocated>>20, copyMs)
