@@ -1186,7 +1186,14 @@ async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
   for (const [qk, hk] of RESPONSE_OVERRIDES) { const v = ctx.q.get(qk); if (v !== null) headers[hk] = v; }
   guardObjectHeaders(headers);
   const not = preconditions(ctx.req, etag, o.st.mtime);
-  if (not) return not;
+  if (not) {
+    // A 304 updates a cached response. Keep the same freshness policy as
+    // the 200, including signed overrides, before anonymous defaults apply.
+    for (const k of ['cache-control', 'expires']) {
+      if (headers[k] !== undefined) not.headers.set(k, headers[k]);
+    }
+    return not;
+  }
   const size = o.folder ? 0 : o.st.size;
   const range = o.folder ? null : byteRange(ctx.req.headers.get('range'), size);
   const len = range ? range.end - range.start + 1 : size;

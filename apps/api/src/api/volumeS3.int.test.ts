@@ -634,6 +634,28 @@ dbTest('a public-read volume answers an unsigned GET or HEAD of an object by vol
     expect(plain.headers.has('access-control-allow-origin')).toBeFalse();
   }
 
+  // A replacement can change the cache policy. Revalidating the new object
+  // must not reset it to the public bucket's default freshness lifetime.
+  const expires = 'Thu, 01 Jan 1970 00:00:00 GMT';
+  expect((await call(s3, 'PUT', `/${b}/img/a.png`, { body: 'replacement', headers: { 'cache-control': 'no-store', expires } })).status).toBe(200);
+  const path = `/${id}/img/a.png`;
+  const fresh = await anon('GET', path, { 'if-none-match': etag });
+  expect([fresh.status, await fresh.text(), fresh.headers.get('cache-control')]).toEqual([200, 'replacement', 'no-store']);
+  const newTag = fresh.headers.get('etag')!;
+  const nextHead = await anon('HEAD', path);
+  const nextPart = await anon('GET', path, { range: 'bytes=0-2' });
+  expect([nextHead.status, nextHead.headers.get('cache-control'), nextPart.status, await nextPart.text(), nextPart.headers.get('cache-control')])
+    .toEqual([200, 'no-store', 206, 'rep', 'no-store']);
+  for (const r of [
+    await anon('GET', path + '?response-cache-control=public', { 'if-none-match': newTag }),
+    await anon('HEAD', path, { 'if-modified-since': fresh.headers.get('last-modified')! }),
+  ]) {
+    expect([r.status, r.headers.get('etag'), r.headers.get('cache-control'), r.headers.get('expires')]).toEqual([304, newTag, 'no-store', expires]);
+  }
+
+  const signed = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'if-none-match': newTag } });
+  expect([signed.status, signed.headers.get('cache-control')]).toEqual([304, 'max-age=0']);
+
   expect((await s3Config({ public_read: false })).status).toBe(200);
   const closed = await anon('GET', `/${id}/img/a.png`, { origin });
   expect(closed.headers.has('access-control-allow-origin')).toBeFalse();
