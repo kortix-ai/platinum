@@ -5245,7 +5245,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// real risk: cross-sandbox same-template clobber.
 		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
 		muT.Lock()
-		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache, p.Densify)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache, p.Densify, p.Compact)
 		releaseT()
 		if err != nil {
 			errMsg = err.Error()

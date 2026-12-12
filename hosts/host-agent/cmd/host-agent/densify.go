@@ -43,6 +43,12 @@ package main
 // 1,597 MiB in 37 runs, CoW-fragmented to 1,734 extents) compacted to 37 extents
 // in a 7.9 s copy: one FICLONE p50 172 → 2.6 ms, 32 at once p95 3,191 → 53 ms.
 //
+// COMPACT ONLY (compactWantedMarker: flags.template_compact or the org's
+// templateCompact) asks for the compact copy at every size and never the dense
+// one. It writes only the data and takes about no disk beyond it, where the
+// dense copy fills up to 12 GiB of holes per capture per host, so it can be on
+// for every org without that disk.
+//
 // The swap is the only step that touches the live path, and it takes the same
 // per-template lock a capture holds (snapTemplateLock "tplsnap:<name>"). It
 // renames only when the rootfs is still the inode the copy read: a capture that
@@ -283,14 +289,30 @@ func densifyCompactLimit(runs int, data int64) int {
 	return runs + int(data/densifyCompactExtentBytes) + 1
 }
 
-// densifyTemplateRootfsAsync densifies a capture's rootfs in the background.
+// densifyTemplateRootfsAsync densifies a capture's rootfs in the background, as
+// its marker asks (densifyCapture).
 func densifyTemplateRootfsAsync(templateName, snapDir string) {
 	go func() {
 		defer guard("densifyTemplateRootfs")
-		if _, err := densifyTemplateRootfs(templateName, filepath.Join(snapDir, "rootfs-template.ext4")); err != nil {
+		if _, err := densifyCapture(templateName, snapDir); err != nil {
 			log.Printf("[host-agent] densify %s: %v (restores keep the sparse rootfs)", templateName, err)
 		}
 	}()
+}
+
+// densifyCapture rewrites a capture's rootfs as its marker asks: densify-wanted
+// is dense under the caps and compact over them, compact-wanted is compact at
+// every size and never dense. densify-wanted wins where both are; neither is no
+// work.
+func densifyCapture(templateName, snapDir string) (bool, error) {
+	path := filepath.Join(snapDir, "rootfs-template.ext4")
+	switch {
+	case densifyWanted(snapDir):
+		return densifyTemplateRootfs(templateName, path)
+	case compactWanted(snapDir):
+		return compactTemplateRootfs(templateName, path)
+	}
+	return false, nil
 }
 
 // densifyTemplateRootfs replaces path with a dense copy of itself, or a compact
@@ -298,6 +320,17 @@ func densifyTemplateRootfsAsync(templateName, snapDir string) {
 // deliberate skip (already dense or compact, too much data, not enough disk, or
 // the file is gone).
 func densifyTemplateRootfs(templateName, path string) (bool, error) {
+	return densifyRootfs(templateName, path, false)
+}
+
+// compactTemplateRootfs replaces path with a compact copy of itself at any size:
+// holes kept, never dense, so it costs about no disk beyond the data it writes
+// (compact-wanted: flags.template_compact, the org's templateCompact).
+func compactTemplateRootfs(templateName, path string) (bool, error) {
+	return densifyRootfs(templateName, path, true)
+}
+
+func densifyRootfs(templateName, path string, compactOnly bool) (bool, error) {
 	densifyMu.Lock()
 	defer densifyMu.Unlock()
 
@@ -318,8 +351,9 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 		return false, nil // no holes: nothing to fill
 	}
 	extra := apparent - allocated
-	// Over the caps the holes stay and only the data is rewritten.
-	compact := apparent > densifyMaxApparent || extra > densifyMaxExtra
+	// Over the caps, or when only compact was asked for, the holes stay and
+	// only the data is rewritten.
+	compact := compactOnly || apparent > densifyMaxApparent || extra > densifyMaxExtra
 	var runs [][2]int64
 	var data int64
 	extentsBefore := -1 // -1: no FIEMAP here
@@ -478,8 +512,20 @@ func densifyTemplateRootfs(templateName, path string) (bool, error) {
 // default. A recapture recreates the directory, so the marker goes with it.
 const densifyWantedMarker = "densify-wanted"
 
-func markDensifyWanted(snapDir string) error {
-	f, err := os.OpenFile(filepath.Join(snapDir, densifyWantedMarker), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+// compactWantedMarker sits there instead when the control plane asked for a
+// compact rootfs only (payload compact, flags.template_compact or the org's
+// templateCompact): every hole kept at any size, never dense, so about no disk
+// beyond the data. A file of its own, not densify-wanted with other contents: an
+// agent older than it reads densify-wanted by its presence and would fill the
+// holes, where it never looks at this one.
+const compactWantedMarker = "compact-wanted"
+
+func markDensifyWanted(snapDir string) error { return markSnapDir(snapDir, densifyWantedMarker) }
+
+func markCompactWanted(snapDir string) error { return markSnapDir(snapDir, compactWantedMarker) }
+
+func markSnapDir(snapDir, marker string) error {
+	f, err := os.OpenFile(filepath.Join(snapDir, marker), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
@@ -494,10 +540,15 @@ func densifyWanted(snapDir string) bool {
 	return err == nil
 }
 
+func compactWanted(snapDir string) bool {
+	_, err := os.Stat(filepath.Join(snapDir, compactWantedMarker))
+	return err == nil
+}
+
 // densifyAllTemplateRootfs densifies, one at a time, every capture on the host
-// that asked for it (densifyWantedMarker): a copy a restart cut short is
-// finished; one already dense is left alone. Run once at boot after the
-// page-cache warm.
+// that asked for it (densifyWantedMarker or compactWantedMarker): a copy a
+// restart cut short is finished; one already dense or compact is left alone.
+// Run once at boot after the page-cache warm.
 func densifyAllTemplateRootfs() {
 	root := filepath.Join(dataRoot, "snapshot-templates")
 	dirs, err := os.ReadDir(root)
@@ -505,10 +556,10 @@ func densifyAllTemplateRootfs() {
 		return
 	}
 	for _, d := range dirs {
-		if !d.IsDir() || !densifyWanted(filepath.Join(root, d.Name())) {
+		if !d.IsDir() {
 			continue
 		}
-		if _, err := densifyTemplateRootfs(d.Name(), filepath.Join(root, d.Name(), "rootfs-template.ext4")); err != nil {
+		if _, err := densifyCapture(d.Name(), filepath.Join(root, d.Name())); err != nil {
 			log.Printf("[host-agent] densify %s at boot: %v", d.Name(), err)
 		}
 	}

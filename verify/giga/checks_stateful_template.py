@@ -147,9 +147,10 @@ def _densify_on(ctx):
     return undo
 
 
-def _org_overrides_on(ctx, admin, fields):
-    """Turn the boolean org overrides `fields` on for this run's org (PATCH /internal/admin/org-overrides) and
-    wait for every control-plane node to read them; returns the undo, run here too when the wait raises."""
+def _org_overrides_on(ctx, admin, fields, off=()):
+    """Turn the boolean org overrides `fields` on, and `off` off, for this run's org (PATCH
+    /internal/admin/org-overrides) and wait for every control-plane node to read them; returns the undo, run here
+    too when the wait raises."""
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
@@ -163,15 +164,15 @@ def _org_overrides_on(ctx, admin, fields):
             raise Fail(f"PATCH org-overrides {body} -> {c}: {str(b)[:200]}")
         return b
 
-    old = patch({"set": {f: True for f in fields}}).get("old") or {}
+    want = {**{f: True for f in fields}, **{f: False for f in off}}
+    old = patch({"set": want}).get("old") or {}
 
     def undo():
-        # A field that was already true stays (a deliberate grant, or an overlapping run's, which that run's own
-        # undo takes back); one that was false goes back to false; one this run added is unset. Putting back a
-        # true this run read would let two overlapping runs leave the field on for good.
-        kept = [f for f in fields if old.get(f) is True]
-        back = {f: False for f in fields if old.get(f) is False}
-        unset = [f for f in fields if f not in kept and f not in back]
+        # A field that already had the value this run set stays (a deliberate grant, or an overlapping run's,
+        # which that run's own undo takes back); one that had the other value goes back to it; one this run added
+        # is unset. Putting back a value this run read would let two overlapping runs leave it set for good.
+        back = {f: old[f] for f, v in want.items() if isinstance(old.get(f), bool) and old[f] is not v}
+        unset = [f for f in want if not isinstance(old.get(f), bool)]
         if back or unset:
             patch({**({"set": back} if back else {}), **({"unset": unset} if unset else {})})
 
@@ -253,19 +254,22 @@ def _stateful_burst_restore(ctx):
 # A rootfs over densify's dense caps (host-agent densifyMaxApparent, 16 GiB) is compacted instead of skipped: holes
 # kept, each data run in an allocation of its own. Prod us-node1 2026-12-12: a 20 GiB stateful rootfs with ~1,800
 # extents was skipped, and a 100-restore burst queued its reflinks to clone= p95 3,106 ms. 17 GiB is over the cap
-# and under the 20 GiB default org template limit.
+# and under the 20 GiB default org template limit. A compact-only capture (templateCompact, host-agent
+# compact-wanted) is compacted at any size and never densified, so its check takes 1 GiB, under the caps.
 COMPACT_SIZE_MB = 17 << 10
+COMPACT_ONLY_SIZE_MB = 1024
 DENSE_CAP = 16 << 30
 COMPACT_EXTENT_BYTES = 32 << 20  # host-agent densifyCompactExtentBytes
 COMPACT_WAIT_S = 1800  # one densify at a time per host: it may queue behind a browser's 10 GiB dense copy
-# "<apparent> <512-byte blocks> <extents, one per FIEMAP extent> <data runs> <data bytes> <wanted|unwanted>", or
-# "missing". filefrag's own count merges extents that touch on disk, so -v's lines are counted; the runs are
-# SEEK_DATA/SEEK_HOLE's; wanted is the densify-wanted marker beside the rootfs.
+# "<apparent> <512-byte blocks> <extents, one per FIEMAP extent> <data runs> <data bytes> <markers>", or "missing".
+# filefrag's own count merges extents that touch on disk, so -v's lines are counted; the runs are
+# SEEK_DATA/SEEK_HOLE's; markers is d (densify-wanted) or -, then c (compact-wanted) or -.
 ROOTFS_STATE = ('[ -f "$f" ] || { echo missing; exit 0; }; '
                 'echo $(stat -c "%s %b" "$f") $(filefrag -v "$f" | grep -cE "^ *[0-9]+:") '
                 '$(xfs_io -r -c "seek -a -r 0" "$f" | awk -v sz="$(stat -c %s "$f")" '
                 '\'$1=="DATA"{d=$2;n++} $1=="HOLE"&&d!=""{t+=$2-d;d=""} END{if(d!="")t+=sz-d; print n+0, t+0}\') '
-                '$([ -f "$(dirname "$f")/densify-wanted" ] && echo wanted || echo unwanted)')
+                '$([ -f "$(dirname "$f")/densify-wanted" ] && printf %s d || printf %s -)'
+                '$([ -f "$(dirname "$f")/compact-wanted" ] && printf %s c || printf %s -)')
 
 
 def _compact_state(hk, snap):
@@ -273,11 +277,12 @@ def _compact_state(hk, snap):
     out = _on(hk, f"f=/var/platinum/data/snapshot-templates/{snap}/rootfs-template.ext4; " + ROOTFS_STATE).split()
     if out == ["missing"]:
         return None
-    if len(out) != 6:
+    if len(out) != 6 or len(out[5]) != 2:
         raise Fail(f"{snap}: unexpected rootfs state {' '.join(out)[:120]!r}")
     apparent, blocks, extents, runs, data = map(int, out[:5])
     return {"apparent": apparent, "allocated": blocks * 512, "extents": extents, "runs": runs, "data": data,
-            "limit": runs + data // COMPACT_EXTENT_BYTES + 1, "wanted": out[5] == "wanted"}
+            "limit": runs + data // COMPACT_EXTENT_BYTES + 1,
+            "densify_wanted": out[5][0] == "d", "compact_wanted": out[5][1] == "c"}
 
 
 # serial: it sets an org override, as template.stateful_burst_restore does.
@@ -288,24 +293,47 @@ def stateful_compact_rootfs(ctx):
     found it compact already, never that it skipped or failed it; its holes are kept, it has at most one extent per
     data run plus one per 32 MiB of data, and a sandbox restored from it reads its disk. Needs the operator
     credential and host access. Reports template_extents, template_data_runs and compact_rewrote."""
+    _stateful_compact(ctx, COMPACT_SIZE_MB, densify=True)
+
+
+# serial: it sets org overrides, as template.stateful_burst_restore does.
+@check("template.stateful_compact_only_rootfs", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_compact_only_rootfs(ctx):
+    """A 1 GiB stateful template, under densify's dense caps, its org with templateCompact and templateDensify off
+    (flags.template_compact's per-org form): the capture carries compact-wanted alone, and its rootfs on its host
+    ends compact, never dense: the host logs mode=compact or already compact, never skipped or failed; its holes
+    are kept, it has at most one extent per data run plus one per 32 MiB of data, and a sandbox restored from it
+    reads its disk. Needs the operator credential and host access. Reports template_extents, template_data_runs and
+    compact_rewrote."""
+    _stateful_compact(ctx, COMPACT_ONLY_SIZE_MB, densify=False)
+
+
+def _stateful_compact(ctx, size_mb, densify):
+    """The compact checks' body. densify: the org gets templateDensify, the capture must carry densify-wanted and be
+    over the dense caps. Otherwise the org gets templateCompact with templateDensify off, and the capture must carry
+    compact-wanted alone (densify would win, and fill the holes under the caps)."""
     from checks_browsers_dense_template import _on
-    if not _admin_key(ctx):
-        raise Skip("needs the operator credential (meta.admin_key_file) to turn templateDensify on for the run's org")
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs the operator credential (meta.admin_key_file) to set the run's org's template overrides")
     if not g.target_hosts(ctx):
         raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the rootfs is read on its host")
     if ctx.created + 4 > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
     since = int(time.time()) - 300  # the host's journal from before the build; its clock may differ a little
-    restore_densify = _densify_on(ctx)
-    name = f"giga-compact-{ctx.run_id.lower()}"[:64]
+    if densify:
+        undo = _org_overrides_on(ctx, admin, ("templateDensify",))
+    else:
+        undo = _org_overrides_on(ctx, admin, ("templateCompact",), off=("templateDensify",))
+    name = f"giga-{'compact' if densify else 'conly'}-{ctx.run_id.lower()}"[:64]
     tid = None
     try:
         code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
-            "name": name, "base_image": BASE_IMAGE, "size_mb": COMPACT_SIZE_MB, "default_ram_mb": 512, "capture": "stateful",
+            "name": name, "base_image": BASE_IMAGE, "size_mb": size_mb, "default_ram_mb": 512, "capture": "stateful",
         }, timeout=120)
         tid = (b or {}).get("id") if isinstance(b, dict) else None
         if code not in (200, 202) or not tid:
-            raise Fail(f"from-spec ({COMPACT_SIZE_MB} MB) -> {code}: {str(b)[:200]}")
+            raise Fail(f"from-spec ({size_mb} MB) -> {code}: {str(b)[:200]}")
         st = wait_template(ctx, tid, 900)
         if st != "ready":
             raise Fail(f"from-spec build ended {st}")
@@ -330,11 +358,14 @@ def stateful_compact_rootfs(ctx):
             cur = _compact_state(hk, snap)
             if cur is None:
                 raise Fail(f"{snap} has no rootfs on {hk[0]}, the host its restore ran on")
-            if cur["apparent"] <= DENSE_CAP:
+            if densify and cur["apparent"] <= DENSE_CAP:
                 raise Fail(f"{snap} is {cur['apparent'] >> 20} MiB apparent, not over the {DENSE_CAP >> 30} GiB dense cap: "
                            "this check would prove nothing")
-            if not cur["wanted"]:
+            if densify and not cur["densify_wanted"]:
                 raise Fail(f"{snap} was captured without the densify-wanted marker: templateDensify did not reach the capture")
+            if not densify and (cur["densify_wanted"] or not cur["compact_wanted"]):
+                raise Fail(f"{snap} carries densify-wanted={cur['densify_wanted']} compact-wanted={cur['compact_wanted']}: "
+                           "templateCompact without templateDensify must ask for compact-wanted alone")
             ctx.note(f"{snap}: {cur['extents']} extents, {cur['runs']} data runs, {cur['data'] >> 20} MiB of data, "
                      f"{cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated")
             return cur if done and cur["extents"] <= cur["limit"] else None
@@ -360,7 +391,7 @@ def stateful_compact_rootfs(ctx):
             if tid:
                 drop_template(ctx, tid)
         finally:
-            restore_densify()
+            undo()
 
 
 # The org override behind a warm fork's memory-keeping stop (flags.sandbox_fork_stop_keeps_memory per org;
