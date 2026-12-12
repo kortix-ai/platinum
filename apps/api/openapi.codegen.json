@@ -5422,7 +5422,7 @@
               "string",
               "null"
             ],
-            "description": "Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side)."
+            "description": "Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries)."
           },
           "live_mounts": {
             "type": [
@@ -15070,7 +15070,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" takes a block volume in drive sync mode; to \"block\" takes a shared volume that was converted from block. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (switch it with PATCH sync_mode \"drive\" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, born_shared, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" takes a block volume in drive sync mode; to \"block\" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (switch it with PATCH sync_mode \"drive\" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
                 "properties": {
                   "to": {
                     "type": "string",

@@ -1676,7 +1676,7 @@ class VolumeConvertRun(BaseModel):
     state: State3 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
     result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.')
     step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).')
-    detail: str | None = Field(None, description='Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side).')
+    detail: str | None = Field(None, description='Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries).')
     live_mounts: int | None = Field(None, description='Running sandboxes switched without a restart.')
     pause_ms: int | None = Field(None, description='How long writes under the mount path were refused (EPERM) while the mounts were switched.')
     started_at: AwareDatetime | None = None

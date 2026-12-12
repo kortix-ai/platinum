@@ -315,7 +315,9 @@ func readRecipe(s *S3, sha string, rec *volfmt.Recipe) (string, error) {
 		}
 		return "does not assemble: " + err.Error(), nil
 	}
-	if shaHex(buf[:recipeLen(rec)]) != sha {
+	// a block writer's recipe of a whole block leaves its trailing zeros
+	// out (assembleRaw)
+	if n := recipeLen(rec); shaHex(buf[:n]) != sha && (n == len(buf) || shaHex(buf) != sha) {
 		return "assembles to other bytes", nil
 	}
 	return "", nil

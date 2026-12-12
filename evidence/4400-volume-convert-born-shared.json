@@ -1,0 +1,96 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-convert-born-shared",
+  "pr": 4400,
+  "commit": "995adfffa6ee175842ed227f11fa72d06b983a4a",
+  "claim": "A volume created shared converts to block through POST /v1/volumes/{v}/convert: dry run 200 eligible (409 born_shared before); blockPass carries bytes, mode and mtime.",
+  "metrics": [
+    {
+      "name": "POST /v1/volumes/{v}/convert {\"to\":\"block\",\"dry_run\":true} on a volume created shared",
+      "unit": "HTTP status",
+      "before": 409,
+      "after": 200,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55493/pt bun test src/api/volumes.convert.int.test.ts (scratch Postgres 16, bun run db:migrate), test 'to block: a volume created shared is eligible ...'; before: api/volumes.ts, vol/convertVolume.ts and vol/driveToShared.ts from 4689196aa"
+    },
+    {
+      "name": "files written per block commit by a pass of 1200 small files",
+      "unit": "files per commit",
+      "before": 1,
+      "after": 500,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/driveToShared.toBlock.test.ts, test 'many files go in batches of at most 500' (3 commits: 500/500/200); before: the write-back in rollbackDrive at 4689196aa made one writeFile commit per file (read from the code)"
+    },
+    {
+      "name": "server time of a move to block of a volume created shared (5 files, 3 MiB)",
+      "unit": "ms",
+      "after": 346,
+      "n_after": 1,
+      "where": "dev",
+      "source": "audit_events volume.convert to volume.convert.done created_at for vol_01M9J52TZ9F5N05DQWTXPDWH10, giga run 20261211T085619-56db64 on dev rig em-trusting-jang: CP built from this commit on :3790 (own Postgres 16), host-agent built from main + #4399, sharedfs metad (pg store, S3 chunk tier, -files) built from the stack; pause_ms 0 (no live mounts)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.born_shared_to_block",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig --match volume.convert. --parallel 1 (target: the CP on em-trusting-jang :3790 built from 995adfffa): run 20261211T085619-56db64, PASS 2.1s (drive_to_shared and shared_to_block also PASS: 3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same check with the CP built from #4254's 8e9095970 (run 20261211T085722-66c4ce): FAIL, dry run to block -> 409 born_shared"
+    },
+    {
+      "id": "apps/api/src/vol/driveToShared.toBlock.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/driveToShared.toBlock.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at 4689196aa the file does not load: blockPass and classFor are not exported (they do not exist)"
+    },
+    {
+      "id": "apps/api/src/api/volumes.convert.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55493/pt bun test src/api/volumes.convert.int.test.ts: 13 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/volumes.ts, vol/convertVolume.ts and vol/driveToShared.ts from 4689196aa: 11 pass, 2 fail (a volume created shared answered 409 born_shared; a run to block stopped at write_back, not size)"
+    },
+    {
+      "id": "packages/cli/test/volume-convert.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test: 367 pass; packages/mcp bun test: 311 pass; sdk-ts test/volumes.test.ts: 39 pass; sdk-py tests/test_volumes.py: 40 passed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "995adfffa6ee175842ed227f11fa72d06b983a4a",
+      "result": "pass",
+      "detail": "The three convert checks passed against a live CP, block volume gateway and shared-volume metad: 3 pass, 0 fail; every file read back byte for byte on the block side, and the history has a commit.",
+      "source": "giga run 20261211T085619-56db64 on dev rig em-trusting-jang: CP built from this commit on :3790 (own Postgres 16), host-agent built from main + #4399, sharedfs metad (pg store, S3 chunk tier, -files) built from the stack"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the writers' pause (pause_ms) with live mounts",
+      "why": "the rig CP has no bootable template, so no sandbox mounted the volumes; every recorded run has 0 live mounts and pause_ms 0"
+    },
+    {
+      "what": "a pre-prod gate run on this head",
+      "why": "not deployed to the lane or Dev; the gate runs verify/giga, including the three checks, on the release after merge"
+    }
+  ],
+  "rollback": "Revert the squash commit: a volume created shared answers 409 born_shared again and the move back returns to the per-file write-back. Volumes already moved stay block; no schema change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4400",
+    "apps/api/src/vol/driveToShared.ts",
+    "apps/api/src/vol/service.ts",
+    "apps/api/src/vol/grow.ts"
+  ]
+}

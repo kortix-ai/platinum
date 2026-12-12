@@ -8,9 +8,9 @@
 // State: volume_convert_runs, one row per volume (the latest run). A run's
 // process bumps heartbeat_at while it works; a 'running' row whose heartbeat
 // is older than STALE_S lost its process (a restart, a crash) and reads as
-// interrupted. Nothing is lost by that: the move is a reconcile, so the volume
-// is still what it was (or, when the flip had committed, what it was asked to
-// become) and a new POST resumes where it stopped. One run per volume: the row is claimed
+// interrupted. The recovery worker reconciles journaled mounts against the
+// committed volume type. A flip alone cannot prove that all guests remounted.
+// One run per volume: the row is claimed
 // with an upsert that only replaces a finished or stale run, and the engine's
 // move lease (leader_lease, drive-to-shared:<id>) still keeps an admin batch
 // and a user run of the same volume apart.
@@ -53,8 +53,8 @@ export type ConvertRun = {
  * answers, or null. The rules the engine enforces (to shared, driveCheck:
  * drive mode, root disk, its own retention, shared volumes served here,
  * exclusive mounts, guests and hosts that cannot mount a share; to block,
- * rollbackCheck: the volume started as a block drive, shared volumes served
- * here) plus the ones only a user's run has: a temporary volume is never
+ * rollbackCheck: its block history, if it has one, is still there, shared
+ * volumes are served here, and its content fits a block volume) plus the ones only a user's run has: a temporary volume is never
  * converted, and a block volume with no head commit yet (still being made)
  * is asked to retry.
  */
@@ -96,8 +96,8 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
 function blockRefusal(vol: VolumeRecord, c: DriveCheck | null): VolConflict | null {
   if (!c) return null;
   switch (c.code) {
-    case 'born_shared':
-      return new VolConflict(409, 'born_shared', `volume ${vol.name} was created as a shared volume; only a volume that was converted from block can be converted back to block for now`);
+    case 'too_large':
+      return new VolConflict(409, 'too_large', `volume ${vol.name} is too large for a block volume: ${c.detail}`);
     case 'block_head_gone':
       return new VolConflict(409, 'block_head_gone', `volume ${vol.name} no longer has the block version it was converted from, so it cannot be converted back to block`);
     case 'sharedfs_unavailable':
@@ -120,9 +120,12 @@ function view(r: Row, fsType: string): ConvertRun {
   let state = r.state as ConvertRun['state'];
   let { result, step, detail } = r;
   if (state === 'running' && r.stale) {
-    // The process died after the flip committed: the volume is what it was asked to become.
-    if (fsType === FS_OF[to]) { state = 'done'; result = 'converted'; step = null; detail = `the volume is ${to}; the run that moved it stopped before it reported`; }
-    else { state = 'interrupted'; detail = `the control plane running the move stopped; the volume is still ${from}. POST again to resume`; }
+    // The flip can commit before the last guest acknowledges its new mount.
+    state = 'interrupted';
+    result = null;
+    detail = fsType === FS_OF[to]
+      ? `the volume is ${to}, but the move stopped before confirming all mounts`
+      : `the control plane running the move stopped; the volume is still ${from}. POST again to resume`;
   }
   return {
     id: r.id, volume_id: r.volume_id, to, state, result, step, detail,

@@ -583,10 +583,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 			m.cleanCut.Store(cut)
 			return nil, 0, nil
 		}
-		e, err := m.switchEpoch(false)
-		if e != nil {
-			e.cut = cut
-		}
+		e, err := m.switchEpochAt(false, false, cut)
 		return e, 0, err
 	}
 	if o.NoFreeze || m.closed.Load() {
@@ -743,9 +740,7 @@ func (m *Mount) freezeSwitch(ctx context.Context, o CommitOpts) (*epoch, time.Du
 	var e *epoch
 	var err error
 	if !m.activeClean(!o.wantFrozen) {
-		if e, err = m.switchEpoch(false); e != nil {
-			e.cut = t0.UnixNano()
-		}
+		e, err = m.switchEpochAt(false, false, t0.UnixNano())
 	} else {
 		m.cleanCut.Store(t0.UnixNano())
 	}

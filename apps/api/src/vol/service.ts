@@ -472,21 +472,7 @@ export async function createVolume(orgId: string, opts: {
   if (opts.sizeGiB !== undefined && (!(VOL_SIZE_CLASSES_GIB as readonly number[]).includes(sizeGiB) || sizeGiB > ceilingGiB)) {
     throw new VolConflict(400, 'bad_request', `a volume is made at a size class within the organization's limit (${ceilingGiB} GiB), not ${sizeGiB} GiB`);
   }
-  const s3 = requireS3();
-  // The empty-image receipt belongs to the host's object store, but the CP
-  // performs the copy. Both must name the SAME store and namespace; accepting
-  // any healthy host turned namespace drift into a CopyObject 500.
-  // A format 2 volume's gateway must read chunked blocks: with none, the
-  // create waits for one (503) rather than make a format 1 volume.
-  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
-  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
-  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
-  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
-  const empty = await emptyImage(gw.fingerprint, sizeGiB);
-  if (!empty) {
-    await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
-    throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
-  }
+  const { s3, format, gw, empty } = await emptyStart(sizeGiB);
   // Refusals that need no object storage come before any of it: a create
   // over the count limit or onto a taken name copied the empty image under a
   // volume id no row ever named, and nothing collects those.
@@ -529,6 +515,67 @@ export async function createVolume(orgId: string, opts: {
   if (init) void writeCommitJson(init);
   void publishVolume(row);
   return row;
+}
+
+/**
+ * Where a block volume's first commit comes from: this control plane's
+ * object store, the volume format, a gateway host on that store, and the
+ * store's canonical empty image of `sizeGiB`. 503 while a piece is missing.
+ * The empty-image receipt belongs to the host's object store, but the CP
+ * performs the copy. Both must name the SAME store and namespace; accepting
+ * any healthy host turned namespace drift into a CopyObject 500. A format 2
+ * volume's gateway must read chunked blocks: with none, the caller waits for
+ * one (503) rather than make a format 1 volume.
+ */
+async function emptyStart(sizeGiB: number) {
+  const s3 = requireS3();
+  const format = assertNewVolumeFormat(NEW_VOLUME_FORMAT);
+  // Only commands go to this host here (the empty image); a file call later moves the gateway if it cannot be dialled.
+  const gw = await pickGatewayHost(volStorageFingerprint(s3.cfg), null, undefined, 1, false);
+  if (!gw) throw new VolConflict(503, 'unavailable', 'no volume-capable host matches this control plane\'s object storage configuration; retry shortly', { retry_after: 5 });
+  const empty = await emptyImage(gw.fingerprint, sizeGiB);
+  if (!empty) {
+    await ensureEmptyImage(gw.fingerprint, sizeGiB, gw.id).catch((e) => console.warn(`[vol] mkempty enqueue: ${e?.message ?? e}`));
+    throw new VolConflict(503, 'unavailable', 'volume storage is being initialized; retry shortly', { retry_after: 5 });
+  }
+  return { s3, format, gw, empty };
+}
+
+/**
+ * Give a volume created as a shared volume a block history to convert into
+ * (vol/driveToShared.ts rollbackDrive): its first commit, an empty image of
+ * `sizeGiB` (as createVolume makes one), and the gateway fields a block
+ * volume's file API needs. The volume stays shared: fs_type, size_gb and
+ * max_bytes are the conversion's flip to change. A volume that already has
+ * a head (an earlier run made it) is answered as it is.
+ */
+export async function addBlockHead(vol: VolumeRecord, sizeGiB: number, author: Author): Promise<VolumeRecord> {
+  if (vol.headCommitId) return vol;
+  const { s3, format, gw, empty } = await emptyStart(sizeGiB);
+  const commitId = newCommitId();
+  await copyCommitFiles(s3, platformEmptyDir(s3.cfg, sizeGiB), commitDir(s3.cfg, vol.orgId, vol.id, commitId));
+  let init: CommitRecord | null = null;
+  try {
+    await db.transaction(async (tx: Tx) => {
+      const [locked] = await tx.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1).for('update');
+      if (!locked || locked.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume not found');
+      if (locked.headCommitId) return; // another run made it meanwhile
+      await tx.update(volumes).set({
+        storageConfigFingerprint: gw.fingerprint, gatewayHostId: gw.id, volFormat: format, region: locked.region ?? gw.region,
+      }).where(eq(volumes.id, vol.id));
+      init = await appendHead(tx, locked, {
+        id: commitId, kind: 'init', ref: { ...empty, commitId }, logicalBytes: 0, fileCount: 0,
+        authorKind: author.kind, authorId: author.id, baseId: null,
+      });
+    });
+  } catch (e) {
+    await discardPreparedRestore(vol, commitId);
+    throw e;
+  }
+  if (init) void writeCommitJson(init);
+  else await discardPreparedRestore(vol, commitId);
+  const [fresh] = await db.select().from(volumes).where(eq(volumes.id, vol.id)).limit(1);
+  return fresh!;
 }
 
 /**
@@ -735,7 +782,20 @@ export async function growOnDemand(vol: VolumeRecord): Promise<VolumeRecord | nu
   return p;
 }
 
-async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | null> {
+/**
+ * Grow the head's image to `to` bytes now (a size class), as growOnDemand
+ * does on a mount: a conversion to block grows the image to what the shared
+ * side holds before it writes (vol/driveToShared.ts rollbackDrive). The
+ * row's size_gb and max_bytes stay: the volume is still shared, and those
+ * are its shared quota until the conversion's flip sets them from the head.
+ * null: not grown (already that big, or a redaction got there first).
+ */
+export async function growHeadTo(vol: VolumeRecord, to: number): Promise<VolumeRecord | null> {
+  if (vol.mountPath === '/' || vol.deletedAt || !vol.headCommitId) return null;
+  return growHead(vol, to, { keepRowSize: true });
+}
+
+async function growHead(vol: VolumeRecord, to: number, opts: { keepRowSize?: boolean } = {}): Promise<VolumeRecord | null> {
   const [pre] = await db.execute(growBlocked(vol.id)) as Array<{ blocked: boolean }>;
   if (pre?.blocked) return null;
   const head = await commitById(vol.headCommitId!);
@@ -767,7 +827,7 @@ async function growHead(vol: VolumeRecord, to: number): Promise<VolumeRecord | n
         id: commitId, kind: 'restore', ref: { ...refOf(head), ...grown, commitId }, logicalBytes: Number(head.logicalBytes), fileCount: Number(head.fileCount),
         authorKind: 'system', authorId: null, baseId: head.id, stats: { grown_from_bytes: Number(head.sizeBytes) },
       });
-      await tx.update(volumes).set({ sizeGb: Math.ceil(grown.sizeBytes / GIB), maxBytes: grown.sizeBytes }).where(eq(volumes.id, vol.id));
+      if (!opts.keepRowSize) await tx.update(volumes).set({ sizeGb: Math.ceil(grown.sizeBytes / GIB), maxBytes: grown.sizeBytes }).where(eq(volumes.id, vol.id));
       return c;
     });
   } catch (e) {

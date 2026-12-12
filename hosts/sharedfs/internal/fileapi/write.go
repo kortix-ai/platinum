@@ -54,8 +54,9 @@ type writer struct {
 }
 
 type writers struct {
-	mu   sync.Mutex
-	vols map[string]*writer
+	mu       sync.Mutex
+	vols     map[string]*writer
+	draining map[string]bool
 }
 
 // errWritersFull: metad refused the client (the volume's writer cap).
@@ -67,6 +68,10 @@ var errWritersFull = errors.New("writers full")
 // the open going for the next request, and holds up no other volume.
 func (a *API) acquire(vol string) (*client2.Client, func(), error) {
 	a.w.mu.Lock()
+	if a.w.draining[vol] {
+		a.w.mu.Unlock()
+		return nil, nil, errBusy
+	}
 	if a.w.vols == nil {
 		a.w.vols = map[string]*writer{}
 	}
@@ -263,6 +268,7 @@ func dirOf(c *client2.Client, parts []string, mkdirs bool) (uint64, error) {
 
 // putOpts: a write's conditions.
 type putOpts struct {
+	ModeSet bool
 	// If: "" = any, "absent" = only if nothing has the name, else the
 	// fingerprint (Entry.Fp) the file must still have.
 	If      string
@@ -349,6 +355,13 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
+	// Metad treats mode zero on create as the default. Correct it while
+	// the inode is still private, before the rename publishes the file.
+	if o.ModeSet && o.Mode == 0 {
+		if _, errno := c.LibSetattr(ino, wire2.SetMode, 0, 0); errno != 0 {
+			return Entry{}, errnoError(errno, path)
+		}
+	}
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
 	}
@@ -393,10 +406,11 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	return entryOf(path, in), nil
 }
 
-// dirAttrs: a folder's permission bits and modification time to set (zero =
-// leave it). A converter sets them after the folder's children are written,
+// dirAttrs: a folder's permission bits and modification time to set.
+// ModeSet distinguishes 000 from an omitted mode. A converter sets them after the folder's children are written,
 // since a child's create moves the folder's mtime.
 type dirAttrs struct {
+	ModeSet bool
 	Mode    uint32
 	MtimeMs int64
 }
@@ -429,16 +443,16 @@ func (a *API) mkdir(vol string, parts []string, o dirAttrs) (Entry, error) {
 	if in.Type != "d" {
 		return Entry{}, aerr(409, "path_exists", joinPath(parts)+" exists and is not a folder")
 	}
-	if in, err = setAttrs(c, in, o.Mode, o.MtimeMs, joinPath(parts)); err != nil {
+	if in, err = setAttrs(c, in, o.Mode, o.MtimeMs, joinPath(parts), o.ModeSet); err != nil {
 		return Entry{}, err
 	}
 	return entryOf(joinPath(parts), in), nil
 }
 
 // setAttrs applies a mode (permission bits) and an mtime (unix ms) when given.
-func setAttrs(c *client2.Client, in *wire2.Inode, mode uint32, mtimeMs int64, path string) (*wire2.Inode, error) {
+func setAttrs(c *client2.Client, in *wire2.Inode, mode uint32, mtimeMs int64, path string, modeSet bool) (*wire2.Inode, error) {
 	var set uint32
-	if mode != 0 {
+	if modeSet || mode != 0 {
 		set |= wire2.SetMode
 	}
 	if mtimeMs > 0 {
@@ -482,7 +496,7 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 			return Entry{}, aerr(409, "path_exists", path+" exists and is not a symbolic link")
 		}
 		if cur.Target == target {
-			if cur, err = setAttrs(c, cur, 0, mtimeMs, path); err != nil {
+			if cur, err = setAttrs(c, cur, 0, mtimeMs, path, false); err != nil {
 				return Entry{}, err
 			}
 			return entryOf(path, cur), nil
@@ -498,7 +512,7 @@ func (a *API) symlink(vol string, parts []string, target string, mtimeMs int64) 
 	if e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
-	if in, err = setAttrs(c, in, 0, mtimeMs, path); err != nil {
+	if in, err = setAttrs(c, in, 0, mtimeMs, path, false); err != nil {
 		return Entry{}, err
 	}
 	return entryOf(path, in), nil
@@ -542,7 +556,7 @@ func (a *API) setattr(vol string, parts []string, mode uint32, mtimeMs int64) (E
 	if in.Type == "l" && mode != 0 {
 		return Entry{}, aerr(400, "bad_request", path+" is a symbolic link; a link has no mode of its own")
 	}
-	out, err := setAttrs(c, in, mode, mtimeMs, path)
+	out, err := setAttrs(c, in, mode, mtimeMs, path, false)
 	if err != nil {
 		return Entry{}, err
 	}

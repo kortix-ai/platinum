@@ -1931,6 +1931,15 @@ export const volumeConvertRuns = pgTable('volume_convert_runs', {
   finishedAt: timestamp('finished_at', { withTimezone: true }),
 });
 
+// Written under the move lease before detaching any guest or freezing shared writes.
+// Independent of the API 'latest run' row so retries and admin moves cannot erase it.
+export const volumeMoveRecovery = pgTable('volume_move_recovery', {
+  volumeId: text('volume_id').primaryKey().references(() => volumes.id, { onDelete: 'cascade' }),
+  slots: jsonb('slots').notNull(),
+  frozen: boolean('frozen').notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const volumeCommits = pgTable('volume_commits', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),

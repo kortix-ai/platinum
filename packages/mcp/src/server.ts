@@ -2221,7 +2221,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
       + 'dry_run=true only checks. Refused with a code: not_drive_mode (switch sync_mode to drive first), '
       + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
-      + 'exclusive_mount, guest_cannot_share, host_cannot_share, born_shared, block_head_gone, convert_in_progress, '
+      + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
       + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
     inputSchema: {
       volume: volumeRef,

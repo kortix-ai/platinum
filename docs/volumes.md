@@ -259,7 +259,7 @@ When `state` is `done`, `result` says how it ended:
 
 `interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
 
-A shared volume that was converted from block converts back the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`). Changes made while it was shared are written back to its block history, and running sandboxes get the block mount back at the same path. Links changed while it was shared are not carried back; `detail` counts them. A volume created as a shared volume cannot convert to block yet (`born_shared`).
+A shared volume converts to block the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one converted from block goes back to its block history, with what changed while it was shared written onto it, and one created shared gets a new block history holding its files. Running sandboxes get a block mount back at the same path. A block volume keeps each file's bytes, permission bits and modification time. It does not keep links, extended attributes or owners, and hard-linked names become separate files. `detail` counts what was left out. A volume larger than the organization's largest block volume is refused (`too_large`).
 
 After a move to shared:
 
@@ -326,7 +326,7 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `exclusive_mount` | 409 | Move to shared: an exclusive mount holds the volume. Detach it first. |
 | `guest_cannot_share`, `host_cannot_share` | 409 | Move to shared: a sandbox mounting the volume runs a template or host that cannot mount a shared volume. `error` names it. |
 | `already_block` | 409 | Convert to block: the volume is already block. |
-| `born_shared` | 409 | Convert to block: the volume was created as a shared volume. Only a volume converted from block converts back for now. |
+| `too_large` | 409 | Convert to block: the shared volume holds more than the organization's largest block volume takes. |
 | `block_head_gone` | 409 | Convert to block: the block version the volume was converted from is gone. |
 | `convert_in_progress` | 409 | A conversion of this volume is running, either way. Read it with `GET …/convert`. |
 | `volume_not_ready` | 503 | Move to shared: the volume is still being created. Retry. |

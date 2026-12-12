@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drain-shared-uploads",
+  "pr": 4487,
+  "commit": "044590bf30b5c207e4534fbe2eed5eb300d6f4d8",
+  "claim": "Successful conversions under 64 concurrent writers changed from 0 to 16.",
+  "metrics": [
+    {
+      "name": "Successful conversions under 64 concurrent writers",
+      "unit": "moves",
+      "before": 0,
+      "after": 16,
+      "n_before": 16,
+      "n_after": 16,
+      "where": "local",
+      "source": "WRITERS=64 ROUNDS=32 MOVES=16 KEEP=1 k6 run verify/good-volumes/k6/convert.js with GV_API and GV_KEY_FILE on the isolated Linux conversion stack"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestConversionFence",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/fileapi -run TestConversionFence -count=3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The freeze returned HTTP 200 instead of 409 with an outstanding temporary name."
+    },
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.shared_to_block",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target bench --match volume.convert.shared_to_block on the combined rig, run 20261212T015633-37b5be",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "044590bf30b5c207e4534fbe2eed5eb300d6f4d8",
+      "result": "pass",
+      "detail": "On the combined stack k6 verified 2048 writes with 64 writers and 3072 with 96 writers. All 16 alternating moves passed in each run. Giga run 20261212T015633-37b5be passed 3 checks.",
+      "source": "WRITERS=64 ROUNDS=32 MOVES=16 KEEP=1 k6 run verify/good-volumes/k6/convert.js with GV_API and GV_KEY_FILE on the isolated Linux conversion stack on Jang using the combined local volume branches"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Preproduction gate and live Development behavior",
+      "why": "Validation used isolated local services. Managed sandbox reattachment remains unverified."
+    }
+  ],
+  "rollback": "Pause conversions and drain active writes before reverting the change. Keep existing volume fences in force."
+}

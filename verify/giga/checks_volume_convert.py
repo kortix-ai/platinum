@@ -2,8 +2,8 @@
 block and shared"). To shared: a written block volume in drive mode, a dry run, POST /convert {"to":
 "shared"}, GET /convert until it ends, then every file reads back byte for byte from the shared volume
 under the same name; a second move answers 409 already_shared, and a git-mode block volume is 409
-not_drive_mode. Back to block: the converted volume, changed on the shared side, converts back and reads
-the shared side's files, and a volume created shared is 409 born_shared."""
+not_drive_mode. To block: the converted volume, changed on the shared side, converts back and reads the
+shared side's files; a volume created shared converts to block with every file."""
 from __future__ import annotations
 
 import time
@@ -101,8 +101,7 @@ def convert_shared_to_block(ctx):
     """A block drive converted to shared, then changed on the shared side (a file rewritten, one added,
     one removed), converts back to block in place: the dry run is 200 eligible, GET /convert ends
     done/converted with type block under the same id, the files read back as the shared side left them
-    and the removed one is 404. Converting it again is 409 already_block; a volume created shared is 409
-    born_shared."""
+    and the removed one is 404. Converting it again is 409 already_block."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -153,7 +152,45 @@ def _back(ctx, vols):
     if code != 409 or (b or {}).get("code") != "already_block":
         raise Fail(f"second convert to block -> {code}: {str(b)[:200]}")
 
-    born, _ = vols.make("convborn", type="sharedfs")
-    code, b, _ = ctx.req("POST", f"/v1/volumes/{born}/convert", {"to": "block"}, retry_503=False)
-    if code != 409 or (b or {}).get("code") != "born_shared":
-        raise Fail(f"convert of a volume created shared -> {code}: {str(b)[:200]}")
+
+@check("volume.convert.born_shared_to_block", "volume", kind="correctness", cost="light", needs=("fleet",))
+def convert_born_shared_to_block(ctx):
+    """A volume created shared, with five files written to it, converts to block in place: the dry run is
+    200 eligible, GET /convert ends done/converted with type block under the same id, every file reads
+    back with the same bytes from the block side, and its history has a commit. Converting it again is
+    409 already_block."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            _born(ctx, vols)
+        finally:
+            vols.cleanup()
+
+
+def _born(ctx, vols):
+    v, made = vols.make("convborn", type="sharedfs")
+    if made.get("type") != "sharedfs":
+        raise Skip(f"shared volumes are not served on {ctx.t.name}")
+    for path, data in _FILES.items():
+        code, b, _ = put(ctx, v, path, data)
+        if code not in (200, 201):
+            raise Fail(f"PUT {path} on the shared volume -> {code}: {str(b)[:160]}")
+
+    ctx.metric("reached", "dry_run_block")
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/convert", {"to": "block", "dry_run": True}, retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "sharedfs_unavailable":
+        raise Skip(f"shared volumes are not served on {ctx.t.name}")
+    if code != 200 or not (b or {}).get("eligible"):
+        raise Fail(f"dry run to block -> {code}: {str(b)[:200]}")
+    ctx.metric("reached", "to_block")
+    _convert_to(ctx, v, made, "block", "block", "volume_convert_born_total")
+
+    ctx.metric("reached", "read_back_block")
+    _read_back(ctx, v, _FILES, "the block side")
+    code, h, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=5")
+    if code != 200 or not (h or {}).get("commits"):
+        raise Fail(f"history of the converted volume -> {code}: {str(h)[:200]}")
+
+    code, b, _ = ctx.req("POST", f"/v1/volumes/{v}/convert", {"to": "block"}, retry_503=False)
+    if code != 409 or (b or {}).get("code") != "already_block":
+        raise Fail(f"second convert to block -> {code}: {str(b)[:200]}")

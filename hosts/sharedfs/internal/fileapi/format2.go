@@ -19,9 +19,14 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
 func (a *API) format2Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /v1/volumes/{vol}/conversion-fence", a.auth(a.hConversionFence, false))
+	mux.HandleFunc("POST /v1/volumes/{vol}/conversion-fence", a.auth(a.hConversionFence, true))
 	mux.HandleFunc("GET /v1/volumes/{vol}/reach", a.auth(a.hReach, false))
 	mux.HandleFunc("POST /v1/volumes/{vol}/adopt", a.auth(a.hAdopt, true))
 }
@@ -83,7 +88,7 @@ func (a *API) hAdopt(w http.ResponseWriter, r *http.Request) {
 			fail(w, aerr(400, "bad_request", "mode must be octal permission bits"))
 			return
 		}
-		o.Mode = uint32(m)
+		o.Mode, o.ModeSet = uint32(m), true
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 256<<20))
 	if err != nil {
@@ -188,6 +193,11 @@ func (a *API) adopt(vol, org string, parts []string, body adoptBody, size int64,
 	if _, e := c.LibPublishList(ino, size, o.MtimeMs*1e6, chunks, nil); e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
+	if o.ModeSet && o.Mode == 0 {
+		if _, errno := c.LibSetattr(ino, wire2.SetMode, 0, 0); errno != 0 {
+			return Entry{}, errnoError(errno, path)
+		}
+	}
 	if e := c.LibRenameFlags(dir, tmp, dir, name, 0); e != 0 {
 		return Entry{}, errnoError(e, path)
 	}
@@ -197,4 +207,70 @@ func (a *API) adopt(vol, org string, parts []string, body adoptBody, size int64,
 		return Entry{}, errnoError(e, path)
 	}
 	return entryOf(path, in), nil
+}
+
+// The metadata endpoint is loopback only. Require the same per-volume CP
+// credentials as any other change before forwarding a fence transition.
+func (a *API) hConversionFence(w http.ResponseWriter, r *http.Request) {
+	// Let PUT finish its temporary create + rename before freezing. Stop
+	// admitting local writers first so a busy volume can actually drain.
+	// The transactional check in metad covers writers on other servers.
+	if r.Method == http.MethodPost && r.URL.Query().Get("state") == "frozen" {
+		vol := r.PathValue("vol")
+		a.w.mu.Lock()
+		if a.w.draining[vol] {
+			a.w.mu.Unlock()
+			fail(w, errBusy)
+			return
+		}
+		if a.w.draining == nil {
+			a.w.draining = make(map[string]bool)
+		}
+		a.w.draining[vol] = true
+		a.w.mu.Unlock()
+		defer func() { a.w.mu.Lock(); delete(a.w.draining, vol); a.w.mu.Unlock() }()
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for {
+			a.w.mu.Lock()
+			wr := a.w.vols[vol]
+			idle := wr == nil || wr.refs == 0
+			a.w.mu.Unlock()
+			if idle {
+				break
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-deadline.C:
+				fail(w, errBusy)
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	u := a.httpBase + "/vol/" + url.PathEscape(r.PathValue("vol")) + "/conversion-fence?" + r.URL.Query().Encode()
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, u, nil)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	resp, err := a.hc.Do(req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 409 {
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		fail(w, aerr(409, "conversion_busy", strings.TrimSpace(string(detail))))
+		return
+	}
+	if resp.StatusCode != 200 {
+		fail(w, aerr(503, "unavailable", "conversion fence unavailable"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	io.Copy(w, io.LimitReader(resp.Body, 1024))
 }

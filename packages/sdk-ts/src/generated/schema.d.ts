@@ -4229,7 +4229,7 @@ export interface components {
             result?: "converted" | "already" | "blocked" | "busy" | "failed" | "rolled_back" | null;
             /** @description Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block). */
             step?: string | null;
-            /** @description Why it stopped; for a finished run to block, what the block volume could not carry (links changed on the shared side). */
+            /** @description Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries). */
             detail?: string | null;
             /** @description Running sandboxes switched without a restart. */
             live_mounts?: number | null;
