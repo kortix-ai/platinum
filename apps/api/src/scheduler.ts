@@ -1723,37 +1723,63 @@ export type BurstSpread = { notes: SpawnNote[] };
 export const newBurstSpread = (): BurstSpread => ({ notes: [] });
 
 // WHICH CREATES ARE A BURST (flags.sched_burst_spread_adaptive). A create is in a
-// burst when this process saw another create of the same org arrive less than
-// BURST_ARRIVAL_WINDOW_MS before it. The first create of a burst, and every create
-// of an org that creates one at a time, is not: it keeps the one-statement pick and
-// the collapsed spawn transaction, so the adaptive setting costs it nothing. Per
+// burst when another create of the same org is IN FLIGHT in this process: it
+// arrived and its spawn transaction has not ended (the create's finally calls
+// end()). How fast creates arrive does not decide it: a loop that creates one
+// sandbox, waits for it, then creates the next is never a burst, however short
+// each create, because each one's placement is committed before the next
+// arrives and nothing piles up. The first create of a burst, and every create of
+// an org that creates one at a time, keeps the one-statement pick and the
+// collapsed spawn transaction, so the adaptive setting costs it nothing. Per
 // process, like the spread's notes: a burst split over several control-plane
-// processes is detected in each of them. One Map read and write per create.
+// processes is detected in each of them.
+//
+// A create that never calls end() (a throw between the decision and the try
+// whose finally ends it) stops counting after BURST_INFLIGHT_MAX_MS, on its own:
+// it can make later creates of its org spread for that long, never longer.
 //
 // Why: a burst of 100 creates in one spawn transaction's time places on the
 // lottery alone. Prod EU 2026-12-12 03:05Z, 93 creates from one org: 41 and 35 on
 // two hosts, 11 and 6 on two others. A reflink clone of a fragmented template
 // rootfs queues per host, so clone p50 was 1.8-2.5 s on the two loaded hosts and
 // 0.2-0.3 s on the light ones.
-export const BURST_ARRIVAL_WINDOW_MS = 1_000;
-const ARRIVAL_FORGET_MS = 60_000;
+export const BURST_INFLIGHT_MAX_MS = 30_000;
 const ARRIVAL_ORGS_MAX = 10_000;
-const lastCreateArrival = new Map<string, number>();
+/** org -> (arrival token -> when it arrived); an org with nothing in flight has no entry. */
+const createsInFlight = new Map<string, Map<number, number>>();
+let arrivalSeq = 0;
+const liveTokens = (m: Map<number, number>, now: number) => { for (const [t, at] of m) if (now - at >= BURST_INFLIGHT_MAX_MS) m.delete(t); return m.size; };
+export type CreateArrival = { inBurst: boolean; end: () => void };
+const NO_ARRIVAL: CreateArrival = { inBurst: false, end: () => {} };
 
-/** Notes a create of `orgId` arriving now; true when the same org's previous create arrived within the window. */
-export function noteCreateArrival(orgId: string | null | undefined, now = performance.now()): boolean {
-  if (!orgId) return false;
-  const last = lastCreateArrival.get(orgId);
-  if (lastCreateArrival.size >= ARRIVAL_ORGS_MAX) {
-    for (const [org, at] of lastCreateArrival) if (now - at >= ARRIVAL_FORGET_MS) lastCreateArrival.delete(org);
-    if (lastCreateArrival.size >= ARRIVAL_ORGS_MAX) lastCreateArrival.clear();
+/** Notes a create of `orgId` arriving now. inBurst: another create of the org is in flight in this process. Call end() once its spawn transaction is over (idempotent). */
+export function noteCreateArrival(orgId: string | null | undefined, now = performance.now()): CreateArrival {
+  if (!orgId) return NO_ARRIVAL;
+  let mine = createsInFlight.get(orgId);
+  if (!mine && createsInFlight.size >= ARRIVAL_ORGS_MAX) {
+    for (const [org, m] of createsInFlight) if (!liveTokens(m, now)) createsInFlight.delete(org);
+    if (createsInFlight.size >= ARRIVAL_ORGS_MAX) createsInFlight.clear();
   }
-  lastCreateArrival.set(orgId, now);
-  return last !== undefined && now - last < BURST_ARRIVAL_WINDOW_MS;
+  if (!mine) { mine = new Map(); createsInFlight.set(orgId, mine); }
+  const inBurst = liveTokens(mine, now) > 0;
+  const token = ++arrivalSeq;
+  mine.set(token, now);
+  let ended = false;
+  return {
+    inBurst,
+    end: () => {
+      if (ended) return;
+      ended = true;
+      const m = createsInFlight.get(orgId);
+      if (!m) return;
+      m.delete(token);
+      if (!m.size) createsInFlight.delete(orgId);
+    },
+  };
 }
 
-export function __resetCreateArrivalsForTest(): void { lastCreateArrival.clear(); }
-export function __createArrivalsSizeForTest(): number { return lastCreateArrival.size; }
+export function __resetCreateArrivalsForTest(): void { createsInFlight.clear(); }
+export function __createArrivalsSizeForTest(): number { return createsInFlight.size; }
 
 /** A note no create settled (a request that died) stops counting after this. */
 export const SPAWN_NOTE_MAX_MS = 30_000;

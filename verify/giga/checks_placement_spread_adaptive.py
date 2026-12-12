@@ -43,7 +43,8 @@ def _as(admin):
 
 
 def _is_prod(ctx):
-    return ctx.t.name == "prod" or str(ctx.t.api).split("://")[-1].split("/")[0] == "api.platinum.dev"
+    host = str(ctx.t.api).split("://")[-1].split("/")[0]
+    return ctx.t.name.startswith("prod") or host == "api.platinum.dev" or host.endswith(".api.platinum.dev")
 
 
 def _config(ctx, admin):
@@ -54,18 +55,10 @@ def _config(ctx, admin):
     return {r.get("key"): r for r in b.get("config") or [] if isinstance(r, dict) and r.get("key")}
 
 
-def _flag_on(ctx, admin, row):
-    """The global flag on; answers its undo (None when nothing was changed)."""
-    if row.get("value") is True:
-        ctx.metric("sched_burst_spread_adaptive", "on (already)")
-        return None
-    if _is_prod(ctx):
-        raise Skip(f"production with {FLAG} off: the check never changes a global flag there")
+def _flag_undo(ctx, admin, row):
+    """The undo of turning the global flag on, made BEFORE the PUT: a PUT that commits but whose answer is lost is
+    still put back."""
     stored = row.get("value") if row.get("source") == "db" else None
-    c, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": True}, timeout=30, retry_503=False, headers=_as(admin))
-    if c != 200:
-        raise Fail(f"PUT /internal/admin/config/{FLAG} true -> {c}: {str(b)[:160]}")
-    ctx.metric("sched_burst_spread_adaptive", "on")
 
     def undo():
         if stored is None:
@@ -76,6 +69,13 @@ def _flag_on(ctx, admin, row):
         if c2 != 200:
             raise Fail(f"restoring {FLAG} -> {c2}: {str(b2)[:160]}")
     return undo
+
+
+def _flag_on(ctx, admin):
+    c, b, _ = ctx.req("PUT", f"/internal/admin/config/{FLAG}", {"value": True}, timeout=30, retry_503=False, headers=_as(admin))
+    if c != 200:
+        raise Fail(f"PUT /internal/admin/config/{FLAG} true -> {c}: {str(b)[:160]}")
+    ctx.metric("sched_burst_spread_adaptive", "on")
 
 
 def _patch_org(ctx, admin, org, body):
@@ -166,10 +166,17 @@ def burst_spread_adaptive(ctx):
     ctx.metric("org_sched_burst_spread_old", org_old if isinstance(org_old, bool) else "unset")
     if isinstance(org_old, bool) and _is_prod(ctx):
         raise Skip(f"production: this org's own schedBurstSpread={org_old} decides, and the check never changes it there")
+    if row.get("value") is not True and _is_prod(ctx):
+        raise Skip(f"production with {FLAG} off: the check never changes a global flag there")
     ctx.reserve(n)
-    undo_flag = _flag_on(ctx, admin, row)
+    undo_flag = None
     undo_org = None
     try:
+        if row.get("value") is True:
+            ctx.metric("sched_burst_spread_adaptive", "on (already)")
+        else:
+            undo_flag = _flag_undo(ctx, admin, row)
+            _flag_on(ctx, admin)
         if isinstance(org_old, bool):
             # The undo exists before the PATCH: an unset that commits but whose answer is lost still gets put back.
             undo_org = lambda: _patch_org(ctx, admin, org, {"set": {"schedBurstSpread": org_old}})  # noqa: E731
