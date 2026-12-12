@@ -607,12 +607,14 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 	tx := newCacheTx(rtx)
 	now := time.Now().UnixNano()
 	results := map[*hotOp]*wire2.Resp{}
+	fence := tx.Get(v.k.conversion()) // prefetch alongside operation records
 	opF := make([]Future, len(ops))
 	for i, o := range ops {
 		if !excluded[o] {
 			opF[i] = tx.Get(o.opKey)
 		}
 	}
+	must(fence) // cache for roCheck
 	lead := &txc{v: v, k: v.k, tx: tx, now: now, batch: true, req: ops[0].req}
 	lead.deferUncollapse()
 	var live []*hotOp

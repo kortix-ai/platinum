@@ -43,7 +43,7 @@ const gateway = Bun.serve({
       for (const [f, b] of files) {
         const segs = f.split('/');
         for (let i = 1; i < segs.length; i++) dirs.add(segs.slice(0, i).join('/'));
-        out.push({ path: `/${f}`, type: 'file', size: b.length, mtime: MTIME, mode: 0o100644 });
+        out.push({ path: `/${f}`, type: 'file', size: b.length, mtime: MTIME, mode: 0o100644, nlink: 1 });
       }
       for (const d of dirs) out.push({ path: `/${d}`, type: 'dir', size: 0, mtime: MTIME, mode: 0o40755 });
       return Response.json({ entries: out.sort((a, b) => a.path.localeCompare(b.path)), nextCursor: null });
@@ -78,7 +78,7 @@ const fileApi = Bun.serve({
     const op = u.pathname.split('/').pop()!;
     const p = (u.searchParams.get('path') ?? '/').replace(/^\//, '');
     calls.push(`sfs ${req.method} ${op} ${p}`);
-    if (op === 'list') return Response.json({ stamp: null, entries: [], next_cursor: null });
+    if (op === 'list') return Response.json({ stamp: null, entries: [entry('/a.bin', 3000).entry], next_cursor: null });
     if (op === 'mkdir' || op === 'symlink') return Response.json(entry(p), { status: 201 });
     if (op === 'adopt') {
       if (adoptMode === 'old') return new Response('404 page not found', { status: 404 });

@@ -503,7 +503,7 @@ func (a *API) hList(w http.ResponseWriter, r *http.Request) {
 	if qBool(r, "recursive") {
 		// limit: one page of a resumable walk (walk.go); without it, the
 		// whole tree or 413 past max (the control plane's own walks).
-		wk := &walker{s: s}
+		wk := &walker{s: s, conversion: qBool(r, "conversion")}
 		var after []string
 		if r.URL.Query().Has("limit") {
 			wk.limit = int(qInt(r, "limit", 1000, 1, 10_000))
@@ -570,7 +570,21 @@ func (a *API) hStat(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"stamp": s.head, "entry": entryOf(joinPath(parts), in)})
+	out := map[string]any{"stamp": s.head, "entry": entryOf(joinPath(parts), in)}
+	// A conversion at a pinned stamp can plan a block upload by the
+	// existing raw SHA-256 names. Leave inline files, very large manifests
+	// and unpinned reads on the streaming path.
+	if r.URL.Query().Get("blocks") == "1" && r.URL.Query().Get("at") != "" &&
+		in.Type == "f" && in.NChunks > 0 && in.NChunks <= 128*1024 {
+		blocks, err := s.chunkList(in)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		out["blocks"] = blocks
+		out["block_size"] = wire2.ChunkSize
+	}
+	writeJSON(w, 200, out)
 }
 
 func (a *API) hRead(w http.ResponseWriter, r *http.Request) {
@@ -637,6 +651,7 @@ func (a *API) hPut(w http.ResponseWriter, r *http.Request) {
 		fail(w, aerr(400, "bad_request", `if must be "absent", "*" (exists) or a fingerprint`))
 		return
 	}
+	o.ModeSet = r.URL.Query().Get("mode") != ""
 	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
 		fail(w, err)
 		return
@@ -676,6 +691,7 @@ func (a *API) hMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var o dirAttrs
+	o.ModeSet = r.URL.Query().Get("mode") != ""
 	if o.MtimeMs, o.Mode, err = attrQuery(r); err != nil {
 		fail(w, err)
 		return

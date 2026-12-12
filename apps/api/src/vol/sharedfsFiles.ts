@@ -50,7 +50,7 @@ export type PutOpts = CallOpts & {
 /** The calls the control plane makes; a test swaps in its own. */
 export interface SfsFiles {
   head(vol: string): Promise<string | null>;
-  list(vol: string, q: { path: string; at?: string; recursive?: boolean; max?: number; limit?: number; cursor?: string }): Promise<SfsList>;
+  list(vol: string, q: { path: string; at?: string; recursive?: boolean; conversion?: boolean; max?: number; limit?: number; cursor?: string }): Promise<SfsList>;
   stat(vol: string, path: string, at?: string): Promise<{ stamp: string | null; entry: SfsEntry }>;
   read(vol: string, path: string, q?: { at?: string; off?: number; len?: number }): Promise<Response>;
   put(vol: string, path: string, body: ReadableStream<Uint8Array> | Uint8Array, o?: PutOpts): Promise<{ entry: SfsEntry; stamp: string | null }>;
@@ -214,7 +214,7 @@ export async function sharedfsFilesReachable(ms = 10_000): Promise<boolean> {
 const PASS = new Set([
   'path_not_found', 'not_a_directory', 'is_a_directory', 'is_a_symlink', 'path_exists', 'not_empty', 'precondition_failed',
   'bad_request', 'range_not_satisfiable', 'too_many_entries', 'read_point_gone', 'sharedfs_writers_full',
-  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed',
+  'snapshot_exists', 'snapshot_not_found', 'volume_exists', 'fork_refused', 'log_trimmed', 'conversion_busy', 'incomplete_listing',
 ]);
 
 type CallInit = {
@@ -325,10 +325,22 @@ export async function call(method: string, vol: string, op: string, q: Record<st
 
 const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as Promise<T>;
 
+// Read the current token BEFORE proving ownership. Even an open → open
+// transition advances the token, invalidating delayed calls from prior owners.
+export async function sfsConversionFence(vol: string, frozen: boolean, checkLease: () => Promise<boolean>): Promise<void> {
+  type Fence = { token: string; frozen: boolean };
+  const op = 'conversion-fence';
+  const prior = await json<Fence>(call('GET', vol, op, {}));
+  if (typeof prior?.token !== 'string' || typeof prior.frozen !== 'boolean') throw new Error('invalid shared volume fence');
+  if (!await checkLease()) throw new Error('the volume move lease was lost before fencing');
+  const next = await json<Fence>(call('POST', vol, op, { expected: prior.token, state: frozen ? 'frozen' : 'open' }));
+  if (!next?.token || next.token === prior.token || next.frozen !== frozen) throw new Error('shared volume fence change was not confirmed');
+}
+
 export const sfsFiles: SfsFiles = {
   async head(vol) { return (await json<{ stamp: string | null }>(call('GET', vol, 'head', {}))).stamp; },
   async list(vol, q) {
-    const r = await json<SfsList>(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
+    const r = await json<SfsList>(call('GET', vol, 'list', { path: q.path || '/', at: q.at, recursive: q.recursive, conversion: q.conversion, max: q.max, limit: q.limit, cursor: q.cursor }, { timeoutMs: 300_000 }));
     // An empty folder lists as "entries": null (metad's nil slice): no entries.
     return { ...r, entries: r.entries ?? [] };
   },
@@ -341,7 +353,7 @@ export const sfsFiles: SfsFiles = {
     }));
   },
   mkdir(vol, path, a = {}, o = {}) {
-    return json(call('POST', vol, 'mkdir', { path, mode: a.mode ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
+    return json(call('POST', vol, 'mkdir', { path, mode: a.mode !== undefined ? (a.mode & 0o7777).toString(8) : undefined, mtime_ms: a.mtimeMs && a.mtimeMs > 0 ? Math.floor(a.mtimeMs) : undefined }, { signal: o.signal }));
   },
   symlink(vol, path, target, mtimeMs, o = {}) {
     return json(call('POST', vol, 'symlink', { path, target, mtime_ms: mtimeMs && mtimeMs > 0 ? Math.floor(mtimeMs) : undefined }, { signal: o.signal }));

@@ -368,7 +368,10 @@ func TestResumeAfterGuestReconnect(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			r := newRig(t, 1, func(c *Config) {
 				if mode == "catchup" {
-					c.RingBytes = 2 << 10 // a few frames
+					// Keep the initial five writes even if the subscriber is
+					// descheduled. The 55 disconnected writes must still evict
+					// its cursor, as the metad catch-up assertion below checks.
+					c.RingBytes = 16 << 10
 				}
 			})
 			w := r.guest("w", false, nil)

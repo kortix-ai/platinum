@@ -315,7 +315,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		var res *DiffResult
-		if res, err = g.Diff(ctx, org, vol, from, to, p, limit, q.Get("cursor")); err == nil {
+		if res, err = g.Diff(ctx, org, vol, from, to, p, limit, q.Get("cursor"), q.Get("conversion") == "1"); err == nil {
 			writeJSON(w, 200, res)
 			return
 		}

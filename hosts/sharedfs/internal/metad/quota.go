@@ -759,6 +759,8 @@ func (s *Server) usageHTTP(mux *http.ServeMux) {
 	// per line: what the block sweep keeps of the volume's org store
 	// (apps/api/src/vol/sweep.ts). An error ends the body without the last
 	// line "end", so a reader never takes a cut reach for the whole.
+	mux.HandleFunc("POST /vol/{vol}/conversion-fence", loop(s.conversionHTTP))
+	mux.HandleFunc("GET /vol/{vol}/conversion-fence", loop(s.conversionHTTP))
 	mux.HandleFunc("POST /vol/{vol}/adopt", loop(s.adoptHTTP)) // adopt.go
 	mux.HandleFunc("GET /vol/{vol}/reach", loop(func(w http.ResponseWriter, r *http.Request) {
 		vol := r.PathValue("vol")

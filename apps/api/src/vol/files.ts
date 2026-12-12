@@ -126,7 +126,7 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
     // build carries the old image, and so would every retry of it; its
     // intent ends with it.
     if (onHead) await releaseUploadIntent(intent.intentId, null, isHeadMoved(e) ? 'head_moved' : undefined).catch(() => {});
-    else if (e instanceof VolConflict && e.code === 'base_changed') await finishIntent(intent.intentId, 'released').catch(() => {});
+    else if (e instanceof VolConflict && (e.code === 'base_changed' || e.code === 'volume_converting')) await finishIntent(intent.intentId, 'released').catch(() => {});
     throw e;
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
@@ -168,7 +168,7 @@ export async function listFiles(vol: VolumeRecord, at: CommitRecord, q: { path: 
 
 
 
-export type DiffSide = { type: string; size: number; mode: number; mtime: number };
+export type DiffSide = { nlink?: number; type: string; size: number; mode: number; mtime: number };
 export type DiffChangeApi = {
   status: 'added' | 'modified' | 'deleted' | 'renamed';
   path: string; old_path: string | null; type: string;
@@ -176,7 +176,7 @@ export type DiffChangeApi = {
 };
 
 const diffSide = (m: any): DiffSide | null => m
-  ? { type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
+  ? { ...(m.nlink !== undefined ? { nlink: Number(m.nlink) } : {}), type: String(m.type ?? 'other'), size: Number(m.size ?? 0), mode: Number(m.mode ?? 0), mtime: Number(m.mtime ?? 0) }
   : null;
 
 /** The gateway's change row, as the public snake_case shape. */
@@ -190,14 +190,15 @@ export const diffChangeOut = (c: any): DiffChangeApi => ({
  * gateway from the two commits' indexes (no file data is read). One page,
  * sorted by path; `cursor` is the last path of the previous page.
  */
-export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string }) {
+export async function diffCommits(vol: VolumeRecord, from: CommitRecord, to: CommitRecord, q: { path: string; limit: number; cursor?: string; conversion?: boolean }) {
   const r = await gatewayCall(vol, 'GET', 'diff', {
     query: {
-      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'),
+      ...refQuery(refOf(from), 'from'), ...refQuery(refOf(to), 'to'), conversion: q.conversion ? '1' : undefined,
       path: apiPath(q.path), limit: String(q.limit), cursor: q.cursor || undefined,
     },
   });
   return {
+    ...(q.conversion ? { conversion: r?.conversion === true } : {}),
     from_commit_id: from.id, to_commit_id: to.id,
     changes: ((r?.changes ?? []) as any[]).map(diffChangeOut),
     next_cursor: (r?.nextCursor ?? null) as string | null,
@@ -374,7 +375,9 @@ export type MutateOp =
   | { op: 'copy'; src: string; dst: string; into?: boolean; recursive: boolean; overwrite: boolean }
   | { op: 'move'; src: string; dst: string; into?: boolean; overwrite: boolean }
   | { op: 'remove'; path: string; recursive: boolean }
-  | { op: 'mkdirs'; path: string };
+  | { op: 'mkdirs'; path: string }
+  | { op: 'restore_attrs'; path: string; mode: number; mtime: number }
+  | { op: 'restore_symlink'; path: string; target: string; mtime: number };
 
 export async function removeIfVersion(vol: VolumeRecord, author: Author, path: string, version: string) {
   const head = await headOf(vol);
@@ -389,7 +392,7 @@ export async function removeIfVersion(vol: VolumeRecord, author: Author, path: s
 
 export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) {
   const wire = ops.map((o) => {
-    if (o.op === 'remove' || o.op === 'mkdirs') return { ...o, path: apiPath(o.path) };
+    if ('path' in o) return { ...o, path: apiPath(o.path) };
     return { ...o, src: apiPath(o.src), dst: apiPath(o.dst) };
   });
   return mutate(vol, author, (base, commitId) => gatewayCall(vol, 'POST', 'mutate', {
