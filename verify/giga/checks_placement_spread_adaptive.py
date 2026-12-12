@@ -14,7 +14,9 @@ config refresh and puts both back afterwards, pass or fail. It reads the ready g
 host at once (at most 15, under the per-IP spawn burst of 20) in the smallest shape and waits for each to run. It
 fails when a create fails or does not run, when a host is not named, when a burst over 2+ hosts used one host, or
 when a host took more than twice its even share. On production it never changes the flag: it runs as-is when the
-flag is on there and skips otherwise. Every sandbox is deleted.
+flag is on there and skips otherwise. Without the operator key, or on an API that has no such flag yet, it runs AS-IS:
+the same burst, which must run whole with every create naming its host; the spread itself is asserted only where the
+flag is on. Every sandbox is deleted.
 """
 from __future__ import annotations
 
@@ -83,13 +85,59 @@ def _patch_org(ctx, admin, org, body):
         raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {c}: {str(b)[:200]}")
 
 
+def _burst(ctx, n):
+    """n creates at once in the smallest shape, each waited to running; their host ids (each create must name one)."""
+    body = ctx.create_body(shape=(1, 512, ctx.t.shape[2]), wait=True)
+
+    def one(_):
+        c, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False)
+        if isinstance(b, dict) and b.get("id"):
+            ctx.adopt(b["id"])
+        return c, b if isinstance(b, dict) else {}
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        made = list(pool.map(one, range(n)))
+    bad = [(c, str(b)[:120]) for c, b in made if c not in (200, 201, 202) or not b.get("id")]
+    if bad:
+        raise Fail(f"{len(bad)} of {n} creates failed: {bad[:2]}")
+    hosts = []
+    for _, b in made:
+        if b.get("state") != "running":
+            ctx.wait_state(b["id"], {"running"}, timeout=180)
+        h = b.get("host_id")
+        if not h:
+            c, got, _ = ctx.req("GET", f"/v1/sandboxes/{b['id']}", timeout=20)
+            h = (got or {}).get("hostId") or (got or {}).get("host_id") if isinstance(got, dict) else None
+        if not h:
+            raise Fail(f"{b['id']}: neither the create's answer nor GET /v1/sandboxes/<id> names its host")
+        hosts.append(h)
+    return hosts
+
+
+def _as_is(ctx, why, n=6):
+    """The burst as this API places it, flags untouched: it must run whole and name every host. No spread claim."""
+    ctx.metric("mode", "as-is")
+    ctx.metric("as_is_reason", why)
+    ctx.reserve(n)
+    try:
+        split = Counter(_burst(ctx, n))
+        ctx.metric("burst_creates", n)
+        ctx.metric("burst_hosts_used", len(split))
+        ctx.metric("burst_max_on_one_host", max(split.values()))
+        return f"as-is ({why}): {n} creates at once all ran, on {len(split)} host(s): {dict(split)}"
+    finally:
+        with ctx.cleanup_phase():
+            for sid in list(ctx.sandboxes):
+                ctx.delete(sid)
+
+
 @check("placement.burst_spread_adaptive", "placement", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def burst_spread_adaptive(ctx):
     """With flags.sched_burst_spread_adaptive on (and no org setting), 3 creates per ready host sent at once all
     run, on 2+ hosts, and no host takes more than twice its even share."""
     admin = _admin(ctx)
     if not admin:
-        raise Skip("needs the operator key (meta.admin_key_file): the flag is global and off by default")
+        return _as_is(ctx, "no operator key (meta.admin_key_file): the flag cannot be read or turned on")
     code, rows, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, headers=_as(admin))
     rows = rows.get("hosts", rows.get("rows", rows)) if isinstance(rows, dict) else rows
     if code != 200 or not isinstance(rows, list):
@@ -106,7 +154,7 @@ def burst_spread_adaptive(ctx):
     cfg = _config(ctx, admin)
     row = cfg.get(FLAG)
     if row is None:
-        raise Skip(f"{FLAG} is not a config key on this API (a release before it)")
+        return _as_is(ctx, f"{FLAG} is not a config key on this API (a release before it)", n)
     if (cfg.get("flags.sched_burst_spread") or {}).get("value") is True:
         raise Skip("flags.sched_burst_spread is on: every create spreads, the adaptive flag decides nothing")
     code, me, _ = ctx.req("GET", "/v1/me")
@@ -127,31 +175,7 @@ def burst_spread_adaptive(ctx):
             undo_org = lambda: _patch_org(ctx, admin, org, {"set": {"schedBurstSpread": org_old}})  # noqa: E731
             _patch_org(ctx, admin, org, {"unset": ["schedBurstSpread"]})
         request_pause(ctx, SETTLE_S)
-        body = ctx.create_body(shape=(1, 512, ctx.t.shape[2]), wait=True)
-
-        def one(_):
-            c, b, _ = ctx.req("POST", "/v1/sandboxes", body, timeout=180, retry_503=False)
-            if isinstance(b, dict) and b.get("id"):
-                ctx.adopt(b["id"])
-            return c, b if isinstance(b, dict) else {}
-
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            made = list(pool.map(one, range(n)))
-        bad = [(c, str(b)[:120]) for c, b in made if c not in (200, 201, 202) or not b.get("id")]
-        if bad:
-            raise Fail(f"{len(bad)} of {n} creates failed: {bad[:2]}")
-        hosts = []
-        for _, b in made:
-            if b.get("state") != "running":
-                ctx.wait_state(b["id"], {"running"}, timeout=180)
-            h = b.get("host_id")
-            if not h:
-                c, got, _ = ctx.req("GET", f"/v1/sandboxes/{b['id']}", timeout=20)
-                h = (got or {}).get("hostId") or (got or {}).get("host_id") if isinstance(got, dict) else None
-            if not h:
-                raise Fail(f"{b['id']}: neither the create's answer nor GET /v1/sandboxes/<id> names its host")
-            hosts.append(h)
-        split = Counter(hosts)
+        split = Counter(_burst(ctx, n))
         share = -(-n // len(ready))
         ctx.metric("burst_creates", n)
         ctx.metric("burst_hosts_ready", len(ready))
