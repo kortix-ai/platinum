@@ -35,7 +35,8 @@ import (
 // and covers the whole 1 MiB; anything else is assembled as above.
 
 // AdoptSpan: bytes [Off, Off+Len) of the file are bytes [RefOff, RefOff+Len)
-// of piece Refs[Ref]. Bytes no span covers are zero.
+// of piece Refs[Ref]. Ref -1 is an aligned block in this org's blocks/
+// namespace, identified by Blocks[Off / ChunkSize]. Uncovered bytes are zero.
 type AdoptSpan struct {
 	Off    uint64 `json:"off"`
 	Len    uint32 `json:"len"`
@@ -111,6 +112,16 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 	var prev uint64
 	for i, sp := range req.Spans {
 		end := sp.Off + uint64(sp.Len)
+		if sp.Ref == -1 {
+			k := sp.Off / uint64(cs)
+			if s.org == "" || sp.Off%uint64(cs) != 0 || sp.RefOff != 0 || sp.Len == 0 || sp.Len > uint32(cs) || (sp.Len < uint32(cs) && end != uint64(req.Size)) ||
+				sp.Off < prev || k >= uint64(n) || end > uint64(req.Size) || names[k] == "" {
+				return nil, fmt.Errorf("invalid whole block span %d", i)
+			}
+			prev = end
+			per[k] = append(per[k], sp)
+			continue
+		}
 		if sp.Len == 0 || sp.Ref < 0 || sp.Ref >= len(refs) || end > uint64(req.Size) || sp.Off < prev ||
 			uint64(sp.RefOff)+uint64(sp.Len) > uint64(refs[sp.Ref].Raw) {
 			return nil, fmt.Errorf("span %d out of range or out of order", i)
@@ -167,6 +178,29 @@ func (s *ChunkStore) Adopt(req AdoptReq) ([]string, error) {
 // its bytes) and returns its name. block: the name of the image block the
 // chunk is, or "" (Adopt).
 func (s *ChunkStore) adoptChunk(refs []volfmt.ChunkRef, spans []AdoptSpan, ln int, block string) (string, error) {
+	if len(spans) == 1 && spans[0].Ref == -1 {
+		// The sweep marks shared chunk names in the same namespace as
+		// Drive blocks. Refresh the claim before publishing the name.
+		ok, err := s.claimObject(kBlocks, mustSHA(block))
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", ErrNotFound
+		}
+		if ln < volfmt.BlockSize {
+			// The last image block can include padding outside the file.
+			raw, err := s.driveBlock(block)
+			if err != nil {
+				return "", err
+			}
+			tail := raw[:ln]
+			sha := shaHex(tail)
+			return sha, s.putRaw(sha, tail)
+		}
+		s.adoptedByName.Add(1)
+		return block, nil
+	}
 	rec := &volfmt.Recipe{}
 	idx := map[int]uint32{}
 	for _, sp := range spans {

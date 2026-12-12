@@ -16,7 +16,7 @@ import (
 // already in the org store and no file byte is written again. Reads only
 // the commit's index, image map and the recipes of the file's blocks.
 //
-// 409 not_pieces: a block of the file is stored whole (format 1), so the
+// 409 not_pieces: a whole block is misaligned with the file, so the
 // file has no pieces to name; the caller copies its bytes instead. 413
 // too_many_pieces: past maxPieceRefs or maxPieceSpans (a body the adopt
 // would refuse or a control plane should not hold); the bytes again.
@@ -33,7 +33,7 @@ type PieceRef struct {
 }
 
 // PieceSpan: file bytes [Off, Off+Len) are bytes [RefOff, RefOff+Len) of
-// Refs[Ref]: metad AdoptSpan.
+// Refs[Ref]. Ref -1 names an aligned source in Blocks (metad AdoptSpan).
 type PieceSpan struct {
 	Off    uint64 `json:"off"`
 	Len    uint32 `json:"len"`
@@ -84,7 +84,7 @@ func (g *Gateway) Pieces(ctx context.Context, org, vol string, ref volimg.Commit
 			return nil, ext4Refused(err, map[string]any{"path": "/" + p})
 		}
 		if errors.Is(err, volimg.ErrWholeBlock) {
-			return nil, apiErr(409, "not_pieces", "a block of the file is stored whole, not as format 2 pieces", map[string]any{"path": "/" + p})
+			return nil, apiErr(409, "not_pieces", "a whole block is not aligned with a file chunk", map[string]any{"path": "/" + p})
 		}
 		return nil, err
 	}

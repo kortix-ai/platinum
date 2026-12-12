@@ -88,7 +88,7 @@ func TestLoadFilePieces(t *testing.T) {
 
 // A chunk that one extent maps onto one whole image block is named by that
 // block's sha; a partial or shifted one, and the file's short tail, are not.
-// A block stored whole (no recipe) refuses the file.
+// A whole block can be reused only if it covers exactly one chunk.
 func TestLoadFilePiecesNamesWholeBlocks(t *testing.T) {
 	ctx := context.Background()
 	st := NewMemStore()
@@ -142,8 +142,14 @@ func TestLoadFilePiecesNamesWholeBlocks(t *testing.T) {
 	if got := assemblePieces(t, st, fg); !bytes.Equal(got, img[4096:4096+BlockSize]) {
 		t.Fatal("the pieces do not make the shifted file")
 	}
-	if _, err := LoadFilePieces(ctx, st, "o", m, x, nil, "h"); !errors.Is(err, ErrWholeBlock) {
-		t.Fatalf("a file on a whole block: %v, want ErrWholeBlock", err)
+	fh, err := LoadFilePieces(ctx, st, "o", m, x, nil, "h")
+	if err != nil || len(fh.Spans) != 1 || fh.Spans[0].Ref != -1 || fh.Blocks[0].String() != whole {
+		t.Fatalf("whole block mapping: %+v, %v", fh, err)
+	}
+	dirty[0] = whole
+	m, _ = m.With(dirty)
+	if _, err := LoadFilePieces(ctx, st, "o", m, x, nil, "g"); !errors.Is(err, ErrWholeBlock) {
+		t.Fatalf("unaligned whole block: %v, want ErrWholeBlock", err)
 	}
 }
 

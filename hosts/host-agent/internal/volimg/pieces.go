@@ -12,12 +12,15 @@ import (
 // its bytes, for moving the file to a shared volume without storing it
 // again (the shared volumes' adopt: hosts/sharedfs/internal/metad/adopt.go).
 // Bytes [Off, Off+Len) of the file are bytes [RefOff, RefOff+Len) of piece
-// Refs[Ref]; bytes no span covers are zero. Spans are in file order.
+// Refs[Ref]. Ref -1 denotes an aligned whole block named by Blocks.
+// Older readers reject the negative index instead of treating it as a hole.
+// Bytes no span covers are zero. Spans are in file order.
 type FilePieces struct {
 	Size  int64
 	Refs  []ChunkRef
 	Spans []PieceSpan
-	// Blocks has one entry per 1 MiB chunk of the file (chunk k is file
+	// For Ref -1, Blocks names the source, including a short tail.
+	// Otherwise Blocks has one entry per 1 MiB chunk of the file (chunk k is file
 	// bytes [k MiB, (k+1) MiB)): the sha of the image block whose bytes the
 	// chunk is, when one extent maps the whole chunk onto one whole image
 	// block, else the zero sha. A shared volume names a full chunk by the
@@ -33,8 +36,7 @@ type PieceSpan struct {
 	RefOff uint32
 }
 
-// ErrWholeBlock: a block of the file is stored whole (format 1), not as
-// pieces: the file cannot be named by pieces alone.
+// ErrWholeBlock: bytes from a whole block do not cover an aligned file chunk.
 var ErrWholeBlock = errors.New("volimg: a block of the file is stored whole, not as format 2 pieces")
 
 // LoadFilePieces maps file path of the commit (image map m, index x) to its
@@ -78,6 +80,18 @@ func LoadFilePieces(ctx context.Context, st ChunkStore, org string, m *ImageMap,
 			if lo == 0 && n == BlockSize && fileAt%BlockSize == 0 && fileAt+BlockSize <= e.Size {
 				out.Blocks[fileAt/BlockSize] = bsha
 			}
+			if rec == nil {
+				// API uploads can store whole blocks even on format 2. Never
+				// expose padding or a neighbouring file through a partial extent.
+				if lo != 0 || fileAt%BlockSize != 0 || fileAt >= e.Size || n < min(uint64(BlockSize), e.Size-fileAt) {
+					return nil, fmt.Errorf("%s: %w", path, ErrWholeBlock)
+				}
+				// A partial last chunk names its source block only. The
+				// receiver must cut and hash that prefix before publication.
+				out.Blocks[fileAt/BlockSize] = bsha
+				out.Spans = append(out.Spans, PieceSpan{Off: fileAt, Len: uint32(min(n, e.Size-fileAt)), Ref: -1})
+				continue
+			}
 			for _, sp := range rec.Spans {
 				a, b := max(sp.Off, lo), min(sp.Off+sp.Len, hi)
 				if a >= b {
@@ -108,7 +122,7 @@ func LoadFilePieces(ctx context.Context, st ChunkStore, org string, m *ImageMap,
 const recipesWidth = 32
 
 // fileRecipes reads the recipe of every stored image block e's extents name,
-// recipesWidth at a time. ErrWholeBlock when one has none (stored whole).
+// recipesWidth at a time. A nil recipe denotes a whole block.
 func fileRecipes(ctx context.Context, st ChunkStore, org string, m *ImageMap, e *Entry) (map[SHA]*Recipe, error) {
 	var want []SHA
 	seen := map[SHA]bool{}
@@ -141,7 +155,7 @@ func fileRecipes(ctx context.Context, st ChunkStore, org string, m *ImageMap, e 
 			defer func() { <-sem; wg.Done() }()
 			r, err := st.GetRecipe(ctx, org, b.String())
 			if errors.Is(err, ErrNotFound) {
-				err = fmt.Errorf("block %s: %w", b, ErrWholeBlock)
+				r, err = nil, nil
 			}
 			mu.Lock()
 			defer mu.Unlock()

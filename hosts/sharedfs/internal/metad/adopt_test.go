@@ -306,3 +306,39 @@ func orgStoreOf(t *testing.T, e *tenv, org string) *ChunkStore {
 	}
 	return s
 }
+
+func TestAdoptAlignedDriveBlock(t *testing.T) {
+	e, f := s3Env(t, testVolRoot)
+	if err := e.s.SetVolOrg("v", "org_a"); err != nil {
+		t.Fatal(err)
+	}
+	e.dial("v", "A", false, "")
+	s := orgStoreOf(t, e, "org_a")
+	raw := bytes.Repeat([]byte("abcd"), volfmt.BlockSize/4)
+	sha := shaHex(raw)
+	req := AdoptReq{Size: volfmt.BlockSize, Blocks: []string{sha}, Spans: []AdoptSpan{{Len: volfmt.BlockSize, Ref: -1}}}
+	if _, err := s.Adopt(req); err == nil {
+		t.Fatal("adopted a missing block")
+	}
+	encoded := volfmt.Encode(raw)
+	if _, err := s.s3.putObject(s.s3.objKey(kBlocks, sha), encoded, shaHex(encoded), false); err != nil {
+		t.Fatal(err)
+	}
+	names := postAdopt(t, e, "v", req)
+	if len(names) != 1 || names[0] != sha || f.countUnder(testVolRoot+"/org_a/packs/") != 0 {
+		t.Fatal("did not reuse the original block")
+	}
+	got, err := s.fetchS3(sha)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("cold block read failed: %v", err)
+	}
+	req.Spans[0].Len--
+	if _, err := s.Adopt(req); err == nil {
+		t.Fatal("accepted partial block as a full chunk")
+	}
+	req.Size = int64(req.Spans[0].Len)
+	tail, err := s.Adopt(req)
+	if err != nil || len(tail) != 1 || tail[0] != shaHex(raw[:req.Size]) {
+		t.Fatalf("bad cropped tail: %v %v", tail, err)
+	}
+}

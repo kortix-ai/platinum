@@ -16,11 +16,13 @@ import (
 // A file of a converted (format 2) commit maps to the pieces that make it,
 // every full chunk of a file the gateway wrote (1 MiB aligned) names its
 // image block, and the route answers the adopt body. Before the conversion
-// the blocks are whole: 409 not_pieces.
+// aligned whole blocks are named directly, including the source of the tail.
 func TestPiecesOfAConvertedFile(t *testing.T) {
 	r := newConvRig(t)
-	if _, err := r.g.Pieces(r.ctx, r.org, r.vol, r.head, "d/big1"); !isCode(err, "not_pieces") {
-		t.Fatalf("pieces of a format 1 file: %v, want not_pieces", err)
+	whole, err := r.g.Pieces(r.ctx, r.org, r.vol, r.head, "d/big1")
+	r.must(err)
+	if len(whole.Spans) != 6 || whole.Spans[0].Ref != -1 || whole.Spans[5].Len != 4321 {
+		t.Fatalf("unexpected whole-block spans: %+v", whole.Spans)
 	}
 	res, err := r.g.Convert(r.ctx, r.req())
 	r.must(err)
