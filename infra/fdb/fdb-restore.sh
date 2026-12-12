@@ -121,6 +121,10 @@ V=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9]
 [ -n "$V" ] || fdb_die "the dry run did not name a version: $out"
 fdb_log "restoring to version $V"
 
+# The latest restore point is fixed now. Time spent replaying the backup
+# must not count as lag or hide a canary that was in the future.
+target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
+
 # 3. the destination is behind it
 D=$(read_version); [ -n "$D" ] || fdb_die "could not read the destination's version"
 [ "$D" -lt "$V" ] || fdb_die "the destination reads at $D, not below $V: it is not fresh. Wipe and configure it again (fdb-reset.sh), then restore"
@@ -151,7 +155,6 @@ elif [ -n "$VER" ] && [ -z "$TARGET_UNIX" ]; then
 elif [ -z "$canary" ]; then
   fdb_log "FAIL no backup canary in the restored database (fdb-watch.sh writes it every minute)"; fail=1
 else
-  target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
   age=$((target - canary))
   if [ "$age" -lt 0 ]; then fdb_log "FAIL the canary is $((-age)) s newer than the restore point"; fail=1
   elif [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
