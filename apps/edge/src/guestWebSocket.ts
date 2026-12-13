@@ -515,6 +515,7 @@ export function prepareGuestWebSocket(
     let accepted = false;
     let sentClose = false;
     let finished = false;
+    let eof = false;
     let guestPaused = false;
     let clientQueued = 0;          // charge for messages Bun.serve is still holding for the client
     let linger: ReturnType<typeof setTimeout> | undefined;
@@ -542,6 +543,7 @@ export function prepareGuestWebSocket(
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
     // Half-close once what is queued for the guest is written.
     const endGuest = () => {
+      if (eof) return;
       const g = guest;
       if (!g) return;
       if (g.data.queue.length === 0) { try { g.end(); } catch {} }
@@ -557,11 +559,15 @@ export function prepareGuestWebSocket(
       if (guest) { guest.data.queue = []; guest.data.queued = 0; }
       releaseAll();
     };
+    const completeEof = () => {
+      if (!finished && !clientEnded) relayToClient(1006, '');
+      finish();
+    };
     // `bytes` is always a frame this leg just built, never a buffer someone
     // reuses, so what is left of it is queued as is.
     const writeRaw = (bytes: Uint8Array): boolean => {
       const g = guest;
-      if (!g) return false;
+      if (!g || eof) return false;
       const st = g.data;
       if (st.queue.length === 0) {
         const n = g.write(bytes);
@@ -574,7 +580,7 @@ export function prepareGuestWebSocket(
       return true;
     };
     const sendClose = (code: number | undefined, reason: string) => {
-      if (sentClose || !guest) return;
+      if (sentClose || !guest || eof) return;
       sentClose = true;
       const c = code !== undefined && sendableCode(code) ? code : code === undefined ? undefined : 1000;
       writeRaw(encodeClientFrame(8, closePayload(c, reason)));
@@ -695,10 +701,10 @@ export function prepareGuestWebSocket(
                 client = ws as typeof client;
                 // wsProxy's message handler writes to `data.upstream`; give it this leg.
                 ws.data.upstream = {
-                  get readyState() { return finished ? WebSocket.CLOSED : WebSocket.OPEN; },
+                  get readyState() { return eof || finished ? WebSocket.CLOSED : WebSocket.OPEN; },
                   get bufferedAmount() { return g.data.queued; },
                   send: (m: string | Uint8Array | ArrayBuffer | Buffer) => {
-                    if (sentClose || finished) return;
+                    if (eof || sentClose || finished) return;
                     const text = typeof m === 'string';
                     const bytes = text ? enc.encode(m as string) : m instanceof ArrayBuffer ? new Uint8Array(m) : new Uint8Array((m as Uint8Array).buffer, (m as Uint8Array).byteOffset, (m as Uint8Array).byteLength);
                     if (!writeRaw(encodeClientFrame(text ? 1 : 2, bytes))) {
@@ -708,10 +714,11 @@ export function prepareGuestWebSocket(
                     }
                   },
                   close: (code?: number, reason?: string) => {
+                    if (eof) return finish();
                     // 1005/1006 (and none) are report-only: close without a code.
                     sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
                   },
-                  terminate: () => { try { g.terminate(); } catch {} },
+                  terminate: () => { if (eof) return finish(); try { g.terminate(); } catch {} },
                 } as unknown as WebSocket;
                 // Early messages go out in order, ahead of a close decided before
                 // the attach; if the client backs up on one, the rest stay queued
@@ -726,10 +733,12 @@ export function prepareGuestWebSocket(
                 if (terminal) try { ws.close(terminal.code, terminal.reason); } catch {}
               },
               close(code, reason) {
+                if (eof) return finish();
                 sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
                 endGuest();
               },
               drain() {
+                if (finished) return;
                 // Bun fires drain on every flush. Until the client's buffer is
                 // below the limit a send() is dropped, so wait for a later drain.
                 if ((client?.getBufferedAmount?.() ?? 0) >= PREVIEW_WS_BACKPRESSURE_BYTES) return;
@@ -742,6 +751,7 @@ export function prepareGuestWebSocket(
                 }
                 reader.resume();
                 if (reader.isPaused) return;
+                if (eof) return completeEof();
                 if (guestPaused) { guestPaused = false; try { g.resume(); } catch {} }
               },
             });
@@ -767,9 +777,12 @@ export function prepareGuestWebSocket(
         close() {
           clearTimeout(tlsTimer);
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
-          // A guest gone without a close frame: 1006, which relayedClose makes explicit.
-          else if (!finished) relayToClient(1006, '');
-          finish();
+          eof = true;
+          // Bun can deliver EOF while a slow client has paused parsing. The
+          // unread backlog can contain both final messages and the close frame.
+          // Let drain process them before reporting an abnormal closure.
+          if (reader?.isPaused && !sentClose && !clientEnded) return;
+          completeEof();
         },
         error(_g, e) {
           if (!settled) fail(new Error(`guest WebSocket error: ${e?.message ?? e}`));
