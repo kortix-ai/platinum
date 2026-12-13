@@ -23,6 +23,13 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "With the main package.json and the same staged ptfs-bin directory, npm pack included 0 binaries and the assertion exited 1."
+    },
+    {
+      "kind": "giga",
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -36,7 +43,7 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic test of the npm release on the lane",
+      "what": "Public registry install before release",
       "why": "The lane runs source and has no public npm tarball for this version before publication. The release workflow verifies the staged assets and npm pack contents."
     }
   ],
