@@ -4637,7 +4637,7 @@ func (m *Mount) stopLoop() {
 //   - flush: at max(now+flushDebounce, lastStart+minInterval), which makes
 //     `sync` commit within about 25 ms when idle (a burst of flushes still
 //     lands in one commit). A guest FLUSH (not a probe or a merge landing),
-//     on a mount that is not a drive-log one and not under backpressure, also
+//     on a mount with flush pacing enabled and no backpressure, also
 //     waits until the guest has run unfrozen for as long as the last freeze
 //     held it (flushPaceUntil, at most the background interval); waiters and
 //     the background cadence ignore that;
@@ -4661,6 +4661,7 @@ func (m *Mount) loop() {
 		m.viewLoop()
 		return
 	}
+	paceFlush := !m.st.Policy.DriveLog || os.Getenv("PT_VOL_DRIVE_FLUSH_PACING") == "1"
 	stop := m.stopCh // startLoop sets it before this loop starts, and again only after it ends
 	var (
 		lastStart  time.Time
@@ -4744,7 +4745,10 @@ func (m *Mount) loop() {
 			// flag of this one's FLUSH, and unpaced it would pull that commit
 			// in to the debounce, freezing the guest again right after a thaw.
 			guest := m.guestFlush.Swap(false)
-			if (guest || flushPaced) && !m.st.Policy.DriveLog && !m.bp.Load() {
+			// The Drive log gap below starts before the freeze. A slow
+			// freeze can use up the entire gap while writers are blocked.
+			// Give them the same recovery time after thaw on Drive.
+			if (guest || flushPaced) && paceFlush && !m.bp.Load() {
 				if p := m.flushPaceUntil(bgEvery()); p.After(at) {
 					at = p
 				}
