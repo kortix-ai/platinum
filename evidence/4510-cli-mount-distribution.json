@@ -1,0 +1,44 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-mount-distribution",
+  "pr": 4510,
+  "commit": "2c6597ac31049348371b5d412435c3990f0aa72d",
+  "claim": "Public CLI installs include 4 verified ptfs binaries for macOS and Linux on arm64 and amd64.",
+  "metrics": [
+    {
+      "name": "ptfs binaries in npm tarball",
+      "unit": "files",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "cd packages/cli && npm pack --dry-run --json | node -e 'const f=JSON.parse(require(\"fs\").readFileSync(0))[0].files.filter(x=>x.path.startsWith(\"ptfs-bin/ptfs-\")); console.log(f.length);process.exitCode=Number(f.length!==4)'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "pack-ptfs",
+      "kind": "shell",
+      "command": "cd packages/cli && npm pack --dry-run --json | node -e 'const f=JSON.parse(require(\"fs\").readFileSync(0))[0].files.filter(x=>x.path.startsWith(\"ptfs-bin/ptfs-\")); console.log(f.length);process.exitCode=Number(f.length!==4)'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the main package.json and the same staged ptfs-bin directory, npm pack included 0 binaries and the assertion exited 1."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "2c6597ac31049348371b5d412435c3990f0aa72d",
+      "detail": "Installed the packed CLI in an isolated directory with scripts disabled. Two macOS NFS mounts passed all 25 checks using the local API and metad on a sparse disk image.",
+      "source": "bash clients/ptfs/e2e/posix.sh $A $B",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the npm release on the lane",
+      "why": "The lane runs source and has no public npm tarball for this version before publication. The release workflow verifies the staged assets and npm pack contents."
+    }
+  ],
+  "rollback": "Restore the npm latest tag to 0.10.0 and revert the CLI packaging change through a PR."
+}
