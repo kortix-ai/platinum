@@ -166,7 +166,25 @@ describe('Platinum Agents, end to end', () => {
     const sent = await say(sessionId, '/bash echo hello-from-the-computer > out.txt && cat out.txt');
     expect(sent.status).toBe(200);
     expect(sent.body.data[0]).toMatchObject({ seq: 1, type: 'user.message' });
-    const events = await streamUntil(sessionId, 0, idleWith('end_turn'));
+    // The preview proxy may buffer an encoded stream until the session goes idle.
+    // Accept only an uncompressed request here, then relay the real worker's events.
+    const [worker] = await pg`SELECT worker_url FROM agent_sessions WHERE id = ${sessionId}`;
+    const edge = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      fetch(req) {
+        if (req.headers.get('accept-encoding') !== 'identity') return new Response('buffered stream', { status: 406 });
+        const url = new URL(req.url);
+        return fetch(worker!.worker_url + url.pathname + url.search, { headers: req.headers, signal: req.signal });
+      },
+    });
+    let events;
+    try {
+      await pg`UPDATE agent_sessions SET worker_url = ${edge.url.origin} WHERE id = ${sessionId}`;
+      events = await streamUntil(sessionId, 0, idleWith('end_turn'));
+    } finally {
+      await pg`UPDATE agent_sessions SET worker_url = ${worker!.worker_url} WHERE id = ${sessionId}`;
+      edge.stop(true);
+    }
     const types = events.map((e) => e.type);
     expect(types).toContain('agent.tool_use');
     const result = events.find((e) => e.type === 'agent.tool_result');

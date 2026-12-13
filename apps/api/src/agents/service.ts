@@ -431,6 +431,8 @@ export async function workerFetch(auth: AuthCtx, id: string, path: string, init:
     signal: init.stream ? init.signal : AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(60_000)]),
     headers: {
       ...(init.headers as Record<string, string> ?? {}),
+      // Preview proxies can buffer compressed SSE frames past the idle timeout.
+      ...(init.stream ? { 'accept-encoding': 'identity' } : {}),
       authorization: `Bearer ${tokenOf(s)}`,
       ...(e.previewToken ? { 'x-pt-token': e.previewToken } : {}),
       ...(key ? { 'idempotency-key': key } : {}),
