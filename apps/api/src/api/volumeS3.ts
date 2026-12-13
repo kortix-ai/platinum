@@ -56,7 +56,7 @@ import {
   MetadataTooLarge, forgetDeleted, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
   type S3Checksum, type S3ObjectMeta,
 } from '../vol/s3Objects';
-import { grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
+import { grantAllowsMutation, grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
 import type { VolumeRecord } from '../vol/commits';
 import { LAT_MAX_BYTES, recordS3Answer } from '../vol/volApiStats';
 
@@ -736,7 +736,10 @@ async function withinGrant(ctx: Ctx, g: VolumeS3Grant): Promise<void> {
     }
     return;
   }
-  if (!grantReaches(g, key)) throw denied(`the credential reaches only keys under ${JSON.stringify(g.prefix)}`);
+  if (read) {
+    if (grantReaches(g, key) || (g.readOnlyKeys?.includes(key) && !q.has('uploadId'))) return;
+  } else if (grantAllowsMutation(g, key)) return;
+  throw denied('the credential does not allow this object operation');
 }
 
 /**
@@ -1448,7 +1451,7 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
       for (let i = next++; i < results.length; i = next++) {
         try {
           await storagePath(ctx, results[i]!.key);
-          if (ctx.grant && !grantReaches(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
+          if (ctx.grant && !grantAllowsMutation(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
           await deleteOne(ctx, results[i]!.key, forgetting.add, true);
         } catch (e) {

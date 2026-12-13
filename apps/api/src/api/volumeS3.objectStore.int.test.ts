@@ -470,6 +470,26 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
     const j: any = await r.json();
     return { j, s3: client(j.access_key_id, j.secret_access_key) };
   };
+  // A device reads the shared policy without seeing a sibling and cannot shadow it.
+  const shared = 'users/policy.json', local = 'users/1/policy.json';
+  expect((await call(o.s3, 'PUT', `/${b}/${shared}`, { body: 'account' })).status).toBe(200);
+  const { s3: device, j } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', read_only_keys: [shared, local] });
+  expect(j.access_key_id.startsWith('PTV2')).toBe(true);
+  expect(j.read_only_keys).toEqual([shared, local]);
+  expect(await (await call(device, 'GET', `/${b}/${shared}`)).text()).toBe('account');
+  expect((await call(device, 'GET', `/${b}/users/2/b`)).status).toBe(403);
+  expect((await call(device, 'GET', `/${b}?list-type=2&prefix=users/`)).status).toBe(403);
+  for (const key of [shared, local, local + '/', local + '/nested']) {
+    expect((await call(device, 'PUT', `/${b}/${key}`, { body: 'blocked' })).status).toBe(403);
+    expect((await call(device, 'DELETE', `/${b}/${key}`)).status).toBe(403);
+    expect((await call(device, 'POST', `/${b}/${key}?uploads`)).status).toBe(403);
+  }
+  expect((await call(device, 'PUT', `/${b}/users/1/tmp`, { body: 'probe' })).status).toBe(200);
+  const bulk = await call(device, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>${local}</Key></Object><Object><Key>users/1/tmp</Key></Object></Delete>` });
+  const xml = await bulk.text();
+  expect(xml).toContain(`<Error><Key>${local}</Key><Code>AccessDenied</Code>`);
+  expect(xml).toContain('<Deleted><Key>users/1/tmp</Key></Deleted>');
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, read_only_keys: ['x/../y'] })).status).toBe(400);
   const { j: rwInfo, s3: rw } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', ttl_seconds: 600, max_object_bytes: 100, content_types: ['text/plain'] });
   expect([rwInfo.access_key_id.slice(0, 4), rwInfo.bucket, rwInfo.prefix, rwInfo.access]).toEqual(['PTV1', b, 'users/1/', 'read-write']);
   expect((await call(rw, 'GET', `/${b}/users/1/a`)).status).toBe(200);
