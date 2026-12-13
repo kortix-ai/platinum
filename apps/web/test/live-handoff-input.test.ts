@@ -27,6 +27,20 @@ test('drive and control links both take the person\'s input; a view link takes n
   assert.match(page, /\{info && !control && <span className="lv-badge" title="This link can watch but not act">View only<\/span>\}/);
 });
 
+test('both live input surfaces leave Ctrl/Cmd+V to the native paste event with the clipboard grant', () => {
+  const page = read('app/live/live-page.tsx');
+  const screen = read('app/dashboard/screen-view.tsx');
+  for (const [source, flag] of [[page, 'info?.clipboard_paste'], [screen, 'clipboardPaste']]) {
+    const key = source.slice(source.indexOf('const key ='), source.indexOf('const key =') + 700);
+    const shortcut = key.indexOf(`${flag} && isPasteKey(e, { metaAsCtrl: true })`);
+    assert.ok(shortcut > 0 && shortcut < key.indexOf('e.preventDefault()'), 'permit the native shortcut before canceling regular keys');
+    assert.match(source, /isTrusted/);
+    assert.doesNotMatch(source, /navigator\.clipboard\.read/);
+  }
+  assert.match(page, /<ScreenInput live=\{live\} boxRef=\{screenBox\} clipboardPaste=\{info\?\.clipboard_paste\}/);
+  assert.match(read('app/dashboard/BrowserView.tsx'), /h\(ScreenInput, \{ live, boxRef, clipboardPaste, onEscape \}\)/);
+});
+
 test('around the page is a blank page\'s colour (a display stream\'s, the frame\'s grey), no ring, in both schemes; no violet left', () => {
   const css = read('app/live/live.css');
   // The page's own edge colour is painted inline (live-fill.test.ts); the stylesheet's is the toolbar's, never black.

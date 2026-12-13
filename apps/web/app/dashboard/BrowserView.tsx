@@ -79,14 +79,14 @@ function useScreen(live, wanted) {
 // The display stream over the frame. While the person does not drive, a cover takes the press (noVNC
 // keeps every mouse event it sees, even view only) and takes control with it; while they do, ScreenInput
 // sends their mouse and keys over the CDP link, mapped onto the page.
-function ScreenLayer({ screen, live, drive, onPress, onEscape }) {
+function ScreenLayer({ screen, live, drive, clipboardPaste, onPress, onEscape }) {
   const shown = screen.state === 'live';
   const boxRef = useRef(null);
   return h(React.Fragment, null,
     h(ScreenView, { url: screen.url, onState: screen.onState, boxRef,
       // Until it is live the canvas under it takes the clicks (a press there takes control).
       style: { position: 'absolute', inset: 0, opacity: shown ? 1 : 0, pointerEvents: shown ? 'auto' : 'none', background: 'transparent' } }),
-    shown && (drive ? h(ScreenInput, { live, boxRef, onEscape })
+    shown && (drive ? h(ScreenInput, { live, boxRef, clipboardPaste, onEscape })
       : h('div', { style: { position: 'absolute', inset: 0 }, onMouseDown: (e) => { if (e.button === 0) onPress(); } })));
 }
 
@@ -109,6 +109,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
   const [tookAt, setTookAt] = useState(0);          // when this page last took control (its clock)
   const [cap, setCap] = useState(null);             // the newest CAPTCHA solve, and when this page first saw it so
   const [fitOn, setFitOn] = useState(false);        // the link fits the browser's window to a person in control (getLiveInfo fit_window)
+  const [clipboardPaste, setClipboardPaste] = useState(false);
   const rootRef = useRef(null);
   const cvRef = useRef(null);
   const stageRef = useRef(null);
@@ -150,6 +151,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     // The socket's own facts: the handoff as the relay knows it, and the agent string a page reads.
     onOpen: (call) => {
       void call('Platinum.getLiveInfo').then((m) => {
+        setClipboardPaste(m?.result?.clipboard_paste === true);
         if (m?.result) setFitOn(m.result.fit_window === true);
         if (m?.result && 'handoff' in m.result) setHandoff((cur) => (m.result.handoff ? heard({ ...m.result.handoff, status: 'active' }) : cur?.status === 'active' ? null : cur));
       });
@@ -450,7 +452,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
     live.cmd('Input.dispatchKeyEvent', params);
   };
   const paste = (e) => {
-    if (!interactRef.current) return;
+    if (!e.isTrusted || !interactRef.current) return;
     const text = e.clipboardData?.getData('text/plain');
     if (text) { e.preventDefault(); live.cmd('Input.insertText', { text }); }
   };
@@ -586,7 +588,7 @@ export function BrowserView({ api, ui, id, act, pending, onClose }) {
               onContextMenu: (e) => { if (interactRef.current) e.preventDefault(); },
               onKeyDown: key('keyDown'), onKeyUp: key('keyUp'), onPaste: paste,
               onBlur: () => { flushMove(); } }),
-            screen && h(ScreenLayer, { screen, live, drive: you, onPress: () => { if (pressTakes({ type: 'mousePressed', controller, phase })) void take(); }, onEscape: () => { void release(); } }),
+            screen && h(ScreenLayer, { screen, live, drive: you, clipboardPaste, onPress: () => { if (pressTakes({ type: 'mousePressed', controller, phase })) void take(); }, onEscape: () => { void release(); } }),
             phase === 'live' && controller === 'agent' && !blank && !hidden && h('div', { className: 'bv-takehint' }, h(Svg, { n: 'pointer', s: 13 }), 'Click the page to take control')),
           note && h(ScreenNotice, { note, live, canFront: controller !== 'other' }),
           ntp ? h(NewTabSurface, { key: cur.id, own: isNewTabPage(cur.url), live, enabled: canOpen, onFocus: () => addrRef.current?.focus(),

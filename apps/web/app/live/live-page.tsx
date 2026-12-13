@@ -24,7 +24,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Crosshair, Globe, Info, LockSimple } from '@phosphor-icons/react';
 import { useLiveView } from '../dashboard/use-live';
-import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
+import { isPasteKey, keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
 import { ScreenInput, ScreenView } from '../dashboard/screen-view';
 import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
@@ -39,6 +39,7 @@ type Info = {
   mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
   /** Platinum.fitWindow may be asked on this link (a person in control: the window takes the screen's size). */
   fit_window?: boolean;
+  clipboard_paste?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
   /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
   origin_rules?: string[] | null;
@@ -150,6 +151,9 @@ function Viewer({ url }: { url: string }) {
   const screenOn = showScreen(screenUrl, screenState) && !ended;
   const screenLive = screenOn && screenState === 'live';
   useEffect(() => { live.setScreenShown(screenLive); }, [screenLive]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (info?.clipboard_paste && control && interact && !screenLive) cvRef.current?.focus({ preventScroll: true });
+  }, [info?.clipboard_paste, control, interact, screenLive]);
 
   useEffect(() => {
     if (live.state === 'live') tell('connected');
@@ -271,13 +275,15 @@ function Viewer({ url }: { url: string }) {
   };
   const key = (type: 'keyDown' | 'keyUp') => (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (e.key === 'Escape' && interactRef.current) { setInteract(false); return; }
+    // A canceled shortcut never produces Chromium's trusted paste event.
+    if (interactRef.current && info?.clipboard_paste && isPasteKey(e, { metaAsCtrl: true })) return;
     const params = interactRef.current && keyParams(type, e);
     if (!params) return;
     e.preventDefault();
     live.cmd('Input.dispatchKeyEvent', params);
   };
   const paste = (e: React.ClipboardEvent<HTMLCanvasElement>) => {
-    if (!interactRef.current) return;
+    if (!e.isTrusted || !control || !isLive || ended || !interactRef.current) return;
     const text = e.clipboardData.getData('text/plain');
     if (text) { e.preventDefault(); live.cmd('Input.insertText', { text }); }
   };
@@ -353,7 +359,7 @@ function Viewer({ url }: { url: string }) {
           <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
             style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
         )}
-        {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} onEscape={() => setInteract(false)} />}
+        {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} clipboardPaste={info?.clipboard_paste} onEscape={() => setInteract(false)} />}
         <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
           style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height,
             cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}

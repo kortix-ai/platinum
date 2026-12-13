@@ -352,6 +352,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserInstantRelease',
   // A person's window for one org's browsers: flags.browser_fit_window, browserFitWindowEnabled().
   'browserFitWindow',
+  // Native local-to-remote text paste in the live browser, off unless this org opts in.
+  'browserClipboardPaste',
   // The unlocked browser for one org's new browsers: flags.browser_unlocked, browserUnlockedEnabled() (browsers/unlocked.ts).
   'browserUnlocked',
   // Fewer database round trips on one org's warm-pool claims: flags.browser_fast_claim, browserFastClaimEnabled().
@@ -3661,6 +3663,14 @@ export function browserInstantReleaseEnabled(orgId: string): boolean {
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.BROWSER_INSTANT_RELEASE); } catch { return false; }
+}
+
+ORG_BOOL_FIELDS.add('browserClipboardPaste');
+
+/** A browser's live UI may use the trusted native paste event only when its organization opts in. */
+export function browserClipboardPasteEnabled(orgId: string): boolean {
+  try { return (cfgJson<Record<string, { browserClipboardPaste?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserClipboardPaste === true; }
+  catch { return false; }
 }
 
 /**
