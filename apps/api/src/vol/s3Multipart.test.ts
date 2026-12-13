@@ -28,6 +28,7 @@ class FakeStore {
   file(k: string) {
     const o = this.objects;
     return {
+      async exists() { return o.has(k); },
       async json() { const v = o.get(k); if (!v) throw Object.assign(new Error('NoSuchKey'), { code: 'NoSuchKey' }); return JSON.parse(new TextDecoder().decode(v)); },
       stream() { return new Response(o.get(k) ?? new Uint8Array()).body!; },
     };
@@ -128,4 +129,22 @@ test('a dropped upload\'s parts are not counted after the drop, even when a part
   store.delete = del;
   expect(checked).toBe(true);
   expect((await mp.stagedBytes('org_d', 'vol_d')).total).toBe(0);
+});
+
+test('multipart cleanup verifies an ambiguous delete before dropping upload metadata', async () => {
+  const id = idAt(Date.now(), 31);
+  const dir = `s3-multipart/org_d/vol_d/${id}/`;
+  const meta = dir + 'meta.json', part = dir + 'parts/00001.bin';
+  await store.write(meta, '{}');
+  await store.write(part, 'contents');
+  let applied = false;
+  store.delete = async (key) => {
+    if (applied) store.objects.delete(key);
+    throw Object.assign(new Error('lost delete reply'), { code: 'ConnectionClosed' });
+  };
+  await expect(mp.dropUpload('org_d', 'vol_d', id)).rejects.toThrow('lost delete reply');
+  expect(store.objects.has(meta)).toBe(true);
+  applied = true;
+  await mp.dropUpload('org_d', 'vol_d', id);
+  expect(store.objects.size).toBe(0);
 });
