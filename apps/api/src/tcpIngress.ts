@@ -59,7 +59,7 @@ const HIGH_WATER = 1024 * 1024;
 const MAX_QUEUED = 16 * 1024 * 1024;
 const EDGE_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 
-type Conn = { binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
+type Conn = { clientIp: string; binding: TcpBinding; socket: Socket<ConnState>; ws?: WebSocket; leg?: PreparedGuestWebSocket };
 type ConnState = { conn?: Conn; queue: Uint8Array[]; queued: number; closed: boolean; paused?: boolean; ending?: boolean };
 
 /** `::ffff:1.2.3.4` → `1.2.3.4`: the address the guest's PROXY line names. */
@@ -75,7 +75,7 @@ export function createTcpIngress(deps: TcpIngressDeps) {
   const maxPerIp = deps.maxConnsPerIp ?? 64;
   const connsOn = (publicPort: number, ip?: string) => {
     let n = 0;
-    for (const c of conns) if (c.binding.publicPort === publicPort && (ip === undefined || c.socket.remoteAddress === ip)) n++;
+    for (const c of conns) if (c.binding.publicPort === publicPort && (ip === undefined || c.clientIp === ip)) n++;
     return n;
   };
 
@@ -130,9 +130,8 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     }, 25);
   };
 
-  async function connect(c: Conn) {
-    const s = c.socket;
-    const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, plainIp(s.remoteAddress)).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
+  async function connect(c: Conn, client: string, dst: string) {
+    const u = await deps.resolve(c.binding.sbxId, c.binding.port, c.binding.publicPort, c.clientIp).catch((e) => ({ ok: false as const, reason: `resolve failed: ${e?.message ?? e}` }));
     if (c.socket.data.closed) return;
     if (!u.ok) { log(`[tcp-ingress] :${c.binding.publicPort} → ${c.binding.sbxId}:${c.binding.port} refused (${u.reason})`); return close(c, u.reason); }
     // Who connected, and to which address: the edge writes them into a PROXY
@@ -149,7 +148,6 @@ export function createTcpIngress(deps: TcpIngressDeps) {
     // drop it once every edge carries the tunnel claim. A claim that cannot be
     // signed is left off: the edge then sends PROXY UNKNOWN, and refuses only
     // when told to.
-    const client = `${plainIp(s.remoteAddress)} ${s.remotePort}`, dst = `${plainIp(s.localAddress)} ${s.localPort}`;
     // Inside the async body so a throw here (a URL that will not parse) is a
     // missing claim, not an unhandled rejection out of connect().
     const [claim, tunnelClaim] = await (async () => {
@@ -220,16 +218,23 @@ export function createTcpIngress(deps: TcpIngressDeps) {
           // client's first bytes, so no CP-side queue is needed for them.
           socket.pause();
           socket.data = { queue: [], queued: 0, closed: false };
+          // Endpoint metadata may be missing. Capture it once for
+          // admission, routing and the signed claims before any async work.
+          const { remoteAddress, remotePort, localAddress, localPort } = socket;
+          if (!remoteAddress || !localAddress || !remotePort || !localPort) {
+            socket.data.closed = true; socket.end(); return;
+          }
+          const clientIp = plainIp(remoteAddress);
           const live = listeners.get(binding.publicPort)?.binding ?? binding;
           // A flood of held connections on one port is bounded here, before
           // any lookup or edge socket is spent on it.
-          if (connsOn(live.publicPort) >= maxConns || connsOn(live.publicPort, socket.remoteAddress) >= maxPerIp) {
+          if (connsOn(live.publicPort) >= maxConns || connsOn(live.publicPort, clientIp) >= maxPerIp) {
             socket.data.closed = true; socket.end(); return;
           }
-          const c: Conn = { binding: live, socket };
+          const c: Conn = { binding: live, socket, clientIp };
           socket.data.conn = c;
           conns.add(c);
-          void connect(c);
+          void connect(c, `${clientIp} ${remotePort}`, `${plainIp(localAddress)} ${localPort}`);
         },
         data(socket, bytes) {
           const c = socket.data.conn;

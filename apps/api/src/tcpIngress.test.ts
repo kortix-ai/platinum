@@ -3,7 +3,7 @@
 // to a host edge built from the edge's own modules (wsProxy.ts + tcpTunnel.ts),
 // and reach a TCP echo server standing in for the guest. Only the route lookup
 // is injected; every hop below it is the production code.
-import { test, expect, afterEach } from 'bun:test';
+import { test, expect, afterEach, spyOn } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Server, TCPSocketListener } from 'bun';
@@ -78,6 +78,33 @@ function ingress(bindings: TcpBinding[], edgeUrl: string | null, maxConnsPerPort
   cleanups.push(() => ing.stop());
   return ing;
 }
+
+test('a socket missing an endpoint closes before admission or routing', async () => {
+  const publicPort = await freePort();
+  let resolutions = 0;
+  const ing = createTcpIngress({
+    hostname: '127.0.0.1', log: () => {},
+    listBindings: async () => [{ sbxId: 'sbx_a', port: 25565, publicPort }],
+    resolve: async () => { resolutions++; return { ok: false, reason: 'port-not-tcp' }; },
+  });
+  cleanups.push(() => ing.stop());
+  const listen = spyOn(Bun, 'listen');
+  try {
+    await ing.refresh();
+    const { open } = listen.mock.calls[0]![0].socket;
+    for (const missing of ['remoteAddress', 'localAddress']) {
+      let ended = false;
+      const socket = {
+        remoteAddress: '127.0.0.1', remotePort: 54321, localAddress: '127.0.0.1', localPort: publicPort,
+        [missing]: undefined, pause() {}, end() { ended = true; },
+      };
+      open!(socket as any);
+      expect(ended).toBe(true);
+      expect(ing.stats().connections).toBe(0);
+    }
+    expect(resolutions).toBe(0);
+  } finally { listen.mockRestore(); }
+});
 
 /** Connect, send `payload`, collect until `want` bytes or the socket closes. */
 function roundTrip(port: number, payload: Uint8Array, want = payload.byteLength, timeoutMs = 15_000): Promise<{ got: Uint8Array; closed: boolean }> {
