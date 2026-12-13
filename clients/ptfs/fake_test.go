@@ -293,6 +293,9 @@ func (f *fakeVol) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if cur != nil && cur.typ == "dir" {
 				return apiErr{409, "is_a_directory"}
 			}
+			if etag := r.Header.Get("If-Match"); etag != "" && (cur == nil || etag != `"`+cur.version+`"`) {
+				return apiErr{412, "precondition_failed"}
+			}
 			if q.Get("overwrite") == "false" && cur != nil {
 				return apiErr{409, "path_exists"}
 			}
