@@ -435,3 +435,31 @@ func TestGroupDuplicateRequestAppliedOnce(t *testing.T) {
 		t.Fatalf("dir %v", names)
 	}
 }
+
+func TestIdleHeadBelowHistoryFloor(t *testing.T) {
+	e := newEnv(t, nil)
+	c := e.dial("idle", "A", false, "")
+	f := c.ok(create(root, "f")).Inode.Ino
+	pub(c, f, "before")
+	head := volHead(t, e, "idle")
+	other := e.dial("active", "B", false, "")
+	other.ok(create(root, "x"))
+	cut := volHead(t, e, "active")
+	if compareStamp(cut, head) <= 0 {
+		t.Fatal("cutoff must pass idle head")
+	}
+	if _, err := GC(e.kv, e.prefix, "idle", cut, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := helloAtErr(e, "idle", stampHex(head)); err != nil {
+		t.Fatalf("idle head unavailable: %v", err)
+	}
+	reader := e.dialAt("idle", stampHex(head), "")
+	if in := reader.look(root, "f"); in == nil || string(in.Inline) != "before" {
+		t.Fatalf("wrong content after GC: %+v", in)
+	}
+	pub(c, f, "after")
+	if r := reader.do(wire2.Req{Op: wire2.OLookup, Parent: root, Name: "f"}); r.Errno != wire2.ESTALE {
+		t.Fatalf("old unpinned session after head moved: %+v", r)
+	}
+}
