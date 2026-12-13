@@ -18,6 +18,8 @@ from urllib.parse import quote
 
 from checks_browsers import FLAG_OPEN_S, _Cdp, _operator_key, browsers_on, failure_metric
 from checks_browsers_restricted import _namespace_on
+from checks_web_cm import _local_origin
+from browser_clipboard_ui import drive_clipboard
 from core import Fail, check
 
 
@@ -108,7 +110,7 @@ def _clipboard_paste_grant(ctx):
 
 @check("browsers.live_clipboard_paste", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_live_clipboard_paste(ctx):
-    """Check the live paste grant and that only a control link can type fixture text into either field."""
+    """Paste from native Chromium into both fields through the candidate /live UI and live API."""
     with browsers_on(ctx), failure_metric(ctx), _clipboard_paste_grant(ctx) as enabled:
         made = _create(ctx, prefix="pdev-live-browser-clipboard-giga" if ctx.t.name == "dev" else "giga-live-clipboard")
         bid = made["id"]
@@ -146,22 +148,27 @@ def browsers_live_clipboard_paste(ctx):
                             raise Fail("the opted-in control link did not advertise clipboard_paste true")
                         time.sleep(2)
                 else:
-                    ctx.note("No operator credential: verified the CDP paste path without switching the grant")
+                    ctx.note("No operator credential: emulate the new UI grant bit locally; input still uses the real API")
                 paste = {"text": "fixture"}
                 refused = watching.call("Input.insertText", paste, session=v, error=True)
                 if "view only" not in _msg(refused):
                     raise Fail("the view link did not refuse paste")
-                driving.call("Page.bringToFront", session=d)
-                if driving.call("Input.insertText", paste, session=d) != {}:
-                    raise Fail("the control link did not accept paste into the ordinary field")
-                for kind in ("rawKeyDown", "keyUp"):
-                    driving.call("Input.dispatchKeyEvent", {"type": kind, "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}, session=d)
-                if driving.call("Input.insertText", paste, session=d) != {}:
-                    raise Fail("the control link did not accept paste into the password field")
-                title = (agent.call("Runtime.evaluate", {"expression": "document.title", "returnByValue": True}, session=a) or {}).get("result", {}).get("value")
-                if title != "both fields passed":
-                    raise Fail("the page did not confirm both synthetic field values")
-                ctx.metric("clipboard_paste_fields", 2)
+                def fixture_title():
+                    result = agent.call("Runtime.evaluate", {"expression": "document.title", "returnByValue": True}, session=a) or {}
+                    return result.get("result", {}).get("value")
+
+                with _local_origin(ctx.note) as origin:
+                    driving.call("Page.bringToFront", session=d)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=False, override=False)
+                    if fixture_title() != "waiting":
+                        raise Fail("the disabled viewer changed the remote fields")
+                    reset = "a.value='';b.value='';a.focus();true"
+                    agent.call("Runtime.evaluate", {"expression": reset, "returnByValue": True}, session=a)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=True, override=None if enabled else True)
+                    if fixture_title() != "both fields passed":
+                        raise Fail("the enabled viewer did not leave exactly one paste in both fields")
+                ctx.metric("clipboard_paste_fields_before", 0)
+                ctx.metric("clipboard_paste_fields_after", 2)
         finally:
             code, _, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
             if code != 200:
