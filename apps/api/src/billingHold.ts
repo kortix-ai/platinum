@@ -31,12 +31,17 @@ async function moveHeld(sandboxId: string, at: Date | undefined, lift: boolean):
 
 /** moveHeld's UPDATE, RETURNING the sandbox when it was held; `onlyIf` narrows it further. */
 function moveHeldSql(sandboxId: string, at: Date | undefined, lift: boolean, onlyIf?: SQL): SQL {
+  // Moving past unbilled startup is a zero-usage interval. Stamp the same
+  // CAS update as the segment writers, without adding any usage or debit.
+  const stamp = billingSinks().accumulators
+    ? sql`, open_ver = open_ver + 1, seg_writer_at = clock_timestamp()`
+    : sql``;
   const to = at ? sql`${at.toISOString()}::timestamptz` : sql`now()`;
   return sql`
     UPDATE sandbox_billing_watermark
        SET billed_through = GREATEST(billed_through, ${to}),
            storage_billed_through = GREATEST(coalesce(storage_billed_through, billed_through), ${to}),
-           updated_at = now()${lift ? sql`, held = NULL` : sql``}${billingSinks().accumulators ? sql`, open_ver = open_ver + 1` : sql``}
+           updated_at = now()${lift ? sql`, held = NULL` : sql``}${stamp}
      WHERE sandbox_id = ${sandboxId} AND held IS TRUE AND finalized_at IS NULL${onlyIf ? sql` AND (${onlyIf})` : sql``}
     RETURNING sandbox_id`;
 }
