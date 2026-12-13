@@ -353,6 +353,17 @@ export function volumeS3Front(dispatch: Dispatch) {
     const started = performance.now();
     const res = await serve(c.req.raw, t, dispatch, (auth) => c.set('auth', auth));
     noteAnswer(c.req.raw, res, performance.now() - started);
+    // Cloudflare can inject a beacon into HTML, changing the bytes under
+    // the object's ETag. Apply this after response-* overrides and 304s.
+    const req: Request = c.req.raw;
+    if (req.headers.has('cf-ray') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const cc = res.headers.get('cache-control');
+      if (!cc?.split(',').some(v => v.trim().toLowerCase() === 'no-transform')) {
+        res.headers.set('cache-control', cc ? `${cc}, no-transform` : 'no-transform');
+      }
+      // Shared edge caches must not replay a signed read to another caller.
+      if (!unsigned(req)) res.headers.set('cloudflare-cdn-cache-control', 'no-store');
+    }
     // Errors, listings and 304s too: nothing the S3 front answers is a page.
     for (const [k, v] of Object.entries(S3_RESPONSE_GUARD)) res.headers.set(k, v);
     return res;

@@ -655,6 +655,12 @@ dbTest('a public-read volume answers an unsigned GET or HEAD of an object by vol
 
   const signed = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'if-none-match': newTag } });
   expect([signed.status, signed.headers.get('cache-control')]).toEqual([304, 'max-age=0']);
+  // A proxied read must preserve the signed bytes even with a cache override.
+  const edge = await call(s3, 'GET', `/${b}/img/a.png?response-cache-control=max-age%3D0`, { headers: { 'cf-ray': 'fixture' } });
+  expect([edge.status, await edge.text(), edge.headers.get('cache-control'), edge.headers.get('cloudflare-cdn-cache-control')])
+    .toEqual([200, 'replacement', 'max-age=0, no-transform', 'no-store']);
+  const cached = await anon('GET', path, { 'cf-ray': 'fixture', 'if-none-match': newTag });
+  expect([cached.status, cached.headers.get('cache-control')]).toEqual([304, 'no-store, no-transform']);
 
   expect((await s3Config({ public_read: false })).status).toBe(200);
   const closed = await anon('GET', `/${id}/img/a.png`, { origin });
