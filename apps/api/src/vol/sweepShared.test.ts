@@ -52,7 +52,7 @@ function fakeIO(w: ReturnType<typeof world>, reach: (v: SweepVolume) => AsyncIte
   return {
     async *volumes() { yield w.vols; },
     async roots(v) {
-      if (v.sharedfs) throw new Error('a shared volume has no commit roots');
+      if (v.sharedfs) return [];
       return [{ imageKey: `root-${v.id}`, indexKey: `root-${v.id}`, commitId: `vc_${v.id}` }] as SweepRoot[];
     },
     async readRoot() { return { segments: [w.segB], pages: [] }; },
@@ -92,6 +92,21 @@ describe('shared volumes in the block sweep', () => {
     // c1 and p1 both volumes reach: the block volume's; c2 and p2 the shared one's
     expect(out.bill!.get('volB')).toBe(100 + 300 + 8000);
     expect(out.bill!.get('volS')).toBe(300 + 8000);
+  });
+
+  test('a shared drive retains both metadata chunks and the map of a legacy commit in expired trash', async () => {
+    const w = world();
+    w.vols = w.vols.filter((v) => v.sharedfs);
+    w.store.set(tkey('maps', w.segB), w.store.get(okey('maps', w.segB))!);
+    w.store.delete(okey('maps', w.segB));
+    const io = fakeIO(w, (v) => sharedfsReach(v.id, async () => lines([w.c2])));
+    io.roots = async () => [{ imageKey: 'legacy-image', indexKey: 'legacy-index', commitId: 'legacy' }];
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, parallel: 4 });
+    expect(out.complete).toBe(true);
+    expect(w.store.has(okey('maps', w.segB))).toBe(true);
+    expect(w.store.has(okey('recipes', w.c1))).toBe(true);
+    expect(w.store.has(okey('recipes', w.c2))).toBe(true);
+    expect(w.store.has(okey('recipes', w.c9))).toBe(false);
   });
 
   test('a reach cut short on every try aborts the sweep before it deletes anything', async () => {

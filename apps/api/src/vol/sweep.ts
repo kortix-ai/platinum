@@ -94,9 +94,8 @@ export type SweepVolume = {
    */
   headCommitId?: string;
   /**
-   * A shared volume (fs_type 'sharedfs'): it has no commits; what it reaches
-   * is the chunks its metadata service names (io.sharedReach), each a block
-   * sha whose recipe names its packs, as a chunked volume's blocks.
+   * Shared volumes reach metadata-service chunks in addition to any retained
+   * commit roots from before conversion.
    */
   sharedfs?: boolean;
 };
@@ -1874,10 +1873,16 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
       };
       const reach = async (v: SweepVolume, owner: number) => {
         alive();
-        if (v.sharedfs) return opts.keep ? undefined : reachShared(v, owner);
+        if (v.sharedfs) {
+          if (opts.keep) return;
+          // Metadata names current chunks, but a converted drive can still
+          // have retained commits. Their maps and blocks must survive too.
+          await reachShared(v, owner);
+        }
         let roots = await io.roots(v);
+        if (v.sharedfs && !roots.length) return;
         rootsSeen += roots.length;
-        if (!v.deleted) logicalLive += v.logicalBytes ?? 0;
+        if (!v.deleted && !v.sharedfs) logicalLive += v.logicalBytes ?? 0;
         if (v.head && v.chunked && !v.deleted) headVols.push(v.id);
         if (tally && v.head && v.chunked && !v.deleted) {
           const r = roots.find((x) => x.commitId === v.head!.commitId && !x.indexPending);

@@ -1433,8 +1433,8 @@ export function orgSweepIO(s3: VolS3, org: string, trashMs: number, now: number)
            WHERE payload->>'volumeId' IN (${sql.join(fmt1.map((id) => sql`${id}`), sql`, `)}) AND op = 'volume.gateway.convert'
              AND created_at > now() - make_interval(days => ${PRECONVERT_KEEP_DAYS}) AND COALESCE((payload->>'noFlip')::boolean, false)`)) as Array<{ id: string }>).map((r) => r.id) : []);
         yield page.map((v) => {
-          // A shared volume: no commits; its chunks (format 2, in this org's
-          // store) are what its metadata service names (sharedfsReach.ts).
+          // Shared volumes also mark metadata-service chunks (sharedfsReach.ts)
+          // alongside any retained commit roots.
           // Ranked after every block volume, so an object both reach is
           // billed to the block volume; the shared meter bills its own.
           if (v.fsType === 'sharedfs') {
