@@ -82,10 +82,11 @@ type CloseOpts struct {
 }
 
 type commitWaiter struct {
-	opts CommitOpts
-	ctx  context.Context
-	at   time.Time // when the request arrived
-	done chan commitOutcome
+	checkedClean bool // at most one early guest sync per waiting batch
+	opts         CommitOpts
+	ctx          context.Context
+	at           time.Time // when the request arrived
+	done         chan commitOutcome
 }
 
 type commitOutcome struct {
@@ -4627,6 +4628,49 @@ func (m *Mount) stopLoop() {
 	<-m.loopDone
 }
 
+// checkCleanAPI can confirm a no-op during the minimum interval. Never
+// infer that from a clean device alone: the guest may still be writing to
+// its page cache. A page written back by Sync goes through the normal paced
+// commit. No failure of this optional check is a commit failure.
+func (m *Mount) checkCleanAPI(until time.Time, waiters []*commitWaiter) (CommitResult, bool) {
+	for _, w := range waiters {
+		if w.opts.Reason != "api" || w.opts.ahead != nil || w.opts.NoFreeze || w.opts.Unmounted {
+			return CommitResult{}, false
+		}
+	}
+	g, ok := m.d.guest().(GuestSyncer)
+	if !ok || !m.guestHas(GuestSyncCap) || !m.guestHas(GuestCap) || !m.commitMu.TryLock() {
+		return CommitResult{}, false
+	}
+	defer m.commitMu.Unlock()
+	if !m.switchMu.TryLock() {
+		return CommitResult{}, false
+	}
+	defer m.switchMu.Unlock()
+	if !m.freezeMu.TryLock() {
+		return CommitResult{}, false
+	}
+	defer m.freezeMu.Unlock()
+	eligible := func() bool {
+		return !m.cutBlocked() && !m.closed.Load() && !m.reopened.Load() && !m.gone.Load() &&
+			!m.volGone.Load() && m.unwritable() == nil && !m.tooLarge.Load() && m.oldestFrozen() == nil &&
+			!m.carrierWanted(time.Now().UnixNano()) && m.activeClean(true)
+	}
+	if !eligible() {
+		return CommitResult{}, false
+	}
+	// Do not hold up the next save or a stop for a slow guest.
+	ctx, cancel := context.WithDeadline(m.d.ctx, until)
+	defer cancel()
+	ctx, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer stop()
+	if err := g.Sync(ctx, m.st.SandboxID, m.device.Serial); err != nil || ctx.Err() != nil || !eligible() {
+		return CommitResult{}, false
+	}
+	base := m.BaseRef()
+	return CommitResult{CommitID: base.CommitID, Outcome: "noop", HeadCommitID: base.CommitID, Ref: &base, Overwritten: []Overwrite{}, Skipped: []Overwrite{}}, true
+}
+
 // loop is the per-mount commit scheduler. One commit runs at a time; flushes,
 // explicit requests and the background timer all coalesce into it.
 //
@@ -4687,6 +4731,27 @@ func (m *Mount) loop() {
 		// rpoAt is when the RPO limits were last checked (backpressure.go).
 		rpoAt time.Time
 	)
+	answer := func(batch []*commitWaiter, res CommitResult, err error) {
+		for _, w := range batch {
+			r := res
+			// A commit that finished after this request arrived holds
+			// everything the guest wrote before it (the run above froze and
+			// found nothing newer): that commit is the answer, not noop.
+			// Not for a caller whose epoch was cut ahead: a noop then means
+			// its epoch landed in another try (a stop's or a pause's
+			// flush), after the last commit stored here, which the base
+			// holds and lastRes does not.
+			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) && w.opts.ahead == nil {
+				r = lastRes
+			}
+			// Each waiter hears only of its own command finished.
+			r.Finished = nil
+			if err == nil && w.opts.CommandID != "" && slices.Contains(res.Finished, w.opts.CommandID) {
+				r.Finished = []string{w.opts.CommandID}
+			}
+			w.done <- commitOutcome{res: r, err: err}
+		}
+	}
 	bgEvery := func() time.Duration {
 		if ms := m.st.Policy.BackgroundMs; ms > 0 {
 			return time.Duration(ms) * time.Millisecond
@@ -4919,6 +4984,14 @@ func (m *Mount) loop() {
 			m.carrierAt = now.Add(bgEvery())
 			due = true
 		}
+		if !due && m.st.Policy.EarlyCleanCommit && len(waiters) > 0 && !waiters[0].checkedClean && !realDirty && !pending && now.Before(lastStart.Add(minInterval())) {
+			waiters[0].checkedClean = true
+			if res, ok := m.checkCleanAPI(lastStart.Add(minInterval()), waiters); ok {
+				answer(waiters, res, nil)
+				waiters = nil
+				continue
+			}
+		}
 		if !due {
 			if !flushAt.IsZero() && !activeDirty {
 				flushAt, flushPaced = time.Time{}, false
@@ -4992,25 +5065,7 @@ func (m *Mount) loop() {
 			// noop stored nothing, so the next caller need not wait for it.
 			lastStart = prevStart
 		}
-		for _, w := range batch {
-			r := res
-			// A commit that finished after this request arrived holds
-			// everything the guest wrote before it (the run above froze and
-			// found nothing newer): that commit is the answer, not noop.
-			// Not for a caller whose epoch was cut ahead: a noop then means
-			// its epoch landed in another try (a stop's or a pause's
-			// flush), after the last commit stored here, which the base
-			// holds and lastRes does not.
-			if err == nil && res.Outcome == "noop" && lastResAt.After(w.at) && w.opts.ahead == nil {
-				r = lastRes
-			}
-			// Each waiter hears only of its own command finished.
-			r.Finished = nil
-			if err == nil && w.opts.CommandID != "" && slices.Contains(res.Finished, w.opts.CommandID) {
-				r.Finished = []string{w.opts.CommandID}
-			}
-			w.done <- commitOutcome{res: r, err: err}
-		}
+		answer(batch, res, err)
 		if err == nil && m.closed.Load() && m.settled() {
 			m.closeStop()
 			m.d.retire(m)

@@ -252,3 +252,53 @@ func TestExplicitCommitIsNotFlushPaced(t *testing.T) {
 		t.Errorf("the explicit commit waited %s for the flush pacing (head CAS %s)", wait, cas)
 	}
 }
+
+// A guest FLUSH followed by an API checkpoint can leave nothing for the
+// checkpoint to store. A subsequent checkpoint can look just as clean
+// until the guest writes back a page during Sync.
+func TestCleanAPICommitDuringMinimumInterval(t *testing.T) {
+	m, cp, _ := newFastMount(t, 4*BlockSize, true)
+	ctx := context.Background()
+	g := &syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}
+	m.d.cfg.Guest = g
+	m.st.Policy.MinIntervalMs = 2000
+	m.st.Policy.EarlyCleanCommit = true
+	m.startLoop()
+	if err := m.writeAt(ctx, []byte("first"), 3*UnitSize); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	first, err := m.Commit(ctx, nil, CommitOpts{Reason: "api"})
+	if err != nil || first.Outcome != "fast" {
+		t.Fatalf("first save: %+v %v", first, err)
+	}
+	t0 := time.Now()
+	clean, err := m.Commit(ctx, nil, CommitOpts{Reason: "api"})
+	t.Logf("clean API checkpoint: %s", time.Since(t0))
+	if err != nil || clean.Outcome != "noop" || clean.CommitID != first.CommitID || g.syncs < 2 {
+		t.Fatalf("clean checkpoint: %+v %v, syncs %d", clean, err, g.syncs)
+	}
+	if time.Since(t0) > time.Second {
+		t.Error("clean checkpoint waited for the next save slot")
+	}
+	var once sync.Once
+	g.onSync = func() {
+		once.Do(func() {
+			if err := m.writeAt(ctx, []byte("guest page cache"), 5*UnitSize); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	dirty, err := m.Commit(ctx, nil, CommitOpts{Reason: "api"})
+	if err != nil || dirty.Outcome != "fast" || dirty.CommitID == first.CommitID {
+		t.Fatalf("lost write during sync: %+v %v", dirty, err)
+	}
+	if d := time.Since(start); d < 2*time.Second {
+		t.Fatalf("next save bypassed the minimum interval: %s", d)
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if len(cp.reqs) != 2 {
+		t.Fatalf("got %d saves, want 2", len(cp.reqs))
+	}
+}

@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volEarlyCleanCommitEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -1902,6 +1902,7 @@ type VolPolicy = {
    * Never on a root disk. A host that predates it ignores the field.
    */
   prewarm?: boolean;
+  earlyCleanCommit?: boolean;
   /**
    * The volume's storage format, sent for format 2 (vol/chunks.ts): its
    * blocks are mostly recipes, so the host looks for a recipe first when it
@@ -2010,6 +2011,7 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
     policy.flushDebounceMs = Math.min(VOL_FLUSH_DEBOUNCE_MS, minIntervalMs);
   }
   if (!root && volPrewarmEnabled(orgId)) policy.prewarm = true;
+  if (!root && !singleWriter && volEarlyCleanCommitEnabled(orgId)) policy.earlyCleanCommit = true;
   // A root disk of format 2 is told its format like a data volume is.
   // A fork's explicit-commit mount stores whole blocks only where a chunked
   // save would not acknowledge as fast: a host below VOL_V_CHUNK_BEHIND, or
