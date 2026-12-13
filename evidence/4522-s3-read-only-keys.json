@@ -11,7 +11,8 @@
       "n": 4,
       "after": 4,
       "where": "local",
-      "source": "checks_volume_s3.s3_read_only_keys(ctx) against a local HTTP API"
+      "source": "Integration harness on 64c32586f and on this branch: mint with read_only_keys, then GET, PUT and DELETE both policy files with the device credential",
+      "before": 2
     },
     {
       "name": "Policy files a device credential can read",
@@ -19,7 +20,8 @@
       "n": 2,
       "after": 2,
       "where": "local",
-      "source": "checks_volume_s3.s3_read_only_keys(ctx) against a local HTTP API"
+      "source": "Integration harness on 64c32586f and on this branch: mint with read_only_keys, then GET, PUT and DELETE both policy files with the device credential",
+      "before": 1
     },
     {
       "name": "S3 object store integration tests passing",
