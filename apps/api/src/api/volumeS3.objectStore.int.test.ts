@@ -708,6 +708,12 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
     const { VersionId } = await writerClient.send(new sdk.PutObjectCommand(ingest));
     expect(VersionId).toBeTruthy();
+    const large = Buffer.alloc(32 * 1024 * 1024, 0x41);
+    const batch = { ...ingest, Key: 'week/batch.gz', Body: large, ChecksumSHA256: checksumOf('sha256', large) };
+    const saved = await writerClient.send(new sdk.PutObjectCommand(batch));
+    const batchHead = await archive.send(new sdk.HeadObjectCommand({ Bucket, Key: batch.Key, VersionId: saved.VersionId, ChecksumMode: 'ENABLED' }));
+    expect(batchHead.ContentLength).toBe(large.length);
+    expect(batchHead.ChecksumSHA256).toBe(batch.ChecksumSHA256);
     const first = { ...object, VersionId };
     // Neither a different tenant nor an administrator naming an external
     // copy source may exercise the independent provider credentials.
@@ -721,7 +727,7 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     await archive.send(new sdk.PutObjectCommand({ ...object, Body: 'second' }));
     await o.writeFile(Bucket, '/' + Key, 'mounted');
     expect((await archive.send(new sdk.DeleteObjectCommand(object))).DeleteMarker).toBe(true);
-    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket }));
+    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket, Prefix: Key }));
     expect([list.Versions?.length, list.DeleteMarkers?.length]).toEqual([2, 1]);
     const old = await archive.send(new sdk.GetObjectCommand(first));
     expect(await old.Body!.transformToString()).toBe(Body);
@@ -748,6 +754,27 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     const rules = { Rules: [{ ID: 'old', Status: 'Enabled' as const, Filter: { Prefix: '' }, NoncurrentVersionExpiration: { NoncurrentDays: 7 } }] };
     await archive.send(new sdk.PutBucketLifecycleConfigurationCommand({ Bucket, LifecycleConfiguration: rules }));
     expect((await archive.send(new sdk.GetBucketLifecycleConfigurationCommand({ Bucket }))).Rules?.[0]?.NoncurrentVersionExpiration?.NoncurrentDays).toBe(7);
+    // Inspect the signed provider request without requiring a live KMS account.
+    const kmsKeyArn = 'arn:aws:kms:us-east-1:111122223333:key/12345678-1111-2222-3333-444455556666';
+    const received: Headers[] = [];
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      await req.arrayBuffer();
+      received.push(req.headers);
+      return new Response(null, { status: 403 });
+    } });
+    try {
+      const binding = JSON.parse(await fs.readFile(file, 'utf8'));
+      await fs.writeFile(file, JSON.stringify({ ...binding, kmsKeyArn, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
+      expect(received[0]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyArn);
+      expect(received[0]!.get('authorization')).toContain('x-amz-server-side-encryption-aws-kms-key-id');
+      await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ServerSideEncryption: 'AES256' }))).rejects.toThrow();
+      expect(received).toHaveLength(1);
+    } finally {
+      probe.stop(true);
+    }
     writerClient.destroy();
     archive.destroy();
   } finally {
