@@ -6969,6 +6969,9 @@ const CHARGE_TONE = {
   requires_action:    'border-amber-700 text-amber-400',
   canceled:           'border-zinc-700 text-zinc-500',
 };
+// Stripe's stored PDF link goes stale, so every PDF link asks the API, which
+// fetches the current link and redirects to it (GET /v1/billing/invoices/:id/pdf).
+const invoicePdfHref = (id) => API + '/v1/billing/invoices/' + encodeURIComponent(id) + '/pdf';
 const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', other: 'Other' };
 // The statuses GET /v1/billing/invoices?status= accepts, plus "all".
 const INVOICE_STATUS_FILTERS = [['', 'All statuses'], ['paid', 'Paid'], ['open', 'Open'], ['draft', 'Draft'], ['void', 'Void'], ['uncollectible', 'Uncollectible']];
@@ -7093,7 +7096,7 @@ function InvoicesPanel({ api, authedAt }) {
                           h('td', { className: 'text-right whitespace-nowrap' },
                             // rel=noopener on both: these are third-party (Stripe) origins.
                             inv.pdf_url && h('a', {
-                              href: inv.pdf_url, target: '_blank', rel: 'noopener noreferrer',
+                              href: invoicePdfHref(inv.id), target: '_blank', rel: 'noopener noreferrer',
                               className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
                             }, 'PDF'),
                             inv.pdf_url && inv.hosted_url && h('span', { className: 'text-zinc-700 mx-2' }, '·'),
@@ -7161,7 +7164,8 @@ function InvoicesPanel({ api, authedAt }) {
                         h('td', { className: 'text-right whitespace-nowrap' },
                           ch.invoice_pdf_url || ch.invoice_hosted_url
                             ? h('a', {
-                                href: ch.invoice_pdf_url || ch.invoice_hosted_url, target: '_blank', rel: 'noopener noreferrer',
+                                href: ch.invoice_id ? invoicePdfHref(ch.invoice_id) : (ch.invoice_pdf_url || ch.invoice_hosted_url),
+                                target: '_blank', rel: 'noopener noreferrer',
                                 className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
                               }, ch.invoice_number || 'invoice')
                             : h('span', { className: 'text-zinc-700 text-[12px]' }, '—'),

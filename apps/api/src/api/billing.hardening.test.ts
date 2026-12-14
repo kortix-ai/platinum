@@ -18,6 +18,7 @@
 
 import { test, expect, beforeEach, mock } from 'bun:test';
 import { Hono } from 'hono';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 const state: any = {
   packs: [{ id: 'starter', usd: 10 }] as any[],
@@ -52,12 +53,26 @@ const state: any = {
   orderBySession: {} as Record<string, any>,
   enforced: false,
   postpaid: false,
+  // Invoices the mirror holds, and what Stripe returns for a fresh retrieve.
+  invoiceRows: [] as any[],
+  invoiceRetrieve: [] as string[],
+  invoiceRetrieveImpl: null as null | ((id: string) => Promise<any>),
 };
 
+const pgDialect = new PgDialect();
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([{ orgId: 'org_a', stripeCustomerId: 'cus_1' }]); } };
   return {
-    db: { select: () => chain, execute: async (q: any) => { state.executed.push(q); return state.ledgerRows; } },
+    db: { select: () => chain, execute: async (q: any) => {
+      state.executed.push(q);
+      // getInvoice(org, id): answer like the real table, scoped by BOTH params.
+      let r: { sql: string; params: any[] } | null = null;
+      try { r = pgDialect.sqlToQuery(q); } catch { /* not a drizzle query */ }
+      if (r && r.sql.includes('FROM billing_invoices') && r.sql.includes('org_id =')) {
+        return state.invoiceRows.filter((row: any) => r!.params.includes(row.id) && r!.params.includes(row.org_id));
+      }
+      return state.ledgerRows;
+    } },
     sql: (s: any) => s, url: '',
   };
 });
@@ -91,6 +106,13 @@ mock.module('../stripe', () => ({
     customers: {
       create: async () => ({ id: 'cus_1' }),
       update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
+    },
+    invoices: {
+      retrieve: async (id: string) => {
+        state.invoiceRetrieve.push(id);
+        if (state.invoiceRetrieveImpl) return state.invoiceRetrieveImpl(id);
+        return { id, status: 'paid', invoice_pdf: 'https://pay.stripe.com/invoice/fresh/pdf', hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} };
+      },
     },
     checkout: {
       sessions: {
@@ -274,6 +296,9 @@ beforeEach(() => {
   state.billingConfigured = true;
   state.orderBySession = {};
   state.enforced = false;
+  state.invoiceRows = [];
+  state.invoiceRetrieve = [];
+  state.invoiceRetrieveImpl = null;
   state.postpaid = false;
 });
 
@@ -1111,4 +1136,57 @@ test('an order owned by ANOTHER org does not unlock the session either', async (
   state.orderBySession = { cs_test_other001: { id: 'bo_2', orgId: 'org_b' } };
   const r = await get('/checkout-session/cs_test_other001');
   expect(r.status).toBe(404);
+});
+
+// ── invoice PDF: always a fresh link, never another org's ──────────────────
+
+const INV_A = { id: 'in_a1', org_id: 'org_a', number: 'PT-0001', status: 'paid', amount_due_cents: 5000, amount_paid_cents: 5000,
+  currency: 'usd', hosted_url: 'https://invoice.stripe.com/i/stale', pdf_url: 'https://pay.stripe.com/invoice/stale/pdf',
+  source: 'purchase', order_id: null, topup_attempt_id: null, payment_intent_id: 'pi_1', issued_at: null, due_at: null, paid_at: null };
+
+test('the PDF link redirects to the link Stripe gives NOW, not the stale stored one', async () => {
+  // Prod 2026-12: a six-week-old stored invoice_pdf served Stripe's hosted-page
+  // HTML (745 bytes) instead of the PDF; a fresh retrieve gave a working link.
+  state.invoiceRows = [INV_A];
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://pay.stripe.com/invoice/fresh/pdf');
+  expect(state.invoiceRetrieve).toEqual(['in_a1']);
+});
+
+test('another org cannot pull an invoice through the PDF route, and Stripe is never asked', async () => {
+  state.invoiceRows = [INV_A];
+  as(OWNER_B);
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a member cannot download the org\'s invoices', async () => {
+  state.invoiceRows = [INV_A];
+  as(MEMBER_A);
+  expect((await get('/invoices/in_a1/pdf')).status).toBe(403);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a malformed id is a 404 before any lookup', async () => {
+  const r = await get('/invoices/x%27%20or%201=1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a Stripe outage is a 502, not a redirect to the stale link', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async () => { throw new Error('stripe down'); };
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(502);
+  expect(r.headers.get('location')).toBeNull();
+});
+
+test('an invoice with no PDF yet falls back to its hosted page', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async (id: string) => ({ id, status: 'open', invoice_pdf: null, hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} });
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://invoice.stripe.com/i/fresh');
 });

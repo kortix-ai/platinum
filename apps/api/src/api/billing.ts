@@ -33,7 +33,7 @@ import { getVolumeUsage } from '../volumeMeteringUsage';
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
-import { listInvoices, type InvoiceStatus } from '../billingInvoices';
+import { getInvoice, listInvoices, upsertInvoice, type InvoiceStatus } from '../billingInvoices';
 import { listOrgCharges } from '../orgCharges';
 import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
@@ -629,6 +629,49 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       })),
       total, offset, limit, has_more: offset + rows.length < total,
     });
+  })
+
+  // GET /v1/billing/invoices/:id/pdf — the invoice PDF, fresh from Stripe.
+  //
+  // The mirror's pdf_url cannot be handed out as-is: Stripe's invoice_pdf link
+  // goes stale (prod, 2026-12: a stored link six weeks old served the hosted
+  // page's 745-byte HTML instead of the PDF, while a fresh retrieve gave a
+  // working one). So the dashboard links here, and this asks Stripe for the
+  // current link and redirects to it. Cookie auth rides the same-origin
+  // navigation, so a plain <a href> works.
+  //
+  // The org check comes FIRST: the id arrives in a URL, and getInvoice() only
+  // finds invoices filed under the caller's org, so one org can never pull
+  // another's document through this route.
+  .get('/invoices/:id/pdf', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const id = c.req.param('id');
+    if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) return err(c, 404, 'not_found', 'invoice not found');
+    const row = await getInvoice(auth.orgId, id);
+    if (!row) return err(c, 404, 'not_found', 'invoice not found');
+    // One Stripe read per click. Bounded per org so a scripted loop cannot spend
+    // the account-wide Stripe rate budget the webhook and checkouts share.
+    if (!rateAllow(`invpdf:${auth.orgId}`, 1, 10)) {
+      return err(c, 429, 'rate_limited', 'too many invoice downloads, try again shortly');
+    }
+    if (!billingConfigured()) return err(c, 503, 'billing_unavailable', 'billing is not configured');
+    let fresh: any;
+    try {
+      fresh = await getStripe().invoices.retrieve(id);
+    } catch (e: any) {
+      console.warn(`[invoices] pdf link for ${id} could not be read from Stripe: ${e?.message ?? e}`);
+      return err(c, 502, 'upstream_error', 'the invoice could not be fetched from the payment provider, try again shortly');
+    }
+    // Keep the mirror's links current while we hold a fresh copy. Paperwork only:
+    // a failed write must not fail the download.
+    try { await upsertInvoice(fresh, { orgId: auth.orgId }); } catch (e: any) {
+      console.warn(`[invoices] mirror refresh for ${id} failed: ${e?.message ?? e}`);
+    }
+    const url = [fresh?.invoice_pdf, fresh?.hosted_invoice_url]
+      .find((u) => typeof u === 'string' && u.startsWith('https://'));
+    if (!url) return err(c, 404, 'not_found', 'this invoice has no document yet');
+    return c.redirect(url, 302);
   })
 
   // ── charges ────────────────────────────────────────────────────────────
