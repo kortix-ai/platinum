@@ -50,5 +50,86 @@ class ExecPriorityCheck(unittest.TestCase):
         self.assertIn("resize", c.boost_verdict([(100, 1000, 9, "resize", "yes")]))
 
 
+class FakeCtx:
+    """The parts of core.Ctx the check uses, against a control plane that takes the override and a host whose
+    journal says what `lines` returns."""
+
+    def __init__(self, admin_file):
+        self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
+        self.patches, self.timings, self.notes, self.n = [], {}, [], 0
+
+    def req(self, method, path, body=None, **kw):
+        if path == "/v1/auth/me":
+            return 200, {"orgId": "org_test"}, 5
+        if method == "PATCH" and path == "/internal/admin/org-overrides/org_test":
+            self.patches.append(body)
+            return 200, {"ok": True, "old": {}}, 5
+        return 404, {}, 5
+
+    def create(self):
+        self.n += 1
+        return f"sbx_T{self.n}", 900
+
+    def exec(self, sid, cmd):
+        return "", 0, 120.0
+
+    def time(self, name, ms):
+        self.timings.setdefault(name, []).append(ms)
+
+    def note(self, msg):
+        self.notes.append(msg)
+
+
+class ExecPriorityCheckRun(unittest.TestCase):
+    """The registered check, run end to end against FakeCtx: what it says with the agent's line, without it (the
+    setting off, or an agent without exec_priority.go), with no restore and with no host access."""
+
+    def setUp(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.admin = os.path.join(d, "admin")
+        with open(self.admin, "w") as f:
+            f.write("k\n")
+        self.saved = (c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep)
+        c.SETTLE_S, c.LINE_WAIT_S, c._sleep = 0, 0, lambda s: None
+
+    def tearDown(self):
+        c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep = self.saved
+
+    def run_with(self, lines):
+        c._host_lines = lambda ctx, sid: lines(sid)
+        ctx = FakeCtx(self.admin)
+        try:
+            return ctx, REGISTRY["sandbox.first_exec_priority"].fn(ctx), None
+        except Exception as e:  # noqa: BLE001 - the verdict under test
+            return ctx, None, e
+
+    def test_on_passes_and_puts_the_override_back(self):
+        ctx, out, err = self.run_with(lambda sid: f"[perf] {sid} restoreClone TOTAL=183ms\n"
+                                                  f"[perf] {sid} exec-priority weight=100->1000 held=96ms end=answered restored=yes")
+        self.assertIsNone(err)
+        self.assertEqual(out["restores"], 3)
+        self.assertEqual(ctx.patches, [{"set": {"restoreExecPriority": True}}, {"unset": ["restoreExecPriority"]}])
+        self.assertEqual(len(ctx.timings["first_exec"]), 3)
+
+    def test_off_fails(self):
+        ctx, _, err = self.run_with(lambda sid: f"[perf] {sid} restoreClone TOTAL=183ms")
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("no exec-priority line", str(err))
+        self.assertEqual(ctx.patches[-1], {"unset": ["restoreExecPriority"]})
+
+    def test_no_restore_or_no_host_skips(self):
+        _, _, err = self.run_with(lambda sid: "")
+        self.assertIsInstance(err, c.Skip)
+        self.assertIn("none of the 3 creates was a restore", str(err))
+
+        def no_host(sid):
+            raise c.Skip("no host access")
+        ctx, _, err = self.run_with(no_host)
+        self.assertIsInstance(err, c.Skip)
+        self.assertIn("host side was not read", str(err))
+        self.assertEqual(ctx.patches[-1], {"unset": ["restoreExecPriority"]})
+
+
 if __name__ == "__main__":
     unittest.main()

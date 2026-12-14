@@ -18,6 +18,7 @@ times are reported (first_exec, second_exec), not judged: a target with idle hos
 No operator credential: Skip (the setting is per org and off by default). No host access, or no create a restore:
 the commands are measured and timed, then Skip, as nothing else tells the setting on from off.
 """
+import os
 import re
 import shlex
 import time
@@ -28,10 +29,12 @@ from core import Fail, Skip, check
 FIELD = "restoreExecPriority"
 ROUNDS = 3
 SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
+LINE_WAIT_S = 20  # the agent writes the line when the RPC answers; the journal may lag it
 FACTOR = 10  # exec_priority.go execPriorityFactor
 WEIGHT_MAX = 10000  # cgroup v2's highest cpu.weight
 LINE = re.compile(r"(sbx_[0-9A-Za-z]+) exec-priority weight=(\d+)->(\d+) held=(\d+)ms end=(\S+) restored=(\S+)")
 RESTORE = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=")
+_sleep = time.sleep  # a seam for the offline run (test_sandbox_exec_priority.py)
 
 
 def parse_host(out, sid):
@@ -69,11 +72,11 @@ def _patch(ctx, admin, org, body):
 
 def _operator_key(ctx):
     """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
-    import os
     p = ctx.t.meta.get("admin_key_file")
     if not p or not os.path.exists(os.path.expanduser(p)):
         return None
-    return open(os.path.expanduser(p)).read().strip() or None
+    with open(os.path.expanduser(p)) as f:
+        return f.read().strip() or None
 
 
 def _host_lines(ctx, sid):
@@ -99,7 +102,7 @@ def sandbox_first_exec_priority(ctx):
     try:
         patched = _patch(ctx, admin, org, {"set": {FIELD: True}})
         old = patched.get("old") or {}
-        time.sleep(SETTLE_S)
+        _sleep(SETTLE_S)
         for _ in range(ROUNDS):
             sid, _ms = ctx.create()
             _, _, first = ctx.exec(sid, ["true"])
@@ -111,13 +114,12 @@ def sandbox_first_exec_priority(ctx):
             if host_note is not None:
                 continue
             try:
-                # The line is written when the RPC answers; give the journal a moment to have it.
-                deadline = time.time() + 20
+                deadline = time.monotonic() + LINE_WAIT_S
                 while True:
                     was_restore, boosts = parse_host(_host_lines(ctx, sid), sid)
-                    if not was_restore or boosts or time.time() > deadline:
+                    if not was_restore or boosts or time.monotonic() >= deadline:
                         break
-                    time.sleep(2)
+                    _sleep(2)
             except Skip as e:
                 host_note = str(e)
                 continue
