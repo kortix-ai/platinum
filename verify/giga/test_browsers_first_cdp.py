@@ -45,7 +45,7 @@ class FirstCdpCheck(unittest.TestCase):
         self.assertIn("put back: changed-meanwhile", c.line_verdict((2, 900, "prefault-done", "changed-meanwhile", 0)))
 
     def test_gap_verdict(self):
-        # Prod us-node1 without the headroom (2026-12-14): first opens 780-1030 ms, second 18-20 ms.
+        # A first connection held for seconds (illustrative values, over the 1500 ms liveness bound).
         self.assertIn("at the median", c.gap_verdict([1975, 1944, 2030], [20, 19, 18]))
         # The 2dfd6ae97 release gate's lane opens (headroom on, its throttle line passed): within the liveness bound.
         self.assertIsNone(c.gap_verdict([1098, 976, 941], [115, 116, 103]))
