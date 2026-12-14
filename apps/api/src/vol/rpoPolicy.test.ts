@@ -77,22 +77,22 @@ describe('the bounded RPO is on by default', () => {
   });
 
   test('a writable home (drive) mount carries it, without the older cliff; a read-only view does not', () => {
-    const home = volMountPayload(row({}), ref, 14, 'drive').policy;
+    const home = volMountPayload(row({}), ref, 14).policy;
     expect([home.rpoTargetS, home.rpoAlertS, home.reportSave, home.backpressureS]).toEqual([60, 60, true, undefined]);
-    const view = volMountPayload(row({ readOnly: true }), ref, 14, 'drive').policy;
+    const view = volMountPayload(row({ readOnly: true }), ref, 14).policy;
     expect([view.rpoTargetS, view.reportSave]).toEqual([undefined, undefined]);
   });
 
   test('a host older than vol_v 12 gets none of it', () => {
     expect(mountPolicy(ORG, 11, true, 1).rpoTargetS).toBe(undefined);
-    expect(volMountPayload(row({}), ref, 11, 'drive').policy.rpoTargetS).toBe(undefined);
+    expect(volMountPayload(row({}), ref, 11).policy.rpoTargetS).toBe(undefined);
   });
 
   test("the org's off switch is said (-1): a host from M0 on would otherwise apply its default", async () => {
     await seed([{ key: K.ORG_OVERRIDES, value: { [ORG]: { volRpo: false } } }]);
     try {
-      expect(volMountPayload(row({}), ref, 14, 'drive').policy.rpoTargetS).toBe(-1);
-      expect(volMountPayload(row({ mountPath: '/' }), ref, 14, 'git').policy.rpoTargetS).toBe(-1);
+      expect(volMountPayload(row({}), ref, 14).policy.rpoTargetS).toBe(-1);
+      expect(volMountPayload(row({ mountPath: '/' }), ref, 14).policy.rpoTargetS).toBe(-1);
       expect(mountPolicy(ORG, 14, true, 1).reportSave).toBe(undefined);
     } finally {
       await seed();

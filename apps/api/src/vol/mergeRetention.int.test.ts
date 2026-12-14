@@ -51,13 +51,13 @@ afterAll(async () => {
  * 10-minute bucket), and an ended mount whose base and given commit are head
  * commits 3 hours old, neither the newest in its bucket: retention thins both.
  */
-async function busyVolume(syncMode: 'git' | 'drive' = 'git') {
+async function busyVolume() {
   const { newCommitId, newVolumeId, newMountId } = await import('./paths');
   const id = newVolumeId();
   vols.push(id);
   const now = Date.now();
-  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 1, 120, ${syncMode})`;
+  await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'d'.repeat(64)}, ${hostId}, 1, 120)`;
   const head: Array<{ id: string; at: number }> = [];
   for (let k = 119; k >= 0; k--) {
     const c = newCommitId();
@@ -119,8 +119,8 @@ async function retentionPass(only: string[]) {
   return runRetention(Date.now(), async (id, now, opts) => (only.includes(id) ? retainVolume(id, now, opts) : 0));
 }
 
-dbTest('a queued job pins its base and, in drive mode, the commit its mount was given', async () => {
-  const v = await busyVolume('drive');
+dbTest('a queued job pins its base and the commit its mount was given', async () => {
+  const v = await busyVolume();
   const s = await side(v.id, v.mount, v.base);
   const j = await job(v.id, s, 'pending');
   await retainTwice(v.id);
@@ -133,13 +133,12 @@ dbTest('a queued job pins its base and, in drive mode, the commit its mount was 
   expect(e[v.given]).toBe(true);
 });
 
-dbTest('a parked job pins its base; a superseded one pins only its side', async () => {
+dbTest('a parked job pins its base and the commit its mount was given; a superseded one pins only its side', async () => {
   const v = await busyVolume();
   const s = await side(v.id, v.mount, v.base);
   const j = await job(v.id, s, 'failed');
   await retainTwice(v.id);
-  expect((await expired([v.base]))[v.base]).toBe(false);
-  expect((await expired([v.given]))[v.given]).toBe(true);
+  expect(await expired([v.base, v.given])).toEqual({ [v.base]: false, [v.given]: false });
   await pg`UPDATE volume_merge_jobs SET superseded_at = now() WHERE id = ${j}`;
   await retainTwice(v.id);
   expect(await expired([v.base, s])).toEqual({ [v.base]: true, [s]: false });
@@ -302,7 +301,7 @@ dbTest('dispatch parks a job whose base was purged and merges the next one', asy
 });
 
 dbTest('drive mode: a purged commit the mount was given parks the job rather than merging without it', async () => {
-  const v = await busyVolume('drive');
+  const v = await busyVolume();
   const s = await side(v.id, v.mount, v.base);
   const j = await job(v.id, s, 'pending');
   await pg`UPDATE volume_commits SET purged_at = now(), expired_at = now() WHERE id = ${v.given}`;
@@ -315,7 +314,7 @@ dbTest('drive mode: a purged commit the mount was given parks the job rather tha
 });
 
 dbTest('drive mode: an ended mount stays while its parked job can land; without it the job is not merged', async () => {
-  const v = await busyVolume('drive');
+  const v = await busyVolume();
   await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '31 days' WHERE id = ${v.mount}`;
   const j = await job(v.id, await side(v.id, v.mount, v.base), 'failed', { finishedDaysAgo: 31 });
   await retentionPass([v.id]);
@@ -327,7 +326,7 @@ dbTest('drive mode: an ended mount stays while its parked job can land; without 
   expect((await pg`SELECT 1 FROM volume_mounts WHERE id = ${v.mount}`).length).toBe(0);
 
   // A row lost anyway: the given cannot be read, so the job parks.
-  const w = await busyVolume('drive');
+  const w = await busyVolume();
   const k = await job(w.id, await side(w.id, w.mount, w.base), 'pending');
   await pg`DELETE FROM volume_mounts WHERE id = ${w.mount}`;
   expect(await dispatchMerge(w.id)).toBeNull();
@@ -355,7 +354,7 @@ dbTest('drive mode: a mount whose host was declared lost keeps what it was given
   // lost but not ended (markHostMountsLost): the host may come back with the
   // VM still writing, and nothing reports such a mount mounted again until it
   // next closes. Its side commit, made days later, merges against both.
-  const v = await busyVolume('drive');
+  const v = await busyVolume();
   const lostHost = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE volume_mounts SET state = 'mounted', unmounted_at = NULL, host_id = ${lostHost} WHERE id = ${v.mount}`;
   await pg`UPDATE hosts SET state = 'lost' WHERE id = ${lostHost}`;
@@ -393,7 +392,7 @@ dbTest('drive mode: a lost mount its host comes back serving is mounted again an
   // writing and lists it in the heartbeat's volSave. Left lost, drive sync
   // never moved its given on, so every later commit merged against a commit
   // retention had purged by then: each one parked and its host gave it up.
-  const v = await busyVolume('drive');
+  const v = await busyVolume();
   const back = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 3 WHERE id = ${back}`;
   const tpl = await makeTemplate(pg);
@@ -440,7 +439,7 @@ dbTest('an ended mount its host still commits through keeps its base, given and 
   // Ended (its sandbox deleted, say) while its host kept the mount and went
   // on committing: the last dirty figure it reported was 0, so the dirty pin
   // did not hold. Its next commit merges against the same base and given.
-  const v = await busyVolume('drive');
+  const v = await busyVolume();
   await pg`UPDATE volume_mounts SET unmounted_at = now() - interval '2 days', last_commit_at = now() - interval '1 hour', dirty_bytes = 0 WHERE id = ${v.mount}`;
   await retainTwice(v.id);
   expect(await expired([v.base, v.given])).toEqual({ [v.base]: false, [v.given]: false });

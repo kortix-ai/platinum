@@ -639,9 +639,8 @@ export const volumesRoute = new Hono<Env>()
     const name = c.req.param('v');
     const body = await jsonObjectBody(c.req);
     // The sync_mode in the body or the query is accepted and ignored: a new
-    // volume gets vol/service.ts SYNC_MODE, and an existing one is opened in
-    // whatever mode it has (a volume made before keeps 'git' until the
-    // converter moves it), never a 409.
+    // volume gets vol/service.ts SYNC_MODE, and an existing one is opened as
+    // it is, never a 409.
     const asked = body.sync_mode ?? c.req.query('sync_mode');
     // The volume's own history retention, for a create; null or absent opens
     // whatever exists. One that names a retention gets a volume with that
@@ -2385,7 +2384,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const enq = prepared!.sharedfs
         ? await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: SHARE_ATTACH_OP, payload: sharedfsAttachPayload(asInserted) } as any, tx)
         : await hostCommandInsert({ hostId: locked.hostId, sandboxId: sbx.id, op: 'volume.mount', payload: { sandboxId: sbx.id, mount: volMountPayload(asInserted, prepared!.commit,
-            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), prepared!.vol.syncMode, volumeFormat(prepared!.vol), undefined, prepared!.vol.forkedFromVolumeId != null) } } as any, tx);
+            locked.hostId === sbx.hostId && hostFacts ? hostFacts.volV : await hostVolV(locked.hostId, tx), volumeFormat(prepared!.vol), prepared!.vol.durability, prepared!.vol.mountPath) } } as any, tx);
       const cmd = enq.id;
       const checks = [...beside.queries, ...release, ...(writers?.queries ?? []), ...images.queries];
       const nb = beside.queries.length;

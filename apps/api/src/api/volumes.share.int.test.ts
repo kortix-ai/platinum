@@ -18,7 +18,7 @@ objectStorageForFile();
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'b'.repeat(64);
-let ORG = '', hostId = '', tpl = '', volId = '', volName = '', gitVolId = '';
+let ORG = '', hostId = '', tpl = '', volId = '', volName = '';
 const volIds: string[] = [];
 const sbxIds: string[] = [];
 
@@ -75,7 +75,6 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP}, unarchive_refs_v = 1 WHERE id = ${hostId}`;
   tpl = await makeTemplate(pg);
   volId = await makeVolume('drive'); volName = volId.toLowerCase();
-  gitVolId = await makeVolume('git');
 });
 
 afterAll(async () => {

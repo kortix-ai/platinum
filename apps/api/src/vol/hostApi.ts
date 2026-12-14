@@ -1087,7 +1087,7 @@ export async function hostMountHead(hostId: string, mountId: string, q: { afterJ
     const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
     if (!vol || !head) return { status: 404, body: { error: 'volume has no head', code: 'volume_not_found' } };
     let servedSeq = head.seq;
-    if (row.m.subPath && q.from && COMMIT_ID_RE.test(q.from) && vol.syncMode === 'drive') {
+    if (row.m.subPath && q.from && COMMIT_ID_RE.test(q.from) && vol.mountPath !== '/') {
       // A drive sync of a mount that shows `from` (a host that sends it
       // takes an earlier head's image and a "deriving" answer): never held
       // on the head's derivation (mounts.ts syncSubimage).

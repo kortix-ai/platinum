@@ -45,7 +45,7 @@ async function sourceVolume(orgId: string, logical: number, name?: string) {
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format,
                                 commit_seq, durable_seq, sync_mode, gateway_host_id, region, logical_bytes, file_count)
            VALUES (${id}, ${orgId}, ${name ?? `src-${id.slice(-12).toLowerCase()}`}, 'vol', 'vold', 'volume', 'available', 10, ${10 * GIB}, ${fp}, 2,
-                   1, 1, 'git', ${hostId}, 'test-dc', ${logical}, 1234)`;
+                   1, 1, 'drive', ${hostId}, 'test-dc', ${logical}, 1234)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, meta_flushed, logical_bytes, file_count)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'api', 'system', ${sha('5')}, ${sha('6')}, ${10 * GIB}, true, true, ${logical}, 1234)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;

@@ -314,7 +314,6 @@ dbTest('with the flag turned off, a fork still carries a copy of the box\'s exis
 /** A sandbox with no root volume, in `state`, with a volume mounted exclusively at /workspace. */
 async function templateBox(state: string, mountState: string) {
   const work = await volume(false);
-  await pg`UPDATE volumes SET sync_mode = 'git' WHERE id = ${work.id}`;
   const T = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state });
   const workMount = await mount(T, work, '/workspace', { exclusive: true, state: mountState });
   return { T, work, workMount };
@@ -323,7 +322,6 @@ async function templateBox(state: string, mountState: string) {
 dbTest('a sandbox that boots from its template mounts a volume exclusively; the next create is told who holds it, and to retry once it is deleted', async () => {
   auth = keyAuth(null);
   const work = await volume(false);
-  await pg`UPDATE volumes SET sync_mode = 'git' WHERE id = ${work.id}`;
   const spec = { '/workspace': { volume: work.name, exclusive: true, share: 'private' } };
   const a = await post('/v1/sandboxes', { template: TPL, volumes: spec });
   expect(a.status, JSON.stringify(a.body)).toBeLessThan(300);

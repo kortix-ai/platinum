@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drop-git-sync-paths",
+  "pr": 4401,
+  "commit": "153b20d5b185c2bbd5241f804b1ff61fe2853351",
+  "claim": "The retirement migration refuses a live Git data volume. After the drain it rejects stale Git writes and keeps root disks out of automatic sync.",
+  "metrics": [
+    {
+      "name": "Stale Git writes accepted for an existing block data volume",
+      "unit": "writes",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "PostgreSQL 16 with Bun 1.4.2. Ran blockDriveOnly.int.test.ts before and after migration 0261. The first UPDATE succeeded before the guard and failed with SQLSTATE 23514 afterward."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/vol/blockDriveOnly.int.test.ts (8 pass, 103 assertions)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Using the schema through 0260 the stale Git UPDATE unexpectedly succeeded. Seven tests passed and one failed."
+    },
+    {
+      "id": "apps/api volume suites changed by retirement",
+      "kind": "integration",
+      "command": "Bun 1.4.2, PostgreSQL 16. Each of the 44 affected test files ran separately. 425 passed and the four skipped forkGrow cases passed separately on a local Moto S3 emulator. The final check repeated conversion, retention, history and database budget tests with 58 passes.",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_sync_mode.py::volume.sync_mode_ignored",
+      "kind": "giga",
+      "command": "python3 ast.parse of the file from #4398, which registers volume.sync_mode_ignored (POST/PUT/PATCH with sync_mode answer drive); the live run, python3 giga.py run --only volume.sync_mode_ignored, needs a live API",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "153b20d5b185c2bbd5241f804b1ff61fe2853351",
+      "result": "pass",
+      "detail": "Migration refused a seeded live Git data volume, then applied after switching the fixture to Drive. All eight mode and mount tests passed with the guard in place.",
+      "source": "Local PostgreSQL 16, bun run db:migrate and bun test ./src/vol/blockDriveOnly.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "any prod or lane run",
+      "why": "Full retirement requires a completed drain in every target database. Only disposable local data was changed."
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Runs once the conversion is done and the PR is ready; the gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Roll back the binary to the drain release while keeping Drive data and the constraint. A return to Git writes requires a separate forward migration after all retirement binaries have stopped.",
+  "links": [
+    "apps/api/src/vol/mounts.ts",
+    "apps/api/src/vol/blockDriveOnly.int.test.ts"
+  ]
+}

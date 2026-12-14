@@ -40,7 +40,7 @@ beforeAll(async () => {
     const vol = newVolumeId(); const c1 = newCommitId(); const c2 = newCommitId();
     VOLS.push(vol);
     await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, gateway_host_id, vol_format, commit_seq, sync_mode)
-             VALUES (${vol}, ${ORG}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, ${HOST}, ${i === 2 ? 2 : 1}, 2, ${i === 1 ? 'drive' : 'git'})`;
+             VALUES (${vol}, ${ORG}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${'c'.repeat(64)}, ${HOST}, ${i === 2 ? 2 : 1}, 2, 'drive')`;
     await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, sub_path, image_sha, index_sha, size_bytes, s3_written, stats, created_at)
              VALUES (${c1}, ${vol}, ${ORG}, 1, true, 'init', 'system', '', ${sha('1')}, ${sha('2')}, 1073741824, true, '{}'::jsonb, now() - interval '1 hour'),
                     (${c2}, ${vol}, ${ORG}, 2, true, 'fast', 'system', '', ${sha('3')}, ${sha('4')}, 9007199254740, true,
@@ -93,10 +93,10 @@ dbTest('bootReads returns exactly what drizzle\'s own selects return, every colu
   expect(full.syncedHeadSeq).toBe(9007199254740);
   expect(full.errorDetail).toEqual({ why: 'test', n: [1, 2] });
   // Each volume with its head commit row.
-  const vs = await db.select({ id: volumes.id, syncMode: volumes.syncMode, durability: volumes.durability, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits, forkedFrom: volumes.forkedFromVolumeId, fsType: volumes.fsType })
+  const vs = await db.select({ id: volumes.id, mountPath: volumes.mountPath, durability: volumes.durability, volFormat: volumes.volFormat, headCommitId: volumes.headCommitId, head: volumeCommits, fsType: volumes.fsType })
     .from(volumes).leftJoin(volumeCommits, eq(volumeCommits.id, volumes.headCommitId)).where(inArray(volumes.id, VOLS));
   expect(got.modes.size).toBe(3);
-  for (const v of vs) expect(got.modes.get(v.id)).toEqual({ fork: v.forkedFrom != null, syncMode: v.syncMode, durability: v.durability, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head, fsType: v.fsType });
+  for (const v of vs) expect(got.modes.get(v.id)).toEqual({ mountPath: v.mountPath, durability: v.durability, volFormat: v.volFormat, headCommitId: v.headCommitId, head: v.head, fsType: v.fsType });
   // The host's capability and the sandbox's disk and org.
   expect(got.volV).toBe(14);
   expect(got.sbx).toEqual({ disk_gb: expect.any(Number), org_id: ORG });

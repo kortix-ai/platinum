@@ -192,11 +192,12 @@ dbTest('one round trip is fenced and refused like the full path, and writes noth
   } finally {
     await pg`UPDATE hosts SET vol_v = ${VOL_V_DRIVE_LOG_INLINE} WHERE id = ${hostA}`;
   }
-  await pg`UPDATE volumes SET sync_mode = 'manual' WHERE id = ${v}`;
+  // A root disk's volume keeps no change log (its mount is its one writer).
+  await pg`UPDATE volumes SET mount_path = '/' WHERE id = ${v}`;
   try {
     expect((await append(hostA, 3, unrecorded('d'))).body.code).toBe('not_drive_writer');
   } finally {
-    await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v}`;
+    await pg`UPDATE volumes SET mount_path = NULL WHERE id = ${v}`;
   }
   await pg`UPDATE volume_mounts SET read_only = true WHERE id = ${m}`;
   expect((await append(hostA, 3, unrecorded('r'))).body.code).toBe('not_drive_writer');

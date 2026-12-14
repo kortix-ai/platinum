@@ -53,7 +53,7 @@ async function volume(o: { durability?: string; syncMode?: string; unique?: numb
   const name = `vv-${RUN.toLowerCase()}-${n}`;
   await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, unique_bytes, swept_at, durability, sync_mode)
             VALUES (${id}, ${ORG}, ${name}, 10, 'available', 'vol', 'vold', ${o.unique ?? 1000}, now() - interval '2 hours',
-                    ${o.durability ?? 'async'}, ${o.syncMode ?? 'git'})`;
+                    ${o.durability ?? 'async'}, ${o.syncMode ?? 'drive'})`;
   return { id, name };
 }
 

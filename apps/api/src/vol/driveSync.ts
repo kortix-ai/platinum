@@ -1,10 +1,10 @@
-// Drive mode: a volume whose mounts stay in step on their own.
+// Drive sync: every volume's mounts stay in step on their own (all but a
+// root disk's and an exclusive mount's, which are the volume's one writer).
 //
-// Pushing is the mount's background commit, as in git mode. Pulling is this
-// file: when a drive volume's head moves, every live mount that does not serve
+// Pushing is the mount's background commit. Pulling is this file: when a drive volume's head moves, every live mount that does not serve
 // that head yet gets a volume.sync. The host commits what the mount holds,
 // then writes the head's changes into the running filesystem file by file, so
-// a program with files open is never in the way (a git-mode pull swaps the
+// a program with files open is never in the way (an explicit pull swaps the
 // whole disk and refuses while anything is open).
 //
 // A mount has at most one sync waiting: the host reads the newest head when
@@ -69,7 +69,7 @@ async function enqueueStale(where: ReturnType<typeof sql>, holdInFlight = false)
        AND NOT m.exclusive AND m.mount_path <> '/'
        -- A mount pinned to a ref shows that commit, never the head.
        AND m.pinned_commit_id IS NULL
-       AND v.sync_mode = 'drive' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
+       AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL AND v.head_commit_id IS NOT NULL
        AND h.vol_v >= ${DRIVE_SYNC_MIN_VOL_V}
        AND COALESCE(m.sub_current_commit_id, m.mounted_commit_id) IS DISTINCT FROM v.head_commit_id
        AND m.last_commit_id IS DISTINCT FROM v.head_commit_id

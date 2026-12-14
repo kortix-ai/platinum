@@ -120,8 +120,7 @@ const text = (t: string): TextContent => ({ type: 'text', text: t });
 const VOLUME_SYNC_NOTE =
   "A mount of a type block volume syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
-  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
-  + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
+  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name).';
 
 /** No volume is mounted at the path a sandbox_volume_* call named. */
 class MountMissing extends Error {
@@ -2220,7 +2219,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
       + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
       + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
-      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), '
+      + 'dry_run=true only checks. Refused with a code: '
       + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
       + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
       + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',

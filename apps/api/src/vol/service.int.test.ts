@@ -29,7 +29,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function volume(name: string, syncMode = 'git'): Promise<{ vol: VolumeRecord; head: CommitRecord }> {
+async function volume(name: string, syncMode = 'drive'): Promise<{ vol: VolumeRecord; head: CommitRecord }> {
   const id = newVolumeId();
   const head = newCommitId();
   vols.push(id);
@@ -64,16 +64,15 @@ dbTest('a burst of new tags stops exactly at the cap', async () => {
 dbTest('a PATCH whose rename is refused changes nothing; sync_mode is not a setting', async () => {
   const taken = `taken-${Date.now()}`;
   await volume(taken);
-  const { vol } = await volume(`patch-${Date.now()}`, 'git');
+  const { vol } = await volume(`patch-${Date.now()}`, 'drive');
   const row = async () => (await pg`SELECT name, durability, sync_mode FROM volumes WHERE id = ${vol.id}`)[0]!;
   await expect(updateVolume(vol, { name: taken, durability: 'fsync' })).rejects.toMatchObject({ status: 409, code: 'volume_exists' });
-  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
+  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'drive' });
   await expect(updateVolume(vol, { name: 'bad name!', durability: 'fsync' })).rejects.toMatchObject({ status: 400 });
-  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'git' });
+  expect(await row()).toMatchObject({ name: vol.name, durability: 'async', sync_mode: 'drive' });
   const ok = await updateVolume(vol, { name: `${vol.name}-2`, durability: 'fsync' });
   expect(ok).toMatchObject({ renamed: true, durabilityChanged: true });
-  // Only the converter (vol/convertSyncMode.ts) moves a git volume.
-  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'git' });
+  expect(await row()).toMatchObject({ name: `${vol.name}-2`, durability: 'fsync', sync_mode: 'drive' });
 });
 
 dbTest('a history cursor must be a commit of this volume', async () => {

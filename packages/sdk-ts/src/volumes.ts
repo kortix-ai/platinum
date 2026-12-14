@@ -104,7 +104,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** `drive`: syncs on its own and keeps both versions on a conflict (every new volume). `git`: a volume made before that changes only on commit and pull, until it is converted. */
+  /** Deprecated, data only: `drive` on every new volume. `git` on rows written before; it no longer changes how a volume syncs. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
@@ -1251,7 +1251,7 @@ export class Volume {
    * running sandboxes are switched without a restart. `'shared'` takes a block volume in drive sync mode;
    * `'block'` takes a shared volume. Returns the run (`state: 'running'`): read it
    * with `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
-   * 409 `already_shared`, `already_block`, `not_drive_mode` (detach all mounts and wait for the platform to convert this legacy volume to drive),
+   * 409 `already_shared`, `already_block`,
    * `temporary_volume`, `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`,
    * `guest_cannot_share`, `host_cannot_share`, `too_large`, `block_head_gone`, `convert_in_progress`;
    * 503 `sharedfs_unavailable`, `volume_not_ready`.

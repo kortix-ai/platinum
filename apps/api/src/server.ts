@@ -3623,6 +3623,12 @@ const port = parseInt(process.env.PORT ?? '3000');
 // triggers the exit. See db/client.ts preflightDB().
 if (import.meta.main) {
   await preflightDB();
+  // A partial rollout must never reinterpret a Git mount as a Drive writer.
+  // Only a validated constraint proves the drain and fences late Git writes.
+  const [driveGuard] = await sql`SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.volumes'::regclass AND conname = 'volumes_block_drive_ck'
+      AND contype = 'c' AND convalidated`;
+  if (!driveGuard) throw new Error('Refusing to serve without volumes_block_drive_ck. Complete the quiet Git-to-Drive drain and apply migrations first.');
   // Only the serving process: a script's idle pools say nothing about requests (db/client.ts).
   startPoolMonitor();
 }

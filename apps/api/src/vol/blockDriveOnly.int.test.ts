@@ -6,11 +6,9 @@
 // mount is sent the drive payload (synced into, change log), a commit is
 // "save now", a head move sends the mount a volume.sync, health answers, and
 // DELETE with missing_ok removes it. A fork is drive, and a mount pinned to a
-// ref works on a drive volume. A volume made before in 'git' mode keeps
-// syncing as git until the converter (convertSyncMode.ts) moves it, which it
-// does only while the volume is quiet; then it mounts and syncs the one way,
-// and a rollback moves it back. The test plays the host; object copies are
-// stubbed.
+// ref works on a drive volume. The database fences late Git writes
+// without rejecting root disks. The test plays the host;
+// object copies are stubbed.
 process.env.PT_S3_BUCKET ??= 'block-drive-only-test';
 process.env.PT_S3_ENDPOINT ??= 'http://127.0.0.1:9';
 process.env.PT_S3_ACCESS_KEY ??= 'test';
@@ -21,7 +19,7 @@ import { Hono } from 'hono';
 import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { objectStorageForFile } from '../test/objectStorage';
-import { newCommitId, newMergeJobId, newVolumeId } from './paths';
+import { newCommitId, newVolumeId } from './paths';
 objectStorageForFile();
 
 const pg = intPg();
@@ -187,26 +185,24 @@ for (const [label, body] of [['{"sync_mode":"git"}', '{"sync_mode":"git"}'], ['{
 }
 
 /**
- * A volume as one made before every block volume was drive, in `mode` (default git): an init
- * head, no mounts. Its size is the org's new-volume size, so a fork of it is
+ * A block volume with an init head and no mounts. Its size is the org's new-volume size, so a fork of it is
  * not grown (service.ts forkVolume) and only copies (stubbed here).
  */
-async function legacyVolume(mode: 'git' | 'drive' = 'git'): Promise<{ id: string; name: string; head: string }> {
+async function legacyVolume(root = false): Promise<{ id: string; name: string; head: string }> {
   const { volLimits } = await import('../config');
   const bytes = volLimits(ORG).volNewGiB * 1073741824;
   const id = newVolumeId();
-  const name = `onemode-legacy-${mode}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const name = `onemode-legacy-${root ? 'root' : 'drive'}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const head = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', ${bytes / 1073741824}, ${bytes}, ${fp}, ${hostId}, 2, 1, ${mode})`;
+             gateway_host_id, vol_format, commit_seq, sync_mode, mount_path)
+           VALUES (${id}, ${ORG}, ${name}, 'vol', 'vold', 'volume', 'available', ${bytes / 1073741824}, ${bytes}, ${fp}, ${hostId}, 2, 1, ${root ? 'git' : 'drive'}, ${root ? '/' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${head}, ${id}, ${ORG}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, ${bytes}, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   return { id, name, head };
 }
-const legacyGitVolume = () => legacyVolume('git');
 
 dbTest('POST makes a drive block volume whatever sync_mode says; "git" or junk is never a 400', async () => {
   const stamp = Date.now().toString(36);
@@ -235,8 +231,8 @@ dbTest('a row inserted without sync_mode gets the column default, drive', async 
   expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('drive');
 }, 30_000);
 
-dbTest('a fork of a git volume is drive', async () => {
-  const src = await legacyGitVolume();
+dbTest('a data fork of a root volume is drive', async () => {
+  const src = await legacyVolume(true);
   const r = await json('POST', `/v1/volumes/${src.name}/fork`, JSON.stringify({ name: `${src.name}-f` }));
   expect(r.status, await r.clone().text()).toBe(201);
   const f = await r.json() as any;
@@ -245,7 +241,7 @@ dbTest('a fork of a git volume is drive', async () => {
 }, 60_000);
 
 dbTest('a mount pinned to a ref of a drive volume shows its commit, and a head move passes it over', async () => {
-  const { id, name, head } = await legacyVolume('drive');
+  const { id, name, head } = await legacyVolume();
   const { sbx, payload } = await mount(name, { read_only: true, ref: head });
   expect(payload.mount.readOnly).toBe(true);
   expect(payload.mount.view).toBeUndefined();
@@ -254,154 +250,23 @@ dbTest('a mount pinned to a ref of a drive volume shows its commit, and a head m
   await remove(name, id);
 }, 120_000);
 
-dbTest('a git volume keeps git until converted; the converter waits for it to be quiet, then it syncs the one way; rollback moves it back', async () => {
-  const { convertVolumeSyncMode, listSyncModeCandidates, syncModeReport } = await import('./convertSyncMode');
-  const { id, name } = await legacyGitVolume();
-  // Opened by PUT with any mode: stays git, never a 409.
-  for (const body of ['{"sync_mode":"drive"}', '{"sync_mode":"git"}', '{}']) {
-    const r = await json('PUT', `/v1/volumes/${name}`, body);
-    expect(r.status).toBe(200);
-    expect((await r.json() as any).sync_mode).toBe('git');
-  }
-  // Mounted while git: the git payload, and a head move sends no sync.
-  const first = await mount(name);
-  expect(first.payload.mount.drive).toBeUndefined();
-  expect(first.payload.mount.policy.driveLog).toBeUndefined();
-  expect(await headMoves(id, first.sbx)).toBe(0);
-  // Not quiet: the dry-run report and the converter both say why, and nothing changes.
-  const report = syncModeReport(await listSyncModeCandidates([ORG]));
-  expect(report.orgs[0]).toMatchObject({ orgId: ORG, openForks: 1, blocked: { live_mount: 1 } });
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
-  // A parked mount can resume the original Git policy. Only detachment ends it.
-  await pg`UPDATE volume_mounts SET state = 'parked' WHERE volume_id = ${id}`;
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'detach_parked_mount' });
-  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE volume_id = ${id}`;
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'root_disk' });
-  await pg`UPDATE volume_mounts SET mount_path = '/workspace', state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id}`;
-  const side = newCommitId(), job = newMergeJobId();
-  const [mrow] = await pg`SELECT id FROM volume_mounts WHERE volume_id = ${id}`;
-  // Even after the row ended, a late host save can open an intent.
-  const { beginIntentGuarded } = await import('./commits');
-  const pending = await beginIntentGuarded({ volumeId: id, mountId: mrow!.id, hostId, commitId: side });
-  expect(pending).not.toBeNull();
-  try {
-    expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'commit_in_flight' });
-  } finally {
-    await pg`DELETE FROM volume_commit_intents WHERE volume_id = ${id}`;
-  }
-  await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, base_id, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written)
-           SELECT ${side}, ${id}, ${ORG}, false, 'side', head_commit_id, 'sandbox', ${mrow!.id}, ${sha('5')}, ${sha('6')}, 1073741824, true FROM volumes WHERE id = ${id}`;
-  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${job}, ${id}, ${side}, 'pending')`;
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'blocked', blocker: 'unmerged_commits' });
-  expect(syncModeReport(await listSyncModeCandidates([ORG])).orgs[0]).toMatchObject({ unmergedCommits: 1, openForks: 0 });
-  await pg`UPDATE volume_merge_jobs SET state = 'done', finished_at = now() WHERE id = ${job}`;
-  // Quiet after detach and merge. Running again is a no-op.
-  expect(await convertVolumeSyncMode(id, 'drive', { dryRun: true })).toMatchObject({ outcome: 'converted', from: 'git' });
-  expect((await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode).toBe('git');
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'converted', from: 'git', to: 'drive' });
-  expect(await convertVolumeSyncMode(id)).toMatchObject({ outcome: 'already' });
-  expect((await listSyncModeCandidates([ORG])).map((r) => r.volumeId)).not.toContain(id);
-  // History is untouched, and the next mount is the one mode.
-  const hist = await json('GET', `/v1/volumes/${name}/commits`);
-  expect(hist.status).toBe(200);
-  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id}`;
-  const next = await mount(name);
-  expectDrivePayload(next.payload);
-  expect(await headMoves(id, next.sbx)).toBe(1);
-  // Rollback: blocked while mounted, then back to git once quiet.
-  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'live_mount' });
-  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} AND unmounted_at IS NULL`;
-  await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${next.sbx} AND status = 'pending'`;
-  const { claimMoveLease } = await import('./driveToShared');
-  const lease = await claimMoveLease(id);
-  expect(lease).not.toBeNull();
-  try {
-    expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
-  } finally { await lease!.release(); }
-  await pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen) VALUES (${id}, '[]', true)`;
-  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
-  await pg`DELETE FROM volume_move_recovery WHERE volume_id = ${id}`;
-  expect(await convertVolumeSyncMode(id, 'git')).toMatchObject({ outcome: 'converted', from: 'drive', to: 'git' });
-  await remove(name, id);
-}, 120_000);
-
-dbTest('a late Git save after the switch merges under Drive conflict rules', async () => {
-  const { convertVolumeSyncMode } = await import('./convertSyncMode');
-  const { beginIntentGuarded, submitCommit } = await import('./commits');
-  const { id, name, head } = await legacyGitVolume();
-  const { sbx } = await mount(name);
-  const [row] = await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE volume_id = ${id} RETURNING id`;
-  expect((await convertVolumeSyncMode(id)).outcome).toBe('converted');
-  await headMoves(id, sbx);
-  const save = { volumeId: id, hostId, mountId: row!.id, commitId: newCommitId(), baseCommitId: head };
-  const intent = await beginIntentGuarded(save);
-  expect(intent).not.toBeNull();
-  expect((await convertVolumeSyncMode(id, 'git')).blocker).toBe('commit_in_flight');
-  const result = await submitCommit({ ...save, intentId: intent!.intentId, imageSha: sha('3'), indexSha: sha('4'),
-    sizeBytes: 1073741824, logicalBytes: 4096, fileCount: 1, authorKind: 'sandbox' });
-  expect(result.outcome).toBe('queued');
-  for (let i = 0; i < 100; i++) {
-    const [cmd] = await pg`SELECT c.payload FROM volume_merge_jobs j JOIN host_commands c ON c.id = j.command_id
-      WHERE j.volume_id = ${id} AND j.side_commit_id = ${save.commitId}`;
-    if (cmd) {
-      expect(cmd.payload.jobs[0].keepBoth).toBe(true);
-      expect((await convertVolumeSyncMode(id, 'git')).outcome).toBe('blocked');
-      return;
-    }
-    await Bun.sleep(20);
-  }
-  throw new Error('late save never reached the merge worker');
-}, 30_000);
-
-dbTest('Git drain waits for detach, skips busy volumes and rejects an attach prepared before the flip', async () => {
-  const { onSandboxState } = await import('./mounts');
-  const { convertQuietGitVolumes, convertVolumeSyncMode, listSyncModeCandidates } = await import('./convertSyncMode');
-  const { K, __setConfigValueForTest } = await import('../config');
-  const { db } = await import('../db/client');
-  const { assertAttachBeside, attachBesideChecks } = await import('./rootVolume');
-  const { pipelinedTransaction } = await import('../db/pipeline');
-  const modeOf = async (id: string) => (await pg`SELECT sync_mode FROM volumes WHERE id = ${id}`)[0]!.sync_mode;
-  const sweep = () => convertQuietGitVolumes({ orgs: [ORG] });
-  const a = await legacyGitVolume(), b = await legacyGitVolume();
-  const first = await mount(a.name), second = await mount(a.name);
-  __setConfigValueForTest(K.VOL_GIT_DRAIN, false);
-  try {
-    expect((await sweep()).converted).toBe(0);
-    __setConfigValueForTest(K.VOL_GIT_DRAIN, true);
-    await onSandboxState(first.sbx, 'stopped');
-    await onSandboxState(second.sbx, 'paused');
-    // A prepared attach that already holds the shared lock wins. So does
-    // an intent (KEY SHARE). Neither may deadlock the reaper.
-    const stale = { id: b.id, name: b.name, syncMode: 'git', deleteWithSandbox: false };
-    await db.transaction(async (tx: any) => {
-      await assertAttachBeside(tx, stale);
-      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
+dbTest('the drain guard rejects stale Git writes including when a root becomes a data volume', async () => {
+  const data = await legacyVolume();
+  const root = await legacyVolume(true);
+  for (const id of [data.id, root.id]) {
+    await expect(Promise.resolve(pg`UPDATE volumes SET mount_path = NULL, sync_mode = 'git' WHERE id = ${id}`)).rejects.toMatchObject({
+      code: '23514', constraint_name: 'volumes_block_drive_ck',
     });
-    await pg.begin(async tx => {
-      await tx`SELECT id FROM volumes WHERE id = ${b.id} FOR KEY SHARE`;
-      expect(await convertVolumeSyncMode(b.id)).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
-    });
-    await sweep();
-    expect(await modeOf(a.id)).toBe('git');
-    expect(await modeOf(b.id)).toBe('drive');
-    // A rollback with the sweep enabled would immediately be undone.
-    expect(await convertVolumeSyncMode(b.id, 'git')).toMatchObject({ outcome: 'blocked', blocker: 'busy' });
-    const [candidate] = await listSyncModeCandidates([ORG], { only: [b.id], from: 'drive' });
-    expect(candidate?.blocker).toBe('busy');
-    // The attach prepared before conversion must fail inside SQL even
-    // when its COMMIT was pipelined behind the checks.
-    const beside = attachBesideChecks(stale, { refuseInSql: true });
-    await expect(pipelinedTransaction(db, tx => tx.send(beside.queries, {
-      commit: true, check: (answers, failed) => beside.check(answers, failed),
-    }))).rejects.toMatchObject({ code: 'base_changed' });
-    await onSandboxState(first.sbx, 'deleted');
-    await sweep();
-    expect(await modeOf(a.id)).toBe('git');
-    await onSandboxState(second.sbx, 'deleted');
-    for (let i = 0; i < 100 && await modeOf(a.id) !== 'drive'; i++) await Bun.sleep(20);
-    expect(await modeOf(a.id)).toBe('drive');
-    for (const v of [a, b]) await remove(v.name, v.id);
-  } finally {
-    __setConfigValueForTest(K.VOL_GIT_DRAIN, undefined);
   }
+  const recovery = await mount(root.name, { read_only: true });
+  expect(recovery.payload.mount.view).toBeUndefined();
+  expect(await headMoves(root.id, recovery.sbx)).toBe(0);
+  // Format 1 data stays readable. A root mount of a data volume must never
+  // receive a background sync, even without a root marker on the volume.
+  await pg`UPDATE volumes SET vol_format = 1 WHERE id = ${data.id}`;
+  const { sbx, payload } = await mount(data.name);
+  expect(payload.mount.drive).toBe(true);
+  expect(payload.mount.policy.format).toBeUndefined();
+  await pg`UPDATE volume_mounts SET mount_path = '/' WHERE volume_id = ${data.id}`;
+  expect(await headMoves(data.id, sbx)).toBe(0);
 }, 120_000);

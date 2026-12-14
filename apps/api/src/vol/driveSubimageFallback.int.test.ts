@@ -2,8 +2,8 @@
 // image is still being derived (35-55 s on a big shared drive). The create
 // must not wait for it when the folder already has an image at an earlier
 // head: the mount opens there, based on that commit, and volume.sync catches
-// it up once the sandbox runs. A git-mode volume, and a folder with no
-// earlier image, still wait for the head. The mounts of one create are
+// it up once the sandbox runs. A folder with no earlier image still waits
+// for the head. The mounts of one create are
 // prepared at once, not one after another.
 //
 // Driven against a real schema and a stand-in gateway that answers the
@@ -51,13 +51,13 @@ const vols: string[] = [];
 
 // A volume with two head commits; `images` are the sub_path images already
 // derived, as [seq, subPath]. Seq 1 is `oldAgeS` old.
-async function volume(syncMode: 'drive' | 'git', images: Array<[number, string]>, oldAgeS = 120) {
+async function volume(images: Array<[number, string]>, oldAgeS = 120) {
   const volId = newVolumeId();
   vols.push(volId);
   const c1 = newCommitId(), c2 = newCommitId();
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 2, ${syncMode})`;
+             gateway_host_id, vol_format, commit_seq)
+           VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 2)`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, created_at)
            VALUES (${c1}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${sha('1')}, ${sha('e')}, 1073741824, true, now() - make_interval(secs => ${oldAgeS})),
                   (${c2}, ${volId}, ${orgId}, 2, true, 'merge', 'system', ${sha('2')}, ${sha('d')}, 1073741824, true, now())`;
@@ -120,7 +120,7 @@ dbTest('a drive mount opens on the earlier head\'s image while the head\'s is de
   const { prepareMounts, mountPlacement } = await import('./mounts');
   const { DRIVE_SYNC_MIN_VOL_V } = await import('./driveSync');
   // Users/a has the head's image; Company only an earlier one.
-  const { volId, c1, c2 } = await volume('drive', [[2, 'Users/a'], [1, 'Company']]);
+  const { volId, c1, c2 } = await volume([[2, 'Users/a'], [1, 'Company']]);
   const t0 = performance.now();
   const [me, company] = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 20_000, mayCreateSubdirs: false, openBehindHead: true });
   const elapsed = performance.now() - t0;
@@ -145,7 +145,7 @@ dbTest('the mounts of one create are prepared at once', async () => {
   const { prepareMounts } = await import('./mounts');
   // Both folders fall back, so each spends the whole settle: in turn that is
   // two settles end to end.
-  const { volId, c1 } = await volume('drive', [[1, 'Users/a'], [1, 'Company']]);
+  const { volId, c1 } = await volume([[1, 'Users/a'], [1, 'Company']]);
   const t0 = performance.now();
   const out = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 20_000, mayCreateSubdirs: false, openBehindHead: true });
   const elapsed = performance.now() - t0;
@@ -153,17 +153,9 @@ dbTest('the mounts of one create are prepared at once', async () => {
   expect(elapsed).toBeLessThan(950);
 });
 
-dbTest('a git-mode volume still waits for the head\'s image', async () => {
-  const { prepareMounts } = await import('./mounts');
-  const { volId } = await volume('git', [[2, 'Users/a'], [1, 'Company']]);
-  const err = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
-  expect(err?.status).toBe(503);
-  expect(String(err?.message)).toContain('still being derived');
-});
-
 dbTest('an earlier image past the age bound is not used up front: the mount waits for the head first', async () => {
   const { newestEarlierSubimage } = await import('./mounts');
-  const { volId } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+  const { volId } = await volume([[2, 'Users/a'], [1, 'Company']], 7_200);
   expect(await newestEarlierSubimage(volId, 'Company', 2, 3_600)).toBeNull();
   expect(await newestEarlierSubimage(volId, 'Company', 2, 10_800)).not.toBeNull();
   expect(await newestEarlierSubimage(volId, 'Company', 2, Number.POSITIVE_INFINITY)).not.toBeNull();
@@ -175,7 +167,7 @@ dbTest('an earlier image past the age bound is not used up front: the mount wait
 // folder's images from earlier heads (over an hour old) sat unused.
 dbTest('a wait that ends without the head\'s image opens on an earlier image of any age, not 503', async () => {
   const { prepareMounts, driveSubimageFallbacks } = await import('./mounts');
-  const { volId, c1, c2 } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+  const { volId, c1, c2 } = await volume([[2, 'Users/a'], [1, 'Company']], 7_200);
   const stale = driveSubimageFallbacks.stale;
   const t0 = performance.now();
   const [me, company] = await quiet(() => prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }));
@@ -191,7 +183,7 @@ dbTest('a wait that ends without the head\'s image opens on an earlier image of 
 
 dbTest('a derivation that FAILS opens on the earlier image at once, without waiting out the rest', async () => {
   const { prepareMounts } = await import('./mounts');
-  const { volId, c1 } = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+  const { volId, c1 } = await volume([[2, 'Users/a'], [1, 'Company']], 7_200);
   const failing = failDerivations(volId, 'Company');
   const t0 = performance.now();
   const [, company] = await quiet(() => prepareMounts(orgId, specs(volId), { subimageWaitMs: 15_000, mayCreateSubdirs: false, openBehindHead: true }));
@@ -207,11 +199,11 @@ dbTest('with vol.subimage_failed_fallback off, a failed or slow derivation answe
   const { setConfig, K } = await import('../config');
   await setConfig(K.VOL_SUBIMAGE_FAILED_FALLBACK, false, 'driveSubimageFallback.int.test');
   try {
-    const slow = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+    const slow = await volume([[2, 'Users/a'], [1, 'Company']], 7_200);
     const err = await prepareMounts(orgId, specs(slow.volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
     expect(err?.status).toBe(503);
     expect(String(err?.message)).toContain('still being derived');
-    const broken = await volume('drive', [[2, 'Users/a'], [1, 'Company']], 7_200);
+    const broken = await volume([[2, 'Users/a'], [1, 'Company']], 7_200);
     const failing = failDerivations(broken.volId, 'Company');
     const err2 = await prepareMounts(orgId, specs(broken.volId), { subimageWaitMs: 15_000, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
     expect(await failing).toBeGreaterThan(0);
@@ -224,7 +216,7 @@ dbTest('with vol.subimage_failed_fallback off, a failed or slow derivation answe
 
 dbTest('a folder with no earlier image at all still answers 503 when its wait ends', async () => {
   const { prepareMounts } = await import('./mounts');
-  const { volId } = await volume('drive', [[2, 'Users/a']]);
+  const { volId } = await volume([[2, 'Users/a']]);
   const err = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
   expect(err?.status).toBe(503);
   expect(String(err?.message)).toContain('still being derived');
@@ -232,14 +224,14 @@ dbTest('a folder with no earlier image at all still answers 503 when its wait en
 
 dbTest('a mount attached to a running sandbox (no openBehindHead) still waits for the head\'s image', async () => {
   const { prepareMounts } = await import('./mounts');
-  const { volId } = await volume('drive', [[2, 'Users/a'], [1, 'Company']]);
+  const { volId } = await volume([[2, 'Users/a'], [1, 'Company']]);
   const err = await prepareMounts(orgId, specs(volId), { subimageWaitMs: 800, mayCreateSubdirs: false }).then(() => null, (e) => e);
   expect(err?.status).toBe(503);
 });
 
 dbTest('an exclusive mount never opens behind its head', async () => {
   const { prepareMounts } = await import('./mounts');
-  const { volId } = await volume('drive', [[1, 'Company']]);
+  const { volId } = await volume([[1, 'Company']]);
   const err = await prepareMounts(orgId, [{ mountPath: '/work', volume: volId, readOnly: false, subdir: 'Company', exclusive: true } as any],
     { subimageWaitMs: 800, mayCreateSubdirs: false, openBehindHead: true }).then(() => null, (e) => e);
   expect(err?.status).toBe(503);

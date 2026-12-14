@@ -96,11 +96,10 @@ dbTest('the body: to must name a target the API offers', async () => {
 dbTest('each refusal answers its own code and starts nothing', async () => {
   await serveShared();
   const cases: Array<[Parameters<typeof volume>[0], number, string]> = [
-    [{ syncMode: 'git' }, 409, 'not_drive_mode'],
     [{ temporary: true }, 409, 'temporary_volume'],
     [{ retention: { mode: 'never_expire' } }, 409, 'own_retention'],
     [{ fsType: 'sharedfs' }, 409, 'already_shared'],
-    [{ mountPath: '/' }, 409, 'root_disk'],
+    [{ mountPath: '/', syncMode: 'git' }, 409, 'root_disk'],
     [{ head: null }, 503, 'volume_not_ready'],
   ];
   for (const [opts, status, code] of cases) {
@@ -113,9 +112,6 @@ dbTest('each refusal answers its own code and starts nothing', async () => {
     expect(await runs(v.id)).toBe(0);
     expect((await pg`SELECT fs_type FROM volumes WHERE id = ${v.id}`)[0]!.fs_type).toBe(opts?.fsType ?? 'block');
   }
-  // The deprecated PATCH cannot switch a legacy volume.
-  const g = await volume({ syncMode: 'git' });
-  expect((await (await convert(g.name, { to: 'shared' })).json() as any).error).toContain('Detach');
 });
 
 dbTest('dry run on an eligible drive: 200 eligible, no run', async () => {

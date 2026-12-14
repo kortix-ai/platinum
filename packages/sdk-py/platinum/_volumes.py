@@ -685,8 +685,8 @@ class _VolumeBase:
 
     @property
     def sync_mode(self) -> str:
-        """``"drive"``: syncs on its own, keeps both versions on a conflict (every new volume).
-        ``"git"``: a volume made before that changes only on commit and pull, until it is converted."""
+        """Deprecated, data only: ``"drive"`` on every new volume. ``"git"`` on rows written before;
+        it no longer changes how a volume syncs."""
         return self._data.get("sync_mode") or "git"
 
     @property
@@ -839,8 +839,7 @@ class Volume(_VolumeBase):
         ``"block"`` takes a shared volume. Returns
         the run (``state == "running"``): read it with ``conversion()``.
         ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
-        their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
-        (detach all mounts and wait for the platform to convert this legacy volume to drive), ``temporary_volume``,
+        their code: 409 ``already_shared``, ``already_block``, ``temporary_volume``,
         ``own_retention`` (set ``retention=None`` first), ``root_disk``,
         ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
         ``too_large``, ``block_head_gone``, ``convert_in_progress``; 503

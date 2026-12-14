@@ -220,7 +220,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-The `sync_mode` field is deprecated: the API accepts it and ignores it. A volume made before keeps its old behaviour until Platinum converts it.
+The `sync_mode` field is deprecated: the API accepts it and ignores it.
 
 ## Convert a volume between block and shared
 
@@ -321,7 +321,6 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `sharedfs_unsupported` | 422 | The call works on block volumes only. |
 | `sharedfs_unavailable` | 503 | Shared volumes are unavailable now. Retry, or create a block volume. |
 | `already_shared` | 409 | Move to shared: the volume is already shared. |
-| `not_drive_mode` | 409 | Move to shared: only a `drive` sync mode volume moves. Set `sync_mode` to `drive` with `PATCH` first. |
 | `own_retention` | 409 | Move to shared: the volume has its own `retention`. Set it to `null` with `PATCH` first. |
 | `temporary_volume` | 409 | Move to shared: a temporary volume cannot move. |
 | `root_disk` | 409 | Move to shared: a sandbox's root disk cannot move. |

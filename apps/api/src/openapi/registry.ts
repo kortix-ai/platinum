@@ -2634,7 +2634,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/convert': {
     type: 'object',
-    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
     properties: {
       to: { type: 'string', enum: [...CONVERT_TARGETS] },
       dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },

@@ -114,8 +114,8 @@ dbTest('the reaper parks the stray rows of archived sandboxes and leaves every o
   // Left: saving, held, root, exclusive, unsaved, just touched, already parked.
   const unflushed = await mount(v, sbx, { state: 'unflushed', dirty: 5 });
   const held = await mount(v, sbx, { state: 'pending', retryAt: true });
-  const root = await mount(await volume('git'), sbx, { state: 'mounted', path: '/' });
-  const excl = await mount(await volume('git'), sbx, { state: 'mounted', exclusive: true });
+  const root = await mount(await volume('drive'), sbx, { state: 'mounted', path: '/' });
+  const excl = await mount(await volume('drive'), sbx, { state: 'mounted', exclusive: true });
   const dirty = await mount(v, sbx, { state: 'mounted', dirty: 7 });
   const fresh = await mount(v, sbx, { state: 'mounted', touchedAgo: '1 minute' });
   const parked = await mount(v, sbx, { state: 'parked' });
@@ -143,7 +143,7 @@ dbTest('the hand migration parks the same rows and reruns cleanly', async () => 
   const sbx = await sandbox('archived');
   const lost = await mount(v, sbx, { state: 'lost' });
   const mounted = await mount(v, sbx, { state: 'mounted' });
-  const root = await mount(await volume('git'), sbx, { state: 'mounted', path: '/' });
+  const root = await mount(await volume('drive'), sbx, { state: 'mounted', path: '/' });
   const file = readFileSync(new URL('../../migrations/2026-11-29-volume-mounts-archived-park.sql', import.meta.url), 'utf8');
   await pg.unsafe(file);
   await pg.unsafe(file);

@@ -116,7 +116,7 @@ async function source(format: number | null, root = false): Promise<{ vol: any; 
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format,
              commit_seq, durable_seq, sync_mode, mount_path, gateway_host_id)
            VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 2, ${2 * GIB}, ${fp}, ${format},
-             1, 1, 'git', ${root ? '/' : null}, ${plain})`;
+             1, 1, ${root ? 'git' : 'drive'}, ${root ? '/' : null}, ${plain})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, meta_flushed)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${sha('5')}, ${sha('6')}, ${2 * GIB}, true, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;

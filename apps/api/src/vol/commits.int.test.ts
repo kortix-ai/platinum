@@ -58,14 +58,24 @@ async function commit(volumeId: string, c: C) {
              ${c.baseId ?? null}, 'system', ${c.mountId ?? null}, ${c.subPath ?? ''}, ${sha(c.id.slice(-1))}, ${sha('e')}, 1073741824, true,
              ${pg.json((c.stats ?? {}) as any)})`;
 }
+/**
+ * A live mount row of `volumeId`, given `given` (or no commit): a sandbox's
+ * side commit has one, and a merge of it reads it (commits.ts mergeInputsLive).
+ */
+async function liveMount(volumeId: string, given: string | null = null): Promise<string> {
+  const id = newMountId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${id}, ${volumeId}, ${orgId}, ${'sbx_' + id.slice(3)}, ${hostId}, '/data', 1, ${given}, ${given}, 'mounted')`;
+  return id;
+}
 /** A volume whose head is one init commit. */
 async function volume(): Promise<{ id: string; head: string }> {
   const id = newVolumeId();
   const head = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'git')`;
+             gateway_host_id, vol_format, commit_seq)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1)`;
   await commit(id, { id: head, onHead: true, seq: 1 });
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   return { id, head };
@@ -74,7 +84,7 @@ async function volume(): Promise<{ id: string; head: string }> {
 dbTest('a mount that commits again supersedes its parked job, and the retry refuses it', async () => {
   const { submitCommit, retryFailedMergeJob } = await import('./commits');
   const v = await volume();
-  const mount = newMountId();
+  const mount = await liveMount(v.id, v.head);
   // Two parked jobs of this mount. The first (base = head) is what vold
   // rebases onto and commits again; the second was built on the first's
   // side commit and is NOT covered by that commit.
@@ -171,11 +181,11 @@ dbTest('a sub_path side commit is never restored as the whole volume, even with 
 dbTest('a merge job whose base is the same mount\'s side commit is sent with baseSide', async () => {
   const { dispatchMerge } = await import('./commits');
   const v = await volume();
-  const mount = newMountId();
+  const mount = await liveMount(v.id);
   const s1 = newCommitId(), s2 = newCommitId(), other = newCommitId();
   await commit(v.id, { id: s1, baseId: v.head, mountId: mount, subPath: 'data' });
   await commit(v.id, { id: s2, baseId: s1, mountId: mount, subPath: 'data' });
-  await commit(v.id, { id: other, baseId: s1, mountId: newMountId() });
+  await commit(v.id, { id: other, baseId: s1, mountId: await liveMount(v.id) });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path)
            VALUES (${newMergeJobId()}, ${v.id}, ${s1}, 'data'), (${newMergeJobId()}, ${v.id}, ${s2}, 'data'), (${newMergeJobId()}, ${v.id}, ${other}, '')`;
   const cmd = await dispatchMerge(v.id);
@@ -192,7 +202,7 @@ dbTest('a resubmitted side commit is sent with its origin and the unmerged commi
   const { dispatchMerge } = await import('./commits');
   const { mergeVisibilityTimeoutS } = await import('../hostCommandPolicy');
   const v = await volume();
-  const mount = newMountId();
+  const mount = await liveMount(v.id);
   // The mount's side commit A parked (scratch over budget). The mount went
   // on committing: B (based on A) merged done, C (based on B) parked too.
   // Then it resubmitted its image under R, naming A. Another mount's commit
@@ -200,13 +210,13 @@ dbTest('a resubmitted side commit is sent with its origin and the unmerged commi
   // copies (re-applied against R's old base they would overwrite newer writes).
   const a = newCommitId(), other = newCommitId(), b = newCommitId(), c = newCommitId(), r = newCommitId();
   await commit(v.id, { id: a, baseId: v.head, mountId: mount, stats: { dirty_blocks: 12100, changed_paths: 2780000 } });
-  await commit(v.id, { id: other, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: other, baseId: v.head, mountId: await liveMount(v.id) });
   await commit(v.id, { id: b, baseId: a, mountId: mount, stats: { dirty_blocks: 40, changed_paths: 10 } });
   await commit(v.id, { id: c, baseId: b, mountId: mount, stats: { dirty_blocks: 7, changed_paths: 3 } });
   await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
   // A side of another mount that is no resubmission: its base clamped back
   // past that mount's merged commit m1. m1 is not its own either.
-  const m2 = newMountId(), m1 = newCommitId(), s2 = newCommitId();
+  const m2 = await liveMount(v.id), m1 = newCommitId(), s2 = newCommitId();
   await commit(v.id, { id: m1, baseId: v.head, mountId: m2 });
   await commit(v.id, { id: s2, baseId: v.head, mountId: m2 });
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, error, finished_at, superseded_at)
@@ -233,7 +243,7 @@ dbTest('a resubmitted side commit is sent with its origin and the unmerged commi
 dbTest('a resubmission whose origin already merged names no origin', async () => {
   const { dispatchMerge } = await import('./commits');
   const v = await volume();
-  const mount = newMountId();
+  const mount = await liveMount(v.id);
   const a = newCommitId(), r = newCommitId();
   await commit(v.id, { id: a, baseId: v.head, mountId: mount });
   await commit(v.id, { id: r, baseId: v.head, mountId: mount, stats: { resubmit_of: a } });
@@ -581,7 +591,7 @@ dbTest('a merge batch that changes nothing finishes its jobs and leaves head whe
   const { dispatchMerge, completeMerge } = await import('./commits');
   const v = await volume();
   const side = newCommitId();
-  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: side, baseId: v.head, mountId: await liveMount(v.id) });
   const job = newMergeJobId();
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
   const cmd = await dispatchMerge(v.id);
@@ -654,7 +664,7 @@ dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the
   const { failVolCommandsOfDeadAgent } = await import('./hostApi');
   const v = await volume();
   const side = newCommitId();
-  await commit(v.id, { id: side, baseId: v.head, mountId: newMountId() });
+  await commit(v.id, { id: side, baseId: v.head, mountId: await liveMount(v.id) });
   const job = newMergeJobId();
   await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, sub_path) VALUES (${job}, ${v.id}, ${side}, '')`;
   const cmd = await dispatchMerge(v.id);

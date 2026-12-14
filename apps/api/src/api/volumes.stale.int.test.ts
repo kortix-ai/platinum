@@ -103,7 +103,7 @@ afterAll(async () => {
 }, 30_000);
 
 dbTest('stale: false after the mount\'s own fast commits and a merge of only its own work, true after an API commit it did not write, false again once it shows the head', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   expect([m.state, m.mounted_commit_id, m.stale, m.durability]).toEqual(['mounted', v.head, false, 'commit']);
@@ -163,7 +163,7 @@ dbTest('stale: false after the mount\'s own fast commits and a merge of only its
 }, 30_000);
 
 dbTest('stale is never claimed for a mount that cannot be: read-only at a ref, or ended', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const pinned = await attach(s, { mount_path: '/ref', volume: v.name, read_only: true, ref: v.head });
   expect([201, 202]).toContain(pinned.status);
@@ -205,7 +205,7 @@ async function sideOf(volumeId: string, mountId: string | null, o: { base?: stri
 }
 
 dbTest('stale counts only commits after the mount\'s newest fast commit on the head: what it wrote there is the head it shows', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   const gen = m.generation as number;
@@ -243,7 +243,7 @@ dbTest('stale counts only commits after the mount\'s newest fast commit on the h
 }, 30_000);
 
 dbTest('stale with a side commit as the mount\'s last commit falls back to the walk from what it shows', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   await onHead(v.id, { kind: 'fast', mountId: m.id, generation: m.generation });
@@ -259,7 +259,7 @@ dbTest('stale with a side commit as the mount\'s last commit falls back to the w
 }, 30_000);
 
 dbTest('stale for an own side commit is judged from its base: what the mount shows is that base and its own changes', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   const gen = m.generation as number;
@@ -285,7 +285,7 @@ dbTest('stale for an own side commit is judged from its base: what the mount sho
 }, 30_000);
 
 dbTest('stale counts a memory-resumed mount\'s commits of the generation it still runs', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   const gen = m.generation as number;
@@ -300,7 +300,7 @@ dbTest('stale counts a memory-resumed mount\'s commits of the generation it stil
 }, 30_000);
 
 dbTest('volume health counts a mount behind from the same point as its stale', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   const health = async () => {
@@ -324,7 +324,7 @@ async function ownWithoutPoint(volumeId: string, mountId: string, n: number) {
 }
 
 dbTest('stale past the probe window: news after many own commits is found, and none reads as not stale', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   await ownWithoutPoint(v.id, m.id, 70);
@@ -338,7 +338,7 @@ dbTest('stale past the probe window: news after many own commits is found, and n
 }, 60_000);
 
 dbTest('a stale walk that cannot finish in 2 s reads as not stale instead of holding or failing the read', async () => {
-  const v = await makeVolume('git');
+  const v = await makeVolume('drive');
   const s = await sandbox(hostA);
   const m = await (await attach(s, { mount_path: '/home', volume: v.name })).json() as any;
   await ownWithoutPoint(v.id, m.id, 70);

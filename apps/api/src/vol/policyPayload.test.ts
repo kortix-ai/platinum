@@ -29,17 +29,13 @@ const pinned = (l2: boolean) => {
   const head = `"l2":${l2},"fastAck":${l2},"zstdBody":true,"inlineMeta":true`;
   return [
     // A root disk on a current host.
-    [[16, true, 1, true, false], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":true,"flushDebounceMs":1000,${ROOT_TAIL},${RPO}}`],
+    [[16, true, 1, true], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":true,"flushDebounceMs":1000,${ROOT_TAIL},${RPO}}`],
     // A format-2 single-writer (work) mount.
-    [[16, false, 2, true, false], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${SOFT_INDEX},${RPO}}`],
-    // The same with explicit commits: whole blocks unless the fast ack is on.
-    [[16, false, 2, true, true], l2
-      ? `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${SOFT_INDEX},${RPO}}`
-      : `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":true,"flushDebounceMs":1000,${ROOT_TAIL},${RPO}}`],
+    [[16, false, 2, true], `{"backgroundMs":10000,"minIntervalMs":5000,${head},"writeBehind":false,"flushDebounceMs":1000,"format":2,${ROOT_TAIL},${SOFT_INDEX},${RPO}}`],
     // A shared format-2 mount.
-    [[16, false, 2, false, false], `{"backgroundMs":5000,"minIntervalMs":2000,${head},"writeBehind":false,"flushDebounceMs":25,"format":2}`],
+    [[16, false, 2, false], `{"backgroundMs":5000,"minIntervalMs":2000,${head},"writeBehind":false,"flushDebounceMs":25,"format":2}`],
     // An older host (before the bounded RPO).
-    [[11, false, 1, false, false], `{"backgroundMs":5000,"minIntervalMs":2000,${head},"writeBehind":true,"flushDebounceMs":25}`],
+    [[11, false, 1, false], `{"backgroundMs":5000,"minIntervalMs":2000,${head},"writeBehind":true,"flushDebounceMs":25}`],
   ] as const;
 };
 
@@ -50,19 +46,19 @@ for (const [name, rows, l2] of [
   describe(`the host policy payload at ${name}`, () => {
     test('mountPolicy', async () => {
       await seed(rows as any);
-      for (const [[v, root, format, single, explicit], want] of pinned(l2)) {
-        expect(JSON.stringify(mountPolicy(ORG, v, root, format, single, explicit))).toBe(want);
+      for (const [[v, root, format, single], want] of pinned(l2)) {
+        expect(JSON.stringify(mountPolicy(ORG, v, root, format, single))).toBe(want);
       }
     });
   });
 }
 
 describe('a folder mount payload', () => {
-  test('a sub_path mount on a current host carries the RPO target and alert only', async () => {
+  test('a sub_path mount on a current host carries its drive log and the RPO target and alert only', async () => {
     await seed();
     const row = { id: 'vm_1', orgId: ORG, volumeId: 'vol_1', sandboxId: 'sbx_1', generation: 2, state: 'pending', mountPath: '/data', readOnly: false, subPath: 'sub', exclusive: false, rpoTargetOverrideS: null } as any;
     const ref = { commitId: 'c1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64), sizeBytes: 1 } as any;
-    expect(JSON.stringify(volMountPayload(row, ref, 16, null, 2, null, false).policy)).toBe(
-      '{"backgroundMs":5000,"minIntervalMs":2000,"l2":false,"fastAck":false,"zstdBody":true,"inlineMeta":true,"writeBehind":false,"flushDebounceMs":25,"format":2,"reportSave":true,"rpoTargetS":60,"rpoAlertS":60}');
+    expect(JSON.stringify(volMountPayload(row, ref, 16, 2, null).policy)).toBe(
+      '{"backgroundMs":5000,"minIntervalMs":2000,"l2":false,"fastAck":false,"zstdBody":true,"inlineMeta":true,"writeBehind":false,"flushDebounceMs":25,"format":2,"driveLog":true,"reportSave":true,"rpoTargetS":60,"rpoAlertS":60}');
   });
 });

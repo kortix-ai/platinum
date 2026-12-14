@@ -429,7 +429,7 @@ export async function hostAppendDriveLog(hostId: string, mountId: string, body: 
   if (!row) return deny('this host does not own that mount');
   const { m, v } = row;
   if (m.unmountedAt) return { status: 409, body: { error: 'the mount has ended', code: 'mount_ended' } };
-  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.syncMode !== 'drive' || v.deletedAt) {
+  if (m.readOnly || (m.subPath && volV < VOL_V_DRIVE_LOG_SUBDIR) || m.mountPath === '/' || ('exclusive' in m && m.exclusive === true) || v.mountPath === '/' || v.fsType !== 'block' || v.deletedAt) {
     return { status: 409, body: { error: 'only a writable drive mount keeps a change log', code: 'not_drive_writer' } };
   }
   // Always on for a drive volume, but only for a host that can apply it back.
@@ -589,7 +589,7 @@ async function appendFresh(hostId: string, mountId: string, body: unknown, facts
            WHERE m.id = ${mountId} AND m.host_id = ${hostId} AND m.volume_id = ${vol}
              AND m.unmounted_at IS NULL AND NOT m.read_only AND m.mount_path <> '/' AND NOT m.exclusive AND m.sub_path = ${facts.subPath}
              AND (${gen}::int IS NULL OR ${gen}::int >= m.generation)
-             AND v.org_id = ${facts.orgId} AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+             AND v.org_id = ${facts.orgId} AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL
              AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V} AND (m.sub_path = '' OR h.vol_v >= ${VOL_V_DRIVE_LOG_SUBDIR})
              FOR SHARE OF m),
         cm AS (SELECT volume_id, image_sha, index_sha FROM volume_commits WHERE id = ${commit.commitId}),
@@ -733,9 +733,9 @@ export async function fanOutFresh(volumeId: string, orgId: string, writerMountId
             JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
            WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId} AND m.id > ${after}
              AND m.unmounted_at IS NULL AND m.state = 'mounted'
-             AND m.sub_path = '' AND m.mount_path <> '/'
+             AND m.sub_path = '' AND m.mount_path <> '/' AND NOT m.exclusive
              AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-             AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+             AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL
              AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
              AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
              AND NOT EXISTS (
@@ -915,9 +915,9 @@ export async function fanOutLogApply(volumeId: string, writerMountId: string, fr
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.volume_id = ${volumeId} AND m.id <> ${writerMountId} AND m.id > ${after}
          AND m.unmounted_at IS NULL AND m.state = 'mounted'
-         AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.sub_path = '' AND m.mount_path <> '/' AND NOT m.exclusive
          AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+         AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND NOT EXISTS (
@@ -957,9 +957,9 @@ export async function drainDriveLog(): Promise<number> {
         JOIN hosts h ON h.id = m.host_id
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.deleted_at IS NULL AND s.state = 'running'
        WHERE m.id > ${after} AND m.unmounted_at IS NULL AND m.state = 'mounted' AND m.drive_log_read_seq IS NOT NULL
-         AND m.sub_path = '' AND m.mount_path <> '/'
+         AND m.sub_path = '' AND m.mount_path <> '/' AND NOT m.exclusive
          AND m.share_effective IS DISTINCT FROM 'node' AND m.pinned_commit_id IS NULL
-         AND v.sync_mode = 'drive' AND v.deleted_at IS NULL
+         AND v.fs_type = 'block' AND v.mount_path IS DISTINCT FROM '/' AND v.deleted_at IS NULL
          AND h.vol_v >= ${DRIVE_LOG_MIN_VOL_V}
          AND (NOT m.read_only OR h.vol_v >= ${VOL_V_DRIVE_LOG_VIEW})
          AND EXISTS (

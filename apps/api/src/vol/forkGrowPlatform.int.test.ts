@@ -129,12 +129,12 @@ async function seeded(mountPath: string | null, sizeBytes = 10 * GIB) {
   store.set(`${dirOf(orgId, id, head)}image.json`, image);
   store.set(`${dirOf(orgId, id, head)}index.bin`, index);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, mount_path, storage_config_fingerprint, vol_format, commit_seq, sync_mode)
-           VALUES (${id}, ${orgId}, ${`src-${id.slice(-20).toLowerCase()}`}, 'vol', 'vold', 'volume', 'available', ${sizeBytes / GIB}, ${sizeBytes}, ${mountPath}, ${'a'.repeat(64)}, 1, 1, 'git')`;
+           VALUES (${id}, ${orgId}, ${`src-${id.slice(-20).toLowerCase()}`}, 'vol', 'vold', 'volume', 'available', ${sizeBytes / GIB}, ${sizeBytes}, ${mountPath}, ${'a'.repeat(64)}, 1, 1, ${mountPath === '/' ? 'git' : 'drive'})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written, logical_bytes, file_count)
            VALUES (${head}, ${id}, ${orgId}, 1, true, 'init', 'system', ${sha(image)}, ${sha(index)}, ${sizeBytes}, true, 0, 0)`;
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   return {
-    vol: { id, orgId, name: `src-${id}`, syncMode: 'git', storageConfigFingerprint: 'a'.repeat(64), region: null, gatewayHostId: null, volFormat: 1, mountPath } as any,
+    vol: { id, orgId, name: `src-${id}`, syncMode: mountPath === '/' ? 'git' : 'drive', storageConfigFingerprint: 'a'.repeat(64), region: null, gatewayHostId: null, volFormat: 1, mountPath } as any,
     at: { id: head, volumeId: id, orgId, imageSha: sha(image), indexSha: sha(index), sizeBytes, logicalBytes: 0, fileCount: 0, metaFlushed: true } as any,
     image,
   };

@@ -29,46 +29,45 @@ const ref = { commitId: 'c1', imageSha: 'a'.repeat(64), indexSha: 'b'.repeat(64)
 describe('fsync-class mounts', () => {
   test('a root disk and an exclusive mount of an fsync volume flush at peer on a host at VOL_V_FSYNC', () => {
     for (const r of [row({}), row({ mountPath: '/work', exclusive: true })]) {
-      for (const mode of ['git', 'drive']) {
-        const payload = volMountPayload(r, ref, VOL_V_FSYNC, mode, 2, 'fsync');
-        expect(payload.policy.durability).toBe('peer');
-        expect(payload.drive).toBeUndefined();
-        expect(payload.policy.driveLog).toBeUndefined();
-      }
+      expect(fsyncMount(r, 'fsync', VOL_V_FSYNC)).toBe(true);
+      const payload = volMountPayload(r, ref, VOL_V_FSYNC, 2, 'fsync');
+      expect(payload.policy.durability).toBe('peer');
+      expect(payload.drive).toBeUndefined();
+      expect(payload.policy.driveLog).toBeUndefined();
     }
   });
 
   test('never on an older host, an async volume, a shared, read-only or sub_path mount', () => {
-    expect(fsyncMount(row({}), 'git', 'fsync', VOL_V_FSYNC - 1)).toBe(false);
-    expect(fsyncMount(row({}), 'git', 'async', VOL_V_FSYNC)).toBe(false);
-    expect(fsyncMount(row({}), 'git', undefined, VOL_V_FSYNC)).toBe(false);
-    expect(fsyncMount(row({ mountPath: '/home/dev' }), 'git', 'fsync', VOL_V_FSYNC)).toBe(false);
-    expect(fsyncMount(row({ readOnly: true }), 'git', 'fsync', VOL_V_FSYNC)).toBe(false);
-    expect(fsyncMount(row({ mountPath: '/data', subPath: 'x', exclusive: true }), 'git', 'fsync', VOL_V_FSYNC)).toBe(false);
-    expect(volMountPayload(row({}), ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync').policy.durability).toBeUndefined();
+    expect(fsyncMount(row({}), 'fsync', VOL_V_FSYNC - 1)).toBe(false);
+    expect(fsyncMount(row({}), 'async', VOL_V_FSYNC)).toBe(false);
+    expect(fsyncMount(row({}), undefined, VOL_V_FSYNC)).toBe(false);
+    expect(fsyncMount(row({ mountPath: '/home/dev' }), 'fsync', VOL_V_FSYNC)).toBe(false);
+    expect(fsyncMount(row({ readOnly: true }), 'fsync', VOL_V_FSYNC)).toBe(false);
+    expect(fsyncMount(row({ mountPath: '/data', subPath: 'x', exclusive: true }), 'fsync', VOL_V_FSYNC)).toBe(false);
+    expect(volMountPayload(row({}), ref, VOL_V_FSYNC - 1, 1, 'fsync').policy.durability).toBeUndefined();
   });
 
   test('a start that re-pointed an fsync mount replays the generation before it, whatever the op', () => {
     for (const r of [row({ state: 'pending', generation: 5 }), row({ state: 'pending', generation: 5, mountPath: '/work', exclusive: true })]) {
-      const vm = withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r);
+      const vm = withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 1, 'fsync'), r);
       expect(vm.replay).toEqual({ mountId: 'vm_1', generation: 4, floor: 1 });
     }
   });
 
   test('no replay for a first generation, a row no start re-pointed, or a mount that is not fsync-class', () => {
-    const peer = (o: Record<string, unknown>) => { const r = row(o); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r).replay; };
+    const peer = (o: Record<string, unknown>) => { const r = row(o); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 1, 'fsync'), r).replay; };
     expect(peer({ state: 'pending', generation: 1 })).toBeUndefined();
     // Same-host reopen of an unflushed generation: that generation, never the one before.
     expect(peer({ state: 'unflushed', generation: 5 })).toBeUndefined();
     expect(peer({ state: 'mounted', generation: 5 })).toBeUndefined();
     const r = row({ state: 'pending', generation: 5 });
-    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'async'), r).replay).toBeUndefined();
-    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC - 1, 'git', 1, 'fsync'), r).replay).toBeUndefined();
+    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 1, 'async'), r).replay).toBeUndefined();
+    expect(withReplay(volMountPayload(r, ref, VOL_V_FSYNC - 1, 1, 'fsync'), r).replay).toBeUndefined();
   });
 
   test("the walk's floor is the generation that cut the head when this mount cut it, else the walk bound", () => {
     const { REPLAY_WALK_MAX } = mountsMod;
-    const replay = (gen: number, head: any) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 'git', 1, 'fsync'), r, head).replay; };
+    const replay = (gen: number, head: any) => { const r = row({ state: 'pending', generation: gen }); return withReplay(volMountPayload(r, ref, VOL_V_FSYNC, 1, 'fsync'), r, head).replay; };
     // A host loss, then a failed start: generation 7 boots; generation 4 cut the head.
     expect(replay(7, { mountId: 'vm_1', generation: 4 })).toEqual({ mountId: 'vm_1', generation: 6, floor: 4 });
     // Head cut by another mount, by the control plane (a restore), or unknown: the walk bound.

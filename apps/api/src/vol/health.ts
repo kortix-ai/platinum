@@ -432,7 +432,7 @@ async function gatherHealth(vol: VolumeRecord, opts: { probe?: boolean } = {}): 
   return {
     volume: {
       id: vol.id, headCommitId: vol.headCommitId ?? null, commitSeq: num(vol.commitSeq), durableSeq: num(vol.durableSeq),
-      lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'git',
+      lastCommitAt: toDate(vol.lastCommitAt), syncMode: vol.syncMode ?? 'drive',
     },
     gateway, intents, merge, mounts, blocks, fenced, hostLost, ext4,
   };

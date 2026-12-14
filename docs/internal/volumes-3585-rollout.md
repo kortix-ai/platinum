@@ -102,10 +102,9 @@ in that region.
 
 ## 4. One sync mode stays off until turned on per org
 
-> **Superseded.** The switch is gone: every new block volume and data-volume
-> fork is drive for every org, `sync_mode` is accepted and ignored, and
-> `scripts/vol-convert-sync-mode.ts` converts any org's git volumes without
-> `--force`. The text below is the history of the rollout.
+> **Superseded.** The switch, the converter and the git sync path are gone:
+> every mount but a root disk's or an exclusive one syncs as a drive, and
+> `sync_mode` is data only. The text below is the history of the rollout.
 
 The switch is `flags.vol_one_sync_mode` (global default, `false`) and the
 per-org override `limits.org_overrides[org].volOneSyncMode` (`true`/`false`),

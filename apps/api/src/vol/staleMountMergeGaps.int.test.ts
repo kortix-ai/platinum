@@ -109,7 +109,7 @@ async function mergePayloadJob(volumeId: string, sideId: string): Promise<any> {
 dbTest('a start does not make a head the resumed generation never had count as given', async () => {
   const { volMountsForCommand } = await import('./mounts');
   const { db } = await import('../db/client');
-  const v = await volume('git');
+  const v = await volume('drive');
   // Stopped (the memory image holds generation 1 on B); the files API moves head to H.
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
   const h = await apiCommit(v.id, v.b);
@@ -163,7 +163,7 @@ async function sideBase(commitId: string) {
 }
 
 dbTest('a commit of the generation a start dispatched (a cold boot at head) is taken at its word, pending or not', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
   const h = await apiCommit(v.id, v.b);
   await start(v.sandboxId);
@@ -175,7 +175,7 @@ dbTest('a commit of the generation a start dispatched (a cold boot at head) is t
 });
 
 dbTest('the stash survives a start that never opened: two starts, then a memory resume of the first generation', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
   const h = await apiCommit(v.id, v.b);
   await start(v.sandboxId); // generation 2, never opened (the start failed)
@@ -191,7 +191,7 @@ dbTest('the stash survives a start that never opened: two starts, then a memory 
 
 dbTest('a generation the control plane knows nothing of is refused, not taken at its word, until its report lands', async () => {
   const { reportMount } = await import('./mounts');
-  const v = await volume('git');
+  const v = await volume('drive');
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
   const h = await apiCommit(v.id, v.b);
   await start(v.sandboxId);
@@ -211,7 +211,7 @@ dbTest('a generation the control plane knows nothing of is refused, not taken at
 });
 
 dbTest('a commit without a generation is not judged by a row no host confirmed', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   await pg`UPDATE volume_mounts SET state = 'parked' WHERE id = ${v.mount}`;
   const h = await apiCommit(v.id, v.b);
   await start(v.sandboxId);
@@ -220,7 +220,7 @@ dbTest('a commit without a generation is not judged by a row no host confirmed',
 });
 
 dbTest('a stale generation\'s own commits count beside its stash; with no stash for it, it is refused', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   // Generation 1 commits once on B (a side commit: head moved meanwhile).
   const h = await apiCommit(v.id, v.b);
   const own = await mountCommit(v.id, v.mount, v.b, { generation: 1 });
@@ -245,7 +245,7 @@ dbTest('a stale generation\'s own commits count beside its stash; with no stash 
 });
 
 dbTest('a commit of a newer generation than the row (a pull whose report is in flight) is clamped, never refused', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   const h = await apiCommit(v.id, v.b);
   const { id, r } = await mountCommit(v.id, v.mount, h, { generation: 2 });
   expect(r.outcome).toBe('queued');
@@ -253,7 +253,7 @@ dbTest('a commit of a newer generation than the row (a pull whose report is in f
 });
 
 dbTest('a base that is another mount\'s side commit is clamped to what this mount was given', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   const other = newMountId();
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
            VALUES (${other}, ${v.id}, ${orgId}, ${'sbx_' + other.slice(3)}, ${hostId}, '/home/dev', 1, ${v.b}, ${v.b}, 'mounted')`;
@@ -342,7 +342,7 @@ dbTest('a commit whose only change was removed copies it was never given is a no
 // no generation and are trusted as before.
 
 dbTest('a new generation naming its own unmerged side commit of an earlier generation is clamped to what it opened at', async () => {
-  const v = await volume('git');
+  const v = await volume('drive');
   const h = await apiCommit(v.id, v.b);
   // Generation 1 commits S on B; head moved, so S waits for its merge.
   const s = await mountCommit(v.id, v.mount, v.b, { generation: 1 });

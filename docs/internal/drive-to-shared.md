@@ -2,7 +2,7 @@
 
 Status: built (`apps/api/src/vol/driveToShared.ts`), proven on rig3585. Not run on prod.
 
-A *drive* is a block volume in drive mode: `volumes.fs_type = 'block'`, `sync_mode = 'drive'`
+A *drive* is a block volume that is not a root disk: `volumes.fs_type = 'block'`
 (ext4 on vold, every writable mount committing in the background and merged into one head).
 A *shared volume* is `fs_type = 'sharedfs'` (metad + a per-host client, node share into the
 guest). This converter moves a drive onto a shared volume **in place**: same row, same id, same

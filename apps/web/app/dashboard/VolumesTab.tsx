@@ -379,7 +379,6 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     view.kind === 'vol' && h(VolumeWorkbench, {
       key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
       onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
-      onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
     }),
     view.kind === 'new' && h(CreateVolumeWizard, { api, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     // The top bar already names the page: no breadcrumb or heading repeating it.
@@ -480,7 +479,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
 
 // ── volume workbench ─────────────────────────────────────────────────────────
 
-function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete, onOpen }: any) {
+function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete }: any) {
   const { toast, fmtDate } = ui;
   // The list row has the same shape as GET /v1/volumes/:id: the page paints
   // from it at once and the fetch below only freshens it.
@@ -600,18 +599,15 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
         }))
     : !v
       ? null
-      : v.sync_mode === 'drive'
-        ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
-            onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
-        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
-            onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } });
+      : h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
+          onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } });
 
   return h(ui.Drawer, { title, actions, onClose: onBack, width: 'min(1240px, 96vw)', flush: true },
     h('div', { className: 'flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto lg:overflow-hidden' },
     h('div', { className: 'flex flex-col flex-1 min-h-0' },
       h('div', { role: 'tablist', className: 'flex items-stretch gap-1 px-2 border-b border-zinc-900 shrink-0' },
         tabBtn('files', Folder, 'Files'),
-        versions && tabBtn('versions', HistoryIcon, v?.sync_mode === 'drive' ? 'Versions' : 'History')),
+        versions && tabBtn('versions', HistoryIcon, 'Versions')),
       h('div', { className: 'flex flex-col lg:flex-row flex-1 min-h-0' },
         h('div', { className: 'flex flex-col flex-1 min-h-[420px] max-h-[70vh] lg:max-h-none lg:min-h-0 min-w-0' }, center),
         rail))),
@@ -1464,165 +1460,6 @@ function FilePreview({ ui, vol, at, entry, onClose }: any) {
                 truncated && h('div', { className: 'text-[11px] text-zinc-500 mt-2' }, `Showing the first ${fmtVolBytes(VOL_PREVIEW_TEXT_BYTES)}. Download the file to see all of it.`))
             : h('div', { className: 'py-10 text-center text-[12px] text-zinc-500' },
                 state.binary ? 'This file is binary. Download it to open it.' : 'No preview for this file type. Download it to open it.'),
-  );
-}
-
-// ── commit history ───────────────────────────────────────────────────────────
-
-// The timeline node. Head is solid; a merged commit is split (it was laid over
-// someone else's newer head); a restore is a ring with a notch; init/fork are hollow.
-function CommitNode({ kind, head }: { kind: string; head: boolean }) {
-  const ring = head ? 'var(--color-zinc-100, #f4f4f5)' : 'var(--color-zinc-500, #71717a)';
-  return h('svg', { width: 13, height: 13, viewBox: '0 0 13 13', 'aria-hidden': true, className: 'block' },
-    h('circle', { cx: 6.5, cy: 6.5, r: 5, fill: 'var(--color-zinc-950, #09090b)', stroke: ring, strokeWidth: 1.4 }),
-    head ? h('circle', { cx: 6.5, cy: 6.5, r: 2.6, fill: ring }) : null,
-    !head && kind === 'merge' ? h('path', { d: 'M6.5 1.5 A5 5 0 0 1 6.5 11.5 Z', fill: ring }) : null,
-    !head && kind === 'restore' ? h('path', { d: 'M4 6.5 H9', stroke: ring, strokeWidth: 1.4 }) : null,
-  );
-}
-
-/** A commit by its first tag when it has one, else its short id. */
-const commitName = (c: any) => (c?.tags?.[0] as string | undefined) ?? shortCommit(c?.id);
-
-function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }: any) {
-  const { confirm, toast, fmtDate } = ui;
-  const [commits, setCommits] = useState<any[] | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
-  const [err, setErr] = useState('');
-  const [open, setOpen] = useState<Record<string, any>>({});   // commit id → its overwritten list (or 'loading')
-  const byId = useMemo(() => new Map((commits || []).map((c: any) => [c.id, c])), [commits]);
-
-  const load = useCallback(async () => {
-    try {
-      const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 50 }), { quiet: true });
-      setCommits(r?.commits || []); setCursor(r?.next_cursor || null); setErr('');
-    } catch (e: any) { setErr(reportPageError(e, volErrorText(e))); setCommits(c => c ?? []); }
-  }, [api, vol]);
-  useEffect(() => { load(); }, [load, nonce, head]);
-  const more = async () => {
-    try {
-      const r = await api.get(volPath(vol, '/commits') + volQuery({ limit: 50, before: cursor }), { quiet: true });
-      setCommits(c => [...(c || []), ...(r?.commits || [])]); setCursor(r?.next_cursor || null);
-    } catch (e: any) { toast.error(volErrorText(e)); }
-  };
-
-  const toggleSuperseded = async (c: any) => {
-    if (open[c.id]) { setOpen(o => { const n = { ...o }; delete n[c.id]; return n; }); return; }
-    setOpen(o => ({ ...o, [c.id]: 'loading' }));
-    try {
-      const d = await api.get(volPath(vol, `/commits/${encodeURIComponent(c.id)}`), { quiet: true });
-      setOpen(o => ({ ...o, [c.id]: d?.overwritten || [] }));
-    } catch (e: any) { setOpen(o => ({ ...o, [c.id]: { err: volErrorText(e) } })); }
-  };
-
-  const tag = async (c: any) => {
-    const name = await confirm({
-      title: 'Tag commit', subtitle: c.id,
-      body: 'A tag names a commit so you can restore or fork from it later. An existing tag with this name moves here.',
-      input: { label: 'Tag', placeholder: 'v1', validate: (s: string) => TAG_RE.test(s.trim()) ? null : 'Use letters, digits, dot, dash or underscore.' },
-      confirmLabel: 'Tag',
-      action: (t: string) => api.put(volPath(vol, `/tags/${encodeURIComponent(t)}`), JSON.stringify({ commit: c.id }),
-        { quiet: true, headers: { 'content-type': 'application/json' } }).catch(rethrow),
-    });
-    if (name) { toast.success(`Tagged ${shortCommit(c.id)} as ${name}`); load(); }
-  };
-  const untag = async (t: string) => {
-    const ok = await confirm({ title: `Remove tag ${t}?`, body: 'The commit itself stays.', confirmLabel: 'Remove tag',
-      action: () => api.del(volPath(vol, `/tags/${encodeURIComponent(t)}`), { quiet: true }).catch(rethrow) });
-    if (ok) { toast.success(`Removed tag ${t}`); load(); }
-  };
-  const restore = async (c: any) => {
-    let result: any = null;
-    const ok = await confirm({
-      title: `Restore to ${commitName(c)}?`,
-      subtitle: absTime(c.created_at),
-      body: 'The volume goes back to its files as of this commit, as a new commit on top. Nothing is lost: the current files stay in history. Mounted sandboxes see the change when they pull.',
-      confirmLabel: 'Restore',
-      action: async () => { result = await api.post(volPath(vol, '/restore'), { to: c.id }, { quiet: true }).catch(rethrow); },
-    });
-    if (ok) { toast.success(`Restored to ${commitName(c)}`); onCommitted?.(); }
-  };
-  const fork = async (c: any) => {
-    const name = await confirm({
-      title: 'Fork into a new volume', subtitle: `from ${commitName(c)}`,
-      body: 'The new volume starts with these files and its own history. No data is copied, so it is ready at once.',
-      input: { label: 'New volume name', placeholder: 'data-copy', validate: (s: string) => (s.trim() ? volumeNameError(s) : 'Enter a name.') },
-      confirmLabel: 'Fork',
-      action: (n: string) => api.post(volPath(vol, '/fork'), { name: n, at: c.id }, { quiet: true }).catch(rethrow),
-    });
-    if (!name) return;
-    toast.success(`Forked into ${name}`);
-    if (onForked) onForked(name); else onCommitted?.();
-  };
-
-  if (commits === null) return h('div', { className: 'p-5 space-y-5' },
-    ...[220, 180, 240, 200].map((w, i) => h('div', { key: i, className: 'flex gap-3' },
-      h('span', { className: 'skeleton', style: { width: 13, height: 13, borderRadius: 999 } }),
-      h('div', { className: 'space-y-2' }, h('span', { className: 'skeleton skel-line block', style: { width: w } }), h('span', { className: 'skeleton skel-line block', style: { width: w * 0.6 } })))));
-
-  return h('div', { className: 'flex-1 min-h-0 overflow-y-auto px-5 py-4' },
-    commits.length === 0 && !err
-      ? h('div', { className: 'py-10 text-center text-[12px] text-zinc-500' }, 'No commits yet.')
-      : h('ol', { className: 'relative' },
-          commits.map((c: any, i: number) => {
-            const isHead = c.id === head;
-            const who = commitAuthor(c.author);
-            const s = c.stats || {};
-            // A restore records its target as base_id.
-            const target = c.kind === 'restore' && c.base_id ? byId.get(c.base_id) ?? { id: c.base_id } : null;
-            const changed = Number(s.changed_paths ?? 0), deleted = Number(s.deleted_paths ?? 0);
-            const replaced = Number(c.overwritten_count ?? 0);
-            const sup = open[c.id];
-            const last = i === commits.length - 1 && !cursor;
-            return h('li', { key: c.id, className: 'relative pl-7 pb-5 group' },
-              // the rail: a hairline from this node down to the next
-              !last && h('span', { className: 'absolute left-[6px] top-[15px] bottom-0 w-px bg-zinc-800', 'aria-hidden': true }),
-              h('span', { className: 'absolute left-0 top-[3px]' }, h(CommitNode, { kind: c.kind, head: isHead })),
-              h('div', { className: 'flex flex-wrap items-center gap-x-2 gap-y-1' },
-                h('span', { className: 'text-[13px] ' + (isHead ? 'text-zinc-100' : 'text-zinc-300') }, commitKindLabel(c.kind)),
-                target && h('span', { className: 'text-[12px] text-zinc-500' }, 'to ',
-                  h('button', { type: 'button', className: 'font-mono text-zinc-300 hover:text-zinc-100', onClick: () => onBrowse(target.id), title: `browse ${target.id}` }, commitName(target))),
-                who.via && h('span', { className: 'text-[12px] text-zinc-500' }, who.via),
-                who.detail && who.kind === 'sandbox' && h('span', { className: 'font-mono text-[11px] text-zinc-400 truncate max-w-[180px]', title: who.detail }, who.detail),
-                isHead && h(ToneBadge, { cls: 'b-run', title: 'the files the volume serves now' }, 'current'),
-                (c.tags || []).map((t: string) => h(ToneBadge, { key: t, cls: 'b-arch inline-flex items-center gap-1', title: `tag ${t}` },
-                  t, h('button', { type: 'button', className: 'text-zinc-500 hover:text-zinc-100 leading-none', onClick: () => untag(t), 'aria-label': `remove tag ${t}`, title: 'remove tag' }, '×'))),
-                h('span', { className: 'text-[12px] text-zinc-500 ml-auto whitespace-nowrap', title: absTime(c.created_at) }, fmtDate(c.created_at)),
-              ),
-              h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[12px] text-zinc-500' },
-                h('span', { className: 'font-mono text-zinc-600', title: c.id }, shortCommit(c.id)),
-                // Path counts for commits that edit files; a restore, fork or
-                // create swaps the whole tree and records none.
-                !['init', 'fork', 'restore'].includes(c.kind) && h('span', { className: 'tabular-nums' },
-                  changed || deleted
-                    ? [changed ? plural(changed, 'path') + ' changed' : null, deleted ? `${deleted.toLocaleString()} deleted` : null].filter(Boolean).join(', ')
-                    : 'no changes'),
-                h('span', { className: 'tabular-nums', title: 'space the volume used after this commit' }, fmtVolBytes(c.logical_bytes ?? 0)),
-              ),
-              replaced > 0 && h('div', { className: 'mt-1.5 text-[12px]' },
-                h('button', { type: 'button', className: 'text-amber-300/90 hover:text-amber-200', onClick: () => toggleSuperseded(c), 'aria-expanded': !!sup },
-                  `Replaced ${plural(replaced, 'newer path')} from another writer`, h('span', { className: 'text-zinc-500 ml-1.5' }, sup ? 'hide' : 'show')),
-                sup && h(Frame, { className: 'mt-1.5 bg-zinc-950 max-h-48 overflow-y-auto' },
-                  sup === 'loading'
-                    ? h('div', { className: 'p-2' }, h('span', { className: 'skeleton skel-line', style: { width: 180 } }))
-                    : sup.err
-                      ? h('div', { className: 'p-2 text-red-300' }, sup.err)
-                      : h('ul', { className: 'divide-y divide-zinc-900' },
-                          (sup as any[]).map((o: any) => h('li', { key: o.path, className: 'flex items-center justify-between gap-3 px-2.5 py-1.5' },
-                            h('span', { className: 'font-mono text-zinc-300 truncate', title: o.path }, o.path),
-                            h('span', { className: 'text-zinc-500 shrink-0' },
-                              o.reason === 'resurrected' ? 'brought back' : o.reason === 'type_change' ? 'file/folder swap' : 'newer version replaced'))),
-                          replaced > (sup as any[]).length && h('li', { className: 'px-2.5 py-1.5 text-zinc-500' }, `…and ${(replaced - (sup as any[]).length).toLocaleString()} more`)))),
-              // Actions show on hover or focus with a pointer, and always on touch.
-              h('div', { className: 'flex flex-wrap items-center gap-1 mt-1.5 -ml-2 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:focus-within:opacity-100' },
-                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBrowse(c.id) }, 'Browse files'),
-                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => tag(c) }, 'Tag'),
-                !isHead && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => restore(c) }, 'Restore'),
-                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => fork(c) }, 'Fork'),
-              ),
-            );
-          })),
-    cursor && h('div', { className: 'pl-7' }, h(UiButton, { variant: 'secondary', onClick: more }, 'Load older commits')),
   );
 }
 

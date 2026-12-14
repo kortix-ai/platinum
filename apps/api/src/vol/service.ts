@@ -118,7 +118,7 @@ export function serializeVolume(v: VolumeRecord, liveMounts = 0) {
     id: v.id, name: v.name, kind: 'volume', type: fsTypeOf(v), temporary: v.temporary, head_commit_id: v.headCommitId,
     size_limit_bytes: Number(v.maxBytes ?? v.sizeGb * GIB), logical_bytes: Number(v.logicalBytes),
     unique_bytes: Number(v.uniqueBytes), file_count: Number(v.fileCount), region: publicRegionForDatacenter(v.region) ?? v.region,
-    sync_mode: (v.syncMode ?? 'git') as SyncMode,
+    sync_mode: (v.syncMode ?? SYNC_MODE) as SyncMode,
     durability: (v.durability ?? 'async') as 'async' | 'fsync',
     // The volume's own history retention (vol/retention.ts); null: the default policy.
     retention: canonical(v.retention),
@@ -392,14 +392,14 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 /**
- * The sync mode every new block volume, and every fork of a data volume, is
- * made in: every mount follows the head, saves on its own, keeps both
- * versions of a file two writers changed (conflict copies), and every save is
- * a commit (history, tags, restore and fork read them). A request's sync_mode
- * is accepted and ignored. Volumes made in 'git' before keep it and sync as
- * before until the converter moves them (vol/convertSyncMode.ts); the column
- * is that marker. A root disk is the exception: it is one writer, never
- * synced into (rootVolume.ts).
+ * The value every new volume's sync_mode column gets. How a mount syncs no
+ * longer reads the column: every mount follows the head, saves on its own,
+ * keeps both versions of a file two writers changed (conflict copies), and
+ * every save is a commit, except a root disk's or an exclusive mount's, which
+ * is the volume's one writer and is never synced into (mounts.ts
+ * singleWriterMount). A request's sync_mode is accepted and ignored. Root
+ * disks are still written 'git' (rootVolume.ts), and volume cache entries
+ * saved before keep it; the column is data only until it is dropped.
  */
 export const SYNC_MODE: SyncMode = 'drive';
 
@@ -681,9 +681,10 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: opts.cache ? CACHE_VOLUME_KIND : 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
-        // A data volume's fork is SYNC_MODE; a root disk keeps its source's
-        // (it is never synced into).
-        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
+        // A root fork always uses the root marker, even when its source was a
+        // data volume used as a boot disk. This also protects peers from
+        // before mounts.ts singleWriterMount read the mount path (rootVolume.ts).
+        syncMode: opts.root ? 'git' : SYNC_MODE,
         ...(src.s3Config?.mapped_keys?.length ? { s3Config: { mapped_keys: src.s3Config.mapped_keys } } : {}),
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
@@ -936,8 +937,7 @@ export function restored(row: CommitRecord): void {
  * update. Every field is validated before anything is written, so a request
  * that is refused (a bad or taken name, a temporary volume, a bad retention)
  * changes nothing, not half of itself. sync_mode is not a setting (SYNC_MODE):
- * the route accepts and ignores it, and a volume made in 'git' moves to drive
- * only through the converter (vol/convertSyncMode.ts), which checks it is safe to.
+ * the route accepts and ignores it.
  *
  * A retention change is never refused for what it drops: from never_expire to
  * a window (or the default), the next retention run expires the history

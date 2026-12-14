@@ -50,7 +50,7 @@ export type ConvertRun = {
 /**
  * Why the org may not convert this volume to `to`, as the error the API
  * answers, or null. The rules the engine enforces (to shared, driveCheck:
- * drive mode, root disk, its own retention, shared volumes served here,
+ * root disk, its own retention, shared volumes served here,
  * exclusive mounts, guests and hosts that cannot mount a share; to block,
  * rollbackCheck: its block history, if it has one, is still there, shared
  * volumes are served here, and its content fits a block volume) plus the ones only a user's run has: a temporary volume is never
@@ -64,16 +64,12 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
   if (vol.temporary) return new VolConflict(409, 'temporary_volume', `a temporary volume cannot become a ${to} volume`);
   if (to === 'block') return blockRefusal(vol, await rollbackCheck(vol));
   // The copy starts from the head commit (source/volumeSide.ts head()): a volume still being made has none.
-  if (fsTypeOf(vol) === 'block' && !vol.headCommitId && vol.mountPath !== '/' && vol.syncMode === 'drive' && vol.retention == null) {
+  if (fsTypeOf(vol) === 'block' && !vol.headCommitId && vol.mountPath !== '/' && vol.retention == null) {
     return new VolConflict(503, 'volume_not_ready', `volume ${vol.name} has no commit yet; retry once it is created`, { retryable: true, retry_after: 5 });
   }
   const c = await driveCheck(vol);
   if (!c) return null;
   switch (c.code) {
-    case 'not_drive_mode':
-      return new VolConflict(409, 'not_drive_mode',
-        `volume ${vol.name} is in legacy git sync mode. Detach it from all sandboxes and wait for Platinum to move it to drive mode before retrying.`,
-        { sync_mode: vol.syncMode });
     case 'own_retention':
       return new VolConflict(409, 'own_retention', `volume ${vol.name} has its own history retention, which a shared volume cannot keep (it keeps history on the default policy). Remove it first with PATCH /v1/volumes/${vol.name} {"retention": null}`);
     case 'root_disk':

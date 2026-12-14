@@ -83,8 +83,7 @@ export const VOL_V_FSYNC = 15;
  * acknowledges, and the chunk write (plan, catalog claims, packs, recipes)
  * finishes behind the ack, bounded by L1's size rather than a fixed
  * 1/4 GiB. Below it a save past that bound chunk-writes before it
- * acknowledges, so a fork's mount is sent whole blocks instead
- * (vol/mounts.ts explicitCommitMount).
+ * acknowledges.
  */
 export const VOL_V_CHUNK_BEHIND = 16;
 /**

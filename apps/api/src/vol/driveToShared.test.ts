@@ -90,7 +90,7 @@ describe('pool', () => {
 });
 
 describe('driveBlocker', () => {
-  const drive = { syncMode: 'drive', mountPath: null, driver: 'vold', deletedAt: null } as const;
+  const drive = { mountPath: null, driver: 'vold', deletedAt: null } as const;
   test('a drive with no retention of its own can move', () => {
     expect(driveBlocker({ ...drive, retention: null })).toBeNull();
   });

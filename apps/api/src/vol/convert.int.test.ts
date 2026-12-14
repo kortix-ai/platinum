@@ -21,7 +21,7 @@ async function makeVolume(opts: { format?: number | null; mountPath?: string | n
   const imageSha = sha(Math.random().toString(16).slice(2, 3) || 'a');
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint, vol_format, commit_seq, durable_seq, sync_mode, mount_path)
            VALUES (${volId}, ${orgId}, ${volId.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${opts.format === undefined ? 1 : opts.format},
-                   1, ${opts.durable === false ? 0 : 1}, 'git', ${opts.mountPath ?? null})`;
+                   1, ${opts.durable === false ? 0 : 1}, ${opts.mountPath === '/' ? 'git' : 'drive'}, ${opts.mountPath ?? null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
            VALUES (${headId}, ${volId}, ${orgId}, 1, true, 'init', 'system', ${imageSha}, ${sha('e')}, 1073741824, true)`;
   await pg`UPDATE volumes SET head_commit_id = ${headId} WHERE id = ${volId}`;

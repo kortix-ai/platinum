@@ -90,7 +90,7 @@ export async function listBulkCandidates(opts: BulkOpts, orgs?: { ci: string[]; 
            c.size_bytes AS image_bytes, v.logical_bytes,
            CASE WHEN v.org_id = ANY(${arr(ci)}) AND v.forked_from_volume_id IS NULL THEN 'ci_source'
                 WHEN v.org_id = ANY(${arr(ci)}) THEN 'ci_fork'
-                WHEN v.org_id = ANY(${arr(kortix)}) AND v.sync_mode = 'drive' THEN 'kortix_drive'
+                WHEN v.org_id = ANY(${arr(kortix)}) AND v.mount_path IS DISTINCT FROM '/' THEN 'kortix_drive'
                 WHEN v.org_id = ANY(${arr(kortix)}) THEN 'kortix_other'
                 ELSE 'other' END AS cls,
            ${writersSql('v.id')} AS writers,

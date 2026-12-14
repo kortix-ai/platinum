@@ -47,7 +47,7 @@ async function fixture() {
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes,
     storage_config_fingerprint, gateway_host_id, vol_format, sync_mode)
     VALUES (${vol}, ${org}, ${vol.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824,
-      ${'d'.repeat(64)}, ${host}, 1, 'git')`;
+      ${'d'.repeat(64)}, ${host}, 1, 'drive')`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, state,
     generation, required, retry_at) VALUES (${mount}, ${vol}, ${org}, ${id}, NULL, '/data', 'parked',
     1, false, now() + interval '1 day')`;
