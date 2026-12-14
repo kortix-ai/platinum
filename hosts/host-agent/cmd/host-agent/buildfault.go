@@ -116,7 +116,16 @@ func isGuestIPConflictRefusal(errMsg string) bool {
 	return strings.Contains(errMsg, "refusing to double-allocate")
 }
 
+// uploadNotGzip matches a build context or a patch file the tenant uploaded
+// that is not gzip at all (the control plane's BAD_BUILD_CONTEXT, buildRetry.ts).
+// It paged six times for one org (prod 2026-12-14). Anchored to the host's own wording. Only the header: an
+// upload that starts as gzip and then breaks can be our storage, and pages.
+var uploadNotGzip = regexp.MustCompile(`^(?:template\.patch: stage files\[\d+\] \([^)]*\): gunzip \S+|extract build context: gunzip build context): gzip: invalid header(?:: |$)`)
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
+	if (op == "template.patch" || op == "template.build_from_context") && uploadNotGzip.MatchString(errMsg) {
+		return true
+	}
 	if !strings.HasPrefix(op, "template.build") {
 		return false
 	}

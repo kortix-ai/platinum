@@ -77,8 +77,10 @@ function stripEchoedDockerfile(logs: string): string {
 // A build context that is not a .tar.gz: tar -xzf fails before podman runs
 // (host-agent templates.go). Terminal (bad_build_context) and the tenant's
 // input (isTenantBuildFault).
+// The host now gunzips in process and says "gzip: invalid header"; a /from-patch
+// file that is not gzip says the same after its stage prefix.
 const BAD_BUILD_CONTEXT =
-  /extract build context:[\s\S]{0,400}?(invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
+  /template\.patch: stage files\[\d+\] \([^)]{0,300}\): gunzip \S{1,300}: gzip: invalid header|extract build context:[\s\S]{0,400}?(gzip: invalid header|invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
 
 /**
  * The denylist, as DATA rather than a wall of `||`.

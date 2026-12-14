@@ -88,6 +88,33 @@ func TestSilenceIsNotEvidenceOfInnocence(t *testing.T) {
 	}
 }
 
+// Prod 2026-12-14: one org's uploads were named .tar.gz and were not gzip. Six
+// pages for something only the uploader can fix.
+func TestAnUploadThatIsNotGzipIsTheTenants(t *testing.T) {
+	const key = "build-contexts/01M9SCTPXW4PGJNGATHBG7CXXZ-effdce053d37d360.tar.gz"
+	patch := "template.patch: stage files[0] (" + key + "): gunzip " + key + ": "
+	build := "extract build context: gunzip build context: "
+	for op, msg := range map[string]string{
+		"template.patch":              patch + "gzip: invalid header",
+		"template.build_from_context": build + "gzip: invalid header: ",
+	} {
+		if !isTenantBuildInputFault(op, msg, nil) {
+			t.Fatalf("%s still pages for an upload that is not gzip: %s", op, msg)
+		}
+	}
+	for _, c := range []struct{ op, msg string }{
+		{"template.patch", patch + "unexpected EOF"},
+		{"template.patch", patch + "gzip: invalid checksum"},
+		{"template.build_from_context", build + "unexpected EOF: "},
+		{"template.patch", "template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header"},
+		{"sandbox.create", patch + "gzip: invalid header"},
+	} {
+		if isTenantBuildInputFault(c.op, c.msg, nil) {
+			t.Fatalf("%s no longer pages: %s", c.op, c.msg)
+		}
+	}
+}
+
 func TestOnlyBuildOpsAreEverSuppressed(t *testing.T) {
 	// The tenant-input shapes could appear in an unrelated op's output (a
 	// registry-auth error during a sandbox create, say). Suppression is scoped

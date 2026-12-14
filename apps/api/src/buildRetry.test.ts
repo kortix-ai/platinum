@@ -759,3 +759,15 @@ test('only terminal failures a host can cause count against the host', () => {
   // A RUN step exiting 1 is retried, and broken egress looks exactly like it.
   expect(isDeterministicInputFailure(null, 'Error: building at STEP "RUN apt-get update": while running runtime: exit status 1')).toBe(false);
 });
+
+// Prod 2026-12-14: uploads named .tar.gz that were not gzip, as the host words it now.
+test('an upload that is not gzip is the tenant\'s and is not retried; a broken stream is ours', () => {
+  const key = 'build-contexts/01M9SCTPXW4PGJNGATHBG7CXXZ-effdce053d37d360.tar.gz';
+  const patch = `template.patch: stage files[0] (${key}): gunzip ${key}: `;
+  for (const msg of [`${patch}gzip: invalid header`, 'extract build context: gunzip build context: gzip: invalid header: ']) {
+    expect(isTenantBuildFault(msg, null), msg).toBe(true);
+    expect(isTerminalBuildFailure(msg, null), msg).toBe(true);
+  }
+  expect(isTenantBuildFault(`${patch}unexpected EOF`, null)).toBe(false);
+  expect(isTenantBuildFault('template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header', null)).toBe(false);
+});

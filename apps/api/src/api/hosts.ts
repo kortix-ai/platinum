@@ -5145,7 +5145,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isDataDiskHeadroomDeferral(origCmd.op, body.errorMessage)
         || isTransientCasGcAbort(origCmd.op, body.errorMessage)
         || isRequeuedMergeConflict(origCmd.op, body.errorMessage)
-        || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs))
+        || ((isBuildOp(origCmd.op) || origCmd.op === 'template.patch') && isTenantBuildFault(body.errorMessage, buildLogs))
         || isVolOpOfEndedSandbox(origCmd.op, await volOpSandbox(origCmd.op, origCmd.sandboxId))
         || isOptionalMountAttach(origCmd.op, origCmd.payload);
       const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
