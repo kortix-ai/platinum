@@ -223,6 +223,9 @@ func startVsockRPCProxy(addr string) {
 		gate := guestGateFor(sandboxID)
 		gate.enter()
 		defer gate.leave()
+		// A guest restored seconds ago with exec priority: its scope outranks the
+		// host's background work while this RPC runs (exec_priority.go).
+		defer holdExecPriority(sandboxID)()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)

@@ -652,6 +652,8 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	// A restore's CPU headroom still on (restore_cpu_headroom.go) ends here, its
 	// cap put back first: from now on the scope's cap is this resize's.
 	endRestoreCPUHeadroom(sandboxID, "resize")
+	// So does an exec priority window (exec_priority.go): the weight is the resize's from now on.
+	endExecPriority(sandboxID, "resize")
 	if unit != "" {
 		if err := liveResizeSetProps(unit, liveScopeProps(max(cpu, before.BootVcpus), max(ramMb, before.requestedRamMb()), true)); err != nil {
 			return nil, fmt.Errorf("resize_live: raise cgroup limits: %w", err)

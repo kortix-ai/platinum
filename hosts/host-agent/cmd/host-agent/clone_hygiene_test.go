@@ -305,10 +305,10 @@ func TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered(t *testing.T) {
 	// every other path (restoreClone, forks) restores with fastNet false (and no
 	// CPU headroom, restore_cpu_headroom.go).
 	if !strings.Contains(funcBody(t, readSource(t, "snapshot.go"), "func restoreClone("),
-		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0)") {
+		"return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false)") {
 		t.Fatal("restoreClone must restore without fastNet")
 	}
-	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom)") {
+	if !strings.Contains(readSource(t, "main.go"), "restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority)") {
 		t.Fatal("restore_clone must pass the payload's fastNet and cpuHeadroom and nothing else")
 	}
 }

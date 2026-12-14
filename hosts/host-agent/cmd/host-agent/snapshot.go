@@ -1176,15 +1176,21 @@ type cloneImage struct {
 	// restore_clone payload (the control plane's flags.restore_cpu_headroom);
 	// 0, the default, leaves the scope's cap as it was.
 	cpuHeadroom int
+	// execPriority: for execPriorityWindow after the guest resumes, the control
+	// plane's RPCs to it raise the VM scope's cpu.weight while they run
+	// (exec_priority.go). Set from the restore_clone payload (the control
+	// plane's flags.restore_exec_priority); false, the default, leaves the
+	// weight as launched.
+	execPriority bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1205,7 +1211,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
-		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom),
+		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1499,6 +1505,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
+	// The guest runs: for its first execPriorityWindow, the control plane's RPCs
+	// to it (a create's first commands) outrank the host's background work
+	// (exec_priority.go). Never fails the restore.
+	if img.execPriority {
+		grantExecPriority(sandboxID, cmd.Process.Pid, execPriorityWindow)
+	}
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
 	// (Vsock is independent of guest IP, so the previous "snapshot's original

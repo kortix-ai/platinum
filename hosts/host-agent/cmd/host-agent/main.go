@@ -1177,11 +1177,14 @@ func main() {
 	// failed (restore_cpu_headroom.go): settled now and every 60 s, whichever path
 	// adopted the VM.
 	sweepRestoreCPUHeadroom(time.Now())
+	// An exec priority boost a previous agent left on (exec_priority.go): put back the same way.
+	sweepExecPriority()
 	go func() {
 		defer guard("sweepRestoreCPUHeadroom")
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			sweepRestoreCPUHeadroom(time.Now())
+			sweepExecPriority()
 		}
 	}()
 	// 1.62. Re-probe VMs that recoverRunningVMs could not reach but which are
@@ -5644,9 +5647,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// VM's scope may use above its vCPUs until its prefault is done
 			// (restore_cpu_headroom.go). Absent = 0 = the scope's cap as before.
 			CpuHeadroom int `json:"cpuHeadroom,omitempty"`
+			// The org's exec priority (CP restoreExecPriorityEnabled): the
+			// control plane's RPCs to the new guest raise its scope's cpu.weight
+			// while they run, for its first seconds (exec_priority.go). Absent =
+			// false = the weight as launched.
+			ExecPriority bool `json:"execPriority,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
