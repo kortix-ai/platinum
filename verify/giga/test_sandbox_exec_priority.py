@@ -56,7 +56,7 @@ class FakeCtx:
 
     def __init__(self, admin_file):
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
-        self.patches, self.timings, self.notes, self.n = [], {}, [], 0
+        self.patches, self.timings, self.notes, self.n, self.deleted = [], {}, [], 0, []
 
     def req(self, method, path, body=None, **kw):
         if path == "/v1/auth/me":
@@ -64,7 +64,16 @@ class FakeCtx:
         if method == "PATCH" and path == "/internal/admin/org-overrides/org_test":
             self.patches.append(body)
             return 200, {"ok": True, "old": {}}, 5
+        if method == "POST" and path == "/v1/browsers":
+            self.n += 1
+            return 201, {"id": f"brw_{self.n}", "sandbox_id": f"sbx_B{self.n}", "status": "running"}, 5
+        if method == "DELETE" and path.startswith("/v1/browsers/"):
+            self.deleted.append(path.rsplit("/", 1)[1])
+            return 200, {}, 5
         return 404, {}, 5
+
+    def reserve(self, n=1):
+        pass
 
     def create(self):
         self.n += 1
@@ -90,11 +99,13 @@ class ExecPriorityCheckRun(unittest.TestCase):
         self.admin = os.path.join(d, "admin")
         with open(self.admin, "w") as f:
             f.write("k\n")
-        self.saved = (c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep)
+        import contextlib
+        self.saved = (c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep, c.browsers_on)
         c.SETTLE_S, c.LINE_WAIT_S, c._sleep = 0, 0, lambda s: None
+        c.browsers_on = lambda ctx: contextlib.nullcontext()
 
     def tearDown(self):
-        c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep = self.saved
+        c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep, c.browsers_on = self.saved
 
     def run_with(self, lines):
         c._host_lines = lambda ctx, sid: lines(sid)
@@ -118,10 +129,20 @@ class ExecPriorityCheckRun(unittest.TestCase):
         self.assertIn("no exec-priority line", str(err))
         self.assertEqual(ctx.patches[-1], {"unset": ["restoreExecPriority"]})
 
+    def test_a_cold_template_falls_back_to_browsers(self):
+        restored = lambda sid: (f"[perf] {sid} restoreClone TOTAL=183ms\n"
+                                f"[perf] {sid} exec-priority weight=100->1000 held=96ms end=answered restored=yes")
+        ctx, out, err = self.run_with(lambda sid: restored(sid) if sid.startswith("sbx_B") else "")
+        self.assertIsNone(err)
+        self.assertEqual(out["restores"], 3)
+        self.assertEqual({b["via"] for b in out["boosts"]}, {"browser"})
+        self.assertEqual(ctx.deleted, ["brw_2", "brw_3", "brw_4"])
+        self.assertEqual(ctx.patches[-1], {"unset": ["restoreExecPriority"]})
+
     def test_no_restore_or_no_host_skips(self):
         _, _, err = self.run_with(lambda sid: "")
         self.assertIsInstance(err, c.Skip)
-        self.assertIn("none of the 3 creates was a restore", str(err))
+        self.assertIn("none of the 4 creates was a restore", str(err))
 
         def no_host(sid):
             raise c.Skip("no host access")

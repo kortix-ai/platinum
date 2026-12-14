@@ -10,7 +10,9 @@ control plane relays to it raises the VM scope's cpu.weight tenfold while it run
 
 sandbox.first_exec_priority turns the org's `restoreExecPriority` override on with the target's operator credential
 (put back as it was after), then makes ROUNDS sandboxes from the target's template and runs a command in each the
-moment its create answers, and a second one after it. Each create that was a restore (its host logged a
+moment its create answers, and a second one after it. When the target's template boots cold (its first create logs
+no restoreClone TOTAL line), the rounds use browsers instead (console_events, which no warm-pool bucket serves, so
+each is a restore_clone), the command run in the browser's sandbox. Each create that was a restore (its host logged a
 restoreClone TOTAL line for it) must have logged an exec-priority line: the scope's weight raised by the agent's
 factor while the command ran, and put back (restored=yes) when it answered or its window closed. The line is what
 tells the setting on from off (off, the control plane sends no execPriority and the agent logs none); the commands'
@@ -23,7 +25,10 @@ import re
 import shlex
 import time
 
+import contextlib
+
 import gutil as g
+from checks_browsers import browsers_on
 from core import Fail, Skip, check
 
 FIELD = "restoreExecPriority"
@@ -86,6 +91,18 @@ def _host_lines(ctx, sid):
                       f"grep -E {pat} || true", timeout=60, ctx=ctx, sid=sid) or ""
 
 
+def _browser(ctx, n):
+    """(sandbox id, browser id) of a fresh browser: console_events, so no warm-pool bucket serves it."""
+    ctx.reserve()
+    code, b, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-exec-priority-{n}", "console_events": True},
+                         timeout=240, retry_503=False)
+    if code == 503 and isinstance(b, dict) and b.get("code") == "browser_template_unavailable":
+        raise Skip("the browser template is still being built on this target")
+    if code != 201 or not isinstance(b, dict) or b.get("status") != "running" or not b.get("sandbox_id"):
+        raise Fail(f"browser create -> {code}: {str(b)[:200]}")
+    return b["sandbox_id"], b["id"]
+
+
 @check("sandbox.first_exec_priority", "sandbox", kind="correctness", cost="heavy", serial=True)
 def sandbox_first_exec_priority(ctx):
     """With the org's exec priority on, a restored sandbox's first commands run with its scope's cpu.weight raised
@@ -98,41 +115,56 @@ def sandbox_first_exec_priority(ctx):
     if not org:
         raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
     old, put_back, host_note = None, None, None
-    firsts, seconds, restores, seen = [], [], 0, []
+    firsts, seconds, restores, seen, mode, rounds = [], [], 0, [], "sandbox", 0
+    stack = contextlib.ExitStack()
     try:
         patched = _patch(ctx, admin, org, {"set": {FIELD: True}})
         old = patched.get("old") or {}
         _sleep(SETTLE_S)
-        for _ in range(ROUNDS):
-            sid, _ms = ctx.create()
-            _, _, first = ctx.exec(sid, ["true"])
-            _, _, second = ctx.exec(sid, ["true"])
-            firsts.append(round(first))
-            seconds.append(round(second))
-            ctx.time("first_exec", first)
-            ctx.time("second_exec", second)
-            if host_note is not None:
-                continue
+        while restores < ROUNDS and rounds < ROUNDS + 1:
+            rounds += 1
+            bid = None
+            if mode == "sandbox":
+                sid, _ms = ctx.create()
+            else:
+                sid, bid = _browser(ctx, rounds)
             try:
-                deadline = time.monotonic() + LINE_WAIT_S
-                while True:
-                    was_restore, boosts = parse_host(_host_lines(ctx, sid), sid)
-                    if not was_restore or boosts or time.monotonic() >= deadline:
-                        break
-                    _sleep(2)
-            except Skip as e:
-                host_note = str(e)
-                continue
+                _, _, first = ctx.exec(sid, ["true"])
+                _, _, second = ctx.exec(sid, ["true"])
+                firsts.append(round(first))
+                seconds.append(round(second))
+                ctx.time("first_exec", first)
+                ctx.time("second_exec", second)
+                if host_note is not None:
+                    continue
+                try:
+                    deadline = time.monotonic() + LINE_WAIT_S
+                    while True:
+                        was_restore, boosts = parse_host(_host_lines(ctx, sid), sid)
+                        if not was_restore or boosts or time.monotonic() >= deadline:
+                            break
+                        _sleep(2)
+                except Skip as e:
+                    host_note = str(e)
+                    break
+            finally:
+                if bid:
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
             if not was_restore:
+                if mode == "sandbox":
+                    ctx.note(f"{sid} booted cold (no restoreClone TOTAL line): the rounds use browsers")
+                    stack.enter_context(browsers_on(ctx))
+                    mode = "browser"
                 continue
             restores += 1
             bad = boost_verdict(boosts)
             if bad:
                 raise Fail(f"{sid}: {bad}")
-            seen.extend({"weight": f"{b[0]}->{b[1]}", "held_ms": b[2], "end": b[3]} for b in boosts)
+            seen.extend({"weight": f"{b[0]}->{b[1]}", "held_ms": b[2], "end": b[3], "via": mode} for b in boosts)
             for b in boosts:
                 ctx.time("exec_priority_held", b[2])
     finally:
+        stack.close()
         if isinstance(old, dict):
             try:
                 if isinstance(old.get(FIELD), bool):
@@ -148,6 +180,6 @@ def sandbox_first_exec_priority(ctx):
         raise Skip(f"commands measured (first {firsts}, second {seconds} ms), but the host side was not read ({host_note}): "
                    "without the agent's line the setting on cannot be told from off")
     if not restores:
-        raise Skip(f"commands measured (first {firsts}, second {seconds} ms), but none of the {ROUNDS} creates was a restore "
+        raise Skip(f"commands measured (first {firsts}, second {seconds} ms), but none of the {rounds} creates was a restore "
                    "(no restoreClone TOTAL line): exec priority applies to restores only")
     return {"first_exec_ms": firsts, "second_exec_ms": seconds, "restores": restores, "boosts": seen}
