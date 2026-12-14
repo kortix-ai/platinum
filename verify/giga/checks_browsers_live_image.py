@@ -21,7 +21,9 @@ create browsers the way a user does:
   so), the first tab is there before the client is let through, and the page reads the browser's own
   user agent, timezone, screen and window; a create outside every class (another locale) takes the
   regular template, and a caller cannot make a sandbox of its own from a live template. Its create
-  and first CDP answer are timed beside a regular create's.
+  and first CDP answer are timed beside a regular create's. It runs with live images alone first: on
+  a CPU that does not qualify every create must take the regular template; then, where the API has
+  the any-CPU grant, with the grant, where the live browser must also say it reseeded.
 
 Both need the target's operator credential (meta.admin_key_file).
 """
@@ -431,9 +433,13 @@ def browsers_live_image(ctx):
             ctx.adopt(b["id"])
         if code != 403 or not isinstance(b, dict) or b.get("code") != "template_reserved":
             raise Fail(f"a sandbox of the caller's own from the live template -> {code}: {str(b)[:200]} (wanted 403 template_reserved)")
-        any_cpu = _has_any_cpu(ctx, admin)
-        with live_on(ctx, admin, any_cpu):
-            _live_e2e(ctx, tpl, any_cpu)
+        # Live images alone first: on a CPU that does not qualify, every create must take the regular
+        # template (what every org without the grant gets). Then, where the API has it, the grant.
+        with live_on(ctx, admin):
+            done = _live_e2e(ctx, tpl)
+        if not done and _has_any_cpu(ctx, admin):
+            with live_on(ctx, admin, any_cpu=True):
+                _live_e2e(ctx, tpl, any_cpu=True)
 
 
 def _first_cdp_ms(url):
@@ -449,6 +455,8 @@ def _first_cdp_ms(url):
 
 
 def _live_e2e(ctx, tpl, any_cpu=False):
+    """The live image end to end: True once a live browser was checked and timed, False when the CPU
+    does not qualify (each create took the regular template, as it must)."""
     bids = []
     try:
         # A create outside every class: the regular template, and the arm timed beside.
@@ -465,7 +473,7 @@ def _live_e2e(ctx, tpl, any_cpu=False):
                 raise Fail(f"browsers.live_image took effect on {g.get('vendor')} (rdrand {g.get('rdrand')}): {gg['log']}")
             ctx.note(f"hosts are {g.get('vendor')} (rdrand {g.get('rdrand')}): every create took the regular template, as it must")
             ctx.metric("live_image_gated_cpu", g.get("vendor"))
-            return
+            return False
         if not _resolves(reg.get("cdp_url") or ""):
             raise Skip("the browser's preview host does not resolve from this runner")
         t0 = time.monotonic()
@@ -509,6 +517,7 @@ def _live_e2e(ctx, tpl, any_cpu=False):
                 _delete_browser(ctx, bb["id"])
         ctx.metric("live_image_cpu", g.get("vendor"))
         ctx.note(f"live image {tpl['name']} on {g.get('vendor')}{' (any CPU, reseeded)' if any_cpu else ''}: identity {sorted(want)} as drawn; {gl['log'][-2:]}")
+        return True
     finally:
         for bid in bids:
             _delete_browser(ctx, bid)

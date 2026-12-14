@@ -1390,19 +1390,22 @@ fi
  * BoringSSL mixes RDRAND into every draw, and three clones on Dev repeated no value (2026-12-04,
  * Haswell). Anywhere else it mixes no fresh input (with fork detection on, as here, the additional
  * data is zero), so each thread's stream is the same in every clone until its reseed, every 4096
- * draws (three restores of one Chromium 159 process image on AMD EPYC 8434P, 2026-12-14: the same
- * 17 of 17 browser-process ids). No test can prove that safe, only miss it, so other CPUs are
+ * draws (three CRIU restores of one Chromium 159 process image on AMD EPYC 8434P, 2026-12-14: the
+ * same 17 of 17 browser-process ids). No test can prove that safe, only miss it, so other CPUs are
  * refused unless the create is granted any CPU (LIVE_ANY_CPU_ENV, liveImage.ts). Then the guest
  * makes the image's generators reseed instead of trusting them: BoringSSL's fork detection is one
  * wipe-on-fork page holding 1, which a fork hands the child as 0, and its next draw then reseeds
  * every thread from the kernel. A restore is not a fork, so LIVE_RESEED sets that page to 0 in each
- * Chromium process the restore keeps (live-profile.js reseed, at the addresses the builder recorded
- * last before the capture: live-profile.js flags), once the host has reseeded the kernel's pool and
- * before the kills below, whose new processes the browser process draws tokens for. Done there,
- * the same three restores drew 0 of 17 alike; on Prod's EPYC 7452 (Chromium 155) the browser
- * process stored 1 again at its next draw: it counted the fork. A guest that could not set every
- * flag starts a fresh Chromium. The giga check browsers.live_image_randomness compares clones on
- * Intel and, with the grant, on any CPU.
+ * Chromium process the restore keeps (live-profile.js reseed, reading each process's wipe-on-fork
+ * mappings as they are at the restore), as soon as the env says the host has reseeded the kernel's
+ * pool: before the clock wait, and before the kills below, whose new processes the browser process
+ * draws tokens for. The same three restores done so (CRIU, not Cloud Hypervisor) drew 0 of 17
+ * alike; on Prod's EPYC 7452 (Chromium 155) the browser process stored 1 again at its next draw:
+ * it counted the fork. A guest whose browser process had no flag to set, or that could not read or
+ * write a kept process's mappings, starts a fresh Chromium. What the image's processes drew between
+ * the VM's resume and the reseed (tens of ms, before any client is let in) is the image's in every
+ * clone. The giga check browsers.live_image_randomness compares clones on Intel and, with the
+ * grant, on any CPU.
  *
  * What stays shared (the residual risk of a live image). Every process the restore does not start
  * again is a copy of the image's: the browser process, the zygote (every renderer is forked from it,
@@ -1449,8 +1452,6 @@ export const LIVE_NOW_ENV = 'PT_BROWSER_LIVE_NOW';
  *  state (LIVE_RESEED), and a CPU that is not Intel with RDRAND serves once it has. Alone it lets
  *  nothing in: the guest's own reseed must succeed. */
 export const LIVE_ANY_CPU_ENV = 'PT_BROWSER_LIVE_ANY_CPU';
-/** The builder's record of Chromium's fork-detection flags (live-profile.js flags), root's. */
-const LIVE_FLAGS_FILE = '$R/live-wf';
 const LIVE_CLOCK_SLACK_S = 30;
 /** How long the restore waits for the host to step the guest's clock, in 20 ms reads (5 s). */
 const LIVE_CLOCK_READS = 250;
@@ -1486,14 +1487,11 @@ const killChromium = (patterns: string[], record?: string) => `p=; for d in /pro
 export const KILL_RESEEDED = killChromium(['--type=renderer', 'network.mojom.NetworkService'], '$R/live-killed');
 /** The network service alone (the builder, before the capture: its in-memory state goes). */
 export const KILL_NETWORK = killChromium(['network.mojom.NetworkService']);
-/** The builder, last before the capture: where each Chromium process keeps BoringSSL's fork-detection
- *  flag (live-profile.js flags), for LIVE_RESEED. As root. Without it the reseed reads every Chromium
- *  process's mappings at the restore instead (about 40 ms more on an EPYC 7452 guest). */
-export const LIVE_RECORD = `node $R/live-profile.js flags >${LIVE_FLAGS_FILE}.new && mv -f ${LIVE_FLAGS_FILE}.new ${LIVE_FLAGS_FILE} || echo "[pt-browser] WARNING: this live image has no record of its fork-detection flags"`;
 /** At a restore granted any CPU (LIVE_ANY_CPU_ENV): the image's Chromium processes reseed their
  *  random state (live-profile.js reseed, the header above); $rs says whether every one will. As root,
- *  after the env (the host reseeds the kernel's pool before it writes it) and before KILL_RESEEDED. */
-export const LIVE_RESEED = `rs=; [ "$${LIVE_ANY_CPU_ENV}" = 1 ] && node $R/live-profile.js reseed ${LIVE_FLAGS_FILE} && rs=1`;
+ *  as soon as the env is in (the host reseeds the kernel's pool before it writes it), before the
+ *  clock wait and before KILL_RESEEDED. */
+export const LIVE_RESEED = `rs=; [ "$${LIVE_ANY_CPU_ENV}" = 1 ] && node $R/live-profile.js reseed && rs=1`;
 /** The live decision (LIVE_SH): why the image's Chromium may not serve this browser, empty when it
  *  may. Reads the exported create env, $cls (the builder's identity), $whole, $clock, $rs and $R. */
 export const LIVE_WHY = `why=
@@ -1598,7 +1596,6 @@ ${AS_BROWSER} node $R/live-profile.js audit ${PROFILE_DIR} >$R/live-unsafe 2>&1 
 [ -f $R/live-unsafe ] && echo "[pt-browser] WARNING: this live image's profile is not safe to share; every restore starts a fresh Chromium: $(cat $R/live-unsafe)"
 date +%s >$R/live-built
 cat /proc/sys/kernel/random/boot_id >/dev/null
-${LIVE_RECORD}
 mkfifo ${CAPTURE_GO}
 : >${CAPTURE_READY}
 bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
@@ -1607,9 +1604,9 @@ rm -f ${CAPTURE_GO}
 whole=; pt_env_ok "$pt_env" && whole=1
 (umask 077; printf '%s\\n' "$pt_env" | grep '^PT_BROWSER_' >$R/env)
 ${LIVE_ENV_LOAD}
+${LIVE_RESEED}
 ${LIVE_CLOCK}
 ${LIVE_ZONE}
-${LIVE_RESEED}
 ${LIVE_WHY}
 if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}

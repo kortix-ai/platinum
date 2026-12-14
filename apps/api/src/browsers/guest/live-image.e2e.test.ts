@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, KILL_NETWORK, KILL_RESEEDED, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_RECORD, LIVE_RESEED, LIVE_ZONE, liveProfileWait } from '../image';
+import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS, KILL_NETWORK, KILL_RESEEDED, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_RESEED, LIVE_ZONE, liveProfileWait } from '../image';
 import { liveClassEnv } from '../liveImage';
 import { type Fingerprint, fingerprintFor } from '../fingerprint';
 
@@ -65,6 +65,7 @@ const until = async (f: () => boolean | Promise<boolean>, ms: number) => {
 };
 const answers = async (port: number) => !!(await fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.json()).catch(() => null));
 
+const triples = (t: string) => t.trim().split('\n').filter(Boolean).map((l) => l.trim().split(/\s+/).map(Number));
 /** The builder: Chromium on the class's identity, no TZ, in its namespace, and the CDP proxy in live
  *  mode in front of it. `restore(zone)` runs the supervisor's zone switch and kills, as at a restore,
  *  and lists the namespace's Chromium processes before and after. */
@@ -85,12 +86,15 @@ async function builder(port: number, host = '127.0.0.1') {
   // The builder as LIVE_SH runs it: Chromium on the class's identity with no TZ, settled (it watches
   // /etc/localtime only from about 3 s after its start: an after-startup task; local Chromium 159,
   // 2026-12-04: a swap at 2 s was never seen, at 4 s always), its tabs closed, its network state
-  // cleared and its network service killed, its profile audited, its fork-detection flags recorded;
-  // then held until the restore. Granted any CPU (the file anycpu), the restore reseeds as LIVE_SH
-  // does, with the browser process stopped meanwhile so that what the reseed left can be read before
-  // Chromium draws again; once the test has drawn, the same flags are read again.
+  // cleared and its network service killed, its profile audited; then held until the restore. For
+  // the test only, the pages holding a fork-detection flag are listed (flags-built). Granted any CPU
+  // (the file anycpu), the restore reseeds as LIVE_SH does, with every Chromium process stopped
+  // meanwhile so that what the reseed left can be read before Chromium draws again; once the test
+  // has drawn, the browser process's flags are read again.
   const tool = `node ${join(import.meta.dir, 'live-profile.cjs')}`;
-  const flagsOf = `for a in $pg; do dd if=/proc/$b/mem bs=4 count=1 skip=$a iflag=skip_bytes status=none | od -An -tu4; done`;
+  const pagesOf = (filter: string) => `node -e 'for(const p of JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")))if(${filter})for(const a of p.pages)console.log(p.pid,a)' ${T}/flags-built`;
+  const read = (filter: string) => `${pagesOf(filter)} | while read -r p a; do printf '%s %s ' $p $a; dd if=/proc/$p/mem bs=4 count=1 skip=$a iflag=skip_bytes status=none | od -An -tu4; done`;
+  const chromiumPids = `for d in /proc/[0-9]*; do n=; read -r n <$d/comm 2>/dev/null; case $n in chromium*|chrome*) echo \${d#/proc/};; esac; done`;
   const script = `R=${T}/run
 mount --bind ${T}/etc /etc || exit 9
 '${chrome}' ${flags} about:blank ${FINGERPRINT_FLAGS} >/dev/null 2>&1 &
@@ -103,7 +107,7 @@ ${KILL_NETWORK}
 sleep 2
 ${liveProfileWait(`${T}/profile`)}
 ${tool} audit ${T}/profile >${T}/audit 2>&1; echo $? >${T}/built.code
-${LIVE_RECORD}
+${tool} flags >${T}/flags-built
 mv ${T}/built.code ${T}/built
 until [ -f ${T}/swap ]; do sleep 0.02; done
 R=${T}/run PT_BROWSER_TZ=$(cat ${T}/swap)
@@ -111,20 +115,18 @@ R=${T}/run PT_BROWSER_TZ=$(cat ${T}/swap)
 ${LIVE_ZONE}
 if [ -f ${T}/anycpu ]; then
   export PT_BROWSER_LIVE_ANY_CPU=1
-  set -- $(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).procs.find((p)=>p.kind==="browser");console.log(b.pid,...b.pages)' $R/live-wf)
-  b=$1; shift; pg="$*"
-  kill -STOP $b
+  cs=$(${chromiumPids}); kill -STOP $cs
   { ${LIVE_RESEED}; } >${T}/reseed.log 2>&1
   echo "rs=$rs" >>${T}/reseed.log
-  (${flagsOf}) >${T}/flags-reseeded
-  kill -CONT $b
+  (${read('true')}) >${T}/flags-reseeded
+  kill -CONT $cs
 fi
 ${KILL_RESEEDED}
 : >${T}/swapped
 sleep 1.5; (${list}) >${T}/after; : >${T}/listed
 if [ -f ${T}/anycpu ]; then
   i=0; until [ -f ${T}/drawn ] || [ $i -ge 600 ]; do sleep 0.05; i=$((i + 1)); done
-  (${flagsOf}) >${T}/flags-drawn.new && mv ${T}/flags-drawn.new ${T}/flags-drawn
+  (${read('p.kind==="browser"')}) >${T}/flags-drawn.new && mv ${T}/flags-drawn.new ${T}/flags-drawn
 fi
 while kill -0 $(cat ${T}/chrome.pid) 2>/dev/null; do sleep 0.1; done
 : >${T}/chrome-exited
@@ -171,18 +173,19 @@ sleep 600`;
     chromeExited: () => existsSync(join(T, 'chrome-exited')),
     /** Before the restore: as a create granted any CPU (LIVE_ANY_CPU_ENV). */
     anyCpu: () => writeFileSync(join(T, 'anycpu'), ''),
-    /** The reseed's log and $rs, and the browser process's recorded flags as it left them. */
+    /** The reseed's log and $rs, and each listed flag page as the reseed left it: [pid, address, value]. */
     reseeded: () => {
       const log = readFileSync(join(T, 'reseed.log'), 'utf8');
-      return { log, rs: /^rs=(.*)$/m.exec(log)?.[1] ?? '', flags: readFileSync(join(T, 'flags-reseeded'), 'utf8').trim().split(/\s+/).filter(Boolean).map(Number) };
+      return { log, rs: /^rs=(.*)$/m.exec(log)?.[1] ?? '', flags: triples(readFileSync(join(T, 'flags-reseeded'), 'utf8')) };
     },
-    /** The same flags once the test has drawn from the browser process. */
+    /** The browser process's flag pages once the test has drawn from it: [pid, address, value]. */
     async drawn() {
       writeFileSync(join(T, 'drawn'), '');
       expect(await until(() => existsSync(join(T, 'flags-drawn')), 10_000)).toBe(true);
-      return readFileSync(join(T, 'flags-drawn'), 'utf8').trim().split(/\s+/).filter(Boolean).map(Number);
+      return triples(readFileSync(join(T, 'flags-drawn'), 'utf8'));
     },
-    record: () => JSON.parse(readFileSync(join(T, 'run', 'live-wf'), 'utf8')) as { procs: { pid: number; start: string; kind: string; pages?: number[] }[] },
+    /** The pages holding a fork-detection flag in the builder, per process the restore keeps. */
+    flagsBuilt: () => JSON.parse(readFileSync(join(T, 'flags-built'), 'utf8')) as { pid: number; kind: string; pages: number[] }[],
   };
 }
 
@@ -495,28 +498,30 @@ test.skipIf(!ok)('the image\'s profile: no UMA client id, sign-in off, its audit
   expect(r.stdout.toString()).toContain('browser sign-in on (signin.allowed)');
 }, 180_000);
 
-test.skipIf(!ok)('granted any CPU, the restore sets the image\'s fork-detection flags to 0 before the kills, and the browser process counts a fork at its next draw', async () => {
+test.skipIf(!ok)('granted any CPU, the restore sets every fork-detection flag of the processes it keeps to 0 before the kills, and the browser process counts a fork at its next draw', async () => {
   const g = await builder(PORT + 18);
-  // The builder recorded the browser process's flag (BoringSSL's, at 1), and every process the restore keeps.
-  const rec = g.record();
-  const browser = rec.procs.find((p) => p.kind === 'browser')!;
-  expect(browser.pages!.length).toBeGreaterThan(0);
-  expect(rec.procs.filter((p) => p.kind === 'kept').length).toBeGreaterThan(0);
+  // In the builder: the browser process holds a flag (BoringSSL's, at 1), and so does another kept process.
+  const built = g.flagsBuilt();
+  const browser = built.find((p) => p.kind === 'browser')!;
+  expect(browser.pages.length).toBeGreaterThan(0);
+  expect(built.filter((p) => p.kind === 'kept' && p.pages.length).length).toBeGreaterThan(0);
   const fp = fingerprintFor('live-e2e-anycpu', { country: 'US' }, chromeVersion());
   g.anyCpu();
   await g.restore(fp.timezone, fp, 'live');
   const r = g.reseeded();
   expect(r.rs).toBe('1');
-  expect(r.log).toMatch(/\[pt-browser\] live image: random state reseeded \(\d+ fork flags? set to 0, \d+ unrecorded process(es)? read\) in \d+ ms/);
-  // While the browser process was stopped: each of its flags reads 0, as a fork leaves it.
-  expect(r.flags).toEqual(browser.pages!.map(() => 0));
+  expect(r.log).toMatch(/\[pt-browser\] live image: random state reseeded \(\d+ fork flags? set to 0 in \d+ process(es)?\) in \d+ ms/);
+  // While every Chromium process was stopped: each flag the builder held reads 0, as a fork leaves it.
+  const all = built.flatMap((p) => p.pages.map((a) => [p.pid, a]));
+  expect(r.flags.map(([pid, a]) => [pid, a])).toEqual(all);
+  expect(r.flags.map(([, , v]) => v)).toEqual(all.map(() => 0));
   // A draw of the browser process (a context id), through the proxy as a client does.
   const c = await cdp(`ws://127.0.0.1:${PORT + 18}/`);
   expect((await c.send('Target.createBrowserContext')).browserContextId).toMatch(/^[0-9A-F]{32}$/);
   c.close();
   // BoringSSL stores 1 there again only after it counted the fork, which makes every thread's
   // generator reseed from the kernel before it gives out another byte.
-  expect(await g.drawn()).toEqual(browser.pages!.map(() => 1));
+  expect((await g.drawn()).map(([, , v]) => v)).toEqual(browser.pages.map(() => 1));
   expect(g.chromeExited()).toBe(false);
-  console.log(`any-CPU restore: ${r.log.split('\n')[0]}; browser flags ${browser.pages!.length}, of ${rec.procs.length} processes recorded`);
+  console.log(`any-CPU restore: ${r.log.split('\n')[0]}; ${all.length} flags in ${built.length} kept processes`);
 }, 180_000);

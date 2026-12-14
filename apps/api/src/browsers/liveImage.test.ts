@@ -2,12 +2,12 @@
 // which template, and what the guest decides at the restore, run in sh.
 
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_PREFIXES, KILL_NETWORK, KILL_RESEEDED, LIVE_BUILDER_KEYS,
-  LIVE_ANY_CPU_ENV, LIVE_CLASS_ENV, LIVE_CLOCK, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_RECORD, LIVE_RESEED, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
+  LIVE_ANY_CPU_ENV, LIVE_CLASS_ENV, LIVE_CLOCK, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_RESEED, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
 } from './image';
 import {
   LIVE_CLASSES, LIVE_IDENTITY_KEYS, LIVE_TEMPLATE_PREFIX, bakeWaitMs, hostQualifies, liveClassEnv, liveClassOf, liveEligible, liveRecipe,
@@ -321,7 +321,7 @@ printf '%s' "$why"`;
   });
 
   test('the reseed runs only for a create granted any CPU, as root, and $rs is set only when it says every flag was set', () => {
-    expect(LIVE_RESEED).toBe('rs=; [ "$PT_BROWSER_LIVE_ANY_CPU" = 1 ] && node $R/live-profile.js reseed $R/live-wf && rs=1');
+    expect(LIVE_RESEED).toBe('rs=; [ "$PT_BROWSER_LIVE_ANY_CPU" = 1 ] && node $R/live-profile.js reseed && rs=1');
     expect(live).toContain(`${LIVE_RESEED}\n`);
     expect(live).not.toContain('-- node $R/live-profile.js reseed');
     const run = (env: Record<string, string>, exit: number) => {
@@ -335,25 +335,24 @@ printf '%s' "$why"`;
     expect(run({ [LIVE_ANY_CPU_ENV]: '0' }, 0)).toEqual({ rs: '', calls: '' });
     const on = run({ [LIVE_ANY_CPU_ENV]: '1' }, 0);
     expect(on.rs).toBe('1');
-    expect(on.calls).toMatch(/^\S+\/live-profile\.js reseed \S+\/live-wf$/);
+    expect(on.calls).toMatch(/^\S+\/live-profile\.js reseed$/);
     expect(run({ [LIVE_ANY_CPU_ENV]: '1' }, 1).rs).toBe('');
   });
 
-  test('the builder records the flags last before the capture; the restore reseeds after the env and the zone, before the decision and the kills', () => {
+  test('the restore reseeds as soon as the create\'s env is in: before the clock wait, the zone, the decision and the kills; the builder keeps no record', () => {
     const at = (s: string, from = 0) => { const i = live.indexOf(s, from); expect(i).toBeGreaterThanOrEqual(0); return i; };
-    expect(LIVE_RECORD).toStartWith('node $R/live-profile.js flags >$R/live-wf.new && mv -f $R/live-wf.new $R/live-wf || echo');
-    const record = at(`${LIVE_RECORD}\n`);
-    expect(record).toBeGreaterThan(at('live-profile.js audit'));
-    expect(record).toBeGreaterThan(at('date +%s >$R/live-built'));
-    expect(record).toBeLessThan(at(': >/run/pt-browser/warm'));
-    // As root: the browser user may not write Chromium's memory.
-    expect(live).not.toContain('-- node $R/live-profile.js flags');
-    const reseed = at(LIVE_RESEED);
+    const reseed = at(`${LIVE_RESEED}\n`);
+    expect(reseed).toBeGreaterThan(at(': >/run/pt-browser/warm'));
     expect(reseed).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
-    expect(reseed).toBeGreaterThan(at('ln -sfn /usr/share/zoneinfo/$z'));
+    // The env loaded first: the grant is in it.
+    expect(reseed).toBeGreaterThan(at(`unset ${LIVE_BUILDER_KEYS.join(' ')}; while IFS= read -r l;`, at(': >/run/pt-browser/warm')));
+    expect(reseed).toBeLessThan(live.indexOf(LIVE_CLOCK));
+    expect(reseed).toBeLessThan(at('ln -sfn /usr/share/zoneinfo/$z'));
     const decide = at('[ -n "$whole" ] || why="$why env"');
     expect(reseed).toBeLessThan(decide);
     expect(live.indexOf(KILL_RESEEDED, decide)).toBeGreaterThan(decide);
+    // Nothing of the reseed is taken from the builder: it reads the processes at the restore.
+    expect(live).not.toContain('live-profile.js flags');
   });
 
   test('the age is counted to the control plane\'s time, and a guest clock that has not caught up refuses', () => {
@@ -493,42 +492,43 @@ describe('the image\'s profile (guest/live-profile.cjs)', () => {
   });
 });
 
-describe('the image\'s random state (guest/live-profile.cjs flags, reseed), on a /proc of the test\'s own', () => {
+describe('the image\'s random state (guest/live-profile.cjs reseed), on a /proc of the test\'s own', () => {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const lp = require('./guest/live-profile.cjs');
   const PAGE = 4096;
-  const vm = (start: number, pages: number, o: { perms?: string; name?: string; wf?: boolean } = {}) =>
-    `${start.toString(16).padStart(8, '0')}-${(start + pages * PAGE).toString(16).padStart(8, '0')} ${o.perms ?? 'rw-p'} 00000000 00:00 0 ${o.name ?? ''}\n`
+  const vm = (start: number, pages: number, o: { perms?: string; name?: string; inode?: number; wf?: boolean } = {}) =>
+    `${start.toString(16).padStart(8, '0')}-${(start + pages * PAGE).toString(16).padStart(8, '0')} ${o.perms ?? 'rw-p'} 00000000 00:00 ${o.inode ?? 0} ${o.name ?? ''}\n`
     + `Size:               ${pages * 4} kB\nRss:                   4 kB\nVmFlags: rd wr mr mw me ac${o.wf === false ? '' : ' wf'} sd\n`;
-  /** A process of the fake /proc: its exe, command line, start time, smaps and a memory file whose
-   *  offsets are addresses, with `flags` (address: value) written in. */
-  function proc(root: string, pid: number, o: { exe?: string; args?: string[]; start?: string; smaps: string; flags: Record<number, number> }) {
+  /** A process of the fake /proc: its exe, command line, smaps and a memory file whose offsets are
+   *  addresses, with `words` (address: 32-bit value) written in. */
+  function proc(root: string, pid: number, o: { exe?: string; args?: string[]; smaps: string; words: Record<number, number> }) {
     const d = join(root, String(pid));
+    rmSync(d, { recursive: true, force: true });
     mkdirSync(d, { recursive: true });
     Bun.spawnSync(['ln', '-s', o.exe ?? '/opt/chrome-for-testing/chrome', join(d, 'exe')]);
     writeFileSync(join(d, 'cmdline'), [o.exe ?? '/opt/chrome-for-testing/chrome', ...(o.args ?? [])].join('\0') + '\0');
-    writeFileSync(join(d, 'stat'), `${pid} (chrome) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${o.start ?? '1000'} 0 0 18446744073709551615\n`);
     writeFileSync(join(d, 'smaps'), o.smaps);
-    const mem = Buffer.alloc(0x40000);
-    for (const [a, v] of Object.entries(o.flags)) mem.writeUInt32LE(v, Number(a));
+    const mem = Buffer.alloc(0x200000);
+    for (const [a, v] of Object.entries(o.words)) mem.writeUInt32LE(v, Number(a));
     writeFileSync(join(d, 'mem'), mem);
   }
   const word = (root: string, pid: number, a: number) => readFileSync(join(root, String(pid), 'mem')).readUInt32LE(a);
-  /** Browser 100 (one flag), GPU 101 (two pages merged into one mapping: a flag and a stale 0), a
-   *  renderer 102 (killed at the restore: never read), and what is not Chromium (103, node). */
+  /** Browser 100 (one flag, and pages that are no flag), GPU 101 (two pages merged into one mapping,
+   *  both flags), a renderer 102 (killed next: never read), and what is not Chromium (103, node). */
   function fleet() {
     const root = mkdtempSync(join(tmpdir(), 'live-proc-'));
-    proc(root, 100, { smaps: vm(0x8000, 1, { wf: false }) + vm(0x10000, 1) + vm(0x11000, 1, { name: '[anon:x]' }), flags: { 0x8000: 1, 0x10000: 1, 0x11000: 1 } });
-    proc(root, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 2), flags: { 0x20000: 0, 0x21000: 1 } });
-    proc(root, 102, { args: ['--type=renderer'], smaps: vm(0x10000, 1), flags: { 0x10000: 1 } });
-    proc(root, 103, { exe: '/usr/local/bin/node', smaps: vm(0x10000, 1), flags: { 0x10000: 1 } });
+    proc(root, 100, { smaps: vm(0x8000, 1, { wf: false }) + vm(0x10000, 1) + vm(0x11000, 1, { inode: 77, name: '/x.so' }) + vm(0x12000, 1), words: { 0x8000: 1, 0x10000: 1, 0x11000: 1, 0x12000: 2 } });
+    proc(root, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 2), words: { 0x20000: 1, 0x21000: 1 } });
+    proc(root, 102, { args: ['--type=renderer'], smaps: vm(0x10000, 1), words: { 0x10000: 1 } });
+    proc(root, 103, { exe: '/usr/local/bin/node', smaps: vm(0x10000, 1), words: { 0x10000: 1 } });
     mkdirSync(join(root, 'self'));
     return root;
   }
 
-  test('the wipe-on-fork mappings read: small, anonymous, read-write; neighbours the kernel merged included', () => {
+  test('the wipe-on-fork mappings read: anonymous and read-write, of any size; neighbours the kernel merged included', () => {
     expect(lp.wipeOnForkMappings(vm(0x10000, 1) + vm(0x20000, 2) + vm(0x30000, 1, { wf: false }) + vm(0x40000, 1, { perms: 'r--p' })
-      + vm(0x50000, 1, { name: '[heap]' }) + vm(0x60000, 16) + vm(0x80000, 17))).toEqual([[0x10000, 0x11000], [0x20000, 0x22000], [0x60000, 0x70000]]);
+      + vm(0x50000, 1, { inode: 9, name: '/lib/x.so' }) + vm(0x60000, 1, { name: '[anon:x]' }) + vm(0x80000, 300))).toEqual(
+      [[0x10000, 0x11000], [0x20000, 0x22000], [0x60000, 0x61000], [0x80000, 0x80000 + 300 * PAGE]]);
     const page = Buffer.alloc(PAGE);
     page.writeUInt32LE(1, 0);
     expect(lp.holdsFlag(page)).toBe(true);
@@ -537,41 +537,32 @@ describe('the image\'s random state (guest/live-profile.cjs flags, reseed), on a
     expect(lp.holdsFlag(Buffer.alloc(PAGE))).toBe(false);
   });
 
-  test('the builder\'s record: every Chromium process by pid and start time, flag pages for those a restore keeps', () => {
+  test('every flag in a process the restore keeps is set to 0, read as the processes are now; a renderer, another program and pages that are no flag stay', () => {
     const root = fleet();
-    expect(lp.forkFlagRecord(root)).toEqual({ procs: [
-      { pid: 100, start: '1000', kind: 'browser', pages: [0x10000] },
-      { pid: 101, start: '1000', kind: 'kept', pages: [0x21000] },
-      { pid: 102, start: '1000', kind: 'killed' },
-    ] });
-  });
-
-  test('the restore sets each recorded flag to 0, reads a process the record does not name, and never touches a renderer or another program', () => {
-    const root = fleet();
-    const record = lp.forkFlagRecord(root);
-    // A utility process started after the record (or a pid used again): read at the restore.
-    proc(root, 104, { args: ['--type=utility', '--utility-sub-type=storage.mojom.StorageService'], smaps: vm(0x30000, 1), flags: { 0x30000: 1 } });
-    proc(root, 101, { args: ['--type=gpu-process'], start: '2000', smaps: vm(0x20000, 2), flags: { 0x20000: 1, 0x21000: 1 } });
-    const r = lp.reseedForkFlags(record, root);
-    expect(r).toEqual({ ok: true, why: [], zeroed: 4, read: 2 });
+    expect(lp.flagPages(root)).toEqual([{ pid: 100, kind: 'browser', pages: [0x10000] }, { pid: 101, kind: 'kept', pages: [0x20000, 0x21000] }]);
+    // A utility process started at any time before, its flag set up late: found all the same.
+    proc(root, 104, { args: ['--type=utility', '--utility-sub-type=storage.mojom.StorageService'], smaps: vm(0x30000, 1), words: { 0x30000: 1 } });
+    expect(lp.reseedForkFlags(root)).toEqual({ ok: true, why: [], zeroed: 4, procs: 3 });
     expect([word(root, 100, 0x10000), word(root, 101, 0x20000), word(root, 101, 0x21000), word(root, 104, 0x30000)]).toEqual([0, 0, 0, 0]);
-    // Not a flag page (no wf, or named), a renderer, another program: as they were.
-    expect([word(root, 100, 0x8000), word(root, 100, 0x11000), word(root, 102, 0x10000), word(root, 103, 0x10000)]).toEqual([1, 1, 1, 1]);
+    expect([word(root, 100, 0x8000), word(root, 100, 0x11000), word(root, 100, 0x12000), word(root, 102, 0x10000), word(root, 103, 0x10000)]).toEqual([1, 1, 2, 1, 1]);
+    // Again: every flag already 0 (as a fork left it), and the browser process has none to set.
+    expect(lp.reseedForkFlags(root)).toMatchObject({ ok: false, zeroed: 0, why: ['the browser process: no fork-detection flag set to 0'] });
   });
 
-  test('the restore fails, naming why, when the browser process\'s flag is not set or a flag holds what BoringSSL never writes', () => {
-    const root = fleet();
-    const record = lp.forkFlagRecord(root);
-    proc(root, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 2), flags: { 0x21000: 7 } });
-    expect(lp.reseedForkFlags(record, root)).toMatchObject({ ok: false, why: ['kept 101: 21000 holds 7'] });
-    // The browser process with no flag at 1 (none, or one zeroed already): not reseeded by this.
-    const other = fleet();
-    const rec2 = lp.forkFlagRecord(other);
-    proc(other, 100, { smaps: vm(0x10000, 1), flags: {} });
-    expect(lp.reseedForkFlags(rec2, other)).toMatchObject({ ok: false, why: ['the browser process: no fork-detection flag set to 0'] });
-    // No record at all: every process is read, and the reseed still holds.
-    expect(lp.reseedForkFlags(null, fleet())).toMatchObject({ ok: true, zeroed: 2, read: 2 });
-    // No Chromium: nothing reseeded.
-    expect(lp.reseedForkFlags({ procs: [] }, mkdtempSync(join(tmpdir(), 'live-proc-')))).toMatchObject({ ok: false });
+  test('a mapping too large to read, or a process that cannot be read, fails the reseed; a process that is gone does not', () => {
+    const big = fleet();
+    proc(big, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 257), words: { 0x20000: 1 } });
+    expect(lp.reseedForkFlags(big)).toMatchObject({ ok: false, why: ['kept 101: a wipe-on-fork mapping of 257 pages at 20000'] });
+    const unreadable = fleet();
+    rmSync(join(unreadable, '101', 'smaps'));
+    mkdirSync(join(unreadable, '101', 'smaps'));
+    expect(lp.reseedForkFlags(unreadable)).toMatchObject({ ok: false, why: ['kept 101: EISDIR'] });
+    // Gone between the listing and the read (its cmdline empty, as a zombie's): not a failure.
+    const gone = fleet();
+    rmSync(join(gone, '101', 'smaps'));
+    writeFileSync(join(gone, '101', 'cmdline'), '');
+    expect(lp.reseedForkFlags(gone)).toMatchObject({ ok: true, zeroed: 1, procs: 1 });
+    // No Chromium at all: nothing reseeded.
+    expect(lp.reseedForkFlags(mkdtempSync(join(tmpdir(), 'live-proc-')))).toMatchObject({ ok: false });
   });
 });
