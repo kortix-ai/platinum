@@ -25,6 +25,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
   'rl-environments-fork': { art: 'fork', label: 'Reinforcement learning' },
+  'runloop-alternatives': { art: 'pause', label: 'Agent devboxes' },
   'sandbox-preview-url': { art: 'coding-agents', label: 'Agent infrastructure' },
   'shared-volume-agent-sandboxes': { art: 'scale', label: 'Shared volumes' },
   'stop-keeps-memory': { art: 'pause', label: 'Persistence' },
