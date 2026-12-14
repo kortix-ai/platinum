@@ -135,6 +135,8 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
   if (method === 'PUT' && key && !op && kmsKey) {
     headers.set('x-amz-server-side-encryption', 'aws:kms');
     headers.set('x-amz-server-side-encryption-aws-kms-key-id', kmsKey);
+    // Scaleway answers 400 to a customer key without a bucket key (checked live 2026-12-14).
+    if (b.provider === 'scaleway') headers.set('x-amz-server-side-encryption-bucket-key-enabled', 'true');
   }
   let reservation = 0;
   pending++;

@@ -797,6 +797,7 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       expect(received).toHaveLength(1);
       expect(received[0]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
       expect(received[0]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyArn);
+      expect(received[0]!.has('x-amz-server-side-encryption-bucket-key-enabled')).toBe(false);
       expect(received[0]!.get('authorization')).toContain('x-amz-server-side-encryption-aws-kms-key-id');
       await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ServerSideEncryption: 'AES256' }))).rejects.toThrow();
       expect(received).toHaveLength(1);
@@ -806,6 +807,7 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
       expect(received[1]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
       expect(received[1]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyId);
+      expect(received[1]!.get('x-amz-server-side-encryption-bucket-key-enabled')).toBe('true');
       expect(received[1]!.get('authorization')).toContain('/nl-ams/s3/');
     } finally {
       probe.stop(true);
