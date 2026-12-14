@@ -88,7 +88,7 @@ export default function BlogIndex() {
 
       <CtaRow
         eyebrow="Platinum"
-        title={<>Everything your <strong>agents run on.</strong></>}
+        title={<>The full-stack <strong>agent cloud.</strong></>}
         lead="Sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Use our cloud, or run it on your own bare metal."
         primary={{ label: 'Start building', href: '/dashboard?ref=blog' }}
         secondary={{ label: 'Read the docs', href: '/docs' }}

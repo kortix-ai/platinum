@@ -150,9 +150,9 @@ export default function Home() {
       <RightPane blog={hasPosts}>
         {/* ── HERO (Modal-style: headline, line, two buttons, then the products as rows) ── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
-          <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Hosted or on your machines</div>
+          <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Infrastructure for AI agents</div>
           <h1 className="mx-h1" style={{ maxWidth: 860 }}>
-            Everything your agents run on.
+            The full-stack agent cloud.
           </h1>
           <p className="mx-sub mt-6" style={{ maxWidth: 620 }}>
             Sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Open source: use our cloud

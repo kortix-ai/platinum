@@ -4,7 +4,7 @@
 
 <h1>Platinum</h1>
 
-**Everything your agents run on.**
+**The full-stack agent cloud.** Infrastructure for AI agents.
 
 Micro-VM sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Open source: use our cloud today, or run the same platform on your own bare metal.
 
