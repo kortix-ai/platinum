@@ -66,6 +66,24 @@
    "n_before": 19,
    "where": "dev",
    "source": "burst.py (PR body) on Dev, the Dev bench org, template csdk-node22-bench, 30 creates, delete=now, 2026-12-14 06:56:01Z (23 ran, 7 refused 429 pool_exceeded by the org quota, all on 51.159.110.159, 16 cores), then the same journal join as the prod metric on all 3 Dev hosts; p50 132 / max 187 ms; with no delete in flight p50 3 / p90 4 ms (n=4)"
+  },
+  {
+   "name": "Dev 30-create burst, each deleted after its exec: restoreClone attach= with deletes in flight, p50 (flag off -> on)",
+   "unit": "ms",
+   "before": 125,
+   "after": 106,
+   "n_before": 21,
+   "n_after": 21,
+   "where": "dev",
+   "source": "burst.py (#4542 body) on Dev after the merge (agent 79429ba0e on all 3 hosts), csdk-node22-bench, 30 creates, delete=now: 07:43:02Z with the flag off, 07:43:49Z with flags.net_locks_create_first on (hosts logged the flip at 07:43:35-39Z); 23 ran each time, all on 51.159.110.159; same journal join as the prod metric; p90 189 -> 167, max 216 -> 195; every flag-on restore logged netlocks=first"
+  },
+  {
+   "name": "Residual: a start's bridge join (ip link set master) beside 25 teardowns of bridge ports, with the flag on, p50",
+   "unit": "ms",
+   "after": 302,
+   "n_after": 100,
+   "where": "local",
+   "source": "the TestNetLocksBurstNetns setup plus real links (veth stand-ins for TAPs on a pt-br0 bridge; tun is root-only in a user netns), 2 bursts per order: plain order master= p50 38-50 / p90 348-431 ms, create-first p50 292-302 / p90 409-478 ms while meter p90 drops 329-374 -> 40 ms and l2 130-203 -> 52-55 ms; exec of /bin/true stays 1 ms, so the residual is RTNL held by the teardowns' port deletes (25 at once: 263 ms of RTNL, one group delete 196 ms)"
   }
  ],
  "tests": [
@@ -138,8 +156,8 @@
  ],
  "not_measured": [
   {
-   "what": "restoreClone attach= and a c100 burst on hosts running this code with the flag on (Dev, lane or Prod)",
-   "why": "Unmerged host-agent code runs on no host; after the merge deploy-hosts puts it on Dev's hosts, the flag is set on Dev and the Dev burst is repeated, and the numbers go in a follow-up commit. Prod needs a release and a host roll."
+   "what": "a Prod c100 burst on hosts running this code with the flag on",
+   "why": "Prod runs the release before this merge: it needs the release, a host roll and the flag. On Dev the gain is 19 ms at p50 because Dev's nft holds are short and the RTNL wait (residual metric) remains; us-node1's nft reads are about 5x slower (list counter 15 ms vs 3 ms)."
   },
   {
    "what": "dynamic test sandbox.create_beside_teardowns with the flag on",
