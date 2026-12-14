@@ -153,7 +153,9 @@ export function platformCaller(auth: AuthCtx): AuthCtx {
 async function volumeCall(auth: AuthCtx, method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> {
   const { volumesRoute } = await import('../api/volumes');
   const app = new Hono<any>();
-  app.use('*', async (c, next) => { c.set('auth', platformCaller(auth)); await next(); });
+  // inProcessCaller: this request carries no credential of its own (auth is set here), so the volume routes
+  // never forward it to another region (vol/defaultRegion.ts): there it would arrive unauthenticated.
+  app.use('*', async (c, next) => { c.set('auth', platformCaller(auth)); c.set('inProcessCaller', true); await next(); });
   app.route('/', volumesRoute);
   const init: RequestInit = { method };
   if (body !== undefined) { init.body = JSON.stringify(body); init.headers = { 'content-type': 'application/json' }; }

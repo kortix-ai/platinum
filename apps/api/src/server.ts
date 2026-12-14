@@ -64,7 +64,7 @@ import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
 import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
-import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter } from './crossRegionProxy';
+import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter, volumeRegionRouter } from './crossRegionProxy';
 import { PROXY_HEADER } from './crossRegionProxy';
 import { RECORDING_FILE_PATH, readRecordingToken, recordingResponse } from './browsers/recordings';
 import { startRecordingKeeper } from './browsers/recordingCollect';
@@ -2341,6 +2341,11 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 // /:id/volumes* paths never reach the sandbox catch-alls.
 app.route('/v1/sandboxes', sandboxVolumesRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
+// A volume another region holds, addressed by its id, is forwarded there when the
+// org follows placement (flags.volumes_follow_placement; volumeRegionRouter in
+// crossRegionProxy.ts). `/:id/*` matches the bare id too (GET, PATCH, DELETE).
+// After authMiddleware and the scope gate, as the sandbox and browser routers are.
+app.use('/v1/volumes/:id/*', volumeRegionRouter);
 app.route('/v1/volumes', volumesRoute);
 // Volume caches (api/caches.ts): granted per org (limits.org_overrides[org].cacheMaxGiB);
 // every route 404s for any other org before a handler or query runs.

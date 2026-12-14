@@ -61,7 +61,7 @@ import {
   assertNoSharedAttribution, assertNotLostFound, attributionFromBody, attributionFromQuery, baseIdField, boolField, cappedText, isLostFound, jsonObjectBody, parseModeParam, parseModeValue, parseMtimeValue,
   pinCursor, pinDiffCursor, unpinCursor, unpinDiffCursor, usableRange, type Attribution,
 } from '../vol/validate';
-import { throwIfElsewhere } from '../vol/directory';
+import { throwIfElsewhere, volumeElsewhere } from '../vol/directory';
 import { volumeHealth } from '../vol/health';
 import { BLOCK_MAX_BYTES, SINGLE_PUT_MAX_BYTES, limitRefusal, subPathMaxBytes, volumeLimitsOf, volumeSizeCap } from '../vol/limits';
 import { assertFolderFits, assertPlanFits, assertTreeFits, holdPlan, measureFolder, releasePlan } from '../vol/folderUsage';
@@ -73,6 +73,9 @@ import { finishRedaction, parseRedactBody, redactionById, serializeRedaction, st
 import { canonical, openMatches, parseRetention } from '../vol/retention';
 import { sharedfsWriterChecks, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCanShare, hostSharedfsV, isSharedfs, createFsType, sharedfsAttachPayload, sharedfsServed, SHAREDFS_SHARE_COLUMNS, SHARE_ATTACH_OP, SHARE_DETACH_OP } from '../vol/sharedfs';
 import { regionalCreate } from '../regionalCreate';
+import { defaultVolumeRegionFor, followsPlacement, placementCallerOf } from '../vol/defaultRegion';
+import { apiOriginForRegion } from '../regions';
+import { forwardCreateToRegion } from '../crossRegionProxy';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
@@ -113,7 +116,9 @@ import { publicApiUrl } from '../publicUrl';
 // 35 s and 503'd the whole /limits answer on every poll.
 const orgStoredBytesForLimits = storedBytesCache((orgId) => orgStoredBytes(orgId, undefined, { bounded: true }));
 
-type Env = { Variables: { auth: AuthCtx } };
+// inProcessCaller: set by a caller that sends a request through volumesRoute in process with no credential of its
+// own (agents/provisioner.ts volumeCall), so nothing here forwards it to another region (vol/defaultRegion.ts).
+type Env = { Variables: { auth: AuthCtx; inProcessCaller?: boolean } };
 
 const BUFFERED_WRITE_MAX_BYTES = 4 * 1024 * 1024;
 /** Upload plans in progress per org on one gateway (volgw upload.go maxUploadsPerOrg). */
@@ -458,11 +463,21 @@ export const volumesRoute = new Hono<Env>()
     const retention = parseRetention(body.retention) ?? null;
     // A region other than this control plane's: the create runs on that
     // region's control plane (as a sandbox create does), so the volume lives
-    // where its hosts are. Absent: this region.
+    // where its hosts are. Absent: this region, or, with volumes following
+    // placement (flags.volumes_follow_placement), the region where the org's
+    // region-less sandboxes land (vol/defaultRegion.ts). A temporary volume
+    // stays here: it is never in the volume directory, so its later calls
+    // (the heartbeat that keeps it) could not find it in another region.
     if (body.region !== undefined && body.region !== null && body.region !== '') {
       if (typeof body.region !== 'string') return err(c, 400, 'bad_request', 'region must be a string');
       const regional = await regionalCreate(c, body.region);
       if (regional) return regional;
+    } else if (!temporary) {
+      const home = await defaultVolumeRegionFor(c);
+      if (home) {
+        const regional = await regionalCreate(c, home);
+        if (regional) return regional;
+      }
     }
     // The volume's type, fixed at create (vol/sharedfs.ts createFsType). An
     // explicit "sharedfs" where no host serves shared volumes is refused,
@@ -543,6 +558,13 @@ export const volumesRoute = new Hono<Env>()
     }
     const vol = await resolveVolume(auth.orgId, body.volume);
     if (!vol) {
+      // With volumes following placement (flags.volumes_follow_placement), the
+      // volume's own region mints it: its endpoint is then that region's API,
+      // which holds the bucket. Else 409 volume_in_other_region, as before.
+      if (followsPlacement(placementCallerOf(c))) {
+        const e = await volumeElsewhere(auth.orgId, body.volume);
+        if (e) return forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region);
+      }
       await throwIfElsewhere(auth.orgId, body.volume);
       return err(c, 404, 'volume_not_found', 'volume not found');
     }
@@ -684,13 +706,31 @@ export const volumesRoute = new Hono<Env>()
     }
     // The name is taken in another region: opening it here would create a
     // second, empty volume of the same name that the caller never asked for.
-    await throwIfElsewhere(auth.orgId, name);
+    // With volumes following placement (flags.volumes_follow_placement) that
+    // region opens it, so an open that created a volume where the org's
+    // sandboxes land opens the same volume the next time; else 409.
+    const placed = followsPlacement(placementCallerOf(c));
+    if (placed) {
+      const e = await volumeElsewhere(auth.orgId, name);
+      if (e) return forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region);
+    } else {
+      await throwIfElsewhere(auth.orgId, name);
+    }
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
     // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
     // that an open naming sync_mode "drive" (the default every open of a drive
     // sends) is an untyped open, so it gets a shared volume; only "git" asks
     // for a block volume.
+    // The create half, with volumes following placement: made where the org's
+    // region-less sandboxes land, as a POST that names no region is.
+    if (placed) {
+      const home = await defaultVolumeRegionFor(c);
+      if (home) {
+        const regional = await regionalCreate(c, home);
+        if (regional) return regional;
+      }
+    }
     const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {

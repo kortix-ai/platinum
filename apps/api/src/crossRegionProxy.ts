@@ -33,6 +33,11 @@
 // id names no region, so /v1/browsers/brw_… needs the same routing. It uses the
 // same discovery and the same remembered owner (browserRegionRouter below).
 //
+// VOLUMES: a volume's row lives in one region too, but the global volume
+// directory (vol/directory.ts) already says which, so /v1/volumes/vol_… needs no
+// discovery: volumeRegionRouter reads the directory row and forwards (only with
+// flags.volumes_follow_placement on for the caller's org).
+//
 // SCOPE: HTTP only. WebSocket and streaming upgrades are NOT tunnelled here —
 // see the note on shouldProxy(). They need a socket-level relay, which is a
 // separate piece of work; until it exists the client reaches those endpoints
@@ -43,9 +48,14 @@ import type { Context, Next } from 'hono';
 import { markCreateSent } from './createCommit';
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
-import { sandboxes, hosts, browsers } from './db/schema';
+import { sandboxes, hosts, browsers, volumeDirectory, volumes } from './db/schema';
 import { myDatacenters, publicRegionForDatacenter, apiOriginForRegion, resolveRegionToDatacenters, listRegions } from './regions';
 import { suspendServerIdleTimeout } from './responseStream';
+import { volumesFollowPlacementEnabled } from './config';
+import { internalAuth } from './internalRequest';
+import { isCrossOrgActor } from './api/_helpers';
+import { VOLUME_ID_RE } from './vol/paths';
+import type { AuthCtx } from './auth';
 
 /** Marks a request as already proxied, so two CPs cannot bounce it forever. */
 export const PROXY_HEADER = 'x-pt-proxied';
@@ -200,7 +210,7 @@ export function primeSandboxRegion(sandboxId: string, region: string | null): vo
 }
 
 /** Test-only. */
-export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); browserHere.clear(); ownerTtlMs = PLACED_TTL_MS; }
+export function __resetProxyDecisionCacheForTests(): void { regionOf.clear(); regionInflight.clear(); ownerOf.clear(); browserHere.clear(); volumeHome.clear(); ownerTtlMs = PLACED_TTL_MS; }
 
 /** Test-only: shorten how long a discovered owner is remembered. */
 export function __setRememberedOwnerTtlForTests(ms: number): void { ownerTtlMs = ms; }
@@ -393,10 +403,14 @@ const BROWSER_ID = /^brw_[0-9A-Z]{26}$/;
  * browser released through api.platinum.dev: 310-344 ms on the EU control plane, of which the
  * discovery GET took 119-133 ms on the US one and the DELETE itself 18-25 ms.
  */
-function rememberCreated(region: string, origin: string, body: Uint8Array): void {
+function rememberCreated(region: string, origin: string, body: Uint8Array, orgId?: string | null): void {
   let id: unknown;
   try { id = (JSON.parse(new TextDecoder().decode(body)) as { id?: unknown } | null)?.id; } catch { return; }
   if (typeof id === 'string' && BROWSER_ID.test(id)) rememberOwner(id, region, origin);
+  // A volume made in another region (POST /v1/volumes, or PUT /v1/volumes/{name} that made or opened it):
+  // its region, from the owner's own answer, so the volume's next call here forwards without waiting for
+  // the owner's directory write (vol/directory.ts publishVolume, made after its commit) to reach this database.
+  else if (typeof id === 'string' && orgId && VOLUME_ID_RE.test(id)) rememberVolumeHome(orgId, id, region);
 }
 
 /**
@@ -448,12 +462,14 @@ export async function forwardCreateToRegion(c: Context, origin: string, region?:
   headers.set(PROXY_HEADER, '1');
   headers.set('content-type', 'application/json');
   headers.delete('content-length');       // a re-encoded JSON body may differ in length
-  // A browser create's answer (a few KB) is asked for as it is, so its id can be read (rememberCreated).
+  // A browser or volume create's answer (a few KB) is asked for as it is, so its id can be read (rememberCreated).
   // The edge in front of this control plane still compresses what it sends the caller.
   const browserCreate = !!region && /^\/v1\/browsers\/?$/.test(url.pathname);
-  if (browserCreate) headers.set('accept-encoding', 'identity');
+  const volumeCreate = !!region && /^\/v1\/volumes(?:\/[^/]+)?\/?$/.test(url.pathname);
+  if (browserCreate || volumeCreate) headers.set('accept-encoding', 'identity');
   const upstream = await fetch(`${origin}${url.pathname}${url.search}`, {
-    method: 'POST', headers, body: await c.req.text(), redirect: 'manual',
+    // The caller's own method: a create is a POST, but PUT /v1/volumes/{name} opens or makes one.
+    method: c.req.method === 'PUT' ? 'PUT' : 'POST', headers, body: await c.req.text(), redirect: 'manual',
     // Preserve wire bytes with their Content-Encoding. Bun otherwise decodes
     // the body but retains the header, so the caller tries to decode it twice.
     decompress: false,
@@ -471,10 +487,10 @@ export async function forwardCreateToRegion(c: Context, origin: string, region?:
   if (upstream.status < 500) c.set('audited' as never, true as never);
   // The new browser's owner, remembered from its answer: a plain (unencoded) 2xx read whole up to
   // CREATED_BODY_MAX. Anything else streams on as it came, and the browser's first call discovers.
-  if (browserCreate && upstream.ok && upstream.body && !upstream.headers.has('content-encoding')) {
+  if ((browserCreate || volumeCreate) && upstream.ok && upstream.body && !upstream.headers.has('content-encoding')) {
     const { bytes, rest } = await readUpTo(upstream.body, CREATED_BODY_MAX);
     if (rest) return new Response(rest, { status: upstream.status, headers: out });
-    rememberCreated(region!, origin, bytes);
+    rememberCreated(region!, origin, bytes, (c.get('auth') as AuthCtx | undefined)?.orgId);
     return new Response(bytes, { status: upstream.status, headers: out });
   }
   return new Response(upstream.body, { status: upstream.status, headers: out });
@@ -566,13 +582,13 @@ async function forwardRemembered(c: Context, id: string, d: Extract<ProxyDecisio
 }
 
 /** One router per id-addressed collection: the decision differs, the delivery does not. */
-function ownerRouter(prefix: string, decide: (id: string, alreadyProxied: boolean, request: Request) => Promise<ProxyDecision>,
+function ownerRouter(prefix: string, decide: (id: string, alreadyProxied: boolean, request: Request, c: Context) => Promise<ProxyDecision>,
   deliver: (c: Context, forward: () => Promise<Response | void>) => Promise<Response | void> = (_c, forward) => forward()) {
   return async (c: Context, next: Next): Promise<Response | void> => {
     const id = c.req.param('id');
     if (!id || !id.startsWith(prefix)) return next();
     if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
-    const d = await decide(id, c.req.header(PROXY_HEADER) === '1', c.req.raw);
+    const d = await decide(id, c.req.header(PROXY_HEADER) === '1', c.req.raw, c);
     if (d.kind === 'local') return next();
     if (d.kind !== 'proxy') return regionRefusal(c, d, id);
     const res = await deliver(c, () => d.remembered ? forwardRemembered(c, id, d, next) : forwardToRegion(c, d.origin));
@@ -649,7 +665,82 @@ export async function decideBrowserProxy(browserId: string, alreadyProxied: bool
  * A forwarded call waits as long as the owner's handler would hold it: resume
  * waits for Chromium for minutes, longer than this server's idle timeout.
  */
-export const browserRegionRouter = ownerRouter('brw_', decideBrowserProxy, async (c, forward) => {
+export const browserRegionRouter = ownerRouter('brw_', decideBrowserProxy, deliverLong);
+
+/** Deliver a forward that may take longer than this server's idle timeout (a browser's resume, a volume's file transfer). */
+async function deliverLong(c: Context, forward: () => Promise<Response | void>): Promise<Response | void> {
   const restore = suspendServerIdleTimeout(c.env, c.req.raw);
   try { return await forward(); } finally { restore(false); }
-});
+}
+
+// volume (per org) → the public region the volume directory names for it, remembered
+// briefly. A volume never changes region; a deleted one forwarded from memory is
+// answered by its owner (404), as it would be here. Only a directory row (or a
+// forwarded create's own answer, rememberCreated) is remembered, never its absence:
+// a volume made a moment ago may not be in this database's directory yet.
+const volumeHome = new Map<string, { region: string; here: boolean; expires: number }>();
+
+function rememberVolumeHome(orgId: string, volumeId: string, region: string, here = false): void {
+  if (volumeHome.size >= REGION_CACHE_CAP) {
+    const now = Date.now();
+    for (const [k, v] of volumeHome) { if (v.expires < now) volumeHome.delete(k); if (volumeHome.size < REGION_CACHE_CAP / 2) break; }
+    if (volumeHome.size >= REGION_CACHE_CAP) volumeHome.clear();
+  }
+  volumeHome.set(`${orgId}:${volumeId}`, { region, here, expires: Date.now() + PLACED_TTL_MS });
+}
+
+/**
+ * The org's volume as the directory has it: its region, and whether this
+ * control plane's own database holds a row of it (a local volume always wins).
+ * One read of this database (it carries the directory: the global table in the
+ * home region, its replica elsewhere). Null when the directory has no live row.
+ */
+async function volumeHomeOf(orgId: string, volumeId: string): Promise<{ region: string; here: boolean } | null> {
+  const hit = volumeHome.get(`${orgId}:${volumeId}`);
+  if (hit && hit.expires > Date.now()) return hit;
+  const rows = await db.execute(sql`
+    SELECT d.region AS region,
+           EXISTS (SELECT 1 FROM ${volumes} v WHERE v.id = ${volumeId}) AS here
+      FROM ${volumeDirectory} d
+     WHERE d.volume_id = ${volumeId} AND d.org_id = ${orgId} AND d.deleted_at IS NULL
+     LIMIT 1
+  `) as Array<{ region: string | null; here: boolean | string | null }>;
+  const row = rows[0];
+  if (!row?.region) return null;
+  const here = row.here === true || row.here === 't';
+  rememberVolumeHome(orgId, volumeId, row.region, here);
+  return { region: row.region, here };
+}
+
+/**
+ * Where should this volume's request be served?
+ *
+ * Local unless the org follows placement (flags.volumes_follow_placement) and
+ * the volume directory names a region this control plane does not serve for a
+ * volume it holds no row of. Never a request that already hopped (the owner's
+ * handler answers it, 409 volume_in_other_region at worst, never a loop), an
+ * in-process one (the volume S3 API's internalRequest: no credential to
+ * forward), or a bare ADMIN_TOKEN (no org whose directory rows to read). A
+ * single-region deployment never reads anything.
+ */
+export async function decideVolumeProxy(volumeId: string, alreadyProxied: boolean, request: Request, c?: Context): Promise<ProxyDecision> {
+  if (!myDatacenters() || alreadyProxied || !VOLUME_ID_RE.test(volumeId) || internalAuth(request)) return { kind: 'local' };
+  const auth = c?.get('auth') as AuthCtx | undefined;
+  if (!auth?.orgId || isCrossOrgActor(auth) || !volumesFollowPlacementEnabled(auth.orgId)) return { kind: 'local' };
+  const home = await volumeHomeOf(auth.orgId, volumeId);
+  if (!home || home.here) return { kind: 'local' };
+  // The directory holds the public region (vol/directory.ts homeRegionOf); a datacenter name is mapped to its
+  // region all the same, and a public key that names no datacenter comes back as it is.
+  const region = publicRegionForDatacenter(home.region) ?? home.region;
+  if (servedHere(region)) return { kind: 'local' };
+  return { kind: 'proxy', origin: apiOriginForRegion(region), region };
+}
+
+/**
+ * Cross-region routing for /v1/volumes/:id/* (get, patch, delete, files,
+ * commits, tags, uploads, …) by volume id. A name (any ref that is not a
+ * vol_ id) and the collection routes (create, list, s3-credentials, limits)
+ * pass through: a name keeps its 409 volume_in_other_region, and a create is
+ * regionalCreate's. A file transfer may outlast this server's idle timeout.
+ */
+export const volumeRegionRouter = ownerRouter('vol_', decideVolumeProxy, deliverLong);
