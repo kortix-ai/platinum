@@ -1802,11 +1802,17 @@ export const COMPONENTS: Record<string, JSON> = {
       type: 'object',
       properties: {
         limits: ref('VolumeLimitsOfVolume'),
+        branch: {
+          type: ['object', 'null'],
+          description: 'Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.',
+          properties: { depth: { type: 'integer' }, max_depth: { type: 'integer' } },
+          required: ['depth', 'max_depth'],
+        },
         usage: {
           type: 'object',
           properties: {
             logical_bytes: { type: 'integer' }, free_bytes: { type: 'integer', description: 'size_bytes - logical_bytes; the filesystem keeps some of it for metadata.' },
-            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.' },
+            stored_bytes: { type: 'integer', description: 'Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.' },
             file_count: { type: 'integer' },
           },
           required: ['logical_bytes', 'free_bytes', 'stored_bytes', 'file_count'],

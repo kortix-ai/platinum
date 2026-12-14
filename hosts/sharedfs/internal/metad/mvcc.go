@@ -596,7 +596,7 @@ func (v *Volume) forkTx(tx Tx, child string, at []byte, pc *pointCount) (any, er
 		}
 		// the child reads the parent as of at: refused below its
 		// history floor (unless at is a pin), like a time-travel session
-		if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
+		if err := v.checkPoint(tx, at); err != nil {
 			return nil, err
 		}
 		stamp = at

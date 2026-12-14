@@ -775,9 +775,12 @@ export const volumesRoute = new Hono<Env>()
     // shared commit (or an answer) the row's stay (a drive moved onto a
     // shared volume keeps its block head).
     let head: { head_commit_id: string; last_commit_at: string | null } | null = null;
+    // Where it sits in its branch family, and how deep one may go (a block
+    // volume's forks have no limit: null).
+    let branch: { depth: number; max_depth: number } | null = null;
     if (isSharedfs(vol)) {
       const [m, hc] = await Promise.all([sfsMeter(vol.id).catch(() => null), sfsHeadCommit(vol).catch(() => null)]);
-      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; }
+      if (m) { logical = Number(m.bytes); files = Number(m.files); storedNow = m.stored_exact ? Number(m.stored) : m.fork ? stored : Math.max(stored, Number(m.bytes)); headStamp = m.head ?? null; if (m.max_depth) branch = { depth: Number(m.depth ?? 0), max_depth: Number(m.max_depth) }; }
       if (hc) head = { head_commit_id: hc.id, last_commit_at: hc.at };
     }
     return c.json({
@@ -786,6 +789,7 @@ export const volumesRoute = new Hono<Env>()
       ...dur,
       // The connected bucket, without its keys; null when none is.
       source,
+      branch,
       limits: volumeLimitsOf(vol, factor),
       usage: {
         logical_bytes: logical, free_bytes: Math.max(0, size - logical),

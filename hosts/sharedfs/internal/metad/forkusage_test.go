@@ -90,6 +90,47 @@ func TestForkBelowForkPointSurvivesGC(t *testing.T) {
 	}
 }
 
+// A fork at a point before the volume was made would have no root.
+func TestForkBeforeVolumeRefused(t *testing.T) {
+	e := newEnv(t, nil)
+	a := e.dial("first", "A", false, "")
+	a.ok(create(root, "x"))
+	old := stampHex(e.headOf("first"))
+	b := e.dial("second", "B", false, "")
+	b.ok(create(root, "y"))
+	b.refused(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: "kid"}, AtStamp: old})
+	b.refused(wire2.ReqL{Req: wire2.Req{Op: wire2.OSnapshot, Name: "s"}, AtStamp: old})
+}
+
+func (c *tc) refused(r wire2.ReqL) {
+	c.t.Helper()
+	if x := c.doL(r); x.Errno != wire2.EINVAL || x.Detail == "" {
+		c.t.Errorf("%s: errno %d %q, want a refusal", r.Op, x.Errno, x.Detail)
+	}
+}
+
+// The chain is bounded, says where it is and refuses in words one can act on.
+func TestForkDepthLimit(t *testing.T) {
+	e := newEnv(t, nil)
+	for i := 0; ; i++ {
+		c := e.dial(fmt.Sprintf("d%d", i), fmt.Sprintf("C%d", i), false, "")
+		u := e.usageOf(fmt.Sprintf("d%d", i))
+		if u.Depth != i || u.MaxDepth != 7 || u.Fork != (i > 0) {
+			t.Fatalf("depth %d: %+v", i, u)
+		}
+		r := c.doL(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: fmt.Sprintf("d%d", i+1)}})
+		if i == u.MaxDepth {
+			if r.Errno != wire2.EINVAL || !strings.Contains(r.Detail, "at most 7 levels") {
+				t.Fatalf("fork past the limit: %d %s", r.Errno, r.Detail)
+			}
+			return
+		}
+		if r.Errno != 0 {
+			t.Fatalf("fork at depth %d: %d %s", i, r.Errno, r.Detail)
+		}
+	}
+}
+
 // What a fork shares with a live source is counted once, on the source.
 func TestForkStoredCountsOnlyItsOwn(t *testing.T) {
 	e := newEnv(t, nil)

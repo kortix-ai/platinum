@@ -577,6 +577,13 @@ export async function addBlockHead(vol: VolumeRecord, sizeGiB: number, author: A
  * background (vol/sharedfsDrop.ts), after which the chunk collector frees
  * the chunks no other volume names.
  */
+/**
+ * forkedFrom: the row of a fork being made. It starts out deleted
+ * (FORK_CREATING), so nothing lists, mounts or bills it before its files are
+ * there, and a control plane that stops half way leaves a row the reapers
+ * drop at the metadata service like any deleted volume (sharedfsDrop.ts).
+ * sfsFork makes it live once the fork exists.
+ */
 export async function createSharedfsVolume(orgId: string, name: string, temporary: boolean, author: Author, t0: number,
   forkedFrom?: { volumeId: string; stamp: string; mappedKeys?: string[] }): Promise<VolumeRecord> {
   const sizeGiB = volLimits(orgId).volMaxGiB;
@@ -602,19 +609,53 @@ export async function createSharedfsVolume(orgId: string, name: string, temporar
         createdBy: author.userId ?? null, updatedAt: now, createMs: Date.now() - t0,
         // A fork inherits the encoding of its files, never bucket access policy.
         ...(forkedFrom?.mappedKeys?.length ? { s3Config: { mapped_keys: forkedFrom.mappedKeys } } : {}),
-        ...(forkedFrom ? { forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null } : {}),
+        ...(forkedFrom ? {
+          forkedFromVolumeId: forkedFrom.volumeId, forkedFromCommitId: forkedFrom.stamp || null,
+          deletedAt: now, deletionStartedAt: now, deletionError: FORK_CREATING,
+        } : {}),
       }).returning();
       return v as VolumeRecord;
     });
-    void publishVolume(row);
+    if (!forkedFrom) void publishVolume(row);
     // the org and the quota before the first mount, or its mounts write
     // unbounded until the next metering pass
     await meterP
-      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, await quotaP))
+      .then(async (m) => m.registerSharedfsOrg(row.id, orgId, forkedFrom ? undefined : await quotaP))
       .catch((e: any) => console.warn(`[sharedfs] quota of ${row.id} not set at create: ${e?.message ?? e}`));
     return row;
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
+    throw e;
+  }
+}
+
+/** deletion_error of a fork's row until the fork exists (createSharedfsVolume). */
+export const FORK_CREATING = 'creating: ';
+
+/**
+ * Make a fork's row live: its files exist at the metadata service. Its size
+ * and quota are those of the point it was made at, before any mount can
+ * write. 409/403 when its name or the org's last volume was taken meanwhile.
+ */
+export async function publishSharedfsFork(row: VolumeRecord, f: { stamp: string; files?: number; bytes?: number }): Promise<VolumeRecord> {
+  const logicalBytes = Math.max(0, Number(f.bytes ?? 0)), fileCount = Math.max(0, Number(f.files ?? 0));
+  const meter = await import('./sharedfsMeter');
+  await meter.registerSharedfsOrg(row.id, row.orgId, await meter.newSharedfsQuota(row.orgId, { maxBytes: row.maxBytes, sizeGb: row.sizeGb, logicalBytes }));
+  try {
+    const live = await db.transaction(async (tx: Tx) => {
+      await assertCountQuota(tx, row.orgId);
+      const [v] = await tx.update(volumes).set({
+        deletedAt: null, deletionStartedAt: null, deletionError: null, updatedAt: new Date(),
+        forkedFromCommitId: f.stamp, logicalBytes, fileCount,
+      }).where(and(eq(volumes.id, row.id), eq(volumes.deletionError, FORK_CREATING))).returning();
+      // the reapers took it for abandoned and are dropping it
+      if (!v) throw new VolConflict(503, 'unavailable', 'the branch took too long to create; try again');
+      return v as VolumeRecord;
+    });
+    void publishVolume(live);
+    return live;
+  } catch (e) {
+    if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${row.name} already exists`, { name: row.name });
     throw e;
   }
 }

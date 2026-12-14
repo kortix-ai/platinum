@@ -259,7 +259,7 @@ func (v *Volume) countPoint(at []byte) (*pointCount, error) {
 	r, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		head := must(tx.SnapGet(v.k.head()))
 		if bytes.Compare(at, head) >= 0 || v.beforeFork(at) ||
-			(&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor() != nil {
+			v.checkPoint(tx, at) != nil {
 			return nil, nil
 		}
 		if ch := lastChange(tx, v.k); ch != nil && bytes.Compare(ch, at) <= 0 {
@@ -300,6 +300,22 @@ func (v *Volume) isFork() bool { return len(v.chain) > 1 }
 // the fork stamp), so no fork or snapshot may be made there.
 func (v *Volume) beforeFork(at []byte) bool {
 	return at != nil && len(v.chain) > 1 && bytes.Compare(at, v.chain[1].fork) < 0
+}
+
+// checkPoint refuses a fork or a snapshot at at when its history was
+// collected, or when the volume did not exist yet (no root: what was made
+// there could never be opened).
+func (v *Volume) checkPoint(tx Tx, at []byte) error {
+	c := &txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}
+	if err := c.checkHistFloor(); err != nil {
+		return err
+	}
+	if b, err := c.vget(kI, uint64(wire2.RootIno)).Get(); err != nil {
+		return err
+	} else if b == nil {
+		return fail(wire2.EINVAL, "that version is older than this volume")
+	}
+	return nil
 }
 
 const beforeForkDetail = "that version is older than this branch; use the volume it was branched from"

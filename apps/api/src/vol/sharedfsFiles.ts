@@ -389,6 +389,10 @@ export function sfsAdopt(vol: string, path: string, pieces: FilePieces, o: CallO
  */
 export type SfsMeter = {
   files: number; bytes: number; stored: number; stored_exact: boolean; stored_at?: number; max?: number; exists: boolean;
+  /** A fork: `stored` leaves out what it shares with the volume it was forked from (billed there). */
+  fork?: boolean;
+  /** Volumes above it in its fork chain, and the depth that takes no more forks. */
+  depth?: number; max_depth?: number;
   /** The volume's head stamp (absent for a volume never written). */
   head?: string;
 };

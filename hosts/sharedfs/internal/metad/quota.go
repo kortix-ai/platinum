@@ -439,6 +439,8 @@ type Usage struct {
 	StoredExact bool   `json:"stored_exact"`   // false: stored is the logical bytes (never scanned, too many chunks)
 	Fork        bool   `json:"fork,omitempty"` // stored leaves out what it shares with the volume it was forked from
 	StoredAt    int64  `json:"stored_at,omitempty"`
+	Depth       int    `json:"depth"`         // how many volumes above it in its fork chain
+	MaxDepth    int    `json:"max_depth"`     // a volume this deep takes no fork
 	Max         *int64 `json:"max,omitempty"` // absent: no quota; 0: no room
 	Head        string `json:"head,omitempty"`
 	Exists      bool   `json:"exists"`
@@ -481,8 +483,9 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 		return nil, err
 	}
 	paid := 1
+	out.MaxDepth = maxForkDepth - 1
 	if v.isFork() {
-		out.Fork = true
+		out.Fork, out.Depth = true, len(v.chain)-1
 		if paid, err = v.paidLayers(); err != nil {
 			return nil, err
 		}

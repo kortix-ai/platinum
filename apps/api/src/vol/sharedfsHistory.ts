@@ -39,6 +39,7 @@ import { historyPolicy, maxTags } from './policy';
 import { VolConflict, type VolumeRecord } from './commits';
 import { call, sfsFiles, STAMP_RE, type SfsEntry, type SfsFiles } from './sharedfsFiles';
 import { mintSharedfsForkCred } from './sharedfsAccess';
+import { dropAbandonedFork } from './sharedfsDrop';
 import { COMMIT_ID_RE, TAG_NAME_RULE, validTagName } from './paths';
 
 /** One snapshot as the metadata service lists it (wire2.Snap). */
@@ -57,7 +58,8 @@ export interface SfsHistory {
   snapshots(vol: string): Promise<{ head: string | null; snapshots: SfsSnap[] }>;
   snapshot(vol: string, o: { name: string; kind: string; at?: string; replace?: boolean }): Promise<SfsSnap>;
   unsnapshot(vol: string, name: string): Promise<boolean>;
-  fork(vol: string, child: string, at?: string): Promise<{ stamp: string }>;
+  /** files, bytes: what the fork holds (absent from a metadata service that predates them). */
+  fork(vol: string, child: string, at?: string): Promise<{ stamp: string; files?: number; bytes?: number }>;
   restore(vol: string, at: string, path: string): Promise<SfsRestore>;
   retain(vol: string, rules: { keep_last: number; days: number; auto?: boolean; gc_every_s?: number; now_ns?: number }): Promise<SfsRetain>;
 }
@@ -413,10 +415,12 @@ export async function sfsFork(src: VolumeRecord, at: string | undefined, create:
     const f = await impl.fork(src.id, fork.id, at && at.toLowerCase() !== 'head' ? r.stamp ?? undefined : undefined);
     // the point the fork was made at is a commit of the source
     await impl.snapshot(src.id, { name: `fork-${fork.id}`, kind: 'fork', at: f.stamp }).catch(() => undefined);
-    await db.update(volumes).set({ forkedFromCommitId: f.stamp }).where(eq(volumes.id, fork.id));
-    return { ...fork, forkedFromCommitId: f.stamp };
+    const { publishSharedfsFork } = await import('./service');
+    return await publishSharedfsFork(fork, f);
   } catch (e) {
-    await db.delete(volumes).where(eq(volumes.id, fork.id)).catch(() => undefined);
+    // Never live: dropped at the metadata service too, where the fork may
+    // exist (no answer is not a refusal) and would hold its source's history.
+    await dropAbandonedFork(fork.id).catch((x: any) => console.warn(`[sharedfs] fork ${fork.id} left for the reapers: ${x?.message ?? x}`));
     if (e instanceof VolConflict && e.code === 'fork_refused') throw new VolConflict(422, 'fork_refused', e.message);
     throw e;
   }

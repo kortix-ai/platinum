@@ -126,7 +126,7 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 			return nil, fail(wire2.EINVAL, "snapshot stamp is in the future")
 		}
 		// as a fork at a point: refused below the history floor unless at is a pin
-		if err := (&txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}).checkHistFloor(); err != nil {
+		if err := v.checkPoint(tx, at); err != nil {
 			return nil, err
 		}
 		var err error
