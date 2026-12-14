@@ -156,8 +156,11 @@ VOLUME_LOCK = _threading.Lock()
 # network.fair_share_concurrent_downloads pulls 1 GB files into three guests at full speed for 15 s each; the browser
 # side runs beside it (giga.py correctness: browser_side beside other_side). A browser check that judges a page's
 # internet fetch then reads a timeout as a block: browsers.block_ads failed the release gates on e82987d83 and
-# a98e60abd (2026-12-14), its non-ad fetch "blocked" after ~42 s, both times starting 12-14 s into the downloads;
+# a98e60abd (2026-12-14), its non-ad fetch "blocked" after ~42 s, both times fetching ~15 s into the downloads;
 # when it passed it started 0-1 s in, or beside no download at all, and alone on the same lane it passed in 3.5 s.
+# Correlated, not a proven mechanism: the three guests still got 481-512 Mb/s each (as much as one alone), so the
+# link was not saturated, and two volume/snapshot checks overlapped only those failing fetches too. If a guest's
+# fetch really stalls beside other guests' downloads, that is a fairness bug for network.* to find, not one this hides.
 # The flood holds this lock while its guests download; a check that judges an internet fetch holds it while it fetches.
 EGRESS_LOAD_LOCK = _threading.Lock()
 STALE_VOLUME_MIN = 120  # no giga check holds a volume this long; a run killed mid-check does

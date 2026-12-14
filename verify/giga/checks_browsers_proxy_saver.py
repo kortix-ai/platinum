@@ -15,6 +15,8 @@ back as they were.
 import os
 import time
 
+import gutil as g
+
 from core import Fail, Skip, check
 from checks_browsers import _Cdp, browsers_on, failure_metric, _chromium_pid_cmd
 
@@ -133,7 +135,8 @@ def _browser(ctx, saver, ads=False):
         if ads:
             if not marked.isdigit() or int(marked) < 2 or AD_HOST not in ctx.exec(sid, f"grep '{ADS_MARK}$' /etc/hosts", check_rc=False)[0]:
                 raise Fail(f"the ad and tracker sub-flag is on but /etc/hosts holds {marked!r} marked lines, without {AD_HOST}")
-            seen = _page_fetches(b["cdp_url"], [f"https://{AD_HOST}/pagead/js/adsbygoogle.js", "https://www.cloudflare.com/cdn-cgi/trace"])
+            with g.EGRESS_LOAD_LOCK:  # never judged beside a deliberate flood of the link (network.fair_share_*)
+                seen = _page_fetches(b["cdp_url"], [f"https://{AD_HOST}/pagead/js/adsbygoogle.js", "https://www.cloudflare.com/cdn-cgi/trace"])
             if list(seen.values()) != ["blocked", "loaded"]:
                 raise Fail(f"a page's fetches with the ad and tracker sub-flag: {seen}, wanted the ad host blocked and the other loaded")
         elif marked not in ("", "0"):
