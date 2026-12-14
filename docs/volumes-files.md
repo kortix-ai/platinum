@@ -1,10 +1,10 @@
 ---
 icon: Files
-title: Volume files and S3
-description: Read and write a volume's files without a sandbox, from the API, any S3 client, or your own bucket.
+title: Volume files
+description: Read and write a volume's files without a sandbox, from the SDKs, the CLI or the API.
 ---
 
-Every volume is reachable without a sandbox. Use the files API for single files, any S3 client for bulk data, and a connected bucket to import or export objects.
+Every volume is reachable without a sandbox. Use the files API for single files, the [S3 API](volumes-s3.md) for bulk data, and a [connected bucket](volumes-buckets.md) to import or export objects.
 
 To work on a volume with your own tools, [mount it on your machine](volumes-mount.md).
 
@@ -59,7 +59,7 @@ How a large file gets in depends on the volume's type.
 | SDK `files.upload`, `files.copy` | No | Yes |
 | `pt vol cp` | Files up to 8 MiB | Files and directories, any size |
 
-On a Drive, put larger files through a mount ([on your machine](volumes-mount.md) or in a sandbox) or the [S3 API](#use-any-s3-client). On a Disk, `files.upload` sends a whole directory and skips data the volume already holds.
+On a Drive, put larger files through a mount ([on your machine](volumes-mount.md) or in a sandbox) or the [S3 API](volumes-s3.md). On a Disk, `files.upload` sends a whole directory and skips data the volume already holds.
 
 ### Make links and change attributes
 
@@ -129,82 +129,11 @@ If another write landed first, the upload fails with `409 head_moved` and nothin
 
 ## Use any S3 client
 
-Use any S3 client by pointing it at the volume S3 endpoint. Each volume is a bucket, and a file's path is its key.
-
-Get the credentials for your API key:
-
-```curl
-curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN"
-# {"access_key_id": "…", "secret_access_key": "…", "endpoint": "https://api.platinum.dev/v1/s3", "region": "auto"}
-```
-
-Then use them with any S3 tool:
-
-```bash
-export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=auto
-aws s3 cp model.bin s3://models/weights/model.bin --endpoint-url "$S3_ENDPOINT"
-aws s3 ls s3://models/ --recursive --endpoint-url "$S3_ENDPOINT"
-```
-
-The credentials act as the API key that asked for them, with its scopes. Revoke the key and they stop working. A read-only key gives read-only credentials. Get, put, list, delete, copy and multipart uploads work, and creating a bucket creates a volume.
-
-### Limit credentials to one volume
-
-Name a `volume` to get credentials for that volume only. They expire after an hour unless you set a lifetime, up to 7 days.
-
-```ts
-const cred = await client.volumes.s3Credentials({
-  volume: "models", prefix: "runs/42/", access: "read-write", ttlSeconds: 900,
-});
-```
-```python
-cred = client.volumes.s3_credentials(
-    volume="models", prefix="runs/42/", access="read-write", ttl_seconds=900)
-```
-```curl
-curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"volume": "models", "prefix": "runs/42/", "access": "read-write", "ttl_seconds": 900}'
-```
-
-They reach only keys under `prefix`. `access` is `read` unless you say `read-write`.
-
-To let them read a file they must never change, name it in `read_only_keys`. The key can be inside `prefix` or outside it. Set it through the API; the SDKs do not take it yet:
-
-```curl
-curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"volume": "models", "prefix": "runs/42/", "access": "read-write", "read_only_keys": ["shared/config.json"]}'
-```
-
-These credentials have an access key id that starts with `PTV2`. Other credentials for one volume start with `PTV1`. Accept both if you check the id.
+Every volume is also an S3 bucket. See [S3 API](volumes-s3.md).
 
 ## Sync a bucket
 
-Sync a bucket by naming it at volume create. Platinum tests the keys, imports the objects, and can export changes back. Amazon S3 (`aws`), Cloudflare R2 (`r2`), Google Cloud Storage (`gcs`), Tigris (`tigris`) and any https S3 endpoint (`custom`) work.
-
-1. Open the **Volumes** tab and click **New volume**.
-2. Enter a **Name** and pick **Sync a bucket**.
-3. Fill in the bucket and keys, then click **Create and sync**.
-
-```ts
-// The TypeScript SDK does not connect buckets. Use POST /v1/volumes with "source" (cURL tab).
-```
-```python
-# The Python SDK does not connect buckets. Use POST /v1/volumes with "source" (cURL tab).
-```
-```bash
-# The CLI does not connect buckets. Use POST /v1/volumes with "source" (cURL tab).
-```
-```curl
-curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"name": "datasets", "source": {"provider": "aws", "bucket": "my-bucket", "prefix": "train/",
-       "region": "eu-west-1", "access_key_id": "…", "secret_access_key": "…"}}'
-curl -X POST "$PT_API_URL/v1/volumes/datasets/source/sync" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"direction": "export"}'
-```
-
-A sync copies changes. It does not mirror deletes.
+Copy a bucket you already have into a volume, and changes back. See [Bring your own bucket](volumes-buckets.md).
 
 ## Limits
 
@@ -217,8 +146,6 @@ A sync copies changes. It does not mirror deletes.
 | Removes in one upload plan (Disk) | 10,000 |
 | Upload block size (Disk) | 1 MiB |
 | Uploads in progress per organization | 4 |
-| Objects in one bucket sync run | 10,000 |
-| Bytes in one bucket sync run | 10 GiB |
 
 ### Errors
 
@@ -230,4 +157,12 @@ A sync copies changes. It does not mirror deletes.
 | `file_too_large` | 413 | The file is larger than the volume. |
 | `sharedfs_unsupported` | 422 | `upload` and `copy` work on Disks only. |
 | `block_unsupported` | 422 | `POST /files/symlink` and `PATCH /files` work on Drives only. |
-| `source_too_large` | 413 | The bucket sync would move more than one run allows. Use a narrower `prefix`. |
+
+The limits of the S3 API are on [S3 API](volumes-s3.md#limits), and those of a bucket sync on [Bring your own bucket](volumes-buckets.md#limits).
+
+## See also
+
+- [S3 API](volumes-s3.md): use a volume as a bucket, with any S3 client
+- [Bring your own bucket](volumes-buckets.md): copy a bucket into a volume and back
+- [Mount a volume on your machine](volumes-mount.md): a volume as a folder on Linux or macOS
+- [Volume history](volumes-history.md): browse versions, tag and restore

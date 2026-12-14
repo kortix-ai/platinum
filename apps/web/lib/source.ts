@@ -5,7 +5,7 @@ import type { Root } from 'fumadocs-core/page-tree';
 import {
   Archive, ArrowCircleUp, ArrowClockwise, Barricade, BracketsAngle, BracketsCurly, Browser, Camera, Certificate, Cloud, Code, Cpu, CreditCard, Cube, Database, DesktopTower, DownloadSimple, FilePy, FileTs, Gear, Gift, GithubLogo, Globe, Hammer, HardDrive, HardDrives, Key, Laptop, Layout, Lifebuoy, LockKey, MapTrifold, Memory, Network, OpenAiLogo, Package, Path, Play, Plug, PuzzlePiece, Rocket, Scroll, ShieldCheck, Sparkle, SquaresFour, Stack, Terminal, TerminalWindow, Toolbox, TreeStructure, WebhooksLogo,
 } from '@phosphor-icons/react/dist/ssr';
-import { AppWindow, ArrowsLeftRight, GitBranch, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
+import { AppWindow, ArrowsLeftRight, GitBranch, GitFork, Cylinder, Files, ListChecks, SlidersHorizontal, ArrowsOut, Buildings, Command, CubeFocus, Flag, ListBullets, Power, Timer, TreeView, Lightning, Robot, Scales, Wrench } from '@phosphor-icons/react/dist/ssr';
 import { Recycle, ShareNetwork, Blueprint, Circuitry, Graph, Vault, FloppyDisk, Plugs, Folders, GearFine, ClockCounterClockwise, Wall, Lighthouse, MagicWand } from '@phosphor-icons/react/dist/ssr';
 import { ClaudeMark } from '@/components/doc-marks';
 import { createElement } from 'react';
@@ -58,6 +58,7 @@ const DOC_ICONS = {
   Sliders: SlidersHorizontal,
   Timer: Timer,
   TreeView: TreeView,
+  GitFork: GitFork,
   GithubLogo: GithubLogo,
   Globe: Globe,
   Hammer: Hammer,
