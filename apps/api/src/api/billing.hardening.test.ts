@@ -481,6 +481,22 @@ test('the line-item amount ALWAYS equals the quoted charge (the webhook asserts 
     .toBe(state.createOrderCalls[0].quotedChargeCents);
 });
 
+test('the purchase line and its invoice say what was bought, for which org', async () => {
+  // A receipt that reads "Platinum credits — starter ($10)" left a customer's
+  // accountant asking what the charge was. The line names the product and, for
+  // a pack, the credit it grants (a bonus pack grants more than it costs).
+  state.packs = [{ id: 'pro', usd: 100, bonus_pct: 10 }];
+  await post('/checkout', { pack_id: 'pro' });
+  const s = state.sessionCreate[0];
+  expect(s.line_items[0].price_data.product_data.name).toBe('Platinum compute credits (pro pack, $110 credit)');
+  expect(s.invoice_creation.invoice_data.description).toMatch(/^Prepaid credit added to your organization's Platinum balance/);
+  expect(s.invoice_creation.invoice_data.custom_fields).toEqual([{ name: 'Organization ID', value: 'org_a' }]);
+
+  state.sessionCreate = [];
+  await post('/checkout', { amount_usd: 25.5 });
+  expect(state.sessionCreate[0].line_items[0].price_data.product_data.name).toBe('Platinum compute credits (custom amount)');
+});
+
 test('a custom amount is credited 1:1 and quoted the same way', async () => {
   const r = await post('/checkout', { amount_usd: 25.5 });
   expect(r.status).toBe(200);

@@ -47,6 +47,7 @@ import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
+import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -702,9 +703,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.pack_id) {
       const pack = packs().find((p) => p.id === body.pack_id);
       if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${body.pack_id}'`);
-      label = `Platinum credits — ${pack.id} ($${pack.usd})`;
       usd = pack.usd;
       creditMicros = packCreditMicros(pack);
+      label = purchaseLine({ packId: pack.id, creditUsd: creditMicros / 1_000_000 });
       metaPackId = pack.id;
       snapshot = { ...pack };
     } else {
@@ -716,7 +717,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Round to whole cents so the Stripe charge and the credit match exactly.
       usd = Math.round(amt * 100) / 100;
-      label = `Platinum credits — custom ($${usd})`;
+      label = purchaseLine({ custom: true });
       creditMicros = Math.round(usd * 1_000_000);
       metaPackId = 'custom';
       snapshot = { id: 'custom', usd, source: 'custom_amount' };
@@ -800,7 +801,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           invoice_creation: {
             enabled: true,
             invoice_data: {
-              description: label,
+              // The memo says what the credit pays for; the line item (label)
+              // says which purchase it was. Organization ID is the handle a
+              // customer quotes to support.
+              description: CREDIT_MEMO,
+              custom_fields: orgCustomFields(auth.orgId),
               metadata: {
                 org_id: auth.orgId, order_id: order.id, pack_id: metaPackId, source: 'purchase',
               },

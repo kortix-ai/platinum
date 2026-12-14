@@ -64,6 +64,7 @@ import { captureMessage } from './observability';
 import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
 import { attachInvoiceToAttempt, invoicePaymentIntentId, upsertInvoice } from './billingInvoices';
+import { CREDIT_MEMO, TOPUP_LINE, orgCustomFields } from './billingDocText';
 import { maybeEvaluateOrg } from './tierUpgrade';
 import { afterCashMoved } from './referralHook';
 import { deliverTopupPaused, type TopupPauseCause } from './billingNotify';
@@ -361,7 +362,52 @@ function paymentIntentParams(orgId: string, attemptId: string, card: SavedCard, 
 //   customer about — emails, retries, an "unpaid invoice" balance on their account
 //   — for a top-up we already recorded as failed. auto_advance:false turns off
 //   Stripe's collection automation, and a definitive failure voids the invoice.
-const INVOICE_DESCRIPTION = 'Platinum auto top-up';
+
+/**
+ * The EXACT invoice-create body for an attempt, and its one line item. One
+ * builder, used by the sweep and by the reaper's replay, for the same reason as
+ * paymentIntentParams(): Stripe rejects a replay under the `:inv` key whose
+ * parameters differ from the original (idempotency_error), and the reaper's
+ * replay is the definitive "was an invoice ever raised" answer. Everything in it
+ * is a pure function of the attempt (see billingDocText.ts).
+ */
+export function topupInvoiceParams(orgId: string, attemptId: string, card: SavedCard) {
+  return {
+    customer: card.stripeCustomerId,
+    collection_method: 'charge_automatically',
+    default_payment_method: card.stripePaymentMethodId,
+    currency: 'usd',
+    description: CREDIT_MEMO,
+    custom_fields: orgCustomFields(orgId),
+    // No dunning. Stripe must not chase, retry or email about this invoice on its
+    // own schedule: the sweep owns the retry policy (cooldown, daily cap, attempt
+    // budget) and a parallel Stripe retry would charge outside every one of them.
+    auto_advance: false,
+    // pending_invoice_items_behavior:'exclude' is load-bearing. Any unrelated
+    // pending invoice item on this customer would otherwise be swept onto OUR
+    // invoice and charged with it — a bigger charge than the attempt was claimed
+    // for, which would then disagree with the credit granted.
+    pending_invoice_items_behavior: 'exclude',
+    metadata: topupInvoiceMetadata(orgId, attemptId),
+  };
+}
+
+/** The line item, attached to THIS invoice explicitly (never left as a floating
+ *  pending item, which is what the exclude above defends against). */
+export function topupInvoiceItemParams(orgId: string, attemptId: string, card: SavedCard, invoiceId: string, chargeCents: number) {
+  return {
+    customer: card.stripeCustomerId,
+    invoice: invoiceId,
+    amount: chargeCents,
+    currency: 'usd',
+    description: TOPUP_LINE,
+    metadata: topupInvoiceMetadata(orgId, attemptId),
+  };
+}
+
+function topupInvoiceMetadata(orgId: string, attemptId: string) {
+  return { org_id: orgId, topup_attempt_id: attemptId, source: 'topup' };
+}
 
 interface InvoiceCharge {
   invoiceId: string;
@@ -381,36 +427,16 @@ async function chargeViaInvoice(args: {
 }): Promise<InvoiceCharge> {
   const { orgId, attemptId, card, chargeCents, idemKey } = args;
   const stripe = getStripe();
-  const metadata = { org_id: orgId, topup_attempt_id: attemptId, source: 'topup' };
+  const metadata = topupInvoiceMetadata(orgId, attemptId);
 
-  // pending_invoice_items_behavior:'exclude' is load-bearing. Any unrelated
-  // pending invoice item on this customer would otherwise be swept onto OUR
-  // invoice and charged with it — a bigger charge than the attempt was claimed
-  // for, which would then disagree with the credit granted.
-  let invoice: any = await stripe.invoices.create({
-    customer: card.stripeCustomerId,
-    collection_method: 'charge_automatically',
-    default_payment_method: card.stripePaymentMethodId,
-    currency: 'usd',
-    description: INVOICE_DESCRIPTION,
-    // No dunning. Stripe must not chase, retry or email about this invoice on its
-    // own schedule: the sweep owns the retry policy (cooldown, daily cap, attempt
-    // budget) and a parallel Stripe retry would charge outside every one of them.
-    auto_advance: false,
-    pending_invoice_items_behavior: 'exclude',
-    metadata,
-  } as any, { idempotencyKey: `${idemKey}:inv` });
+  let invoice: any = await stripe.invoices.create(
+    topupInvoiceParams(orgId, attemptId, card) as any, { idempotencyKey: `${idemKey}:inv` },
+  );
 
-  // Attach the line item to THIS invoice explicitly (never as a floating pending
-  // item, which is what the exclude above is defending against).
-  await stripe.invoiceItems.create({
-    customer: card.stripeCustomerId,
-    invoice: invoice.id,
-    amount: chargeCents,
-    currency: 'usd',
-    description: INVOICE_DESCRIPTION,
-    metadata,
-  } as any, { idempotencyKey: `${idemKey}:item` });
+  await stripe.invoiceItems.create(
+    topupInvoiceItemParams(orgId, attemptId, card, invoice.id, chargeCents) as any,
+    { idempotencyKey: `${idemKey}:item` },
+  );
 
   // Finalization is what mints the number, the PDF and the PaymentIntent.
   invoice = await stripe.invoices.finalizeInvoice(
@@ -1497,16 +1523,10 @@ async function reapInvoiceAttempt(attempt: {
   if (!invoiceId && card?.stripeCustomerId) {
     let replayed: any;
     try {
-      replayed = await getStripe().invoices.create({
-        customer: card.stripeCustomerId,
-        collection_method: 'charge_automatically',
-        default_payment_method: card.stripePaymentMethodId,
-        currency: 'usd',
-        description: INVOICE_DESCRIPTION,
-        auto_advance: false,
-        pending_invoice_items_behavior: 'exclude',
-        metadata: { org_id: attempt.orgId, topup_attempt_id: attempt.id, source: 'topup' },
-      } as any, { idempotencyKey: `${attempt.idemKey}:inv` });
+      replayed = await getStripe().invoices.create(
+        topupInvoiceParams(attempt.orgId, attempt.id, card) as any,
+        { idempotencyKey: `${attempt.idemKey}:inv` },
+      );
     } catch (e: any) {
       console.warn(`[topup] attempt=${attempt.id} invoice replay inconclusive: ${e?.message ?? e} — slot held`);
       return;
