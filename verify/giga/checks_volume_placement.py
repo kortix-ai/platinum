@@ -19,7 +19,7 @@ The check, on its own org, through the default API host only:
    with no default template, the default host's own region.
 4. POST /v1/volumes naming no region -> 201 in that region; a file written and read back by the volume's id; GET
    /v1/volumes/{id} -> 200 with the same id and region (never 409 volume_in_other_region); DELETE -> 204, then 404.
-The volume is deleted in every case.
+The volume is deleted in every case: through the default host, else at the API of the region that holds it.
 """
 from __future__ import annotations
 
@@ -100,12 +100,12 @@ def region_less_follows_sandboxes(ctx):
     expected = _landing(ctx, home, regions, template)
 
     name = f"giga-placement-{uuid.uuid4().hex[:8]}"
-    vid = None
+    vid, landed = None, None
     try:
         code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "block"}, timeout=120, retry_503=False)
         if code != 201 or not isinstance(b, dict) or not b.get("id"):
             raise Fail(f"POST /v1/volumes naming no region -> {code}: {str(b)[:200]}")
-        vid = b["id"]
+        vid, landed = b["id"], b.get("region")
         if b.get("region") != expected:
             raise Fail(f"a region-less volume landed in {b.get('region')!r}, not {expected!r} where the org's region-less "
                        f"sandboxes land (default template {template!r}, default host region {home!r})")
@@ -133,4 +133,9 @@ def region_less_follows_sandboxes(ctx):
     finally:
         if vid:
             with ctx.cleanup_phase():
-                ctx.req("DELETE", f"/v1/volumes/{vid}?missing_ok=true", timeout=60)
+                code, _, _ = ctx.req("DELETE", f"/v1/volumes/{vid}?missing_ok=true", timeout=60)
+                there = regions.get(landed)
+                if code not in (204, 404) and there and there != own:
+                    # The forward is what failed: delete the volume at the API of the region that holds it.
+                    ctx.req("DELETE", f"/v1/volumes/{vid}?missing_ok=true", timeout=60, base_url=there,
+                            headers={"Authorization": f"Bearer {ctx.t.key}"})

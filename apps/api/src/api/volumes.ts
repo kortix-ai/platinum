@@ -75,7 +75,7 @@ import { sharedfsWriterChecks, GUEST_LACKS_SHARE, GUEST_LACKS_SHARE_MSG, guestCa
 import { regionalCreate } from '../regionalCreate';
 import { defaultVolumeRegionFor, followsPlacement, placementCallerOf } from '../vol/defaultRegion';
 import { apiOriginForRegion } from '../regions';
-import { forwardCreateToRegion } from '../crossRegionProxy';
+import { forwardCreateToRegion, servedHere } from '../crossRegionProxy';
 import { sfsFiles, sfsEntryOut, pinSfsCursor, unpinSfsCursor, sfsRange, sharedfsUsage, sfsMeter, STAMP_RE } from '../vol/sharedfsFiles';
 import { versionSharedfsWrite } from '../vol/sharedfsCheckpoint';
 import { blockRef, sfsCommitNow, sfsCommitOf, sfsHeadCommit, sfsDeleteTag, sfsFork, sfsHistoryPage, sfsListTags, sfsPutTag, sfsResolve, sfsRestore } from '../vol/sharedfsHistory';
@@ -474,6 +474,14 @@ export const volumesRoute = new Hono<Env>()
       if (regional) return regional;
     } else if (!temporary) {
       const home = await defaultVolumeRegionFor(c);
+      if (home && !servedHere(home)) {
+        // A name is the org's in every region: a create sent elsewhere would
+        // otherwise make a second volume of a name taken here, or in a third
+        // region, since that region checks only its own.
+        await assertNameFree(auth.orgId, body.name);
+        const taken = await volumeElsewhere(auth.orgId, body.name);
+        if (taken) throw new VolConflict(409, 'volume_exists', `a volume named ${body.name} already exists in region ${taken.region}`, { name: body.name, region: taken.region });
+      }
       if (home) {
         const regional = await regionalCreate(c, home);
         if (regional) return regional;

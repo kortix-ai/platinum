@@ -101,33 +101,9 @@ describe('what a request says about its caller (placementCallerOf)', () => {
   });
 });
 
-// The routes ask it only where the request names no region, and route through regionalCreate (which stays
-// local when the region is served here). Source guards, as the create path's other routing decisions are pinned.
-describe('where the routes ask it', () => {
-  const volumes = readFileSync(join(import.meta.dir, '../api/volumes.ts'), 'utf8');
-  test('POST /v1/volumes: a region-less, non-temporary create goes to the default region', () => {
-    const i = volumes.indexOf('} else if (!temporary) {');
-    expect(i).toBeGreaterThan(0);
-    const branch = volumes.slice(i, i + 220);
-    expect(branch).toContain('const home = await defaultVolumeRegionFor(c);');
-    expect(branch).toContain('const regional = await regionalCreate(c, home);');
-  });
-  test('PUT /v1/volumes/{v}: an open of a name held elsewhere is answered there, and its create half follows placement', () => {
-    const i = volumes.indexOf('const placed = followsPlacement(placementCallerOf(c));');
-    expect(i).toBeGreaterThan(0);
-    const branch = volumes.slice(i, i + 2400);
-    expect(branch).toContain('if (e) return forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region);');
-    expect(branch).toContain('await throwIfElsewhere(auth.orgId, name);');
-    expect(branch.indexOf('const regional = await regionalCreate(c, home);')).toBeLessThan(branch.indexOf('createVolume(auth.orgId'));
-  });
-  test('POST /v1/volumes/s3-credentials: a scoped credential for a volume held elsewhere is minted in its region', () => {
-    const i = volumes.indexOf("const vol = await resolveVolume(auth.orgId, body.volume);");
-    expect(i).toBeGreaterThan(0);
-    const branch = volumes.slice(i, i + 900);
-    expect(branch).toContain('if (followsPlacement(placementCallerOf(c))) {');
-    expect(branch).toContain('const e = await volumeElsewhere(auth.orgId, body.volume);');
-    expect(branch.indexOf('forwardCreateToRegion(c, apiOriginForRegion(e.region), e.region)')).toBeLessThan(branch.indexOf('await throwIfElsewhere(auth.orgId, body.volume);'));
-  });
+// The routes' own behavior (POST, PUT, s3-credentials through volumesRoute) is api/volumes.placement.int.test.ts's,
+// on real Postgres. volumeCall is in process and has no route of its own: a source guard pins its marker.
+describe('the in-process caller', () => {
   test('the agents provisioner marks its in-process volume calls', () => {
     const src = readFileSync(join(import.meta.dir, '../agents/provisioner.ts'), 'utf8');
     const i = src.indexOf('async function volumeCall(');

@@ -15,6 +15,8 @@
 
 import { internalVolume } from './internalRequest';
 import { resolveVolume } from './vol/service';
+import { VOLUME_ID_RE } from './vol/paths';
+import { volumesFollowPlacementEnabled } from './config';
 
 /** The volume ids a scope set confines the caller to. Empty = not confined. */
 export function scopedVolumeIds(scopes: unknown): string[] {
@@ -63,6 +65,10 @@ export async function volumeOutOfScope(req: Request, orgId: string, method: stri
   if (!rest && seg === 'limits' && (method === 'GET' || method === 'HEAD')) return null;
   if (seg === 'sources') return 'this API key is scoped to specific volumes and cannot test a source';
   if (rest === '/fork') return 'this API key is scoped to specific volumes and cannot fork one into a new volume';
+  // An id the key names is its own, wherever the volume lives: with volumes following placement
+  // (flags.volumes_follow_placement) the call may be forwarded to the volume's region
+  // (crossRegionProxy.ts volumeRegionRouter), which holds the row this region lacks, and checks again.
+  if (VOLUME_ID_RE.test(seg) && ids.includes(seg) && volumesFollowPlacementEnabled(orgId)) return null;
   const vol = internalVolume(req, orgId, seg) ?? await resolveVolume(orgId, seg);
   return vol && ids.includes(vol.id) ? null : 'this API key is not scoped to this volume';
 }

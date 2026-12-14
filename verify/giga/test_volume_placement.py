@@ -33,8 +33,13 @@ class FakeApi:
             return 200, v
         return 409, {"code": "volume_in_other_region"}
 
-    def req(self, method, path, body=None, **_):
+    def req(self, method, path, body=None, base_url=None, **_):
         p = path.split("?")[0]
+        if base_url is not None:
+            # A region's own API holds its volumes: the cleanup's direct delete.
+            assert base_url == US and method == "DELETE", (base_url, method)
+            self.vols.pop(p.split("/")[3], None)
+            return 204, None, 0
         if p == "/v1/regions":
             return 200, [{"region": r, "api_url": EU if i == 0 else US} for i, r in enumerate(self.regions)], 0
         if p == "/v1/me":
@@ -58,7 +63,8 @@ class FakeApi:
             if c == 200:
                 del self.vols[vid]
                 return 204, None, 0
-            return (204, None, 0) if "missing_ok" in path else (c, b, 0)
+            # missing_ok turns only a 404 into 204: a volume held elsewhere still answers 409.
+            return (204, None, 0) if c == 404 and "missing_ok" in path else (c, b, 0)
         raise AssertionError(f"unexpected {method} {path}")
 
     def put(self, ctx, vid, path, data):
@@ -77,7 +83,7 @@ def run(api, admin=True):
     key = tempfile.NamedTemporaryFile("w", delete=False)
     key.write("k")
     key.close()
-    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, meta={"admin_key_file": key.name} if admin else {}), req=api.req,
+    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, key="k", meta={"admin_key_file": key.name} if admin else {}), req=api.req,
                           cleanup_phase=contextlib.nullcontext, metrics={}, notes=[],
                           metric=lambda k, v: ctx.metrics.__setitem__(k, v), note=lambda m: ctx.notes.append(m))
     with patch.object(vp, "put", api.put), patch.object(vp, "get", api.get):
@@ -120,6 +126,7 @@ class VolumePlacement(unittest.TestCase):
         api = FakeApi(forwards=False)
         with self.assertRaisesRegex(Fail, "PUT /v1/volumes/vol_1/files/content"):
             run(api)
+        self.assertEqual(api.vols, {})  # deleted at us-east's own API
 
 
 if __name__ == "__main__":
