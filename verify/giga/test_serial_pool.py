@@ -37,14 +37,25 @@ BROWSER_ONLY_KEYS = frozenset({
     "flags.fork_stop_keeps_memory",    # keepForkMemory, sent only WHEN the stopped sandbox is a browser
     "residential.targeting_enabled",   # a managed proxy's targeting
     "browsers.warm_pool_size", "browsers.warm_pool_buckets", "browsers.default_platform",
+    "browsers.warm_pool_fallback_floor", "browsers.warm_pool_fills", "browsers.prefer_hosts", "browsers.platform_auto",
+    "flags.browser_fast_cdp_connect", "flags.browser_fit_window",
+    "limits.org_overrides",            # read back only: a PUT is refused 409 (admin.ts), the PATCH's fields are below
 })
 # Org override fields a browsers-chain check may set: each is read only for a browser's create or its residential exit.
 BROWSER_ONLY_OVERRIDES = frozenset({
     "captchaSolving", "captchaClick", "browserActionSpeed", "browserReducedMotion", "proxySaver", "proxySaverAds", "browserExitRace",
     "browserWarmPool", "browserWarmPoolSize", "residentialTargeting", "residentialProvider",
+    "browserWarmPoolSizes", "browserWarmPoolFallbackFloor", "browserFastClaim", "browserPreferHosts", "browserExitFilter",
+    "browserClipboardPaste", "browserPlatformAuto", "captchaSlide", "captchaCarry", "browserBlockRecovery",
+    "browserBlockLadder", "browserBlockCloudflare",
 })
-# The storage chain's only switch, read only by POST /v1/sandboxes/:id/fork {"memory": true}.
-STORAGE_KEYS = frozenset({"flags.memory_clone"})
+# What the launch checks switch, one each, for every browser the org creates (camoWave3: browsers.unlocked's page).
+LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lean_launch": "browserLeanLaunch",
+                    "browsers.unlocked": "browserUnlocked"}
+# The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, and the agents' stub model.
+PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled"})
+# Read for a plain sandbox's stop, an inline image's template and the org's own template captures: never for a browser.
+PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify", "guestSrsoMicrocode"})
 # The org's per-sandbox caps and placement: every create of the org reads them, whatever chain it is in.
 ORG_CAPS = re.compile(r"\bmaxCpu\b|\bmaxRamMb\b|\bramOvercommit\b|\bmaxTotal")
 # The serial tail of gate b0f9aff20 (2026-12-07 06:27, 1123 s one at a time) in its order, and where each goes now.
@@ -60,13 +71,13 @@ GATE_TAIL = [
     ("capacity.org_ram_overcommit", None), ("compat.agent_browser", None), ("compat.browserbase_steel_sdk", None),
     ("compat.kernel_browseruse_hyperbrowser_anchor_sdk", None), ("compat.own_clients_core_flow", None),
     ("sandbox.delete_claim_tail_burst", None), ("sandbox.delete_plan_tail_burst", None),
-    ("sandbox.delete_terminal_tail_burst", None), ("volume.drive_to_shared.live", "storage"),
-    ("startkind.resume.local_under_host_load", None), ("snapshot.memory_clone_processes_survive", "storage"),
-    ("snapshot.memory_fork_running_source", "storage"), ("volume.shared.cross_host_visibility", "storage"),
-    ("volume.shared.concurrent_files_tree_hash", "storage"), ("volume.shared.same_file_race", "storage"),
-    ("volume.shared.persists_stop_start", "storage"), ("volume.shared.private_cap_ignores_shared", "storage"),
-    ("volume.shared.xattrs_listing_and_cross_host_rm", "storage"), ("volume.shared.small_fsyncs_read_back", None),
-    ("volume.shared.sqlite_two_hosts", "storage"), ("template.stateful_burst_restore", None),
+    ("sandbox.delete_terminal_tail_burst", None), ("volume.drive_to_shared.live", "platform"),
+    ("startkind.resume.local_under_host_load", None), ("snapshot.memory_clone_processes_survive", "platform"),
+    ("snapshot.memory_fork_running_source", "platform"), ("volume.shared.cross_host_visibility", "platform"),
+    ("volume.shared.concurrent_files_tree_hash", "platform"), ("volume.shared.same_file_race", "platform"),
+    ("volume.shared.persists_stop_start", "platform"), ("volume.shared.private_cap_ignores_shared", "platform"),
+    ("volume.shared.xattrs_listing_and_cross_host_rm", "platform"), ("volume.shared.small_fsyncs_read_back", None),
+    ("volume.shared.sqlite_two_hosts", "platform"), ("template.stateful_burst_restore", None),
     ("workers.lifecycle_under_load", None), ("workers.cell_serves_activated_version", None),
 ]
 
@@ -177,8 +188,8 @@ class ChainLists(unittest.TestCase):
         self.assertIn("flags.browsers_enabled", CONFIG_KEYS)
         self.assertGreater(len(CONFIG_KEYS), 100)
         self.assertTrue({"maxCpu", "browserWarmPool", "execLongStream", "schedBurstSpread"} <= OVERRIDE_FIELDS)
-        self.assertLessEqual(BROWSER_ONLY_KEYS | STORAGE_KEYS, CONFIG_KEYS)
-        self.assertLessEqual(BROWSER_ONLY_OVERRIDES, OVERRIDE_FIELDS)
+        self.assertLessEqual(BROWSER_ONLY_KEYS | PLATFORM_KEYS, CONFIG_KEYS)
+        self.assertLessEqual(BROWSER_ONLY_OVERRIDES | set(LAUNCH_OVERRIDES.values()), OVERRIDE_FIELDS)
 
     def test_every_chained_check_is_a_registered_serial_check_in_one_chain_and_no_pool(self):
         self.assertEqual(sum(len(ids) for ids in giga.SERIAL_CHAINS.values()), len(giga.SERIAL_CHAIN_OF),
@@ -189,19 +200,50 @@ class ChainLists(unittest.TestCase):
             self.assertTrue(c.serial and c.cost != "destructive" and c.kind == "correctness", cid)
             self.assertNotIn(cid, giga.SERIAL_POOL_SAFE, f"{cid}: a pooled check runs in the pool, not a chain")
 
-    def test_the_browsers_chain_is_browser_checks_and_the_storage_chain_touches_no_browser_or_override(self):
+    def test_no_parallel_check_reaches_a_browser(self):
+        # Why the browser side may run beside the parallel pass: nothing there makes, lists or switches a browser, or
+        # relies on them being off. A parallel check that starts to must turn serial first.
+        for c in REGISTRY.values():
+            if c.kind == "correctness" and not c.serial and c.cost != "destructive":
+                src = reach(c.fn)
+                for mark in ("/v1/browsers", "browsers_on", "flags.browsers_enabled"):
+                    self.assertNotIn(mark, src, f"{c.id} reaches {mark}: the browser checks run beside it")
+
+    def test_no_parallel_check_names_a_browser_switch(self):
+        switches = (BROWSER_ONLY_KEYS | BROWSER_ONLY_OVERRIDES | set(LAUNCH_OVERRIDES.values())) - {"limits.org_overrides"}
+        for c in REGISTRY.values():
+            if c.kind == "correctness" and not c.serial and c.cost != "destructive":
+                # It sends a sandbox's own metadata key of that name, and takes any provider back.
+                named = {"residentialProvider"} if c.id == "network.residential_provider_recorded" else set()
+                src = reach(c.fn)
+                self.assertEqual((config_keys(src) | override_fields(src)) & switches, named, c.id)
+
+    def test_the_browsers_chain_is_browser_checks_and_the_platform_chain_makes_no_browser_unheld(self):
         for cid in giga.SERIAL_CHAINS["browsers"]:
             self.assertEqual(REGISTRY[cid].category, "browsers", cid)
-        for cid in giga.SERIAL_CHAINS["storage"]:
+        for cid in giga.SERIAL_CHAINS["platform"]:
             src = reach(REGISTRY[cid].fn)
             self.assertNotEqual(REGISTRY[cid].category, "browsers", cid)
-            for mark in ("/v1/browsers", "browsers_on", "org-overrides", "org_overrides"):
-                self.assertNotIn(mark, src, f"{cid} reaches {mark}: it would touch a browser or the org's switches")
-            self.assertEqual(override_fields(src), set(), cid)
+            if cid != "guest.srso_org_override":   # its browser is its own, under the hold of the whole stage
+                for mark in ("/v1/browsers", "with browsers_on"):
+                    self.assertNotIn(mark, inspect.getsource(REGISTRY[cid].fn), cid)
+
+    def test_the_launch_checks_each_turn_one_switch_of_their_own(self):
+        self.assertEqual(set(LAUNCH_OVERRIDES), set(giga.SERIAL_LAUNCH_TOGETHER))
+        self.assertEqual(giga.SERIAL_LAUNCH_TOGETHER & (giga.SERIAL_POOL_SAFE | set(giga.SERIAL_CHAIN_OF)), set())
+        for cid, field in LAUNCH_OVERRIDES.items():
+            c = REGISTRY[cid]
+            self.assertTrue(c.serial and c.cost != "destructive" and c.category == "browsers", cid)
+            src = reach(c.fn)
+            self.assertEqual(override_fields(src) - {"camoWave3"}, {field}, cid)
+            self.assertEqual(config_keys(src), {"flags.browsers_enabled"}, cid)
+        # A launch switch takes every new browser of the org off its live image: no check beside them may set one.
+        for cid in giga.SERIAL_POOL_SAFE | giga.SERIAL_CHAINS["browsers"]:
+            self.assertEqual(override_fields(reach(REGISTRY[cid].fn)) & set(LAUNCH_OVERRIDES.values()), set(), cid)
 
     def test_no_global_switch_is_shared_between_chains_or_with_the_org(self):
-        # The extended global-flag guard: what a chain's checks switch is browser-only (browsers) or the memory-fork
-        # flag (storage), never the same key in two chains, and never the org's per-sandbox caps every create reads.
+        # The extended global-flag guard: what a chain's checks switch is read for browsers only (browsers) or never for
+        # one (platform), never the same key in two chains, and never the org's per-sandbox caps every create reads.
         keys = {name: set() for name in giga.SERIAL_CHAINS}
         fields = {name: set() for name in giga.SERIAL_CHAINS}
         for cid, chain in giga.SERIAL_CHAIN_OF.items():
@@ -211,19 +253,19 @@ class ChainLists(unittest.TestCase):
             self.assertIsNone(ORG_CAPS.search(src), f"{cid} sets the org's per-sandbox caps: it must run alone")
         self.assertLessEqual(keys["browsers"], BROWSER_ONLY_KEYS,
                              f"the browsers chain names {sorted(keys['browsers'] - BROWSER_ONLY_KEYS)}: read what it "
-                             "changes; only a browser-only key may sit beside the storage chain")
+                             "changes; only a browser-only key may sit beside the other checks")
         self.assertLessEqual(fields["browsers"], BROWSER_ONLY_OVERRIDES,
                              f"the browsers chain sets {sorted(fields['browsers'] - BROWSER_ONLY_OVERRIDES)}: an org "
                              "override every create of the org may read")
-        self.assertLessEqual(keys["storage"], STORAGE_KEYS, f"the storage chain names {sorted(keys['storage'] - STORAGE_KEYS)}")
-        names = sorted(keys)
-        for i, a in enumerate(names):
-            for b in names[i + 1:]:
-                self.assertEqual(keys[a] & keys[b], set(), f"chains {a} and {b} both name {sorted(keys[a] & keys[b])}")
+        held = {"flags.browsers_enabled"}          # srso_org_override's browser: on for the whole stage, never switched
+        self.assertLessEqual(keys["platform"] - held, PLATFORM_KEYS, sorted(keys["platform"] - held - PLATFORM_KEYS))
+        self.assertLessEqual(fields["platform"], PLATFORM_OVERRIDES, sorted(fields["platform"] - PLATFORM_OVERRIDES))
+        self.assertEqual((keys["platform"] - held) & keys["browsers"], set())
+        self.assertEqual(fields["platform"] & fields["browsers"], set())
         # The global-flag guard of the pool covers the chains' flags too: no pooled check switches one.
         for cid in giga.SERIAL_POOL_SAFE:
             src = reach(REGISTRY[cid].fn)
-            for k in keys["storage"] | (keys["browsers"] - {"flags.browsers_enabled"}):
+            for k in (keys["platform"] | keys["browsers"]) - {"flags.browsers_enabled", "limits.org_overrides"}:
                 self.assertNotIn(k, src, f"pooled {cid} names {k}, a chain's switch")
 
     def test_what_loads_hosts_times_itself_or_spends_org_limits_is_in_no_chain(self):
@@ -234,10 +276,15 @@ class ChainLists(unittest.TestCase):
                  "capacity.org_ram_overcommit", "startkind.resume.local_under_host_load", "template.stateful_burst_restore",
                  "sandbox.delete_claim_tail_burst", "sandbox.delete_plan_tail_burst", "sandbox.delete_terminal_tail_burst",
                  "compat.own_clients_core_flow", "workers.lifecycle_under_load", "workers.cell_serves_activated_version",
-                 "browsers.live_display", "volume.shared.small_fsyncs_read_back"}
+                 "browsers.live_display", "volume.shared.small_fsyncs_read_back", "volume.shared.bulk_writes_read_back",
+                 "browsers.captcha_solve_seen_at_once", "browsers.captcha_turnstile_at_detection",
+                 "browsers.fresh_network_settled", "browsers.fresh_restore_no_link_wait", "browsers.restore_launch_burst",
+                 "browsers.proxy_prestart", "browsers.dense_template_clone", "browsers.region_default",
+                 "template.delete_during_materialize", "sandbox.delete_answer_frees_pool", "sandbox.org_default_pool",
+                 "sandbox.warm_pool_claim", "placement.compact_reservation_burst", "placement.burst_spread_adaptive"}
         for cid in alone:
             self.assertIn(cid, REGISTRY, cid)
-        self.assertEqual(sorted(alone & set(giga.SERIAL_CHAIN_OF)), [])
+        self.assertEqual(sorted(alone & (set(giga.SERIAL_CHAIN_OF) | giga.SERIAL_POOL_SAFE | giga.SERIAL_LAUNCH_TOGETHER)), [])
         loaded = [cid for cid in giga.SERIAL_CHAIN_OF
                   if re.search(r"under_(host_)?load|burst|_switch$|memory_pressure|instant_release|overcommit", cid)]
         self.assertEqual(loaded, [])
@@ -253,23 +300,23 @@ def fake(cid, module, chain=None, *, serial=True, cost="heavy", kind="correctnes
 class Plan(unittest.TestCase):
     def test_the_measured_gate_tail_goes_where_each_check_was_proven_to_go(self):
         tail = [REGISTRY[cid] for cid, _ in GATE_TAIL]
-        pooled, chained, alone = giga.serial_plan(tail, 3)
-        self.assertEqual(pooled, [])
+        pooled, launch, chained, alone = giga.serial_plan(tail, 3)
+        self.assertEqual((pooled, launch), ([], []))
         self.assertEqual([(c.id, giga.SERIAL_CHAIN_OF[c.id]) for c in chained], [(c, k) for c, k in GATE_TAIL if k])
         self.assertEqual([c.id for c in alone], [c for c, k in GATE_TAIL if k is None])   # registry order, as before
 
     def test_a_check_not_proven_safe_runs_alone(self):
         new = fake("browsers.brand_new", "checks_browsers_brand_new", category="browsers")
-        _, chained, alone = giga.serial_plan([REGISTRY["browsers.warm_pool"], new, REGISTRY["volume.shared.same_file_race"]], 3)
+        _, _, chained, alone = giga.serial_plan([REGISTRY["browsers.warm_pool"], new, REGISTRY["volume.shared.same_file_race"]], 3)
         self.assertEqual([c.id for c in chained], ["browsers.warm_pool", "volume.shared.same_file_race"])
         self.assertEqual(alone, [new])
 
     def test_without_a_pool_every_serial_check_runs_alone(self):
         tail = [REGISTRY[cid] for cid, _ in GATE_TAIL] + [REGISTRY["browsers.fence"]]
-        self.assertEqual(giga.serial_plan(tail, 1), ([], [], tail))
+        self.assertEqual(giga.serial_plan(tail, 1), ([], [], [], tail))
 
     def test_pooled_checks_stay_in_the_pool(self):
-        pooled, chained, alone = giga.serial_plan([REGISTRY["browsers.fence"], REGISTRY["browsers.warm_pool"]], 3)
+        pooled, _, chained, alone = giga.serial_plan([REGISTRY["browsers.fence"], REGISTRY["browsers.warm_pool"]], 3)
         self.assertEqual(([c.id for c in pooled], [c.id for c in chained], alone),
                          (["browsers.fence"], ["browsers.warm_pool"], []))
 
@@ -338,49 +385,83 @@ class ChainRun(unittest.TestCase):
 
 
 class RunOrder(unittest.TestCase):
-    """cmd_run end to end with stand-in checks: the parallel pass, the pool, the chains side by side, then every
-    unlisted serial check alone with nothing beside it."""
+    """cmd_run end to end with stand-in checks: the browser side beside the parallel pass, the launch checks together,
+    then every unlisted serial check alone with nothing beside it."""
+    SIDES = {"browsers": frozenset({"b.1", "b.2"}), "platform": frozenset({"v.1", "v.2"})}
+    EVERY = ["par.1", "par.2", "p.1", "p.2", "b.1", "b.2", "l.1", "l.2", "v.1", "v.2", "solo.1", "solo.2"]
 
-    def run_cmd(self, serial_pool):
-        reg = {}
-        for c in (fake("par.1", "checks_par", serial=False), fake("p.1", "checks_p1"), fake("p.2", "checks_p2"),
-                  fake("a.1", "checks_a"), fake("a.2", "checks_a"), fake("b.1", "checks_b"), fake("b.2", "checks_b"),
-                  fake("solo.1", "checks_solo"), fake("solo.2", "checks_solo2", cost="destructive")):
-            reg[c.id] = c
-        rec = Recorder({"a.1": 0.05, "b.1": 0.08}, meet=("a.1", "b.1") if serial_pool > 1 else ())
+    def run_cmd(self, serial_pool, meet=(), hold_raises=None):
+        reg = {c.id: c for c in (
+            fake("par.1", "checks_par", serial=False), fake("par.2", "checks_par", serial=False), fake("p.1", "checks_p1"),
+            fake("p.2", "checks_p2"), fake("b.1", "checks_b"), fake("b.2", "checks_b"), fake("l.1", "checks_l1"),
+            fake("l.2", "checks_l2"), fake("v.1", "checks_v"), fake("v.2", "checks_v"), fake("solo.1", "checks_solo"),
+            fake("solo.2", "checks_solo2", cost="destructive"))}
+        rec, holds = Recorder({}, meet), []
+
+        @contextmanager
+        def browsers_on(ctx, template=True):
+            if hold_raises:
+                raise hold_raises
+            holds.append("on")
+            try:
+                yield
+            finally:
+                holds.append("off")
         target = SimpleNamespace(name="local", allow=("heavy", "destructive"), run_budget=None, run_created=0, version="")
-        cb = SimpleNamespace(browsers_on=lambda ctx, template=True: contextmanager(lambda: (yield))())
         a = SimpleNamespace(feature=None, check=None, target="local", max_sandboxes=None, only=None, category=None,
                             exclude=None, match=None, cost=None, parallel=4, serial_pool=serial_pool, longest_first=None,
                             out=None, sha="git:x", label=None, rerun_of=None, series=None)
         with patch.object(giga, "load_checks", return_value=reg), \
                 patch.object(giga.core.Target, "load", return_value=target), \
                 patch.object(giga.core, "run_check", rec), \
-                patch.object(giga.importlib, "import_module", return_value=cb), \
+                patch.object(giga.importlib, "import_module", return_value=SimpleNamespace(browsers_on=browsers_on)), \
                 patch.object(giga, "SERIAL_POOL_SAFE", frozenset({"p.1", "p.2"})), \
-                patch.object(giga, "SERIAL_CHAINS", CHAINS), \
-                patch.object(giga, "SERIAL_CHAIN_OF", {c: k for k, ids in CHAINS.items() for c in ids}), \
+                patch.object(giga, "SERIAL_LAUNCH_TOGETHER", frozenset({"l.1", "l.2"})), \
+                patch.object(giga, "SERIAL_CHAINS", self.SIDES), \
+                patch.object(giga, "SERIAL_CHAIN_OF", {c: k for k, ids in self.SIDES.items() for c in ids}), \
                 redirect_stdout(io.StringIO()):
             rc = giga.cmd_run(a)
-        return rc, rec
-
-    def test_the_chains_run_side_by_side_and_the_rest_alone_after_them(self):
-        rc, rec = self.run_cmd(3)
         self.assertEqual(rc, 0)
-        chained = ("a.1", "a.2", "b.1", "b.2")
-        self.assertEqual(max(e[2] for e in rec.log if e[0] == "start" and e[1] in chained), 2)   # side by side
-        last_chain_end = max(rec.at("end", c) for c in chained)
+        self.assertEqual(sorted(e[1] for e in rec.log if e[0] == "start"), sorted(self.EVERY))   # each exactly once
+        return rec, holds
+
+    def assert_alone(self, rec, *cids):
+        for cid in cids:
+            i, j = rec.at("start", cid), rec.at("end", cid)
+            self.assertEqual((rec.log[i][2], j), (1, i + 1), f"{cid} ran beside another check")
+
+    def test_the_browser_checks_run_beside_the_parallel_ones(self):
+        # A barrier: the run fails unless a pooled browser check and a parallel check are running at once.
+        rec, holds = self.run_cmd(3, meet=("par.1", "p.1"))
+        self.assertEqual((holds[0], holds[-1]), ("on", "off"))
+        self.assert_alone(rec, "solo.1", "solo.2")
+
+    def test_the_launch_checks_run_together_after_every_other_browser_check(self):
+        rec, _ = self.run_cmd(3, meet=("l.1", "l.2"))
+        browsers_end = max(rec.at("end", c) for c in ("p.1", "p.2", "b.1", "b.2"))
+        self.assertGreater(min(rec.at("start", c) for c in ("l.1", "l.2")), browsers_end)
+        self.assertGreater(rec.at("start", "b.1"), max(rec.at("end", c) for c in ("p.1", "p.2")))   # pool, then chain
+        self.assertGreater(rec.at("start", "b.2"), rec.at("end", "b.1"))
+
+    def test_the_platform_chain_follows_the_parallel_pass_one_at_a_time(self):
+        rec, _ = self.run_cmd(3)
+        self.assertGreater(rec.at("start", "v.1"), max(rec.at("end", c) for c in ("par.1", "par.2")))
+        self.assertGreater(rec.at("start", "v.2"), rec.at("end", "v.1"))
+        last = max(rec.at("end", c) for c in self.EVERY if not c.startswith("solo"))
         for solo in ("solo.1", "solo.2"):
-            self.assertGreater(rec.at("start", solo), last_chain_end)      # after every chained check
-            self.assertEqual(rec.log[rec.at("start", solo)][2], 1)        # with nothing beside it
-        for p in ("p.1", "p.2"):                                           # the pool came first
-            self.assertLess(rec.at("end", p), min(rec.at("start", c) for c in chained))
+            self.assertGreater(rec.at("start", solo), last)
+
+    def test_browsers_that_cannot_be_held_run_after_the_others_with_nothing_beside_them(self):
+        rec, holds = self.run_cmd(3, hold_raises=Skip("no operator credential"))
+        self.assertEqual(holds, [])
+        self.assert_alone(rec, "p.1", "p.2", "b.1", "b.2", "l.1", "l.2", "solo.1", "solo.2")
 
     def test_without_a_pool_the_serial_checks_run_one_at_a_time_as_before(self):
-        rc, rec = self.run_cmd(1)
-        self.assertEqual(rc, 0)
-        serial = [e for e in rec.log if e[0] == "start" and e[1] != "par.1"]
-        self.assertEqual([e[1] for e in serial], ["p.1", "p.2", "a.1", "a.2", "b.1", "b.2", "solo.1", "solo.2"])
+        rec, holds = self.run_cmd(1)
+        self.assertEqual(holds, [])
+        serial = [e for e in rec.log if e[0] == "start" and not e[1].startswith("par")]
+        self.assertEqual([e[1] for e in serial],
+                         ["p.1", "p.2", "b.1", "b.2", "l.1", "l.2", "v.1", "v.2", "solo.1", "solo.2"])
         self.assertTrue(all(e[2] == 1 for e in serial))
 
 
