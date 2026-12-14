@@ -24,6 +24,22 @@ class LiveImageChecks(unittest.TestCase):
         self.assertTrue(c.resumed_live({"log": ["[pt-browser] restored from a live image: live"]}))
         self.assertFalse(c.resumed_live({"log": ["[pt-browser] restored from a live image: restart vendor:AuthenticAMD"]}))
 
+    def test_under_the_any_cpu_grant_every_cpu_qualifies_and_a_clone_must_say_it_reseeded(self):
+        for g in ({"vendor": "AuthenticAMD", "rdrand": "1"}, {"vendor": "GenuineIntel", "rdrand": "0"}, {}):
+            self.assertTrue(c.qualifies(g, any_cpu=True))
+        self.assertTrue(c.reseeded({"reseeded": "1", "log": []}))
+        self.assertTrue(c.reseeded({"log": ["[pt-browser] live image: random state reseeded (7 fork flags set to 0, 0 unrecorded processes read) in 3 ms"]}))
+        for g in ({"reseeded": "0", "log": ["[pt-browser] restored from a live image: live"]}, {}, {"reseeded": ""}):
+            self.assertFalse(c.reseeded(g))
+
+    def test_the_overrides_are_put_back_as_they_were(self):
+        keys = [c.OVERRIDE, c.ANY_CPU]
+        self.assertEqual(c.restore_body(keys, {}), {"unset": keys})
+        self.assertEqual(c.restore_body(keys, None), {"unset": keys})
+        self.assertEqual(c.restore_body(keys, {c.OVERRIDE: False, c.ANY_CPU: 1}), {"set": {c.OVERRIDE: False}, "unset": [c.ANY_CPU]})
+        self.assertEqual(c.restore_body(keys, {c.OVERRIDE: True, c.ANY_CPU: True}), {"set": {c.OVERRIDE: True, c.ANY_CPU: True}})
+        self.assertEqual(c.restore_body([c.OVERRIDE], {c.ANY_CPU: True}), {"unset": [c.OVERRIDE]})
+
     def _clone(self, i, **over):
         v = {"newTarget": f"T{i}", "rand": f"r{i}", "math": f"m{i}", "uuid": f"u{i}", "firstTab": f"f{i}",
              "contexts": [f"C{i}-{k}" for k in range(64)],

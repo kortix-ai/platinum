@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BROWSER_SUPERVISOR, BROWSER_TEMPLATE, BROWSER_TEMPLATE_PREFIXES, HEADFUL_SUPERVISOR, HEADFUL_TEMPLATE_PREFIXES, KILL_NETWORK, KILL_RESEEDED, LIVE_BUILDER_KEYS,
-  LIVE_CLASS_ENV, LIVE_CLOCK, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
+  LIVE_ANY_CPU_ENV, LIVE_CLASS_ENV, LIVE_CLOCK, LIVE_POLICY, LIVE_POLICY_FILE, LIVE_RECORD, LIVE_RESEED, LIVE_WHY, LIVE_ZONE, guestFiles, kindOfTemplate,
 } from './image';
 import {
   LIVE_CLASSES, LIVE_IDENTITY_KEYS, LIVE_TEMPLATE_PREFIX, bakeWaitMs, hostQualifies, liveClassEnv, liveClassOf, liveEligible, liveRecipe,
@@ -15,7 +15,7 @@ import {
 } from './liveImage';
 import { fingerprintEnv, fingerprintFor } from './fingerprint';
 import { launchFlags } from './proxy';
-import { K, __setConfigValueForTest, browserLiveImageAnywhere, browserLiveImageOn } from '../config';
+import { K, __setConfigValueForTest, browserLiveImageAnyCpuAnywhere, browserLiveImageAnyCpuOn, browserLiveImageAnywhere, browserLiveImageOn } from '../config';
 import { liveBrowserTemplateRefusal } from '../api/sandboxes';
 import { Database } from 'bun:sqlite';
 
@@ -150,7 +150,31 @@ describe('from which template', () => {
 });
 
 describe('the flag', () => {
-  afterEach(() => { for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE]) __setConfigValueForTest(k, undefined); });
+  afterEach(() => { for (const k of [K.ORG_OVERRIDES, K.BROWSERS_LIVE_IMAGE, K.BROWSERS_LIVE_IMAGE_ANY_CPU]) __setConfigValueForTest(k, undefined); });
+
+  test('any CPU: off by default; one org by its override, else the flag; anywhere only for an org that has live images too', () => {
+    expect(browserLiveImageAnyCpuOn('org_a')).toBe(false);
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(false);
+    // The grant alone, live images off: nothing to keep a live template for.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImageAnyCpu: true } });
+    expect(browserLiveImageAnyCpuOn('org_a')).toBe(true);
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(false);
+    // Live images on for another org only: still nothing on any CPU.
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImageAnyCpu: true }, org_b: { browserLiveImage: true } });
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(false);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImageAnyCpu: true, browserLiveImage: true }, org_b: { browserLiveImageAnyCpu: false } });
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(true);
+    // The flag grants every org but one refused by its override.
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE_ANY_CPU, true);
+    expect([browserLiveImageAnyCpuOn('org_a'), browserLiveImageAnyCpuOn('org_b'), browserLiveImageAnyCpuOn('org_c')]).toEqual([true, false, true]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { org_b: { browserLiveImageAnyCpu: false } });
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(false);
+    __setConfigValueForTest(K.BROWSERS_LIVE_IMAGE, true);
+    expect(browserLiveImageAnyCpuAnywhere()).toBe(true);
+    for (const v of [1, 'yes', null]) {
+      expect(() => __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserLiveImageAnyCpu: v } })).toThrow(/browserLiveImageAnyCpu must be a boolean/);
+    }
+  });
 
   test('off by default; one org on or off by its override; anywhere when the flag or any org is on', () => {
     expect(browserLiveImageOn('org_a')).toBe(false);
@@ -240,7 +264,7 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
 
   /** LIVE_WHY in sh, with /proc/cpuinfo and the run directory of a test's own. */
   const FLAGS = 'fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c';
-  function why(env: Record<string, string>, o: { vendor?: string; rdrand?: boolean; builtAgoS?: number | null; whole?: boolean; unsafe?: boolean; clock?: boolean } = {}) {
+  function why(env: Record<string, string>, o: { vendor?: string; rdrand?: boolean; builtAgoS?: number | null; whole?: boolean; unsafe?: boolean; clock?: boolean; rs?: boolean } = {}) {
     const d = mkdtempSync(join(tmpdir(), 'live-why-'));
     const flags = `flags\t\t: ${FLAGS}${o.rdrand === false ? '' : ' rdrand'} hypervisor lahf_lm abm\n`;
     writeFileSync(join(d, 'cpuinfo'), o.vendor === undefined ? `processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\n${flags}`
@@ -248,7 +272,7 @@ describe('the guest at the restore (image.ts LIVE_SH)', () => {
     if (o.builtAgoS !== null) writeFileSync(join(d, 'live-built'), String(Math.floor(Date.now() / 1000) - (o.builtAgoS ?? 60)));
     if (o.unsafe) writeFileSync(join(d, 'live-unsafe'), 'a UMA client id');
     const cls = liveClassEnv('us-en-bare');
-    const script = `R=${d}; cls='${cls.PT_BROWSER_UA}|en-US|en-US,en|'; whole=${o.whole === false ? '' : '1'}; clock=${o.clock === false ? '' : '1'}
+    const script = `R=${d}; cls='${cls.PT_BROWSER_UA}|en-US|en-US,en|'; whole=${o.whole === false ? '' : '1'}; clock=${o.clock === false ? '' : '1'}; rs=${o.rs ? '1' : ''}
 ${LIVE_WHY.replaceAll('/proc/cpuinfo', join(d, 'cpuinfo'))}
 printf '%s' "$why"`;
     const r = Bun.spawnSync(['sh', '-c', script], { env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env } });
@@ -283,6 +307,53 @@ printf '%s' "$why"`;
     expect(why(ok(), { vendor: 'HygonGenuine' })).toBe('vendor:HygonGenuine');
     expect(why(ok(), { rdrand: false })).toBe('no-rdrand');
     expect(why(ok(), { vendor: '' })).toBe('vendor:unknown no-rdrand');
+    // The any-CPU grant alone is no different: only the guest's own reseed lets another CPU in.
+    expect(why({ ...ok(), [LIVE_ANY_CPU_ENV]: '1' }, { vendor: 'AuthenticAMD' })).toBe('vendor:AuthenticAMD');
+  });
+
+  test('a CPU that is not Intel with RDRAND serves once this guest reseeded the image\'s random state; every other check still holds', () => {
+    expect(why(ok(), { vendor: 'AuthenticAMD', rs: true })).toBe('');
+    expect(why(ok(), { rdrand: false, rs: true })).toBe('');
+    expect(why(ok(), { vendor: '', rs: true })).toBe('');
+    expect(why(ok(), { vendor: 'AuthenticAMD', rs: true, unsafe: true })).toBe('profile');
+    expect(why({ ...ok(), PT_BROWSER_LANG: 'fr-FR' }, { vendor: 'AuthenticAMD', rs: true })).toBe('class');
+    expect(why(ok(), { vendor: 'AuthenticAMD', rs: true, clock: false })).toBe('clock:behind');
+  });
+
+  test('the reseed runs only for a create granted any CPU, as root, and $rs is set only when it says every flag was set', () => {
+    expect(LIVE_RESEED).toBe('rs=; [ "$PT_BROWSER_LIVE_ANY_CPU" = 1 ] && node $R/live-profile.js reseed $R/live-wf && rs=1');
+    expect(live).toContain(`${LIVE_RESEED}\n`);
+    expect(live).not.toContain('-- node $R/live-profile.js reseed');
+    const run = (env: Record<string, string>, exit: number) => {
+      const d = mkdtempSync(join(tmpdir(), 'live-rs-'));
+      mkdirSync(join(d, 'bin'));
+      writeFileSync(join(d, 'bin', 'node'), `#!/bin/sh\necho "$@" >>${d}/calls\nexit ${exit}\n`, { mode: 0o755 });
+      const r = Bun.spawnSync(['sh', '-c', `R=${d}\n${LIVE_RESEED}\nprintf '%s' "$rs"`], { env: { PATH: `${join(d, 'bin')}:/usr/bin:/bin`, ...env } });
+      return { rs: r.stdout.toString(), calls: existsSync(join(d, 'calls')) ? readFileSync(join(d, 'calls'), 'utf8').trim() : '' };
+    };
+    expect(run({}, 0)).toEqual({ rs: '', calls: '' });
+    expect(run({ [LIVE_ANY_CPU_ENV]: '0' }, 0)).toEqual({ rs: '', calls: '' });
+    const on = run({ [LIVE_ANY_CPU_ENV]: '1' }, 0);
+    expect(on.rs).toBe('1');
+    expect(on.calls).toMatch(/^\S+\/live-profile\.js reseed \S+\/live-wf$/);
+    expect(run({ [LIVE_ANY_CPU_ENV]: '1' }, 1).rs).toBe('');
+  });
+
+  test('the builder records the flags last before the capture; the restore reseeds after the env and the zone, before the decision and the kills', () => {
+    const at = (s: string, from = 0) => { const i = live.indexOf(s, from); expect(i).toBeGreaterThanOrEqual(0); return i; };
+    expect(LIVE_RECORD).toStartWith('node $R/live-profile.js flags >$R/live-wf.new && mv -f $R/live-wf.new $R/live-wf || echo');
+    const record = at(`${LIVE_RECORD}\n`);
+    expect(record).toBeGreaterThan(at('live-profile.js audit'));
+    expect(record).toBeGreaterThan(at('date +%s >$R/live-built'));
+    expect(record).toBeLessThan(at(': >/run/pt-browser/warm'));
+    // As root: the browser user may not write Chromium's memory.
+    expect(live).not.toContain('-- node $R/live-profile.js flags');
+    const reseed = at(LIVE_RESEED);
+    expect(reseed).toBeGreaterThan(at('pt_env_ok "$pt_env" && whole=1'));
+    expect(reseed).toBeGreaterThan(at('ln -sfn /usr/share/zoneinfo/$z'));
+    const decide = at('[ -n "$whole" ] || why="$why env"');
+    expect(reseed).toBeLessThan(decide);
+    expect(live.indexOf(KILL_RESEEDED, decide)).toBeGreaterThan(decide);
   });
 
   test('the age is counted to the control plane\'s time, and a guest clock that has not caught up refuses', () => {
@@ -419,5 +490,88 @@ describe('the image\'s profile (guest/live-profile.cjs)', () => {
     expect(existsSync(join(d, 'Default', 'GCM Store'))).toBe(false);
     // Again: nothing left to remove, nothing said.
     expect(tool('scrub', d).stdout.toString()).toBe('');
+  });
+});
+
+describe('the image\'s random state (guest/live-profile.cjs flags, reseed), on a /proc of the test\'s own', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const lp = require('./guest/live-profile.cjs');
+  const PAGE = 4096;
+  const vm = (start: number, pages: number, o: { perms?: string; name?: string; wf?: boolean } = {}) =>
+    `${start.toString(16).padStart(8, '0')}-${(start + pages * PAGE).toString(16).padStart(8, '0')} ${o.perms ?? 'rw-p'} 00000000 00:00 0 ${o.name ?? ''}\n`
+    + `Size:               ${pages * 4} kB\nRss:                   4 kB\nVmFlags: rd wr mr mw me ac${o.wf === false ? '' : ' wf'} sd\n`;
+  /** A process of the fake /proc: its exe, command line, start time, smaps and a memory file whose
+   *  offsets are addresses, with `flags` (address: value) written in. */
+  function proc(root: string, pid: number, o: { exe?: string; args?: string[]; start?: string; smaps: string; flags: Record<number, number> }) {
+    const d = join(root, String(pid));
+    mkdirSync(d, { recursive: true });
+    Bun.spawnSync(['ln', '-s', o.exe ?? '/opt/chrome-for-testing/chrome', join(d, 'exe')]);
+    writeFileSync(join(d, 'cmdline'), [o.exe ?? '/opt/chrome-for-testing/chrome', ...(o.args ?? [])].join('\0') + '\0');
+    writeFileSync(join(d, 'stat'), `${pid} (chrome) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${o.start ?? '1000'} 0 0 18446744073709551615\n`);
+    writeFileSync(join(d, 'smaps'), o.smaps);
+    const mem = Buffer.alloc(0x40000);
+    for (const [a, v] of Object.entries(o.flags)) mem.writeUInt32LE(v, Number(a));
+    writeFileSync(join(d, 'mem'), mem);
+  }
+  const word = (root: string, pid: number, a: number) => readFileSync(join(root, String(pid), 'mem')).readUInt32LE(a);
+  /** Browser 100 (one flag), GPU 101 (two pages merged into one mapping: a flag and a stale 0), a
+   *  renderer 102 (killed at the restore: never read), and what is not Chromium (103, node). */
+  function fleet() {
+    const root = mkdtempSync(join(tmpdir(), 'live-proc-'));
+    proc(root, 100, { smaps: vm(0x8000, 1, { wf: false }) + vm(0x10000, 1) + vm(0x11000, 1, { name: '[anon:x]' }), flags: { 0x8000: 1, 0x10000: 1, 0x11000: 1 } });
+    proc(root, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 2), flags: { 0x20000: 0, 0x21000: 1 } });
+    proc(root, 102, { args: ['--type=renderer'], smaps: vm(0x10000, 1), flags: { 0x10000: 1 } });
+    proc(root, 103, { exe: '/usr/local/bin/node', smaps: vm(0x10000, 1), flags: { 0x10000: 1 } });
+    mkdirSync(join(root, 'self'));
+    return root;
+  }
+
+  test('the wipe-on-fork mappings read: small, anonymous, read-write; neighbours the kernel merged included', () => {
+    expect(lp.wipeOnForkMappings(vm(0x10000, 1) + vm(0x20000, 2) + vm(0x30000, 1, { wf: false }) + vm(0x40000, 1, { perms: 'r--p' })
+      + vm(0x50000, 1, { name: '[heap]' }) + vm(0x60000, 16) + vm(0x80000, 17))).toEqual([[0x10000, 0x11000], [0x20000, 0x22000], [0x60000, 0x70000]]);
+    const page = Buffer.alloc(PAGE);
+    page.writeUInt32LE(1, 0);
+    expect(lp.holdsFlag(page)).toBe(true);
+    page[100] = 1;
+    expect(lp.holdsFlag(page)).toBe(false);
+    expect(lp.holdsFlag(Buffer.alloc(PAGE))).toBe(false);
+  });
+
+  test('the builder\'s record: every Chromium process by pid and start time, flag pages for those a restore keeps', () => {
+    const root = fleet();
+    expect(lp.forkFlagRecord(root)).toEqual({ procs: [
+      { pid: 100, start: '1000', kind: 'browser', pages: [0x10000] },
+      { pid: 101, start: '1000', kind: 'kept', pages: [0x21000] },
+      { pid: 102, start: '1000', kind: 'killed' },
+    ] });
+  });
+
+  test('the restore sets each recorded flag to 0, reads a process the record does not name, and never touches a renderer or another program', () => {
+    const root = fleet();
+    const record = lp.forkFlagRecord(root);
+    // A utility process started after the record (or a pid used again): read at the restore.
+    proc(root, 104, { args: ['--type=utility', '--utility-sub-type=storage.mojom.StorageService'], smaps: vm(0x30000, 1), flags: { 0x30000: 1 } });
+    proc(root, 101, { args: ['--type=gpu-process'], start: '2000', smaps: vm(0x20000, 2), flags: { 0x20000: 1, 0x21000: 1 } });
+    const r = lp.reseedForkFlags(record, root);
+    expect(r).toEqual({ ok: true, why: [], zeroed: 4, read: 2 });
+    expect([word(root, 100, 0x10000), word(root, 101, 0x20000), word(root, 101, 0x21000), word(root, 104, 0x30000)]).toEqual([0, 0, 0, 0]);
+    // Not a flag page (no wf, or named), a renderer, another program: as they were.
+    expect([word(root, 100, 0x8000), word(root, 100, 0x11000), word(root, 102, 0x10000), word(root, 103, 0x10000)]).toEqual([1, 1, 1, 1]);
+  });
+
+  test('the restore fails, naming why, when the browser process\'s flag is not set or a flag holds what BoringSSL never writes', () => {
+    const root = fleet();
+    const record = lp.forkFlagRecord(root);
+    proc(root, 101, { args: ['--type=gpu-process'], smaps: vm(0x20000, 2), flags: { 0x21000: 7 } });
+    expect(lp.reseedForkFlags(record, root)).toMatchObject({ ok: false, why: ['kept 101: 21000 holds 7'] });
+    // The browser process with no flag at 1 (none, or one zeroed already): not reseeded by this.
+    const other = fleet();
+    const rec2 = lp.forkFlagRecord(other);
+    proc(other, 100, { smaps: vm(0x10000, 1), flags: {} });
+    expect(lp.reseedForkFlags(rec2, other)).toMatchObject({ ok: false, why: ['the browser process: no fork-detection flag set to 0'] });
+    // No record at all: every process is read, and the reseed still holds.
+    expect(lp.reseedForkFlags(null, fleet())).toMatchObject({ ok: true, zeroed: 2, read: 2 });
+    // No Chromium: nothing reseeded.
+    expect(lp.reseedForkFlags({ procs: [] }, mkdtempSync(join(tmpdir(), 'live-proc-')))).toMatchObject({ ok: false });
   });
 });

@@ -1374,7 +1374,8 @@ fi
  * (LIVE_ENV); its launch identity is the class's, byte for byte (what only a launch sets: the UA,
  * --lang, --accept-lang, the proxy's switches); no restricted CDP or console events; the image's
  * profile passed its audit; this guest's CPU is Intel (/proc/cpuinfo vendor_id GenuineIntel) with
- * RDRAND; the guest's clock has caught up with the control plane's (LIVE_NOW_ENV, the create's time:
+ * RDRAND, or the create was granted any CPU (LIVE_ANY_CPU_ENV) and this guest reseeded the browser
+ * process's random state itself (LIVE_RESEED); the guest's clock has caught up with the control plane's (LIVE_NOW_ENV, the create's time:
  * the host steps a restored guest's clock, and until then it reads the capture's time); and the
  * image is no older than LIVE_MAX_AGE_ENV seconds by that time (its capture time is in the image).
  * Otherwise the image's Chromium is killed and its profile wiped, and the loop starts a fresh
@@ -1389,8 +1390,19 @@ fi
  * BoringSSL mixes RDRAND into every draw, and three clones on Dev repeated no value (2026-12-04,
  * Haswell). Anywhere else it mixes no fresh input (with fork detection on, as here, the additional
  * data is zero), so each thread's stream is the same in every clone until its reseed, every 4096
- * draws: no test can prove that safe, only miss it. So every other CPU is refused outright, by the
- * control plane (liveImage.ts) and here; the giga check browsers.live_image_randomness guards Intel.
+ * draws (three restores of one Chromium 159 process image on AMD EPYC 8434P, 2026-12-14: the same
+ * 17 of 17 browser-process ids). No test can prove that safe, only miss it, so other CPUs are
+ * refused unless the create is granted any CPU (LIVE_ANY_CPU_ENV, liveImage.ts). Then the guest
+ * makes the image's generators reseed instead of trusting them: BoringSSL's fork detection is one
+ * wipe-on-fork page holding 1, which a fork hands the child as 0, and its next draw then reseeds
+ * every thread from the kernel. A restore is not a fork, so LIVE_RESEED sets that page to 0 in each
+ * Chromium process the restore keeps (live-profile.js reseed, at the addresses the builder recorded
+ * last before the capture: live-profile.js flags), once the host has reseeded the kernel's pool and
+ * before the kills below, whose new processes the browser process draws tokens for. Done there,
+ * the same three restores drew 0 of 17 alike; on Prod's EPYC 7452 (Chromium 155) the browser
+ * process stored 1 again at its next draw: it counted the fork. A guest that could not set every
+ * flag starts a fresh Chromium. The giga check browsers.live_image_randomness compares clones on
+ * Intel and, with the grant, on any CPU.
  *
  * What stays shared (the residual risk of a live image). Every process the restore does not start
  * again is a copy of the image's: the browser process, the zygote (every renderer is forked from it,
@@ -1398,8 +1410,9 @@ fi
  * address-space layout (ASLR) is the same in every clone of one host's image: a tenant who reads its
  * own browser's /proc/<pid>/maps knows where those processes' code and heaps sit in every other
  * tenant's browser restored from that image, which spares an exploit chain against them its ASLR
- * bypass. Their user-space random state is cloned too: the browser process's as above; node's
- * OpenSSL state in the proxy, which therefore draws its one secret from /dev/urandom
+ * bypass. Their user-space random state is cloned too: the Chromium processes' as above (BoringSSL's
+ * generators reseeded under the any-CPU grant; what is not BoringSSL's, such as PartitionAlloc's and
+ * V8's own seeds, never); node's OpenSSL state in the proxy, which therefore draws its one secret from /dev/urandom
  * (guest/cdp-proxy.cjs hide). No tenant can make a sandbox of its own from a live template
  * (api/sandboxes.ts: the browsers service only), and the image is baked again within
  * browsers.live_image_max_age_hours, which bounds how long one layout is shared.
@@ -1432,6 +1445,12 @@ export const LIVE_MAX_AGE_ENV = 'PT_BROWSER_LIVE_MAX_AGE_S';
 /** The control plane's clock at the create, in Unix seconds: the image's age is counted to it, and
  *  the guest's clock must have caught up with it (within LIVE_CLOCK_SLACK_S) before the release. */
 export const LIVE_NOW_ENV = 'PT_BROWSER_LIVE_NOW';
+/** In the env of a create granted any CPU ("1", liveImage.ts): the guest reseeds the image's random
+ *  state (LIVE_RESEED), and a CPU that is not Intel with RDRAND serves once it has. Alone it lets
+ *  nothing in: the guest's own reseed must succeed. */
+export const LIVE_ANY_CPU_ENV = 'PT_BROWSER_LIVE_ANY_CPU';
+/** The builder's record of Chromium's fork-detection flags (live-profile.js flags), root's. */
+const LIVE_FLAGS_FILE = '$R/live-wf';
 const LIVE_CLOCK_SLACK_S = 30;
 /** How long the restore waits for the host to step the guest's clock, in 20 ms reads (5 s). */
 const LIVE_CLOCK_READS = 250;
@@ -1467,8 +1486,16 @@ const killChromium = (patterns: string[], record?: string) => `p=; for d in /pro
 export const KILL_RESEEDED = killChromium(['--type=renderer', 'network.mojom.NetworkService'], '$R/live-killed');
 /** The network service alone (the builder, before the capture: its in-memory state goes). */
 export const KILL_NETWORK = killChromium(['network.mojom.NetworkService']);
+/** The builder, last before the capture: where each Chromium process keeps BoringSSL's fork-detection
+ *  flag (live-profile.js flags), for LIVE_RESEED. As root. Without it the reseed reads every Chromium
+ *  process's mappings at the restore instead (about 40 ms more on an EPYC 7452 guest). */
+export const LIVE_RECORD = `node $R/live-profile.js flags >${LIVE_FLAGS_FILE}.new && mv -f ${LIVE_FLAGS_FILE}.new ${LIVE_FLAGS_FILE} || echo "[pt-browser] WARNING: this live image has no record of its fork-detection flags"`;
+/** At a restore granted any CPU (LIVE_ANY_CPU_ENV): the image's Chromium processes reseed their
+ *  random state (live-profile.js reseed, the header above); $rs says whether every one will. As root,
+ *  after the env (the host reseeds the kernel's pool before it writes it) and before KILL_RESEEDED. */
+export const LIVE_RESEED = `rs=; [ "$${LIVE_ANY_CPU_ENV}" = 1 ] && node $R/live-profile.js reseed ${LIVE_FLAGS_FILE} && rs=1`;
 /** The live decision (LIVE_SH): why the image's Chromium may not serve this browser, empty when it
- *  may. Reads the exported create env, $cls (the builder's identity), $whole and $R. */
+ *  may. Reads the exported create env, $cls (the builder's identity), $whole, $clock, $rs and $R. */
 export const LIVE_WHY = `why=
   [ -n "$whole" ] || why="$why env"
   [ "$${LIVE_ENV}" = 1 ] || why="$why not-chosen"
@@ -1476,8 +1503,10 @@ export const LIVE_WHY = `why=
   [ -z "$${CDP_ACCESS_ENV}$${CONSOLE_EVENTS_ENV}" ] || why="$why options"
   [ -f $R/live-unsafe ] && why="$why profile"
   v=$(sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
-  [ "$v" = GenuineIntel ] || why="$why vendor:\${v:-unknown}"
-  grep '^flags' /proc/cpuinfo | grep -qw rdrand || why="$why no-rdrand"
+  if [ -z "$rs" ]; then
+    [ "$v" = GenuineIntel ] || why="$why vendor:\${v:-unknown}"
+    grep '^flags' /proc/cpuinfo | grep -qw rdrand || why="$why no-rdrand"
+  fi
   n=$${LIVE_NOW_ENV} b=$(cat $R/live-built 2>/dev/null) a=
   case $n in ''|*[!0-9]*) n= why="$why clock:none";; *) [ -n "$clock" ] || why="$why clock:behind";; esac
   [ -n "$b" ] && [ -n "$n" ] && a=$((n - b))
@@ -1569,6 +1598,7 @@ ${AS_BROWSER} node $R/live-profile.js audit ${PROFILE_DIR} >$R/live-unsafe 2>&1 
 [ -f $R/live-unsafe ] && echo "[pt-browser] WARNING: this live image's profile is not safe to share; every restore starts a fresh Chromium: $(cat $R/live-unsafe)"
 date +%s >$R/live-built
 cat /proc/sys/kernel/random/boot_id >/dev/null
+${LIVE_RECORD}
 mkfifo ${CAPTURE_GO}
 : >${CAPTURE_READY}
 bash -c 'exec 4<>${CAPTURE_GO}; while :; do read -r -t 0.02 -u 4 _ && break; while read -r l; do case $l in *${START_ENV}=*) break 2;; esac; done <${PT_ENV_FILE}; done' 2>/dev/null
@@ -1579,6 +1609,7 @@ whole=; pt_env_ok "$pt_env" && whole=1
 ${LIVE_ENV_LOAD}
 ${LIVE_CLOCK}
 ${LIVE_ZONE}
+${LIVE_RESEED}
 ${LIVE_WHY}
 if [ -n "$why" ]; then m=restart; : >$R/wipe; : >$R/restart
 else m=live; ${KILL_RESEEDED}

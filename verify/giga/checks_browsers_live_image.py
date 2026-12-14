@@ -2,18 +2,21 @@
 
 A live template's memory image holds a running Chromium and CDP proxy, so a create resumes them
 instead of starting them. Both checks turn live images on for the check's own org (its
-browserLiveImage override, put back after) and create browsers the way a user does:
+browserLiveImage override, put back after), and, where the API has the grant, live images on any
+CPU too (browserLiveImageAnyCpu: the guest reseeds the image's random state at each restore), and
+create browsers the way a user does:
 
-- browsers.live_image_randomness: on hosts where a live image may serve (Intel with RDRAND),
-  default creates until CLONES of them resumed the live Chromium of one image (their kernel boot_id,
+- browsers.live_image_randomness: on hosts where a live image may serve (Intel with RDRAND, or any
+  CPU under the grant), default creates until CLONES of them resumed the live Chromium of one image (their kernel boot_id,
   which the builder reads before the capture, matches). In each, from inside the guest: 64 browser
   context ids and a new tab's target id (the browser process's random state, the one the image
   hands every clone), its crypto.getRandomValues, Math.random and randomUUID and the first tab's
   (renderers, killed and started again at every restore), and the TLS ClientHello randoms and key
   shares (the network service, likewise). Any value two clones share fails it. The image's profile
   must hold no UMA client id and have sign-in off, and a Chromium started again in a clone must make
-  profile identifiers of its own. On any other CPU it asserts that no create got the live image:
-  there the control plane and the guest refuse it outright.
+  profile identifiers of its own. Under the grant every clone must say it reseeded. On an API
+  without the grant, on any other CPU it asserts that no create got the live image: there the control
+  plane and the guest refuse it outright.
 - browsers.live_image: what a user gets: a default create resumes the live image (its guest says
   so), the first tab is there before the client is let through, and the page reads the browser's own
   user agent, timezone, screen and window; a create outside every class (another locale) takes the
@@ -38,6 +41,9 @@ CREATE_TIMEOUT_S = 240
 RELEASE_WAIT_S = 20        # a restored guest's release and identity, from inside it
 FLAG_KEY = "browsers.live_image"
 OVERRIDE = "browserLiveImage"
+ANY_CPU_KEY = "browsers.live_image_any_cpu"
+ANY_CPU = "browserLiveImageAnyCpu"
+RESEEDED = "live image: random state reseeded"
 SETTLE_S = 25              # app_config refreshes every 20 s on every control-plane node
 LIVE_WAIT_S = 600          # a new live template is used once a host's seed baker captured it
 TIMED = 3                  # creates timed per arm
@@ -122,6 +128,7 @@ _GUEST = ("for i in $(seq 1 %d); do grep -q 'identity applied\\|restored from a 
           "sed -n 's/^vendor_id[[:space:]]*:[[:space:]]*/vendor=/p' /proc/cpuinfo | head -n 1; "
           "grep '^flags' /proc/cpuinfo | grep -qw rdrand && echo rdrand=1 || echo rdrand=0; "
           "printf 'boot=%%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"; "
+          "printf 'reseeded=%%s\\n' \"$(grep -a -c 'live image: random state reseeded' /var/log/pt-app.log)\"; "
           "grep -a 'restored from a live image\\|live image' /var/log/pt-app.log | tail -n 3 | sed 's/^/log=/'") % (RELEASE_WAIT_S * 4)
 
 
@@ -178,23 +185,38 @@ def missing(clones):
     return out
 
 
-def qualifies(guest):
-    """Whether a live Chromium may serve on this guest's CPU: Intel with RDRAND (liveImage.ts hostQualifies)."""
-    return guest.get("vendor") == "GenuineIntel" and guest.get("rdrand") == "1"
+def qualifies(guest, any_cpu=False):
+    """Whether a live Chromium may serve on this guest's CPU: Intel with RDRAND (liveImage.ts
+    hostQualifies), or any CPU under the any-CPU grant, whose guest reseeds the image's random state."""
+    return any_cpu or (guest.get("vendor") == "GenuineIntel" and guest.get("rdrand") == "1")
+
+
+def reseeded(guest):
+    """Whether this guest's restore reseeded the image's random state (its log says so)."""
+    return str(guest.get("reseeded") or "0") not in ("", "0") or any(RESEEDED in line for line in guest.get("log") or [])
 
 
 def resumed_live(guest):
     return any("restored from a live image: live" in line for line in guest.get("log") or [])
 
 
-def _config_value(ctx, admin, key):
+def _config_rows(ctx, admin):
     code, b, _ = ctx.req("GET", "/internal/admin/config.json", retry_503=False, headers=_as(admin))
     if code != 200 or not isinstance(b, dict):
         raise Fail(f"GET /internal/admin/config.json -> {code}: {str(b)[:160]}")
-    row = next((r for r in b.get("config") or [] if isinstance(r, dict) and r.get("key") == key), None)
+    return {r.get("key"): r for r in b.get("config") or [] if isinstance(r, dict)}
+
+
+def _config_value(ctx, admin, key):
+    row = _config_rows(ctx, admin).get(key)
     if row is None:
         raise Skip(f"{key} is not a config key on this API: it has no live browser images")
     return row.get("value")
+
+
+def _has_any_cpu(ctx, admin):
+    """Whether this API has the any-CPU grant (browsers.live_image_any_cpu)."""
+    return ANY_CPU_KEY in _config_rows(ctx, admin)
 
 
 def _live_template(ctx, admin, cls="us-en-bare"):
@@ -207,23 +229,30 @@ def _live_template(ctx, admin, cls="us-en-bare"):
     return b
 
 
+def restore_body(keys, old):
+    """The override PATCH that puts `keys` back as `old` (the PATCH's own answer) had them."""
+    old = old if isinstance(old, dict) else {}
+    body = {"set": {k: old[k] for k in keys if isinstance(old.get(k), bool)}, "unset": [k for k in keys if not isinstance(old.get(k), bool)]}
+    return {k: v for k, v in body.items() if v}
+
+
 @contextlib.contextmanager
-def live_on(ctx, admin):
-    """Live images on for the check's own org (its override), put back after."""
+def live_on(ctx, admin, any_cpu=False):
+    """Live images on for the check's own org (its override), and live images on any CPU too when
+    asked, put back after."""
     code, me, _ = ctx.req("GET", "/v1/me")
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
         raise Fail(f"GET /v1/me -> {code}: no orgId")
-    code, res, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", {"set": {OVERRIDE: True}}, retry_503=False, headers=_as(admin))
+    keys = [OVERRIDE, *([ANY_CPU] if any_cpu else [])]
+    code, res, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", {"set": {k: True for k in keys}}, retry_503=False, headers=_as(admin))
     if code != 200 or not isinstance(res, dict):
-        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {OVERRIDE} -> {code}: {str(res)[:200]}")
-    old = (res.get("old") or {}).get(OVERRIDE) if isinstance(res.get("old"), dict) else None
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {keys} -> {code}: {str(res)[:200]}")
     try:
         time.sleep(SETTLE_S)
         yield org
     finally:
-        body = {"set": {OVERRIDE: old}} if isinstance(old, bool) else {"unset": [OVERRIDE]}
-        ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False, headers=_as(admin))
+        ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", restore_body(keys, res.get("old")), retry_503=False, headers=_as(admin))
 
 
 def _browser_env(ctx, b):
@@ -309,11 +338,12 @@ def browsers_live_image_randomness(ctx):
     with browsers_on(ctx), failure_metric(ctx):
         _config_value(ctx, admin, FLAG_KEY)  # Skips on an API without live images
         tpl = _live_template(ctx, admin)
-        with live_on(ctx, admin):
-            _randomness(ctx, tpl)
+        any_cpu = _has_any_cpu(ctx, admin)
+        with live_on(ctx, admin, any_cpu):
+            _randomness(ctx, tpl, any_cpu)
 
 
-def _randomness(ctx, tpl):
+def _randomness(ctx, tpl, any_cpu=False):
     bids, groups, tries = [], {}, []
     try:
         first, _, g, _ = _until_live(ctx, "giga-live-rng", time.monotonic() + 30, bids) or (None, None, None, None)
@@ -321,7 +351,7 @@ def _randomness(ctx, tpl):
             b, _ = _create_browser(ctx, {"name": "giga-live-rng-gate"}, "a default create with live images on")
             bids.append(b["id"])
             g = _guest_of(ctx, b)
-            if not qualifies(g):
+            if not qualifies(g, any_cpu):
                 if resumed_live(g):
                     raise Fail(f"a browser on {g.get('vendor')} (rdrand {g.get('rdrand')}) resumed a live Chromium: {g['log']}")
                 ctx.note(f"hosts are {g.get('vendor')} (rdrand {g.get('rdrand')}): no create got a live image, as it must")
@@ -349,6 +379,13 @@ def _randomness(ctx, tpl):
                 group = groups[gg.get("boot")]
         if not group:
             raise Fail(f"no {CLONES} live browsers from one image in {len(tries)} creates (boot ids: {tries})")
+        if any_cpu:
+            # Under the grant every clone reseeded the image's random state before it served.
+            logs = {sid: _guest_of(ctx, {"sandbox_id": sid}) for sid in group}
+            not_reseeded = [sid for sid, gg in logs.items() if not reseeded(gg)]
+            if not_reseeded:
+                raise Fail(f"live clones that did not say they reseeded: {not_reseeded} ({[logs[s]['log'] for s in not_reseeded][:1]})")
+            ctx.metric("live_image_cpu", g.get("vendor"))
         clones = [_rng(ctx, sid) for sid in group]
         gaps, rep = missing(clones), repeats(clones)
         bad = []
@@ -372,8 +409,8 @@ def _randomness(ctx, tpl):
         if gaps or rep or bad:
             raise Fail("; ".join(x for x in [f"repeated across {CLONES} clones of one image: {rep}" if rep else "",
                                              f"not drawn: {gaps}" if gaps else "", "; ".join(bad)] if x))
-        ctx.note(f"{len(clones)} clones of one image ({tpl['name']}) drew no common value in {CONTEXTS + 1} browser-process ids each, "
-                 "their pages and their TLS hellos")
+        ctx.note(f"{len(clones)} clones of one image ({tpl['name']}) on {g.get('vendor')}{' (reseeded)' if any_cpu else ''} drew no common "
+                 f"value in {CONTEXTS + 1} browser-process ids each, their pages and their TLS hellos")
     finally:
         for bid in bids:
             _delete_browser(ctx, bid)
@@ -394,8 +431,9 @@ def browsers_live_image(ctx):
             ctx.adopt(b["id"])
         if code != 403 or not isinstance(b, dict) or b.get("code") != "template_reserved":
             raise Fail(f"a sandbox of the caller's own from the live template -> {code}: {str(b)[:200]} (wanted 403 template_reserved)")
-        with live_on(ctx, admin):
-            _live_e2e(ctx, tpl)
+        any_cpu = _has_any_cpu(ctx, admin)
+        with live_on(ctx, admin, any_cpu):
+            _live_e2e(ctx, tpl, any_cpu)
 
 
 def _first_cdp_ms(url):
@@ -410,7 +448,7 @@ def _first_cdp_ms(url):
         raise
 
 
-def _live_e2e(ctx, tpl):
+def _live_e2e(ctx, tpl, any_cpu=False):
     bids = []
     try:
         # A create outside every class: the regular template, and the arm timed beside.
@@ -419,7 +457,7 @@ def _live_e2e(ctx, tpl):
         g = _guest_of(ctx, reg)
         if any("restored from a live image" in line for line in g["log"]):
             raise Fail(f"a create outside every class (locale fr-FR) restored a live image: {g['log']}")
-        if not qualifies(g):
+        if not qualifies(g, any_cpu):
             b, _ = _create_browser(ctx, {"name": "giga-live-gated"}, "a default create on a CPU that does not qualify")
             bids.append(b["id"])
             gg = _guest_of(ctx, b)
@@ -436,6 +474,8 @@ def _live_e2e(ctx, tpl):
             raise Fail(f"no default create took the live image within {LIVE_WAIT_S} s ({tpl['name']}, baked {tpl.get('created_at')})")
         ctx.metric("live_image_wait_s", round(time.monotonic() - t0))
         b, ms, gl, first_ms = live
+        if any_cpu and not reseeded(gl):
+            raise Fail(f"a live browser under the any-CPU grant did not say it reseeded: {gl['log']}")
         fp = json.loads(base64.b64decode(_browser_env(ctx, b)["PT_BROWSER_FP"]))
         _, cdp = _first_cdp_ms(b["cdp_url"])
         try:
@@ -467,7 +507,8 @@ def _live_e2e(ctx, tpl):
                 ctx.time(f"{arm}_create_ms", cms)
                 ctx.time(f"{arm}_create_to_first_cdp_ms", cms + fms)
                 _delete_browser(ctx, bb["id"])
-        ctx.note(f"live image {tpl['name']} on {g.get('vendor')}: identity {sorted(want)} as drawn; {gl['log'][-1:]}")
+        ctx.metric("live_image_cpu", g.get("vendor"))
+        ctx.note(f"live image {tpl['name']} on {g.get('vendor')}{' (any CPU, reseeded)' if any_cpu else ''}: identity {sorted(want)} as drawn; {gl['log'][-2:]}")
     finally:
         for bid in bids:
             _delete_browser(ctx, bid)

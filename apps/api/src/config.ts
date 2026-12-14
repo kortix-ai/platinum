@@ -241,6 +241,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // cell turns the `cell` runtime on or off for one org (cellRuntimeEnabled).
 // browsers switches Platinum Browsers off for one org (browsersEnabled).
 // browserLiveImage turns live browser images on or off for one org (browserLiveImageOn).
+// browserLiveImageAnyCpu lets one org's live images serve on any CPU (browserLiveImageAnyCpuOn).
 // runnerForkPrs lets one org's public repositories run jobs from fork pull
 // requests on its runners (runnerForkPrsAllowed); they are refused otherwise.
 // captchaExitMove turns the CAPTCHA ladder's automatic exit move on or off for one org
@@ -289,7 +290,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -472,6 +473,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserVcpu',
   // Browsers: live images (a running Chromium in the template) for one org, browserLiveImageOn().
   'browserLiveImage',
+  // Browsers: one org's live images on any CPU, its guest reseeding their random state, browserLiveImageAnyCpuOn().
+  'browserLiveImageAnyCpu',
   // Browsers: one org's restored managed-proxy creates answered before the exit check, browserAnswerAtRestoreOn().
   'browserAnswerAtRestore',
   // Browsers that read like a person's for one org (start-tab focus, mouse pressure, headful boot):
@@ -1524,8 +1527,9 @@ export const REGISTRY: Record<string, CfgDef> = {
   'browsers.recording_max_minutes': { type: 'number', default: 240, min: 5, max: 1440, category: 'limits', description: 'Browsers: the longest one session recording runs. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
   'browsers.recording_max_org_gb': { type: 'number', default: 100, min: 1, max: 100000, category: 'limits', description: 'Browsers: the most session recordings (browsers/recordings.ts) one organization keeps stored, in GiB of sealed bytes. Past it the control plane stops reading recordings out of that org\'s browsers (they wait in the guest, which stops recording once 512 MiB wait) until recordings are deleted or expire.' },
   'browsers.recording_max_mb': { type: 'number', default: 1024, min: 16, max: 8192, category: 'limits', description: 'Browsers: the largest one session recording grows, in MiB. At it the recording ends (end_reason "limit") and the next one starts at once. Applies to browsers created after the change.' },
-  'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events, extensions or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev prototype 2026-12-04, managed US, renderers and network service killed at the restore as here: first CDP 2.99 s to 1.51 s, DOMContentLoaded 4.82 s to 3.03 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host is Intel with RDRAND (any other CPU is refused outright: BoringSSL mixes no fresh input into the browser process\'s random state there, which a live image hands every clone alike), and only from a live template no older than browsers.live_image_max_age_hours that a ready host has captured. Only the browsers service may create from a live template. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
+  'browsers.live_image': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers/liveImage.ts). On: a headless create whose launch identity is a live class\'s (the default fingerprint\'s Linux UA, en-US and en-US,en, the managed proxy\'s two switches or none; no saved profile, restricted CDP, request signing, console events, extensions or custom proxy) starts from a template whose memory image holds a running Chromium and CDP proxy, so the create resumes them instead of starting them (Dev prototype 2026-12-04, managed US, renderers and network service killed at the restore as here: first CDP 2.99 s to 1.51 s, DOMContentLoaded 4.82 s to 3.03 s). Every other create, and every create while it is off, takes the regular template as before. It takes effect only where every ready host is Intel with RDRAND (another CPU is refused unless browsers.live_image_any_cpu grants the org any CPU: BoringSSL mixes no fresh input into the browser process\'s random state there, which a live image hands every clone alike, so under the grant the guest reseeds it first), and only from a live template no older than browsers.live_image_max_age_hours that a ready host has captured. Only the browsers service may create from a live template. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImage = true turns one org on while this is off, false turns one org off. While on for any org the home region keeps one live template per class (derived from the current headless template, re-baked before it ages out) and retires the old ones.' },
   'browsers.live_image_max_age_hours': { type: 'number', default: 24, min: 1, max: 168, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of hours, got ${j(v)}`), category: 'limits', description: 'Browsers: the oldest a live template may be and still serve creates (browsers.live_image), from its bake: a running Chromium resumed from it sees a wall clock that jumped by this much at most, and the identifiers its profile made at the bake (browsers/liveImage.ts) are shared by its clones for at most this long. The home region bakes the next one an hour before the current one reaches it. A create finding none younger takes the regular template.' },
+  'browsers.live_image_any_cpu': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: live images (browsers.live_image) on any CPU, not only where every ready host is Intel with RDRAND. Off, a host of any other CPU (Prod\'s AMD hosts) keeps every create on the regular template, as before. On, every ready host serves, and the create asks its guest to reseed the image\'s random state: each Chromium process the restore keeps has BoringSSL\'s fork-detection flag set to 0, as a fork leaves it, so its next draw reseeds every thread\'s generator from the clone\'s own kernel pool (image.ts LIVE_RESEED, guest/live-profile.cjs reseed). A guest that cannot set every flag starts a fresh Chromium. Measured (AMD EPYC 8434P, Chromium 159, three restores of one process image): 17 of 17 browser-process ids alike without it, 0 of 17 with it. Takes effect only where browsers.live_image is on for the org. Off by default everywhere. Per-org: limits.org_overrides[orgId].browserLiveImageAnyCpu = true grants one org while this is off, false refuses one org.' },
   'browsers.warm_pool_size': { type: 'number', default: 0, min: 0, max: 8, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of browsers, got ${j(v)}`), category: 'limits', description: 'Browsers: ready browsers each granted org keeps in its warm pool (browsers/warmPool.ts), per bucket (browsers.warm_pool_buckets) and region. One org gets its own size, up to 64, with limits.org_overrides[orgId].browserWarmPoolSize (an org that creates in bursts), and its own size of single buckets with limits.org_overrides[orgId].browserWarmPoolSizes, e.g. {"headless": 50, "headful": 0}; a bucket it does not name takes its browserWarmPoolSize, else this. A bucket no create claims from shrinks to browsers.warm_pool_idle_floor after browsers.warm_pool_idle_minutes (one the org sized by name after 48 hours). 0 (the default) turns the pool off everywhere, whatever the org grants or sizes say. A pooled browser is an ordinary browser of the org made ahead: restored, its exit acquired and checked, Chromium answering, its fingerprint drawn from its own seed. A POST /v1/browsers of a granted org (limits.org_overrides[orgId].browserWarmPool = true) that asks for nothing a pooled browser lacks takes one and answers at once; any other create, or one finding none ready, takes the regular path. Unclaimed, it is platform inventory (its sandbox carries metadata.pool): never billed to the org, hidden from its reads, lists, counts and events. Billing starts at the claim. Each one is a 2 vCPU / 2 GiB browser sandbox of the org, so it counts against the org\'s resource pool while it waits.' },
   'browsers.warm_pool_buckets': { type: 'string', default: 'headless,headless:US,headful,headful:US', validate: (v) => (typeof v === 'string' && v.length <= 400 && v.split(',').every((b) => /^(headless|headful)(:[A-Z]{2})?(:restricted)?$/.test(b.trim())) ? null : 'must be a comma list of headless or headful, each optionally :CC (a managed-proxy country, two capital letters), then optionally :restricted'), category: 'limits', description: 'Browsers: the buckets of the warm pool (browsers.warm_pool_size). headless or headful, with no proxy; with :CC, on the managed residential proxy in that country; with :restricted, cdp_access "restricted" (the CDP filter written and proven at the fill, as a cold create does). A create is served from a bucket only when it asks for exactly that kind, network and CDP access.' },
   'browsers.warm_pool_max_region_share': { type: 'number', default: 0.25, min: 0, max: 1, category: 'limits', description: 'Browsers: the most of a region\'s allocatable vCPU (its ready general-pool hosts\' cpu_total at overcommit.cpu_alloc_ratio) that warm-pool browsers may hold, all orgs together (browsers/poolCapacity.ts). A pooled browser counts against no org\'s resource pool until its claim, and a one-host region has no fleet-share ceiling, so without this one org\'s pool could take a region\'s whole host. The region leader starts no fill past it, and logs once when fills stop. 0: no fills.' },
@@ -2137,6 +2141,7 @@ export const K = {
   BROWSERS_DEFAULT_PLATFORM: 'browsers.default_platform',
   BROWSERS_LIVE_IMAGE: 'browsers.live_image',
   BROWSERS_LIVE_IMAGE_MAX_AGE_HOURS: 'browsers.live_image_max_age_hours',
+  BROWSERS_LIVE_IMAGE_ANY_CPU: 'browsers.live_image_any_cpu',
   BROWSERS_WARM_POOL_SIZE: 'browsers.warm_pool_size',
   BROWSERS_WARM_POOL_BUCKETS: 'browsers.warm_pool_buckets',
   BROWSERS_WARM_POOL_MAX_REGION_SHARE: 'browsers.warm_pool_max_region_share',
@@ -3335,6 +3340,30 @@ export function browserLiveImageAnywhere(): boolean {
   try {
     const map = cfgJson<Record<string, { browserLiveImage?: unknown }>>(K.ORG_OVERRIDES) || {};
     return Object.values(map).some((e) => e?.browserLiveImage === true);
+  } catch { return false; }
+}
+
+/**
+ * Live browser images on any CPU (browsers.live_image_any_cpu) for one org: its browserLiveImageAnyCpu
+ * override, else the flag. Off by default everywhere. On, browsers/liveImage.ts serves the org's
+ * in-class creates whatever the hosts' CPUs, and each such create's guest reseeds the image's random
+ * state before it lets the live Chromium serve (image.ts LIVE_RESEED). Never throws.
+ */
+export function browserLiveImageAnyCpuOn(orgId: string): boolean {
+  try {
+    const o = (cfgJson<Record<string, { browserLiveImageAnyCpu?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserLiveImageAnyCpu;
+    if (o === true || o === false) return o;
+  } catch { /* the flag */ }
+  try { return cfgBool(K.BROWSERS_LIVE_IMAGE_ANY_CPU); } catch { return false; }
+}
+
+/** Whether some org has both live images and the any-CPU grant: the home region then keeps live
+ *  templates whatever the hosts' CPUs (browsers/liveImage.ts keepLiveTemplates). Never throws. */
+export function browserLiveImageAnyCpuAnywhere(): boolean {
+  try {
+    if (cfgBool(K.BROWSERS_LIVE_IMAGE) && cfgBool(K.BROWSERS_LIVE_IMAGE_ANY_CPU)) return true;
+    const map = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES) || {};
+    return Object.keys(map).some((org) => browserLiveImageOn(org) && browserLiveImageAnyCpuOn(org));
   } catch { return false; }
 }
 

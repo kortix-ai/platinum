@@ -21,8 +21,20 @@
 //                  store. Chromium makes new ones at its start, so a restarted Chromium shares none
 //                  of the image's. A running Chromium keeps the ones it read at its start (in its
 //                  memory) and writes them back: they are not scrubbed under it.
+//   flags          the builder's record for `reseed` (JSON, on stdout), taken last before the
+//                  capture: every Chromium process by pid and start time, and in each one a restore
+//                  keeps (not a renderer or the network service, which it kills) the address of each
+//                  page holding BoringSSL's fork-detection flag (forkFlagPages).
+//   reseed <file>  at a restore granted any CPU (image.ts LIVE_RESEED), once the host has reseeded
+//                  the guest's kernel pool: each flag the record names, and each in a Chromium
+//                  process it does not name, set to 0, as a fork leaves it. BoringSSL then counts a
+//                  fork at the process's next draw, and every thread's generator draws a new seed
+//                  from the kernel before it gives out another byte: the clone's own random state,
+//                  on any CPU. Exits 1, naming why, when the browser process's flag or any other
+//                  could not be set: the supervisor then starts a fresh Chromium.
 //
-// The supervisor runs audit and scrub as the browser user, which owns the profile.
+// The supervisor runs audit and scrub as the browser user, which owns the profile; flags and
+// reseed as root, which may read and write Chromium's memory (/proc/<pid>/mem).
 
 'use strict';
 const fs = require('fs'), path = require('path');
@@ -144,6 +156,123 @@ function scrub(dir) {
   return done;
 }
 
+// ── the browser process's random state (flags, reseed) ─────────────────────────────────────────
+//
+// BoringSSL (Chromium's RAND_bytes, and base::RandBytes on it) keeps a generator per thread and
+// mixes RDRAND into each draw only on Intel; elsewhere, with fork detection on, it mixes in nothing
+// (crypto/fipsmodule/rand/rand.cc.inc). Its fork detection is one anonymous page with
+// MADV_WIPEONFORK, holding the 32-bit 1 it stored (crypto/rand/fork_detect.cc): a fork hands the
+// child that page zeroed, and the child's next draw counts a fork, stores 1 again and makes every
+// thread reseed from the kernel. A restore is not a fork: every clone resumes the page at 1 and the
+// image's generators, which then give each clone the same bytes (CfT 159, three restores of one
+// process image on AMD: the same 17 of 17 browser-process ids). Setting the page to 0 is what the
+// fork would have done (three such restores: 0 of 17 alike).
+
+/** Chromium's executables, by the name /proc/<pid>/exe gives. */
+const CHROMIUM_EXES = new Set(['chrome', 'chromium', 'chrome-headless-shell', 'headless_shell']);
+const PAGE = 4096;
+/** A wipe-on-fork mapping read for flags: at most this many pages. The kernel merges neighbouring
+ *  ones (a zygote's children hold two flag pages in one 8 KiB mapping, Prod 2026-12-14). */
+const FLAG_MAPPING_PAGES = 16;
+/** Killed at every restore (image.ts KILL_RESEEDED), and started again as new processes. */
+const KILLED_AT_RESTORE = /--type=renderer|network\.mojom\.NetworkService/;
+
+/** The small anonymous read-write mappings marked wipe-on-fork, from a process's smaps: [start, end). */
+function wipeOnForkMappings(smaps) {
+  const out = [];
+  let head = null;
+  for (const line of smaps.split('\n')) {
+    if (/^[0-9a-f]+-[0-9a-f]+ /.test(line)) { head = line; continue; }
+    if (!head || !line.startsWith('VmFlags:') || !/ wf\b/.test(line)) continue;
+    const m = /^([0-9a-f]+)-([0-9a-f]+) rw-p 0+ 00:00 0\s*$/.exec(head);
+    head = null;
+    if (!m) continue;
+    const start = parseInt(m[1], 16), end = parseInt(m[2], 16);
+    if (end > start && end - start <= FLAG_MAPPING_PAGES * PAGE) out.push([start, end]);
+  }
+  return out;
+}
+
+/** A page as BoringSSL leaves its flag: the 32-bit 1, then zeros. */
+const holdsFlag = (b) => b.length === PAGE && b.readUInt32LE(0) === 1 && !b.subarray(4).some((x) => x !== 0);
+
+/** Every Chromium process: pid, start time (/proc/<pid>/stat field 22: a pid used again is not the
+ *  same process) and kind (browser, killed at the restore, or kept). */
+function chromiumProcesses(proc = '/proc') {
+  const out = [];
+  for (const d of fs.readdirSync(proc)) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      if (!CHROMIUM_EXES.has(path.basename(fs.readlinkSync(`${proc}/${d}/exe`)).replace(/ \(deleted\)$/, ''))) continue;
+      const cmd = fs.readFileSync(`${proc}/${d}/cmdline`, 'latin1');
+      const stat = fs.readFileSync(`${proc}/${d}/stat`, 'latin1');
+      const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+      out.push({ pid: Number(d), start, kind: !cmd.includes('--type=') ? 'browser' : KILLED_AT_RESTORE.test(cmd) ? 'killed' : 'kept' });
+    } catch { /* gone, or not ours to read */ }
+  }
+  return out;
+}
+
+/** The addresses of the pages in a process that hold BoringSSL's fork-detection flag. */
+function forkFlagPages(pid, proc = '/proc') {
+  const maps = wipeOnForkMappings(fs.readFileSync(`${proc}/${pid}/smaps`, 'latin1'));
+  const pages = [];
+  if (!maps.length) return pages;
+  const fd = fs.openSync(`${proc}/${pid}/mem`, 'r');
+  try {
+    for (const [start, end] of maps) {
+      for (let a = start; a < end; a += PAGE) {
+        const b = Buffer.alloc(PAGE);
+        if (fs.readSync(fd, b, 0, PAGE, a) === PAGE && holdsFlag(b)) pages.push(a);
+      }
+    }
+  } finally { fs.closeSync(fd); }
+  return pages;
+}
+
+/** The builder's record (flags): each process's flag pages, but those a restore kills. */
+function forkFlagRecord(proc = '/proc') {
+  return {
+    procs: chromiumProcesses(proc).map((p) => {
+      if (p.kind === 'killed') return p;
+      try { return { ...p, pages: forkFlagPages(p.pid, proc) }; } catch { return { ...p, pages: [] }; }
+    }),
+  };
+}
+
+/** The restore's reseed (above): { ok, why, zeroed, read }. `read`: the processes the record did not
+ *  name (or named with another start time), whose flags were looked for here. */
+function reseedForkFlags(record, proc = '/proc') {
+  const named = new Map((record?.procs || []).map((p) => [p.pid, p]));
+  const why = [];
+  let zeroed = 0, read = 0, browser = false;
+  for (const p of chromiumProcesses(proc)) {
+    if (p.kind === 'killed') continue;
+    const r = named.get(p.pid);
+    let pages = r && r.start === p.start && Array.isArray(r.pages) ? r.pages : null;
+    if (!pages) {
+      read++;
+      try { pages = forkFlagPages(p.pid, proc); } catch (e) { why.push(`${p.kind} ${p.pid}: ${e.code || e.message}`); continue; }
+    }
+    let fd;
+    try { fd = fs.openSync(`${proc}/${p.pid}/mem`, 'r+'); } catch (e) { why.push(`${p.kind} ${p.pid}: ${e.code || e.message}`); continue; }
+    try {
+      for (const a of pages) {
+        const b = Buffer.alloc(4);
+        if (fs.readSync(fd, b, 0, 4, a) !== 4) { why.push(`${p.kind} ${p.pid}: ${a.toString(16)} unreadable`); continue; }
+        const v = b.readUInt32LE(0);
+        if (v === 0) continue; // counted as a fork already: its next draw reseeds
+        if (v !== 1) { why.push(`${p.kind} ${p.pid}: ${a.toString(16)} holds ${v}`); continue; }
+        if (fs.writeSync(fd, Buffer.alloc(4), 0, 4, a) !== 4) { why.push(`${p.kind} ${p.pid}: ${a.toString(16)} not written`); continue; }
+        zeroed++;
+        if (p.kind === 'browser') browser = true;
+      }
+    } catch (e) { why.push(`${p.kind} ${p.pid}: ${e.code || e.message}`); } finally { fs.closeSync(fd); }
+  }
+  if (!browser) why.push('the browser process: no fork-detection flag set to 0');
+  return { ok: why.length === 0, why, zeroed, read };
+}
+
 /** One CDP session on the browser target at `port`: send(method, params, sessionId), close(). */
 async function browser(port) {
   const v = await (await fetch(`http://127.0.0.1:${port}/json/version`)).json();
@@ -181,7 +310,10 @@ async function closePages(port) {
   for (const t of list) if (t.type === 'page') await fetch(`http://127.0.0.1:${port}/json/close/${t.id}`).catch(() => {});
 }
 
-module.exports = { audit, scrub, sqliteRows, LOCAL_STATE, PREFERENCES };
+module.exports = {
+  audit, scrub, sqliteRows, LOCAL_STATE, PREFERENCES,
+  wipeOnForkMappings, holdsFlag, chromiumProcesses, forkFlagPages, forkFlagRecord, reseedForkFlags,
+};
 
 if (require.main === module) {
   const [cmd, arg] = process.argv.slice(2);
@@ -195,8 +327,17 @@ if (require.main === module) {
     clean(Number(arg)).catch((e) => { console.log(`[pt-browser] the builder's network state was not cleared: ${e.message}`); process.exit(1); });
   } else if (cmd === 'close') {
     closePages(Number(arg)).catch((e) => { console.log(`[pt-browser] the image's tabs were not closed: ${e.message}`); process.exit(1); });
+  } else if (cmd === 'flags') {
+    process.stdout.write(`${JSON.stringify(forkFlagRecord())}\n`);
+  } else if (cmd === 'reseed') {
+    const t0 = Date.now();
+    let record = null;
+    try { record = JSON.parse(fs.readFileSync(arg, 'utf8')); } catch (e) { console.log(`[pt-browser] live image: no record of the image's flags (${e.code || e.message})`); }
+    const r = reseedForkFlags(record);
+    if (r.ok) console.log(`[pt-browser] live image: random state reseeded (${r.zeroed} fork flag${r.zeroed === 1 ? '' : 's'} set to 0, ${r.read} unrecorded process${r.read === 1 ? '' : 'es'} read) in ${Date.now() - t0} ms`);
+    else { console.log(`[pt-browser] live image: random state not reseeded: ${r.why.slice(0, 6).join('; ')}`); process.exit(1); }
   } else {
-    console.log('usage: live-profile.js audit|scrub <profile dir> | close|clean <port>');
+    console.log('usage: live-profile.js audit|scrub <profile dir> | close|clean <port> | flags | reseed <record>');
     process.exit(2);
   }
 }
