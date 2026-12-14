@@ -1406,7 +1406,7 @@ fi
  * are set too, as far as they can be: they are killed only after the clock wait. What the image's
  * processes drew between the VM's resume and the reseed is the image's in every clone: the host's
  * restore steps up to its env write, the env wait (at most about 3 s for a torn env) and the reseed
- * itself (51-60 ms on an EPYC 7452 guest), all before any client is let in. The giga check browsers.live_image_randomness compares clones on Intel and, with the
+ * itself (61-65 ms on an EPYC 7452 guest), all before any client is let in. The giga check browsers.live_image_randomness compares clones on Intel and, with the
  * grant, on any CPU.
  *
  * What stays shared (the residual risk of a live image). Every process the restore does not start
