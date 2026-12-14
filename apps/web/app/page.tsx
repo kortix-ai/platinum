@@ -199,14 +199,22 @@ export default async function Home() {
         {WORKLOADS.map((w) => <ProductSection key={w.id} w={w} html={workloadHtml[w.id]} />)}
         <section id="more" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">More products</div>
-          <h2 className="mx-h2 mb-10">In early access, and coming next.</h2>
-          <Products stages={['Early access', 'Planned']} />
+          <h2 className="mx-h2" style={{ maxWidth: 760 }}>Coming next.</h2>
+          <p className="mx-sub mt-4 mb-10" style={{ maxWidth: 640 }}>
+            Early access products are shipped and turned on per organization. Planned ones are not built yet.
+          </p>
+          <Products />
         </section>
 
         {/* ── PLATFORM (numbered cards: what every product shares) ──────── */}
         <section id="platform" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="mx-eyebrow mb-4">Platform</div>
-          <h2 className="mx-h2 mb-10" style={{ maxWidth: 760 }}>A whole cloud, without a hyperscaler under it.</h2>
+          <div className="mx-eyebrow mb-4">Vision</div>
+          <h2 className="mx-h2" style={{ maxWidth: 760 }}>The sovereign compute provider.</h2>
+          <p className="mx-sub mt-4 mb-10" style={{ maxWidth: 660 }}>
+            We are building Platinum to be the sovereign compute provider: a whole cloud for AI that you can own and
+            run yourself, from one server to a fleet of CPU and GPU machines, with no hyperscaler underneath. Use it
+            on our machines today, and move it onto yours whenever you want.
+          </p>
           <Platform />
         </section>
 

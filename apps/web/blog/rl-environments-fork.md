@@ -4,6 +4,7 @@ description: "Prepare an RL environment in one Platinum sandbox, snapshot it, an
 date: 2026-11-19
 author: Platinum team
 tags: [reinforcement-learning, snapshots, agents]
+unlisted: true
 ---
 
 A sandbox for reinforcement learning has to give every rollout the same starting state and keep rollouts from touching each other. On Platinum, prepare the environment once, take one snapshot, and clone a fresh sandbox for each rollout. Every clone starts from the same disk, boots its own kernel, and shares no memory with the others.

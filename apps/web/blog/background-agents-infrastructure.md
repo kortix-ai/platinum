@@ -4,6 +4,7 @@ description: "Run parallel background agents in isolated cloud VMs, keep work al
 date: 2026-11-19
 author: Platinum
 tags: [agents, sandboxes]
+unlisted: true
 ---
 
 Run parallel background agents in separate Platinum microVMs: give each Claude Code or Codex worker its own sandbox, and use managed processes for work that must outlive the starting request. Keep orchestration outside the worker so a disconnected client does not become the job's lifetime limit.

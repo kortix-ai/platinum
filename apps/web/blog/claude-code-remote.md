@@ -4,6 +4,7 @@ description: "Run Claude Code on a remote machine that never sleeps: a Platinum 
 date: 2026-11-19
 author: Platinum team
 tags: [agents, claude-code, ssh]
+unlisted: true
 ---
 
 Running Claude Code remote means putting it on a machine that stays up when your laptop closes. A Platinum sandbox is that machine: SSH in from any client, start Claude Code in tmux, and disconnect. Stop the sandbox while you are away, and start it later with the same session still running.

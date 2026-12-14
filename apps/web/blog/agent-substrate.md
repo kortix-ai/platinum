@@ -4,6 +4,7 @@ description: "Google's Agent Substrate runs agents in gVisor or Cloud Hypervisor
 date: 2026-11-19
 author: Platinum team
 tags: [agents, sandboxes, kubernetes]
+unlisted: true
 ---
 
 Agent Substrate is Google's open-source runtime for sandboxed agents: each agent runs in a gVisor sandbox (the default on GKE) or a Cloud Hypervisor microVM, on a Kubernetes cluster that you operate. If you want microVM isolation without running the cluster, Platinum hosts the same kind of Cloud Hypervisor microVM behind an API.

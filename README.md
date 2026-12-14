@@ -12,7 +12,7 @@ The self-hosted sandbox cloud for AI agents: micro-VM sandboxes, volumes, browse
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
 [![License](https://img.shields.io/badge/license-ELv2-black)](LICENSE)
 
-[Website](https://www.platinum.dev) · [Docs](https://www.platinum.dev/docs) · [Quickstart](#quickstart) · [Self-hosting](#self-hosting) · [For AI agents](#for-ai-agents) · [Roadmap](#products)
+[Website](https://www.platinum.dev) · [Docs](https://www.platinum.dev/docs) · [Quickstart](#quickstart) · [Self-hosting](#self-hosting) · [For AI agents](#for-ai-agents) · [Coming next](#coming-next)
 
 </div>
 
@@ -21,6 +21,8 @@ The self-hosted sandbox cloud for AI agents: micro-VM sandboxes, volumes, browse
 ## What is Platinum?
 
 Platinum gives every AI agent its own computer. A sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM with its own kernel, disk and network, running in under a second. Around it sit the other things agents need: volumes for files that outlive the sandbox, real browsers, CI runners and an AI gateway that puts open models behind one OpenAI-compatible API.
+
+Our vision is to be the **sovereign compute provider**: a whole cloud for AI that you can own and run yourself, from one server to a fleet of CPU and GPU machines, with no hyperscaler underneath. Use it on our machines today, and move it onto yours whenever you want.
 
 - **Isolated.** Every sandbox, browser and runner job is its own micro-VM. The boundary is the hypervisor, not a kernel shared with other tenants.
 - **Stateful.** Stop a sandbox and resume it later with its memory kept. Snapshot it and fork it into identical copies.
@@ -42,26 +44,20 @@ Platinum gives every AI agent its own computer. A sandbox is a [Cloud Hypervisor
 
 Every product is built on the same pieces: **templates** from any container image, **networking** with signed preview URLs and egress rules, **secrets** the host adds to outbound requests so the sandbox never sees them, **webhooks**, and **teams** with scoped API keys and an audit log.
 
-### Early access
+### Coming next
 
-Shipped, behind a switch. An operator turns each one on for a deployment or for one organization ([how](#turning-products-on)).
+Early access products are shipped behind a switch that an operator turns on for a deployment or one organization ([how](#turning-products-on)). Planned products are not built yet; each says what it will do, not when.
 
-| Product | What it does |
-|---|---|
-| **[Managed PI](docs/internal/hosted-agents.md)** | Hosted [PI](https://pi.dev) coding agents. Define an agent once, start sessions over REST, stream their events, and keep each session's messages and files on volumes you own. |
-| **Apps** | Long-running services on a stable URL, deployed from an image or a build. |
-| **[Workers](docs/runtimes.md)** | Managed Cloudflare Workers: run Workers projects unmodified on your own hosts, next to your sandboxes. Each Worker is a folder that `cell` sandboxes boot from. |
-
-### Planned
-
-Not built yet. Each item says what it will do, not when.
-
-| Product | What it will do |
-|---|---|
-| **Managed GPU** | GPU machines enrolled the way KVM hosts are, and GPU sandboxes scheduled on them next to everything else. |
-| **Inference** | Serve open models on your own GPU machines, behind the AI Gateway. |
-| **Hybrid inference** | Split each model's traffic between your own GPUs and on-demand API providers. |
-| **Managed PI Cloud** | Managed PI for every organization: agents, sessions and their volumes as a hosted product, on by default. |
+| Product | Status | What it does |
+|---|---|---|
+| **[Managed PI](docs/internal/hosted-agents.md)** | Early access | Hosted [PI](https://pi.dev) coding agents. Define an agent once, start sessions over REST, stream their events, and keep each session's messages and files on volumes you own. |
+| **Apps** | Early access | Long-running services on a stable URL, deployed from an image or a build. |
+| **[Workers](docs/runtimes.md)** | Early access | Managed Cloudflare Workers: run Workers projects unmodified on your own hosts, next to your sandboxes. |
+| **Node management** | Planned | Add any machine, CPU or GPU, as a compute node and manage the whole fleet from the control plane. |
+| **Managed GPU** | Planned | GPU machines and GPU sandboxes, scheduled next to everything else. |
+| **Inference** | Planned | Serve open models on your own GPU machines, behind the AI Gateway. |
+| **Hybrid inference** | Planned | Split each model's traffic between your own GPUs and on-demand API providers. |
+| **Managed PI Cloud** | Planned | Managed PI for every organization: agents, sessions and their volumes as a hosted product, on by default. |
 
 ## Quickstart
 

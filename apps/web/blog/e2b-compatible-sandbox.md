@@ -5,6 +5,7 @@ date: 2026-12-03
 author: Platinum Team
 tags: [e2b, sandboxes]
 cover: code-interpreter
+unlisted: true
 ---
 
 Platinum (platinum.dev) is an E2B compatible sandbox: point the stock E2B SDK at Platinum with two environment variables to run commands and manage files without changing that code. It also supports [self-hosting](/docs/self-hosting) on your own KVM machines.

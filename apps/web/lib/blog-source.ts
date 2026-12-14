@@ -10,4 +10,7 @@ export type Post = (typeof posts)[number];
 /** True once a non-draft post exists: the switch for every blog link on the site. */
 export const hasPosts = posts.length > 0;
 
+/** The posts /blog, the feed and the newer/older links show: unlisted ones keep their page and sitemap row only. */
+export const listedPosts = posts.filter((p) => !p.unlisted);
+
 export const getPost = (slug: string | undefined): Post | undefined => posts.find((p) => p.slug === slug);

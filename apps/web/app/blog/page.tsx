@@ -7,7 +7,7 @@ import { BlogCover, BlogShell } from './shell';
 import { BlogFilter } from './blog-filter';
 import CtaRow from '../_landing/cta-row';
 import { Row } from './blog-row';
-import { posts } from '@/lib/blog-source';
+import { listedPosts as posts } from '@/lib/blog-source';
 import { blogIndexJsonLd, blogIndexMetadata, formatDate, jsonLdScript, requirePosts } from '@/lib/blog';
 import { SITE_ORIGIN } from '@/lib/site';
 import type { Metadata } from 'next';
@@ -88,8 +88,8 @@ export default function BlogIndex() {
 
       <CtaRow
         eyebrow="Platinum"
-        title={<>The sandbox cloud <strong>for AI agents.</strong></>}
-        lead="MicroVM sandboxes that boot in under a second, and stop and resume on demand."
+        title={<>Building blocks for <strong>AI infrastructure.</strong></>}
+        lead="In your cloud or ours: sandboxes, volumes, browsers, CI runners and an AI gateway on one API."
         primary={{ label: 'Start building', href: '/dashboard?ref=blog' }}
         secondary={{ label: 'Read the docs', href: '/docs' }}
       />

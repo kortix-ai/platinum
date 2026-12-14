@@ -47,6 +47,9 @@ export const blogFrontmatterSchema = z
     // its own `image` shows that file instead.
     cover: z.enum(OG_ARTS).optional(),
     draft: z.boolean().default(false),
+    // Published and indexed (its page, the sitemap and llms.txt keep it), but not listed: /blog, the feed and the
+    // newer/older links leave it out (owner call, 2026-12-14: the earlier posts stay reachable, unlisted).
+    unlisted: z.boolean().default(false),
   })
   .strict()
   .refine((m) => !m.image || m.imageAlt, { message: 'image needs imageAlt: the text a screen reader says for it', path: ['imageAlt'] })

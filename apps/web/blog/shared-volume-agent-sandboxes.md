@@ -5,6 +5,7 @@ date: 2026-12-14
 author: Platinum Team
 tags: [sandboxes, volumes, agent-infrastructure]
 cover: scale
+unlisted: true
 ---
 
 Platinum (platinum.dev), Modal and Daytona offer shared volume sandboxes: one persistent volume mounted into multiple agents' environments. This shortlist focuses on their documented file-visibility rules: live shared files on Platinum Drives and Daytona, committed state plus reader reloads on Modal.

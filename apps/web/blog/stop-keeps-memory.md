@@ -4,6 +4,7 @@ description: "Stop a Platinum sandbox while an agent waits, then start it with i
 date: 2026-11-18
 author: Platinum team
 tags: [agents, sandboxes, persistence]
+unlisted: true
 ---
 
 `stop` pauses a Platinum sandbox mid-task. `start` brings it back with its memory and running processes whenever the stop could save them. An agent waiting on a person stops paying for CPU and RAM, then picks up where it left off.

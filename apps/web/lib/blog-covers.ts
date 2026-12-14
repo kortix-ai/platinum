@@ -27,6 +27,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'sandbox-preview-url': { art: 'coding-agents', label: 'Agent infrastructure' },
   'shared-volume-agent-sandboxes': { art: 'scale', label: 'Shared volumes' },
   'stop-keeps-memory': { art: 'pause', label: 'Persistence' },
+  'sovereign-compute-for-ai-agents': { art: 'hallmark', label: 'Vision' },
   // the test fixtures (test/fixtures/blog), so a preview with PT_BLOG_DIR shows real covers
   'fork-a-sandbox-per-eval': { art: 'evaluations', label: 'Evals' },
   'stop-keeps-processes': { art: 'pause', label: 'Persistence' },

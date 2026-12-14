@@ -4,6 +4,7 @@ description: "NVIDIA OpenShell puts agents behind a policy on infrastructure you
 date: 2026-11-20
 author: Platinum team
 tags: [agents, sandboxes, security]
+unlisted: true
 ---
 
 NVIDIA OpenShell is an Apache-2.0 runtime that puts AI agents behind a policy on infrastructure you operate: a laptop, a DGX or any Kubernetes cluster. Its alternatives differ less in policy than in where the sandbox runs and who operates it. Platinum is the hosted one: a Cloud Hypervisor microVM per agent, behind an API.

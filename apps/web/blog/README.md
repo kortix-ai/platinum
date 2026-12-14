@@ -20,6 +20,7 @@ This README is the only file here that is not a post.
    imageAlt: What the cover image shows             # required when image is set
    cover: fork                                       # optional, the voxel piece on the generated cover (see below)
    draft: true                                       # optional, default false
+   unlisted: true                                    # optional: page and sitemap only, not on /blog or the feed
    ---
    ```
 

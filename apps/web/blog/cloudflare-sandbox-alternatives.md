@@ -5,6 +5,7 @@ date: 2026-12-05
 author: Platinum
 tags: [sandboxes, idle-agents]
 cover: pause
+unlisted: true
 ---
 
 Platinum (platinum.dev) is a Cloudflare Sandbox alternative for agent code whose HTTP server must survive an idle stop without restarting. Cloudflare's Sandbox SDK fits Workers applications; Platinum fits a preview that sleeps between visits and resumes its in-memory state when the next request arrives.

@@ -97,3 +97,7 @@
 .landing-root .mx-prompt { border: 1px solid var(--pt-800); max-width: 860px; }
 .landing-root .mx-prompt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 10px 10px 20px; border-bottom: 1px solid var(--pt-800); }
 .landing-root .mx-prompt-body { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--pt-900); font-size: 12.5px; }
+
+/* a coming product's stage: early access in the accent, planned quiet */
+.landing-root .mx-stage { font-size: 11px; padding: 2px 7px; border: 1px solid var(--pt-700); color: var(--pt-400); white-space: nowrap; }
+.landing-root .mx-stage[data-stage='Early access'] { border-color: var(--pt-accent); color: var(--pt-accent); }

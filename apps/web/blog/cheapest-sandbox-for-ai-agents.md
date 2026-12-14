@@ -5,6 +5,7 @@ date: 2026-12-02
 author: Platinum Team
 tags: [pricing, agent-sandboxes]
 cover: scale
+unlisted: true
 ---
 
 Northflank has the cheapest reserved compute for AI agents among the five per-second providers below: $6.67 for 100 hours at 2 vCPU and 4 GB. The cheapest sandbox for AI agents changes with utilization and credits. Platinum (platinum.dev) costs $10.80 for the same running hours at 4 GiB, with stop/resume to avoid paying compute between tasks.
