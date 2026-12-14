@@ -22,7 +22,7 @@ export const COMPUTE: Rate[] = [
 ];
 
 export const STORAGE: Rate[] = [
-  { name: 'Sandbox disk', usd: 0.0526, unit: 'per GB-month', note: 'The disk_gb you set, while running or stopped' },
+  { name: 'Sandbox disk', usd: 0.0526, unit: 'per GB-month', note: 'The disk size you choose, billed while the sandbox exists, running or stopped' },
   { name: 'Archived disk', usd: 0.0263, unit: 'per GB-month', note: 'Half the disk rate. Stopped sandboxes archive after 7 days' },
   { name: 'Snapshots', usd: 0.0526, unit: 'per GiB-month', note: 'The data each snapshot you take holds' },
   { name: 'Volumes', usd: 0.0599, unit: 'per GiB-month', note: 'Compressed unique data, measured daily' },
@@ -48,13 +48,15 @@ export const CAPTCHA: Rate[] = [
   { name: 'GeeTest', usd: 0.0012, unit: 'per solve' },
 ];
 
-/** GitHub Actions runner labels (docs/runners.md): 4 GB of memory per vCPU. Billed as a sandbox of that size. */
-export const RUNNERS: { label: string; vcpu: number; memGb: number }[] = [
-  { label: 'platinum-2vcpu-ubuntu-2404', vcpu: 2, memGb: 8 },
-  { label: 'platinum-4vcpu-ubuntu-2404', vcpu: 4, memGb: 16 },
-  { label: 'platinum-8vcpu-ubuntu-2404', vcpu: 8, memGb: 32 },
-  { label: 'platinum-16vcpu-ubuntu-2404', vcpu: 16, memGb: 64 },
-  { label: 'platinum-32vcpu-ubuntu-2404', vcpu: 32, memGb: 128 },
+/** GitHub Actions runner labels (docs/runners.md): 4 GB of memory per vCPU. Billed as a sandbox of that size.
+ *  `githubUsd`: GitHub's per-minute price for its Linux x64 runner of the same core count
+ *  (docs.github.com/en/billing/reference/actions-runner-pricing, read 2026-12-14). */
+export const RUNNERS: { label: string; vcpu: number; memGb: number; githubUsd: number }[] = [
+  { label: 'platinum-2vcpu-ubuntu-2404', vcpu: 2, memGb: 8, githubUsd: 0.006 },
+  { label: 'platinum-4vcpu-ubuntu-2404', vcpu: 4, memGb: 16, githubUsd: 0.012 },
+  { label: 'platinum-8vcpu-ubuntu-2404', vcpu: 8, memGb: 32, githubUsd: 0.022 },
+  { label: 'platinum-16vcpu-ubuntu-2404', vcpu: 16, memGb: 64, githubUsd: 0.042 },
+  { label: 'platinum-32vcpu-ubuntu-2404', vcpu: 32, memGb: 128, githubUsd: 0.082 },
 ];
 
 /** vCPU and memory for one minute of a runner of this size (disk and egress bill on top). */

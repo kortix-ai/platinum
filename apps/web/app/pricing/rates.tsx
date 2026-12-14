@@ -76,13 +76,13 @@ export default function Rates() {
       </div>
 
       <div className="pl-cell pr-sec">
-        <Head eyebrow="CI Runners" title="GitHub Actions, per minute" lead="A runner bills as a sandbox of its size, per second, with no minimum. Below: vCPU and memory for one minute; disk and egress bill on top." />
+        <Head eyebrow="CI Runners" title="GitHub Actions, per minute" lead="A runner bills as a sandbox of its size, per second, with no minimum: about half what a GitHub-hosted runner of the same core count costs. Below: vCPU and memory for one minute; disk and egress bill on top." />
         <div className="pr-table" role="table">
           {RUNNERS.map((r) => (
             <div key={r.label} className="pr-tr" role="row">
               <div role="cell">
                 <div className="pr-name"><code>{r.label}</code></div>
-                <div className="pr-note">{r.vcpu} vCPU, {r.memGb} GB memory</div>
+                <div className="pr-note">{r.vcpu} vCPU, {r.memGb} GB memory · GitHub-hosted {r.vcpu}-core: {usd(r.githubUsd)} per minute ({(r.githubUsd / runnerMinuteUsd(r.vcpu, r.memGb)).toFixed(1)}× more)</div>
               </div>
               <div role="cell" className="pr-price">
                 <span className="tabular-nums">{usd(runnerMinuteUsd(r.vcpu, r.memGb))}</span>

@@ -27,7 +27,7 @@ export type OgArt = (typeof OG_ARTS)[number];
 export const OG_PRODUCTS = [
   { slug: 'sandboxes', name: 'Sandboxes', line: 'A microVM per agent that stops, resumes and forks without losing its place.', art: 'isolate' },
   { slug: 'volumes', name: 'Volumes', line: 'Versioned disks that outlive every machine and roll back to any commit.', art: 'fork' },
-  { slug: 'runners', name: 'Runners', line: 'Change one runs-on: line. Pay about 70% less per CI minute.', art: 'evaluations' },
+  { slug: 'runners', name: 'Runners', line: 'Change one runs-on: line. Pay about half per CI minute.', art: 'evaluations' },
   { slug: 'inference', name: 'AI Gateway', line: 'Open models over an OpenAI‑compatible API, billed from the same credits.', art: 'code-interpreter' },
   { slug: 'browsers', name: 'Browsers', line: 'Headless Chromium that stays signed in between runs.', art: 'vibe-coding' },
 ] as const satisfies readonly { slug: string; name: string; line: string; art: OgArt }[];

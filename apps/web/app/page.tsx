@@ -9,9 +9,8 @@ import JourneyNoiseBg from './_landing_classic/journey-noise-bg';
 import JourneyQuote from './_landing_classic/journey-quote';
 import ScaleHud from './_landing_classic/scale-hud';
 import RightPane from './_landing_classic/right-pane';
-import InstallCode from './_landing_classic/install-code';
 import Products from './_landing_classic/products';
-import { CopyPromptButton, CopyPromptHotkey, PromptBox } from './_landing_classic/copy-prompt';
+import { CopyPromptButton, CopyPromptHotkey } from './_landing_classic/copy-prompt';
 import Platform from './_landing_classic/platform';
 import ProductSection from './_landing_classic/product-section';
 import { WORKLOADS } from './_landing_classic/workloads-data';
@@ -20,22 +19,13 @@ import ThemeToggle from './_landing_classic/theme-toggle';
 import BrandMenu from './_landing_classic/brand-menu';
 import { jetbrainsStack, jetbrainsVariables } from './_landing_classic/fonts/jetbrains-mono';
 import Faq, { FAQ_ITEMS } from './_landing_classic/faq';
-import { highlight } from './_landing_classic/highlight';
-import { SNIPPETS, type Tab } from './_landing_classic/snippets';
 import { SITE_ORIGIN } from '@/lib/site';
 import { hasPosts } from '@/lib/blog-source';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = { alternates: { canonical: '/' } };
 
-export default async function Home() {
-  // Shiki runs server-side; the client gets pre-rendered token HTML only.
-  const codeHtml = Object.fromEntries(
-    await Promise.all(
-      (Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)]),
-    ),
-  ) as Record<Tab, string>;
-
+export default function Home() {
   return (
     <div
       // The classic landing (restored 2026-11-30) keeps its own face: JetBrains Mono, scoped to this page, as the
@@ -284,8 +274,9 @@ export default async function Home() {
             <p className="text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
               We ran <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>3+ million sandboxes</strong> on
               incumbent providers while building{' '}
-              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix</a>.
-              We hit the cost ceiling, so we rebuilt the infrastructure we needed, and it{' '}
+              <a href="https://github.com/kortix-ai/CompanyOS" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix CompanyOS</a>,
+              an open-source project with 20k+ stars on GitHub. We wanted infrastructure that was more powerful, more
+              customizable and cheaper than anything we could rent, so we built it. It{' '}
               <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>runs Kortix in production today</strong>.
             </p>
             <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
@@ -301,11 +292,11 @@ export default async function Home() {
                 </svg>
                 kortix.com
               </a>
-              <a href="https://github.com/kortix-ai/suna" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
+              <a href="https://github.com/kortix-ai/CompanyOS" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
                   <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
                 </svg>
-                20k+ stars
+                Kortix CompanyOS · 20k+ stars
               </a>
             </div>
           </div>
@@ -316,14 +307,11 @@ export default async function Home() {
           <div className="mx-eyebrow mb-4">Get started</div>
           <h2 className="mx-h2 mb-4">Let your agent set it up.</h2>
           <p className="mx-sub mb-8" style={{ maxWidth: 640 }}>
-            Paste one prompt into Claude Code, Codex, Cursor or any coding agent. It installs the CLI, signs you in
-            through your browser, runs a first sandbox and suggests where Platinum fits your project. Press C anywhere
-            on this page to copy it.
+            Copy one prompt into Claude Code, Codex, Cursor or any coding agent. It installs the CLI, signs you in
+            through your browser, runs a first sandbox and suggests where Platinum fits your project.
           </p>
-          <PromptBox />
-          <div className="mx-eyebrow mt-12 mb-4">Or install it yourself</div>
-          <div className="pt-frame mb-10" style={{ maxWidth: 860 }}>
-            <InstallCode html={codeHtml} />
+          <div className="mb-14">
+            <CopyPromptButton />
           </div>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[

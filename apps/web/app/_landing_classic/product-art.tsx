@@ -127,10 +127,10 @@ function VolumesArt() {
   );
 }
 
-/** Browsers: a real browser an agent drives, signed in, with a live view a person can take over. */
+/** Browsers: a real browser an agent drives, presenting one consistent desktop, through a residential exit, past Turnstile. */
 function BrowsersArt() {
   return (
-    <Frame label="A browser an agent drives, signed in with a saved profile, watched in a live view">
+    <Frame label="A browser an agent drives, presenting one consistent desktop fingerprint through a residential exit, passing Cloudflare Turnstile">
       <Box x={40} y={30} w={470} h={280} live />
       <line x1={40} y1={62} x2={510} y2={62} stroke={C.hair} />
       {[0, 1, 2].map((i) => <circle key={i} cx={60 + i * 14} cy={46} r={4} fill="none" stroke={C.line} />)}
@@ -150,18 +150,27 @@ function BrowsersArt() {
       <rect x={470} y={214} width={44} height={18} fill={C.accent} />
       <T x={492} y={227} anchor="middle" size={10} color={C.deep} weight={600}>agent</T>
 
-      <Box x={540} y={30} w={140} h={130} />
-      <T x={556} y={54} size={11} color={C.mute}>Profile</T>
-      <T x={556} y={78} weight={500}>research</T>
-      <Dot x={560} y={100} />
-      <T x={572} y={104} size={11} color={C.dim}>signed in</T>
-      <T x={556} y={140} size={11} color={C.mute}>kept between runs</T>
+      <Box x={540} y={30} w={140} h={170} />
+      <T x={556} y={54} size={11} color={C.mute}>What sites see</T>
+      {[
+        ['Chrome', 'not headless'],
+        ['Windows', 'DE · de-DE'],
+        ['Exit', 'residential'],
+        ['Requests', 'signed'],
+      ].map(([k, v], i) => (
+        <g key={k}>
+          <path d={`M556 ${76 + i * 30} l3 3 l6 -7`} fill="none" stroke={C.accent} strokeWidth={1.5} />
+          <T x={572} y={80 + i * 30} size={11} weight={500}>{k}</T>
+          <T x={572} y={94 + i * 30} size={10} color={C.mute}>{v}</T>
+        </g>
+      ))}
 
-      <Box x={540} y={180} w={140} h={130} />
-      <T x={556} y={204} size={11} color={C.mute}>Live view</T>
-      <T x={556} y={228} weight={500}>watching</T>
-      <rect x={556} y={262} width={108} height={28} fill={C.text} />
-      <T x={610} y={281} anchor="middle" size={12} color={C.deep} weight={500}>Take over</T>
+      <Box x={540} y={220} w={140} h={90} live />
+      <T x={556} y={244} size={11} color={C.mute}>Cloudflare Turnstile</T>
+      <rect x={556} y={258} width={16} height={16} fill={C.accent} />
+      <path d="M559 266 l3 3 l7 -7" fill="none" stroke={C.deep} strokeWidth={1.6} />
+      <T x={580} y={271} size={12} weight={500}>passed</T>
+      <T x={556} y={296} size={10} color={C.mute}>clicked by the browser</T>
     </Frame>
   );
 }
@@ -174,7 +183,6 @@ function RunnersArt() {
     ['cursor', 'bump deps and regenerate lockfile', '0m 48s', 'run'],
     ['claude', 'refactor billing events', '1m 37s', 'pass'],
     ['you', 'release 0.14.0', '', 'run'],
-    ['codex', 'docs: volumes quickstart', '', 'queue'],
   ];
   return (
     <Frame label="A queue of CI jobs pushed by coding agents, each running in its own fresh sandbox">
@@ -197,6 +205,11 @@ function RunnersArt() {
           </g>
         );
       })}
+      <line x1={40} y1={286} x2={680} y2={286} stroke={C.hair} />
+      <T x={40} y={312} size={11} color={C.mute}>One 4-vCPU minute</T>
+      <T x={180} y={312} size={12} weight={500} color={C.accent} mono>Platinum $0.00504</T>
+      <T x={340} y={312} size={12} color={C.dim} mono>GitHub-hosted $0.012</T>
+      <T x={680} y={312} size={12} weight={500} anchor="end">about 2× cheaper</T>
     </Frame>
   );
 }
