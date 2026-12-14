@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "ch-exit-evidence",
-  "pr": 4551,
+  "pr": 4552,
   "commit": "0cb3b1a3d98a4493e75b9cd96c19756deff8facd",
   "claim": "With flags.ch_exit_evidence enabled, grouped CH-death events retain 1 bounded exit-status field instead of 0; lifecycle and paging stay unchanged.",
   "metrics": [
