@@ -60,3 +60,9 @@ E2B also documents [pause with both memory and filesystem preserved](https://e2b
 Pick Modal as an E2B alternative when reusing Modal Images and Volumes is the deciding requirement. Its [Sandboxes guide](https://modal.com/docs/guide/sandbox) shows those resources shared with Modal Functions and offers both gVisor and VM runtimes (checked November 2026).
 
 Plan around Modal's [24-hour maximum sandbox lifetime](https://modal.com/docs/guide/sandbox) (checked November 2026). Modal recommends filesystem snapshots and a subsequent sandbox for work that must continue beyond that limit. A bounded execution job and a persistent agent identity need different lifecycle handling.
+
+## Related reading
+
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): compare file visibility and follow a production handoff between sandboxes.
+- [What a stopped sandbox keeps](/blog/stop-keeps-memory): follow a running process through stop and start.
+- [Cloudflare Sandbox alternatives](/blog/cloudflare-sandbox-alternatives): compare idle lifecycle behavior for agent workloads.

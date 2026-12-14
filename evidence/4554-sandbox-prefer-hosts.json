@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-prefer-hosts",
+  "pr": 4554,
+  "commit": "163e8ff4a83a5e2e57a8279ab9c97c0e8c10ff9f",
+  "claim": "With sandboxPreferHosts set for an org, 6 of 6 of its 2+ vCPU creates land on the listed host (1 of 3 without the change) while its 1 vCPU creates are placed as before.",
+  "metrics": [
+    {
+      "name": "2 vCPU creates on the preferred host, one of two hosts listed (giga placement.sandbox_prefer_hosts)",
+      "unit": "creates",
+      "before": 1,
+      "after": 6,
+      "n_before": 3,
+      "n_after": 6,
+      "where": "local",
+      "source": "GIGA_TARGETS=the rig's targets.json python3 verify/giga/giga.py run --target rig --check placement.sandbox_prefer_hosts against this branch's whole API server (bun 1.4.2, Postgres 16, two fake general hosts that heartbeat and mark their sandboxes running). After: run 20261214T150041-215874 on 163e8ff4a, large_on_preferred 3 + 3 of 3 + 3. Before: run 20261214T143621-51954b, the same server with the sandboxPrefer spread removed, 1 of 3 in round 1 (the check stops there)."
+    },
+    {
+      "name": "1 vCPU creates on the preferred host while the org prefers it with minimum 2 (placed as before)",
+      "unit": "creates",
+      "after": 2,
+      "n": 12,
+      "where": "local",
+      "source": "the same giga run 20261214T150041-215874 on 163e8ff4a: small_on_preferred 1 + 1 of 6 + 6"
+    },
+    {
+      "name": "SHA-256 MB/s per vCPU, 1-8 vCPU sandboxes: EPYC 7452 (before, placed by turn) vs 9950X3D (after, preferred)",
+      "unit": "MB/s",
+      "before": 778.1,
+      "after": 1760.2,
+      "n_before": 18,
+      "n_after": 18,
+      "where": "prod",
+      "source": "multiCorePerVcpuMBps of every task of three runs of the sandbox CPU benchmark in us-east (2026-12-12 05:42Z, 12-13 23:14Z, 12-14 06:03Z; a Kortix org), each task mapped to its host by its cpuModel and by sandboxes.host_id (read-only us-east DB: SELECT id, host_id, cpu, ram_mb, created_at FROM sandboxes WHERE org_id = the benchmark org AND created_at in the run window); median per host"
+    },
+    {
+      "name": "8 vCPU clone + install + typecheck task time: EPYC 7452 (before) vs 9950X3D (after)",
+      "unit": "ms",
+      "before": 71920,
+      "after": 42927,
+      "n_before": 4,
+      "n_after": 5,
+      "where": "prod",
+      "source": "totalMs of every task of three runs of the 8 vCPU / 16 GB build benchmark in us-east (2026-12-12 05:46Z, 12-13 23:17Z, 12-14 06:05Z; a Kortix org), mapped to hosts by cpuModel and sandboxes.host_id as above; median per host"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxPreferHosts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a local migrated Postgres 16 bun test ./src/sandboxPreferHosts.int.test.ts (bun 1.4.2): 5 pass, 0 fail. Unset; no minimum; minimum 4, zone:, stored 1; other org, [], browser create; full/cordoned/draining/unhealthy preferred host",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the sandboxPrefer spread removed from the create's placement request: 3 pass, 2 fail; the list with no minimum read [R, R, R, R] (want [R, P, P, P]) and the minimum-4 case put 4 and 8 vCPU on R (want P)."
+    },
+    {
+      "id": "apps/api/src/sandboxPreferHosts.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxPreferHosts.test.ts (bun 1.4.2): 3 pass, 0 fail, 71 expects with fallbackFloor.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_placement_prefer_hosts.py::placement.sandbox_prefer_hosts",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=the rig's targets.json python3 verify/giga/giga.py run --target rig --check placement.sandbox_prefer_hosts: PASS 107.6 s, run 20261214T150041-215874 on 163e8ff4a (local rig: this branch's API server, two fake general hosts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same rig, server with the sandboxPrefer spread removed (run 20261214T143621-51954b): FAIL, sandboxPreferHosts [host_rig_p], minimum 2: 2 of 3 2 vCPU creates landed elsewhere."
+    },
+    {
+      "id": "verify/giga/test_placement_prefer_hosts.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_placement_prefer_hosts test_serial_pool: 34 tests OK",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "163e8ff4a83a5e2e57a8279ab9c97c0e8c10ff9f",
+      "result": "pass",
+      "detail": "Locally on this commit: tsc --noEmit clean; sandboxPreferHosts unit 3/0 and int 5/0; browsers/preferHosts.int 9/0; orgOverridePatch.int 8/0; config.validate 34/0; scheduler.burstSpread 23/0; 16 api guard and lint files 0 fail; giga placement.sandbox_prefer_hosts PASS on the local rig.",
+      "source": "the commands in tests[] plus cd apps/api && bunx tsc --noEmit (bun 1.4.2, Postgres 16 in Docker)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate run on this head, and the giga check on the load lane",
+      "why": "The lane runs the release's verify/giga at the pre-prod gate on staging's head after merge; agents do not roll the lane for a PR head. The check is serial, needs the lane's two general hosts and the operator key, both of which the lane has."
+    },
+    {
+      "what": "the benchmark scores in Prod us-east with the setting on",
+      "why": "Turning it on is a Production org-override change, which this PR does not make. Rescored per host from the runs above with the benchmark's own scoring: CPU bench 28.5 on the EPYC, 47.8 on the 9950X3D; build bench 63.6 and 78.2."
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxPreferHosts and sandboxPreferHostsMinCpu with the org-overrides PATCH ({\"unset\":[...]}), or revert this PR; no migration.",
+  "links": [
+    "apps/api/src/sandboxPreferHosts.ts",
+    "apps/api/src/browsers/preferHosts.ts",
+    "evidence/4294-browsers-prefer-hosts.json"
+  ]
+}

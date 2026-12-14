@@ -1,12 +1,12 @@
 ---
 icon: RefreshCw
 title: Volume history
-description: Browse a volume's versions, tag one, restore it, or fork a new volume from it.
+description: Browse a volume's versions, tag one, restore it, or branch a new volume from it.
 ---
 
-Every volume keeps versions of its files. A commit is one version, a tag names one, `restore` brings one back and `fork` starts a new volume from one.
+Every volume keeps versions of its files. A commit is one version, a tag names one, `restore` brings one back, and a [branch](volumes-branches.md) starts a new volume from one.
 
-Open a volume in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes) to browse its versions, tag one, restore it or fork it.
+Open a volume in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes) to browse its versions, tag one, restore it or branch from it.
 
 ## List versions
 
@@ -70,23 +70,7 @@ On a Drive, every mount sees the restore at once, and `"path": "/config"` restor
 
 ## Fork a volume
 
-Fork a volume by naming the new volume and the version to start from. The fork shares the source's data instead of copying it.
-
-```ts
-const copy = await vol.fork("data-experiment", { at: "before-migration" });
-```
-```python
-copy = vol.fork("data-experiment", at="before-migration")
-```
-```bash
-pt vol fork data data-experiment --at before-migration
-```
-```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
-```
-
-Without `at`, the fork starts from the newest version. A fork counts as a new volume toward your limits.
+Start a new volume from any version. See [Branches](volumes-branches.md).
 
 ## Read an older version
 
@@ -208,3 +192,8 @@ done = vol.redact(["vc_..."], reason="A credential was written by mistake", conf
 | `volume_changed` | 409 | The volume got a new version, or a kept version changed, while a redaction ran. Nothing changed. Retry. |
 | `version_changed` | 409 | A restore or fork copied a version whose image a redaction replaced meanwhile. Retry. |
 | `base_changed` | 409 | A write or a mount was built on a version's image that a redaction replaced. Retry. |
+
+## See also
+
+- [Branches](volumes-branches.md): start a new volume from a version
+- [Volumes](volumes.md): create, mount and share volumes

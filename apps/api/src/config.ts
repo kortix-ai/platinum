@@ -461,6 +461,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers: the pooled browsers of each of one org's buckets kept off its preferred hosts, in place of
   // browsers.warm_pool_fallback_floor (browserWarmPoolFallbackFloorFor, browsers/preferHosts.ts).
   'browserWarmPoolFallbackFloor',
+  // Sandboxes: the hosts one org's plain creates of sandboxPreferHostsMinCpu vCPUs or more (2 at the least)
+  // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference.
+  'sandboxPreferHosts', 'sandboxPreferHostsMinCpu',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
@@ -660,6 +663,17 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'browserPreferHosts') {
         const bad = preferHostsError(raw);
         if (bad) return `${at}.browserPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'sandboxPreferHosts') {
+        const bad = preferHostsError(raw);
+        if (bad) return `${at}.sandboxPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'sandboxPreferHostsMinCpu') {
+        // A whole number; one under SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR is stored but read as the floor
+        // (sandboxPreferHostsFor). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.sandboxPreferHostsMinCpu must be a whole number of vCPUs, got ${j(raw)}`;
         continue;
       }
       if (field === 'browserRegion') {
@@ -1419,6 +1433,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Root volumes (create option root_volume). Rollout switch: per-org limits.org_overrides[orgId].rootVolume stays.', internal: true },
   'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Exclusive mounts (the work volume). Dormant; per-org exclusiveMounts stays.', internal: true },
   'flags.net_locks_create_first': { type: 'boolean', default: false, category: 'flags', description: 'PERF: on every host, a VM start\'s two host-wide network critical sections (the egress meter bind and the anti-spoof bridge staging, ~1 ms each as native netlink) go ahead of queued TAP teardowns (host-agent netlocks_create_first.go). A teardown (a delete, a stop, a failed start) holds the same two locks for its nft processes, ~34 ms and ~31 ms per teardown on prod us-node1\'s ruleset, so when a burst\'s early sandboxes are deleted while later ones start, every start waited for the whole queue: Prod us-east c100 burst 2026-12-14 06:33Z, restoreClone attach= 2-10 ms before the first deletes reached the hosts and 250-1235 ms after (p90 914 ms over 100, restoreClone TOTAL p90 1,519 ms against ~220 ms alone). On: a teardown step lets queued starts take the lock first and stops yielding after 2 s; every critical section and every other holder is unchanged. Reaches hosts on the next heartbeat (5 s); an older agent ignores the field. The restoreClone TOTAL line says which order its attach ran under (netlocks=first|fifo). OFF = the plain lock order, as before.' },
+  'flags.ch_exit_evidence': { type: 'boolean', default: false, category: 'flags', description: 'Carry a hypervisor exit wait status from the host death watcher into the ch_died host event and its grouped error (KRTX-3466). No guest log text is sent. Global: hosts learn it on their next heartbeat; older hosts omit the detail and older control planes ignore it. OFF keeps the legacy event context and completion payload.' },
   'flags.template_eviction_serialized': { type: 'boolean', default: false, category: 'flags', description: 'Template cache eviction never unlinks a directory that a CAS materialization is writing (KRTX-4556). On: a template.evict command (DELETE /v1/templates/:id) waits up to 100 s for the writer, then moves the directory to vms-trash, whose worker deletes it; a wait is recorded as a template_evict_deferred host event (info), and a writer still busy after 100 s fails the command as deferred (a warning, no page; one retry). The heartbeat\'s orphan reap skips a busy directory and tries again on a later heartbeat. Off (the default): both unlink at once, as before. Global: template directories on a host are shared by every org. Hosts read it from the next command or heartbeat; older host agents ignore it.' },
   'flags.template_publish_prewarm': { type: 'boolean', default: false, category: 'flags', description: 'Pre-assemble a NEW template on every eligible host when it is published (templatePrewarm.ts prewarmFreshTemplates), so the first create on each host clones a ready rootfs instead of fetching and assembling it. Lane 2026-10-17: the first creates after a new 2 GB template took 10-16 s (4-5x warm) because every host pulled it inside the first wave. Bounded: templates created in the last 2 h whose org spawned from any of its templates in the last 24 h (or global ones), newest first; general-pool, healthy hosts under 75% data disk; one template.materialize in flight per host; at most 6 publish prewarms per host per hour and 8 in flight per region; once per (host, template). The host runs it in its background heavy-op slot, behind any user create. Per-org: limits.org_overrides[orgId].templatePublishPrewarm = true/false.' },
   'flags.vol_async_index_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. A single writer commits without its file index. Dormant; per-org volAsyncIndex stays.', internal: true },
@@ -2159,6 +2174,7 @@ export const K = {
   TEMPLATE_COMPACT: 'flags.template_compact',
   BROWSER_PROXY_PRESTART: 'flags.browser_proxy_prestart',
   BROWSER_TEMPLATE_DENSIFY: 'flags.browser_template_densify',
+  CH_EXIT_EVIDENCE: 'flags.ch_exit_evidence',
   TEMPLATE_EVICTION_SERIALIZED: 'flags.template_eviction_serialized',
   NET_LOCKS_CREATE_FIRST: 'flags.net_locks_create_first',
   RESTORE_FAST_NET: 'flags.restore_fast_net',
@@ -3342,6 +3358,30 @@ export function browserPreferHostsFor(orgId: string | null | undefined): string[
     const list = own !== undefined ? own : cfgJson<unknown>(K.BROWSERS_PREFER_HOSTS);
     return preferHostsError(list) ? [] : (list as string[]);
   } catch { return []; }
+}
+
+/** limits.org_overrides[org].sandboxPreferHostsMinCpu's floor, and its value when unset: a create of fewer vCPUs
+ *  (the 1 vCPU shape every create burst uses) never takes the org's preferred hosts, whatever is stored. */
+export const SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR = 2;
+/** The largest sandboxPreferHostsMinCpu the admin PATCH takes (a tier's maxCpu is at most 16). */
+export const SANDBOX_PREFER_HOSTS_MIN_CPU_MAX = 64;
+
+/**
+ * One org's sandbox host preference (sandboxPreferHosts.ts): its limits.org_overrides[org].sandboxPreferHosts
+ * list, and the fewest vCPUs a create needs to take it (sandboxPreferHostsMinCpu, never under
+ * SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR). Null when the org has none: unset, [], malformed, or a config read that
+ * fails. There is no global list: the preference is a per-org grant. Never throws.
+ */
+export function sandboxPreferHostsFor(orgId: string | null | undefined): { hosts: string[]; minCpu: number } | null {
+  if (!orgId) return null;
+  try {
+    const own = (cfgJson<Record<string, { sandboxPreferHosts?: unknown; sandboxPreferHostsMinCpu?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    const list = own?.sandboxPreferHosts;
+    if (list === undefined || preferHostsError(list) || !(list as string[]).length) return null;
+    const raw = own?.sandboxPreferHostsMinCpu;
+    const minCpu = typeof raw === 'number' && Number.isSafeInteger(raw) ? Math.max(SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR, raw) : SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR;
+    return { hosts: list as string[], minCpu };
+  } catch { return null; }
 }
 
 /** The shape of a region name in limits.org_overrides[org].browserRegion. */
@@ -5153,6 +5193,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // sandboxPreferHostsFor reads a value under the floor as the floor, so an operator would see one number stored
+  // and get another: refused here, as browserWarmPoolSize is. The list is judged by validateOrgOverrides below.
+  if (set.sandboxPreferHostsMinCpu !== undefined) {
+    const v = set.sandboxPreferHostsMinCpu;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR || v > SANDBOX_PREFER_HOSTS_MIN_CPU_MAX) {
+      throw new Error(`set.sandboxPreferHostsMinCpu must be an integer from ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR} to ${SANDBOX_PREFER_HOSTS_MIN_CPU_MAX} (a 1 vCPU create never takes the preference; unset it for ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR}), got ${JSON.stringify(v)}`);
     }
   }
   // browserVcpuFor reads anything but 4 as 2: refused here, so a number stored is the size given.
