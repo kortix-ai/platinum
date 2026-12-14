@@ -1,0 +1,44 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-disk-labels",
+  "pr": 4539,
+  "commit": "1147418e18da51d01d2f7663b8d0f4a29d01a114",
+  "claim": "pt vol create help maps sharedfs to Drive and block to Disk.",
+  "metrics": [
+    {
+      "name": "cli_volume_labels",
+      "unit": "labels",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py cli (local Ctx calling checks_cli_volume_labels.volume_labels with two REST fixtures, sharedfs and block with sync_mode drive on port 3194)"
+    }
+  ],
+  "tests": [
+    {
+      "kind": "giga",
+      "id": "verify/giga/checks_cli_volume_labels.py::cli.volume_labels",
+      "command": "PYTHONPATH=verify/giga python3 ../run.py cli (local Ctx calling checks_cli_volume_labels.volume_labels with two REST fixtures, sharedfs and block with sync_mode drive on port 3194)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The help on a00ac2b95 contained neither product label and the list omitted the type column."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "1147418e18da51d01d2f7663b8d0f4a29d01a114",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py cli (local Ctx calling checks_cli_volume_labels.volume_labels with two REST fixtures, sharedfs and block with sync_mode drive on port 3194)",
+      "result": "pass",
+      "detail": "pt vol create help maps sharedfs to Drive and block to Disk."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Deployed behavior",
+      "why": "The check ran locally against a development build with synthetic data before merge."
+    }
+  ],
+  "rollback": "Revert the naming change on main. No stored data changes."
+}
