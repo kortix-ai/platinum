@@ -45,6 +45,23 @@ function api(files: Record<string, Uint8Array>, precise = false) {
 }
 
 describe('volume tools', () => {
+  it('volume_list distinguishes a Drive from a Disk even when both sync modes are drive', async () => {
+    const volumes = [
+      { ...VOL, type: 'sharedfs' },
+      { ...VOL, id: 'vol_01J0000000000000000000000B', name: 'cache', type: 'block' },
+    ];
+    const fetch = (async () => json(200, { volumes, next_cursor: null })) as typeof globalThis.fetch;
+    const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch }));
+    try {
+      const result = await callTool(client, 'volume_list', {});
+      const lines = result.text.split('\n').map((line) => line.trim().split(/\s+/));
+      expect(lines.map(([name, , type]) => [name, type])).toEqual([['data', 'Drive'], ['cache', 'Disk']]);
+      expect(result.structuredContent).toMatchObject({ volumes: [{ sync_mode: 'drive' }, { sync_mode: 'drive' }] });
+    } finally {
+      await close();
+    }
+  });
+
   it.each([false, true])('an unknown commit or mount is named as such, never as a missing sandbox (code %p)', async (precise) => {
     const { client, close } = await connectServer(api({}, precise).pt, { permissions: ALL_PERMISSIONS });
     for (const [tool, args] of [
