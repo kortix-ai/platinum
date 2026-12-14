@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volEarlyCleanCommitEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -26,6 +26,7 @@ import { captureMessage } from '../observability';
 import { VOL_V_ASYNC_INDEX, VOL_V_CHUNK_BEHIND, VOL_V_DRIVE_LOG, VOL_V_DRIVE_LOG_SUBDIR, VOL_V_FSYNC, VOL_V_INLINE_META } from './meta';
 import { hostVolV } from './fastack';
 import { denseRecipesAllowed } from './denseRecipes';
+import { volEarlyCleanCommitEnabled } from '../config';
 import { boolField } from './validate';
 import { directoryMatters, throwIfElsewhere, volumeElsewhere } from './directory';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';

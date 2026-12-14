@@ -231,7 +231,7 @@ const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePe
 // appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
 // description). A validator that only understood numbers would reject the
 // documented dark-launch value {"apps": false}.
-const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volEarlyCleanCommit', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'volOneSyncMode', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
 // on one org (never in a tier bundle). residentialProxy grants or refuses the
@@ -324,7 +324,7 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'auditMaxRows', 'auditMaxAgeDays', 'maxTemplateSizeMb',
   // Live runner VMs one org may have at once (orgMaxRunners).
   'maxRunners',
-  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volEarlyCleanCommit', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
+  'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'volMaxCount', 'volMaxGiB', 'volCommitsPerMinute', 'volMaxMountsPerSandbox', 'volMaxStoredGiB', 'volSubPathMaxGiB',
   'sfsWriteOpsPerSec',
   'templatePublishPrewarm',
   // ptxp-v2 P1: the index off the save path, and the enforced work RPO.
@@ -3923,6 +3923,9 @@ function volOrgFlag(orgId: string, field: string, flag: () => boolean): boolean 
   if (override === false) return false;
   return flag();
 }
+
+ORG_BOOL_FIELDS.add('volEarlyCleanCommit');
+ORG_OVERRIDE_PATCH_FIELDS.add('volEarlyCleanCommit');
 
 /** Permit API checkpoints to confirm an already saved guest before the next save slot. */
 export function volEarlyCleanCommitEnabled(orgId: string): boolean {
