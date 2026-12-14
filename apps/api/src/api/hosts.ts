@@ -3343,6 +3343,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
+      chExitEvidence: cfgBool(K.CH_EXIT_EVIDENCE),
       serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
@@ -3967,7 +3968,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           kind: 'ch_died',
           severity: 'error',
           message: u.errorMessage ?? 'CH process exited unexpectedly',
-          context: { synthetic: true },
+          // Only this synthetic report uses chExit. Other command results,
+          // old agents and malformed optional evidence keep the old context.
+          context: { synthetic: true, ...(cfgBool(K.CH_EXIT_EVIDENCE) && typeof body.result?.chExit === 'string'
+            ? { chExit: body.result.chExit.slice(0, 256) } : {}) },
         });
         console.warn(`[hosts] synthetic CH-death applied: ${u.sandboxId} → failed-start (host=${hostId})`);
         // A CH that died while it restored a relocated memory resume (the rig

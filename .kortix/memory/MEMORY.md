@@ -159,3 +159,7 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   its existing page; no repo, ref, credential or raw output. Command-boundary
   test: `TestGitFailureReasonAtCommandBoundary`; giga isolated-handler replay:
   `template.git_failure_reason_candidate`. Neither proves the old incident fixed.
+
+## CH death investigations: preserve the grouped event's wait status (KRTX-3466, 2026-12-14)
+
+`watchCHExit` knows the child wait status; `watchCHByPid` can only say recovered/unknown. The synthetic `/commands/complete` used to discard both: `ch_died` had only `synthetic=true`. A seven-day Dev read found 45 grouped CP events and only 11 detailed host messages, all `exit status 0`; that does not prove a tracked guest's disappearance is expected. Do not mute the page or change lifecycle on that evidence. `flags.ch_exit_evidence` (default off) carries the bounded status, not guest-controlled ch.log, into the durable grouped event. Enforced by `TestCHDeathCompletionEvidence` and `hosts.ch-exit-evidence.int.test.ts`; live crash/root-cause and quiet-window proof remain unverified.

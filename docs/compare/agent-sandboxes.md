@@ -57,3 +57,9 @@ Vendor startup claims are not comparable measurements. Cloudflare says cold star
 - **Choose Northflank** when its free allowance across two services, two jobs and a database fits a small application alongside sandbox execution. Its listed cloud CPU rate is lower than the other CPU list rates in this table, but pause ends processes and discards ephemeral files. BYOC is shared with other providers; include its management fee and your cloud bill ([pricing](https://northflank.com/pricing); checked November 2026).
 - **Choose Platinum** when Cloud Hypervisor isolation, explicit memory-preserving stop/start and disk-only forks fit the agent. For existing Daytona integrations, read the [Daytona SDK compatibility docs](/docs/sdk/daytona) and [Daytona comparison](/docs/compare/daytona-alternative).
 - **Choose Vercel Sandbox** when Firecracker isolation with Vercel's managed environment and active-CPU billing fits the application. Persistent sandboxes can resume across sessions; the session ceiling is not a workspace lifetime ceiling ([overview](https://vercel.com/docs/sandbox), [limits](https://vercel.com/docs/sandbox/pricing); checked November 2026).
+
+## Related reading
+
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): compare file visibility and follow a production handoff between sandboxes.
+- [What a stopped sandbox keeps](/blog/stop-keeps-memory): follow a running process through stop and start.
+- [Cloudflare Sandbox alternatives](/blog/cloudflare-sandbox-alternatives): compare idle lifecycle behavior for agent workloads.
