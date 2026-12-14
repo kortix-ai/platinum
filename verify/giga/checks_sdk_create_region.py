@@ -19,10 +19,13 @@ packages/sdk-ts):
    /v1/regions does not list skips instead of failing: capacity, not the feature, can hide a region.
 
 sdk.create_region_every_host, raw HTTP: the SDK asks GET /v1/me of every host of its region map at once (the
-default host and each GET /v1/regions api_url regionalHost() accepts) and the first answer naming a create region
-decides, so every one of those hosts must answer the same create_region and browser_create_region for the same key.
-On a single-region API the map is the default host alone: one read, the same as before. A field one host leaves
-out (its template read took over 500 ms) decides nothing in the SDK, so only two values that differ fail.
+default host, the hosted API's seed hosts, and each GET /v1/regions api_url regionalHost() accepts) and the first
+answer naming a create region releases the creates, so every one of those hosts must answer the same create_region
+and browser_create_region for the same key. On a single-region API the map is the default host alone: one read, the
+same as before. A field one host leaves out (its template read took over 500 ms) is filled from another host's
+answer in the SDK, never contradicted, so only two values that differ fail; they are read again after a config
+refresh first (each control plane reloads settings every 20 s). A regional host that cannot be reached is noted, not
+failed: the SDK marks it down and skips it.
 """
 from __future__ import annotations
 
@@ -30,7 +33,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from core import Fail, Skip, check
+from core import Fail, Skip, check, request_pause
 
 DEFAULT_ALIAS = "pt-base"
 READS = 3
@@ -110,6 +113,11 @@ def create_region(ctx):
 # The shape of a region name the SDK accepts from GET /v1/me (packages/sdk-ts/src/regional.ts REGION_NAME).
 _REGION_NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 _FIELDS = ("create_region", "browser_create_region")
+# The hosted API's seed (packages/sdk-ts/src/regional.ts KNOWN_REGIONAL_HOSTS): in the SDK's map whether or not
+# GET /v1/regions lists the region (it leaves out a region without a placeable host that second).
+_SEED = {"https://api.platinum.dev": ("https://us-east.api.platinum.dev",)}
+# app_config reloads every 20 s on each control-plane node (apps/api/src/config.ts REFRESH_MS).
+_SETTLE_S = 25
 
 
 def _loopback(host):
@@ -143,11 +151,22 @@ def _sdk_host(home, origin):
 
 
 def _create_regions(ctx, origin):
-    """GET /v1/me on one host with the target's key: (its answer's create regions, ms)."""
-    if origin == ctx.t.api.rstrip("/"):
-        code, me, ms = ctx.req("GET", "/v1/me")
+    """GET /v1/me on one host with the target's key: (its organization, its answer's create regions, ms), or None
+    when a regional host could not be reached twice (the SDK marks such a host down and skips it)."""
+    home = ctx.t.api.rstrip("/")
+    for attempt in range(2):
+        if origin == home:
+            code, me, ms = ctx.req("GET", "/v1/me")
+        else:
+            # The bearer goes to this host on purpose (Ctx.req's base_url rule is for foreign endpoints): it is a host
+            # of the SDK's own region map, which sends the same credential there.
+            code, me, ms = ctx.req("GET", "/v1/me", base_url=origin, headers={"Authorization": f"Bearer {ctx.t.key}"})
+        if code != 0 or origin == home:
+            break
+        if attempt == 0:
+            request_pause(ctx, 2)
     else:
-        code, me, ms = ctx.req("GET", "/v1/me", base_url=origin, headers={"Authorization": f"Bearer {ctx.t.key}"})
+        return None
     if code != 200 or not isinstance(me, dict) or not me.get("orgId"):
         raise Fail(f"GET {origin}/v1/me -> HTTP {code}: {str(me)[:200]}")
     for f in _FIELDS:
@@ -175,7 +194,9 @@ def create_region_every_host(ctx):
     code, regions, _ = ctx.req("GET", "/v1/regions")
     if code != 200 or not isinstance(regions, list):
         raise Fail(f"GET /v1/regions -> HTTP {code}: {str(regions)[:200]}")
-    hosts, refused = [home], []
+    hosts, refused, unreached = [home], [], []
+    for o in _SEED.get(home, ()):
+        hosts.append(o)
     for r in regions:
         url = r.get("api_url") if isinstance(r, dict) else None
         if not isinstance(url, str) or url.strip().rstrip("/") == home:
@@ -186,17 +207,22 @@ def create_region_every_host(ctx):
         elif o not in hosts:
             hosts.append(o)
     answers, org = {}, None
-    for attempt in range(2):
-        for o in hosts:
-            got_org, answers[o], ms = _create_regions(ctx, o)
+    for attempt in range(3):
+        for o in list(hosts):
+            got = _create_regions(ctx, o)
+            if got is None:
+                hosts.remove(o)
+                unreached.append(o)
+                continue
+            got_org, answers[o], ms = got
             if org is not None and got_org != org:
                 raise Fail(f"{o} answered GET /v1/me for org {got_org}, {hosts[0]} for {org}: not the same caller")
             org = got_org
             ctx.time("create_region_read_" + (urlsplit(o).hostname or o).split(".")[0], ms)
         if not _disagree(answers):
             break
-        if attempt == 0:
-            time.sleep(2)   # a setting changed between two reads: read every host again once
+        if attempt < 2:
+            request_pause(ctx, _SETTLE_S)   # a setting changed between two reads: read every host again
     bad = _disagree(answers)
     if bad:
         raise Fail(f"hosts of the region map answer GET /v1/me differently: {bad}; the SDK takes the first answer, "
@@ -208,6 +234,8 @@ def create_region_every_host(ctx):
             ctx.metric(f, named.pop())
     if refused:
         ctx.note(f"GET /v1/regions names {refused}, which the SDK never sends a credential to (not under {home})")
+    if unreached:
+        ctx.note(f"{unreached} could not be reached twice: the SDK marks such a host down and asks the others")
     if len(hosts) == 1:
         ctx.note(f"one host in the SDK's region map ({home}): the lookup reads GET /v1/me there alone, as before; "
                  f"it answered {answers[home]}")

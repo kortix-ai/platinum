@@ -2,6 +2,8 @@
 (the hosts the TypeScript SDK's region map would hold, regional.ts regionalHost()), that it never sends the key
 elsewhere, that a single-region API passes on the default host alone, and that two hosts naming different create
 regions fail. They do not replace the live check."""
+import os
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -46,7 +48,7 @@ def me(create=None, browser=None, org="org_1"):
 
 class EveryHost(unittest.TestCase):
     def run_check(self, ctx):
-        with patch.object(cr.time, "sleep", lambda s: None):
+        with patch.object(cr, "request_pause", lambda ctx, s: None):
             cr.create_region_every_host(ctx)
 
     def test_two_hosts_that_agree_pass(self):
@@ -64,9 +66,27 @@ class EveryHost(unittest.TestCase):
         self.assertIn("one host", ctx.notes[-1])
 
     def test_no_regions_listed_still_reads_the_default_host(self):
-        ctx = FakeHosts(HOME, [], {HOME: me()})
+        dev = "https://api-dev.platinum.dev"
+        ctx = FakeHosts(dev, [], {dev: me()})
         self.run_check(ctx)
-        self.assertEqual(ctx.asked, [HOME])
+        self.assertEqual(ctx.asked, [dev])
+
+    def test_the_hosted_seed_is_read_when_regions_leaves_it_out(self):
+        ctx = FakeHosts(HOME, [{"region": "eu-west", "api_url": HOME}], {HOME: me("us-east"), US: me("us-east")})
+        self.run_check(ctx)
+        self.assertEqual(ctx.asked, [HOME, US])
+
+    def test_an_unreachable_regional_host_is_noted_after_a_second_try(self):
+        ctx = FakeHosts(HOME, [], {HOME: me("us-east"), US: lambda n: (0, {"error": "connection refused"})})
+        self.run_check(ctx)
+        self.assertEqual(ctx.asked, [HOME, US, US])
+        self.assertIn("could not be reached", ctx.notes[0])
+        self.assertEqual(ctx.metrics["create_region_hosts"], 1)
+
+    def test_an_unreachable_default_host_fails(self):
+        ctx = FakeHosts(HOME, [], {HOME: lambda n: (0, {"error": "connection refused"}), US: me("us-east")})
+        with self.assertRaisesRegex(Fail, "HTTP 0"):
+            self.run_check(ctx)
 
     def test_hosts_the_sdk_refuses_are_never_asked(self):
         refused = ["https://evil.example", "https://sa-east.platinum.dev", "http://us-west.api.platinum.dev",
@@ -76,16 +96,17 @@ class EveryHost(unittest.TestCase):
         self.run_check(ctx)
         self.assertEqual(ctx.asked, [HOME, US])
         self.assertIn("never sends a credential", ctx.notes[0])
+        self.assertEqual(sorted(cr._SEED[HOME]), [US])
 
     def test_a_field_one_host_leaves_out_decides_nothing(self):
         ctx = FakeHosts(HOME, [{"region": "us-east", "api_url": US}], {HOME: me("us-east", "us-east"), US: me(browser="us-east")})
         self.run_check(ctx)
 
-    def test_two_hosts_naming_different_regions_fail_after_one_more_read(self):
+    def test_two_hosts_naming_different_regions_fail_after_two_more_reads(self):
         ctx = FakeHosts(HOME, [{"region": "us-east", "api_url": US}], {HOME: me("eu-west"), US: me("us-east")})
         with self.assertRaisesRegex(Fail, "differently"):
             self.run_check(ctx)
-        self.assertEqual(ctx.asked, [HOME, US, HOME, US])
+        self.assertEqual(ctx.asked, [HOME, US] * 3)
 
     def test_a_disagreement_that_heals_on_the_second_read_passes(self):
         ctx = FakeHosts(HOME, [{"region": "us-east", "api_url": US}],
@@ -107,6 +128,12 @@ class EveryHost(unittest.TestCase):
         ctx = FakeHosts(HOME, [{"region": "us-east", "api_url": US}], {HOME: me("us-east"), US: me("us-east", org="org_2")})
         with self.assertRaisesRegex(Fail, "not the same caller"):
             self.run_check(ctx)
+
+    def test_seed_mirrors_the_sdk(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "packages", "sdk-ts", "src", "regional.ts")).read()
+        block = re.search(r"KNOWN_REGIONAL_HOSTS[^=]*= Object\.freeze\(\{(.*?)\}\)", src, re.S).group(1)
+        hosts = set(re.findall(r"'(https://[^']+)'", block))
+        self.assertEqual(set(cr._SEED[HOME]), hosts - {HOME})
 
     def test_sdk_host_mirrors_regional_host(self):
         self.assertEqual(cr._sdk_host(HOME, US + "/"), US)

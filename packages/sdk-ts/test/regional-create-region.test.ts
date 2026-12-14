@@ -38,6 +38,8 @@ function recorder(handler: Handler) {
       signal: init?.signal,
     };
     calls.push(call);
+    // As fetch does: a request whose signal already fired is never sent.
+    if (call.signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     return handler(call);
   }) as typeof globalThis.fetch;
   const seen = () => calls.map((c) => `${c.method} ${c.origin}${c.path}${c.body?.region ? ' ' + c.body.region : ''}`);
@@ -158,21 +160,22 @@ describe('a fresh client\'s first burst', () => {
 
 describe('falls back to what it did before', () => {
   test.each([
-    ['a 500', () => json(500, { code: 'internal', error: 'x' })],
-    ['a 404 (an API without the route)', () => json(404, { code: 'not_found', error: 'no such route' })],
-    ['a connection that never opened', () => refused()],
-    ['an answer without the fields (an API before them)', () => json(200, { orgId: 'org_1', role: 'org' })],
-    ['a value that is not a region name', () => json(200, { create_region: 'https://evil.example', browser_create_region: 42 })],
-    ['not JSON', () => new Response('<html>oops</html>', { status: 200 })],
-  ])('%s on every host: one round, and the burst goes to the default host, region-less', async (_n, me) => {
+    ['a 500', () => json(500, { code: 'internal', error: 'x' }), US],
+    ['a 404 (an API without the route)', () => json(404, { code: 'not_found', error: 'no such route' }), US],
+    // The read could not connect to us-east: it is marked down, as after any call, so the next create stays home.
+    ['a connection that never opened', () => refused(), HOME],
+    ['an answer without the fields (an API before them)', () => json(200, { orgId: 'org_1', role: 'org' }), US],
+    ['a value that is not a region name', () => json(200, { create_region: 'https://evil.example', browser_create_region: 42 }), US],
+    ['not JSON', () => new Response('<html>oops</html>', { status: 200 }), US],
+  ])('%s on every host: one round, and the burst goes to the default host, region-less', async (_n, me, next) => {
     const r = recorder(prod(me));
     const c = hosted(r.fetch);
     await Promise.all(Array.from({ length: 10 }, () => c.sandboxes.create({})));
     expect(r.meHosts()).toEqual(ROUND);
     expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual(Array(10).fill(`${HOME} -`));
-    // The first answer taught where they land, as before: the next goes to us-east.
+    // The first answer taught where they land, as before: the next goes to us-east, unless it is down.
     await c.sandboxes.create({});
-    expect(r.seen().at(-1)).toBe(`POST ${US}/v1/sandboxes us-east`);
+    expect(r.seen().at(-1)).toBe(next === US ? `POST ${US}/v1/sandboxes us-east` : `POST ${HOME}/v1/sandboxes`);
     expect(r.meHosts()).toEqual(ROUND);
   });
 
@@ -205,8 +208,8 @@ describe('falls back to what it did before', () => {
     await c.sandboxes.create({});
     expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual([`${HOME} -`, `${US} us-east`]);
     expect(r.meHosts()).toEqual(ROUND);
-    // The answer decided: the default host's read, still open, was aborted.
-    expect(r.me().find((x) => x.origin === HOME)!.signal!.aborted).toBe(true);
+    // A regional answer never aborts the default host's read: its answer, when it comes, stands.
+    expect(r.me().find((x) => x.origin === HOME)!.signal!.aborted).toBe(false);
   });
 
   test('the wait for the read does not use up the create\'s retries: a short timeout, a read that hangs, a retryable 503', async () => {
@@ -267,15 +270,26 @@ describe('every host of the region map, at once: the first answer that names a c
     return (c) => c.path === '/v1/me' ? me[c.origin](c) : base(c);
   };
 
-  test(`a slow default host (400 ms, as from a US client) does not hold the burst: us-east answers first, all ${N} creates go there, the default host's read is aborted`, async () => {
-    const r = recorder(perHost({ [HOME]: (c) => after(c, 400, named), [US]: (c) => after(c, 1, named) }));
+  test(`a slow default host (400 ms, as from a US client) does not hold the burst: all ${N} creates leave for us-east before it answers`, async () => {
+    const events: string[] = [];
+    let homeAnswered: () => void = () => {};
+    const heard = new Promise<void>((res) => { homeAnswered = res; });
+    const base = perHost({
+      [HOME]: (c) => after(c, 400, () => { events.push('default host answered'); homeAnswered(); return named(); }),
+      [US]: (c) => after(c, 1, named),
+    });
+    const r = recorder((c) => { if (c.method === 'POST') events.push('create sent'); return base(c); });
     const c = hosted(r.fetch);
-    const t0 = performance.now();
     await Promise.all(Array.from({ length: N }, (_, i) => c.sandboxes.create({ name: `s${i}` })));
-    expect(performance.now() - t0).toBeLessThan(300);
+    await heard;
+    expect(events).toEqual([...Array(N).fill('create sent'), 'default host answered']);
     expect(r.creates().map((x) => `${x.origin} ${x.body.region}`)).toEqual(Array(N).fill(`${US} us-east`));
     expect(r.meHosts()).toEqual(ROUND);
-    expect(r.me().map((x) => x.signal!.aborted)).toEqual([true, false]);
+    // The default host's read was not aborted: it answered, and agreed, so nothing changed.
+    expect(r.me().map((x) => x.signal!.aborted)).toEqual([false, false]);
+    await c.sandboxes.create({});
+    expect(r.seen().at(-1)).toBe(`POST ${US}/v1/sandboxes us-east`);
+    expect(r.meHosts()).toEqual(ROUND);
   });
 
   test('a slow regional host (400 ms, as from an EU client) does not hold it either: the default host decides, the us-east read is aborted', async () => {
@@ -292,7 +306,6 @@ describe('every host of the region map, at once: the first answer that names a c
     ['the default host answers 500, us-east names us-east', { [HOME]: () => json(500, { code: 'internal', error: 'x' }), [US]: (c: Call) => after(c, 5, named) }],
     ['the default host never connects, us-east names us-east', { [HOME]: () => refused(), [US]: (c: Call) => after(c, 5, named) }],
     ['us-east answers 401, the default host names us-east', { [HOME]: (c: Call) => after(c, 5, named), [US]: () => json(401, { code: 'unauthorized', error: 'x' }) }],
-    ['us-east never connects, the default host names us-east', { [HOME]: (c: Call) => after(c, 5, named), [US]: () => refused() }],
     ['us-east answers first without the fields (an API before them), the default host names us-east later', { [HOME]: (c: Call) => after(c, 20, named), [US]: (c: Call) => after(c, 1, bare) }],
     ['the default host answers first without the fields, us-east names us-east later', { [HOME]: (c: Call) => after(c, 1, bare), [US]: (c: Call) => after(c, 20, named) }],
     ['the default host answers first with a value that is not a region name, us-east names us-east later', { [HOME]: (c: Call) => after(c, 1, () => json(200, { create_region: 'https://evil.example' })), [US]: (c: Call) => after(c, 20, named) }],
@@ -302,6 +315,83 @@ describe('every host of the region map, at once: the first answer that names a c
     await Promise.all([...Array.from({ length: 5 }, () => c.sandboxes.create({})), c.browsers.create()]);
     expect(r.creates().map((x) => `${x.origin} ${x.body.region}`)).toEqual(Array(6).fill(`${US} us-east`));
     expect(r.meHosts()).toEqual(ROUND);
+  });
+
+  test('us-east never connects for the read, the default host names us-east: us-east is marked down, no create is sent there', async () => {
+    const r = recorder(perHost({ [HOME]: (c) => after(c, 5, named), [US]: () => refused() }));
+    const c = hosted(r.fetch);
+    await Promise.all([...Array.from({ length: 5 }, () => c.sandboxes.create({})), c.browsers.create()]);
+    expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual(Array(6).fill(`${HOME} -`));
+    expect(r.meHosts()).toEqual(ROUND);
+  });
+
+  test('the default host contradicts a regional answer (a lagging replica): the burst that waited followed us-east, every create after its answer follows the default host', async () => {
+    let homeAnswered: () => void = () => {};
+    const heard = new Promise<void>((res) => { homeAnswered = res; });
+    const r = recorder(perHost({
+      [HOME]: (c) => after(c, 30, () => { homeAnswered(); return json(200, { orgId: 'org_1', role: 'org', create_region: 'eu-west', browser_create_region: 'eu-west' }); }),
+      [US]: (c) => after(c, 1, named),
+    }));
+    const c = hosted(r.fetch);
+    await Promise.all([c.sandboxes.create({}), c.browsers.create()]);
+    await heard;
+    await new Promise((res) => setTimeout(res, 1));
+    await Promise.all([c.sandboxes.create({}), c.browsers.create()]);
+    expect(r.creates().map((x) => `${x.origin} ${x.path} ${x.body.region ?? '-'}`)).toEqual([
+      `${US} /v1/sandboxes us-east`, `${US} /v1/browsers us-east`,
+      // eu-west is the default host's own region: region-less, as before.
+      `${HOME} /v1/sandboxes -`, `${HOME} /v1/browsers -`,
+    ]);
+    expect(r.meHosts()).toEqual(ROUND);
+  });
+
+  test('a regional answer with one field releases the burst; the default host fills the other for the creates after it', async () => {
+    let homeAnswered: () => void = () => {};
+    const heard = new Promise<void>((res) => { homeAnswered = res; });
+    const r = recorder(perHost({
+      [HOME]: (c) => after(c, 30, () => { homeAnswered(); return named(); }),
+      // us-east's template read took over the server's 500 ms: it left create_region out.
+      [US]: (c) => after(c, 1, () => json(200, { orgId: 'org_1', role: 'org', browser_create_region: 'us-east' })),
+    }));
+    const c = hosted(r.fetch);
+    await Promise.all([c.sandboxes.create({}), c.browsers.create()]);
+    await heard;
+    await new Promise((res) => setTimeout(res, 1));
+    await c.sandboxes.create({});
+    expect(r.creates().map((x) => `${x.origin} ${x.path} ${x.body.region ?? '-'}`)).toEqual([
+      `${HOME} /v1/sandboxes -`, `${US} /v1/browsers us-east`, `${US} /v1/sandboxes us-east`,
+    ]);
+  });
+
+  test('a learned create refused for its region: a later answer of the default host does not set it again', async () => {
+    let homeAnswered: () => void = () => {};
+    const heard = new Promise<void>((res) => { homeAnswered = res; });
+    const base = perHost({ [HOME]: (c) => after(c, 30, () => { homeAnswered(); return named(); }), [US]: (c) => after(c, 1, named) });
+    const r = recorder((c) => {
+      if (c.method === 'POST' && c.origin === US) return json(403, { code: 'region_not_enabled', error: 'x', region: 'us-east' });
+      if (c.method === 'POST') return json(201, { id: `sbx_${++seq}`, state: 'running', host_id: 'h1' });
+      return base(c);
+    });
+    const c = hosted(r.fetch);
+    await c.sandboxes.create({});
+    await heard;
+    await new Promise((res) => setTimeout(res, 1));
+    await c.sandboxes.create({});
+    expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual([`${US} us-east`, `${HOME} -`, `${HOME} -`]);
+  });
+
+  test('one create\'s own abort ends only its wait: the round goes on for the creates beside it', async () => {
+    const r = recorder(perHost({ [HOME]: (c) => after(c, 400, named), [US]: (c) => after(c, 20, named) }));
+    const c = hosted(r.fetch);
+    const ac = new AbortController();
+    const mine = c.request('POST', '/v1/sandboxes', {}, { signal: ac.signal }).then(() => 'made', (e) => String(e?.message ?? e));
+    const theirs = Promise.all(Array.from({ length: 5 }, () => c.sandboxes.create({})));
+    setTimeout(() => ac.abort(), 2);
+    expect(await mine).toMatch(/aborted by caller/);
+    await theirs;
+    // Its own create stopped waiting before anything was learned; the others waited for us-east's answer.
+    expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual([`${HOME} -`, ...Array(5).fill(`${US} us-east`)]);
+    expect(r.me().map((x) => x.signal!.aborted)).toEqual([false, false]);
   });
 
   test('every host fails or answers without the fields: exactly as before, and a create\'s answer teaches', async () => {

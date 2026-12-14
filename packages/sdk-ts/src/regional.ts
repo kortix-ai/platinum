@@ -127,18 +127,26 @@
 //   - The read is asked of every host of the region map at once: the default
 //     host and each regional host (the seed or GET /v1/regions, so only hosts
 //     regionalHost() accepted; never one that is down), with the same
-//     credential the creates then take there. The first answer that names a
-//     create_region or browser_create_region decides, and the other reads are
-//     aborted. An answer that fails or names neither field decides nothing:
-//     the next one may. From a US client the default host took 227-543 ms to
-//     answer cold (TLS and the Atlantic) where us-east took 74 ms (Prod
-//     2026-12-14), and every create of a burst waited for it.
-//     /v1/me and both fields are global: every control plane builds them from
-//     the same organization settings and template rows (createRegion.ts). The
-//     one input that is not: a default template with no region lands where the
-//     create is received, so each host would name its own region. On Prod
-//     every template carries one (41 of 41 GET /v1/templates lists for a test
-//     organization, 2026-12-14), and the giga check
+//     credential the creates then take there. From a US client the default
+//     host took 227-543 ms to answer cold (TLS and the Atlantic) where us-east
+//     took 74 ms (Prod 2026-12-14), and every create of a burst waited for it.
+//     The first answer that names a create_region or browser_create_region
+//     releases the waiting creates. A field it leaves out (a server whose
+//     template read took over 500 ms) may come from a later regional answer;
+//     once both are known the other regional reads are aborted. An answer that
+//     fails or names neither field decides nothing; a regional host the read
+//     could not connect to is marked down, as after any call.
+//   - The default host's read is never aborted for a regional answer, and when
+//     it names a field its answer replaces what regional hosts said: exactly
+//     what the SDK learned before they were asked. Its control plane reads the
+//     home database; a regional one reads a logical-replication copy of the
+//     organization settings and templates (docs/multi-region-db.md) that can
+//     lag (a lost slot lasted ~18 h, 2026-12-10), and a default template with
+//     no region lands where the create is received, so each control plane
+//     names its own region for it (on Prod every template carries one: 41 of
+//     41 GET /v1/templates lists for a test organization, 2026-12-14). A
+//     landing the lookup taught from a value the default host changes is
+//     dropped: the creates after its answer follow it. The giga check
 //     sdk.create_region_every_host fails wherever two hosts of the map answer
 //     differently.
 //   - A create waits for the reads at most CREATE_REGION_READ_MS, at most its
@@ -351,6 +359,21 @@ export function createRegionKind(shape: string): 'sandboxes' | 'browsers' | null
   return tpl === '' || tpl === 'pt-base' ? 'sandboxes' : null;
 }
 
+const KINDS = ['sandboxes', 'browsers'] as const;
+
+/** One caller's CREATE REGION LOOKUP: until when it steers, the reads while the
+ *  creates wait on them, what the answers said, the landings recorded from it
+ *  (key → kind, so an answer of the default host can take them back), and the
+ *  kinds a learned create was refused for. */
+interface CreateRegionEntry {
+  until: number;
+  read: Promise<void> | null;
+  sandboxes?: string;
+  browsers?: string;
+  taught: Map<string, 'sandboxes' | 'browsers'>;
+  refused: Set<'sandboxes' | 'browsers'>;
+}
+
 /** What a GET /v1/me answer says about where region-less creates land:
  *  `create_region` (sandboxes) and `browser_create_region` (browsers), each
  *  only when it is a region name; null when it names neither. */
@@ -440,7 +463,7 @@ export class RegionalRoutes {
   private regionsRead: Promise<void> | null = null;
   // caller → what its GET /v1/me said about where its region-less creates land,
   // until when that steers, and the read while it is under way.
-  private readonly createRegions = new Map<string, { until: number; read: Promise<void> | null; sandboxes?: string; browsers?: string }>();
+  private readonly createRegions = new Map<string, CreateRegionEntry>();
 
   constructor(readonly home: string, seed: Readonly<Record<string, string>> = {}) {
     for (const [region, host] of Object.entries(seed)) this.setRegion(region, host);
@@ -577,10 +600,12 @@ export class RegionalRoutes {
   /**
    * CREATE REGION LOOKUP: reads GET /v1/me for `caller` once per `ttl` (single
    * flight: a create that finds the reads under way waits for those), from
-   * every host createRegionHosts() names at once through `read(host, signal)`;
-   * the first answer naming a create region decides and `signal` aborts the
-   * others. Waits at most `waitMs` and CREATE_REGION_READ_MS, or until `signal`
-   * fires. Failed, late or field-less answers teach nothing.
+   * every host createRegionHosts() names at once through `read(host, signal)`.
+   * The first answer naming a create region releases the waiting creates; a
+   * regional answer fills only what no answer gave yet, the default host's
+   * replaces it (settleCreateRegions). Waits at most `waitMs` and
+   * CREATE_REGION_READ_MS, or until `signal` fires. Failed, late or field-less
+   * answers teach nothing.
    */
   async readCreateRegions(caller: string, read: (host: string, signal: AbortSignal) => Promise<unknown>, ttl: number, waitMs: number, signal?: AbortSignal): Promise<void> {
     const now = regionalRuntime.now();
@@ -590,11 +615,12 @@ export class RegionalRoutes {
       entry = undefined;
     }
     if (!entry) {
-      const fresh: { until: number; read: Promise<void> | null; sandboxes?: string; browsers?: string } = { until: now + ttl, read: null };
+      const fresh: CreateRegionEntry = { until: now + ttl, read: null, taught: new Map(), refused: new Set() };
       const timer = regionalRuntime.after(CREATE_REGION_READ_MS);
       const hosts = this.createRegionHosts();
       const stops = hosts.map(() => new AbortController());
-      let decided = false;
+      const stopAll = (keep: (j: number) => boolean) => stops.forEach((s, j) => { if (!keep(j)) s.abort(); });
+      let homeSaid = false;
       // Settles on the first answer that names a create region, or once every read has ended without one.
       const answered = new Promise<void>((resolve) => {
         let left = hosts.length;
@@ -603,13 +629,24 @@ export class RegionalRoutes {
           try { asked = read(host, stops[i].signal); } catch (e) { asked = Promise.reject(e); }
           asked.then((answer) => {
             const got = createRegionsIn(answer);
-            if (decided || !got) return;
-            decided = true;
-            if (got.sandboxes) fresh.sandboxes = got.sandboxes;
-            if (got.browsers) fresh.browsers = got.browsers;
-            stops.forEach((s, j) => { if (j !== i) s.abort(); });
+            if (!got) return;
+            if (host === this.home) {
+              // The default host reads the home database: what it says stands, and no other read can change it.
+              homeSaid = true;
+              this.settleCreateRegions(fresh, got);
+              stopAll((j) => j === i);
+            } else if (!homeSaid) {
+              for (const k of KINDS) if (got[k] && !fresh[k] && !fresh.refused.has(k)) fresh[k] = got[k];
+              // Both known: the other regional reads can add nothing. The default host's goes on.
+              if (fresh.sandboxes && fresh.browsers) stopAll((j) => j === i || hosts[j] === this.home);
+            }
             resolve();
-          }, () => undefined).finally(() => { if (--left === 0) resolve(); });
+          }, (e: unknown) => {
+            // A regional host the read could not connect to is skipped by the creates as well, as after any call's.
+            if (host !== this.home && !stops[i].signal.aborted && e instanceof PlatinumConnectionError && failedToConnect(e)) {
+              this.down.set(host, regionalRuntime.now() + DOWN_MS);
+            }
+          }).finally(() => { if (--left === 0) resolve(); });
         });
       });
       fresh.read = Promise.race([answered, timer.wait]).finally(() => { timer.cancel(); fresh.read = null; });
@@ -631,6 +668,25 @@ export class RegionalRoutes {
     }
   }
 
+  /** The default host answered GET /v1/me with a create region: its answer
+   *  replaces what a regional host said (what the SDK learned before regional
+   *  hosts were asked too), and a landing taught by a value it changes is
+   *  dropped, so the next create of that shape follows the default host. A
+   *  kind a learned create was refused for stays unset. */
+  private settleCreateRegions(entry: CreateRegionEntry, got: { sandboxes?: string; browsers?: string }): void {
+    for (const k of KINDS) {
+      const was = entry[k];
+      const next = entry.refused.has(k) ? undefined : got[k];
+      if (was === next) continue;
+      if (next === undefined) delete entry[k]; else entry[k] = next;
+      for (const [key, kind] of entry.taught) {
+        if (kind !== k) continue;
+        if (this.landings.get(key)?.region === was) this.landings.delete(key);
+        entry.taught.delete(key);
+      }
+    }
+  }
+
   /** Records what GET /v1/me said about creates of `kind` as where creates of
    *  `key` land, for as long as that answer is fresh, when the region map holds
    *  a host for that region (seed or GET /v1/regions) and nothing is learned
@@ -640,15 +696,19 @@ export class RegionalRoutes {
     const entry = this.createRegions.get(caller);
     const region = entry?.[kind];
     const left = entry ? entry.until - regionalRuntime.now() : 0;
-    if (!region || left <= 0 || !this.regions.has(region) || this.landedRegion(key) !== null) return;
+    if (!entry || !region || left <= 0 || !this.regions.has(region) || this.landedRegion(key) !== null) return;
     this.landed(key, { region }, left);
+    entry.taught.set(key, kind);
   }
 
   /** Drops what GET /v1/me said about creates of `kind` for `caller` (a learned
-   *  create was refused for its region); the read is not repeated within its TTL. */
+   *  create was refused for its region), and what a later answer of the same
+   *  round would say; the read is not repeated within its TTL. */
   forgetCreateRegion(caller: string, kind: 'sandboxes' | 'browsers'): void {
     const entry = this.createRegions.get(caller);
-    if (entry) delete entry[kind];
+    if (!entry) return;
+    delete entry[kind];
+    entry.refused.add(kind);
   }
 
   private usable(host: string | undefined): string {
