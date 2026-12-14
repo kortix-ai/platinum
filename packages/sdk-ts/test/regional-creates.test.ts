@@ -5,6 +5,11 @@
 //
 // Every test talks through a recording fetch on the hosted API's own hosts
 // (routing is on only for the hosted default URL). Nothing leaves the process.
+//
+// The server here predates GET /v1/me's create_region: the client's one read of
+// it (regional.ts CREATE REGION LOOKUP) teaches nothing, so these tests are the
+// learning they always were. The reads are kept apart (`me`), out of `calls`.
+// With the field: regional-create-region.test.ts.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Platinum } from '../src/index';
@@ -28,6 +33,7 @@ const reset = () => { throw Object.assign(new Error('socket hang up'), { code: '
 
 function recorder(handler: Handler) {
   const calls: Call[] = [];
+  const me: Call[] = [];
   const fetch = (async (url: any, init?: any) => {
     const u = new URL(String(url));
     const h = new Headers(init?.headers);
@@ -36,12 +42,16 @@ function recorder(handler: Handler) {
       auth: h.get('authorization') ?? '', key: h.get('idempotency-key'),
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
     };
+    if (call.method === 'GET' && call.path === '/v1/me') {
+      me.push(call);
+      return json(200, { orgId: 'org_1', role: 'org' });
+    }
     calls.push(call);
     return handler(call);
   }) as typeof globalThis.fetch;
   // "POST origin/path region" per call: where it went and the region its body named.
   const seen = () => calls.map((c) => `${c.method} ${c.origin}${c.path}${c.body?.region ? ' ' + c.body.region : ''}`);
-  return { calls, fetch, seen };
+  return { calls, me, fetch, seen };
 }
 
 let seq = 0;
@@ -104,6 +114,8 @@ describe('browser creates that name no region', () => {
     expect(r.calls[1].body).toEqual({ name: 'b', region: 'us-east' });
     expect(r.calls[1].auth).toBe('Bearer pt_live_tok');
     expect([first.region, second.region, third.region]).toEqual(['us-east', 'us-east', 'us-east']);
+    // One read of GET /v1/me, before the first: it answered no browser_create_region.
+    expect(r.me.map((x) => x.origin)).toEqual([HOME]);
   });
 
   test('a client made per call uses what another client of the same token learned', async () => {
@@ -419,6 +431,7 @@ describe('switches', () => {
     const b = await c.browsers.create();
     await c.browsers.get(b.id);
     expect(r.seen()).toEqual([`POST ${HOME}/v1/browsers`, `POST ${HOME}/v1/browsers`, `GET ${US}/v1/browsers/${b.id}`]);
+    expect(r.me).toEqual([]);
   });
 
   test('regionalRouting: false and a custom apiUrl learn nothing', async () => {
@@ -430,6 +443,7 @@ describe('switches', () => {
     await other.browsers.create();
     await other.browsers.create();
     expect(r.calls.map((x) => x.origin)).toEqual([HOME, HOME, 'https://api-dev.platinum.dev', 'https://api-dev.platinum.dev']);
+    expect(r.me).toEqual([]);
   });
 
   test('regionalRouting: true on another apiUrl: the region map comes from GET /v1/regions, read in the background after the first create', async () => {

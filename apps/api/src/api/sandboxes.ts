@@ -5788,6 +5788,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // "the default": a registered template of that name when this environment
     // has one, else the default image through the inline-image path below.
     // Runtimes that cannot boot an inline image keep the plain name lookup.
+    // GET /v1/me's create_region (createRegion.ts) answers where this lands, for
+    // the SDK's first burst: a change here changes that answer too.
     let defaultedImage = false;
     // The template came from the default request or an image spec the caller
     // sent, not from naming an org template. A `sandbox:<id>` key may boot

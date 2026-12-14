@@ -63,7 +63,10 @@ export interface PlatinumOptions {
    *  host, which forwards them. A create that names no region goes to the
    *  default host until one such create has shown where they land (its
    *  answer's `region`); later ones go to that region's host with the region
-   *  named, which is where the default host would have sent them
+   *  named, which is where the default host would have sent them. Before the
+   *  first such create the client reads GET /v1/me once (`create_region`,
+   *  `browser_create_region`, at most 2 s), so a first burst already goes
+   *  there; without an answer it goes as described above
    *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
    *  the hosted API (`https://api.platinum.dev`), off for any other `apiUrl`.
    *  `false` (or the environment variable PLATINUM_REGIONAL_ROUTING=0) keeps
@@ -1847,7 +1850,7 @@ export type { VolumeHolder } from './errors.js';
 // there is no runtime cycle to unwind here.
 import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
-import { RegionalRoutes, callerTag, createRegion, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
+import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
@@ -2028,7 +2031,17 @@ export class Platinum {
       ? createShape(method, path, body, opts?.headers) : null;
     const landing = shape === null ? null : `${this._caller}\u0000${shape}`;
     let learned: { region: string; host: string } | null = null;
+    const kind = shape === null ? null : createRegionKind(shape);
     if (landing !== null) {
+      // Nothing learned for this create yet (regional.ts CREATE REGION LOOKUP):
+      // GET /v1/me says where it lands, read once however many creates wait,
+      // within this call's deadline.
+      if (kind !== null && routes!.landedRegion(landing) === null) {
+        await routes!.readCreateRegions(this._caller,
+          () => this.call('GET', '/v1/me', undefined, { timeoutMs: CREATE_REGION_READ_MS }, 0),
+          this._landedTtl, deadline - retryRuntime.now(), opts?.signal);
+        routes!.landedFromCreateRegion(this._caller, kind, landing);
+      }
       // A learned region the map holds no host for yet waits for GET /v1/regions
       // (already under way since the create that taught it), as a create naming it would.
       const region = routes!.landedRegion(landing);
@@ -2059,7 +2072,10 @@ export class Platinum {
             : regionalFallback(e, method, { pinned: this.apiUrl !== routes.home, bare: isBareResource(path), routed: routedId(path) !== null });
           if (verdict) {
             routes.failed(origin, path, verdict);
-            if (learned && verdict.forget) routes.forgetLanding(landing!);
+            if (learned && verdict.forget) {
+              routes.forgetLanding(landing!);
+              if (kind !== null) routes.forgetCreateRegion(this._caller, kind);
+            }
             if (verdict.resend && !once && retryRuntime.now() < deadline) {
               origin = routes.home;
               learned = null;
@@ -3070,8 +3086,10 @@ export class Platinum {
     check: async (): Promise<{ status: string; ts: string; version?: string; commit?: string | null }> => this.request('GET', '/health'),
   };
 
-  /** Identity + role of the current bearer. */
-  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member' }> {
+  /** Identity + role of the current bearer, and where its creates that name no
+   *  region land (`create_region`: a sandbox naming no template;
+   *  `browser_create_region`: a browser), each when the API knows. */
+  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member'; create_region?: string; browser_create_region?: string }> {
     return this.request('GET', '/v1/me');
   }
 }

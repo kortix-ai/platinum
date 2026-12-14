@@ -181,6 +181,7 @@ import { startResidentialHealthProbe } from './residentialHealth';
 import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
 import { apiOriginForRegion, listRegions } from './regions';
+import { createRegionsFor } from './createRegion';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
@@ -2495,10 +2496,14 @@ app.route('/toolbox', daytonaToolboxRoute);
 mountBrowserCompat(app, (req) => app.fetch(req));
 
 // Identity probe — UI uses this to know what the current token is allowed
-// to do (admin vs org), pick which buttons to render, etc.
-app.get('/v1/me', (c) => {
+// to do (admin vs org), pick which buttons to render, etc. It also says where
+// this caller's creates that name no region land (create_region,
+// browser_create_region; createRegion.ts), so the SDK can send a first burst of
+// them straight to that region's API host. Each is left out when not known.
+app.get('/v1/me', async (c) => {
   const auth = c.get('auth');
-  return c.json({ orgId: auth.orgId, role: auth.role, userId: auth.userId, orgRole: auth.orgRole });
+  const regions = await createRegionsFor(auth);
+  return c.json({ orgId: auth.orgId, role: auth.role, userId: auth.userId, orgRole: auth.orgRole, ...regions });
 });
 
 // Region list — drives the region dropdown on spawn/template UIs. Returns

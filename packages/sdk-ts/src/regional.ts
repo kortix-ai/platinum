@@ -104,7 +104,38 @@
 //     default browser region changed, a template moved, or a session token
 //     (not a pt_live_ key) switched its active organization. A session token's
 //     landings last LANDED_SESSION_TTL_MS.
-//   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone.
+//   PLATINUM_REGIONAL_CREATES=0 turns learned creates off alone, and the
+//   lookup below with them.
+//
+// CREATE REGION LOOKUP
+// A burst from a fresh process leaves before any create has answered, so every
+// create of the first burst went the long way (Prod 2026-12-13, an organization
+// whose sandboxes land in us-east, 100 concurrent creates: control-plane create
+// p50 1,241 ms, client time to interactive p50 2,721 ms). So before a
+// region-less create of a shape GET /v1/me answers for (createRegionKind: a
+// browser, or a sandbox naming no template or `pt-base`), with nothing learned
+// for it yet, the client reads GET /v1/me once per caller (single flight: one
+// read however many creates wait on it, per default host and token). Its
+// `create_region` (sandboxes) and `browser_create_region` (browsers) are where
+// the API itself says such creates land (apps/api/src/createRegion.ts). Each is
+// recorded as a create's answer would be (`landed`), for as long as that answer
+// is fresh (the caller's LANDED_TTL_MS), when the region map holds a host for
+// it, and the create goes on as a learned one: to that region's host (from the
+// region map, never from the answer) with the region named, a region served by
+// the default host changing nothing. A region the map does not know teaches
+// nothing (the create goes as before; its answer teaches, as it always did).
+//   - A create waits for the read at most CREATE_REGION_READ_MS, and never past
+//     its own deadline or its caller's abort. A read that fails, is late, or
+//     answers without the field teaches nothing: the create goes as before. A
+//     late answer still teaches the creates after it.
+//   - One read per caller per LANDED_TTL_MS (whatever it answered), then one
+//     again: a create that is still in a fresh landing never waits for it.
+//   - A learned create refused for its region (learnedCreateFallback `forget`)
+//     also drops what the read said for that kind: the next create asks the
+//     default host, as before.
+//   - Off with learned creates: `regionalRouting: false`,
+//     PLATINUM_REGIONAL_ROUTING=0, PLATINUM_REGIONAL_CREATES=0, a client pinned
+//     to a regional host, and a create naming a region or another template.
 
 import { PlatinumConnectionError, PlatinumError, PlatinumTimeoutError } from './errors.js';
 import { pinnableOrigin } from './origin.js';
@@ -132,6 +163,12 @@ export const LANDED_TTL_MS = 10 * 60_000;
 export const LANDED_SESSION_TTL_MS = 60_000;
 /** Learned create regions remembered per default host, oldest dropped first. */
 export const MAX_LANDINGS = 1_000;
+/** How long a region-less create waits for GET /v1/me (CREATE REGION LOOKUP). */
+export const CREATE_REGION_READ_MS = 2_000;
+/** Callers whose GET /v1/me answer is remembered per default host, oldest dropped first. */
+export const MAX_CREATE_REGION_CALLERS = 1_000;
+// The shape of a region name in GET /v1/me (apps/api config.ts BROWSER_REGION_RE).
+const REGION_NAME = /^[a-z][a-z0-9-]{1,31}$/;
 
 /** How long what a token's creates taught steers its later creates. */
 export function landedTtlFor(token: string): number {
@@ -281,6 +318,17 @@ export function createShape(method: string, path: string, body: unknown, headers
   return `sandboxes\u0000${tpl}`;
 }
 
+/** Which of GET /v1/me's create regions a create of `shape` (createShape) may
+ *  learn from: 'browsers' (browser_create_region), 'sandboxes' for a sandbox
+ *  naming no template or the default alias `pt-base` (create_region), else
+ *  null: the API answers for no other template. */
+export function createRegionKind(shape: string): 'sandboxes' | 'browsers' | null {
+  if (shape === 'browsers') return 'browsers';
+  if (!shape.startsWith('sandboxes\u0000')) return null;
+  const tpl = shape.slice('sandboxes\u0000'.length).trim().toLowerCase();
+  return tpl === '' || tpl === 'pt-base' ? 'sandboxes' : null;
+}
+
 /** A digest of a token, so learned creates are kept per caller without
  *  keeping the token itself in the shared map (53-bit cyrb53; not a secret). */
 export function callerTag(token: string): string {
@@ -357,6 +405,9 @@ export class RegionalRoutes {
   private readonly landings = new Map<string, { region: string; until: number }>();
   private regionsReadAt = Number.NEGATIVE_INFINITY;
   private regionsRead: Promise<void> | null = null;
+  // caller → what its GET /v1/me said about where its region-less creates land,
+  // until when that steers, and the read while it is under way.
+  private readonly createRegions = new Map<string, { until: number; read: Promise<void> | null; sandboxes?: string; browsers?: string }>();
 
   constructor(readonly home: string, seed: Readonly<Record<string, string>> = {}) {
     for (const [region, host] of Object.entries(seed)) this.setRegion(region, host);
@@ -479,6 +530,66 @@ export class RegionalRoutes {
 
   /** Forgets where creates of `key` land: the next one asks the default host. */
   forgetLanding(key: string): void { this.landings.delete(key); }
+
+  /**
+   * CREATE REGION LOOKUP: reads GET /v1/me for `caller` once per `ttl` (single
+   * flight: a create that finds the read under way waits for that one), and
+   * waits for it at most `waitMs` and CREATE_REGION_READ_MS, or until `signal`
+   * fires. A failed, late or field-less answer teaches nothing.
+   */
+  async readCreateRegions(caller: string, read: () => Promise<unknown>, ttl: number, waitMs: number, signal?: AbortSignal): Promise<void> {
+    const now = regionalRuntime.now();
+    let entry = this.createRegions.get(caller);
+    if (entry && !entry.read && entry.until <= now) {
+      this.createRegions.delete(caller);
+      entry = undefined;
+    }
+    if (!entry) {
+      const fresh: { until: number; read: Promise<void> | null; sandboxes?: string; browsers?: string } = { until: now + ttl, read: null };
+      const timer = regionalRuntime.after(CREATE_REGION_READ_MS);
+      const answered = read().then((answer) => {
+        const a = answer && typeof answer === 'object' && !Array.isArray(answer) ? answer as Record<string, unknown> : {};
+        if (typeof a.create_region === 'string' && REGION_NAME.test(a.create_region)) fresh.sandboxes = a.create_region;
+        if (typeof a.browser_create_region === 'string' && REGION_NAME.test(a.browser_create_region)) fresh.browsers = a.browser_create_region;
+      }, () => undefined);
+      fresh.read = Promise.race([answered, timer.wait]).finally(() => { timer.cancel(); fresh.read = null; });
+      this.createRegions.set(caller, fresh);
+      if (this.createRegions.size > MAX_CREATE_REGION_CALLERS) this.createRegions.delete(this.createRegions.keys().next().value as string);
+      entry = fresh;
+    }
+    const pending = entry.read;
+    const ms = Math.min(waitMs, CREATE_REGION_READ_MS);
+    if (!pending || ms <= 0 || signal?.aborted) return;
+    const timer = regionalRuntime.after(ms);
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => { onAbort = resolve; signal?.addEventListener('abort', onAbort); });
+    try {
+      await Promise.race([pending, timer.wait, aborted]);
+    } finally {
+      timer.cancel();
+      if (onAbort) signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** Records what GET /v1/me said about creates of `kind` as where creates of
+   *  `key` land, for as long as that answer is fresh, when the region map holds
+   *  a host for that region (seed or GET /v1/regions) and nothing is learned
+   *  for `key` already. A region the map does not know teaches nothing: the
+   *  create goes as before, and its answer teaches. */
+  landedFromCreateRegion(caller: string, kind: 'sandboxes' | 'browsers', key: string): void {
+    const entry = this.createRegions.get(caller);
+    const region = entry?.[kind];
+    const left = entry ? entry.until - regionalRuntime.now() : 0;
+    if (!region || left <= 0 || !this.regions.has(region) || this.landedRegion(key) !== null) return;
+    this.landed(key, { region }, left);
+  }
+
+  /** Drops what GET /v1/me said about creates of `kind` for `caller` (a learned
+   *  create was refused for its region); the read is not repeated within its TTL. */
+  forgetCreateRegion(caller: string, kind: 'sandboxes' | 'browsers'): void {
+    const entry = this.createRegions.get(caller);
+    if (entry) delete entry[kind];
+  }
 
   private usable(host: string | undefined): string {
     return host && host !== this.home && !this.isDown(host) ? host : this.home;

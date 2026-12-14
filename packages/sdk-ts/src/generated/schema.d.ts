@@ -4608,6 +4608,10 @@ export interface components {
             userId?: string;
             /** @enum {string} */
             orgRole?: "owner" | "admin" | "member";
+            /** @description The region a sandbox create that names no region and no template lands in for this caller (the organization's default template's region, else the region of the API host that answered). Left out when not known, or when such a create would be refused. */
+            create_region?: string;
+            /** @description The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use. */
+            browser_create_region?: string;
         };
         Health: {
             status: string;
