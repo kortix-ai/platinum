@@ -44,6 +44,7 @@ import { cfgBool, cfgJson, K } from './config';
 import { billingConfigured, getStripe } from './stripe';
 import { upsertInvoice } from './billingInvoices';
 import { billingAudit } from './billingOrders';
+import { billingEnforcedFor, liveFlags } from './billingGate';
 import { PT_REGION } from './cpRegion';
 import { orgCustomFields } from './billingDocText';
 import {
@@ -200,8 +201,6 @@ export interface StatementPreview {
   reported_usd: number;
   /** Regions that reported SOME org this month but not this one yet. */
   missing_regions: string[];
-  /** Metered beyond what the period row says the balance was charged (0 when within tolerance). */
-  excess_usd: number;
   complete: boolean;
   lines: StatementLine[];
   usage_cents: number;
@@ -263,13 +262,6 @@ export async function previewStatement(
   const have = new Set(parts.map((p) => p.region));
   const missing = seen.filter((r) => !have.has(r)).sort();
   const { lines, usage_cents } = statementLines(merged);
-  // The total must match in BOTH directions. Short means a region has not
-  // reported yet. Over means the org metered usage its balance was never
-  // charged for (an unbilled org, or settlements the period row missed), and
-  // the statement's "Charged to your Platinum credit balance" line would be
-  // false. Measured on Development, 2026-11, one org: $864.49 metered, $0.85 charged.
-  const tol = tolerance(global);
-  const excess = reported > global + tol ? reported - global : 0;
   return {
     org_id: orgId,
     month: monthKey(monthMs),
@@ -279,8 +271,7 @@ export async function previewStatement(
     global_usd: global / 1e6,
     reported_usd: reported / 1e6,
     missing_regions: missing,
-    excess_usd: excess / 1e6,
-    complete: parts.length > 0 && missing.length === 0 && reported >= global - tol && excess === 0,
+    complete: parts.length > 0 && missing.length === 0 && reported >= global - tolerance(global),
     lines,
     usage_cents,
   };
@@ -396,6 +387,12 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     lines = (typeof lease.lines === 'string' ? JSON.parse(lease.lines) : lease.lines) ?? [];
     customer = String(lease.stripe_customer_id);
   } else {
+    // The last line says the balance was charged. For an org whose billing is
+    // not enforced (an internal org, enforcement off, or an org outside the
+    // enforcement allowlist) the meters accrue but nothing is debited, so that
+    // line would be false. Prod 2026-12-14: 3 internal orgs have a Stripe
+    // customer. A failed lookup throws, and the next pass retries it.
+    if (!(await billingEnforcedFor(orgId, dbGlobal, liveFlags(), 'throw'))) return recordSkip(orgId, monthMs, 'not_billed');
     const preview = await previewStatement(orgId, monthMs, { seen });
     if (!preview.complete) {
       // Nothing at all to say is a settled answer, not a wait.

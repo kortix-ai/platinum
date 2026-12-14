@@ -21,6 +21,10 @@ const AFTER_NOV = Date.UTC(2026, 11, 1, 7);          // Dec 1, 07:00 UTC: past t
 
 const state = {
   flagAll: false,
+  // flags.billing_enforced: on, as in Production; one test turns it off.
+  // null after this file: mock.module is process-wide, and the files that run
+  // after it must read the real flag.
+  enforced: true as boolean | null,
   overrides: {} as Record<string, any>,
   // This region's (eu-west's, in prod) share per org, as getOrgPeriodUsage reports it.
   local: {} as Record<string, Record<string, { units: number; micros: number }>>,
@@ -29,7 +33,8 @@ const state = {
 const cfg = { ...(await import('./config')) };
 mock.module('./config', () => ({
   ...cfg,
-  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll : cfg.cfgBool(k)),
+  cfgBool: (k: string) => (k === 'flags.usage_invoices' ? state.flagAll
+    : k === 'flags.billing_enforced' && state.enforced !== null ? state.enforced : cfg.cfgBool(k)),
   cfgJson: (k: string) => (k === 'limits.org_overrides' ? state.overrides : cfg.cfgJson(k)),
 }));
 
@@ -151,6 +156,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  state.enforced = null;
   if (!DB_READY) return;
   for (const o of orgs) await cleanupOrg(pg, o);
   await pg.end();
@@ -158,6 +164,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   state.flagAll = false;
+  state.enforced = true;
   state.overrides = {};
   state.local = {};
   stripe.calls = [];
@@ -229,29 +236,35 @@ dbTest('the claim: of five callers racing for one (org, month), exactly one wins
   expect((await claim(org)).state).toBe('issuing');
 });
 
-dbTest('an org charged less than it metered gets no statement: the balance line would claim a charge that never happened', async () => {
-  // Development, 2026-11: one org metered $864.49 and its balance was charged
-  // $0.85. A statement would have said $864.49 was charged to the balance.
-  const org = await newOrg('unbilled', { accrued: 1_000_000 });
+dbTest('no statement for an org whose balance was never debited: an internal org, or billing not enforced', async () => {
+  // Accruals are written whether or not an org is enforced; only the debit
+  // depends on it. Every region reported and the totals match, so without this
+  // check both orgs would get "Charged to your Platinum credit balance".
+  const internal = await newOrg('internal');
+  await pg`UPDATE bauth_organization SET metadata = ${pg.json({ internal: 'true' })} WHERE id = ${internal}`;
+  state.local[internal] = EU;
+  await reportRegionUsage(internal, NOV);
+  await usReports(internal);
+  expect((await previewStatement(internal, NOV)).complete).toBe(true);
+  expect(await issueStatement(internal, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
+  expect(stripe.calls).toHaveLength(0);
+  expect((await claim(internal)).state).toBe('skipped');
+
+  state.enforced = false;
+  const org = await newOrg('unenforced');
   state.local[org] = EU;
   await reportRegionUsage(org, NOV);
   await usReports(org);
-  const p = await previewStatement(org, NOV);
-  expect(p.missing_regions).toEqual([]);
-  expect(p.excess_usd).toBeCloseTo((EU_MICROS + US_MICROS - 1_000_000) / 1e6, 6);
-  expect(p.complete).toBe(false);
-  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('incomplete');
+  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
   expect(stripe.calls).toHaveLength(0);
-  expect(await claim(org)).toBeUndefined();
 
-  // Within tolerance (0.1%) it is the same month, and the statement is raised.
-  const ok = await newOrg('billed', { accrued: EU_MICROS + US_MICROS - 100_000 });
-  state.local[ok] = EU;
-  await reportRegionUsage(ok, NOV);
-  await usReports(ok);
-  const q = await previewStatement(ok, NOV);
-  expect(q.excess_usd).toBe(0);
-  expect(q.complete).toBe(true);
+  // The same org once billing is enforced: raised.
+  state.enforced = true;
+  const billed = await newOrg('enforced');
+  state.local[billed] = EU;
+  await reportRegionUsage(billed, NOV);
+  await usReports(billed);
+  expect((await issueStatement(billed, NOV, AFTER_NOV)).status).toBe('issued');
 });
 
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {
