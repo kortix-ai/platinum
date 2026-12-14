@@ -506,6 +506,11 @@ type BranchVolume = {
   id: string;
   name: string;
   forked_from?: { volume_id: string; commit_id: string | null } | null;
+  // What the volume itself is billed for: a branch leaves out what it shares.
+  unique_bytes?: number;
+  // From GET /v1/volumes/:id only.
+  branch?: { depth: number; max_depth: number } | null;
+  usage?: { stored_bytes: number };
 };
 
 function branchFamily(current: BranchVolume, volumes: BranchVolume[]) {
@@ -559,6 +564,9 @@ function Branches({ api, ui, current, volumes, more, loadingMore, loadMore, onOp
   onBranch: (version?: BranchVersion) => void;
 }) {
   const { rows, byId } = useMemo(() => branchFamily(current, volumes), [current, volumes]);
+  // A branch of a branch of… stops at a limit the API states.
+  const limit = current.branch?.max_depth;
+  const full = !!current.branch && current.branch.depth >= current.branch.max_depth;
   const [versions, setVersions] = useState<BranchVersion[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -575,9 +583,10 @@ function Branches({ api, ui, current, volumes, more, loadingMore, loadMore, onOp
   return <div className="flex-1 overflow-y-auto p-4 sm:p-5">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h3 className="break-all text-sm font-medium text-zinc-100">Branch from {current.name}</h3>
-      <UiButton variant="accent" size="sm" onClick={() => onBranch()}><GitBranch size={14} />New branch</UiButton>
+      <UiButton variant="accent" size="sm" disabled={full} onClick={() => onBranch()}><GitBranch size={14} />New branch</UiButton>
     </div>
-    <p className="mt-2 text-[13px] text-zinc-400">Start from the latest files or a saved version. Each branch is a separate volume with its own files and mounts.</p>
+    <p className="mt-2 text-[13px] text-zinc-400">Start from the latest files or a saved version. Each branch is a separate volume with its own files and mounts. It stores only what you change in it.</p>
+    {full && <p className="mt-2 text-[13px] text-amber-400">This branch is {limit} levels below the original, the deepest a branch can go. Branch from a volume higher up.</p>}
     <div className="mt-4 divide-y divide-zinc-900 border-y border-zinc-900">
       {rows.map(({ volume, depth }) => {
         const source = volume.forked_from;
@@ -590,6 +599,9 @@ function Branches({ api, ui, current, volumes, more, loadingMore, loadMore, onOp
               {source ? <>From {byId.get(source.volume_id)?.name ?? source.volume_id} {source.commit_id && <>· {shortCommit(source.commit_id)}</>}</> : 'Original volume'}
             </div>
           </div>
+          <span className="shrink-0 text-xs tabular-nums text-zinc-400" title={(source ? 'Stored by this branch alone' : 'Stored by this volume') + ', measured every few minutes'}>
+            {fmtVolBytes(Number((selected ? current.usage?.stored_bytes : undefined) ?? volume.unique_bytes ?? 0))}{source ? ' of its own' : ''}
+          </span>
           {selected ? <ToneBadge cls="b-run">Current</ToneBadge> :
             <UiButton variant="ghost" size="sm" aria-label={'Open ' + volume.name} onClick={() => onOpen(volume.id)}>Open <ChevronRight size={12} /></UiButton>}
         </div>;
@@ -607,7 +619,7 @@ function Branches({ api, ui, current, volumes, more, loadingMore, loadMore, onOp
         {versions.map(c => <div key={c.id} className="flex items-center gap-2 py-2 text-xs text-zinc-400">
           <span className="truncate font-mono" title={c.id}>{commitName(c)}</span>
           <span className="ml-auto" title={absTime(c.created_at)}>{ui.fmtDate(c.created_at)}</span>
-          <UiButton variant="ghost" size="sm" onClick={() => onBranch(c)}>Branch</UiButton>
+          <UiButton variant="ghost" size="sm" disabled={full} onClick={() => onBranch(c)}>Branch</UiButton>
         </div>)}
         {cursor && <UiButton variant="ghost" size="sm" disabled={busy} onClick={loadVersions}>Older versions</UiButton>}
       </>}
