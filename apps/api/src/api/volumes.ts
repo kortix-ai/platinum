@@ -85,7 +85,7 @@ import { openSourceKeys } from '../vol/source/keys';
 import { VOLUME_S3_PATH, forgetCorsLookups, volumeS3Credential } from './volumeS3';
 import { mappedName } from '../vol/s3MappedKeys';
 import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
-import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential } from '../vol/s3Credentials';
+import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential, validReadOnlyKeys } from '../vol/s3Credentials';
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
 import { scopedVolumeIds } from '../volumeScope';
@@ -507,7 +507,7 @@ export const volumesRoute = new Hono<Env>()
     const body = await jsonObjectBody(c.req);
     const endpoint = `${publicApiUrl(new URL(c.req.url).origin)}${VOLUME_S3_PATH}`;
     if (body.volume === undefined || body.volume === null) {
-      for (const k of ['prefix', 'access', 'ttl_seconds', 'max_object_bytes', 'content_types']) {
+      for (const k of ['prefix', 'access', 'ttl_seconds', 'max_object_bytes', 'content_types', 'read_only_keys']) {
         if (body[k] !== undefined) return err(c, 400, 'bad_request', `${k} scopes a credential to one volume: send volume too`);
       }
       const cred = await volumeS3Credential(auth.apiKeyId);
@@ -522,6 +522,10 @@ export const volumesRoute = new Hono<Env>()
     if (access !== 'read' && access !== 'read-write') return err(c, 400, 'bad_request', 'access is "read" or "read-write"');
     if (access === 'read-write' && Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'volumes', 'write')) {
       return err(c, 403, 'forbidden', 'this API key may not write volumes, so it cannot mint a read-write credential');
+    }
+    const readOnlyKeys = body.read_only_keys;
+    if (readOnlyKeys !== undefined && !validReadOnlyKeys(readOnlyKeys)) {
+      return err(c, 400, 'bad_request', 'read_only_keys must be a non-empty list of exact file keys, at most 1024 bytes of JSON');
     }
     const ttl = body.ttl_seconds ?? SCOPED_TTL_DEFAULT_S;
     if (!Number.isInteger(ttl) || ttl < 60 || ttl > SCOPED_TTL_MAX_S) return err(c, 400, 'bad_request', `ttl_seconds is 60 to ${SCOPED_TTL_MAX_S}`);
@@ -545,13 +549,15 @@ export const volumesRoute = new Hono<Env>()
     const expiresAt = Math.floor(now / 1000) + ttl;
     const cred = mintVolumeS3Credential({
       orgId: auth.orgId, volumeId: vol.id, bucket: vol.name ?? body.volume, prefix, access, expiresAt,
+      ...(readOnlyKeys ? { readOnlyKeys } : {}),
       apiKeyId: auth.apiKeyId, apiKeyPrefix: key.prefix, userId: auth.userId ?? null, issuedAt: now,
       ...(limits?.max_object_bytes !== undefined ? { maxObjectBytes: limits.max_object_bytes } : {}),
       ...(limits?.content_types ? { contentTypes: limits.content_types } : {}),
     });
-    await audit(c, 'volume.s3_credentials', { resourceType: 'volume', resourceId: vol.id, metadata: { scoped: true, prefix, access, ttl_seconds: ttl, ...(limits ?? {}) } });
+    await audit(c, 'volume.s3_credentials', { resourceType: 'volume', resourceId: vol.id, metadata: { scoped: true, prefix, access, ttl_seconds: ttl, ...(readOnlyKeys ? { read_only_keys: readOnlyKeys } : {}), ...(limits ?? {}) } });
     return c.json({
       access_key_id: cred.accessKeyId, secret_access_key: cred.secretAccessKey, endpoint, region: 'auto',
+      ...(readOnlyKeys ? { volume_id: vol.id, read_only_keys: readOnlyKeys } : {}),
       bucket: vol.name, prefix, access, expires_at: new Date(expiresAt * 1000).toISOString(),
       ...(limits?.max_object_bytes !== undefined ? { max_object_bytes: limits.max_object_bytes } : {}),
       ...(limits?.content_types ? { content_types: limits.content_types } : {}),

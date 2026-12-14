@@ -18,6 +18,8 @@ const binding = z.strictObject({
   region: z.string().regex(/^[a-z0-9-]+$/), accessKeyId: z.string().min(1), secretAccessKey: z.string().min(1),
   minRetentionSeconds: z.number().int().positive(), maxRetentionSeconds: z.number().int().positive(),
   writerKeyId: z.string().min(1), adminKeyId: z.string().min(1),
+  // The operator selects the provider key. Never forward client encryption overrides.
+  kmsKeyArn: z.string().regex(/^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key\/[a-zA-Z0-9-]+$/).optional(),
   testEndpoint: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/).optional(),
 });
 type Binding = z.infer<typeof binding>;
@@ -31,6 +33,7 @@ export async function archiveBinding(org: string, bucket: string, keyId: string 
   try {
     b = binding.parse(await Bun.file(file).json());
   } catch { throw unavailable(); } // never log validation inputs
+  if (b.kmsKeyArn && b.kmsKeyArn.split(':')[3] !== b.region) throw unavailable();
   if (b.testEndpoint && (process.env.NODE_ENV !== 'test' || process.env.PT_PRODUCTION === '1')) throw denied();
   if (b.orgId !== org || bucket !== b.bucket || b.writerKeyId === b.adminKeyId ||
       (keyId !== b.writerKeyId && keyId !== b.adminKeyId)) throw denied();
@@ -52,7 +55,10 @@ const pathOf = (key: string) => {
   if (parts.some(p => p === '.' || p === '..' || /[\\\x00-\x1f]/.test(p))) throw denied();
   return parts.map(awsEncode).join('/');
 };
-const MAX = 16 * 1024 * 1024;
+const MAX = 32 * 1024 * 1024;
+// Keep the original 128 MiB aggregate payload budget across buffered uploads.
+const BUFFER_BUDGET = 128 * 1024 * 1024;
+let reserved = 0;
 let pending = 0;
 
 export async function archiveRequest(b: Binding, admin: boolean, key: string, req: Request, sig: SigV4Request, signingKey: Buffer,
@@ -112,16 +118,25 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
   // substitute a new provider signature for missing client integrity.
   if (admin && method === 'PUT' && sig.payload === 'UNSIGNED-PAYLOAD' && !headers.has('x-amz-checksum-sha256')) throw denied();
   if (pending >= 8) throw new S3Err(503, 'SlowDown', 'archive busy');
+  if (method === 'PUT' && key && !op && b.kmsKeyArn) {
+    headers.set('x-amz-server-side-encryption', 'aws:kms');
+    headers.set('x-amz-server-side-encryption-aws-kms-key-id', b.kmsKeyArn);
+  }
+  let reservation = 0;
   pending++;
   try {
     const { body, length } = verifiedBody(req, sig, signingKey);
     const limit = method !== 'PUT' ? 0 : key && !op ? MAX : 65536;
     if ((length ?? 0) > limit) throw new S3Err(400, 'EntityTooLarge', 'archive request too large');
+    const capacity = length ?? limit;
+    if (capacity > BUFFER_BUDGET - reserved) throw new S3Err(503, 'SlowDown', 'archive busy');
+    reservation = capacity;
+    reserved += reservation;
     const parts: Uint8Array[] = [];
     let n = 0;
     for await (const bytes of body) {
       n += bytes.length;
-      if (n > limit) throw new S3Err(400, 'EntityTooLarge', 'archive request too large');
+      if (n > reservation) throw new S3Err(400, 'EntityTooLarge', 'archive request too large');
       parts.push(bytes);
     }
     if (key && !op && method === 'PUT') await checkUpload(n, headers.get('content-type'));
@@ -160,5 +175,5 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
       return new Response(xml, { headers: out });
     }
     return new Response(res.body, { status: res.status, headers: out });
-  } finally { pending--; }
+  } finally { reserved -= reservation; pending--; }
 }

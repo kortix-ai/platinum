@@ -284,6 +284,54 @@ def s3_object_store(ctx):
         raise Fail("; ".join(bad))
 
 
+@check("volume.s3.read_only_keys", "volume", kind="correctness", needs=("fleet",))
+def s3_read_only_keys(ctx):
+    """A device credential with read_only_keys: it writes its own folder, reads the account policy
+    outside that folder and its own policy inside it, changes neither, and does not reach a sibling.
+    Before: read_only_keys was ignored, so the account policy was unreadable and the device could
+    replace its own policy."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3ro", type=None)
+            shared, own = "acct/policy.json", "acct/d1/policy.json"
+            for key in (shared, own, "acct/d2/secret"):
+                if s3("PUT", f"/{v}/{key}", key.encode())[0] != 200:
+                    raise Fail(f"setup PutObject {key} failed")
+            code, sc, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {
+                "volume": v, "prefix": "acct/d1/", "access": "read-write", "ttl_seconds": 600, "read_only_keys": [shared, own]})
+            if code != 200 or not isinstance(sc, dict) or not str(sc.get("access_key_id", "")).startswith("PTV2"):
+                raise Fail(f"s3-credentials with read_only_keys -> {code} {str(sc.get('access_key_id') if isinstance(sc, dict) else sc)[:4]}, want a PTV2 credential")
+            device = _signer(ctx, sc["access_key_id"], sc["secret_access_key"])
+            for key in (shared, own):
+                code, body, _ = device("GET", f"/{v}/{key}")
+                if code != 200 or body != key.encode():
+                    bad.append(f"GET {key} -> {code}, want its bytes")
+                for method in ("PUT", "DELETE"):
+                    code, body, _ = device(method, f"/{v}/{key}", b"replaced" if method == "PUT" else b"")
+                    if code != 403:
+                        bad.append(f"{method} {key} -> {code}, want 403")
+                if s3("GET", f"/{v}/{key}")[1] != key.encode():
+                    bad.append(f"{key} changed")
+            if device("PUT", f"/{v}/acct/d1/frame", b"mine")[0] != 200:
+                bad.append("the device could not write its own folder")
+            if device("GET", f"/{v}/acct/d2/secret")[0] != 403:
+                bad.append("the device reached a sibling's folder")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.public_read", "volume", kind="correctness", needs=("fleet",))
 def s3_public_read(ctx):
     """A volume marked public_read (PATCH /v1/volumes/:v/s3-config) answers an unsigned GET and HEAD

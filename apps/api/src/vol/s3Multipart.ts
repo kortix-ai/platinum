@@ -74,7 +74,17 @@ async function listAll(s3: any, prefix: string, delimiter?: string): Promise<{ k
 }
 
 async function deleteAll(s3: any, keys: string[]): Promise<void> {
-  for (let i = 0; i < keys.length; i += 16) await Promise.all(keys.slice(i, i + 16).map((k) => s3.delete(k)));
+  for (let i = 0; i < keys.length; i += 16) {
+    await Promise.all(keys.slice(i, i + 16).map(async (key) => {
+      try {
+        await s3.delete(key);
+      } catch (e: any) {
+        // The store may have applied DELETE before the response was lost.
+        // Keep the upload discoverable unless absence is confirmed.
+        if (e?.code !== 'ConnectionClosed' || await s3.file(key).exists()) throw e;
+      }
+    }));
+  }
 }
 
 /** The volume's open uploads, oldest first; an expired one found here is deleted. */

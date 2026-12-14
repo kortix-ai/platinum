@@ -594,7 +594,7 @@ func (v *Volume) allocIno() (uint64, error) {
 
 func (c *txc) read() (any, error) {
 	r := c.req
-	if err := c.checkHistFloor(); err != nil {
+	if err := c.checkFloor(true); err != nil {
 		return nil, err
 	}
 	switch r.Op {
@@ -1359,7 +1359,7 @@ func (v *Volume) ensureOpt(create, noHist bool) (*wire2.Inode, error) {
 func (v *Volume) rootAt(at []byte) (*wire2.Inode, error) {
 	rr, err := v.srv.kv.Read(func(tx Tx) (any, error) {
 		c := &txc{v: v, k: v.k, tx: tx, req: &wire2.Req{}, at: at}
-		if err := c.checkHistFloor(); err != nil {
+		if err := c.checkFloor(true); err != nil {
 			return nil, err
 		}
 		return c.inode(wire2.RootIno), nil

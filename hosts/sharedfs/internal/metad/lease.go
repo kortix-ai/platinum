@@ -1370,7 +1370,7 @@ func (v *Volume) readdirPlus(cid, ep string, at []byte, r *wire2.ReqL) *wire2.Re
 				return nil, fail(wire2.ETIMEDOUT, "client deadline passed: not read")
 			}
 			c := &txc{v: v, k: v.k, tx: tx, req: &r.Req, cid: cid, ep: ep, now: time.Now().UnixNano(), at: at}
-			if err := c.checkHistFloor(); err != nil {
+			if err := c.checkFloor(true); err != nil {
 				return nil, err
 			}
 			limit := r.Limit

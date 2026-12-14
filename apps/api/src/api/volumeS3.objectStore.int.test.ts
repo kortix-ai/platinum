@@ -470,6 +470,26 @@ dbTest('a scoped credential reaches its bucket and prefix, read or read-write, u
     const j: any = await r.json();
     return { j, s3: client(j.access_key_id, j.secret_access_key) };
   };
+  // A device reads the shared policy without seeing a sibling and cannot shadow it.
+  const shared = 'users/policy.json', local = 'users/1/policy.json';
+  expect((await call(o.s3, 'PUT', `/${b}/${shared}`, { body: 'account' })).status).toBe(200);
+  const { s3: device, j } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', read_only_keys: [shared, local] });
+  expect(j.access_key_id.startsWith('PTV2')).toBe(true);
+  expect(j.read_only_keys).toEqual([shared, local]);
+  expect(await (await call(device, 'GET', `/${b}/${shared}`)).text()).toBe('account');
+  expect((await call(device, 'GET', `/${b}/users/2/b`)).status).toBe(403);
+  expect((await call(device, 'GET', `/${b}?list-type=2&prefix=users/`)).status).toBe(403);
+  for (const key of [shared, local, local + '/', local + '/nested']) {
+    expect((await call(device, 'PUT', `/${b}/${key}`, { body: 'blocked' })).status).toBe(403);
+    expect((await call(device, 'DELETE', `/${b}/${key}`)).status).toBe(403);
+    expect((await call(device, 'POST', `/${b}/${key}?uploads`)).status).toBe(403);
+  }
+  expect((await call(device, 'PUT', `/${b}/users/1/tmp`, { body: 'probe' })).status).toBe(200);
+  const bulk = await call(device, 'POST', `/${b}?delete`, { body: `<Delete><Object><Key>${local}</Key></Object><Object><Key>users/1/tmp</Key></Object></Delete>` });
+  const xml = await bulk.text();
+  expect(xml).toContain(`<Error><Key>${local}</Key><Code>AccessDenied</Code>`);
+  expect(xml).toContain('<Deleted><Key>users/1/tmp</Key></Deleted>');
+  expect((await o.rest('POST', '/v1/volumes/s3-credentials', { volume: b, read_only_keys: ['x/../y'] })).status).toBe(400);
   const { j: rwInfo, s3: rw } = await mint({ volume: b, prefix: 'users/1/', access: 'read-write', ttl_seconds: 600, max_object_bytes: 100, content_types: ['text/plain'] });
   expect([rwInfo.access_key_id.slice(0, 4), rwInfo.bucket, rwInfo.prefix, rwInfo.access]).toEqual(['PTV1', b, 'users/1/', 'read-write']);
   expect((await call(rw, 'GET', `/${b}/users/1/a`)).status).toBe(200);
@@ -708,6 +728,12 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       .rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
     const { VersionId } = await writerClient.send(new sdk.PutObjectCommand(ingest));
     expect(VersionId).toBeTruthy();
+    const large = Buffer.alloc(32 * 1024 * 1024, 0x41);
+    const batch = { ...ingest, Key: 'week/batch.gz', Body: large, ChecksumSHA256: checksumOf('sha256', large) };
+    const saved = await writerClient.send(new sdk.PutObjectCommand(batch));
+    const batchHead = await archive.send(new sdk.HeadObjectCommand({ Bucket, Key: batch.Key, VersionId: saved.VersionId, ChecksumMode: 'ENABLED' }));
+    expect(batchHead.ContentLength).toBe(large.length);
+    expect(batchHead.ChecksumSHA256).toBe(batch.ChecksumSHA256);
     const first = { ...object, VersionId };
     // Neither a different tenant nor an administrator naming an external
     // copy source may exercise the independent provider credentials.
@@ -721,7 +747,7 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     await archive.send(new sdk.PutObjectCommand({ ...object, Body: 'second' }));
     await o.writeFile(Bucket, '/' + Key, 'mounted');
     expect((await archive.send(new sdk.DeleteObjectCommand(object))).DeleteMarker).toBe(true);
-    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket }));
+    const list = await archive.send(new sdk.ListObjectVersionsCommand({ Bucket, Prefix: Key }));
     expect([list.Versions?.length, list.DeleteMarkers?.length]).toEqual([2, 1]);
     const old = await archive.send(new sdk.GetObjectCommand(first));
     expect(await old.Body!.transformToString()).toBe(Body);
@@ -748,6 +774,27 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
     const rules = { Rules: [{ ID: 'old', Status: 'Enabled' as const, Filter: { Prefix: '' }, NoncurrentVersionExpiration: { NoncurrentDays: 7 } }] };
     await archive.send(new sdk.PutBucketLifecycleConfigurationCommand({ Bucket, LifecycleConfiguration: rules }));
     expect((await archive.send(new sdk.GetBucketLifecycleConfigurationCommand({ Bucket }))).Rules?.[0]?.NoncurrentVersionExpiration?.NoncurrentDays).toBe(7);
+    // Inspect the signed provider request without requiring a live KMS account.
+    const kmsKeyArn = 'arn:aws:kms:us-east-1:111122223333:key/12345678-1111-2222-3333-444455556666';
+    const received: Headers[] = [];
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      await req.arrayBuffer();
+      received.push(req.headers);
+      return new Response(null, { status: 403 });
+    } });
+    try {
+      const binding = JSON.parse(await fs.readFile(file, 'utf8'));
+      await fs.writeFile(file, JSON.stringify({ ...binding, kmsKeyArn, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received).toHaveLength(1);
+      expect(received[0]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
+      expect(received[0]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyArn);
+      expect(received[0]!.get('authorization')).toContain('x-amz-server-side-encryption-aws-kms-key-id');
+      await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ServerSideEncryption: 'AES256' }))).rejects.toThrow();
+      expect(received).toHaveLength(1);
+    } finally {
+      probe.stop(true);
+    }
     writerClient.destroy();
     archive.destroy();
   } finally {

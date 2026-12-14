@@ -57,11 +57,12 @@ func (g *freezeGuest) Thaw(context.Context, string, string) error {
 // many commits ran, the shortest time the guest ran thawed between a thaw
 // and the next freeze, and the shortest time from a commit's head CAS
 // answering to the next commit's freeze.
-func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration, time.Duration) {
+func flushStorm(t *testing.T, hold, cas, d time.Duration, driveLog bool) (int, time.Duration, time.Duration) {
 	m, fcp, _ := newFastMount(t, 4*BlockSize, true)
 	cp := &slowSubmitCP{fastCP: fcp, delay: cas}
 	g := &freezeGuest{syncGuest: syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}, hold: hold}
 	m.d.cfg.CP, m.d.cfg.Guest = cp, g
+	m.st.Policy.DriveLog = driveLog
 	m.st.Policy.MinIntervalMs = 100
 	m.st.Policy.BackgroundMs = 5000
 	m.startLoop()
@@ -100,7 +101,7 @@ func flushStorm(t *testing.T, hold, cas, d time.Duration) (int, time.Duration, t
 // wait, so unsaved data does not age by it.
 func TestFlushCommitsArePacedByFreezeTime(t *testing.T) {
 	const window = 3 * time.Second
-	n, run, _ := flushStorm(t, 300*time.Millisecond, 0, window)
+	n, run, _ := flushStorm(t, 300*time.Millisecond, 0, window, false)
 	t.Logf("freeze 300ms: %d freezes, shortest unfrozen run %s", n, run)
 	if n < 2 {
 		t.Errorf("a guest writing all the time got %d freezes in %s", n, window)
@@ -113,13 +114,25 @@ func TestFlushCommitsArePacedByFreezeTime(t *testing.T) {
 	// next one follows within the debounce. The shortest gap says which,
 	// however slow the runner (a count of commits in the window does not).
 	const cas = 400 * time.Millisecond
-	n, _, gap := flushStorm(t, 0, cas, window)
+	n, _, gap := flushStorm(t, 0, cas, window, false)
 	t.Logf("freeze 0, head CAS %s: %d commits, shortest CAS-to-freeze gap %s", cas, n, gap)
 	if n < 2 {
 		t.Errorf("a guest writing all the time got %d commits in %s", n, window)
 	}
 	if gap >= cas/2 {
 		t.Errorf("a slow head CAS paced the flush commits: the next freeze came %s after the CAS (head CAS %s)", gap, cas)
+	}
+}
+
+// A Drive log gap is measured from the start of a commit. A long
+// freeze can consume most of that gap before a writer resumes.
+func TestDriveFlushStormLeavesTimeForWriters(t *testing.T) {
+	t.Setenv("PT_VOL_DRIVE_FLUSH_PACING", "1")
+	const hold = 400 * time.Millisecond
+	n, run, _ := flushStorm(t, hold, 0, 3*time.Second, true)
+	t.Logf("Drive: %d freezes, shortest unfrozen run %s", n, run)
+	if n < 2 || run < hold*8/10 {
+		t.Fatalf("Drive froze %d times, shortest writer window %s after a %s freeze", n, run, hold)
 	}
 }
 
