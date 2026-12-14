@@ -1,0 +1,137 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-exec-priority",
+  "pr": 4571,
+  "commit": "94d3a78a6f93a65224fa6f80f0cac5eb8c3bb15b",
+  "claim": "With flags.restore_exec_priority a fresh sandbox's commands outrank restores on a CPU-saturated host: a 109 ms command took 113 ms p50, not 214, on a busy Dev host.",
+  "metrics": [
+    {
+      "name": "first exec after create, server side (CP exec duration), Prod us-node1, c100 burst; p50/p90/p99 218/468/787",
+      "unit": "ms p90",
+      "before": 468,
+      "n": 51,
+      "where": "prod",
+      "source": "bench-lab c100 tti burst tti-split11 2026-12-14 19:04:41Z (us_runner.py run, CSDK_PT_TEMPLATE=node22-us, PT_TTI_SPLIT=1); us-cp journalctl 19:04:35-19:04:55 [req] exec lines joined to [create-timing] host= per sandbox (scratch tail/py/an1t.py)"
+    },
+    {
+      "name": "the same on the Prod OVH US host (Ryzen 9 9950X3D, 16 cores); p50/p90/p99 207/620/912",
+      "unit": "ms p90",
+      "before": 620,
+      "n": 49,
+      "where": "prod",
+      "source": "bench-lab c100 tti burst tti-split11 2026-12-14 19:04:41Z; us-cp journalctl [req] exec lines joined to [create-timing] host= per sandbox (scratch tail/py/an1t.py)"
+    },
+    {
+      "name": "client first command (cmdMs) in the c100 burst, us-east; p50/p90/p99 228/578/883",
+      "unit": "ms p90",
+      "before": 578,
+      "n": 100,
+      "where": "prod",
+      "source": "tti-split11 [tti-split] lines (runner /root/out/tti-split11.log); tti p50/p95/p99 2431/2704/2723 ms, compositeScore 74.76"
+    },
+    {
+      "name": "us-node1 CPU busy in the burst's middle 0.6 s (1.0-1.6 s after the first create); OVH host 98",
+      "unit": "% busy",
+      "before": 95,
+      "n": 6,
+      "where": "prod",
+      "source": "read-only sampler on each host (scratch tail/py/sampler.py via ptxp local exec -> ssh, sudo python3 -I - 45): /proc/stat, /proc/pressure/cpu and every cloud-hypervisor thread's /proc/PID/task/TID/schedstat every 100 ms during tti-split11; scratch tail/py/an4.py"
+    },
+    {
+      "name": "us-node1 first execs of 400 ms+: vCPU run-queue wait during the command (exec 515 ms, vCPU ran 102)",
+      "unit": "ms mean",
+      "before": 247,
+      "n": 12,
+      "where": "prod",
+      "source": "same sampler; per sandbox the vcpu0 schedstat run and wait deltas over [exec arrival, exec answer] on the CP clock (hosts chrony-synced within 1 ms), scratch tail/py/an3.py; OVH host: 389 ms of 586 (n=16); execs under 200 ms: 12 ms of 122 (n=24)"
+    },
+    {
+      "name": "share of us-node1's CPU spent by the restores' uffd-prefault threads in the burst's middle 0.6 s",
+      "unit": "% of busy CPU",
+      "before": 45,
+      "n": 51,
+      "where": "prod",
+      "source": "same sampler, scratch tail/py/an4.py: uffd-prefault 8.11 of 18.21 busy cpu-s in [1.0, 1.6] s (OVH host 4.01 of 9.42); vCPU threads 2.38 run, 5.94 run-queue wait"
+    },
+    {
+      "name": "20000-iteration shell loop by exec on a CPU-saturated Dev host, scope cpu.weight 100 vs 1000",
+      "unit": "ms p50",
+      "before": 214,
+      "after": 113,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "dev",
+      "source": "scratch tail/dev/arms.py on Dev 2026-12-14 19:26-19:28Z: Dev host 62.210.94.136 (Xeon E3-1231 v3, 8 cores) saturated by 6 pdev-execprio-burn 2 vCPU sandboxes spinning 2 loops each (94% busy, PSI cpu some 33%); POST https://api-dev.platinum.dev/v1/sandboxes/SANDBOX_ID/exec sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done', 3 interleaved blocks of 8 per arm, the B arm writing 1000 to the sandbox's pt-vm scope cpu.weight by hand; p90 287 -> 138, max 356 -> 164; idle host after the burners were deleted: 109 both arms (n=8 each)"
+    },
+    {
+      "name": "the same, exec of true (client round trip dominated)",
+      "unit": "ms max",
+      "before": 316,
+      "after": 116,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "dev",
+      "source": "scratch tail/dev/arms.py, same run; p50 82 -> 80, p90 106 -> 109"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/exec_priority_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -run 'ExecPriority|BoostedCPUWeight|RestoreCPUHeadroom|CloneHygiene|LiveResize|Resize|CaptureFreeze' -count=1 ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "holdExecPriority a no-op and its defer removed from the /v1/vsock-rpc/ handler: 4 FAIL, BoostsWhileAnRPCRuns 'cpu.weight while an RPC runs = 100, want 1000', WindowEndPutsBackAHeldBoost 'cpu.weight = 200, want 2000', SweepExecPriorityPutsBackALeftBoost 'the sweep ended a held boost', Wiring 'the relay must hold exec priority before it dials the guest'."
+    },
+    {
+      "id": "apps/api/src/restoreExecPriority.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/restoreExecPriority.test.ts ./src/restoreCpuHeadroom.test.ts ./src/config.validate.test.ts ./src/config.policy.test.ts ./src/config.validation-boundary.test.ts ./src/configWriters.lint.test.ts ./src/config.secretRedaction.test.ts (bun 1.4.2): 71 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the payload line removed from api/sandboxes.ts: (fail) the create sends it on the restore_clone payload, beside cpuHeadroom (3 pass, 1 fail); on main the file does not load (restoreExecPriorityEnabled is not exported by config.ts)."
+    },
+    {
+      "id": "verify/giga/checks_sandbox_exec_priority.py::sandbox.first_exec_priority",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_exec_priority: 7 pass (the registered check run end to end against a fake control plane and host journal: with the agent's exec-priority line it passes, 3 restores; without it it fails; no restore or no host access skips; the override is put back each time). The live run is the lane's per-PR dynamic run of this head and the pre-prod gate.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A host journal with the restore's TOTAL line and no exec-priority line (the setting off, or an agent without exec_priority.go): Fail 'sbx_T1: its host-agent logged no exec-priority line while its commands ran'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "94d3a78a6f93a65224fa6f80f0cac5eb8c3bb15b",
+      "result": "pass",
+      "detail": "On this commit: host-agent tests above pass under go1.26.10 with -race (3 runs of the new ones), go vet and gofmt clean; apps/api 71 tests pass and tsc --noEmit exits 0 (bun 1.4.2); all 172 verify/giga test modules pass.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit; the tests.yml giga module loop run locally"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test sandbox.first_exec_priority live, on hosts running this agent",
+      "why": "Dev's hosts and control plane run main until this merges (deploy-hosts rolls Dev from main); the lane's per-PR dynamic run of this head and the pre-prod gate run it live, and Dev is measured with the flag on after merge"
+    },
+    {
+      "what": "the effect on a Prod c100 burst's tti",
+      "why": "needs a host roll of this agent and the flag on, both Production changes for the owner; the Prod numbers above are the before"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    },
+    {
+      "what": "sandboxes started by a resume (loadAndResume) or a cold boot",
+      "why": "this change covers restore_clone (creates from a stateful template, warm forks) only"
+    }
+  ],
+  "rollback": "flags.restore_exec_priority false (the default) or limits.org_overrides[org].restoreExecPriority false: no restore_clone payload carries execPriority and every scope keeps the cpu.weight it launched with; the agent's sweep puts back a boost a restarted agent left; or revert (no migration).",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/exec_priority.go",
+    "hosts/host-agent/cmd/host-agent/vsockrpc.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_sandbox_exec_priority.py"
+  ]
+}
