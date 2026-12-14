@@ -10,8 +10,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// chExitEvidence is flags.ch_exit_evidence from the last successful heartbeat.
+// An older CP omits it, leaving the legacy completion unchanged.
+var chExitEvidence atomic.Bool
 
 // ch.log is the hypervisor's stdout+stderr: every launch site opens
 // <jail>/ch.log O_APPEND and hands the fd straight to the process. That is

@@ -2198,6 +2198,7 @@ func heartbeatLoop(ctx context.Context) {
 			ReapDisk                  []string `json:"reapDisk"`
 			ReapTemplates             []string `json:"reapTemplates"`
 			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
+			ChExitEvidence            bool     `json:"chExitEvidence"`
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
@@ -2301,6 +2302,7 @@ func heartbeatLoop(ctx context.Context) {
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
+		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 		// Only a CHANGED answer costs a reconcile. A cell ensemble that has
@@ -6735,6 +6737,11 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 			"state":        "failed-start",
 			"errorMessage": "host-agent: CH process exited",
 		},
+	}
+	// Keep the event message stable for grouping. Carry only the wait status,
+	// not ch.log (which can include guest-controlled text), to the CP event.
+	if chExitEvidence.Load() {
+		body["result"] = map[string]any{"chExit": who}
 	}
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
