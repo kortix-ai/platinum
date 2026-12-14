@@ -22,16 +22,17 @@
 //                  of the image's. A running Chromium keeps the ones it read at its start (in its
 //                  memory) and writes them back: they are not scrubbed under it.
 //   reseed         at a restore granted any CPU (image.ts LIVE_RESEED), once the host has reseeded
-//                  the guest's kernel pool: in every Chromium process the restore keeps (not a
-//                  renderer or the network service, which it kills next), each page of an anonymous
+//                  the guest's kernel pool: in every Chromium process, each page of an anonymous
 //                  wipe-on-fork mapping that holds BoringSSL's fork-detection flag set to 0, as a
 //                  fork leaves it. Read from the processes as they are now, never from a record, so
 //                  a flag set up or set again at any time before is found. BoringSSL then counts a
 //                  fork at the process's next draw, and every thread's generator draws a new seed
 //                  from the kernel before it gives out another byte. Exits 1, naming why, when the
-//                  browser process had no flag to set, or any process or mapping could not be read
-//                  or written for a reason other than the process being gone: the supervisor then
-//                  starts a fresh Chromium.
+//                  browser process had no flag to set, or any process the restore keeps or its
+//                  mappings could not be read or written for a reason other than the process being
+//                  gone: the supervisor then starts a fresh Chromium. The renderers and the network
+//                  service, which the restore kills after the clock wait, are set too, as far as they
+//                  can be: until then the network service would send the image's TLS randoms.
 //   flags          the pages reseed would set (JSON, on stdout), for tests and diagnosis.
 //
 // The supervisor runs audit and scrub as the browser user, which owns the profile; reseed as root,
@@ -176,8 +177,8 @@ const PAGE = 4096;
  *  BoringSSL's is one page; the kernel merges neighbours (a zygote's children hold two flag pages
  *  in one 8 KiB mapping, Prod 2026-12-14). */
 const MAX_FLAG_MAPPING = 256 * PAGE;
-/** Killed at every restore right after the reseed (image.ts KILL_RESEEDED), and started again as
- *  new processes, whose flags a fork or an exec makes their own. */
+/** Killed at every restore once it is decided (image.ts KILL_RESEEDED, after the clock wait), and
+ *  started again as new processes, whose flags a fork or an exec makes their own. */
 const KILLED_AT_RESTORE = /--type=renderer|network\.mojom\.NetworkService/;
 
 /** The anonymous read-write mappings marked wipe-on-fork, from a process's smaps: [start, end). One
@@ -247,12 +248,16 @@ function flagPages(proc = '/proc') {
   });
 }
 
-/** The restore's reseed (above): { ok, why, zeroed, procs }. */
+/** The restore's reseed (above): { ok, why, zeroed, procs, killed }. `killed`: the flags set in the
+ *  processes killed next, as far as they could be (what failed there fails nothing). */
 function reseedForkFlags(proc = '/proc') {
   const { list, why } = chromiumProcesses(proc);
-  let zeroed = 0, procs = 0, browser = false;
+  let zeroed = 0, procs = 0, killed = 0, browser = false;
   for (const p of list) {
-    if (p.kind === 'killed') continue;
+    if (p.kind === 'killed') {
+      try { eachFlagPage(p.pid, proc, true, () => { killed++; }); } catch { /* killed next all the same */ }
+      continue;
+    }
     procs++;
     try {
       eachFlagPage(p.pid, proc, true, () => { zeroed++; if (p.kind === 'browser') browser = true; });
@@ -261,7 +266,7 @@ function reseedForkFlags(proc = '/proc') {
     }
   }
   if (!browser) why.push('the browser process: no fork-detection flag set to 0');
-  return { ok: why.length === 0, why, zeroed, procs };
+  return { ok: why.length === 0, why, zeroed, procs, killed };
 }
 
 /** One CDP session on the browser target at `port`: send(method, params, sessionId), close(). */
@@ -323,7 +328,7 @@ if (require.main === module) {
   } else if (cmd === 'reseed') {
     const t0 = Date.now();
     const r = reseedForkFlags();
-    if (r.ok) console.log(`[pt-browser] live image: random state reseeded (${r.zeroed} fork flag${r.zeroed === 1 ? '' : 's'} set to 0 in ${r.procs} process${r.procs === 1 ? '' : 'es'}) in ${Date.now() - t0} ms`);
+    if (r.ok) console.log(`[pt-browser] live image: random state reseeded (${r.zeroed} fork flag${r.zeroed === 1 ? '' : 's'} set to 0 in ${r.procs} process${r.procs === 1 ? '' : 'es'}, ${r.killed} in those killed next) in ${Date.now() - t0} ms`);
     else { console.log(`[pt-browser] live image: random state not reseeded: ${r.why.slice(0, 6).join('; ')}`); process.exit(1); }
   } else {
     console.log('usage: live-profile.js audit|scrub <profile dir> | close|clean <port> | flags | reseed');

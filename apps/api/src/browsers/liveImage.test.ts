@@ -514,7 +514,7 @@ describe('the image\'s random state (guest/live-profile.cjs reseed), on a /proc 
   }
   const word = (root: string, pid: number, a: number) => readFileSync(join(root, String(pid), 'mem')).readUInt32LE(a);
   /** Browser 100 (one flag, and pages that are no flag), GPU 101 (two pages merged into one mapping,
-   *  both flags), a renderer 102 (killed next: never read), and what is not Chromium (103, node). */
+   *  both flags), a renderer 102 (killed next), and what is not Chromium (103, node). */
   function fleet() {
     const root = mkdtempSync(join(tmpdir(), 'live-proc-'));
     proc(root, 100, { smaps: vm(0x8000, 1, { wf: false }) + vm(0x10000, 1) + vm(0x11000, 1, { inode: 77, name: '/x.so' }) + vm(0x12000, 1), words: { 0x8000: 1, 0x10000: 1, 0x11000: 1, 0x12000: 2 } });
@@ -537,14 +537,14 @@ describe('the image\'s random state (guest/live-profile.cjs reseed), on a /proc 
     expect(lp.holdsFlag(Buffer.alloc(PAGE))).toBe(false);
   });
 
-  test('every flag in a process the restore keeps is set to 0, read as the processes are now; a renderer, another program and pages that are no flag stay', () => {
+  test('every flag in a process the restore keeps is set to 0, read as the processes are now, and a renderer\'s too; another program and pages that are no flag stay', () => {
     const root = fleet();
     expect(lp.flagPages(root)).toEqual([{ pid: 100, kind: 'browser', pages: [0x10000] }, { pid: 101, kind: 'kept', pages: [0x20000, 0x21000] }]);
     // A utility process started at any time before, its flag set up late: found all the same.
     proc(root, 104, { args: ['--type=utility', '--utility-sub-type=storage.mojom.StorageService'], smaps: vm(0x30000, 1), words: { 0x30000: 1 } });
-    expect(lp.reseedForkFlags(root)).toEqual({ ok: true, why: [], zeroed: 4, procs: 3 });
-    expect([word(root, 100, 0x10000), word(root, 101, 0x20000), word(root, 101, 0x21000), word(root, 104, 0x30000)]).toEqual([0, 0, 0, 0]);
-    expect([word(root, 100, 0x8000), word(root, 100, 0x11000), word(root, 100, 0x12000), word(root, 102, 0x10000), word(root, 103, 0x10000)]).toEqual([1, 1, 2, 1, 1]);
+    expect(lp.reseedForkFlags(root)).toEqual({ ok: true, why: [], zeroed: 4, procs: 3, killed: 1 });
+    expect([word(root, 100, 0x10000), word(root, 101, 0x20000), word(root, 101, 0x21000), word(root, 104, 0x30000), word(root, 102, 0x10000)]).toEqual([0, 0, 0, 0, 0]);
+    expect([word(root, 100, 0x8000), word(root, 100, 0x11000), word(root, 100, 0x12000), word(root, 103, 0x10000)]).toEqual([1, 1, 2, 1]);
     // Again: every flag already 0 (as a fork left it), and the browser process has none to set.
     expect(lp.reseedForkFlags(root)).toMatchObject({ ok: false, zeroed: 0, why: ['the browser process: no fork-detection flag set to 0'] });
   });
@@ -557,11 +557,15 @@ describe('the image\'s random state (guest/live-profile.cjs reseed), on a /proc 
     rmSync(join(unreadable, '101', 'smaps'));
     mkdirSync(join(unreadable, '101', 'smaps'));
     expect(lp.reseedForkFlags(unreadable)).toMatchObject({ ok: false, why: ['kept 101: EISDIR'] });
-    // Gone between the listing and the read (its cmdline empty, as a zombie's): not a failure.
-    const gone = fleet();
-    rmSync(join(gone, '101', 'smaps'));
-    writeFileSync(join(gone, '101', 'cmdline'), '');
-    expect(lp.reseedForkFlags(gone)).toMatchObject({ ok: true, zeroed: 1, procs: 1 });
+    // A renderer that cannot be read: killed next all the same, so no failure.
+    const renderer = fleet();
+    rmSync(join(renderer, '102', 'smaps'));
+    expect(lp.reseedForkFlags(renderer)).toMatchObject({ ok: true, killed: 0 });
+    // A zombie (its cmdline empty) is not listed: no failure.
+    const zombie = fleet();
+    rmSync(join(zombie, '101', 'smaps'));
+    writeFileSync(join(zombie, '101', 'cmdline'), '');
+    expect(lp.reseedForkFlags(zombie)).toMatchObject({ ok: true, zeroed: 1, procs: 1 });
     // No Chromium at all: nothing reseeded.
     expect(lp.reseedForkFlags(mkdtempSync(join(tmpdir(), 'live-proc-')))).toMatchObject({ ok: false });
   });

@@ -1402,9 +1402,11 @@ fi
  * draws tokens for. The same three restores done so (CRIU, not Cloud Hypervisor) drew 0 of 17
  * alike; on Prod's EPYC 7452 (Chromium 155) the browser process stored 1 again at its next draw:
  * it counted the fork. A guest whose browser process had no flag to set, or that could not read or
- * write a kept process's mappings, starts a fresh Chromium. What the image's processes drew between
- * the VM's resume and the reseed (tens of ms, before any client is let in) is the image's in every
- * clone. The giga check browsers.live_image_randomness compares clones on Intel and, with the
+ * write a kept process's mappings, starts a fresh Chromium. The renderers and the network service
+ * are set too, as far as they can be: they are killed only after the clock wait. What the image's
+ * processes drew between the VM's resume and the reseed is the image's in every clone: the host's
+ * restore steps up to its env write, the env wait (at most about 3 s for a torn env) and the reseed
+ * itself (51-60 ms on an EPYC 7452 guest), all before any client is let in. The giga check browsers.live_image_randomness compares clones on Intel and, with the
  * grant, on any CPU.
  *
  * What stays shared (the residual risk of a live image). Every process the restore does not start

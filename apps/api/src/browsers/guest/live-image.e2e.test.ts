@@ -510,7 +510,7 @@ test.skipIf(!ok)('granted any CPU, the restore sets every fork-detection flag of
   await g.restore(fp.timezone, fp, 'live');
   const r = g.reseeded();
   expect(r.rs).toBe('1');
-  expect(r.log).toMatch(/\[pt-browser\] live image: random state reseeded \(\d+ fork flags? set to 0 in \d+ process(es)?\) in \d+ ms/);
+  expect(r.log).toMatch(/\[pt-browser\] live image: random state reseeded \(\d+ fork flags? set to 0 in \d+ process(es)?, \d+ in those killed next\) in \d+ ms/);
   // While every Chromium process was stopped: each flag the builder held reads 0, as a fork leaves it.
   const all = built.flatMap((p) => p.pages.map((a) => [p.pid, a]));
   expect(r.flags.map(([pid, a]) => [pid, a])).toEqual(all);
