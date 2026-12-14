@@ -152,12 +152,11 @@ export default function Home() {
         <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Hosted or on your machines</div>
           <h1 className="mx-h1" style={{ maxWidth: 860 }}>
-            The open cloud for AI agents.
-            <span className="mx-h1-sub">In your cloud or ours.</span>
+            Everything your agents run on.
           </h1>
           <p className="mx-sub mt-6" style={{ maxWidth: 620 }}>
-            Sandboxes, volumes, browsers, CI runners and an AI gateway for your agents, on one API. Open source:
-            use our cloud today, or run the same platform on your own machines.
+            Sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Open source: use our cloud
+            today, or run the same platform on your own bare metal.
           </p>
           <div className="mt-9 flex flex-wrap gap-3">
             <CopyPromptButton />
@@ -176,7 +175,7 @@ export default function Home() {
         {/* ── PRODUCTS: an intro, one section per available product, then early access + planned ── */}
         <section id="products" className="px-6 sm:px-10 lg:px-14 pt-20 pb-4 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">Products</div>
-          <h2 className="mx-h2" style={{ maxWidth: 760 }}>Everything an agent needs to do real work.</h2>
+          <h2 className="mx-h2" style={{ maxWidth: 760 }}>Five building blocks, one platform.</h2>
           <p className="mx-sub mt-4" style={{ maxWidth: 620 }}>
             One platform, one API and one bill. Every product runs in its own hardware-isolated micro-VM.
           </p>

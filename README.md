@@ -4,9 +4,9 @@
 
 <h1>Platinum</h1>
 
-**The open cloud for AI agents. In your cloud or ours.**
+**Everything your agents run on.**
 
-Micro-VM sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Open source: use the hosted cloud, or run it on your own machines.
+Micro-VM sandboxes, volumes, browsers, CI runners and an AI gateway, on one API. Open source: use our cloud today, or run the same platform on your own bare metal.
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
