@@ -2287,8 +2287,18 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
       }
       else if (typeof n === 'number') {
         m[key as keyof Metrics] = n;
-        if (key === 'guestUnreachable' && Array.isArray((r.value as any)?.[0]?.evidence))
-          guestEvidence = (r.value as any)[0].evidence;
+        if (key === 'guestUnreachable' && Array.isArray((r.value as any)?.[0]?.evidence)) {
+          // Creation metadata can predate the first heartbeat: a failed probe
+          // carries unreadySince forward. Never export that caller text verbatim.
+          const timestamp = (v: unknown) => {
+            const ms = typeof v === 'string' ? Date.parse(v) : NaN;
+            return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+          };
+          guestEvidence = (r.value as any)[0].evidence.map((e: GuestProbeEvidence) => ({
+            sandboxId: e.sandboxId, hostId: e.hostId, misses: e.misses,
+            sampleAt: timestamp(e.sampleAt)!, unreadySince: timestamp(e.unreadySince),
+          }));
+        }
       }
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {

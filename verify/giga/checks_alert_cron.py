@@ -187,7 +187,7 @@ try {
     const orgId = await makeOrg(sql), hostId = await makeHost(sql), templateId = await makeTemplate(sql);
     const sandboxId = await makeSandbox(sql, { orgId, hostId, templateId }, { state: 'running' });
     await sql`UPDATE sandboxes SET started_at = now() - interval '1 hour',
-      metadata = ${sql.json({ agent: { ready: false, misses: 1000000, at: new Date().toISOString() }, private: 'do-not-export' })}
+      metadata = ${sql.json({ agent: { ready: false, misses: 1000000, at: new Date().toISOString(), unreadySince: 'do-not-export' }, private: 'do-not-export' })}
       WHERE id = ${sandboxId}`;
     const flag = 'flags.guest_unreachable_evidence';
     const delivered: any[] = [];

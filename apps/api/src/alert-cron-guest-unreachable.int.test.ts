@@ -104,7 +104,9 @@ dbTest('run delivers probe evidence only when opted in, without names or arbitra
   await box({ ready: false, misses: 5 });
   const id = await box({ ready: false, misses: 53 });
   const secretText = 'synthetic-private-name-and-runtime-reason';
-  await pg`UPDATE sandboxes SET name = ${secretText}, metadata = metadata || ${pg.json({ unrelated: secretText })}::jsonb WHERE id = ${id}`;
+  await pg`UPDATE sandboxes SET name = ${secretText},
+    metadata = jsonb_set(metadata || ${pg.json({ unrelated: secretText })}::jsonb,
+      '{agent,unreadySince}', ${pg.json(secretText)}::jsonb) WHERE id = ${id}`;
   const sent: any[] = [];
   const deliver = async () => {
     await pg`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
@@ -127,6 +129,9 @@ dbTest('run delivers probe evidence only when opted in, without names or arbitra
   expect(on.evidence.every((e: any) => e.misses <= 53)).toBe(true);
   expect(Object.keys(on.evidence[0]).sort()).toEqual(['hostId', 'misses', 'sampleAt', 'sandboxId', 'unreadySince']);
   expect(on.evidence[0].sampleAt).toBeString();
+  expect(on.evidence[0].unreadySince).toBeNull();
+  await pg`UPDATE sandboxes SET metadata = jsonb_set(metadata, '{agent,unreadySince}', '"2026-12-14T12:00:00+02:00"'::jsonb) WHERE id = ${id}`;
+  expect((await deliver()).evidence[0].unreadySince).toBe('2026-12-14T10:00:00.000Z');
   expect(JSON.stringify(on.evidence)).not.toContain(secretText);
   await pg`UPDATE app_config SET value = 'false'::jsonb WHERE key = ${EVIDENCE_FLAG}`;
   expect((await deliver()).evidence).toBeUndefined();
