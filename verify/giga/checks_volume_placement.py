@@ -10,11 +10,12 @@ by id that reaches a control plane which does not hold it is forwarded to the vo
 409 volume_in_other_region.
 
 The check, on its own org, through the default API host only:
-1. Two regions: GET /v1/regions names a region another API host serves. Single-region (the lane, Dev), the release
-   gate still runs the feature's code: off production, with the operator key, the check turns volumesFollowPlacement
-   on for its own org (put back after, the undo made before the PATCH), and the region-less volume must be made in the
-   only region and be read, written and deleted by id through the API host, as step 4. Without the key, or on
-   production, single-region: Skip (nothing it may turn on, no other region to observe).
+1. Two regions: GET /v1/regions names a region another API host serves. Single-region (the lane, Dev), where the
+   release gate runs it: off production, with the operator key, the check turns volumesFollowPlacement on for its own
+   org (put back after: the undo is made before the PATCH and retried), and the region-less volume must be made in the
+   only region and be written, read and deleted by id through the API host, as step 4. That proves the setting is
+   accepted and read back and that local volume use is unchanged with it on; the cross-region create and the by-id
+   forward need two regions (evidence/4527 not_measured). Without the key, or on production: Skip.
 2. The flag on for the org, read with the operator key (meta.admin_key_file) from the effective configuration:
    limits.org_overrides[org].volumesFollowPlacement (true/false wins), else flags.volumes_follow_placement. Without
    the key, or off: Skip (off by default: nothing to observe).
@@ -27,6 +28,7 @@ The volume is deleted in every case: through the default host, else at the API o
 from __future__ import annotations
 
 import os
+import time
 import uuid
 
 import gutil as g
@@ -162,9 +164,23 @@ def _roundtrip(ctx, own, regions, expected, template, home):
                             headers={"Authorization": f"Bearer {ctx.t.key}"})
 
 
+def _undo_with_retry(ctx, undo, tries=3):
+    """Run `undo` up to `tries` times (a lost answer or a 503 must not leave the org's setting on)."""
+    last = None
+    for i in range(tries):
+        try:
+            undo()
+            return None
+        except Exception as e:  # noqa: BLE001 - every failure of the undo is retried
+            last = e
+            time.sleep(2 * (i + 1))
+    return last
+
+
 def _single_region(ctx, own, regions, home):
     """Single-region API: off production, with the operator key, turn volumesFollowPlacement on for this run's org and
-    prove the region-less volume stays in the only region and is served by id here."""
+    prove a region-less volume is still made in the only region and used by id here with it on. The cross-region
+    create and by-id forward cannot be observed with one region."""
     if _is_prod(ctx):
         raise Skip(f"single-region production API ({sorted(regions)}): the check never changes an org's setting there")
     admin = _admin(ctx)
@@ -177,16 +193,25 @@ def _single_region(ctx, own, regions, home):
     # The undo exists before the PATCH: a PATCH that commits but whose answer is lost is still put back.
     undo = (lambda: _patch_org(ctx, admin, org, {"set": {"volumesFollowPlacement": old}})) if isinstance(old, bool) \
         else (lambda: _patch_org(ctx, admin, org, {"unset": ["volumesFollowPlacement"]}))
+    failed = None
     try:
         _patch_org(ctx, admin, org, {"set": {"volumesFollowPlacement": True}})
         request_pause(ctx, SETTLE_S)
         on, template = _follows(ctx, admin, org)
         if not on:
             raise Fail(f"volumesFollowPlacement=true was set for org {org}, and the effective configuration reads it off")
-        ctx.metric("volumes_follow_placement", "on (single-region)")
-        _roundtrip(ctx, own, regions, _landing(ctx, home, regions, template), template, home)
+        ctx.metric("volumes_follow_placement", "on (single-region: local use only)")
+        # One region: wherever the org's template is, a region-less volume can only be made here.
+        _roundtrip(ctx, own, regions, home, template, home)
+    except BaseException as e:
+        failed = e
+        raise
     finally:
-        undo()
+        err = _undo_with_retry(ctx, undo)
+        if err is not None:
+            if failed is None:
+                raise Fail(f"could not put back volumesFollowPlacement={old!r} for org {org}: {err}")
+            ctx.note(f"also could not put back volumesFollowPlacement={old!r} for org {org}: {err}")
 
 
 @check("volume.placement.region_less_follows_sandboxes", "volume", kind="correctness", cost="heavy")
