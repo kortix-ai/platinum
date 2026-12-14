@@ -122,6 +122,94 @@ Development identity, creates two disposable high-port PostgreSQL clusters,
 installs a five-minute stop timer and removes both clusters on exit. It does not
 use the serving application's database.
 
+### Replication is down
+
+Nothing scrapes `/metrics`, so the gauges above page nobody by themselves. On
+2026-12-10 the home primary restarted at 15:05:55 (a resize) and came back
+without the logical slot `pt_us_east`. `platinum_global_replication_healthy`
+read 0 from then on, and nobody was paged for 12 hours. Meanwhile us-east's
+apply worker restarted every few seconds, and each start stamped fresh
+`last_msg_receipt_time` and `latest_end_time` values. Release 3's browser
+templates never reached the region, so us-east creates that needed them got
+503.
+
+alert-cron now checks both ends on every regional tick
+(`apps/api/src/replicationAlert.ts`, alert key `global_replication_down`; see also "Surviving a failover" below):
+
+- the regional database has exactly one enabled `pt_global` subscription;
+- its slot exists in the home database's `pg_replication_slots` and is active;
+- while WAL is waiting past the slot, its `confirmed_flush_lsn` moves. This
+  catches an apply worker that crashes on every start while the slot is intact.
+  In that case `active` flips with each restart, but the position never
+  advances.
+
+Three minutes down (the second bad tick, at the earliest) sends a warning, and
+nine minutes page. The state is time-based and stored in `region_state`
+(`alert.replication_down`), so the windows hold however many control planes run
+the cron. Each outage is a new episode with a higher alert count, so a second
+outage pages again even inside the re-notify hour. The home region and
+single-region lanes have no subscriber, so they are not checked.
+
+What users saw on 2026-12-10: every Kortix Dev sandbox create in us-east
+answered 404 from 16:00 until the repair at 10:2x the next day (about 110
+creates, 0 before or after). Kortix showed its catch-all "The sandbox provider
+could not start this session". The row the region was missing is not on
+record: none of those creates was audited as `sandbox.create.template_not_found`,
+and the 404s carry no body in the log. Look for `[req] POST /v1/sandboxes 404`
+per hour on the regional control plane, not only 401s.
+
+When it fires:
+
+1. On the regional database, read `SELECT s.subname, s.subenabled, s.subslotname, w.pid, w.received_lsn FROM pg_subscription s LEFT JOIN pg_stat_subscription w ON w.subid = s.oid`.
+2. On the home database, read `SELECT slot_name, active, failover FROM pg_replication_slots`.
+3. If the slot exists but does not advance, it is an apply error: read the
+   regional Postgres log. Do not rebuild.
+4. If the slot is missing, rebuild with
+   `infra/scripts/global-replication-repair.sh` on the regional control plane
+   as root. Without `--yes` it only runs the preflight; `--yes` repairs. It
+   detaches the subscription, creates the slot (a failover slot) with an
+   exported snapshot, and reloads every published table at that snapshot, each
+   in one regional transaction, so readers keep the old rows until it commits.
+   Then it recreates the subscription on the new slot with `copy_data = false`
+   and `failover = true`. A recreated slot alone streams only new changes, which
+   is why it reloads instead. On 2026-12-11 it took 438 s for 4.66 GB with no
+   read outage. `infra/scripts/global-replication-repair.selftest.sh` runs it
+   end to end against a throwaway Postgres 18. It covers a table that does not
+   match, an abort after the detach followed by a rerun, and inserts, updates
+   and deletes made while the slot was gone. If an abort happens after the
+   detach, the subscription's conninfo stays in `/var/tmp/pt_repl_repair/subconn`
+   (mode 0600) for the rerun. The script removes it once the subscription exists
+   again.
+
+### Surviving a failover
+
+A resize or upgrade of the home database is a failover: PlanetScale starts a
+new primary. A logical slot survives it only when all three hold
+([PlanetScale, logical replication](https://planetscale.com/docs/postgres/integrations/logical-cdc)):
+
+- the slot has `failover = true` (Postgres 17+). `pt_us_east` was set that way
+  on 2026-12-11 with `ALTER SUBSCRIPTION pt_us_east DISABLE; ALTER SUBSCRIPTION pt_us_east SET (failover = true); ALTER SUBSCRIPTION pt_us_east ENABLE`
+  as the subscription's owner (`PT_MIGRATE_DATABASE_URL`). Replication paused
+  for about one second;
+- the home cluster's parameter `sync_replication_slots` is `on`, so the
+  standbys keep a synced copy of the slot;
+- the home cluster's parameter `hot_standby_feedback` is `on`.
+
+The two parameters are set in the PlanetScale console (home cluster,
+Parameters). No credential on our machines can change them. Each regional
+alert-cron tick checks all three, and the warning
+`global_replication_failover_unprotected` names whichever is missing. On
+Postgres 16 there is neither the column nor the setting, so nothing is
+reported there. After the parameters change, confirm that a standby holds the
+slot with `synced = true`.
+
+Not covered: Postgres also recommends `synchronized_standby_slots` on the
+primary, so that a subscriber never applies a change the promoted standby has
+not received yet. PlanetScale does not list it, and neither the alert nor this
+runbook checks it. Without it, a failover can leave us-east holding a few
+changes that the new primary lost. Those rows are corrected the next time they
+change, or by the repair above.
+
 The catalogue is global, so anything that walks it and hands hosts work must apply the residency rule the create path applies (`templateResidency.residencySql`): the prewarm pass and the on-demand materializer did not, and the US host was ordered to materialize Frankfurt-only templates every ~11 s (322 failures in the 30 min before the fix, 0 after). The seed baker checks `residencyFor` before baking.
 
 ## Scale

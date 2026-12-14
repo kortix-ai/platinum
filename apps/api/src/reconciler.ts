@@ -38,7 +38,7 @@ import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
 import { reapExpiredHostCommands } from './hostCommandReaper';
 import { sandboxes, hostCommands, hosts, sandboxReplicas } from './db/schema';
-import { auditRetentionPass } from './auditRetention';
+import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
 import { retentionDb } from './retentionDb';
 import { sql, eq, and, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
@@ -49,13 +49,14 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
@@ -1062,6 +1063,12 @@ const PAST_PURGE_DAYS = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
 
+/** A deleted sandbox that still anchors a durable snapshot (snapshotsDurable.ts)
+ *  is never purged: snapshots.sandbox_id cascades, so the purge would delete the
+ *  snapshot's row, and then the orphan sweep (hosts.ts reapSnapshots) its disk.
+ *  The row goes once the last durable snapshot is deleted. */
+const HOLDS_DURABLE_SNAPSHOT = sql`EXISTS (SELECT 1 FROM snapshots ds WHERE ds.sandbox_id = sandboxes.id AND ds.durable)`;
+
 /** Past retention: past 30 days, and past 90 when the exemption covers the row.
  *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
  *  half-written snap ref, and the old CASE sent a NULL to its ELSE
@@ -1069,7 +1076,8 @@ const PAST_PURGE_DAYS = sql`(
 const PURGE_ELIGIBLE = sql`(
   ${PAST_PURGE_DAYS}
   AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE))`;
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE)
+  AND NOT ${HOLDS_DURABLE_SNAPSHOT})`;
 
 /** The legacy JuiceFS records that hold a sandbox row through ON DELETE
  *  RESTRICT, directly or through the volume_attachments rows its delete
@@ -1105,6 +1113,11 @@ const clearLegacyHolders = (ids: SQL): SQL[] => [
   sql`DELETE FROM juicefs_volume_operations WHERE id IN ${LEGACY_O(ids)}`,
   sql`DELETE FROM juicefs_git_workspaces WHERE id IN ${LEGACY_W(ids)}`,
 ];
+
+/** The same two statements, for the org erasure's sandbox purge (orgErasure.ts):
+ *  one definition of what holds a sandbox row, not a second copy. */
+export const legacyHeldSql = legacyHeld;
+export const clearLegacyHoldersSql = clearLegacyHolders;
 
 const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
 const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
@@ -1148,6 +1161,7 @@ export async function purgeSoftDeletedSandboxes(
     DELETE FROM ${sandboxes}
      WHERE id IN (${ids})
        AND ${PAST_PURGE_DAYS}
+       AND NOT ${HOLDS_DURABLE_SNAPSHOT}
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
@@ -1249,6 +1263,34 @@ export async function purgeSoftDeletedSandboxes(
   return { purged: reapedSbxs.length, held: heldN, more, restricted };
 }
 
+// audit_events retention — PER-ORG caps, on its own clock (startReconciler),
+// every AUDIT_RETENTION_EVERY_MS: as every 30th cycle it drained an org at most
+// 20,000 rows a ~5-min tick, slower than one org's S3 writes add them
+// (auditRetention.ts). Trim each org to its most-recent auditMaxRows AND drop
+// rows older than auditMaxAgeDays, both resolved via orgLimits() (default → tier
+// → org override); admin-editable, no deploy. ORG-SCOPED rows only (org_id NOT
+// NULL): platform forensics — admin.access.*, config.*, admin.impersonation_*,
+// admin.user_*, org-less rows — stay exempt (SECURITY.md leans on them).
+// auth.admin_token_used carries the admin org id so exclude it by action too.
+// Candidate orgs = those over the SMALLEST cap anywhere (default or any override)
+// so a lowered per-org cap is never missed; each is then trimmed to its exact
+// resolved limits, in bounded batches. The candidate scan runs hourly, and both
+// statements read audit_org_live_time_idx (auditRetention.ts).
+// audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+async function auditRetentionTick(): Promise<void> {
+  if (!isHomeRegion()) return;
+  const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
+  const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
+  const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
+  const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
+  // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
+  // hold up request statements or be re-sent by the hedge.
+  const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
+  if (audit.reaped > 100) {
+    console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
+  }
+}
+
 export function startReconciler(): void {
   if (started) return;
   started = true;
@@ -1282,6 +1324,14 @@ export function startReconciler(): void {
       try { await reapNegativeBalances(); }
       catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
       await Bun.sleep(REAP_NEGATIVE_MS);
+    }
+  })();
+  // Per-org audit retention, on its own clock (auditRetentionTick).
+  (async () => {
+    while (true) {
+      try { await auditRetentionTick(); }
+      catch (e: any) { console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`); }
+      await Bun.sleep(AUDIT_RETENTION_EVERY_MS);
     }
   })();
   // Per-sandbox spend caps (max_cost_usd), on their own clock for the same reason: a running
@@ -2318,35 +2368,7 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
     }
 
-    // audit_events retention — PER-ORG caps. Trim each org to its most-recent
-    // auditMaxRows AND drop rows older than auditMaxAgeDays, both resolved via
-    // orgLimits() (default → tier → org override); admin-editable, no deploy.
-    // ORG-SCOPED rows only (org_id NOT NULL): platform forensics — admin.access.*,
-    // config.*, admin.impersonation_*, admin.user_*, org-less rows — stay exempt
-    // (SECURITY.md leans on them). auth.admin_token_used carries the admin org id
-    // so exclude it by action too. Candidate orgs = those over the SMALLEST cap
-    // anywhere (default or any override) so a lowered per-org cap is never missed;
-    // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
-    // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. The candidate scan runs hourly, and both statements
-    // read audit_org_live_time_idx (auditRetention.ts).
-    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
-    if (isHomeRegion()) try {
-      const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
-      const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
-      const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
-      const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
-      // hold up request statements or be re-sent by the hedge.
-      const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
-      if (audit.reaped > 100) {
-        console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
-      }
-    } catch (e: any) {
-      console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
-    }
-
-    // Its own try, like the audit retention above. Until 2026-10-31 a purge
+    // Its own try. Until 2026-10-31 a purge
     // timeout escaped into the cycle and skipped every sweep below it, every
     // pass, without a single line saying they had stopped.
     try {
@@ -2397,6 +2419,7 @@ async function cycle(): Promise<void> {
        WHERE state = 'failed-start'
          AND ${NEVER_HELD_DATA_SQL}
          AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
@@ -2423,12 +2446,16 @@ async function cycle(): Promise<void> {
                     ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC
                     LIMIT ${FAILED_START_KEEP_MAX}))
        )
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key
     `) as any[];
     for (const r of reapedWithData) {
       // The row goes; the S3 objects deliberately do NOT get reaped here (unlike
       // the 30-day tombstone sweep above), so these keys stay restorable by hand.
       // Bounded by the same 30 d / 200 rows, which is what makes that affordable.
+      // Kept 30 more days, not forever, while storage.org_erasure is on: the
+      // deletion ledger drives orgErasure.ts rowlessSandboxSweep and the
+      // backup becomes an orphan backup (orphanBackups.ts).
       console.warn(`[reconciler] DROPPING RETAINED failed-start row ${r.id} (org=${r.org_id}): bound reached `
         + `(${FAILED_START_KEEP_DAYS}d / ${FAILED_START_KEEP_MAX} rows). S3 objects KEPT — backup=${r.backup_s3_key ?? '-'} archive=${r.archive_s3_key ?? '-'} snap=${r.snap_refs_rootfs_key ?? '-'}`);
     }
@@ -2453,6 +2480,19 @@ async function cycle(): Promise<void> {
         `);
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
+        }
+        // The process start keys (procIdempotency.ts): the same 24 h.
+        const reapedProc = await db.execute(sql`
+          DELETE FROM sandbox_process_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_process_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedProc as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedProc as any[]).length} process idempotency keys (>24h)`);
         }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
@@ -3024,10 +3064,10 @@ async function cycle(): Promise<void> {
        GROUP BY host_id
     )
     UPDATE hosts h
-       SET cpu_allocated      = COALESCE(l.cpu, 0),
-           ram_allocated_mb   = COALESCE(l.ram_mb, 0),
-           disk_allocated_gb  = COALESCE(l.disk_gb, 0),
-           gpu_allocated      = COALESCE(l.gpus, 0)
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
       FROM live l
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
@@ -3035,7 +3075,10 @@ async function cycle(): Promise<void> {
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
     UPDATE hosts h
-       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id
@@ -3045,6 +3088,8 @@ async function cycle(): Promise<void> {
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
        AND ${regionScope(sql`h.region`)}
   `);
+  // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
+  await db.execute(expiredRecentReservations());
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-
@@ -3943,6 +3988,20 @@ export async function reapTombstonedOrgs(): Promise<void> {
 const sandboxRegionScope = () =>
   sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
 
+// The auto-stop predicate (see enforceIdleStop's comment for the two conditions), over an
+// unqualified sandboxes row. Exported for the persist browsers' idle stop (browsers/persist.ts),
+// which applies it to exactly the sandboxes this sweep leaves out, so an idle box is stopped by
+// one of the two and never by neither.
+export const idleStopEligibleSql = (): SQL => sql`
+       state = 'running'
+     AND deleted_at IS NULL
+     AND auto_stop_minutes > 0
+     AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     AND ${sandboxRegionScope()}
+`;
+
 // Auto-stop. Extracted from cycle() so the exact idle-clock predicates are
 // directly fence-testable — this is where a subtle started_at /
 // last_activity_at interaction (see below) let idle boxes run for weeks.
@@ -3974,15 +4033,9 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopEligible = sql`
-         state = 'running'
-       AND deleted_at IS NULL
-       AND auto_stop_minutes > 0
-       AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${sandboxRegionScope()}
-  `;
+  // A live persist browser's sandbox saves into its profile before it stops: browsers/persist.ts
+  // stops it, with this predicate, after the save. Everything else stops here.
+  const stopEligible = sql`${idleStopEligibleSql()} AND NOT ${persistBrowserSandboxSql(sql`${sandboxes}.id`)}`;
   const stopRows = await db.execute(sql`
     SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);

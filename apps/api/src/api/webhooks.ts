@@ -19,7 +19,7 @@ import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { audit } from '../audit';
 import { orgScope, refuseOAuth } from './_helpers';
-import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, WEBHOOK_EVENTS } from '../webhookEmitter';
+import { assertDeliverableUrl, deliverToHook, invalidateWebhookSubs, MANUAL_RETRY_TAG, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { sealWebhookSecret } from '../webhookSecret';
 import { cfgBool, K } from '../config';
 import type { AuthCtx } from '../auth';
@@ -307,10 +307,12 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // not a single shot. Without this, retrying a dead_letter row (attempt=5)
     // computes nextAttempt=6 >= MAX and re-dead-letters after one POST, while
     // the attempt counter grows unbounded across repeated manual retries.
+    // MANUAL_RETRY_TAG is what makes the retry loop serve this row before the
+    // org's automatic backlog (webhookEmitter.ts).
     const r = await dbGlobal.execute(sqlExpr`
       UPDATE webhook_deliveries
          SET status = 'failed', attempt = 0, next_retry_at = now(),
-             error_message = COALESCE(error_message, '') || ' [manual retry]'
+             error_message = COALESCE(error_message, '') || ${MANUAL_RETRY_TAG}::text
        WHERE id = ${dlvId} AND webhook_id = ${id}
          AND status IN ('failed', 'dead_letter')
        RETURNING id, status, next_retry_at

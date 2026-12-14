@@ -531,6 +531,8 @@ func sweepUnusedSnapshotTemplates() {
 	}
 	if evicted > 0 {
 		log.Printf("[snapshot-evict] freed %d orphaned snapshot-template dir(s)", evicted)
+		// Their baked addresses go back to the pool (template_ip_claims.go).
+		refreshTemplateIPClaims()
 	}
 }
 

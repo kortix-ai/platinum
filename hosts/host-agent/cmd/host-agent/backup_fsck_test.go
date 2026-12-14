@@ -107,3 +107,42 @@ func TestDanglingDirentStaysStructural(t *testing.T) {
 		t.Fatalf("the 2026-08-15 scribbled-inode signature no longer refuses the upload: %#v", got)
 	}
 }
+
+// Dev 2026-12-06: every hourly frozen backup of two boxes was refused on a
+// superblock timestamp ahead of the host's clock. The output below is e2fsck
+// 1.47.0's own, reproduced on a real ext4 image (mount time set an hour ahead,
+// free-block count damaged so the run exits 1 as the incident's did).
+func TestSuperblockTimeInTheFutureIsNotStructuralDamage(t *testing.T) {
+	for _, run := range []string{
+		"e2fsck 1.47.0 (5-Feb-2023)\n" +
+			"Superblock last write time is in the future.\n" +
+			"\t(by less than a day, probably due to the hardware clock being incorrectly set)\n" +
+			"Pass 1: Checking inodes, blocks, and sizes\n" +
+			"Pass 5: Checking group summary information\n" +
+			"Free blocks count wrong (100, counted=14319).\nFix? yes\n\n" +
+			"a.ext4: ***** FILE SYSTEM WAS MODIFIED *****\n" +
+			"a.ext4: 11/16384 files (9.1% non-contiguous), 2065/16384 blocks\n",
+		"Superblock last mount time is in the future.\n" +
+			"\t(by less than a day, probably due to the hardware clock being incorrectly set)\n",
+		// Beyond a day e2fsck prints both times, split over two lines.
+		"Superblock last mount time (Thu Dec 10 19:05:19 2026,\n" +
+			"\tnow = Sun Dec  6 13:20:47 2026) is in the future.\n" +
+			"Fix? yes\n",
+	} {
+		if got := structuralFsckFindings(run); len(got) != 0 {
+			t.Fatalf("a superblock clock skew was classified structural (%#v): the backup gate refuses a healthy image every hour", got)
+		}
+	}
+}
+
+// Widening the allowlist for the clock must not widen it for damage beside it.
+func TestSuperblockTimeDoesNotHideDamage(t *testing.T) {
+	run := "Superblock last write time is in the future.\n" +
+		"\t(by less than a day, probably due to the hardware clock being incorrectly set)\n" +
+		"Entry 'f5' in /dir1 (12) has deleted/unused inode 393742.  Clear? yes\n" +
+		"Superblock has an invalid journal (inode 8).\n"
+	got := structuralFsckFindings(run)
+	if len(got) != 2 {
+		t.Fatalf("damage next to a clock skew was not refused: %#v", got)
+	}
+}

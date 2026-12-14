@@ -4,6 +4,54 @@
  */
 
 export interface paths {
+    "/v1/auth/oidc/trusts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AuthOidcTrustsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AuthOidcTrustsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/credentials/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentialsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersCredentialsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1BrowsersCredentialsId"];
+        trace?: never;
+    };
+    "/v1/browsers/extensions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensionsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersExtensionsId"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles/{id}": {
         parameters: {
             query?: never;
@@ -18,6 +66,22 @@ export interface paths {
         options?: never;
         head?: never;
         patch: operations["patchV1BrowsersProfilesId"];
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersProfilesIdLease"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/browsers/signing-keys/{id}": {
@@ -52,6 +116,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/credentials/{credential}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdCredentialsCredential"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/downloads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloadsName"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdDownloadsName"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/live-url/{link}": {
         parameters: {
             query?: never;
@@ -63,6 +159,54 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["deleteV1BrowsersIdLiveurlLink"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings/{rid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordingsRid"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdRecordingsRid"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1BrowsersIdUploadsName"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runners/caches/{tag}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1RunnersCachesTag"];
         options?: never;
         head?: never;
         patch?: never;
@@ -241,7 +385,7 @@ export interface paths {
         delete: operations["deleteV1VolumesVFiles"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["patchV1VolumesVFiles"];
         trace?: never;
     };
     "/v1/volumes/{v}/files/upload/{uploadId}": {
@@ -292,6 +436,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/webhooks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1WebhooksId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1WebhooksId"];
+        trace?: never;
+    };
     "/v1/workers/{name}": {
         parameters: {
             query?: never;
@@ -318,6 +478,22 @@ export interface paths {
         get: operations["getHealth"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/auth/oidc/trusts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AuthOidcTrusts"];
+        put?: never;
+        post: operations["postV1AuthOidcTrusts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -372,6 +548,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersCredentials"];
+        put?: never;
+        post: operations["postV1BrowsersCredentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/extensions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersExtensions"];
+        put?: never;
+        post: operations["postV1BrowsersExtensions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/profiles": {
         parameters: {
             query?: never;
@@ -382,6 +606,22 @@ export interface paths {
         get: operations["getV1BrowsersProfiles"];
         put?: never;
         post: operations["postV1BrowsersProfiles"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdArchive"];
+        put: operations["putV1BrowsersProfilesIdArchive"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -404,6 +644,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/profiles/{id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersProfilesIdVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys": {
         parameters: {
             query?: never;
@@ -414,6 +686,86 @@ export interface paths {
         get: operations["getV1BrowsersSigningkeys"];
         put?: never;
         post: operations["postV1BrowsersSigningkeys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/captcha": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdCaptcha"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/downloads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdDownloads"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/recordings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdRecordings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1BrowsersIdUploads"];
+        put?: never;
+        post: operations["postV1BrowsersIdUploads"];
         delete?: never;
         options?: never;
         head?: never;
@@ -476,6 +828,38 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1Regions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runners/caches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1RunnersCaches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/runners/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1RunnersLive"];
         put?: never;
         post?: never;
         delete?: never;
@@ -820,6 +1204,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/convert": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVConvert"];
+        put?: never;
+        post: operations["postV1VolumesVConvert"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/diff": {
         parameters: {
             query?: never;
@@ -948,6 +1348,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/redactions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVRedactionsId"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/s3-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1VolumesVS3config"];
+        put: operations["putV1VolumesVS3config"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchV1VolumesVS3config"];
+        trace?: never;
+    };
     "/v1/volumes/{v}/source/runs": {
         parameters: {
             query?: never;
@@ -1044,6 +1476,70 @@ export interface paths {
         patch: operations["patchV1SandboxesIdEnv"];
         trace?: never;
     };
+    "/v1/templates/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["patchV1TemplatesId"];
+        trace?: never;
+    };
+    "/v1/auth/oidc/exchange": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AuthOidcExchange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/billing/auto-topup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BillingAutotopup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/profiles/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersProfilesIdRollback"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/signing-keys/{id}/rotate": {
         parameters: {
             query?: never;
@@ -1060,6 +1556,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/browsers/{id}/captcha/solve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCaptchaSolve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/browsers/{id}/cdp-url": {
         parameters: {
             query?: never;
@@ -1070,6 +1582,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdCdpurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdCredentials"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1118,6 +1646,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1BrowsersIdLiveurl"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/load-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLoadprofile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/browsers/{id}/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1BrowsersIdLogin"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1188,6 +1748,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/from-snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesFromsnapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/clone": {
         parameters: {
             query?: never;
@@ -1246,6 +1822,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdFilesMkdir"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/files/replace": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdFilesReplace"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1332,6 +1924,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdResize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/resume": {
         parameters: {
             query?: never;
@@ -1358,6 +1982,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesIdRuncode"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/runner/finish": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdRunnerFinish"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/ssh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdSshkeys"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1428,6 +2084,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/templates/from-build": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesFrombuild"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/templates/from-build/presign": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesFrombuildPresign"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/templates/from-image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesFromimage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/templates/from-patch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesFrompatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/templates/from-spec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesFromspec"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/templates/{id}/derive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1TemplatesIdDerive"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/templates/{id}/materialize": {
         parameters: {
             query?: never;
@@ -1454,6 +2206,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1TemplatesIdPrepare"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/s3-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesS3credentials"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1540,6 +2308,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/files/symlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVFilesSymlink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/files/upload/{uploadId}/commit": {
         parameters: {
             query?: never;
@@ -1588,6 +2372,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/volumes/{v}/redactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVRedactions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/volumes/{v}/restore": {
         parameters: {
             query?: never;
@@ -1598,6 +2398,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVRestore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/volumes/{v}/source/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1VolumesVSourceCancel"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1630,6 +2446,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1VolumesVSourceTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhooks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1Webhooks"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1684,6 +2516,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/billing/limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1BillingLimits"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/billing/user-limits/{userId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["putV1BillingUserlimitsUserId"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/files/atomic": {
         parameters: {
             query?: never;
@@ -1720,6 +2584,110 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed. */
+        RunnerSpec: {
+            /**
+             * @description 4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
+             * @enum {string}
+             */
+            size: "2vcpu" | "4vcpu" | "8vcpu" | "16vcpu" | "32vcpu";
+            /**
+             * @default ubuntu-2404
+             * @enum {string}
+             */
+            image: "ubuntu-2404" | "ubuntu-2204";
+            /** @description Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches' next versions (last finish wins); anything else discards them. */
+            caches?: components["schemas"]["RunnerCacheRequest"][];
+            /**
+             * @description Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.
+             * @default 3600
+             */
+            ttl_seconds: number;
+        };
+        RunnerCacheRequest: {
+            /** @description The cache, per organization. Made on first use (empty). */
+            tag: string;
+            /** @description Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts). */
+            path: string;
+            /** @description The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs. */
+            size_gb?: number;
+        };
+        RunnerCache: {
+            tag: string;
+            path: string;
+            /** @description The cache version this VM's copy started from; null when the cache had none (first use). */
+            volume_id: string | null;
+            /** @description This VM's own copy, mounted at path. */
+            fork_volume_id: string;
+        };
+        RunnerInfo: {
+            size: string;
+            image: string;
+            /** Format: date-time */
+            expires_at: string;
+            caches: components["schemas"]["RunnerCache"][];
+        };
+        RunnerFinished: {
+            id: string;
+            success: boolean;
+            deleted: boolean;
+            /** Format: date-time */
+            finished_at?: string;
+            caches: {
+                tag?: string;
+                path?: string;
+                fork_volume_id?: string;
+                /**
+                 * @description promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won.
+                 * @enum {string}
+                 */
+                outcome?: "promoting" | "discarding";
+                reason?: string;
+            }[];
+            error?: string;
+            /** @description delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it. */
+            code?: string;
+        };
+        /** @description The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer. */
+        RunnerLive: {
+            /** @description The region that answered. */
+            region: string | null;
+            /** @description Live runner VMs made through POST /v1/sandboxes with `runner`. */
+            api_runners: number;
+            /** @description Those plus the organization's live GitHub runner VMs. */
+            runners: number;
+            limits: components["schemas"]["RunnerLimits"];
+            regions?: components["schemas"]["RunnerLiveRegions"];
+        };
+        RunnerLimits: {
+            /** @description The most API runner VMs live at once (429 runner_limit_reached past it). */
+            api_runners: number;
+            /** @description The most vCPUs one API runner VM may have (403 runner_size_over_cap). */
+            api_runner_vcpus: number;
+            /** @description The most runner VMs of every kind live at once (429 runner_limit). */
+            runners: number;
+        };
+        /** @description With ?regions=all: the regions that did not answer (their runners are not in the counts). */
+        RunnerLiveRegions: {
+            unavailable: string[];
+        };
+        RunnerCacheEntry: {
+            tag?: string;
+            /** @description The current version; null before a first successful finish. */
+            volume_id?: string | null;
+            size_gb?: number | null;
+            used_bytes?: number | null;
+            /** @description Versions promoted so far. */
+            versions?: number;
+            /** @description Copies held by runner VMs, not yet settled. */
+            open_copies?: number;
+            /** Format: date-time */
+            last_used_at?: string;
+            /** Format: date-time */
+            committed_at?: string | null;
+            /** Format: date-time */
+            created_at?: string;
+        };
         /** @enum {string} */
         BlockedProtocol: "tcp" | "udp" | "icmp" | "icmpv6" | "dns" | "other";
         /**
@@ -1811,10 +2779,10 @@ export interface components {
             token: string;
         };
         /**
-         * @description view: watch. control: watch and send mouse, keys and text.
+         * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
          * @enum {string}
          */
-        BrowserLiveMode: "view" | "control";
+        BrowserLiveMode: "view" | "control" | "drive";
         /** @enum {string} */
         BrowserHandoffStatus: "active" | "done" | "failed" | "timeout";
         /**
@@ -1831,7 +2799,15 @@ export interface components {
             url: string;
             /** @description wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error. */
             cdp_url: string;
+            /** @description wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization. */
+            screen_url: string | null;
             expires_at: string;
+            /** @description Only on a link limited to origins: the origins as you named them, each written as its origin. */
+            allowed_origins?: string[];
+            /** @description Only on a link limited to origins: whether each origin's site and its subdomains are allowed. */
+            allow_subdomains?: boolean;
+            /** @description Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it). */
+            origin_rules?: string[];
         };
         /** @description A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held. */
         BrowserHandoff: {
@@ -1852,10 +2828,10 @@ export interface components {
             id: string;
             name: string | null;
             /**
-             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`.
+             * @description Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
              * @enum {string}
              */
-            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleted";
+            status: "starting" | "running" | "unresponsive" | "pausing" | "paused" | "resuming" | "failed" | "deleting" | "deleted";
             sandbox_id: string | null;
             /** @description A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium. */
             headful: boolean;
@@ -1874,6 +2850,33 @@ export interface components {
             web_bot_auth_key_id?: string | null;
             /** @description Whether the browser signs its requests (Web Bot Auth). */
             web_bot_auth: boolean;
+            /** @description The saved profile the browser was created from; null without one. load-profile does not change it. */
+            profile_id?: string | null;
+            /** @description Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted. */
+            persist?: boolean;
+            /** @description When the last save at a stop succeeded; null before the first. */
+            last_persist_at?: string | null;
+            /** @description Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found. */
+            last_persist_error?: {
+                code: string;
+                message: string;
+                at: string;
+            } | null;
+            captcha?: components["schemas"]["BrowserCaptcha"];
+            /** @description "auto" for a browser created with mode auto (docs/browsers-auto.md), else null. */
+            mode?: string | null;
+            /** @description mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made. */
+            auto?: {
+                /** @enum {string} */
+                egress?: "direct" | "residential" | "fixed";
+                country?: string;
+                direct?: string[];
+                changes?: number;
+            } | null;
+            /** @description Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes. */
+            solve_captchas: boolean;
+            /** @description The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value. */
+            credential_ids?: string[];
             last_error: string | null;
             /** @description The proxy the browser runs behind, or null. Never carries its username or password. */
             proxy?: components["schemas"]["BrowserProxyView"] | null;
@@ -1885,6 +2888,120 @@ export interface components {
             metadata: {
                 [key: string]: string;
             };
+            /** @description Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings. */
+            record: boolean;
+            /** @description The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew. */
+            viewport: {
+                width: number;
+                height: number;
+            } | null;
+            /** @description The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none. */
+            extensions?: components["schemas"]["BrowserAttachedExtension"][];
+        };
+        /** @description One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete. */
+        BrowserRecording: {
+            /** @description brec_<ulid> */
+            id: string;
+            browser_id: string;
+            /**
+             * @description recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+             * @enum {string}
+             */
+            status: "recording" | "ready";
+            /** @description When its first frame was taken. */
+            started_at: string;
+            /** @description When its last frame was taken; null while recording. */
+            ended_at: string | null;
+            /**
+             * @description Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+             * @enum {string|null}
+             */
+            end_reason: "paused" | "deleted" | "handoff" | "limit" | "error" | null;
+            /** @description From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still. */
+            duration_ms: number;
+            /** @description The MP4's size. */
+            size_bytes: number;
+            /** @description The video's width in pixels: the tab's, scaled down to fit 1280x800. */
+            width: number | null;
+            height: number | null;
+            /** @enum {string} */
+            content_type: "video/mp4";
+            /** @description When it is erased (its retention after it ended). null while recording. */
+            expires_at: string | null;
+        };
+        BrowserAttachedExtension: {
+            /** @description bex_… in your extension store. */
+            id: string;
+            name: string;
+            version: string;
+            /** @description The ID Chromium gives it: chrome-extension://<chrome_id>/. */
+            chrome_id: string;
+        };
+        BrowserExtension: {
+            /** @description bex_<ulid>. */
+            id: string;
+            /** @description The upload's `name`, else the manifest's (localized from its default locale). */
+            name: string;
+            version: string;
+            description: string | null;
+            /** @description The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser. */
+            chrome_id: string;
+            /** @description API permissions it asks for, optional ones included. */
+            permissions: string[];
+            /** @description Host patterns it asks for, optional ones and content script matches included. */
+            host_permissions: string[];
+            /** @description The dangerous permissions the upload allowed by name (allow_permissions). */
+            allowed_permissions: string[];
+            /** @description Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today's rules on every read and create. Empty: any browser takes it. */
+            restricted_blockers: string[];
+            /** @description The upload's size. */
+            size_bytes: number;
+            unpacked_bytes: number;
+            files: number;
+            /** @description SHA-256 of the upload, hex. */
+            sha256: string;
+            created_at: string;
+        };
+        /** @description CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser. */
+        BrowserCaptcha: {
+            /**
+             * @description auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+             * @enum {string}
+             */
+            solve: "auto" | "manual" | "off";
+            /** @description The most solves this browser may ask for in its life (the create's, or the platform default when lower). */
+            max_solves?: number;
+            /** @description The most this browser may spend on solves, USD. */
+            max_spend_usd?: number;
+            /** @description Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs. */
+            share_custom_proxy?: boolean;
+        };
+        /** @description One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free). */
+        BrowserCaptchaSolve: {
+            /** @description cap_<ulid> */
+            id: string;
+            /**
+             * @description datadome: DataDome's "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).
+             * @enum {string}
+             */
+            type: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest" | "datadome";
+            /** @description The page's host (never its path). */
+            host?: string | null;
+            /** @enum {string} */
+            mode?: "auto" | "manual";
+            /** @enum {string} */
+            status: "pending" | "passed" | "solved" | "failed";
+            /** @enum {string} */
+            method?: "waited" | "solver";
+            /** @description Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ... */
+            code?: string | null;
+            /** @description Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver). */
+            via_exit?: boolean;
+            /** @description What this solve cost; 0 unless solved. */
+            price_usd: number;
+            latency_ms?: number | null;
+            created_at: string;
+            settled_at?: string | null;
         };
         BrowserProxyView: {
             /** @enum {string} */
@@ -1893,7 +3010,7 @@ export interface components {
             server: string | null;
             /** @description Whether a username was given. */
             authenticated: boolean;
-            /** @description The exit IP an HTTPS lookup through the proxy saw at start; null when the lookup did not answer. */
+            /** @description The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer. */
             exit_ip: string | null;
             /** @description ISO 3166-1 alpha-2 the browser presents as. */
             country: string | null;
@@ -1901,8 +3018,32 @@ export interface components {
             timezone: string | null;
             /** @description BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language). */
             locale: string | null;
+            /** @description Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA. */
+            state?: string | null;
+            /** @description Managed proxy with targeting only: the city asked for. */
+            city?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number asked for. */
+            asn?: number | null;
+            /**
+             * @description Managed proxy with targeting only: the exit pool.
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say. */
+            exit_city?: string | null;
+            /**
+             * @description Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+             * @enum {boolean}
+             */
+            strict_target?: true;
+            /** @description Managed proxy with targeting only: the region (state) the lookup placed the exit in. */
+            exit_region?: string | null;
+            /** @description Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say. */
+            exit_asn?: number | null;
+            /** @description Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target). */
+            exit_in_target?: boolean | null;
         };
-        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 502 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 502 proxy_exit_unreachable; a failed lookup alone only leaves exit_ip null. */
+        /** @description A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target. */
         BrowserProxy: {
             /**
              * @description Optional: a body with `server` is a custom proxy.
@@ -1919,17 +3060,34 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "managed";
-            /** @description Exit country, e.g. US. Omitted: any. */
+            /** @description Exit country, e.g. US. Omitted: any (or the state's country). */
             country?: string;
+            /** @description ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU). */
+            state?: string;
+            /** @description City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds. */
+            city?: string;
+            /** @description Autonomous system number of the exit's network, e.g. 7922 or "AS7922". */
+            asn?: number | string;
+            /**
+             * @description Exit pool: residential (the default) or mobile (exits on mobile carriers).
+             * @enum {string}
+             */
+            network?: "residential" | "mobile";
+            /** @description true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city. */
+            strict_target?: boolean;
         };
         BrowserCdpUrl: {
             /** @description wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it. */
             cdp_url: string;
+            /** @description Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works. */
+            cdp_url_direct?: string;
             expires_at: string;
         };
         BrowserWithCdpUrl: components["schemas"]["Browser"] & {
             cdp_url: string;
             cdp_url_expires_at: string;
+            /** @description Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl). */
+            cdp_url_direct?: string;
             /**
              * @description On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
              * @enum {string}
@@ -1937,12 +3095,23 @@ export interface components {
             cdp_access?: "full" | "restricted";
             /** @description On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes. */
             console_events?: boolean;
+            /** @description On the create's answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes. */
+            block_ads?: boolean;
         };
-        /** @description A saved profile: a browser's cookies and localStorage under a name. Reads show counts and origins, never values. */
+        /** @description A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values. */
         BrowserProfile: {
             /** @description bpf_<ulid> */
             id: string;
             name: string;
+            /**
+             * @description state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
+             * @enum {string}
+             */
+            format: "state" | "full";
+            /** @description A full profile's current version; null for a state profile or before the first save. */
+            archive: components["schemas"]["BrowserProfileArchive"] | null;
+            /** @description Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped. */
+            chromium_restarted?: boolean;
             cookie_count: number;
             /** @description Origins whose localStorage the profile holds. */
             origins: string[];
@@ -1952,12 +3121,114 @@ export interface components {
             saved_at: string | null;
             created_at: string;
             updated_at: string;
-            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. */
+            /** @description false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full"). */
             exportable: boolean;
             /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given. */
             metadata: {
                 [key: string]: string;
             };
+            /** @description Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it. */
+            external_id: string | null;
+            /** @description The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back. */
+            exclusive_browser_id: string | null;
+            /** @description Only on a create that named an external_id: true when this create made the profile, false when it already existed. */
+            created?: boolean;
+            /** @description The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux. */
+            fingerprint: components["schemas"]["BrowserProfileMachine"] | null;
+        };
+        /** @description The network part of the estimate, in US dollars at the list per-GiB prices. */
+        BrowserProfileCostBreakdown: {
+            egress: number;
+            residential: number;
+        };
+        /** @description What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it. */
+        BrowserProfileUsage: {
+            profile_id: string;
+            /** @description Always true: these numbers are an estimate, not the bill. */
+            estimate: boolean;
+            /** @description This region's browsers started from the profile, deleted ones included. */
+            browsers: number;
+            /** @description Bytes those browsers sent out, the residential proxy's included. */
+            egress_bytes: number;
+            /** @description Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress. */
+            residential_bytes: number;
+            /** @description The sum of breakdown_usd. */
+            estimated_cost_usd: number;
+            breakdown_usd: components["schemas"]["BrowserProfileCostBreakdown"];
+        };
+        /** @description One kept version of a full profile. */
+        BrowserProfileArchive: {
+            version: number;
+            /** @description The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it. */
+            bytes: number;
+            /** @description The tar stream it decompresses to. */
+            unpacked_bytes: number;
+            files: number;
+            /** @description The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer). */
+            chromium_version: string;
+            /** @description Of the tar.zst. */
+            sha256: string;
+            /** @enum {string} */
+            source: "capture" | "upload";
+            /** @description The browser a capture came from. */
+            browser_id: string | null;
+            /** Format: date-time */
+            saved_at: string;
+        };
+        /** @description One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes. */
+        BrowserFile: {
+            name: string;
+            /** @description Bytes. */
+            size: number;
+            /** @description The type the name's extension says; application/octet-stream when none. */
+            mime: string;
+            /** Format: date-time */
+            created_at: string;
+            /** @description Of the bytes, hex. */
+            sha256: string;
+        };
+        BrowserUpload: components["schemas"]["BrowserFile"] & {
+            /** @description Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input. */
+            path: string;
+        };
+        /** @description What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed. */
+        BrowserDownloads: {
+            downloads: components["schemas"]["BrowserFile"][];
+            /** @description Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it. */
+            running: {
+                name: string;
+                received_bytes: number;
+                /** @description 0 when the site gave no length. */
+                total_bytes: number;
+                /** Format: date-time */
+                started_at: string | null;
+            }[];
+            total_bytes: number;
+            /** @description A download over it is cancelled and not kept. */
+            max_file_bytes: number;
+            /** @description A download that would take the total over it, running ones counted, is cancelled and not kept. */
+            max_total_bytes: number;
+            /** @description Files kept in all; one more is cancelled and not kept. */
+            max_files: number;
+            /** @description More than 1000 files: the newest 1000 are listed. */
+            truncated: boolean;
+        };
+        /** @description The files put into the browser for its pages to upload, newest first. */
+        BrowserUploads: {
+            uploads: components["schemas"]["BrowserUpload"][];
+            total_bytes: number;
+            max_file_bytes: number;
+            max_total_bytes: number;
+            truncated: boolean;
+        };
+        /**
+         * @description The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
+         * @enum {string}
+         */
+        BrowserPlatform: "linux" | "windows" | "mac";
+        /** @description The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile. */
+        BrowserProfileMachine: {
+            platform: components["schemas"]["BrowserPlatform"];
         };
         /** @description Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only. */
         BrowserStorageState: {
@@ -2020,6 +3291,64 @@ export interface components {
             retires_at: string | null;
             /** Format: date-time */
             created_at: string;
+        };
+        /** @description A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled. */
+        BrowserCredential: {
+            /** @description bcr_<ulid> */
+            id: string;
+            /** @description Unique in the organization; credentials are named by it or by id. */
+            name: string;
+            /** @description The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted. */
+            origins: string[];
+            /** @description Where a login starts when the call names no url; on one of the origins. */
+            login_url: string | null;
+            /** @description Whether it holds a TOTP secret, so a login answers a code step by itself. */
+            has_totp: boolean;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** @description The last login's status (BrowserLogin.status), or error:<code>. */
+            last_outcome: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login. */
+        BrowserCredentialTotp: string | {
+            secret: string;
+            /** @default 6 */
+            digits: number;
+            /** @default 30 */
+            period: number;
+            /**
+             * @default SHA1
+             * @enum {string}
+             */
+            algorithm: "SHA1" | "SHA256" | "SHA512";
+        };
+        /**
+         * @description logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.
+         * @enum {string}
+         */
+        BrowserLoginStatus: "logged_in" | "no_login_form" | "login_failed" | "needs_code" | "other_origin" | "insecure" | "unexpected_form" | "cross_origin_form";
+        BrowserLogin: {
+            status: components["schemas"]["BrowserLoginStatus"];
+            credential_id: string;
+            /** @description The credential's name. */
+            credential: string;
+            /** @description The origin the login tab ended on. */
+            origin: string | null;
+            /** @description What was typed (never the values). */
+            typed: {
+                username: boolean;
+                password: boolean;
+                totp: boolean;
+            };
+            /** @description Forms submitted (a username page, a password page and a code page are three). */
+            steps: number;
+            /** @description Cookies copied into the browser's own context on logged_in. */
+            cookies: number;
+            duration_ms: number;
         };
         /** @description A model Inference serves. One fixed price per model at all hours; zero data retention. */
         InferenceModel: {
@@ -2161,6 +3490,37 @@ export interface components {
             };
         };
         /**
+         * @description Also the webhook event name (x-pt-event).
+         * @enum {string}
+         */
+        BrowserEventType: "browser.created" | "browser.ready" | "browser.failed" | "browser.paused" | "browser.resumed" | "browser.deleted";
+        /** @description One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`. */
+        BrowserEvent: {
+            /** @description bev_… The same id in the list and in the webhook delivery: dedupe on it. */
+            id: string;
+            type: components["schemas"]["BrowserEventType"];
+            browser_id: string;
+            org_id: string;
+            /** @description The browser status when the event was recorded (a Browser `status` value). */
+            status: string;
+            sandbox_id: string | null;
+            region: string | null;
+            /** @description 1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list. */
+            seq: number;
+            /** Format: date-time */
+            occurred_at: string;
+            /** @description Why the browser failed. browser.failed only. */
+            reason?: string;
+        };
+        /** @description Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored. */
+        BrowserEventPage: {
+            rows: components["schemas"]["BrowserEvent"][];
+            has_more: boolean;
+            next_cursor: string | null;
+            /** @description Events older than this are not returned. */
+            retention_days: number;
+        };
+        /**
          * @description What the volume meter bills.
          * @enum {string}
          */
@@ -2173,7 +3533,7 @@ export interface components {
             /** Format: date-time */
             pinned_until: string;
             logical_bytes: number;
-            /** @description True when retention alone would have expired this commit. */
+            /** @description True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire. */
             beyond_retention: boolean;
         };
         /** @description The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day. */
@@ -2217,6 +3577,15 @@ export interface components {
             ts: string;
             /** @description Set on `volume.storage` events; null on the others. */
             resource: components["schemas"]["BillingEventResource"] | null;
+            /** @description Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox. */
+            browser?: {
+                id: string;
+                metadata: {
+                    [key: string]: string;
+                };
+                /** @description The saved profile (bpf_…) the browser started from; null when none. */
+                profile_id: string | null;
+            } | null;
         };
         BillingEventPage: {
             events: components["schemas"]["BillingEvent"][];
@@ -2334,6 +3703,8 @@ export interface components {
             direct_host?: string;
             /** @description tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path. */
             direct_url?: string;
+            /** @description http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works. */
+            url_direct?: string;
         };
         ExecResult: {
             stdout: string;
@@ -2458,6 +3829,11 @@ export interface components {
             orgId?: string;
             templateId?: string;
             hostId?: string | null;
+            /**
+             * Format: date-time
+             * @description Hard lifetime (ttl_seconds): deleted at this time; null = none.
+             */
+            expires_at?: string | null;
             /** @enum {string} */
             state: "pending" | "provisioning" | "starting" | "running" | "stopping" | "stopped" | "resuming" | "restoring" | "migrating" | "archiving" | "archived" | "unarchiving" | "failed-provision" | "failed-start" | "lost" | "deleted";
             /** @enum {string} */
@@ -2476,7 +3852,7 @@ export interface components {
             runtime?: string;
             /** @description A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root. */
             worker?: string | null;
-            /** @description Host pool the create asked for (`pool`); null = none, the general fleet only. */
+            /** @description Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only. */
             pool?: string | null;
             /** @description The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox. */
             poolFallback?: string | null;
@@ -2507,7 +3883,7 @@ export interface components {
             scratch_disk?: components["schemas"]["ScratchDisk"] | null;
             /** @description The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved. */
             work_disk?: components["schemas"]["WorkDisk"] | null;
-            /** @description The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
+            /** @description The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO. */
             home_disk?: components["schemas"]["WorkDisk"] | null;
         };
         /** @description Whether a sandbox that boots from a volume is saving its disk. */
@@ -2583,6 +3959,12 @@ export interface components {
             pool_fallback?: string | null;
             /** @description Host pool it landed in ('general' or the requested pool). */
             placed_pool?: string | null;
+            /**
+             * Format: date-time
+             * @description Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.
+             */
+            expires_at?: string;
+            runner?: components["schemas"]["RunnerInfo"];
             exposed?: components["schemas"]["ExposedPort"][];
             volume_mounts?: components["schemas"]["VolumeMount"][];
             /** @description Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them. */
@@ -2598,12 +3980,28 @@ export interface components {
             region: string;
             label?: string;
             gpuAvailable?: boolean;
+            /** @description The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it. */
+            api_url?: string;
         };
         TemplateInfo: {
             id: string;
             name: string;
             version?: string;
             state: string;
+        };
+        /** @description A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive. */
+        VolumeRetention: {
+            /** @constant */
+            mode: "never_expire";
+            /** @description A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it. */
+            max_stored_bytes?: number | null;
+        } | {
+            /** @constant */
+            mode: "window";
+            /** @description Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message). */
+            days: number;
+            /** @description The newest this many head commits are kept, however old. */
+            keep_last: number;
         };
         /** @description A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed. */
         Volume: {
@@ -2613,7 +4011,7 @@ export interface components {
             /** @enum {string} */
             kind: "volume";
             /**
-             * @description How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+             * @description How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.
              * @enum {string}
              */
             type?: "sharedfs" | "block";
@@ -2656,6 +4054,8 @@ export interface components {
             };
             /** @description The connected bucket, when one is. */
             source?: components["schemas"]["VolumeSource"] | null;
+            /** @description The volume's own history retention (PATCH); null: the default policy. */
+            retention?: components["schemas"]["VolumeRetention"] | null;
             /** @description The volume's setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox's root disk or an exclusive mount, on a host that supports it, from the mount's next start; every other mount runs "commit". Each mount's durability says what it gets. */
             durability?: string;
             /** @description GET and PATCH /v1/volumes/{v} only: what the volume's live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then. */
@@ -2668,9 +4068,9 @@ export interface components {
             /** @description vsr_<ulid> */
             id: string;
             /** @enum {string} */
-            direction: "import" | "export";
+            direction: "import" | "export" | "verify";
             /** @enum {string} */
-            state: "queued" | "running" | "done" | "failed";
+            state: "queued" | "running" | "done" | "failed" | "canceled";
             created_at: string;
             started_at?: string | null;
             finished_at?: string | null;
@@ -2681,7 +4081,18 @@ export interface components {
             skipped?: number;
             /** @description Changed in both the bucket and the volume since the last sync; neither side was written. */
             conflicts: number;
+            /** @description Copies that failed; for a verify run, objects missing from the volume or different in size or content. */
             failed?: number;
+            /** @description Objects of the bucket listing an import or verify has gone through. */
+            scanned?: number;
+            /** @description The listed sizes of those objects. */
+            scanned_bytes?: number;
+            /** @description A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped. */
+            resumable?: boolean;
+            /** @description A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed. */
+            summary?: {
+                [key: string]: number;
+            };
             problems?: {
                 path: string;
                 reason: string;
@@ -2703,7 +4114,7 @@ export interface components {
             /** @description Keys under it are the volume files; empty for the whole bucket. */
             prefix: string;
             /** @enum {string} */
-            state: "importing" | "exporting" | "ready" | "error";
+            state: "importing" | "exporting" | "verifying" | "ready" | "error";
             error?: {
                 code?: string;
                 message?: string;
@@ -2721,10 +4132,12 @@ export interface components {
             prefix?: string;
             /** @description Default us-east-1 for aws, auto otherwise. */
             region?: string;
-            /** @description https origin; r2 and custom only. */
+            /** @description r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3). */
             endpoint?: string;
             access_key_id: string;
             secret_access_key: string;
+            /** @description Temporary credentials' session token; sealed with the keys. */
+            session_token?: string;
         };
         /** @description A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it. */
         LegacyVolume: {
@@ -2771,6 +4184,8 @@ export interface components {
             size: number;
             /** @description Unix milliseconds. */
             mtime: number;
+            /** @description Drives: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes. */
+            version?: string;
         };
         VolumeStat: components["schemas"]["FileEntry"] & {
             mode?: number;
@@ -2795,6 +4210,41 @@ export interface components {
             /** @description A display name. */
             label: string;
         };
+        /** @description A volume's latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too. */
+        VolumeConvertRun: {
+            /** @description vcr_…; absent when state is none. */
+            id?: string;
+            volume_id: string;
+            /** @enum {string} */
+            to?: "shared" | "block";
+            /**
+             * @description none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.
+             * @enum {string}
+             */
+            state: "none" | "running" | "done" | "interrupted";
+            /**
+             * @description converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.
+             * @enum {string|null}
+             */
+            result?: "converted" | "already" | "blocked" | "busy" | "failed" | "rolled_back" | null;
+            /** @description Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block). */
+            step?: string | null;
+            /** @description Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries). */
+            detail?: string | null;
+            /** @description Running sandboxes switched without a restart. */
+            live_mounts?: number | null;
+            /** @description How long writes under the mount path were refused (EPERM) while the mounts were switched. */
+            pause_ms?: number | null;
+            /** Format: date-time */
+            started_at?: string;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /**
+             * @description The volume's type now (GET only).
+             * @enum {string}
+             */
+            type?: "block" | "sharedfs";
+        };
         VolumeCommit: {
             id: string;
             volume_id: string;
@@ -2811,15 +4261,17 @@ export interface components {
                 id?: string | null;
                 mount_id?: string | null;
             };
-            /** @description Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with. */
+            /** @description Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with. */
             on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
-            /** @description Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs. */
+            /** @description Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive's own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs. */
             message?: string | null;
             created_at: string;
             logical_bytes?: number;
             file_count?: number;
             overwritten_count?: number;
             tags?: string[];
+            /** @description When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise. */
+            redacted_at?: string | null;
             stats?: {
                 [key: string]: unknown;
             };
@@ -2827,6 +4279,70 @@ export interface components {
             overwritten?: components["schemas"]["PathReport"][];
             /** @description Only on GET …/commits/{ref}. */
             skipped?: components["schemas"]["PathReport"][];
+        };
+        /** @description One redaction of a Disk's versions. Never holds file content: removed_paths are the paths each redacted version added or changed. */
+        VolumeRedaction: {
+            id: string;
+            volume_id: string;
+            /**
+             * @description running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+             * @enum {string}
+             */
+            state: "running" | "cleaning" | "done" | "failed";
+            dry_run: boolean;
+            commits: string[];
+            reason: string;
+            requested_by?: {
+                api_key_id?: string | null;
+                user_id?: string | null;
+            };
+            created_at: string;
+            finished_at?: string | null;
+            removed_paths?: {
+                commit_id?: string;
+                paths?: string[];
+            }[];
+            plan: {
+                versions?: {
+                    commit_id?: string;
+                    /** @description The version its content is measured against. */
+                    base_id?: string | null;
+                    sub_path?: string;
+                }[];
+                /** @description Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed. */
+                holders?: {
+                    commit_id?: string;
+                    live?: {
+                        path?: string | null;
+                        /** @enum {string} */
+                        owner?: "file" | "journal" | "metadata";
+                        units?: number;
+                    }[];
+                    residue_units?: number;
+                    journal_units?: number;
+                }[];
+                /** @description The holders that get a new image with the units zeroed; every file reads as before. */
+                scrub?: string[];
+                /** @description 4 KiB units of redacted content. */
+                units?: number | null;
+                journal_units?: number | null;
+                forks?: {
+                    volume_id?: string;
+                    name?: string;
+                    commit_id?: string;
+                }[];
+                /** @description mounts, replicas, uploads, merges, unflushed, sub_path_versions. */
+                blockers?: {
+                    [key: string]: unknown;
+                } | null;
+                /** @description The refusal the redaction would get (dry run) or got. */
+                refusal?: {
+                    [key: string]: unknown;
+                } | null;
+            };
+            error?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** @description The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost. */
         CommitResult: {
@@ -2838,6 +4354,16 @@ export interface components {
             skipped: components["schemas"]["PathReport"][];
             overwritten_count?: number;
             duration_ms?: number;
+        };
+        /** @description A Drive's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive's version that holds it. */
+        SharedfsFileWrite: {
+            /** @enum {string} */
+            outcome: "created" | "moved" | "removed" | "updated";
+            /** @description The same value as stamp. */
+            commit_id: string;
+            stamp: string;
+            /** @description The folder created, the path moved to, or the path removed. */
+            path: string;
         };
         VolumeMount: {
             /** @description vm_<ulid> */
@@ -2868,11 +4394,11 @@ export interface components {
              */
             share?: "node" | "private";
             /**
-             * @description What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
+             * @description What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).
              * @enum {string}
              */
             share_effective?: "node" | "private";
-            /** @description Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise. */
+            /** @description Why a "node" request runs private: "block_private" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise. */
             share_fallback_reason?: string | null;
             /** @description The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts. */
             stale?: boolean;
@@ -2944,7 +4470,7 @@ export interface components {
              */
             required: boolean;
             /**
-             * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
+             * @description Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.
              * @default private
              * @enum {string}
              */
@@ -2966,6 +4492,8 @@ export interface components {
             used?: number;
             /** @description On a refusal of a limit: what the call would add, when known. */
             requested?: number;
+            /** @description On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass. */
+            max_without_max_stored_bytes?: number;
             /** @description A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting. */
             reason?: string;
         };
@@ -2973,7 +4501,7 @@ export interface components {
         VolumeLimitsOfVolume: {
             /** @description The filesystem size. A write past it: 403 quota_exceeded, limit "bytes". */
             size_bytes: number;
-            /** @description Object-storage budget, history and pending uploads included (size_bytes x vol.stored_bytes_factor). Past it: 403 quota_exceeded, limit "stored_bytes". */
+            /** @description Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes". */
             stored_bytes: number;
             /** @description The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts. */
             sub_path_max_bytes: number;
@@ -3002,11 +4530,16 @@ export interface components {
         };
         VolumeDetail: components["schemas"]["Volume"] & {
             limits: components["schemas"]["VolumeLimitsOfVolume"];
+            /** @description Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now. */
+            branch?: {
+                depth: number;
+                max_depth: number;
+            } | null;
             usage: {
                 logical_bytes: number;
                 /** @description size_bytes - logical_bytes; the filesystem keeps some of it for metadata. */
                 free_bytes: number;
-                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. */
+                /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from. */
                 stored_bytes: number;
                 file_count: number;
             };
@@ -3080,6 +4613,10 @@ export interface components {
             userId?: string;
             /** @enum {string} */
             orgRole?: "owner" | "admin" | "member";
+            /** @description The region a sandbox create that names no region and no template lands in for this caller (the organization's default template's region, else the region of the API host that answered). Left out when not known, or when such a create would be refused. */
+            create_region?: string;
+            /** @description The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use. */
+            browser_create_region?: string;
         };
         Health: {
             status: string;
@@ -3224,6 +4761,8 @@ export interface components {
             /** @description The sum of breakdown_usd. */
             estimated_cost_usd: number;
             breakdown_usd: components["schemas"]["BrowserCostBreakdown"];
+            /** @description Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true. */
+            final?: boolean;
         };
         /** @description Estimated dollars by what was used. */
         BrowserCostBreakdown: {
@@ -3235,28 +4774,32 @@ export interface components {
             egress: number;
             residential: number;
         };
-        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
+        /** @description GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against. */
         BrowserLimits: {
             /** @description Browsers whose sandbox runs now; the same count as the list's X-Total-Running header. */
             running: number;
-            /** @description Browsers the pool fits with nothing else running. */
+            /** @description Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them. */
             max_running: number;
-            /** @description Browsers that fit now, beside everything the organization runs (its sandboxes included). */
+            /** @description Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total. */
             available: number;
             browser_size: components["schemas"]["BrowserSize"];
             pool: components["schemas"]["BrowserPoolUse"];
             /** @description The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never. */
             default_idle_timeout_minutes: number;
+            /** @description The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none. */
+            default_platform: components["schemas"]["BrowserPlatform"];
             /** @description The largest max_duration_minutes a create takes. */
             max_duration_minutes_max: number;
             prices: components["schemas"]["BrowserPrices"];
         };
-        /** @description What a browser's bytes bill at now, in US dollars per GiB, read from the live pricing configuration. */
+        /** @description What a browser bills at now, in US dollars, read from the live pricing configuration. */
         BrowserPrices: {
             /** @description Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress. */
             residential_gib_usd: number;
             /** @description Per GiB the browser sends to the internet. */
             egress_gib_usd: number;
+            /** @description One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk. */
+            running_hour_usd: number;
         };
         /** @description The sandbox every browser runs in. */
         BrowserSize: {
@@ -3274,6 +4817,24 @@ export interface components {
             used: number;
             cap: number;
         };
+        OidcTrust: {
+            id: string;
+            name?: string | null;
+            issuer: string;
+            audience: string;
+            subject_pattern: string;
+            claims: {
+                [key: string]: string;
+            };
+            scopes: string[];
+            ttl_seconds: number;
+            /** @description What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin. */
+            created_by?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -3283,6 +4844,234 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    getV1AuthOidcTrustsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcTrust"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1AuthOidcTrustsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        /** @description Live keys revoked: those the trust minted that had not expired, and the keys minted from them. */
+                        keys_revoked: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1BrowsersCredentialsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    origins?: string[];
+                    /** @description null removes it. */
+                    login_url?: string | null;
+                    username?: string;
+                    password?: string;
+                    /** @description null removes it. */
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"] | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersExtensionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersProfilesId: {
         parameters: {
             query?: never;
@@ -3363,9 +5152,40 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Set or (null) clear your own id for the profile. One that another profile has: 409 external_id_taken with that profile's `profile_id`. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string | null;
                 };
             };
         };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersProfilesIdLease: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description OK */
             200: {
@@ -3498,8 +5318,109 @@ export interface operations {
                 content: {
                     "application/json": {
                         id: string;
-                        /** @enum {string} */
-                        status: "deleted";
+                        /**
+                         * @description `deleting`: an organization with instant release is answered before the sandbox goes; a get reads `deleting`, then `deleted`.
+                         * @enum {string}
+                         */
+                        status: "deleted" | "deleting";
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdCredentialsCredential: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                credential: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdDownloadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted?: true;
+                        cancelled?: number;
                     };
                 };
             };
@@ -3534,6 +5455,140 @@ export interface operations {
                         id: string;
                         /** @enum {boolean} */
                         revoked: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserRecording"] & {
+                        /** @description The MP4, playable without a credential until url_expires_at: give it to a <video> element or download it (add &download=1 for an attachment). Byte ranges are served, so a player seeks without reading the whole file. null until anything of the recording is stored. */
+                        url: string | null;
+                        url_expires_at: string | null;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdRecordingsRid: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1BrowsersIdUploadsName: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        name: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1RunnersCachesTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tag: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        tag: string;
                     };
                 };
             };
@@ -3625,6 +5680,10 @@ export interface operations {
                     auto_resume?: boolean;
                     /** @description Spend cap for this sandbox over its life, in dollars; null removes it. */
                     max_cost_usd?: number | null;
+                    /** @description The idle timer: a running sandbox with no activity for this many minutes is stopped. 0 = never stopped for idleness (a spend cap or ttl_seconds still stops it). Audited as sandbox.lifecycle_timers.update. */
+                    auto_stop_minutes?: number;
+                    /** @description A new hard lifetime, counted from now: expires_at becomes now + ttl_seconds (extend or shorten). Applied together with the other fields: a PATCH refused for any of them (409 name_taken) leaves expires_at unchanged. */
+                    ttl_seconds?: number;
                 };
             };
         };
@@ -3681,6 +5740,7 @@ export interface operations {
             query: {
                 path: string;
                 mode?: string;
+                stream?: "true";
             };
             header?: never;
             path: {
@@ -3959,7 +6019,7 @@ export interface operations {
                     /** @description The mount path, when {mount} is not one. */
                     mount_path?: string;
                     /**
-                     * @description Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
+                     * @description Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.
                      * @default private
                      * @enum {string}
                      */
@@ -4241,10 +6301,12 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers "drive": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer "git" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
+                    /** @description For a create: the volume's own history retention. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -4267,12 +6329,30 @@ export interface operations {
                     "application/json": components["schemas"]["Volume"];
                 };
             };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -4339,15 +6419,17 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers "drive": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer "git" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
                      * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
                      * @enum {string}
                      */
                     durability?: "async" | "fsync";
+                    /** @description The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise). */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -4359,6 +6441,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -4442,7 +6533,52 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    patchV1VolumesVFiles: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    path: string;
+                    /** @description Permission bits (an integer, or an octal string such as "755"). */
+                    mode?: number;
+                    /** @description Modification time, unix ms. */
+                    mtime_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedfsFileWrite"] & {
+                        type?: string;
+                        size?: number;
+                        mtime?: number;
+                        mode?: number;
+                        version?: string;
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -4721,6 +6857,91 @@ export interface operations {
             };
         };
     };
+    deleteV1WebhooksId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok?: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    patchV1WebhooksId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    enabled?: boolean;
+                    /** Format: uri */
+                    url?: string;
+                    events?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1WorkersName: {
         parameters: {
             query?: never;
@@ -4822,11 +7043,91 @@ export interface operations {
             };
         };
     };
+    getV1AuthOidcTrusts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        trusts: components["schemas"]["OidcTrust"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AuthOidcTrusts: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name?: string;
+                    /** @description https issuer URL: https://token.actions.githubusercontent.com, https://gitlab.com (or a self-managed GitLab), https://agent.buildkite.com, or any OIDC issuer with a discovery document. */
+                    issuer: string;
+                    /** @description The aud the CI job requests its token for; must match exactly. */
+                    audience: string;
+                    /** @description Glob on the token's sub (* any run of characters, ? one). On GitHub Actions, gitlab.com and Buildkite it must pin your tenant: repo:<owner>/..., project_path:<group>/..., organization:<slug>:..., or an exact-value tenant claim. */
+                    subject_pattern: string;
+                    /** @description More claims that must match: claim name to glob. */
+                    claims?: {
+                        [key: string]: string;
+                    };
+                    /** @description Scopes of each minted key, as for API keys. */
+                    scopes: string[];
+                    /**
+                     * @description Lifetime of each minted key.
+                     * @default 3600
+                     */
+                    ttl_seconds?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OidcTrust"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BillingEvents: {
         parameters: {
             query?: {
                 cursor?: string;
                 event_type?: string;
+                include?: string;
                 limit?: number;
             };
             header?: never;
@@ -4961,10 +7262,19 @@ export interface operations {
                      * @enum {string}
                      */
                     on_expire?: "pause" | "delete";
-                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned. */
+                    /** @description A saved profile (bpf_…) to start from: its cookies and localStorage are loaded before the browser is returned, and the browser presents the machine the profile is pinned to (its fingerprint). A profile another browser holds (persist or exclusive) answers 409 profile_in_use with that browser's `browser_id`. */
                     profile_id?: string;
                     /**
-                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. 502 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
+                     * @description Needs profile_id (400 without it). Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) first saves the browser into the profile, in the profile's format, then stops it, one save at a time; a pause or delete gives the save 45 s, a sweep 240 s. A failed or late save is recorded in last_persist_error and never blocks the stop. The browser holds the profile until it is deleted (the profile reads it as exclusive_browser_id): any other create from the profile, or another browser's save-profile into it, answers 409 profile_in_use with the holder's browser_id.
+                     * @default false
+                     */
+                    persist?: boolean;
+                    /** @description Chrome extensions from your store (bex_…, POST /v1/browsers/extensions), loaded when Chromium starts, before the browser is returned. An unknown one is a 404 extension_not_found. A browser with cdp_access "restricted" or a sealed profile takes only extensions whose permissions are all on its allowlist and whose content scripts all run in the page's own world ("world": "MAIN"); an extension's restricted_blockers say why not: 400 extension_not_allowed. 500 browser_extension_load_failed when they cannot be put into the browser or Chromium does not load one. */
+                    extensions?: string[];
+                    /** @description true, with profile_id: this browser holds the profile until it is deleted, paused or not. While it does, every other create from the profile answers 409 profile_in_use with its `browser_id`, so one account never runs in two browsers at once. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. persist: true holds the profile the same way, without the grant. */
+                    exclusive?: boolean;
+                    /**
+                     * @description restricted: every CDP client of this browser can drive its pages but cannot read its cookie jar (httpOnly cookies included), Cookie and Set-Cookie headers, request bodies, stored site data or the browser's files. A refused method answers a CDP error. A page script can still read what the page can (document.cookie without httpOnly cookies, localStorage). Fixed at create. With a sealed profile (exportable: false) it is "restricted" when left out, and "full" is refused with 400 sealed_profile_requires_restricted_cdp. 500 browser_cdp_restrict_failed when it cannot be set up; 503 browser_template_unavailable while the browser image is being updated.
                      * @default full
                      * @enum {string}
                      */
@@ -4974,16 +7284,21 @@ export interface operations {
                      * @default false
                      */
                     console_events?: boolean;
+                    /**
+                     * @description true: the browser never sends a request to a built-in list of ad-serving, ad-measurement and analytics-beacon hosts, with or without a proxy: each fails inside the browser's machine before any DNS lookup or connection, so pages load with fewer connections and fewer bytes (and fewer billed residential bytes on the managed proxy). Bot and fraud checks, CAPTCHAs, sign-in, consent and tag managers are never on the list. A page can tell those requests failed, as it can for a person's ad blocker, which is why it is off by default. A warm browser is still handed out at once. 500 browser_block_ads_failed when it cannot be set up. Fixed at create; kept across pause and resume.
+                     * @default false
+                     */
+                    block_ads?: boolean;
                     /** @description The desktop the browser presents (user agent and client hints, screen, cores, memory, WebGL, languages, timezone), drawn from the saved profile (else the browser), so every browser started from one profile is the same machine. Omitted: the defaults below. false: Chromium as it is, for a client that brings its own. */
                     fingerprint?: false | {
-                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: the proxy's country, else the exit country a lookup through the proxy finds; else US. */
+                        /** @description ISO 3166-1 alpha-2, one the fingerprint supports (a 400 lists them): picks the languages and the timezone. Give your proxy's exit country. Default, when supported: behind a proxy, its country, else the exit country a lookup through the proxy finds, with the exit's timezone in it; else US, with no proxy and no saved profile in the timezone of the country the browser's region reaches the internet from (us-east: America/New_York). */
                         country?: string;
                         /** @description IANA timezone, over the country's. */
                         timezone?: string;
                         /** @description BCP 47 locale such as de-DE, over the country's first language. */
                         locale?: string;
                         /**
-                         * @description Default linux: the browser's real OS, so its fonts and network stack agree with it.
+                         * @description The operating system the browser presents. Default: the profile's pinned platform (BrowserProfile.fingerprint), else the installation's default (GET /v1/browsers/limits default_platform, linux). Given here, it wins for this browser and does not change the profile's pin. With windows or mac the fonts and text rendering stay Linux's, which fingerprint checkers that compare them with the OS flag.
                          * @enum {string}
                          */
                         platform?: "linux" | "windows" | "mac";
@@ -4994,6 +7309,8 @@ export interface operations {
                      * @default false
                      */
                     headful?: boolean;
+                    /** @description An http(s) URL the browser's start tab opens before the create answers, so the browser is handed out (a CDP URL, a live link) already on that page. The create answers once the navigation COMMITTED: the site's response headers arrived and the tab holds its document; the page may still be loading (DOMContentLoaded and load can come later). It opens last, after the proxy, the profile's cookies and the request signer are in, so its first request goes out as every later one does. An HTTP error page (404, 500) commits like any page. With cdp_access "restricted": the public web only (no loopback, private, link-local or local address, nor Chromium's DevTools port on any host), 400 otherwise. A navigation Chromium ends with an error (a name that does not resolve, a refused connection, a TLS error, a download, a 204) or that does not commit within 30 s fails the create with 422 start_url_failed and Chromium's reason (net::ERR_...), and the browser is cleaned up. Omitted: the browser starts on about:blank. */
+                    start_url?: string;
                     /**
                      * @description Sign every http(s) request the browser sends with an HTTP Message Signature (RFC 9421, Web Bot Auth), so sites that verify signed agents can recognise it. true signs under the platform's key (listed at /.well-known/http-message-signatures-directory); { key_id } under one of your organization's own keys. An unknown key is a 404 signing_key_not_found; a retired one, 409 signing_key_retired.
                      * @default false
@@ -5002,10 +7319,47 @@ export interface operations {
                         /** @description One of your organization's signing keys (GET /v1/browsers/signing-keys). */
                         key_id: string;
                     };
+                    /**
+                     * @description The browser clicks the checkbox of a Cloudflare Turnstile widget or challenge page itself, with human-like mouse movement, for every client: it waits a few seconds for a pass without a click, then clicks up to 3 times. It runs no script in the page and never reads the token. Not reCAPTCHA, hCaptcha or GeeTest. Fixed at create, and shown on every read. While a handoff is active the browser clicks nothing. An organization creates at most browsers.solve_captchas_per_hour of these in any hour in each region (20 unless the installation sets otherwise), deleted ones counted: 429 solve_captchas_rate_limited with Retry-After past it. 400 with web_bot_auth or fingerprint false. Sites' terms may forbid automated solving.
+                     * @default false
+                     */
+                    solve_captchas?: boolean;
                     /** @description String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. Returned on reads; GET /v1/browsers?metadata[key]=value lists the browsers that carry it. */
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description CAPTCHA solving (docs/browsers-captcha.md). "auto" (recommended): the browser waits for a widget to pass by itself, then solves it and puts the token in the page, so the client never sees a CAPTCHA. "manual": only when POST /v1/browsers/{id}/captcha/solve asks. Each successful solve is billed (billing event browser.captcha_solve); failures are free. 403 captcha_solving_not_enabled unless the organization has been granted it; 400 with web_bot_auth. */
+                    captcha?: {
+                        /** @enum {string} */
+                        solve: "auto" | "manual" | "off";
+                        /** @description At most this many solves in the browser's life (the platform default caps it too). */
+                        max_solves?: number;
+                        /** @description At most this much spent on solves in the browser's life. */
+                        max_spend_usd?: number;
+                        /**
+                         * @description With a custom proxy: let IP-bound CAPTCHAs (the Cloudflare challenge page, AWS WAF) be solved through it, which gives the solver the proxy's address and credentials for the solve. Default false. A managed proxy's exit is never given to the solver: on a managed browser AWS WAF is solved without a proxy and the Cloudflare challenge page is refused (needs_own_exit).
+                         * @default false
+                         */
+                        share_custom_proxy?: boolean;
+                    };
+                    /**
+                     * @description auto (docs/browsers-auto.md), for a browser without a saved profile: the browser chooses what the create leaves out. It starts on its datacenter address. When a site blocks it (a bot manager's block or challenge page by its own markers, a page for another country, an empty page), it takes a residential exit checked from the control plane to answer from fingerprint.country (US when none), or stays direct when none does. It keeps hosts that load directly off the exit (Google search), goes back to the datacenter address after clean loads of sites that never needed the exit, solves CAPTCHAs when the organization has CAPTCHA solving and captcha is left out, and remembers per host what the move cured. proxy, captcha and headful given beside it are kept as given (a proxy fixes the egress). Residential bytes are billed only after a site has moved the browser to the exit, and never for the hosts it keeps direct. 403 auto_mode_not_enabled unless the organization has been granted it; 400 auto_mode_profile with profile_id (a profile keeps its egress for life).
+                     * @enum {string}
+                     */
+                    mode?: "auto";
+                    /**
+                     * @description Record every running period as an H.264 MP4 (GET /v1/browsers/{id}/recordings): the pixels of the tab the agent is on, taken by the browser's own recorder outside every page, so no page can detect it. A changing tab is taken at up to 5 frames a second, a still one is looked at every 2 s and stored once. Recordings are kept 7 days after they end. Works with headful, proxy, profile_id and cdp_access "restricted". 500 browser_recording_failed when the recorder does not start; 503 browser_recording_unavailable when the region has no object storage.
+                     * @default false
+                     */
+                    record?: boolean;
+                    /** @description The page viewport (window.innerWidth x innerHeight) of a headless browser, in CSS pixels at a device pixel ratio of 1. The window is sized around it and the screen the fingerprint reports holds that window (the drawn screen when it fits, else the smallest common one that does). Every tab and context opens at this size; nothing is emulated, so a page reads the same size from every API. Default: the fingerprint's drawn window. 400 for a headful browser, whose window fills its 1920x1080 display. */
+                    viewport?: {
+                        /** @description CSS pixels. Headless Chromium draws no window narrower than 500. */
+                        width: number;
+                        height: number;
+                    };
+                    /** @description Login credentials (names or bcr_ ids, POST /v1/browsers/credentials) the browser may sign in with (POST /v1/browsers/{id}/login). Needs restricted CDP: left out, cdp_access is "restricted"; with cdp_access "full", 400 credentials_need_restricted_cdp. Not with headful: true (400 credentials_not_on_headful) or a recording (400 credentials_not_with_recording): the display could show the username and the code. Not with a proxy of your own (400 credentials_need_managed_proxy): no proxy, or the managed one. An unknown one, 404 credential_not_found. */
+                    credentials?: string[];
                 };
             };
         };
@@ -5035,6 +7389,191 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1BrowsersCredentials: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserCredential"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Unique in the organization: 1-64 letters, digits, "_" and "-". */
+                    name: string;
+                    /** @description Exact https origins the password may be typed on: https://host[:port], no path, no wildcard. https://example.com does not cover https://www.example.com. */
+                    origins: string[];
+                    /** @description Where a login starts by default: https, on one of the origins. Omitted: the first origin. */
+                    login_url?: string;
+                    /** @description Write-only. */
+                    username: string;
+                    /** @description Write-only. */
+                    password: string;
+                    totp_secret?: components["schemas"]["BrowserCredentialTotp"];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserCredential"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows: components["schemas"]["BrowserExtension"][];
+                        total: number;
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersExtensions: {
+        parameters: {
+            query?: {
+                name?: string;
+                allow_permissions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserExtension"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getV1BrowsersProfiles: {
@@ -5046,6 +7585,7 @@ export interface operations {
                 };
                 limit?: number;
                 offset?: number;
+                external_id?: string;
             };
             header?: never;
             path?: never;
@@ -5085,8 +7625,14 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Unique in the org. */
-                    name: string;
+                    /** @description Unique in the org: a taken name answers 409 name_taken (with the browserAccounts grant, with the holder's `profile_id`). Left out with an external_id: the profile is named after it. */
+                    name?: string;
+                    /**
+                     * @description full keeps the whole Chromium profile directory. An empty profile takes the format of its first save or upload.
+                     * @default state
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
                     /**
                      * @description false makes a sealed profile: it loads and saves, and its state is never downloaded.
                      * @default true
@@ -5096,12 +7642,85 @@ export interface operations {
                     metadata?: {
                         [key: string]: string;
                     };
+                    /** @description Your own id for the profile, unique in the organization. When the organization already has a profile with it, that profile is answered as it is, with 200 and `created: false`, and nothing in this body is applied; two such creates at once make one profile. Needs the organization's browserAccounts grant: 403 browser_accounts_not_enabled without it. */
+                    external_id?: string;
                 };
             };
         };
         responses: {
             /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description OK */
             201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zstd": string;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BrowsersProfilesIdArchive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/zstd": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5180,6 +7799,72 @@ export interface operations {
             };
         };
     };
+    getV1BrowsersProfilesIdUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfileUsage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersProfilesIdVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {string} */
+                        format: "state" | "full";
+                        /** @description The version a browser loads. */
+                        current: number | null;
+                        /** @description Newest first: the last 3 saves by default, and the current one. */
+                        versions: components["schemas"]["BrowserProfileArchive"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1BrowsersSigningkeys: {
         parameters: {
             query?: {
@@ -5242,6 +7927,208 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserSigningKey"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdCaptcha: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        settings: components["schemas"]["BrowserCaptcha"];
+                        totals: {
+                            solved: number;
+                            passed: number;
+                            failed: number;
+                            pending: number;
+                            /** @description What the solved ones cost, USD. */
+                            spend_usd: number;
+                            /** @description Times the ladder moved (or tried to move) this browser to another exit because a site kept rejecting it. Free. */
+                            exit_moves: number;
+                        };
+                        /** @description Newest first (?limit=, at most 200). */
+                        solves: components["schemas"]["BrowserCaptchaSolve"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdDownloads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserDownloads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdEvents: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+                since?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserEventPage"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdRecordings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description Newest first. ?before=<a started_at> pages back; ?limit (1-200, default 50). */
+                        rows: components["schemas"]["BrowserRecording"][];
+                        has_more: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1BrowsersIdUploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUploads"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdUploads: {
+        parameters: {
+            query?: {
+                name?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserUpload"];
                 };
             };
             /** @description Unauthorized */
@@ -5367,6 +8254,64 @@ export interface operations {
             };
         };
     };
+    getV1RunnersCaches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        caches: components["schemas"]["RunnerCacheEntry"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1RunnersLive: {
+        parameters: {
+            query?: {
+                regions?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerLive"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1Sandboxes: {
         parameters: {
             query?: {
@@ -5453,16 +8398,29 @@ export interface operations {
                                 };
                             }[];
                         };
-                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                        /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                         residential_proxy?: boolean | {
                             country?: string;
+                            /** @description ISO 3166-2, e.g. US-CA. */
+                            state?: string;
+                            /** @description City name; needs a country or a state. */
+                            city?: string;
+                            /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                            asn?: number | string;
+                            /**
+                             * @description Exit pool; residential is the default.
+                             * @enum {string}
+                             */
+                            network?: "residential" | "mobile";
+                            /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                            strict_target?: boolean;
                             bypass?: string[];
                         };
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
                     allow_internet_access?: boolean;
                     region?: string;
-                    /** @description Host pool to place on, e.g. 'fast'. Omitted or 'general' = the general fleet only; a dedicated pool is never used for a create that does not name it, and must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
+                    /** @description Host pool to place on, e.g. 'fast'. 'general' = the general fleet only. Omitted = the general fleet, or the organization's default pool when one is set for it (an operator setting, with the pool's grant; a full default pool falls back to the general fleet). A dedicated pool must be enabled for the organization (403 pool_not_enabled). Region still applies within the pool. */
                     pool?: string;
                     /**
                      * @description When `pool` has no room: 'any' places on the general fleet, 'none' fails with the no-capacity 503. Only valid with `pool`.
@@ -5498,6 +8456,10 @@ export interface operations {
                     max_cost_usd?: number;
                     /** @description Automatic recovery-backup interval in minutes. 0 disables; omitted defaults to 60. */
                     backup_interval_min?: number;
+                    /** @description Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after the create, whatever its state, and its billing ends. The response carries expires_at. PATCH /v1/sandboxes/{id} sets a new one. Omitted = no lifetime (3600 for a runner). */
+                    ttl_seconds?: number;
+                    runner?: components["schemas"]["RunnerSpec"];
+                    /** @description The key `runner` is reserved (set only on runner VMs) and dropped from a caller's metadata. */
                     metadata?: {
                         [key: string]: unknown;
                     };
@@ -6374,18 +9336,20 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers "drive": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer "git" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
-                     * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
+                     * @description The volume type, fixed at create: sharedfs is a Drive, block is a Disk. Default sharedfs while a host serves Drives, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves Drives answers 503 sharedfs_unavailable, never block instead.
                      * @enum {string}
                      */
                     type?: "sharedfs" | "block";
                     /** @description Public region, as GET /v1/regions lists them. Default: the region of the control plane that serves the request. The volume can only be mounted by sandboxes in its region. */
                     region?: string;
                     source?: components["schemas"]["VolumeSourceInput"];
+                    /** @description The volume's own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type "sharedfs" it is a 400. */
+                    retention?: components["schemas"]["VolumeRetention"] | null;
                 };
             };
         };
@@ -6397,6 +9361,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Volume"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6448,11 +9421,11 @@ export interface operations {
                         commits_per_minute?: number;
                         /** @description Organization budget for stored volume bytes, history and pending uploads included. null = unlimited. */
                         max_stored_bytes?: number | null;
-                        /** @description Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
+                        /** @description Disk mounts per sandbox, each a disk in the VM, share "node" included. Drive mounts do not count. */
                         max_mounts_per_sandbox?: number;
                         /** @description Mounts per sandbox of any engine. */
                         max_total_mounts_per_sandbox?: number;
-                        /** @description Always false, kept for compatibility: a share "node" mount of a block volume runs private and counts toward max_mounts_per_sandbox. */
+                        /** @description Always false, kept for compatibility: a share "node" mount of a Disk runs private and counts toward max_mounts_per_sandbox. */
                         node_share?: boolean;
                         /** @description The older name of sub_path_max_bytes; the same number. */
                         subdir_max_bytes?: number;
@@ -6557,6 +9530,110 @@ export interface operations {
             };
             /** @description OK */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1VolumesVConvert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeConvertRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVConvert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description shared makes the volume a Drive (type sharedfs); block makes it a Disk (type block).
+                     * @enum {string}
+                     */
+                    to: "shared" | "block";
+                    /** @description Run the checks and start nothing: 200 eligible, or the refusal. */
+                    dry_run?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        dry_run: boolean;
+                        volume_id: string;
+                        to?: string;
+                        eligible: boolean;
+                        logical_bytes?: number;
+                        file_count?: number;
+                    };
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeConvertRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6844,6 +9921,10 @@ export interface operations {
                         blocks: string[];
                     }[];
                     dirs?: string[];
+                    /** @description Paths the commit removes, in the same commit as files and dirs: removes run first, so removing /a and writing /b is a rename. A folder is removed with its contents. A path may not also be in files or dirs (400). A plan may hold only removes. A path the plan's base lacks refuses the whole commit with 409 path_not_found (path names it) and nothing changes. A gateway that cannot apply removes answers the plan 409 removes_unsupported, and nothing is planned. */
+                    removes?: string[];
+                    /** @description A commit id: plan only while it is the volume's head, and bind the upload to it. Another commit of the volume, or a merge queued or running on it (merge_pending: true), answers 409 head_moved, a value that names no commit of the volume (a tag or "head" included) answers 404 commit_not_found, and nothing is planned. The answer echoes base_id. The plan binds its commit: it lands with that commit as its parent, on the head, or answers 409 head_moved, also when the commit call leaves base_id out; it is never merged with another write. Without base_id the plan is not checked and a commit on a head that moved since is merged, as before. */
+                    base_id?: string;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Kept with the plan and recorded on its commit. on_behalf_of and message are one pair: the commit call's pair when it names either one (the other is then null), else the plan's pair. */
@@ -6866,7 +9947,20 @@ export interface operations {
                         reserved_bytes?: number;
                         /** @description Block encodings accepted besides raw (send with x-pt-block-codec). */
                         codecs?: string[];
+                        /** @description How many paths of removes the plan holds. An API that predates removes leaves it out: a client that sent removes and reads no count must cancel the plan, which would commit without them. */
+                        removes?: number;
+                        /** @description The base_id the request named, echoed only then: the plan was checked against it. An API that does not check base_id leaves it out: a client that sent base_id and reads none must cancel the plan. */
+                        base_id?: string;
                     };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unauthorized */
@@ -6875,6 +9969,51 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -7082,6 +10221,205 @@ export interface operations {
             };
         };
     };
+    getV1VolumesVRedactionsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1VolumesVS3config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        cors?: Record<string, never>[];
+                        lifecycle?: Record<string, never>[];
+                        upload?: Record<string, never>;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    putV1VolumesVS3config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    cors?: Record<string, never>[];
+                    lifecycle?: Record<string, never>[];
+                    upload?: Record<string, never>;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        cors?: Record<string, never>[];
+                        lifecycle?: Record<string, never>[];
+                        upload?: Record<string, never>;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    patchV1VolumesVS3config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    cors?: Record<string, never>[] | null;
+                    lifecycle?: Record<string, never>[] | null;
+                    upload?: Record<string, never> | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        cors?: Record<string, never>[];
+                        lifecycle?: Record<string, never>[];
+                        upload?: Record<string, never>;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1VolumesVSourceRuns: {
         parameters: {
             query?: never;
@@ -7164,7 +10502,7 @@ export interface operations {
                     "application/json": {
                         used_bytes: number | null;
                         file_count: number | null;
-                        /** @description Block: the last commit. Shared: the newest change time of any file or folder. */
+                        /** @description Disk: the last commit. Drive: the newest change time of any file or folder. */
                         last_change_at: string | null;
                         too_large: boolean;
                     };
@@ -7295,6 +10633,162 @@ export interface operations {
             };
         };
     };
+    patchV1TemplatesId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    version?: string;
+                    default_cpu?: number;
+                    default_ram_mb?: number;
+                    default_disk_gb?: number;
+                    ready_cmd?: string | null;
+                    entrypoint?: string[] | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AuthOidcExchange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The CI job's OIDC identity token (a JWT). */
+                    token: string;
+                    /** @description Which organization, when the token matches trusts of more than one. */
+                    org_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description A pt_live_ key, shown once. */
+                        api_key: string;
+                        key_id: string;
+                        /** Format: date-time */
+                        expires_at: string;
+                        org_id: string;
+                        scopes: string[];
+                        trust_id: string;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BillingAutotopup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                    /** @description Trigger an automatic top-up when balance drops below this USD amount. */
+                    threshold_usd?: number | null;
+                    /** @description Target USD balance to bring the account back up to. */
+                    target_usd?: number | null;
+                    /** @description Legacy top-up delta in USD (prefer target_usd). */
+                    amount_usd?: number | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersProfilesIdRollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description A kept version (GET /v1/browsers/profiles/{id}/versions). */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersSigningkeysIdRotate: {
         parameters: {
             query?: never;
@@ -7338,6 +10832,57 @@ export interface operations {
             };
         };
     };
+    postV1BrowsersIdCaptchaSolve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    type?: "recaptcha_v2" | "recaptcha_v3" | "turnstile" | "cloudflare_challenge" | "aws_waf" | "geetest";
+                    /** @description reCAPTCHA v3: the action the site asks its token for. The token is returned, for the site's own call. */
+                    action?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description One entry per CAPTCHA the pass found open: outcome solved (billed) or failed (free, with its code). */
+                        captchas: {
+                            type?: string;
+                            url?: string;
+                            /** @enum {string} */
+                            outcome?: "solved" | "passed" | "failed";
+                            code?: string;
+                            ms?: number;
+                            solve_id?: string;
+                            /** @description reCAPTCHA v3 only: the token, for the site's own call. */
+                            token?: string;
+                        }[];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1BrowsersIdCdpurl: {
         parameters: {
             query?: never;
@@ -7368,6 +10913,45 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserCdpUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdCredentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Names or bcr_ ids. */
+                    credentials: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        credential_ids: string[];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -7446,6 +11030,8 @@ export interface operations {
                      */
                     result?: "done" | "failed";
                     note?: string;
+                    /** @description End only this handoff: 409 no_active_handoff when another one, or none, is active. */
+                    handoff_id?: string;
                 };
             };
         };
@@ -7483,16 +11069,23 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description view: watch. control: watch and send mouse, keys and text.
+                     * @description view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
                      * @default view
                      * @enum {string}
                      */
-                    mode?: "view" | "control";
+                    mode?: "view" | "control" | "drive";
                     /**
                      * @description How long the link opens new connections. An open one stays until closed, revoked or rotated.
                      * @default 3600
                      */
                     ttl_seconds?: number;
+                    /** @description control or drive only. While this link is connected, every top-level page in the browser stays on these http(s) origins (e.g. https://www.linkedin.com): a link click, a redirect, a form post, a script, a new tab or the link's own address bar that would leave them is stopped in the browser, the tab stays where it was, and the link is told. Enforced in the browser's guest, not by the page. Frames inside an allowed page are not limited. The agent's own CDP connection is not limited. Omitted: no limit. */
+                    allowed_origins?: string[];
+                    /**
+                     * @description With allowed_origins: allow each origin's site (its registrable domain) and every host under it, same scheme and port, for sign-ins that hop between hosts of one site.
+                     * @default false
+                     */
+                    allow_subdomains?: boolean;
                 };
             };
         };
@@ -7504,6 +11097,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserLiveUrl"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLoadprofile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The profile to load (bpf_…). */
+                    profile_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1BrowsersIdLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description An attached credential, by name or bcr_ id. */
+                    credential: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserLogin"];
                 };
             };
             /** @description Unauthorized */
@@ -7585,8 +11250,22 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description The profile to overwrite with this running browser's cookies and localStorage. */
+                    /** @description The profile to save this running browser into: a new version of a full profile, or its storage state replaced. Into a sealed profile only from a browser with cdp_access "restricted" (409 sealed_profile_requires_restricted_cdp) that the sandbox API never reached (409 profile_sealed). */
                     profile_id: string;
+                    /**
+                     * @description The profile's own format when left out. full closes and restarts the browser's Chromium to copy its profile directory consistently: open tabs close and CDP connections drop.
+                     * @enum {string}
+                     */
+                    format?: "state" | "full";
+                    /**
+                     * @description Full only: keep the Cache API storage of service workers, which is left out by default.
+                     * @default false
+                     */
+                    service_worker_cache?: boolean;
+                    /** @description A guarded save: http(s) origins (scheme, host and optional port, such as https://github.com) the browser's cookie jar must hold cookies for. A cookie counts for an origin when the browser would send it there: its domain is the origin's host (or a parent domain, for a domain cookie), it is not Secure on an http origin, and it has not expired. A jar short of any origin is refused with 409 profile_save_refused and the profile is left exactly as it was, so a browser that was signed out (or never signed in) cannot replace a good profile. */
+                    require_origins?: string[];
+                    /** @description With require_origins: the cookies each origin needs (default 1); a site that keeps a preference cookie after sign-out needs its signed-in count here. Alone: the cookies the whole jar needs. Short of it, 409 profile_save_refused and the profile is left as it was. */
+                    min_cookies?: number;
                 };
             };
         };
@@ -7606,6 +11285,22 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        code: string;
+                        /** @description profile_save_refused: the origins of require_origins the jar is short of; empty when min_cookies alone counted the whole jar. Never a cookie's name or value. */
+                        missing_origins?: string[];
+                        /** @description profile_save_refused: the cookies the jar held. */
+                        cookie_count?: number;
+                    };
+                };
             };
         };
     };
@@ -7682,6 +11377,38 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["InferenceError"];
                 };
+            };
+        };
+    };
+    postV1SandboxesFromsnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description User snapshot ID to boot a new sandbox from. */
+                    snapshot_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -7839,6 +11566,49 @@ export interface operations {
             };
         };
     };
+    postV1SandboxesIdFilesReplace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Directory or file path inside the sandbox. */
+                    path: string;
+                    /** @description Extended regular expression to match (sed -E). */
+                    find: string;
+                    /** @description Replacement text. */
+                    replace: string;
+                    /**
+                     * @description Filename glob filter (find -name).
+                     * @default *
+                     */
+                    glob?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1SandboxesIdFork: {
         parameters: {
             query?: never;
@@ -7898,9 +11668,22 @@ export interface operations {
                             };
                         }[];
                     };
-                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. */
+                    /** @description Send web traffic (ports 80 and 443) out through a residential IP: true, or {country, state, city, asn, network, strict_target, bypass}. Needs bought credits (402 residential_proxy_requires_payment otherwise); refused with 503 residential_proxy_budget_exhausted while the platform's residential traffic for the month is at its limit. A state, city, ASN or the mobile pool that no residential provider of the deployment serves is refused with 400 residential_targeting_unsupported. A targeted exit is looked up through the sandbox's own session before anything is made or applied: an exit in another network than the asn is refused with 500 proxy_exit_asn_mismatch, and with strict_target one outside the state or city with 500 proxy_exit_outside_target; otherwise the answer carries residential_exit {ip, country, city, region, asn, in_target}. */
                     residential_proxy?: boolean | {
                         country?: string;
+                        /** @description ISO 3166-2, e.g. US-CA. */
+                        state?: string;
+                        /** @description City name; needs a country or a state. */
+                        city?: string;
+                        /** @description Autonomous system number, e.g. 7922 or "AS7922". */
+                        asn?: number | string;
+                        /**
+                         * @description Exit pool; residential is the default.
+                         * @enum {string}
+                         */
+                        network?: "residential" | "mobile";
+                        /** @description true: refuse an exit the lookup places outside the state or city. Needs a state or a city. */
+                        strict_target?: boolean;
                         bypass?: string[];
                     };
                     /** @description false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}. */
@@ -8060,6 +11843,76 @@ export interface operations {
             };
         };
     };
+    postV1SandboxesIdResize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    cpu?: number;
+                    ram_mb?: number;
+                    disk_gb?: number;
+                    disk_autogrow_max_gb?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdRestore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Snapshot ID to restore (defaults to latest snapshot). */
+                    snapshot_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1SandboxesIdResume: {
         parameters: {
             query?: never;
@@ -8126,6 +11979,84 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["RunCodeResult"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdRunnerFinish: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    success: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerFinished"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunnerFinished"];
+                };
+            };
+        };
+    };
+    postV1SandboxesIdSshkeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description SSH public keys to write to /root/.ssh/authorized_keys. */
+                    keys: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {
@@ -8357,6 +12288,241 @@ export interface operations {
             };
         };
     };
+    postV1TemplatesFrombuild: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Lowercase template name ([a-z0-9][a-z0-9._-]*). */
+                    name: string;
+                    /** @description Build context key returned by POST /v1/templates/from-build/presign. */
+                    context_s3_key: string;
+                    /** @default Dockerfile */
+                    dockerfile?: string;
+                    /** @default 1.0.0 */
+                    version?: string;
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesFrombuildPresign: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Target build region (optional; defaults to home region). */
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesFromimage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Lowercase template name ([a-z0-9][a-z0-9._-]*). */
+                    name: string;
+                    /** @description OCI container image reference. */
+                    image: string;
+                    /** @default 1.0.0 */
+                    version?: string;
+                    entrypoint?: string[];
+                    default_cpu?: number;
+                    default_ram_mb?: number;
+                    default_disk_gb?: number;
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesFrompatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Lowercase template name ([a-z0-9][a-z0-9._-]*). */
+                    name: string;
+                    /** @description Ready CAS-chunked source template to patch. */
+                    source_template_name: string;
+                    files: {
+                        /** @description Key uploaded via /from-build/presign. */
+                        s3_key: string;
+                        /** @description Clean absolute path inside the guest rootfs. */
+                        guest_path: string;
+                        mode?: number;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesFromspec: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Lowercase template name ([a-z0-9][a-z0-9._-]*). */
+                    name: string;
+                    /** @description Base OCI image reference. */
+                    base_image: string;
+                    /** @default 1.0.0 */
+                    version?: string;
+                    /** @description Declarative build steps (run, copy, env, workdir, etc.). */
+                    steps?: Record<string, never>[];
+                    default_cpu?: number;
+                    default_ram_mb?: number;
+                    default_disk_gb?: number;
+                    region?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1TemplatesIdDerive: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name: string;
+                    capture_condition?: Record<string, never>;
+                    capture_env?: {
+                        [key: string]: string;
+                    };
+                    default_cpu?: number;
+                    default_ram_mb?: number;
+                    default_disk_gb?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     postV1TemplatesIdMaterialize: {
         parameters: {
             query?: never;
@@ -8521,6 +12687,95 @@ export interface operations {
             };
         };
     };
+    postV1VolumesS3credentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The volume (name or id) the credential is for. */
+                    volume?: string;
+                    /** @description The credential reaches only keys that start with this, with no leading "/". Default: the whole volume. */
+                    prefix?: string;
+                    /**
+                     * @description What the credential may do. read-write needs an API key that may write volumes (403 otherwise).
+                     * @default read
+                     * @enum {string}
+                     */
+                    access?: "read" | "read-write";
+                    /**
+                     * @description How long the credential lives, in seconds. At most 7 days.
+                     * @default 3600
+                     */
+                    ttl_seconds?: number;
+                    /** @description The largest object a write may have, in bytes. */
+                    max_object_bytes?: number;
+                    /** @description The Content-Types a write may have: type/subtype, type/* or *\/*. */
+                    content_types?: string[];
+                    /** @description Exact file keys the credential may read (GET and HEAD) and never change, inside prefix or outside it. At most 1024 bytes as JSON. It also refuses a write, copy, delete or upload to a folder that holds one of them. The access_key_id then starts with PTV2 instead of PTV1. */
+                    read_only_keys?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description For a credential made with volume: starts with PTV1, or PTV2 when it has read_only_keys. Treat the rest as opaque. */
+                        access_key_id: string;
+                        secret_access_key: string;
+                        endpoint: string;
+                        region: string;
+                        /** @description The volume's name. */
+                        bucket?: string | null;
+                        prefix?: string;
+                        /** @enum {string} */
+                        access?: "read" | "read-write";
+                        /** Format: date-time */
+                        expires_at?: string;
+                        max_object_bytes?: number;
+                        content_types?: string[];
+                        /** @description Only with read_only_keys. */
+                        volume_id?: string;
+                        read_only_keys?: string[];
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesSourcesTest: {
         parameters: {
             query?: never;
@@ -8676,7 +12931,7 @@ export interface operations {
                     dst: string;
                     recursive?: boolean;
                     overwrite?: boolean;
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
                     message?: string | null;
@@ -8716,11 +12971,11 @@ export interface operations {
                 "application/json": {
                     /** @description The folder, created with any missing parents. */
                     path: string;
-                    /** @description Shared volumes: the folder's mode. */
+                    /** @description Drives: the folder's mode. */
                     mode?: number;
-                    /** @description Shared volumes: its modification time, unix ms. */
+                    /** @description Drives: its modification time, unix ms. */
                     mtime_ms?: number;
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
                     message?: string | null;
@@ -8734,10 +12989,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"] & {
+                    "application/json": (components["schemas"]["CommitResult"] & {
                         files?: number;
                         path?: string;
-                    };
+                    }) | components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8764,7 +13019,7 @@ export interface operations {
                     src: string;
                     dst: string;
                     overwrite?: boolean;
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
                     message?: string | null;
@@ -8778,7 +13033,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CommitResult"];
+                    "application/json": components["schemas"]["CommitResult"] | components["schemas"]["SharedfsFileWrite"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1VolumesVFilesSymlink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The link. */
+                    path: string;
+                    /** @description What the link points to, 1 to 4095 bytes, kept as given. */
+                    target: string;
+                    /** @description The link's modification time, unix ms. */
+                    mtime_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SharedfsFileWrite"];
                 };
             };
             /** @description Unauthorized */
@@ -8803,7 +13098,9 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": {
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    /** @description A commit id: land only with that commit as the parent, on the head, never merged (outcome fast or noop). The head moved, or a merge is pending (merge_pending: true): 409 head_moved, nothing changed, and the upload is released (upload_released), so plan again; every later call of the upload answers head_moved. An upload planned with base_id is bound to it also when this call leaves base_id out. It must be the commit the upload was planned on (the plan's base_id), or 400 base_mismatch and the upload is kept. Without base_id the commit merges with what moved the head, as before. */
+                    base_id?: string;
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
                     message?: string | null;
@@ -8826,12 +13123,39 @@ export interface operations {
                     };
                 };
             };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -8901,6 +13225,123 @@ export interface operations {
             };
         };
     };
+    postV1VolumesVRedactions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Commit ids of the volume. Never the head. */
+                    commits: string[];
+                    /** @description Why; kept on the record and the audit entry. */
+                    reason: string;
+                    /**
+                     * @description Required (true) unless dry_run.
+                     * @enum {boolean}
+                     */
+                    confirm_data_loss?: true;
+                    /** @description Compute the plan (the versions, the holders to scrub, blockers and forks) and change nothing. */
+                    dry_run?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeRedaction"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesVRestore: {
         parameters: {
             query?: never;
@@ -8915,7 +13356,7 @@ export interface operations {
                 "application/json": {
                     /** @description A commit id or tag. */
                     to: string;
-                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given. */
+                    /** @description Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given. */
                     on_behalf_of?: components["schemas"]["OnBehalfOf"] | null;
                     /** @description Why, recorded as the commit's message. Not blank, by the rule of OnBehalfOf's fields: a message of only spaces, newlines or invisible characters is refused. No control characters except newline and tab (a carriage return is refused). null is the same as leaving it out. A write that answers outcome noop made no commit and recorded no message: its answer names the commit it left alone. Writing bytes equal to the stored file is not that: with overwrite on, the file is replaced and the commit records the message. */
                     message?: string | null;
@@ -8941,6 +13382,53 @@ export interface operations {
             };
         };
     };
+    postV1VolumesVSourceCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                v: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VolumeSourceRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1VolumesVSourceSync: {
         parameters: {
             query?: never;
@@ -8954,10 +13442,13 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
+                     * @description verify compares the bucket with the volume (count, size, MD5 or SHA-256) and writes neither.
                      * @default import
                      * @enum {string}
                      */
-                    direction?: "import" | "export";
+                    direction?: "import" | "export" | "verify";
+                    /** @description import only: continue the last failed or cancelled import from where it stopped. */
+                    resume?: boolean;
                 };
             };
         };
@@ -9046,6 +13537,50 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiError"];
                 };
+            };
+        };
+    };
+    postV1Webhooks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: uri
+                     * @description HTTPS destination URL for signed webhook deliveries.
+                     */
+                    url: string;
+                    /** @description HMAC-SHA256 signing secret (at least 16 chars; auto-generated if omitted). */
+                    secret?: string;
+                    /**
+                     * @description Event types to subscribe to (default ["*"] for all events).
+                     * @default [
+                     *       "*"
+                     *     ]
+                     */
+                    events?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -9152,6 +13687,74 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WorkerVersion"];
                 };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BillingLimits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Hard monthly spend cap in USD (null clears). */
+                    usage_limit_usd?: number | null;
+                    /** @description Soft alert threshold in USD; must sit below usage_limit_usd when both are set (null clears). */
+                    usage_alert_usd?: number | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    putV1BillingUserlimitsUserId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                userId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Per-member monthly spend cap in USD (null clears). */
+                    limit_usd: number | null;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unauthorized */
             401: {

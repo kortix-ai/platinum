@@ -9,7 +9,7 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { pipelinedTransaction } from '../db/pipeline';
-import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts } from '../db/schema';
+import { hostCommands, volumes, volumeCommits, volumeCommitIntents, volumeMergeJobs, volumeMounts, volumeMoveRecovery } from '../db/schema';
 import { notifyCommand, notifySandbox } from '../sandboxEvents';
 import { K, retiredNumber } from '../config';
 import { enqueueHostCommand, mergeVisibilityTimeoutS, MERGE_VISIBILITY_MAX_S } from '../hostCommandPolicy';
@@ -65,11 +65,33 @@ export function intentLeaseMs(): number {
  */
 export async function beginIntent(args: {
   volumeId: string; orgId: string; hostId: string; mountId?: string | null; commitId: string; baseCommitId?: string | null;
+  /**
+   * The base's image sha as the caller read it (a files API write, an upload
+   * plan): a base that has another image now is refused with 409
+   * base_changed, and no intent opens.
+   */
+  baseImageSha?: string | null;
   /** Bytes reserved against the stored-bytes budget while the intent is open (file writes and upload plans). */
   pendingBytes?: number;
   /** Lease length; default intentLeaseMs(). An upload plan's lapses with the plan on its gateway. */
   leaseMs?: number;
 }, ex: Tx = db): Promise<{ intentId: string; leaseExpiresAt: Date }> {
+  // The base row FOR SHARE, in the transaction that opens the intent: a
+  // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
+  // it reads the blockers, so this intent is either seen there or opened
+  // after the redaction committed, on the image this read returns. The
+  // intent has no FK. Take KEY SHARE explicitly before the base lock:
+  // compatible with ordinary head movement, excludes a sync mode flip.
+  if (ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  await ex.execute(sql`SELECT id FROM volumes WHERE id = ${args.volumeId} FOR KEY SHARE`);
+  if (args.baseCommitId) {
+    const [b] = await ex.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha }).from(volumeCommits)
+      .where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
+    if (args.baseImageSha && b && b.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${b.id} got a new image since it was read (a redaction scrubbed it); retry`,
+        { commit_id: b.id, retryable: true, retry_after: 1 });
+    }
+  }
   const leaseExpiresAt = new Date(Date.now() + (args.leaseMs ?? intentLeaseMs()));
   const [existing] = await ex.select().from(volumeCommitIntents)
     .where(and(eq(volumeCommitIntents.commitId, args.commitId), eq(volumeCommitIntents.volumeId, args.volumeId))).limit(1);
@@ -117,6 +139,7 @@ export async function beginIntentGuarded(args: {
           FROM volumes v
          WHERE v.id = ${args.volumeId} AND ${served}
            AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE ${mine})
+           FOR KEY SHARE OF v
         RETURNING id`,
     sql`SELECT i.id, i.lease_expires_at FROM volume_commit_intents i WHERE ${mine} AND ${served} LIMIT 1`,
   ], { commit: true }));
@@ -124,6 +147,17 @@ export async function beginIntentGuarded(args: {
   if (opened[0]) return { intentId: id, leaseExpiresAt: lease };
   if (existing[0]) return { intentId: existing[0].id as string, leaseExpiresAt: new Date(existing[0].lease_expires_at as string | Date) };
   return null;
+}
+
+/**
+ * True while a merge is queued or running on the volume: submitCommit's
+ * requireHead refuses every commit then (busy), so a write bound to a base
+ * cannot land until the merge has moved the head.
+ */
+export async function mergePending(volumeId: string, ex: Tx = db): Promise<boolean> {
+  const [busy] = await ex.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
+    .where(and(eq(volumeMergeJobs.volumeId, volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1);
+  return !!busy;
 }
 
 export async function finishIntent(intentId: string, state: 'done' | 'released', ex: Tx = db): Promise<void> {
@@ -157,6 +191,14 @@ type SubmitArgs = {
    * base, so only a commit straight onto that base keeps the check true.
    */
   requireHead?: boolean;
+  /**
+   * The base's image sha as the writer read it (the files API). A redaction
+   * (vol/redact.ts) may give the base a scrubbed image after the read; a
+   * commit built on the old one carries its residue and is refused with 409
+   * base_changed. A mount needs none: its base is held by the mount row,
+   * which blocks a redaction.
+   */
+  baseImageSha?: string | null;
   mountId?: string | null;
   sandboxId?: string | null;
   subPath?: string;
@@ -331,6 +373,13 @@ function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
 
 type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
+  /**
+   * The row of the commit `commitId` names, as this submit wrote or read it:
+   * the new commit, the one recorded before under the same id, or the base
+   * on a noop. A caller reads its fields from here, not with a second read
+   * that can fail after the commit landed.
+   */
+  record?: CommitRecord | null;
   /** The commands of SubmitArgs.finish that are finished with this commit as their answer. */
   commandsFinished?: string[];
 };
@@ -841,6 +890,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     // goes along on the chance it is needed; a sole writer's commit ignores it.
     const authorize = argsIn.authorize;
     const wantGiven = !!args.mountId;
+    // Only the conversion engine writes the hidden block tree while shared.
+    // Attribution from the request cannot select this internal author.
+    const apiWrite = args.headKind === 'api' && !(args.authorKind === 'system' && args.authorId === 'drive-to-shared');
     const one = (r: any[] | undefined) => r?.[0] ?? null;
     // BEGIN goes ahead of this batch (tx.send), so it is the transaction's
     // first round trip as well as its reads'.
@@ -852,12 +904,18 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
       ...(args.baseCommitId ? [tx.select().from(volumeCommits).where(eq(volumeCommits.id, args.baseCommitId)).limit(1)] : []),
       tx.select({ id: volumeMergeJobs.id }).from(volumeMergeJobs)
         .where(and(eq(volumeMergeJobs.volumeId, args.volumeId), inArray(volumeMergeJobs.state, ['pending', 'running']))).limit(1),
+      // A separate statement after the volume lock sees a fence that
+      // committed while the lock waited, under READ COMMITTED.
+      ...(apiWrite ? [tx.select({ frozen: volumeMoveRecovery.frozen }).from(volumeMoveRecovery)
+        .where(eq(volumeMoveRecovery.volumeId, args.volumeId)).limit(1)] : []),
       ...(wantGiven ? [givenRowQuery(tx, args.volumeId, args.mountId!)] : []),
     ]);
     const authRows = authorize ? sent.shift()! : null;
     const [lockedP, priorP, rootP] = sent.splice(0, 3);
     const baseP = args.baseCommitId ? sent.shift()! : [];
-    const [busyP, givenP] = sent;
+    const busyP = sent.shift();
+    const fenced = apiWrite && one(sent.shift())?.frozen;
+    const givenP = sent.shift();
     const givenRead: Promise<GivenRow | null> | undefined = wantGiven ? Promise.resolve(one(givenP)) : undefined;
     const auth = authRows;
     const vol = one(lockedP) as VolumeRecord | null, prior = one(priorP) as CommitRecord | null;
@@ -880,6 +938,14 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (!vol || vol.driver !== 'vold') throw new VolConflict(404, 'volume_not_found', 'volume not found');
     if (prior) {
       if (prior.volumeId !== vol.id) throw new VolConflict(409, 'conflict', 'commit id belongs to another volume');
+      // A commit the gateway built for an API write (headKind 'api',
+      // vol/files.ts) is built once. The same id with another image is a
+      // second build of it, whose files replaced the recorded ones under that
+      // id: it is never answered as the recorded commit. A host's submit
+      // keeps the answer it always had.
+      if (args.headKind === 'api' && (prior.imageSha !== args.imageSha || (args.indexSha != null && prior.indexSha !== args.indexSha))) {
+        throw new VolConflict(409, 'conflict', `commit ${prior.id} is recorded with another image: this submission is a second build of it`, { commit_id: prior.id });
+      }
       if (prior.onHead) {
         // The commit is on the head already: whatever fenced it was decided
         // by the try that landed it. Only the caller's authority (authorize,
@@ -889,13 +955,16 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
           finishedRows = await finishedWith(tx, args, f);
           finishedIds = finishedRows.map((r) => r.id);
         }
-        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id };
+        return { outcome: 'fast', headCommitId: vol.headCommitId!, seq: Number(prior.seq), commitId: prior.id, record: prior };
       }
       const [job] = await tx.select().from(volumeMergeJobs).where(eq(volumeMergeJobs.sideCommitId, prior.id)).limit(1);
       queuedUnsettled = job?.state !== 'done';
-      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id };
+      return { outcome: 'queued', headCommitId: vol.headCommitId!, mergeJobId: job?.id, commitId: prior.id, record: prior };
     }
     if (vol.deletedAt) throw new VolConflict(404, 'volume_not_found', 'volume was deleted');
+    if (apiWrite && (vol.fsType !== 'block' || fenced)) {
+      throw new VolConflict(503, 'volume_converting', 'the volume is changing storage type; retry the write', { retryable: true, retry_after: 1 });
+    }
     if (!ended) checkRootWriter(root, vol, args);
     // A sole writer's commit only ever moves the head forward: it is never a
     // side commit and never merged. A merge still queued from before the
@@ -915,6 +984,9 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
 
     if (args.baseCommitId && (!base || base.volumeId !== vol.id)) {
       throw new VolConflict(409, 'conflict', `base commit ${args.baseCommitId} is not a commit of this volume`);
+    }
+    if (args.baseImageSha && base && base.imageSha !== args.baseImageSha) {
+      throw new VolConflict(409, 'base_changed', `base commit ${base.id} got a new image while this write was built (a redaction scrubbed it); retry`, { retryable: true, retry_after: 1 });
     }
     // What the writing mount is known to have been given.
     // A sole writer (root disk, exclusive mount) was fenced above to commit
@@ -946,7 +1018,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (base && args.imageSha === base.imageSha && (args.indexSha === base.indexSha || args.indexSha == null) && subPath === ''
       && !(carries && (vol.headCommitId !== args.baseCommitId || busy))) {
       if (args.intentId) await finishIntent(args.intentId, 'done', tx);
-      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id };
+      return { outcome: 'noop', headCommitId: vol.headCommitId!, commitId: base.id, record: base };
     }
     // Without an index only the single writer's fast-forward (checkRootWriter
     // held it to base == head): a side commit is merged, and a merge reads
@@ -1096,6 +1168,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     if (row.sandboxId) notifySandbox(row.sandboxId);
   }
   if (finishedIds.length) result.commandsFinished = finishedIds;
+  if (written && result.record === undefined) result.record = written;
   if (written) void writeCommitJson(written);
   const clampedBase = clamped as { declared: string; used: string } | null;
   if (clampedBase) alertClampedBase(args, clampedBase);

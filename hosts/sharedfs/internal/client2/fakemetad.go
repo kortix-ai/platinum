@@ -238,6 +238,13 @@ func (f *Fake) serveConn(nc net.Conn) {
 		if req.DataLen > 0 && req.DataLen <= len(pl) {
 			req.Data = pl[:req.DataLen]
 		}
+		if req.Op == wire2.OPing {
+			// as metad answers it: at once, no transaction (lease.go doL)
+			if send(wire2.FResp, &wire2.Resp{ID: req.ID}) != nil {
+				return
+			}
+			continue
+		}
 		f.mu.Lock()
 		key := fmt.Sprintf("%s/%s/%d", h.ClientID, h.Epoch, req.ID)
 		resp := v.done[key]

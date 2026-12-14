@@ -3,7 +3,7 @@
 // The Organization page (/dashboard#organization): the active organization as grouped settings rows, the same
 // layout as the Account page (AccountTab.tsx SettingsGroup / SettingsRow, styles in shell.css). Groups: General
 // (name, ID, your role), Usage (the resource pool), Plan (PlanPanel.tsx), Members (people and pending invites in
-// one list), Danger zone (leave, delete). Switching organizations lives in the sidebar switcher only.
+// one list), Compliance (the DPA, owners and admins), Danger zone (leave, delete). Switching organizations lives in the sidebar switcher only.
 // A strict-TS component: page.tsx is the @ts-nocheck createElement port, so api/me/toast/confirm come in as props.
 
 import { AddIcon } from '@/components/add-icon';
@@ -13,11 +13,12 @@ import { Dialog, DialogContent, Tooltip } from '@/components/ui/overlay';
 import { Field, Input } from '@/components/ui/field';
 import { Select } from '@/components/ui/select';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Check, CopySimple as Copy, PencilSimple, Trash } from '@phosphor-icons/react';
+import { ArrowSquareOut, Check, CopySimple as Copy, EnvelopeSimple, PencilSimple, Trash } from '@phosphor-icons/react';
 import { DatePicker } from '@/components/date-picker';
+import { DPA_SIGN_URL, LEGAL_EMAIL } from '@/lib/legal';
 import { Avatar } from './Avatar';
 import { SettingsGroup, SettingsRow } from './AccountTab';
-import { PlanPanel, tierLabel } from './PlanPanel';
+import { NextLimitRow, PlanPanel, tierLabel, useTierStatus } from './PlanPanel';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -435,7 +436,7 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
 }
 
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, platformAdmin, view = 'organization' }: OrganizationTabProps) {
-  // One page: General, Usage, Plan, Members, Danger zone. The `view` prop is vestigial (Members lost its own
+  // One page: General, Usage, Plan, Members, Compliance, Danger zone. The `view` prop is vestigial (Members lost its own
   // nav item); deep-links to #members render the same page.
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
   // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
@@ -460,6 +461,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
   const [quotaErr, setQuotaErr] = useState(false);
+  // The plan (GET /v1/billing/tier), loaded once for the Usage group's next-limit row and the Plan panel.
+  // Members never fire it: the server 403s them.
+  const tier = useTierStatus(api, canViewPlan, authedAt);
 
   // Quota = current usage vs the org's tier caps (display-only). Track the error
   // separately from "still loading" so a failed/missing endpoint shows a real
@@ -752,6 +756,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               used={gb(quota?.pool?.ramMb.used ?? 0)}
               cap={quota?.pool?.ramMb.cap != null ? gb(quota.pool.ramMb.cap) : null} />
             <MeterRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
+            {/* Owners and admins: the next pool and what is still missing for it. Nothing for members.
+                The email requirement is the owner's own, so only an owner gets the Verify email action. */}
+            {canViewPlan && <NextLimitRow status={tier.status} viewerIsOwner={isOwner} />}
             {quota && (
               <>
                 <SettingsRow title="Sandboxes">
@@ -767,7 +774,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       {/* Plan: owners and admins get the full panel (tier, ceilings, ladder). Members can't read
           /v1/billing/tier, so they get the tier and the per-sandbox size from the quota payload. */}
       {canViewPlan
-        ? <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />
+        ? <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} tier={tier} />
         : quota && (quota.tier || perSandboxLine) && (
           <SettingsGroup id="plan" label="Plan">
             {quota.tier && <SettingsRow title="Tier"><span className="dx-srow-value">{tierLabel(quota.tier)}</span></SettingsRow>}
@@ -845,6 +852,25 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           })}
         </div>
       </section>
+
+      {/* The DPA is signed for the organization, so owners and admins see it. Signing is optional and happens on
+          Kortix's own Documenso through the template's public direct link (lib/legal.ts); the signer downloads the
+          signed copy there. Until the link exists, the row offers an email to legal instead. */}
+      {activeOrg && isOwnerOrAdmin && (
+        <SettingsGroup id="compliance" label="Compliance">
+          <SettingsRow title="Data processing addendum (DPA)"
+            description={DPA_SIGN_URL ? 'Optional. Sign it online, then download your signed copy.' : `Optional. Email ${LEGAL_EMAIL} to request the DPA.`}>
+            {DPA_SIGN_URL
+              ? <Button variant="secondary" size="sm" {...({ render: <a href={DPA_SIGN_URL} target="_blank" rel="noopener noreferrer" /> } as object)}
+                  aria-label="Sign the DPA (opens in a new tab)">
+                  <ArrowSquareOut size={14} aria-hidden /> Sign the DPA
+                </Button>
+              : <Button variant="secondary" size="sm" {...({ render: <a href={`mailto:${LEGAL_EMAIL}?subject=${encodeURIComponent('Platinum DPA')}`} /> } as object)}>
+                  <EnvelopeSimple size={14} aria-hidden /> Email legal
+                </Button>}
+          </SettingsRow>
+        </SettingsGroup>
+      )}
 
       {/* Leave is for everyone: nobody should need the owner's say-so to walk out. The last owner
           is blocked (it would orphan the org), which also keeps you in your personal org.

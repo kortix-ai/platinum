@@ -29,6 +29,9 @@ describe('shared volume type', () => {
   });
   test('sync_mode without a type is block; with sharedfs it is refused', () => {
     expect(parseFsType({ name: 'a', sync_mode: 'git' })).toBe('block');
+    // A retention, like a sync_mode, asks for a block volume: a shared volume takes none.
+    expect(parseFsType({ name: 'a', retention: { mode: 'never_expire' } })).toBe('block');
+    expect(parseFsType({ name: 'a', retention: null })).toBe('sharedfs');
     expect(parseFsType({ name: 'a', type: 'sharedfs', sync_mode: 'git' })).toEqual({ problem: expect.any(String) });
   });
   test('explicit types', () => {

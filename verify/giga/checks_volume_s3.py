@@ -19,13 +19,13 @@ from core import Fail, Skip, check
 _ENC = lambda s: urllib.parse.quote(s, safe="-_.~")
 
 
-def _signer(ctx, akid, secret):
+def _signer(ctx, akid, secret, root="/v1/s3"):
     """call(method, "/bucket/key?query", body, headers) -> (status, body, headers), SigV4 over /v1/s3."""
     base = urllib.parse.urlparse(ctx.t.api)
 
     def call(method, path, body=b"", headers=None):
         p, _, qs = path.partition("?")
-        canon_path = "/v1/s3" + "/".join(_ENC(seg) for seg in p.split("/"))
+        canon_path = root + "/".join(_ENC(seg) for seg in p.split("/"))
         pairs = sorted((_ENC(k), _ENC(v)) for k, v in urllib.parse.parse_qsl(qs, keep_blank_values=True))
         cq = "&".join(f"{k}={v}" for k, v in pairs)
         now = dt.datetime.now(dt.timezone.utc)
@@ -202,3 +202,296 @@ def s3_block_rehash_past_one_put(ctx):
             vols.cleanup()
     if bad:
         raise Fail("; ".join(bad))
+
+
+@check("volume.s3.object_store", "volume", kind="correctness", needs=("fleet",))
+def s3_object_store(ctx):
+    """What an S3 app moving its object store onto a volume relies on: Content-Type and x-amz-meta-*
+    stored and answered on a key with no extension; If-None-Match: * publishes once (412 on the
+    repeat); HEAD with x-amz-checksum-mode: ENABLED returns the x-amz-checksum-sha256 the PUT was
+    verified against; a CORS rule set with PutBucketCors answers an OPTIONS preflight for its origin
+    before auth (and refuses another origin); a lifecycle rule reads back; the bucket's upload limits
+    refuse a wrong Content-Type; and a scoped credential (POST /v1/volumes/s3-credentials with a
+    volume) reaches its prefix and is refused outside it. Before: application/octet-stream and no
+    metadata on every read, no checksum, OPTIONS 403 always, ?cors and ?lifecycle 501, credentials
+    org-wide only."""
+    import base64
+
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3os", type=None)
+            data = os.urandom(20_000)
+            sha = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            code, body, h = s3("PUT", f"/{v}/att/9f8e7d", data, {"content-type": "application/json", "x-amz-meta-owner": "u-1",
+                                                                "x-amz-checksum-sha256": sha, "if-none-match": "*"})
+            if code != 200:
+                raise Fail(f"PutObject with metadata and a checksum -> {code} {_code(body)}")
+            code, _, h = s3("HEAD", f"/{v}/att/9f8e7d", headers={"x-amz-checksum-mode": "ENABLED"})
+            got = (h.get("content-type"), h.get("x-amz-meta-owner"), h.get("x-amz-checksum-sha256"))
+            if code != 200 or got != ("application/json", "u-1", sha):
+                bad.append(f"HeadObject -> {code} {got}, want application/json, u-1 and the PUT's sha256")
+            code, body, _ = s3("PUT", f"/{v}/att/9f8e7d", data, {"if-none-match": "*"})
+            if code != 412:
+                bad.append(f"a second If-None-Match: * PutObject -> {code} {_code(body)}, want 412")
+            cors = ("<CORSConfiguration><CORSRule><AllowedOrigin>https://giga.example</AllowedOrigin><AllowedMethod>PUT</AllowedMethod>"
+                    "<AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>").encode()
+            code, body, _ = s3("PUT", f"/{v}?cors", cors)
+            if code != 200:
+                bad.append(f"PutBucketCors -> {code} {_code(body)}")
+            day = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+            q = urllib.parse.urlencode({"X-Amz-Credential": f"{cred['access_key_id']}/{day}/auto/s3/aws4_request"})
+            pre = lambda origin: rq(ctx, "OPTIONS", f"{ctx.t.api}/v1/s3/{v}/up/x?{q}", absolute=True,
+                                     headers={"Origin": origin, "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "content-type"})
+            code, _, h = pre("https://giga.example")
+            if code != 200 or h.get("access-control-allow-origin") != "https://giga.example":
+                bad.append(f"preflight from the allowed origin -> {code} {h.get('access-control-allow-origin')}")
+            if pre("https://other.example")[0] != 403:
+                bad.append("a preflight from another origin was not refused")
+            lc = ("<LifecycleConfiguration><Rule><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status>"
+                  "<Expiration><Days>30</Days></Expiration></Rule></LifecycleConfiguration>").encode()
+            code, body, _ = s3("PUT", f"/{v}?lifecycle", lc)
+            if code != 200 or b"<Days>30</Days>" not in s3("GET", f"/{v}?lifecycle")[1]:
+                bad.append(f"PutBucketLifecycleConfiguration -> {code} {_code(body)}, or it does not read back")
+            code, cfg, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"upload": {"content_types": ["image/*"]}})
+            if code != 200:
+                bad.append(f"PATCH s3-config -> {code} {str(cfg)[:120]}")
+            elif s3("PUT", f"/{v}/up/page", b"<p>", {"content-type": "text/html"})[0] != 403:
+                bad.append("a Content-Type outside the bucket's upload limits was not refused")
+            ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"upload": None})
+            code, sc, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {"volume": v, "prefix": "users/1/", "access": "read-write", "ttl_seconds": 600})
+            if code != 200 or not isinstance(sc, dict) or not str(sc.get("access_key_id", "")).startswith("PTV1"):
+                bad.append(f"a scoped s3-credentials -> {code} {str(sc)[:120]}")
+            else:
+                scoped = _signer(ctx, sc["access_key_id"], sc["secret_access_key"])
+                if scoped("PUT", f"/{v}/users/1/a", b"mine")[0] != 200:
+                    bad.append("a scoped credential could not write under its prefix")
+                code, body, _ = scoped("GET", f"/{v}/att/9f8e7d")
+                if code != 403 or _code(body) != "AccessDenied":
+                    bad.append(f"a scoped credential outside its prefix -> {code} {_code(body)}, want 403 AccessDenied")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("volume.s3.read_only_keys", "volume", kind="correctness", needs=("fleet",))
+def s3_read_only_keys(ctx):
+    """A device credential with read_only_keys: it writes its own folder, reads the account policy
+    outside that folder and its own policy inside it, changes neither, and does not reach a sibling.
+    Before: read_only_keys was ignored, so the account policy was unreadable and the device could
+    replace its own policy."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3ro", type=None)
+            shared, own = "acct/policy.json", "acct/d1/policy.json"
+            for key in (shared, own, "acct/d2/secret"):
+                if s3("PUT", f"/{v}/{key}", key.encode())[0] != 200:
+                    raise Fail(f"setup PutObject {key} failed")
+            code, sc, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {
+                "volume": v, "prefix": "acct/d1/", "access": "read-write", "ttl_seconds": 600, "read_only_keys": [shared, own]})
+            if code != 200 or not isinstance(sc, dict) or not str(sc.get("access_key_id", "")).startswith("PTV2"):
+                raise Fail(f"s3-credentials with read_only_keys -> {code} {str(sc.get('access_key_id') if isinstance(sc, dict) else sc)[:4]}, want a PTV2 credential")
+            device = _signer(ctx, sc["access_key_id"], sc["secret_access_key"])
+            for key in (shared, own):
+                code, body, _ = device("GET", f"/{v}/{key}")
+                if code != 200 or body != key.encode():
+                    bad.append(f"GET {key} -> {code}, want its bytes")
+                for method in ("PUT", "DELETE"):
+                    code, body, _ = device(method, f"/{v}/{key}", b"replaced" if method == "PUT" else b"")
+                    if code != 403:
+                        bad.append(f"{method} {key} -> {code}, want 403")
+                if s3("GET", f"/{v}/{key}")[1] != key.encode():
+                    bad.append(f"{key} changed")
+            if device("PUT", f"/{v}/acct/d1/frame", b"mine")[0] != 200:
+                bad.append("the device could not write its own folder")
+            if device("GET", f"/{v}/acct/d2/secret")[0] != 403:
+                bad.append("the device reached a sibling's folder")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("volume.s3.public_read", "volume", kind="correctness", needs=("fleet",))
+def s3_public_read(ctx):
+    """A volume marked public_read (PATCH /v1/volumes/:v/s3-config) answers an unsigned GET and HEAD
+    of an object at /v1/s3/<volume id>/<key>: the bytes, a Range, a 304 on its ETag, and
+    Cache-Control public, and CORS headers only on matching origins. Unsigned listing, writes, and the volume by name stay 403; a private
+    volume's object is the same 403 as a missing volume's; unmarked, the object is 403 again.
+    Before: every unsigned request was 403 AccessDenied."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+
+    def anon(method, path, headers=None, data=None):
+        return rq(ctx, method, f"{ctx.t.api}/v1/s3{path}", data=data, headers=headers, absolute=True)
+
+    bad = []
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, made = vols.make("s3pub", type=None)
+            vid = made.get("id")
+            if not vid:
+                raise Fail(f"the created volume has no id: {str(made)[:160]}")
+            data = os.urandom(2_000)
+            if s3("PUT", f"/{v}/img/a.png", data, {"content-type": "image/png"})[0] != 200:
+                raise Fail("PutObject failed")
+            private = anon("GET", f"/{vid}/img/a.png")
+            missing = anon("GET", "/vol_00000000000000000000000000/img/a.png")
+            if (private[0], _code(private[1])) != (403, "AccessDenied") or (missing[0], _code(missing[1])) != (403, "AccessDenied"):
+                bad.append(f"private {private[0]} {_code(private[1])}, missing volume {missing[0]} {_code(missing[1])}: want both 403 AccessDenied")
+            origin = "https://giga.example"
+            cors = [{"allowed_origins": [origin], "allowed_methods": ["GET", "HEAD"]}]
+            code, body, _ = ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": True, "cors": cors})
+            if code != 200 or not isinstance(body, dict) or body.get("public_read") is not True:
+                raise Fail(f"PATCH s3-config public_read -> {code}: {str(body)[:160]}")
+            code, body, h = anon("GET", f"/{vid}/img/a.png?v=1", {"Origin": origin})
+            if code != 200 or body != data or h.get("content-type") != "image/png" or "public" not in (h.get("cache-control") or ""):
+                bad.append(f"unsigned GET -> {code} {len(body)} bytes type={h.get('content-type')} cache={h.get('cache-control')}")
+            code, body, h2 = anon("GET", f"/{vid}/img/a.png", {"Range": "bytes=100-199"})
+            if code != 206 or body != data[100:200]:
+                bad.append(f"unsigned ranged GET -> {code} {len(body)} bytes {h2.get('content-range')}")
+            code, _, h3 = anon("HEAD", f"/{vid}/img/a.png", {"Origin": origin})
+            for method, headers in (("GET", h), ("HEAD", h3)):
+                if headers.get("access-control-allow-origin") != origin:
+                    bad.append(f"unsigned {method} missing the configured CORS origin")
+            code_other, _, other = anon("GET", f"/{vid}/img/a.png", {"Origin": "https://other.example"})
+            if code_other != 200 or "access-control-allow-origin" in other:
+                bad.append("an unmatched origin must get the public object without a CORS grant")
+            if code != 200 or h3.get("content-length") != str(len(data)):
+                bad.append(f"unsigned HEAD -> {code} length={h3.get('content-length')}")
+            if h.get("etag") and anon("GET", f"/{vid}/img/a.png", {"If-None-Match": h["etag"]})[0] != 304:
+                bad.append("unsigned GET with If-None-Match on its ETag did not answer 304")
+            for m, p, d in (("GET", f"/{vid}?list-type=2", None), ("PUT", f"/{vid}/img/b.png", b"x"),
+                            ("DELETE", f"/{vid}/img/a.png", None), ("GET", f"/{v}/img/a.png", None)):
+                code = anon(m, p, data=d)[0]
+                if code != 403:
+                    bad.append(f"unsigned {m} {p.replace(vid, '<id>')} -> {code}, want 403")
+            ctx.req("PATCH", f"/v1/volumes/{v}/s3-config", {"public_read": False})
+            if anon("GET", f"/{vid}/img/a.png")[0] != 403:
+                bad.append("the object still answers unsigned after public_read was unset")
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
+@check("volume.s3.alert_counters", "volume", kind="correctness")
+def s3_alert_counters(ctx):
+    """The volume S3 API counts what it answers for alerting (alert-cron's vol_s3_5xx_rate and
+    vol_s3_latency_p95 read the same counts from region_state): 12 unsigned GETs of a missing
+    volume's object each answer 403 AccessDenied, and the CP's platinum_vol_s3_answers_total rises
+    by at least 12 (platinum_vol_s3_errors_total counts only 5xx). Needs the admin
+    /metrics of the target (the bench CP's own token, or meta.admin_key_file). Before: no counter."""
+    from checks_load_cp import admin_token, metrics
+
+    if not admin_token(ctx):
+        raise Skip(f"no admin token for {ctx.t.name}: /metrics is admin-only")
+    m0 = metrics(ctx)
+    if "platinum_vol_s3_answers_total" not in m0:
+        raise Fail("/metrics has no platinum_vol_s3_answers_total: the S3 front does not count its answers")
+    n = 12
+    for i in range(n):
+        code, body, _ = rq(ctx, "GET", f"{ctx.t.api}/v1/s3/vol_00000000000000000000000000/alert-{i}", absolute=True)
+        if (code, _code(body)) != (403, "AccessDenied"):
+            raise Fail(f"unsigned GET of a missing volume -> {code} {_code(body)}, want 403 AccessDenied")
+    # Several CP processes may answer /metrics (blue-green): read until this one shows the requests.
+    seen = []
+    for _ in range(6):
+        m1 = metrics(ctx)
+        a = m1.get("platinum_vol_s3_answers_total", 0) - m0["platinum_vol_s3_answers_total"]
+        e = m1.get("platinum_vol_s3_errors_total", 0) - m0.get("platinum_vol_s3_errors_total", 0)
+        seen.append((a, e))
+        if a >= n:
+            ctx.metric("vol_s3_answers_counted", a)
+            return
+    raise Fail(f"platinum_vol_s3_answers_total rose by {[s[0] for s in seen]} after {n} S3 answers, want >= {n}")
+
+@check("volume.s3.archive_boundary", "volume", kind="correctness", cost="light")
+def archive_boundary(ctx):
+    """An unbound bucket has no archive access. Historical bulk deletes fail before touching files."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code in (400, 404):
+        raise Skip("S3 credentials unavailable for the eval key")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}")
+    bucket = "/unbound-" + os.urandom(12).hex()
+    keys = (cred["access_key_id"], cred["secret_access_key"])
+    archive = _signer(ctx, *keys, root="/v1/s3-archive")
+    status, xml, _ = archive("GET", bucket + "?object-lock")
+    if status != 403 or _code(xml) != "AccessDenied":
+        raise Fail(f"unbound archive -> {status} {_code(xml)}")
+    historical = b"<Delete><Object><Key>live</Key><VersionId>past</VersionId></Object></Delete>"
+    status, xml, _ = _signer(ctx, *keys)("POST", bucket + "?delete", historical)
+    if status != 400 or _code(xml) != "InvalidArgument":
+        raise Fail(f"historical DeleteObjects -> {status} {_code(xml)}")
+
+
+@check("volume.s3.mapped_keys", "volume", kind="correctness", cost="light", needs=("fleet",))
+def s3_mapped_keys(ctx):
+    """Opt a volume into exceptional S3 names and page through the original keys."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 400:
+        raise Skip("S3 needs an API key")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            name, _ = vols.make("mapped", type=None)
+            _mapped_roundtrip(ctx, name, s3)
+        finally:
+            vols.cleanup()
+
+
+def _mapped_roundtrip(ctx, name, s3):
+    folder = "images/"
+    long = folder + "p" * 253 + ".jpg"
+    child = folder + "z.txt"
+    status, _, _ = ctx.req("PATCH", f"/v1/volumes/{name}/s3-config", {"mapped_keys": [folder, long]})
+    if status != 200:
+        raise Fail(f"map object keys -> {status}")
+    objects = {folder: b"png", long: b"jpeg", child: b"child"}
+    for key, payload in objects.items():
+        path = f"/{name}/{key}"
+        if s3("PUT", path, payload)[0] != 200 or s3("GET", path)[:2] != (200, payload):
+            raise Fail("mapped S3 object did not round trip")
+    query = f"/{name}?list-type=2&max-keys=1"
+    token = ""
+    for key in objects:
+        status, body, _ = s3("GET", query + token)
+        if status != 200 or re.findall(rb"<Key>([^<]*)</Key>", body) != [key.encode()]:
+            raise Fail("expected one original S3 key in byte order per page")
+        match = re.search(rb"<NextContinuationToken>([^<]+)</NextContinuationToken>", body)
+        token = "&continuation-token=" + match[1].decode() if match else ""
+    if token or s3("DELETE", f"/{name}/{folder}")[0] != 204:
+        raise Fail("unexpected extra page or failed mapped object delete")
+    if s3("GET", f"/{name}/{folder}")[0] != 404 or s3("GET", f"/{name}/{child}")[:2] != (200, objects[child]):
+        raise Fail("mapped delete did not preserve exactly the child")

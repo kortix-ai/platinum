@@ -34,6 +34,7 @@ const HERE = `vol_${RUN}H`;   // a local volume of this region (us-east)
 const FAR = `vol_${RUN}F`;    // lives in eu-west: only a directory row here
 const GONE = `vol_${RUN}G`;   // a directory row of this region whose volume is gone
 const SHADOW = `vol_${RUN}D`; // HERE's name, in eu-west: the local volume must win
+const CACHE = `vol_${RUN}C`;  // a cache entry's volume here: never listed
 const forwarded: Array<{ path: string; body: any }> = [];
 let eu: ReturnType<typeof Bun.serve> | null = null;
 
@@ -55,12 +56,15 @@ beforeAll(async () => {
   }, ACTOR);
   await loadConfig();
   await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, kind, region, temporary)
-           VALUES (${HERE}, ${ORG}, 'here-vol', 10, 'available', 'vol', 'vold', 'volume', 'us-east', false)`;
+           VALUES (${HERE}, ${ORG}, 'here-vol', 10, 'available', 'vol', 'vold', 'volume', 'us-east', false),
+                  (${CACHE}, ${ORG}, 'vcache-dir-test', 10, 'available', 'vol', 'vold', 'cache', 'us-east', false)`;
   await pg`INSERT INTO volume_directory (volume_id, org_id, name, region, created_at)
            VALUES (${FAR}, ${ORG}, 'far-vol', 'eu-west', now()),
                   (${GONE}, ${ORG}, 'gone-vol', 'us-east', now()),
                   -- the same name as the local volume, in another region: local wins
-                  (${SHADOW}, ${ORG}, 'here-vol', 'eu-west', now())`;
+                  (${SHADOW}, ${ORG}, 'here-vol', 'eu-west', now()),
+                  -- published before cache volumes were left out: the reconcile retires it
+                  (${CACHE}, ${ORG}, 'vcache-dir-test', 'us-east', now())`;
 });
 
 afterAll(async () => {
@@ -132,6 +136,12 @@ dbTest('a volume in another region is routed to or named, a local one wins, and 
   expect(by.get(HERE)).toMatchObject({ region: 'us-east', gone: false });
   expect(by.get(GONE)?.gone).toBe(true);
   expect(by.get(FAR)).toMatchObject({ region: 'eu-west', gone: false });
+  // A cache entry's volume is no routable volume: its old entry is retired, and a publish adds none.
+  expect(by.get(CACHE)?.gone).toBe(true);
+  const { publishVolume } = await import('./directory');
+  const [cacheVol] = await pg`SELECT * FROM volumes WHERE id = ${CACHE}`;
+  await publishVolume({ ...cacheVol, orgId: cacheVol.org_id, driver: cacheVol.driver, temporary: cacheVol.temporary, kind: cacheVol.kind } as any);
+  expect((await pg`SELECT deleted_at IS NOT NULL AS gone FROM volume_directory WHERE volume_id = ${CACHE}`)[0].gone).toBe(true);
   // A rename reaches the directory (the best-effort write, then the reconcile).
   await pg`UPDATE volumes SET name = 'here-renamed' WHERE id = ${HERE}`;
   await reconcileVolumeDirectory();

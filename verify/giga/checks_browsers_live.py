@@ -13,9 +13,13 @@ request contract without making a browser.
 """
 import os
 import time
+from contextlib import ExitStack, contextmanager
+from urllib.parse import quote
 
-from checks_browsers import _Cdp, browsers_on, failure_metric
+from checks_browsers import FLAG_OPEN_S, _Cdp, _operator_key, browsers_on, failure_metric
 from checks_browsers_restricted import _namespace_on
+from checks_web_cm import _local_origin
+from browser_clipboard_ui import drive_clipboard
 from core import Fail, check
 
 
@@ -41,11 +45,11 @@ def browsers_live_links_contract(ctx):
         ctx.metric("contract", got)
 
 
-def _create(ctx):
+def _create(ctx, prefix="giga-live"):
     ctx.reserve()
     end = time.monotonic() + 600
     while True:
-        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"giga-live-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
+        code, made, _ = ctx.req("POST", "/v1/browsers", {"name": f"{prefix}-{os.urandom(4).hex()}"}, timeout=240, retry_503=False)
         if code == 503 and isinstance(made, dict) and made.get("code") == "browser_template_unavailable" and time.monotonic() < end:
             time.sleep(15)
             continue
@@ -75,6 +79,100 @@ def _opens(url):
 
 def _msg(answer):
     return str(((answer or {}).get("error") or {}).get("message", "")) if isinstance(answer, dict) else ""
+
+
+@contextmanager
+def _clipboard_paste_grant(ctx):
+    """Use the test org's grant on the lane; use existing permissions on Dev without an operator."""
+    key = _operator_key(ctx)
+    if not key:
+        yield False
+        return
+    org = (ctx.req("GET", "/v1/me")[1] or {}).get("orgId")
+    if not org:
+        raise Fail("GET /v1/me did not name the fixture org")
+    grant = "browserClipboardPaste"
+
+    def patch(body):
+        code, result, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{quote(org, safe='')}", body,
+                                  headers={"Authorization": f"Bearer {key}"}, retry_503=False)
+        if code != 200 or not isinstance(result, dict):
+            raise Fail(f"clipboard paste grant PATCH -> {code}")
+        return result
+
+    old = (patch({"set": {grant: True}}).get("old") or {}).get(grant)
+    try:
+        yield True
+    finally:
+        if old is not True:
+            patch({"set": {grant: old}} if isinstance(old, bool) else {"unset": [grant]})
+
+
+@check("browsers.live_clipboard_paste", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_live_clipboard_paste(ctx):
+    """Paste from native Chromium into both fields through the candidate /live UI and live API."""
+    with browsers_on(ctx), failure_metric(ctx), _clipboard_paste_grant(ctx) as enabled:
+        made = _create(ctx, prefix="pdev-live-browser-clipboard-giga" if ctx.t.name == "dev" else "giga-live-clipboard")
+        bid = made["id"]
+        try:
+            view = _link(ctx, bid, "view")
+            ctl = _link(ctx, bid, "control")
+            html = ("<title>waiting</title><input id=a><input id=b type=password>"
+                    "<script>document.addEventListener('input',()=>{document.title="
+                    "a.value==='fixture' && b.value==='fixture'?'both fields passed':'waiting'});a.focus()</script>")
+            with ExitStack() as stack:
+                def connect(url):
+                    c = _Cdp(url)
+                    stack.callback(c.sock.close)
+                    return c
+
+                agent, watching, driving = (connect(x["cdp_url"]) for x in (made, view, ctl))
+                target = (agent.call("Target.createTarget", {"url": "data:text/html," + quote(html)}) or {}).get("targetId")
+                if not target:
+                    raise Fail("could not create the clipboard fixture page")
+
+                def attach(c):
+                    sid = (c.call("Target.attachToTarget", {"targetId": target, "flatten": True}) or {}).get("sessionId")
+                    if not sid:
+                        raise Fail("could not attach to the clipboard fixture page")
+                    return sid
+
+                a, v, d = (attach(c) for c in (agent, watching, driving))
+                view_info = watching.call("Platinum.getLiveInfo")
+                if not view_info or view_info.get("clipboard_paste", False if not enabled else None) is not False:
+                    raise Fail("the view link did not advertise clipboard paste as disabled")
+                if enabled:
+                    deadline = time.monotonic() + FLAG_OPEN_S
+                    while (driving.call("Platinum.getLiveInfo") or {}).get("clipboard_paste") is not True:
+                        if time.monotonic() >= deadline:
+                            raise Fail("the opted-in control link did not advertise clipboard_paste true")
+                        time.sleep(2)
+                else:
+                    ctx.note("No operator credential: emulate the new UI grant bit locally; input still uses the real API")
+                paste = {"text": "fixture"}
+                refused = watching.call("Input.insertText", paste, session=v, error=True)
+                if "view only" not in _msg(refused):
+                    raise Fail("the view link did not refuse paste")
+                def fixture_title():
+                    result = agent.call("Runtime.evaluate", {"expression": "document.title", "returnByValue": True}, session=a) or {}
+                    return result.get("result", {}).get("value")
+
+                with _local_origin(ctx.note) as origin:
+                    driving.call("Page.bringToFront", session=d)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=False, override=False)
+                    if fixture_title() != "waiting":
+                        raise Fail("the disabled viewer changed the remote fields")
+                    reset = "a.value='';b.value='';a.focus();true"
+                    agent.call("Runtime.evaluate", {"expression": reset, "returnByValue": True}, session=a)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=True, override=None if enabled else True)
+                    if fixture_title() != "both fields passed":
+                        raise Fail("the enabled viewer did not leave exactly one paste in both fields")
+                ctx.metric("clipboard_paste_fields_before", 0)
+                ctx.metric("clipboard_paste_fields_after", 2)
+        finally:
+            code, _, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            if code != 200:
+                raise Fail(f"clipboard fixture delete -> {code}")
 
 
 @check("browsers.live_links", "browsers", kind="correctness", cost="heavy", serial=True)

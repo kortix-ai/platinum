@@ -40,6 +40,13 @@ export function extractCompatToken(req: Request, vendor: CompatVendor): string |
 export async function authenticateCompat(req: Request, vendor: CompatVendor): Promise<AuthCtx | null> {
   const token = extractCompatToken(req, vendor);
   if (!token) return null;
+  return authenticateCompatToken(req, token);
+}
+
+// The rules every compat surface applies once it has the raw token, whatever
+// header the vendor's SDK carried it in (the browser vendors read their own
+// headers: compat/browsers/core/vendorApp.ts vendorToken).
+export async function authenticateCompatToken(req: Request, token: string): Promise<AuthCtx | null> {
   const auth = await authenticate(token);
   // Machine credentials are confined to their own agent endpoints and never
   // legitimately appear on this surface. Denied here, at the resolver every

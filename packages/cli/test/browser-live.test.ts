@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const BRW = 'brw_01JQXY7Z8Q0000000000000001';
+const HEADFUL = 'brw_01JQXY7Z8Q0000000000000002';
 let server: ReturnType<typeof Bun.serve>;
 const seen: Array<[string, string, unknown]> = [];
 const handoff = { id: 'hnd_1', status: 'active', block: 'input', instructions: null, started_at: 's', expires_at: 'e', ended_at: null, note: null };
@@ -17,7 +18,8 @@ beforeAll(() => {
       if (path.endsWith('/handoff/complete')) return Response.json({ handoff: { ...handoff, status: 'done' } });
       if (req.method === 'GET') return Response.json({ id: BRW, handoff });
       if (req.method === 'DELETE') return Response.json({ id: 'lvl_1', revoked: true });
-      return Response.json({ id: 'lvl_1', mode: 'view', url: 'https://platinum.dev/live#wss://x', cdp_url: 'wss://x', expires_at: 'z', handoff });
+      const screen_url = path.includes(HEADFUL) ? 'wss://x/.pt/screen?t=lv1.a.b' : null;
+      return Response.json({ id: 'lvl_1', mode: 'view', url: 'https://platinum.dev/live#wss://x', cdp_url: 'wss://x', screen_url, expires_at: 'z', handoff });
     },
   });
 });
@@ -63,4 +65,24 @@ test('revoke-live-url and the handoff: start, status, complete', async () => {
     ['POST', `/v1/browsers/${BRW}/handoff/complete`, { result: 'failed', note: 'no code' }],
   ]);
   expect((await pt(['browser', 'handoff', 'start', BRW, '--block', 'some'])).err).toContain('--block must be input or all');
+});
+
+test('live-url limited to origins sends allowed_origins and allow_subdomains', async () => {
+  seen.length = 0;
+  const r = await pt(['browser', 'live-url', BRW, '--mode', 'drive', '--allowed-origins', 'https://www.linkedin.com, https://accounts.google.com', '--allow-subdomains']);
+  expect(r.code).toBe(0);
+  expect(seen).toEqual([
+    ['POST', `/v1/browsers/${BRW}/live-url`, { mode: 'drive', allowed_origins: ['https://www.linkedin.com', 'https://accounts.google.com'], allow_subdomains: true }],
+  ]);
+});
+
+test('live-url --screen prints a headful browser\'s display stream; a headless one has none, said plainly', async () => {
+  seen.length = 0;
+  const h = await pt(['browser', 'live-url', HEADFUL, '--mode', 'control', '--screen']);
+  expect(h.code).toBe(0);
+  expect(h.out.trim()).toBe('wss://x/.pt/screen?t=lv1.a.b');
+  const n = await pt(['browser', 'live-url', BRW, '--screen']);
+  expect(n.code).not.toBe(0);
+  expect(n.err).toContain('this link has no display stream: the browser is headless, display streaming is off for your organization, or it is a drive link');
+  expect(n.out).toBe('');
 });

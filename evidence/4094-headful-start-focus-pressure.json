@@ -1,0 +1,153 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "headful-start-focus-pressure",
+ "pr": 4094,
+ "commit": "b60ad53b7dc353f80117097c05c4a63e00950971",
+ "claim": "Off by default (browserHumanLike): on, the start tab has the focus and a CDP click presses 0.5 (0/6 to 6/6); headful Chromium spawns 291 ms sooner",
+ "metrics": [
+  {
+   "name": "Dev flag A/B: start tab hasFocus true and CDP pointerdown pressure 0.5 (L-HL, L-HF, managed US)",
+   "unit": "browsers",
+   "before": 0,
+   "after": 6,
+   "n": 6,
+   "where": "dev",
+   "source": "python3 -I hab.py (~/.cache/headful-4094) per browser: A Dev as built (gh/main): hasFocus false, pressure 0 on 6/6; B this commit's CDP proxy without PT_BROWSER_HUMAN (flag off): hasFocus false, pressure 0 on 6/6 (as A); C the same proxy with PT_BROWSER_HUMAN=1 (flag on): hasFocus true, pointerdown 0.5, pointerup 0 on 6/6. Proxy and Chromium restarted between phases; every browser deleted (200)."
+  },
+  {
+   "name": "headful restore: Chromium spawned, p50 ms from the create request (managed US)",
+   "unit": "ms",
+   "before": 1196,
+   "after": 905,
+   "n_before": 14,
+   "n_after": 14,
+   "where": "dev",
+   "source": "node hfbench.mjs ab-mine.jsonl 15 main:tpl_01M91G5R3FS8YMKE8YSY9SRHCY,mine:tpl_01M91TPCTQ4SCJTPPZ7K7QS7W3 (sandbox API as the browser service creates a headful managed browser, arms interleaved, one host); python3 an.py ab-mine.jsonl arm; scratchpad/headful/"
+  },
+  {
+   "name": "headful restore: CDP proxy spawn to Chromium spawn, p50 of per-create differences",
+   "unit": "ms",
+   "before": 420,
+   "after": 265,
+   "n_before": 14,
+   "n_after": 14,
+   "where": "dev",
+   "source": "python3 phases.py ab-mine.jsonl arm (guest /proc start ticks of the proxy's node and Chromium), same run as above"
+  },
+  {
+   "name": "headful restore: client CDP WebSocket open (Chromium answered, fingerprint session on), p50 ms from request",
+   "unit": "ms",
+   "before": 3414,
+   "after": 3256,
+   "n_before": 14,
+   "n_after": 14,
+   "where": "dev",
+   "source": "python3 an.py ab-mine.jsonl arm (open), same run; DOMContentLoaded of the first navigation through the US exit is 5194 before and 5200 after"
+  },
+  {
+   "name": "page loaded in the start tab reads document.hasFocus() true (raw CDP), live A/B on the same browsers",
+   "unit": "%",
+   "before": 0,
+   "after": 100,
+   "n_before": 8,
+   "n_after": 10,
+   "where": "dev",
+   "source": "node ablive.mjs ablive2 L-HF,W-HF,L-HL 3 and ablive1 L-HF 1: per browser the CDP proxy and Chromium restarted as shipped, then with this commit's proxy; node hprobe.mjs (scratchpad/headful/)"
+  },
+  {
+   "name": "CDP Input.dispatchMouseEvent mousePressed: pointerdown.pressure the page reads",
+   "unit": "pressure",
+   "before": 0,
+   "after": 0.5,
+   "n_before": 8,
+   "n_after": 10,
+   "where": "dev",
+   "source": "same live A/B (hprobe.mjs events); pointerup reads 0 in 10/10 after"
+  },
+  {
+   "name": "headful: CDP pointerdown pressure equals the same click through the X display (xdotool)",
+   "unit": "%",
+   "before": 0,
+   "after": 100,
+   "n_before": 5,
+   "n_after": 6,
+   "where": "dev",
+   "source": "same live A/B, node xinput.mjs: one gesture by xdotool on the guest's X server and one by CDP Input on the same page, every event field compared"
+  },
+  {
+   "name": "headful restore: page loaded in the start tab reads document.hasFocus() true, boot A/B",
+   "unit": "%",
+   "before": 0,
+   "after": 100,
+   "n_before": 14,
+   "n_after": 14,
+   "where": "dev",
+   "source": "node hfbench.mjs ab-mine.jsonl (Runtime.evaluate document.hasFocus() after the first navigation's load), same run as the boot rows"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.test.ts::PT_BROWSER_HUMAN: a client's mouse event with no force reaches Chromium with a mouse's (0.5); a force, a pen, a touch or a key goes as sent; without it every one goes as sent",
+   "kind": "unit",
+   "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-proxy.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the parent commit's cdp-proxy.cjs the new test failed: Chromium received every Input.dispatchMouseEvent without a force."
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy.focus.test.ts::PT_BROWSER_HUMAN: Chromium's start page gets the focus once per Chromium",
+   "kind": "unit",
+   "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-proxy.focus.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the parent commit's cdp-proxy.cjs it failed after 8 s: no Page.bringToFront was sent to the start page."
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts::a headful Chromium start: with PT_BROWSER_HUMAN no fork on the display wait and node only for a zoomed profile; without it, the lines as before",
+   "kind": "unit",
+   "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/image.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the parent commit's image.ts it failed: the display wait ran DISPLAY=:1 xprop -root _NET_SUPPORTING_WM_CHECK | grep, and no mark existed."
+  },
+  {
+   "id": "verify/giga/checks_browsers_focus_input.py::browsers.start_page_focus_and_mouse",
+   "kind": "giga",
+   "command": "python3 -I scratchpad/headful/giga_on_dev.py .worktrees/headful 1 2 (the check's own _start_tab, headless and headful, on Dev browsers with this commit's CDP proxy in the guest)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "giga_on_dev.py .worktrees/headful 0 2 (the proxy as Dev ships it): 0 of 4 passed, hasFocus false and pointerdown pressure 0 on every browser; with it 4 of 4 passed."
+  },
+  {
+   "id": "apps/api/src/api/browsers.int.test.ts::browsers that read like a person's: PT_BROWSER_HUMAN only for an org granted them (override, else flags.browser_human_like), in the sum",
+   "kind": "integration",
+   "command": "cd apps/api && createdb hf4094_X && DATABASE_URL=postgres://postgres@127.0.0.1:55433/hf4094_X bun run db:migrate && bun test src/api/browsers.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Before the flag the create never passed PT_BROWSER_HUMAN; the guest acted on every browser."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "3e55f3bc2ac0761f7b8b97956fa78d6320acb264",
+   "result": "pass",
+   "detail": "Dev (e9d964362, then f016c5dd6): this commit's headful recipe built as a private template restored 16 browsers with the display and window manager from the image, focus true 16/16; its CDP proxy put into 14 live Dev browsers (headless and headful, Linux and Windows) gave hasFocus true and pressure 0.5 on each of the 14.",
+   "source": "scratchpad/headful: hfbench.mjs warm-mine.jsonl and ab-mine.jsonl (tpl_01M91TPCTQ4SCJTPPZ7K7QS7W3), ablive.mjs ablive2, giga_on_dev.py, 2026-12-05 00:40-01:10 UTC"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run and the boot numbers through POST /v1/browsers",
+   "why": "The branch carries #4018, which conflicts with main, so CI and the lane do not run it; the global headful template is built from merged code only. Measure with waterfall.mjs hf-managed after #4018 and this PR merge."
+  },
+  {
+   "what": "the toolbar height a real Windows Chrome window has (outerHeight - innerHeight)",
+   "why": "No real Windows desktop to read; headful and headless both report 87 px on Dev, so the Windows persona is coherent across modes but not checked against a Windows machine."
+  }
+ ],
+ "rollback": "Revert the commit. The CDP proxy and the headful supervisor ship in the browser templates, so the revert builds templates with the old recipe (new names) and new browsers take them.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4018"
+ ]
+}

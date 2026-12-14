@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-conversion-integrity",
+  "pr": 4483,
+  "commit": "8484869e395128bb9fb63b5f4f5b02e067675dd1",
+  "claim": "Both simulated crashes after a volume type flip report interrupted. False conversion successes dropped from 2 to 0.",
+  "metrics": [
+    {
+      "name": "Post-flip crashes reported as converted",
+      "unit": "runs",
+      "before": 2,
+      "after": 0,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumes.convert.int.test.ts against isolated PostgreSQL 16, running the same assertions at 83e149e6 and 8484869e3"
+    },
+    {
+      "name": "Ranges read for a ten-chunk file with one missing block",
+      "unit": "ranges",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/driveToShared.toBlock.test.ts -t 'first pass replaces'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumes.convert.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumes.convert.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 83e149e6 both stale post-flip assertions received done instead of interrupted. The mount recovery routine was absent."
+    },
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.shared_to_block",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --match volume.convert. --parallel 1 on the isolated conversion rig, run 20261212T011250-a63140",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "c6140a9de62c5c0a243a173da756680dbb94f108",
+      "result": "pass",
+      "detail": "All 3 checks passed, including block to shared, conversion back after changes and originally shared to block. Tested without mounted sandboxes.",
+      "source": "20261212T011250-a63140 on isolated Linux rig with FoundationDB, metad, MinIO, PostgreSQL 16 and the TLS block gateway"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Live sandbox disruption under concurrent writers",
+      "why": "The rig used the file APIs without guest mounts. Mount recovery used a simulated host acknowledgement against PostgreSQL."
+    }
+  ],
+  "rollback": "Stop accepting new conversions. Wait for all move journals to drain. Keep upgraded metadata writers enforcing existing fences and retain the additive recovery table."
+}

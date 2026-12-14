@@ -22,7 +22,7 @@
 // getAuthTag() so we append it to the ciphertext for storage; decrypt splits
 // the last 16 bytes back off and calls setAuthTag().
 
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 
 const HEX_KEY = /^[0-9a-f]{64}$/i;
 
@@ -130,6 +130,13 @@ export function encryptWithAad(plaintext: string, aad: Buffer): EncryptedSecretV
 
 export function decryptWithAad(enc: { n: string; c: string }, aad: Buffer): string {
   return openSealed(enc, aad, keys());
+}
+
+/** A short name for the key that seals new values: 16 hex of SHA-256 over a label and the key.
+ *  Stored beside a sealed value (`kid`) it says which key sealed it without revealing the key, so
+ *  a rotation can find what still has to be re-sealed. */
+export function secretsKeyId(k: SecretKeys = keys()): string {
+  return createHash('sha256').update('pt.secrets.kid.v1').update(k.current).digest('hex').slice(0, 16);
 }
 
 // Convenience for JSON-shaped credentials (most callers).

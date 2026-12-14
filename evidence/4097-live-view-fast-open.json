@@ -1,0 +1,172 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "live-view-fast-open",
+ "pr": 4097,
+ "commit": "9d6dd119fa6f8648a6da8f6f6b8913a307908022",
+ "claim": "The dashboard's browser live view paints its first frame 512 ms sooner (p50 1097 to 585 ms on Dev) and says when its tab is in the background, crashed or holding input.",
+ "metrics": [
+  {
+   "name": "Full-size live view: page start to first painted frame, one tab, p50",
+   "unit": "ms",
+   "before": 1097,
+   "after": 585,
+   "n": 20,
+   "where": "dev",
+   "source": "Playwright (Chromium 1440x900, dpr 1) opens /dashboard?browser=brw_01M91S04DRMXH5MFT6M9NH1KY2#browsers 21 times per build (the first warms caches), web app at next start: #4016's web code (1fce06c71) and 9d6dd119f (after; the socket waits for a read that says running); API calls go to api-dev with the API key; a headless Dev browser, managed US proxy, on en.wikipedia.org; marks from an init script (first ImageBitmap drawn, status line). Harness page-bench.mjs, the marks of verify/web-e2e/live-view-open.mjs"
+  },
+  {
+   "name": "Full-size live view: page start to first painted frame, one tab, p90",
+   "unit": "ms",
+   "before": 1128,
+   "after": 641,
+   "n": 20,
+   "where": "dev",
+   "source": "the same runs as the row above"
+  },
+  {
+   "name": "Full-size live view: page start to the status line reading Live, one tab, p50",
+   "unit": "ms",
+   "before": 1120,
+   "after": 596,
+   "n": 20,
+   "where": "dev",
+   "source": "the same runs as the first row"
+  },
+  {
+   "name": "Full-size live view: page start to first painted frame, two tabs (the agent's dated by the probe), p50",
+   "unit": "ms",
+   "before": 1078,
+   "after": 590,
+   "n": 20,
+   "where": "dev",
+   "source": "the first row's harness after the agent opened example.com in a second tab; measured at 3de0ef0cd, before the review fixes, which change neither path"
+  },
+  {
+   "name": "Drive link minted, from page start (the mint waited on GET /v1/browsers/:id before), p50",
+   "unit": "ms",
+   "before": 783,
+   "after": 302,
+   "n": 20,
+   "where": "dev",
+   "source": "the first row's runs: the route handler's answer time for POST /v1/browsers/:id/live-url"
+  },
+  {
+   "name": "Live socket open to first frame, p50",
+   "unit": "ms",
+   "before": 244,
+   "after": 142,
+   "n": 20,
+   "where": "dev",
+   "source": "the first row's runs: the init script's WebSocket open and first Page.screencastFrame"
+  },
+  {
+   "name": "Tab switch to the new tab's first picture, p50",
+   "unit": "ms",
+   "before": 111,
+   "after": 89,
+   "n": 20,
+   "where": "dev",
+   "source": "bun switch-bench.ts brw_01M91S04DRMXH5MFT6M9NH1KY2 20 drive with LS set to each build's live-session.ts: openLiveSession over a drive link, watch() between two tabs, time to onFrame; measured at 3de0ef0cd, before the review fixes, which change neither path"
+  },
+  {
+   "name": "Agent navigations of a tab behind another that reached the view within 10 s",
+   "unit": "navigations",
+   "before": 0,
+   "after": 5,
+   "n": 10,
+   "where": "dev",
+   "source": "bun nav-bench.ts brw_01M91S04DRMXH5MFT6M9NH1KY2 10 back with LS set to each build's live-session.ts: the agent opens a front tab, the view watches the first, the agent navigates it; before 0/10 (the old still stays, labelled Live), after 5/10, p50 2484 ms, labelled background tab; measured at 3de0ef0cd"
+  },
+  {
+   "name": "verify/web-e2e/live-view-open.mjs steps passed (open budget, static, background, crash)",
+   "unit": "steps",
+   "before": 1,
+   "after": 4,
+   "n": 4,
+   "where": "dev",
+   "source": "DASH_E2E_WEB_URL=http://127.0.0.1:3918 (3917 for #4016's code) node verify/web-e2e/live-view-open.mjs against api-dev with each build at next start: before FAIL 1/4 (open p50 1030 ms, background shown as Live, crash never said), after PASS 4/4 at 9d6dd119f (open p50 553 ms p90 569 ms)"
+  },
+  {
+   "name": "First input held after Take control by the handoff's fence (unchanged here, now said on screen), p50",
+   "unit": "ms",
+   "after": 5028,
+   "n": 12,
+   "where": "dev",
+   "source": "bun handoff-hold.ts brw_01M91SGM0QACQ9BFXFB4HFAZZD 12: POST /v1/browsers/:id/handoff {block: input}, then Input.dispatchMouseEvent over a drive link, time to its answer; max 5106 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_browsers_live_view.py::browsers.live_view_signals",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check browsers.live_view_signals: PASS in 10.0 s at 9d6dd119f (run 20261205T015543-325565): first frame 88 ms at 800 px, stepped up to 1600 px, a tab behind another said not drawn, its still answers and the page sees no visibilitychange, front again, crash said, reload draws",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test/live-session.test.ts (connect order, the lone page first, probe cap, step up, background stills, crash, input stall, reconnect queue, an address typed during a reconnect, \"+\" twice, front during a still, relay refusals)",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/live-session.test.ts: 39 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same tests on #4016's live-session.ts (worktree at 1fce06c71, the change's constants inlined): 8 of 34 fail, among them the background tab, crash, input stall, reconnect queue and connect order tests; the five review-fix tests also fail on 7ecef07be (the PR head before them)"
+  },
+  {
+   "id": "apps/web/test/browser-view.test.ts (phase through unresponsive, the socket kept on a status read, reconnect at once, the + gate, the notices, the run limit label, the early reads)",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/browser-view.test.ts: 20 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on #4016's browser-view.ts and BrowserView.tsx: 7 of 19 fail, among them the run limit test (it reads Paused at), the unresponsive phase and the reconnect delay; on 7ecef07be 3 of 20 fail (no socket before a running read, the wedged-Chromium check, banner live regions)"
+  },
+  {
+   "id": "apps/web/test/live-prime.test.ts (the inline script and the module start the same two reads, only at the view's address, each taken once, dropped after 60 s, a failure asked again)",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/live-prime.test.ts: 7 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on #4016's code the module does not exist: the file fails to load (Cannot find module ../app/dashboard/live-prime)"
+  },
+  {
+   "id": "verify/web-e2e/live-view-open.mjs (real Chromium, the dashboard against api-dev, managed US proxy: open budget, static page, tab behind another, crashed tab and Reload)",
+   "kind": "e2e",
+   "command": "DASH_E2E_WEB_URL=http://127.0.0.1:3918 node verify/web-e2e/live-view-open.mjs: PASS 4/4 at 9d6dd119f (open p50 553 ms, p90 569 ms; static page stepped up to 1120 px)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with #4016's web code: FAIL 1/4: open p50 1030 ms over the 900 ms budget, the background tab read Live, This tab crashed never shown in 5 s"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "9d6dd119fa6f8648a6da8f6f6b8913a307908022",
+   "result": "pass",
+   "detail": "The web app at this commit (next start, this box) against api-dev with #4016 deployed (f016c5dd6): the E2E passed 4/4 (open p50 553 ms, p90 569 ms, 20/20 live; static page Live for 8 s and stepped up to 1120 px; background tab picture in 646 ms and said; crash said in 206 ms, Reload back in 571 ms); the page bench gave first frame p50 585 ms against 1097 ms for #4016's code; the giga check browsers.live_view_signals passed on Dev.",
+   "source": "node verify/web-e2e/live-view-open.mjs with DASH_E2E_WEB_URL set to each build; page-bench.mjs 20 opens per build, interleaved"
+  },
+  {
+   "kind": "ci",
+   "commit": "9d6dd119fa6f8648a6da8f6f6b8913a307908022",
+   "result": "pass",
+   "detail": "apps/web: tsc exit 0; lint 0 errors (36 warnings, untouched files); bun test test 712 pass, 0 fail. Giga unit modules: 103 modules, 1091 tests, 0 failures. api-unit as CI runs it (bun 1.4.2, 4 at a time): 790 of 791 files ok, 0 failed, src/vol/sweepIncremental.test.ts still running (a known local-load timeout); its live view guard (liveScope.test.ts) 21 pass after e33361e26.",
+   "source": "cd apps/web && bunx tsc --noEmit -p . && bun run lint && bun test test"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate",
+   "why": "No runtime change: apps/web and verify only. The gate measures the API, hosts and guests, which this PR does not touch."
+  },
+  {
+   "what": "the open time on dev.platinum.dev from a person's machine",
+   "why": "The web app reaches Dev after merge. These numbers come from next start on the same box as the client, so the page code's download from the CDN is not in them; the early reads run while that code downloads, which hides up to the whole mint (233 ms here)."
+  }
+ ],
+ "rollback": "Revert this PR on main and let Dev redeploy the web app. No migration, no flag, no API change; the inline script only starts two reads the view already made.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4016",
+  "verify/web-e2e/live-view-open.mjs",
+  "apps/web/app/dashboard/live-prime.ts",
+  "verify/giga/checks_browsers_live_view.py"
+ ]
+}

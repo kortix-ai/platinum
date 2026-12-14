@@ -268,7 +268,10 @@ def _crud(ctx, vols):
     raise_bad(bad)
 
 
-@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.create_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def create_refused_leaves_nothing(ctx):
     """A refused create leaves no volume behind. Always: a create onto a name the org already uses
     is refused 409 volume_exists, alone and ten at once, and used_volumes does not move. When the
@@ -341,6 +344,24 @@ def _create_refused(ctx, vols):
     if limits()[1] != mx:
         bad.append(f"used_volumes is not {mx} after the refusals past the limit")
     raise_bad(bad)
+
+
+@check("volume.deep.shared_chunk_write", "volume", kind="correctness", cost="heavy", needs=("fleet",))
+def shared_chunk_write(ctx):
+    """Publishing a multi-chunk shared write keeps all bytes including the final partial chunk."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("chunkwrite", type="sharedfs")
+            data = os.urandom(16 * 1024 * 1024 + 71)
+            code, _, _ = put(ctx, v, "/payload", data)
+            if code != 201:
+                raise Fail(f"shared PUT returned {code}")
+            code, body, _ = get(ctx, v, "/payload")
+            if code != 200 or body != data:
+                raise Fail(f"shared GET returned {code}, expected identical bytes")
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.files_api_matrix", "volume", needs=("fleet",))
@@ -443,6 +464,23 @@ def _files(ctx, v):
     if get(ctx, v, "/hist.txt", at=c1)[1] != b"version-1" or get(ctx, v, "/hist.txt")[1] != b"version-2":
         bad.append("reads at=<older commit> vs head do not return each version")
     raise_bad(bad)
+
+
+@check("volume.deep.shared_zero_mode", "volume", kind="correctness", cost="light", needs=("fleet",))
+def shared_zero_mode(ctx):
+    """An explicit 000 mode survives a shared write and stat."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("zeromode", type="sharedfs")
+            code, _, _ = put(ctx, v, "/private", b"private", mode="000")
+            if code != 201:
+                raise Fail(f"shared PUT returned {code}")
+            code, entry, _ = ctx.req("GET", f"/v1/volumes/{v}/files/stat?path=/private")
+            if code != 200 or (entry or {}).get("mode") != 0:
+                raise Fail(f"shared stat returned {code}, mode {(entry or {}).get('mode')!r}")
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.listing_carries_mode_owner", "volume", needs=("fleet",))
@@ -732,7 +770,10 @@ def _history(ctx, vols, v):
     raise_bad(bad)
 
 
-@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",))
+# serial: used_volumes is the whole org's count, and VOLUME_LOCK holds only this process. The lane runs
+# the volume checks in three giga processes at once (steps.sh "3 rounds at once"); another round's
+# create or delete in this check's window moved the count (lane run of #3923 12-05, #4017 3/3).
+@check("volume.deep.fork_refused_leaves_nothing", "volume", needs=("fleet",), serial=True)
 def fork_refused_leaves_nothing(ctx):
     """A refused fork leaves no volume behind and is answered without the fork's copies. Always:
     a fork onto a name the org already uses is refused 409 volume_exists, alone and ten at once,
@@ -968,6 +1009,24 @@ def _shared_beside(ctx, v, tpl):
     else:
         ctx.note(f"exclusive mounts not on here: an exclusive create -> {code} {str(r)[:120]}")
     raise_bad(bad)
+
+
+@check("volume.deep.required_workspace_first_exec", "volume", kind="correctness", cost="light", needs=("fleet",))
+def required_workspace_first_exec(ctx):
+    """A managed boot must admit its first exec only with the required volume mounted.
+    No polling or retry here: returning running first and mounting later is a failure."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("required")
+            marker = uuid.uuid4().hex
+            must_put(ctx, v, "/boot-marker", marker.encode())
+            sid, _ = ctx.create(volumes={"/workspace": {"volume": v, "required": True}})
+            out, _, _ = ctx.exec(sid, "grep -q ' /workspace ' /proc/self/mountinfo && cat /workspace/boot-marker")
+            if out.strip() != marker:
+                raise Fail("first exec after boot could not read the required workspace marker")
+        finally:
+            vols.cleanup()
 
 
 @check("volume.deep.persists_stop_start_delete_subdir", "volume", cost="heavy", needs=("fleet",))
@@ -1503,8 +1562,11 @@ def folder_cap_limits_the_file_api(ctx):
 def _folder_cap(ctx, v, cap):
     must_put(ctx, v, "/held/readme.txt", b"held")
     a, _ = ctx.create(volumes={"/m": {"volume": v, "subdir": "/held"}})
-    n = cap + (1 << 30)
-    blocks = [hashlib.sha256(b"x").hexdigest()] * ((n + (1 << 20) - 1) // (1 << 20))
+    # Whole 1 MiB blocks that each really hash to their name. The org's store is shared by every
+    # check, and a sha it holds must be planned at its stored length: a made-up name such as
+    # sha256(b"x") is refused 400 once any check has stored the 1-byte file "x".
+    n = (cap >> 20) * MIB + (1 << 30) + MIB
+    blocks = [hashlib.sha256(b"\x01" * MIB).hexdigest()] * (n // MIB)
     plan = lambda p: ctx.req("POST", f"/v1/volumes/{v}/files/upload", {"overwrite": True, "files": [{"path": p, "size": n, "blocks": blocks}]}, timeout=60)
     code, b, _ = plan("/held/huge.bin")
     if code != 422 or not isinstance(b, dict) or b.get("code") != "sub_path_too_large" or int(b.get("max", -1)) != cap or b.get("path") != "/held":

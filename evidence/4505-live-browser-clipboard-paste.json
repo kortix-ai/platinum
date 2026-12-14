@@ -1,0 +1,51 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "live-browser-clipboard-paste",
+  "pr": 4505,
+  "commit": "9f1eb341a963065fe5d9287a30d8523e41e6c6f6",
+  "claim": "The opted-in interactive live viewer pastes local text into 2 of 2 Dev fixture fields, versus 0 of 2 with the old shortcut handling.",
+  "metrics": [
+    {
+      "name": "Dev fixture fields accepting native Ctrl+V through the candidate viewer",
+      "unit": "fields",
+      "before": 0,
+      "after": 2,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.live_clipboard_paste --cost heavy --parallel 1 --max-sandboxes 1 --out output/pr/giga-native-dev-v2.jsonl (local candidate web against Dev with only the UI grant bit emulated, run 20261213T012034-f2ab6c; clipboard_paste_fields_before/after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/live-handoff-input.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/live-handoff-input.test.ts (Bun 1.3.14; also run in full web suite)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The new regression test failed at 'permit the native shortcut before canceling regular keys'; 1 failed, 3 passed against the original handlers."
+    },
+    {
+      "id": "verify/giga/checks_browsers_live.py::browsers.live_clipboard_paste",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.live_clipboard_paste --cost heavy --parallel 1 --max-sandboxes 1 --out output/pr/giga-native-dev-v2.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "9f1eb341a963065fe5d9287a30d8523e41e6c6f6",
+      "detail": "Candidate web build and isolated Chromium exercised native Ctrl+V on a running Dev browser. The release-lane operator grant was emulated locally on Dev; the input and view-only refusal were handled by the real Dev control plane. Both synthetic fields passed and were unchanged after release.",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.live_clipboard_paste --cost heavy --parallel 1 --max-sandboxes 1 --out output/pr/giga-native-dev-v2.jsonl (20261213T012034-f2ab6c)",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {"what": "pre-prod gate of this head", "why": "Development agents do not dispatch the release train or the pre-prod gate; the registered browser check runs with the release candidate on the load lane."},
+    {"what": "Native macOS Cmd+V and live headful screen", "why": "Browser fixtures use isolated Linux Chromium in screencast mode. Source guards cover the headful overlay; Linux Meta+V only confirms that the browser's default is not canceled."},
+    {"what": "Remote-to-local clipboard copy", "why": "Ctrl+C did not update the local clipboard; the display and scoped CDP contracts have no copy bridge. That capability is not included."}
+  ],
+  "rollback": "Unset browserClipboardPaste through PATCH /internal/admin/org-overrides/{orgId} and reopen the live viewer, or revert this PR. No new CDP permissions need revocation."
+}

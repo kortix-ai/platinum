@@ -45,10 +45,32 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',
+  // a deleted sealed profile's id (browsers/profiles.ts deleteProfile), so its browsers stay sealed once
+  // it is gone. Read and written through dbGlobal only (browsers/sealedSandbox.ts): no region reads a copy.
+  'sealed_profile_tombstones',
+  // what an org's auto browsers learned per site: used by its browsers in every region.
+  // Through dbGlobal (browsers/auto.ts).
+  'browser_site_routes',
   // an org's own Web Bot Auth signing keys: used by its browsers in any region and
   // served in its public key directory from any region. Through dbGlobal
   // (browsers/signingKeys.ts).
   'browser_signing_keys',
+  // an org's Chrome extensions: attached to its browsers in any region. Through dbGlobal
+  // (browsers/extensions.ts).
+  'browser_extensions',
+  // an org's browser login credentials (sealed username, password, TOTP secret): used by its
+  // browsers in any region. Through dbGlobal (browsers/credentials.ts).
+  'browser_credentials',
+  // OIDC trusts: which CI tokens may be exchanged for an org's short-lived
+  // API key. Global beside the api_keys the exchange mints, through dbGlobal
+  // (oidc/service.ts).
+  'oidc_trusts',
+  // Managed PI (agents/schema.ts): agent definitions and their versions, the
+  // sessions, and each session's journaled history and blob index. Global:
+  // agent_sessions and agent_versions reference agents, and a session is read
+  // by its org from any region. The sandboxes and volumes they name are
+  // ordinary regional rows, referenced by id.
+  'agents', 'agent_versions', 'agent_sessions', 'agent_session_events', 'agent_session_blobs',
   // the template catalogue. Residency rows (template_regions) are NOT here:
   // each region writes and reads its own, see the regional list.
   'templates',
@@ -95,9 +117,11 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
 export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // the fleet
   'hosts', 'host_bootstrap_tokens', 'host_commands', 'host_events',
+  // capacity just reserved on this region's hosts, read with their counters (scheduler.ts RESERVATION_GRACE_S)
+  'host_recent_reservations',
   'cache_nodes', 'cache_node_bootstrap_tokens', 'cache_node_insight',
   // sandboxes
-  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'snapshots',
+  'sandboxes', 'sandbox_replicas', 'sandbox_deletions', 'sandbox_idempotency_keys', 'sandbox_process_idempotency_keys', 'snapshots',
   // each running cell's celld /state, as this region's hosts report it (cellStates.ts)
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows
@@ -105,6 +129,12 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
+  // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge
+  'browser_captcha_solves',
+  // a browser's lifecycle events: written with the browser row they number
+  'browser_events',
+  // a browser's recordings and their chunks: with the browser, in its region's bucket
+  'browser_recordings', 'browser_recording_chunks',
   // a runner VM is its sandbox plus a GitHub job: written where the sandbox is.
   // The org's GitHub link and repositories sit with them, so one transaction
   // covers a webhook delivery; runners run in the region that holds the link.
@@ -112,6 +142,8 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'runner_webhook_deliveries', 'runner_spawn_failures', 'runner_abuse_flags',
   // a runner VM's CPU and memory samples, read from its sandbox row
   'runner_metric_points',
+  // a job's start trace: written beside the job and the VM that ran it
+  'runner_trace_spans',
   // a sticky disk and its leases name volumes, which are regional: with the VMs that mount them
   'runner_sticky_disks', 'runner_sticky_leases',
   // test analytics: written by the runner VMs' uploads, read beside their jobs
@@ -146,10 +178,15 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // Volumes v1: commit chain, mounts, write intents, the merge FIFO and derived
   // sub_path images. All keyed to volumes, which is regional.
   'volume_commits', 'volume_tags', 'volume_mounts', 'volume_node_replicas', 'volume_commit_intents', 'volume_merge_jobs',
-  'volume_drive_log', 'volume_retention_marks',
+  'volume_drive_log', 'volume_retention_marks', 'volume_commit_redactions',
   'volume_subimages', 'volume_commit_meta', 'volume_pending_blocks', 'volume_pending_commits', 'volume_commit_uploads', 'volume_ext4_features', 'volume_recipe_writes',
   // A volume's connected bucket, its per-object sync records and its sync runs.
   'volume_sources', 'volume_source_objects', 'volume_source_runs',
+  // the volume S3 API's per-object headers and checksums (vol/s3Objects.ts)
+  'volume_s3_objects',
+  // A volume's latest conversion between block and shared asked through the API.
+  'volume_convert_runs',
+  'volume_move_recovery',
   // Format 2's chunk catalog: per org, the packs a region's volumes store chunks in.
   'volume_chunks', 'volume_chunk_refs', 'volume_chunk_copy',
   // metering, produced where the sandboxes run; settled into the global ledger
@@ -169,6 +206,9 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   // admin analytics rollups (adminRollups.ts), built by each region's leader from its own tables
   'admin_usage_hourly', 'admin_inference_hourly', 'admin_inference_upstream_hourly', 'admin_op_latency_daily',
   'billing_request_watermarks', 'billing_request_journal', 'billing_writer_fence_hits', 'status_samples',
+  // where the erasure of an archived org stands in this region (orgErasure.ts):
+  // each region erases its own rows and objects and keeps its own evidence row
+  'org_erasures',
   // one row per named-model inference request, written by the serving region
   'inference_requests',
   // coordination among this region's control planes

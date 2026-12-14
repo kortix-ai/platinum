@@ -4,8 +4,8 @@
 // This used to be four inline `fwHeaders.set(...)` lines in the middle of the
 // request handler, which meant nothing could test it — and one of them was
 // wrong for as long as the edge has existed: `x-forwarded-proto` was hardcoded
-// to `'http'`, describing the LAST HOP (CP → edge is plain HTTP inside the
-// private network) rather than the request the user made. Every preview URL is
+// to `'http'`, describing the LAST HOP (CP → edge: plain HTTP on :80, or TLS on
+// EDGE_CP_TLS_PORT with flags.edge_tls, cpTls.ts) rather than the request the user made. Every preview URL is
 // served over HTTPS via Caddy, so every guest app on the fleet was told its
 // HTTPS request was plain HTTP.
 //

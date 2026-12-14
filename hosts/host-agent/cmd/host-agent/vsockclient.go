@@ -278,6 +278,7 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 	var firstAnswer time.Duration
 	defer func() {
 		log.Printf("[perf] %s guestReadyPoll dials=%d firstAnswer=%dms ready=%dms", sandboxID, dials, firstAnswer.Milliseconds(), time.Since(t0).Milliseconds())
+		traceAttempt(sandboxID, dials)
 	}()
 	for {
 		// Fast-fail when CH is already gone. watchCHExit → releaseDeadVM deletes
@@ -296,10 +297,11 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			return false
 		}
 		dials++
-		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, 5*time.Millisecond)
+		conn, err := dialGuestForSandboxWithPause(sandboxID, guestPort, 2*time.Second, guestReadyDialPause)
 		if err == nil {
 			if firstAnswer == 0 {
 				firstAnswer = time.Since(t0)
+				traceMark(sandboxID, "guest.answer")
 			}
 			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {
 				var r guestResp
@@ -330,9 +332,25 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 			log.Printf("[host-agent] guest %s not ready after %s (last: %v)", sandboxID, timeout, lastErr)
 			return false
 		}
-		time.Sleep(250 * time.Millisecond)
+		// Between attempts only: each dial already retries every 5 ms for 2 s,
+		// so this pause runs once per 2 s of a slow boot (or after a failed
+		// ping). At 250 ms it was up to a quarter second between the guest
+		// answering and the host noticing.
+		time.Sleep(guestReadyRetryPause)
 	}
 }
+
+// guestReadyDialPause is the pause between vsock connects while a guest's agent
+// is not answering yet: waitForGuestReady's (cold boot, resume) and a warm
+// fork's post-restore wait (restoreCloneFrom). The default vsockRetryPause
+// (20 ms) is for callers whose guest already answered; on a readiness wait it
+// adds up to 20 ms, 10 on average, between the agent answering and the host
+// noticing. A connect refused with a full listen backlog still backs off on
+// vsockBackoff's schedule, whatever this pause is.
+const guestReadyDialPause = 5 * time.Millisecond
+
+// guestReadyRetryPause is waitForGuestReady's pause between dial+ping attempts.
+const guestReadyRetryPause = 25 * time.Millisecond
 
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)

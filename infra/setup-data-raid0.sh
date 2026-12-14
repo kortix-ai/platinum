@@ -15,6 +15,12 @@ LABEL=pt-data
 if blkid -L "$LABEL" >/dev/null 2>&1; then
   echo "pt-data already exists: $(blkid -L "$LABEL") — nothing to do."; exit 0
 fi
+# An encrypted pt-data that is locked shows no pt-data label. It is never a
+# reason to build a new one (docs/internal/host-disk-encryption.md).
+if blkid -L pt-data-luks >/dev/null 2>&1; then
+  echo "[data-crypt] an encrypted pt-data exists on $(blkid -L pt-data-luks) and is locked — not rebuilding it."; exit 0
+fi
+CRYPT_SH="$(cd "$(dirname "$0")" && pwd)/scripts/setup-data-crypt.sh"
 
 # Candidate data partitions: NVMe parts, unmounted, not RAID members, >100 GiB.
 # Per-device probes (lsblk -dno COLUMN <dev>) — NOT `lsblk -rno … | awk '$4==…'`:
@@ -27,6 +33,10 @@ for dev in /dev/nvme*n*p[0-9]*; do
   [ "$(lsblk -dno TYPE "$dev" 2>/dev/null)" = part ] || continue
   [ -n "$(lsblk -dno MOUNTPOINT "$dev" 2>/dev/null)" ] && continue
   [ "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" = linux_raid_member ] && continue
+  [ "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" = crypto_LUKS ] && continue
+  # Encrypted builds never take an LVM physical volume (Ubuntu's guided install
+  # puts the root LV on one, with no mount point of its own).
+  [ "${PT_DATA_CRYPT:-}" = 1 ] && [ "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" = LVM2_member ] && continue
   sz=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
   [ "$sz" -lt $((100*1024*1024*1024)) ] && continue
   parts+=("$dev")
@@ -38,6 +48,10 @@ if [ "${#parts[@]}" -eq 0 ]; then
   echo "use the auto-full loop meanwhile."
   lsblk; exit 1
 fi
+
+# PT_DATA_CRYPT=1: refuse a host that cannot carry the encrypted volume (no
+# TPM2, no AES-NI) before a single partition is wiped.
+if [ "${PT_DATA_CRYPT:-}" = 1 ]; then bash "$CRYPT_SH" preflight; fi
 
 echo "Will build '$LABEL' (RAID0, xfs reflink=1) from:"; printf '   %s (%s GiB)\n' \
   $(for p in "${parts[@]}"; do echo "$p $(( $(blockdev --getsize64 "$p")/1024/1024/1024 ))"; done)
@@ -55,6 +69,22 @@ if [ "${#parts[@]}" -ge 2 ]; then
   update-initramfs -u >/dev/null 2>&1 || true
 else
   TARGET="${parts[0]}"   # single data partition — no RAID needed, still one volume
+fi
+if [ "${PT_DATA_CRYPT:-}" = 1 ]; then
+  # LUKS2 under the filesystem; TARGET becomes /dev/mapper/ptdata. A failed
+  # format leaves no volume (setup-data-crypt.sh wipes it); take the new array
+  # apart too, so the installer's re-run finds the free partitions again.
+  ARRAY="$TARGET"
+  if ! TARGET=$(bash "$CRYPT_SH" format "$ARRAY"); then
+    if [ "${#parts[@]}" -ge 2 ]; then
+      mdadm --stop "$ARRAY" >/dev/null 2>&1 || true
+      mdadm --zero-superblock "${parts[@]}" >/dev/null 2>&1 || true
+      sed -i '/name=[^ ]*ptdata/d' /etc/mdadm/mdadm.conf 2>/dev/null || true
+    fi
+    echo "[data-crypt] FATAL: the encrypted data volume was not built (above); the data partitions are free again" >&2
+    exit 1
+  fi
+  echo "Building $LABEL on $TARGET (LUKS2, key sealed to this host's TPM2)"
 fi
 mkfs.xfs -m reflink=1 -L "$LABEL" -f "$TARGET"
 # The partitions just wiped may still be named in /etc/fstab (a Scaleway install

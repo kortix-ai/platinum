@@ -57,6 +57,16 @@ export const BILLING_READ_DB_MAX = 2;
 export const USAGE_READ_DB_MAX = 2;
 
 /**
+ * Connections of the spend guard's read client (spendGuardReadDb.ts): the
+ * month-to-date local sums behind spend caps (spendLocalCache.ts) read there,
+ * one at a time, never on a pool a request or another loop queues on. One:
+ * nobody waits on a guard read past its budget, and the billing loops' client
+ * carries the settlement scan the fresh record depends on. Counted in the
+ * server budget like the others.
+ */
+export const SPEND_GUARD_DB_MAX = 1;
+
+/**
  * Connections of the admin panel's analytics client (adminReadDb.ts): the
  * cached aggregates behind capacity.json, capacity-plan.json, top-orgs.json
  * and billing.json are read there, never on the request pool. One: they
@@ -86,6 +96,18 @@ export const PREWARM_READ_DB_MAX = 1;
 export const RETENTION_DB_MAX = 1;
 
 /**
+ * Connections of the live relay's own two clients (browsers/liveRelay.ts), one each,
+ * never on the request pool, so a request flood or a slow request cannot hold up the
+ * reads that keep the handoff lock current (a process with no read landed for 8 s holds
+ * every agent connection, liveRelay.ts fenced). One: each second a process that holds a
+ * CDP connection reads the active handoffs there and acks the read, nothing else. The
+ * other: while a person's input waits for a handoff, its process reads the acks there,
+ * and what a poll does after its ack (expiry, ends, revokes, the GC) runs there, so
+ * neither queues behind the other. Counted in the server budget like the others.
+ */
+export const LIVE_POLL_DB_MAX = 2;
+
+/**
  * Connections of the chunk catalog's client (vol/catalogDb.ts): claims and reports
  * run there, never on the request pool. Six: at the 2026-11-06 peak the catalog
  * held the equivalent of 12, in cold reads, half the request pool. Counted in the
@@ -107,6 +129,15 @@ export const CATALOG_DB_MAX = (() => {
 export const VOL_LOOP_DB_MAX = 2;
 
 /** Called once by db/client.ts with the CLAMPED size. */
+/**
+ * The default background lane's pool (db/lane.ts setBackgroundLane, db/client.ts
+ * syncBackgroundPool): what timers, sweepers and leader loops send from outside
+ * any request, when db.background_pool is on. Small on purpose: background work
+ * queues behind itself here instead of in front of users on the request pool.
+ * Created only when the flag is on; counted in the server budget like the others.
+ */
+export const BACKGROUND_DB_MAX = 4;
+
 export function publishRequestPoolMax(n: number): void {
   if (Number.isFinite(n) && n > 0) poolMax = n;
 }

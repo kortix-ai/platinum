@@ -108,7 +108,13 @@ export const GUEST_CONTRACT = 6;
 /* 2026-12-03 (no GUEST_CONTRACT bump, #3971): the build log shows an explicit
  *  entrypoint's first 200 characters and its length instead of all of it (a global
  *  template's may be 64 KiB). Nothing that reaches a guest changes. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = 'd796c928e8973ae5dc07d4291d3fc72ea2d7dc376c709a7fe45f8a77f4650c95';
+/* 2026-11-29 (digest only, #3857): /etc/resolv.conf gains `options timeout:1
+ *  attempts:3`, so a lost DNS reply costs a lookup ~1 s instead of glibc's
+ *  default 5 s (2 of 3,194 fresh API calls from a prod sandbox stalled 5.03 s
+ *  in name lookup). It reaches a guest, but it trims a rare tail, not a fix
+ *  worth rebuilding every org's default template: named templates get it on
+ *  their next build, default templates with the next real GUEST_CONTRACT bump. */
+export const GUEST_CONTRACT_SCRIPT_SHA256 = '17563052160d685e7859447763700dfbd8af217b8d071eb03e3aa9765ce32aa5';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {

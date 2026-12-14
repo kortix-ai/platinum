@@ -29,10 +29,11 @@ import (
 	"bytes"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
@@ -55,7 +56,9 @@ var (
 )
 
 var (
-	l2Mu               sync.Mutex
+	// A sync.Mutex whose starts can go ahead of queued teardowns
+	// (netlocks_create_first.go).
+	l2Mu               createFirstMutex
 	antispoofInstalled bool
 	// antispoofExempt is the exempt set's content as last armed: the bridge
 	// ports with no binding. Sorted. Empty in the steady state.
@@ -192,6 +195,7 @@ func ensureL2Isolation() error {
 			return fmt.Errorf("delete stale bridge table: %w: %s", err, bytes.TrimSpace(out))
 		}
 		antispoofInstalled = false
+		wakeFloodPin() // anti-spoof is gone with the table: stop dropping by source now
 		doc = &l2iso.Doc{}
 	}
 	if err := l2iso.VerifyL2(doc); err != nil {
@@ -246,6 +250,7 @@ func ensureL2Isolation() error {
 		removeNat6()
 	}
 	ensureBridgeGateway6(!guestIP6Disabled())
+	ensureBridgeNeighProbe(l2iso.BridgeIface)
 	setGuestIP6Status(guestIP6Status{On: ip6.On(), Uplink: ip6.Uplink, Reason: why})
 	ignoreGuestRouterAdverts()
 	return nil
@@ -347,10 +352,13 @@ func stageTapBindings(tap string, binds ...l2iso.Binding) {
 	if tap == "" {
 		return
 	}
-	l2Mu.Lock()
+	l2Mu.LockStart()
 	defer l2Mu.Unlock()
 	managedTaps[tap] = struct{}{}
 	addTapBindings(tap, binds...)
+	// The new TAP's address is pinned now: the flood guard can drop for it
+	// without waiting for its next self-heal.
+	wakeFloodPin()
 }
 
 // releaseTapBindings removes the TAP declaration and nft elements atomically
@@ -361,6 +369,22 @@ func releaseTapBindings(tap string) {
 		return
 	}
 	l2Mu.Lock()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsBehindStarts is teardownTAP's call. Its two nft processes
+// let a queued start's one-millisecond staging go first
+// (netlocks_create_first.go).
+func releaseTapBindingsBehindStarts(tap string) {
+	if tap == "" {
+		return
+	}
+	l2Mu.LockBehindStarts()
+	releaseTapBindingsLocked(tap)
+}
+
+// releaseTapBindingsLocked does the release and unlocks l2Mu.
+func releaseTapBindingsLocked(tap string) {
 	defer l2Mu.Unlock()
 	delete(managedTaps, tap)
 	// PEER ELEMENTS FIRST, and this order is load-bearing rather than tidy.
@@ -623,6 +647,14 @@ func reconcileL2Sets() (covered bool, uncovered []string, err error) {
 func ensureAntispoof() {
 	l2Mu.Lock()
 	defer l2Mu.Unlock()
+	// The flood guard drops only for sources this chain pins: tell it at once
+	// when what is pinned may have changed (runs before the unlock above).
+	wasArmed, wasExempt := antispoofInstalled, strings.Join(antispoofExempt, ",")
+	defer func() {
+		if antispoofInstalled != wasArmed || strings.Join(antispoofExempt, ",") != wasExempt {
+			wakeFloodPin()
+		}
+	}()
 
 	covered, uncovered, err := reconcileL2Sets()
 	if err != nil {
@@ -695,6 +727,63 @@ func antispoofCovers(tap string) bool {
 		}
 	}
 	return true
+}
+
+// antispoofPinnedSources lists the guest IPv4 sources that one TAP, and only
+// that TAP, can send from right now, or none and why. The flood guard drops
+// only for these (floodguard.go): it keys its buckets by source address, so a
+// source another guest could forge must never decide a drop.
+//
+// A source is pinned when anti-spoof is armed, in enforce mode, with no exempt
+// port (an exempt guest can forge ANY address), and exactly one TAP holds it in
+// tap_ip with no other TAP holding its derived IPv6 address in tap_ip6.
+func antispoofPinnedSources() ([]string, string) {
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	switch {
+	case l2Mode() != l2iso.ModeEnforce:
+		return nil, "PT_L2_ISOLATION is not enforce, so anti-spoof only counts forged sources"
+	case !antispoofInstalled:
+		return nil, "anti-spoof is not armed on the bridge"
+	case len(antispoofExempt) > 0:
+		return nil, "anti-spoof exempts bridge ports with no binding (" + strings.Join(antispoofExempt, ",") + "), and a guest on one can send from any address"
+	}
+	doc := listTable("bridge", l2iso.BridgeTable)
+	taps := map[string]map[string]bool{} // IPv4 -> TAPs bound to it
+	for _, e := range doc.Elements(l2iso.SetTapIP) {
+		if taps[e.Val] == nil {
+			taps[e.Val] = map[string]bool{}
+		}
+		taps[e.Val][e.Tap] = true
+	}
+	taps6 := map[string]map[string]bool{} // IPv6 -> TAPs bound to it
+	for _, e := range doc.Elements(l2iso.SetTapIP6) {
+		v := e.Val
+		if a, err := netip.ParseAddr(v); err == nil {
+			v = a.String()
+		}
+		if taps6[v] == nil {
+			taps6[v] = map[string]bool{}
+		}
+		taps6[v][e.Tap] = true
+	}
+	var out []string
+	for ip, ts := range taps {
+		if len(ts) != 1 {
+			continue
+		}
+		ok := true
+		if v6, has := l2iso.GuestIP6(ip); has {
+			for t := range taps6[v6] {
+				ok = ok && ts[t]
+			}
+		}
+		if ok {
+			out = append(out, ip)
+		}
+	}
+	sort.Strings(out)
+	return out, ""
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 // Automatic tier upgrades + milestone credit grants (Daytona-style).
 //
-// An org climbs a ladder (free < t1 < t2 < t3 < t4) as it verifies email, adds a
-// card, and pays REAL cash — and, at milestones, receives one-time bonus credit.
+// An org climbs a ladder (free < t1 < t2 < t3 < t4 < t5) as it verifies email and
+// pays REAL cash — and, at milestones, receives one-time bonus credit.
 // Everything here is gated by flags.tier_auto_upgrade (OFF ships inert) and driven
 // by billing.tier_ladder / limits.tiers, all live-tunable.
 //

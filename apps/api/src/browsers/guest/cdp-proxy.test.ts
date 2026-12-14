@@ -29,12 +29,21 @@ let delays: Record<string, number> = {};
 /** Whether the page has the proxy's stand-in for a binding where a new document starts. */
 let stubHere = false;
 let nextScript = 0;
+// Every proxy here also keeps a session of its own on this Chromium, its page keeper (cdp-proxy.cjs part 5),
+// beside the relay of each client. Each answer goes back on the socket that asked, a session's events on the
+// socket that attached it, and an event a test sends with no session to the relay of its client (`chromium`):
+// with one socket for everything, a keeper's discovery answer (id 1) reached a client as the answer to its own
+// Target.attachToTarget (id 1), which then sent Runtime.enable with no session (about one run in ten; one in
+// three on a loaded runner). Keepers' commands are not in `seen`.
 let chromium: ServerWebSocket<undefined> | null = null;
+const opened: ServerWebSocket<undefined>[] = [];
+const keepers = new WeakSet<object>(), spoke = new WeakSet<object>();
+const bySession = new Map<string, ServerWebSocket<undefined>>();
 let nextContext = 100;
 const worlds = new Map<string, number>();      // `${frame} ${name}` -> isolated world id (this document)
 const worldFrame = new Map<number, string>();  // isolated world id -> frame
 const main = new Map<string, number>();        // frame -> main world id (this document)
-const toClient = (o: Msg) => chromium!.send(JSON.stringify(o));
+const toClient = (o: Msg, to?: ServerWebSocket<undefined>) => (to ?? (o.sessionId ? bySession.get(o.sessionId) : undefined) ?? chromium)!.send(JSON.stringify(o));
 const mainOf = (frame: string) => { if (!main.has(frame)) main.set(frame, ++nextContext); return main.get(frame)!; };
 /** A new document in a frame: its worlds and main world are new (the frames under it go). */
 function newDocument(frame: string) {
@@ -42,16 +51,17 @@ function newDocument(frame: string) {
   main.delete(frame);
 }
 
-function answer(m: Msg) {
+function answer(m: Msg, from: ServerWebSocket<undefined>) {
   const p = m.params || {}, reply = (result: object) => {
-    const send = () => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) });
+    const send = () => toClient({ id: m.id, result, ...(m.sessionId ? { sessionId: m.sessionId } : {}) }, from);
     if (delays[m.method!]) setTimeout(send, delays[m.method!]); else send();
   };
   const target = m.sessionId ? TARGETS[m.sessionId.slice(2)] : TARGETS.B;
   switch (m.method) {
     case 'Target.attachToTarget': {
       const t = TARGETS[p.targetId];
-      toClient({ method: 'Target.attachedToTarget', params: { sessionId: `S-${p.targetId}`, targetInfo: { targetId: p.targetId, type: t.type, url: t.url }, waitingForDebugger: false } });
+      bySession.set(`S-${p.targetId}`, from);
+      toClient({ method: 'Target.attachedToTarget', params: { sessionId: `S-${p.targetId}`, targetInfo: { targetId: p.targetId, type: t.type, url: t.url }, waitingForDebugger: false } }, from);
       return reply({ sessionId: `S-${p.targetId}` });
     }
     case 'Page.getFrameTree': {
@@ -76,7 +86,7 @@ function answer(m: Msg) {
       return reply({ identifier: `script-${++nextScript}` });
     case 'DOM.describeNode': {
       const world = Number(/^-7701\.(\d+)\.1$/.exec(p.objectId)?.[1]);
-      if (!worldFrame.has(world)) return toClient({ id: m.id, error: { code: -32000, message: 'Could not find object' }, sessionId: m.sessionId });
+      if (!worldFrame.has(world)) return toClient({ id: m.id, error: { code: -32000, message: 'Could not find object' }, sessionId: m.sessionId }, from);
       return reply({ node: { nodeType: 9, backendNodeId: 5000 + Object.keys(target.frames!).indexOf(worldFrame.get(world)!) } });
     }
     case 'DOM.resolveNode':
@@ -97,8 +107,22 @@ const fake: Server<undefined> = Bun.serve({
   },
   websocket: {
     maxPayloadLength: 64 * 1024 * 1024,
-    open(ws) { chromium = ws; },
-    message(_ws, data) { const m = JSON.parse(String(data)); seen.push(m); answer(m); },
+    // The newest socket is taken for a client's relay until its first command shows it is a keeper's.
+    open(ws) { opened.push(ws); chromium = ws; },
+    message(ws, data) {
+      const m = JSON.parse(String(data));
+      if (!spoke.has(ws)) {
+        spoke.add(ws);
+        if (m.method === 'Target.setDiscoverTargets' && !m.sessionId) {
+          keepers.add(ws);
+          opened.splice(opened.indexOf(ws), 1);
+          if (chromium === ws) chromium = opened.at(-1) ?? null;
+        }
+      }
+      if (!keepers.has(ws)) seen.push(m);
+      answer(m, ws);
+    },
+    close(ws) { const i = opened.indexOf(ws); if (i >= 0) opened.splice(i, 1); },
   },
 });
 
@@ -106,13 +130,13 @@ const fake: Server<undefined> = Bun.serve({
 
 const PORT = 21000 + Math.floor(Math.random() * 8000);
 const proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent' },
+  env: { ...process.env, PT_PROXY_PORT: String(PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // The same proxy for a browser created with console_events (part 4 off).
 const CONSOLE_PORT = PORT + 1;
 const consoleProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CONSOLE_EVENTS: '1' },
+  env: { ...process.env, PT_PROXY_PORT: String(CONSOLE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_BROWSER_CONSOLE_EVENTS: '1' },
   stdout: 'ignore', stderr: 'inherit',
 });
 // And one whose console_events comes only from the file the create writes (no env).
@@ -120,11 +144,29 @@ const FILE_PORT = PORT + 2;
 const markerDir = mkdtempSync(join(tmpdir(), 'pt-console-events-'));
 const MARKER = join(markerDir, 'console-events');
 const fileProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
-  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CONSOLE_EVENTS_FILE: MARKER,
+  env: { ...process.env, PT_PROXY_PORT: String(FILE_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_CDP_DOWNLOAD_DIR: '', PT_CONSOLE_EVENTS_FILE: MARKER,
     PT_PROXY_MAX_MESSAGE_DOWN: String(1024 * 1024) },
   stdout: 'ignore', stderr: 'inherit',
 });
-afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
+// And one of a browser created with camouflage wave 4 (PT_BROWSER_CAMO=4, browsers.camo_wave4).
+const CAMO4_PORT = PORT + 4;
+const camo4Proxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(CAMO4_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_CAMO: '4', PT_CDP_DOWNLOAD_DIR: '' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+// And one of a browser created with PT_BROWSER_HUMAN (browsers that read like a person's, part 6).
+const HUMAN_PORT = PORT + 3;
+const humanProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(HUMAN_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_HUMAN: '1', PT_CDP_DOWNLOAD_DIR: '' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+// And one of a browser created with action speed (PT_BROWSER_ACTION_SPEED, flags.browser_action_speed, part 9).
+const SPEED_PORT = PORT + 5;
+const speedProxy = Bun.spawn(['node', join(import.meta.dir, 'cdp-proxy.cjs')], {
+  env: { ...process.env, PT_PROXY_PORT: String(SPEED_PORT), PT_CHROMIUM_PORT: String(fake.port), PT_PROXY_HOST: '127.0.0.1', PT_BROWSER_FP: '', PT_BROWSER_FP_FILE: '/nonexistent', PT_CDP_FILTER_FILE: '/nonexistent', PT_BROWSER_ACTION_SPEED: '1', PT_CDP_DOWNLOAD_DIR: '' },
+  stdout: 'ignore', stderr: 'inherit',
+});
+afterAll(() => { proxy.kill(9); consoleProxy.kill(9); fileProxy.kill(9); humanProxy.kill(9); camo4Proxy.kill(9); speedProxy.kill(9); fake.stop(true); rmSync(markerDir, { recursive: true, force: true }); });
 
 beforeEach(() => { seen = []; worlds.clear(); worldFrame.clear(); main.clear(); delays = {}; stubHere = false; });
 
@@ -201,6 +243,67 @@ test("a navigation clears the session's contexts before it is told, then tells t
   c.close();
 });
 
+/** A page session with a named world (Playwright's utility world: addScriptToEvaluateOnNewDocument with a worldName)
+ *  and Runtime on, its first document's contexts told; then a new document whose main world's reads Chromium answers
+ *  `describeMs` late (a page still loading). Returns the contexts told for the new document, as they come. */
+async function newDocumentWithBusyPage(port: number, describeMs: number) {
+  const c = await client(port);
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName: 'util' }, sessionId);
+  await c.send('Runtime.enable', {}, sessionId);
+  await settle();
+  const before = c.got.length;
+  newDocument('T'); newDocument('F1'); newDocument('F2');
+  delays = { 'DOM.describeNode': describeMs };
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/next', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  const told = () => c.got.slice(before).filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
+  return { c, sessionId, told };
+}
+
+test("action speed: a new document's named world is told once Chromium names it, while the main world's reads still wait on a busy page", async () => {
+  const { c, told } = await newDocumentWithBusyPage(SPEED_PORT, 400);
+  // The named world first, the main world once its reads are answered (held 400 ms), and nothing told twice.
+  expect(await until(() => told().length > 1, 1500)).toBe(true);
+  expect(told()).toEqual([
+    { id: worlds.get('T util'), origin: 'https://a.example', name: 'util', auxData: { isDefault: false, type: 'isolated', frameId: 'T' } },
+    { id: main.get('T'), origin: 'https://a.example', name: '', auxData: { isDefault: true, type: 'default', frameId: 'T' } },
+  ]);
+  await settle();
+  expect(told()).toHaveLength(2);
+  c.close();
+});
+
+test("without action speed a new document's worlds are all told after the main world's reads, the main world first", async () => {
+  const { c, told } = await newDocumentWithBusyPage(PORT, 400);
+  await Bun.sleep(250);
+  expect(told()).toEqual([]);
+  expect(await until(() => told().length > 1, 1500)).toBe(true);
+  expect(told().map((x) => x.name)).toEqual(['', 'util']);
+  c.close();
+});
+
+test("action speed: a named world is not told for a document already gone when Chromium names it", async () => {
+  const c = await client(SPEED_PORT);
+  const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+  await c.send('Page.addScriptToEvaluateOnNewDocument', { source: '', worldName: 'util' }, sessionId);
+  await c.send('Runtime.enable', {}, sessionId);
+  await settle();
+  const before = c.got.length;
+  newDocument('T');
+  delays = { 'Page.createIsolatedWorld': 200 };
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/1', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  await Bun.sleep(50);
+  // A second document before Chromium answered for the first one's world: only the second's worlds are told.
+  newDocument('T');
+  delays = {};
+  toClient({ method: 'Page.frameNavigated', params: { frame: { id: 'T', url: 'https://a.example/2', securityOrigin: 'https://a.example' }, type: 'Navigation' }, sessionId });
+  await Bun.sleep(400);
+  const told = c.got.slice(before).filter((m) => m.method === 'Runtime.executionContextCreated').map((m) => m.params.context);
+  expect(told.filter((x) => x.name === 'util').map((x) => x.id)).toEqual([worlds.get('T util')]);
+  expect(told.filter((x) => x.auxData.isDefault).map((x) => x.id)).toEqual([main.get('T')]);
+  c.close();
+});
+
 test("the client's own Page.createIsolatedWorld is told as a context before its answer, and only once", async () => {
   const c = await client();
   const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
@@ -271,6 +374,41 @@ test("Runtime.enable on any other target, or on none, goes to Chromium; so does 
   expect(sentToChromium('Runtime.enable')).toEqual([{ id: 1, method: 'Runtime.enable', params: {} }, { id: 3, method: 'Runtime.enable', params: {}, sessionId }]);
   expect(c.created()).toEqual([]);
   c.close();
+});
+
+test("PT_BROWSER_HUMAN: a client's mouse event with no force reaches Chromium with a mouse's (0.5); a force, a pen, a touch or a key goes as sent; without it every one goes as sent", async () => {
+  // Chromium's PointerEvent.pressure is the event's force while a button is held, and a CDP mouse
+  // event's force defaults to 0: every client click read pressure 0 on pointerdown, a real mouse 0.5.
+  const press = { type: 'mousePressed', x: 10, y: 20, button: 'left', buttons: 1, clickCount: 1 };
+  const events = (sessionId: string) => [
+    [press, sessionId], [{ type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse' }, sessionId],
+    [{ type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1 }, undefined],
+    [{ ...press, force: 0.25 }, sessionId], [{ ...press, force: 0 }, sessionId], [{ ...press, pointerType: 'pen' }, sessionId],
+  ] as [object, string | undefined][];
+  const drive = async (port: number) => {
+    seen = [];
+    const c = await client(port);
+    const { result: { sessionId } } = await c.send('Target.attachToTarget', { targetId: 'T', flatten: true });
+    for (const [params, s] of events(sessionId)) await c.send('Input.dispatchMouseEvent', params, s);
+    await c.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] }, sessionId);
+    await c.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a' }, sessionId);
+    c.close();
+    return sessionId;
+  };
+  const on = await drive(HUMAN_PORT);
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => [m.params, m.sessionId])).toEqual([
+    [{ ...press, force: 0.5 }, on],
+    [{ type: 'mouseMoved', x: 11, y: 21, pointerType: 'mouse', force: 0.5 }, on],
+    [{ type: 'mouseReleased', x: 11, y: 21, button: 'left', clickCount: 1, force: 0.5 }, undefined],
+    [{ ...press, force: 0.25 }, on], [{ ...press, force: 0 }, on], [{ ...press, pointerType: 'pen' }, on],
+  ]);
+  // Each with the client's own id, answered as Chromium answers it.
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => m.id)).toEqual([2, 3, 4, 5, 6, 7]);
+  expect(sentToChromium('Input.dispatchTouchEvent')[0].params).toEqual({ type: 'touchStart', touchPoints: [{ x: 1, y: 2 }] });
+  expect(sentToChromium('Input.dispatchKeyEvent')[0].params).toEqual({ type: 'keyDown', key: 'a' });
+  // Without PT_BROWSER_HUMAN: every event as the client sent it.
+  const off = await drive(PORT);
+  expect(sentToChromium('Input.dispatchMouseEvent').map((m) => [m.params, m.sessionId])).toEqual(events(off));
 });
 
 test('a browser created with console_events: Runtime.enable reaches Chromium as sent, and its console messages and page errors reach the client', async () => {
@@ -482,4 +620,50 @@ test('messages of every size pass both ways unchanged, and a fragmented client m
   await settle();
   expect(seen.at(-1)).toEqual({ id: 9, method: 'Browser.getVersion', params: {} });
   sock.destroy();
+});
+
+// Camouflage wave 4: the names Playwright and Puppeteer give their own code (a page reads them in a
+// stack: rebrowser's sourceUrlLeak) are out of the code a client has Chromium run; the code is
+// otherwise as sent, and every other message, and every message without wave 4, is as sent.
+test('wave 4: Playwright\'s UtilityScript gets a name of the proxy\'s and Puppeteer\'s pptr: script URLs go, only in code sent to run', async () => {
+  const pw = '(() => { var UtilityScript = class { evaluate(f) { return f(); } }; return new UtilityScript(); })()';
+  const pp = 'function () { return 1; }\n//# sourceURL=pptr:evaluate;file%3A%2F%2F%2Fagent.js%3A12%3A7';
+  const old = 'function () { return 2; }\n//# sourceURL=__puppeteer_evaluation_script__';
+  const text = { text: 'UtilityScript pptr:x' };
+  for (const [port, wave4] of [[CAMO4_PORT, true], [PORT, false]] as const) {
+    seen = [];
+    const c = await client(port);
+    await c.send('Runtime.evaluate', { expression: pw });
+    await c.send('Runtime.callFunctionOn', { functionDeclaration: pp, objectId: 'o1' });
+    await c.send('Page.addScriptToEvaluateOnNewDocument', { source: old });
+    await c.send('Runtime.compileScript', { expression: pw, sourceURL: '', persistScript: false });
+    await c.send('Input.insertText', text);
+    const [ev, call, add, compile, input] = ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Page.addScriptToEvaluateOnNewDocument', 'Runtime.compileScript', 'Input.insertText'].map((m) => sentToChromium(m).at(-1)!.params);
+    if (wave4) {
+      const name = /var (\w+) = class/.exec(ev.expression)![1];
+      expect(name).toMatch(/^U[0-9a-f]{10}$/);
+      expect(ev.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(compile.expression).toBe(pw.replaceAll('UtilityScript', name));
+      expect(call.functionDeclaration).toBe('function () { return 1; }\n');
+      expect(add.source).toBe('function () { return 2; }\n');
+    } else {
+      expect([ev.expression, compile.expression, call.functionDeclaration, add.source]).toEqual([pw, pw, pp, old]);
+    }
+    // Not code: as sent, either way.
+    expect(input).toEqual(text);
+    c.close();
+  }
+});
+
+// A client that writes its JSON with spaces (Python's json.dumps) gets the same: the rename keys on
+// the method, not on how the message is spaced.
+test('wave 4: a message spaced the way Python writes JSON is renamed too', async () => {
+  seen = [];
+  const c = await client(CAMO4_PORT);
+  const w = new WebSocket(`ws://127.0.0.1:${CAMO4_PORT}/devtools/browser/y`);
+  await new Promise((r) => { w.onopen = r; });
+  w.send('{"id": 901, "method": "Runtime.evaluate", "params": {"expression": "class UtilityScript {}"}}');
+  expect(await until(() => sentToChromium('Runtime.evaluate').length > 0)).toBe(true);
+  expect(sentToChromium('Runtime.evaluate')[0].params.expression).toMatch(/^class U[0-9a-f]{10} \{\}$/);
+  w.close(); c.close();
 });

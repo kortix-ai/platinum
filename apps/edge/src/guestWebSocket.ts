@@ -100,7 +100,42 @@ export type GuestWsTarget = {
   headers: Record<string, string>;
   /** The Host header; `<hostname>:<port>` when absent. The control plane's leg to an edge names the sandbox here. */
   host?: string;
+  /**
+   * TLS to a peer whose certificate is pinned (the control plane's leg to a host edge, cpTls.ts):
+   * `ca` is the only trust anchor and `serverName` the name it must carry. Nothing is written
+   * before the handshake verified both; a peer that fails either is never sent a byte.
+   */
+  tls?: EdgeLegTls;
 };
+
+/** A pinned TLS peer: its certificate as the only trust anchor, and the name it must carry. */
+export type EdgeLegTls = { ca: string; serverName: string };
+
+/** Bun.connect's TLS options for a pinned peer: verification on, whatever the default. */
+export const pinnedTlsOptions = (t: EdgeLegTls) => ({ ca: t.ca, serverName: t.serverName, rejectUnauthorized: true });
+
+/** A TLS handshake whose peer certificate did not verify: never retried in clear. */
+export class EdgeTlsUnverified extends Error {
+  constructor(readonly code: string) { super(`edge TLS handshake not verified: ${code}`); }
+}
+
+/**
+ * Is this handshake failure about the peer's certificate (X.509 or name), rather than the
+ * connection (a reset, a close mid-handshake, a timeout)? Only the first is reported as
+ * "unverified": an edge restarting during a roll must not read as an impostor.
+ */
+export function isCertificateFailure(code: string): boolean {
+  return /^(DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_|CERT_|ERR_TLS_CERT_ALTNAME_INVALID|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH_EXCEEDED|ERR_SSL_|X509_)/.test(code);
+}
+
+/** A TLS handshake to a pinned peer that has not completed this long after the TCP connect fails the leg. */
+export const EDGE_TLS_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+/** Why a handshake failed, as an Error: EdgeTlsUnverified for a certificate, else a plain connection error. */
+export function handshakeFailure(err: unknown): Error {
+  const code = String((err as any)?.code ?? (err as any)?.message ?? 'unverified');
+  return isCertificateFailure(code) ? new EdgeTlsUnverified(code) : new Error(`edge TLS handshake failed: ${code}`);
+}
 
 export type GuestWsLimits = {
   /** The largest guest→client message relayed (PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES). */
@@ -480,6 +515,7 @@ export function prepareGuestWebSocket(
     let accepted = false;
     let sentClose = false;
     let finished = false;
+    let eof = false;
     let guestPaused = false;
     let clientQueued = 0;          // charge for messages Bun.serve is still holding for the client
     let linger: ReturnType<typeof setTimeout> | undefined;
@@ -507,6 +543,7 @@ export function prepareGuestWebSocket(
     const relayToClient = (code: number, reason: string) => { const c = relayClose(code, reason); endClient(c.code, c.reason); };
     // Half-close once what is queued for the guest is written.
     const endGuest = () => {
+      if (eof) return;
       const g = guest;
       if (!g) return;
       if (g.data.queue.length === 0) { try { g.end(); } catch {} }
@@ -522,11 +559,15 @@ export function prepareGuestWebSocket(
       if (guest) { guest.data.queue = []; guest.data.queued = 0; }
       releaseAll();
     };
+    const completeEof = () => {
+      if (!finished && !clientEnded) relayToClient(1006, '');
+      finish();
+    };
     // `bytes` is always a frame this leg just built, never a buffer someone
     // reuses, so what is left of it is queued as is.
     const writeRaw = (bytes: Uint8Array): boolean => {
       const g = guest;
-      if (!g) return false;
+      if (!g || eof) return false;
       const st = g.data;
       if (st.queue.length === 0) {
         const n = g.write(bytes);
@@ -539,7 +580,7 @@ export function prepareGuestWebSocket(
       return true;
     };
     const sendClose = (code: number | undefined, reason: string) => {
-      if (sentClose || !guest) return;
+      if (sentClose || !guest || eof) return;
       sentClose = true;
       const c = code !== undefined && sendableCode(code) ? code : code === undefined ? undefined : 1000;
       writeRaw(encodeClientFrame(8, closePayload(c, reason)));
@@ -610,14 +651,27 @@ export function prepareGuestWebSocket(
       }
     };
 
+    // A TLS leg not verified this long after the dial (a dropped SYN, a peer that never answers the
+    // ClientHello) fails rather than waiting on the kernel's retries.
+    const tlsTimer = target.tls
+      ? setTimeout(() => fail(new Error(`edge TLS handshake not done ${EDGE_TLS_HANDSHAKE_TIMEOUT_MS} ms after the dial`)), EDGE_TLS_HANDSHAKE_TIMEOUT_MS)
+      : undefined;
     connect<GuestState>({
       hostname: target.hostname,
       port: target.port,
+      ...(target.tls ? { tls: pinnedTlsOptions(target.tls) } : {}),
       data: { queue: [], queued: 0 },
       socket: {
         open(g) {
           guest = g;
           if (settled) { g.terminate(); return; }
+          // Over TLS a write before the handshake is dropped (Bun writes 0): it goes in handshake().
+          if (!target.tls) g.write(handshakeRequest(target, key));
+        },
+        handshake(g, ok, err) {
+          clearTimeout(tlsTimer);
+          if (settled) return;
+          if (!ok || err) { fail(handshakeFailure(err)); return; }
           g.write(handshakeRequest(target, key));
         },
         data(g, bytes) {
@@ -647,10 +701,10 @@ export function prepareGuestWebSocket(
                 client = ws as typeof client;
                 // wsProxy's message handler writes to `data.upstream`; give it this leg.
                 ws.data.upstream = {
-                  get readyState() { return finished ? WebSocket.CLOSED : WebSocket.OPEN; },
+                  get readyState() { return eof || finished ? WebSocket.CLOSED : WebSocket.OPEN; },
                   get bufferedAmount() { return g.data.queued; },
                   send: (m: string | Uint8Array | ArrayBuffer | Buffer) => {
-                    if (sentClose || finished) return;
+                    if (eof || sentClose || finished) return;
                     const text = typeof m === 'string';
                     const bytes = text ? enc.encode(m as string) : m instanceof ArrayBuffer ? new Uint8Array(m) : new Uint8Array((m as Uint8Array).buffer, (m as Uint8Array).byteOffset, (m as Uint8Array).byteLength);
                     if (!writeRaw(encodeClientFrame(text ? 1 : 2, bytes))) {
@@ -660,10 +714,11 @@ export function prepareGuestWebSocket(
                     }
                   },
                   close: (code?: number, reason?: string) => {
+                    if (eof) return finish();
                     // 1005/1006 (and none) are report-only: close without a code.
                     sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
                   },
-                  terminate: () => { try { g.terminate(); } catch {} },
+                  terminate: () => { if (eof) return finish(); try { g.terminate(); } catch {} },
                 } as unknown as WebSocket;
                 // Early messages go out in order, ahead of a close decided before
                 // the attach; if the client backs up on one, the rest stay queued
@@ -678,10 +733,12 @@ export function prepareGuestWebSocket(
                 if (terminal) try { ws.close(terminal.code, terminal.reason); } catch {}
               },
               close(code, reason) {
+                if (eof) return finish();
                 sendClose(code === undefined || code === 1005 || code === 1006 ? undefined : code, reason ?? '');
                 endGuest();
               },
               drain() {
+                if (finished) return;
                 // Bun fires drain on every flush. Until the client's buffer is
                 // below the limit a send() is dropped, so wait for a later drain.
                 if ((client?.getBufferedAmount?.() ?? 0) >= PREVIEW_WS_BACKPRESSURE_BYTES) return;
@@ -694,6 +751,7 @@ export function prepareGuestWebSocket(
                 }
                 reader.resume();
                 if (reader.isPaused) return;
+                if (eof) return completeEof();
                 if (guestPaused) { guestPaused = false; try { g.resume(); } catch {} }
               },
             });
@@ -717,10 +775,14 @@ export function prepareGuestWebSocket(
           if (st.ending) { try { g.end(); } catch {} }
         },
         close() {
+          clearTimeout(tlsTimer);
           if (!settled) fail(new Error('guest WebSocket closed before acceptance'));
-          // A guest gone without a close frame: 1006, which relayedClose makes explicit.
-          else if (!finished) relayToClient(1006, '');
-          finish();
+          eof = true;
+          // Bun can deliver EOF while a slow client has paused parsing. The
+          // unread backlog can contain both final messages and the close frame.
+          // Let drain process them before reporting an abnormal closure.
+          if (reader?.isPaused && !sentClose && !clientEnded) return;
+          completeEof();
         },
         error(_g, e) {
           if (!settled) fail(new Error(`guest WebSocket error: ${e?.message ?? e}`));

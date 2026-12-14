@@ -146,3 +146,10 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
 - **Commit each tested fix on its own,** with a message that says what broke.
 - **Ask "what changed, and when"** on any incident — dated `git log` and row
   timestamps, not just symptoms.
+- **Never recursively unlink a template directory CAS is publishing into**
+  (KRTX-4556): a held chunk GET reproduced `rename ... ENOENT`. Template
+  eviction waits for the writer, then moves the dir to vms-trash; that part is
+  behind `flags.template_eviction_serialized` (default off). The revalidation of
+  a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
+  on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
+  `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.

@@ -1,0 +1,134 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "delete-settle-after-answer",
+ "pr": 4464,
+ "commit": "f17c270b0caa62c3c518d788a780e7ac57f266e1",
+ "claim": "With deleteSettleAfterAnswer, DELETE /v1/sandboxes/:id stops waiting for its billing settlement (>=106 ms of the 160 ms EU p50 on Prod); locally 46.6 -> 37.1 ms p50 at 14 ms RTT.",
+ "metrics": [
+  {
+   "name": "Prod EU DELETE server time p50, isolated deletes (no other delete of the org overlapping), flag absent",
+   "unit": "ms",
+   "before": 160,
+   "n": 67,
+   "where": "prod",
+   "window": "72 h to 2026-12-11 19:00 UTC, the benchmark org",
+   "source": "pt-cp: journalctl -u 'platinum-control-plane@*' --since -72h | grep '[req] DELETE /v1/sandboxes/sbx_' (org filter), joined in python with the same sandboxes' [poll-timing] delete claims"
+  },
+  {
+   "name": "Prod EU time from the tombstone COMMIT to the DELETE answer (lower bound), isolated deletes",
+   "unit": "ms",
+   "before": 106,
+   "n": 67,
+   "where": "prod",
+   "window": "72 h to 2026-12-11 19:00 UTC",
+   "source": "pt-cp journal: answer time of each [req] DELETE minus (its [poll-timing] line time - claim ms) for the first host poll carrying that sandbox's delete"
+  },
+  {
+   "name": "Prod us-east DELETE server time p50, flag absent",
+   "unit": "ms",
+   "before": 94,
+   "n": 148,
+   "where": "prod",
+   "window": "72 h to 2026-12-11 19:00 UTC, the benchmark org",
+   "source": "us-cp: journalctl -u 'platinum-control-plane@*' --since -72h | grep '[req] DELETE /v1/sandboxes/sbx_' (org filter)"
+  },
+  {
+   "name": "Prod us-east time from the tombstone COMMIT to the DELETE answer (lower bound)",
+   "unit": "ms",
+   "before": 48,
+   "n": 147,
+   "where": "prod",
+   "window": "72 h to 2026-12-11 19:00 UTC",
+   "source": "us-cp journal: [req] DELETE answer time minus the [poll-timing] claim start of its sandbox.delete"
+  },
+  {
+   "name": "DELETE wall time p50 through the real route, 14 ms database RTT, warm caches (flag off vs on)",
+   "unit": "ms",
+   "before": 46.6,
+   "after": 37.1,
+   "n": 8,
+   "where": "local",
+   "source": "apps/api/scripts/cp-roundtrips.ts with a wall clock added per request (CPRT_ONLY=delete CPRT_TRACE=1 CPRT_ITERATIONS=8 CPRT_LATENCY_MS=1), DATABASE_URL through a Bun TCP proxy adding 7 ms each way to a migrated postgres:16; CPRT_APP_CONFIG='{}' vs '{\"flags.delete_settle_after_answer\": true}'"
+  },
+  {
+   "name": "DELETE wall time p50 through the real route, 14 ms DB RTT, the org's first request after 10 s",
+   "unit": "ms",
+   "before": 96.0,
+   "after": 86.9,
+   "n": 16,
+   "where": "local",
+   "source": "the same run: the previous and other-org requests of each iteration"
+  },
+  {
+   "name": "Dev DELETE time, client p50 and server p50 (main, flag absent), create + exec + DELETE like the benchmark",
+   "unit": "ms",
+   "before": 85.3,
+   "n": 20,
+   "where": "dev",
+   "source": "python3 devbench.py 20 (POST /v1/sandboxes pt-base 1/1024 wait, exec true, DELETE timed; Dev full-scope key from file); server p50 10 ms from the Dev CP journal [req] lines of the same 20 ids"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.delete-settle-after-answer.int.test.ts: watermark row locked from another connection; ON answers with tombstone, command, audit and pool freed while the settlement is held, then settles once to deleted_at; OFF, and ON with the after-answer bound full, still wait",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32770/platinum_test bun test ./src/api/sandboxes.delete-settle-after-answer.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "route and pipeline.ts reverted to main (config kept so the test loads): 'setting ON' fails with 'DELETE did not answer while its settlement was held' after 3 s; with the bound check removed, the bound-full case fails with 'DELETE answered before its settlement with no room after the answer'"
+  },
+  {
+   "id": "apps/api/src/db/commitTailEach.int.test.ts: answerAtCommit resolves at the acknowledged COMMIT, each tail reply as it lands, the checkout stays the tail's until it drains; a failing tail statement and a body that does not commit",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32770/platinum_test bun test ./src/db/commitTailEach.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's pipeline.ts has no setCommitTailEach and no answerAtCommit: every case throws (tx.setCommitTailEach is not a function), 6 of 6 fail"
+  },
+  {
+   "id": "apps/api/src/deleteSettleAfterAnswer.test.ts: flag off by default, per-org override both ways, patch allow-list, bound of half the request pool, shutdown drain bounded",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/deleteSettleAfterAnswer.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no deleteSettleAfterAnswerEnabled export and no deleteSettlement.ts: the file fails to load"
+  },
+  {
+   "id": "verify/giga/checks_delete_answer.py::sandbox.delete_answer_frees_pool",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check sandbox.delete_answer_frees_pool",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "a64d2f32838e94c69dd0b0ca62378809f8529115",
+   "result": "pass",
+   "detail": "sandbox.delete_answer_frees_pool (this PR's check) on Development main, as-is mode (no operator key here): quota 55->54 vCPU, 67072->66048 MB, 44->43 sandboxes read right after the 200; a create right after ran (1272 ms); GET and a second DELETE 404; the public port dark 1654 ms after the answer; run 20261211T191412-b20228, 9.7 s",
+   "source": "python3 verify/giga/giga.py run --target dev --check sandbox.delete_answer_frees_pool (GIGA_TARGETS: the committed dev target with this box's Dev key file)"
+  },
+  {
+   "kind": "ci",
+   "commit": "f17c270b0caa62c3c518d788a780e7ac57f266e1",
+   "result": "pass",
+   "detail": "local runs, bun 1.4.2, one file per process: 89 related unit files and 26 integration files (delete, billing tail, pipeline and commit-tail suites) pass with the flag off; with the flag forced on, 23 pass as they are and the 3 that read finalized_at right after the answer (terminal-owner, terminal-burst, billing-preparation) pass once they drain first",
+   "source": "cd apps/api && for f in $(cat list); do bun test ./$f; done (DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32770/platinum_test for *.int.test.ts)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev and Prod after numbers with the setting on",
+   "why": "the setting is off by default and the route is not deployed before merge; measured after the release with deleteSettleAfterAnswer on for the benchmark org (the same [req] and [poll-timing] join)"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; sandbox.delete_answer_frees_pool runs there with the operator key, off then on"
+  }
+ ],
+ "rollback": "set the org's deleteSettleAfterAnswer (or flags.delete_settle_after_answer) false: the ordinary path is unchanged; or git revert the PR; no migration",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4464"
+ ]
+}

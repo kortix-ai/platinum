@@ -1,0 +1,55 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "clean-api-checkpoint",
+  "pr": 4525,
+  "commit": "fbf10cc06022ee317d5dc043b361729ed95a8e70",
+  "claim": "On an opted-in mount with a simulated guest, an already clean API checkpoint returned in 0.040 ms median during a 2 s save interval.",
+  "metrics": [
+    {
+      "name": "host scheduler clean API checkpoint p50 with simulated guest, storage and control plane",
+      "unit": "ms",
+      "before": 1994.412353,
+      "after": 0.04028,
+      "n": 3,
+      "where": "bench",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test -race -count=3 -run '^TestCleanAPICommitDuringMinimumInterval$' -v ./internal/vold. Median of clean API checkpoint lines. Before, add -overlay overlay.json redirecting internal/vold/commit.go to git show 7d4b81a34:hosts/host-agent/internal/vold/commit.go while retaining the test and policy field."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/vold/flushpace_test.go::TestCleanAPICommitDuringMinimumInterval",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOMAXPROCS=2 go test -race -count=3 -run '^TestCleanAPICommitDuringMinimumInterval$' -v ./internal/vold",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "All 3 unpatched scheduler runs failed the 1 s bound, waiting 1992.48, 1994.69 and 1994.41 ms for the next save slot."
+    },
+    {
+      "id": "verify/giga/checks_volume_flush.py::volume.clean_checkpoint",
+      "kind": "giga",
+      "command": "python3 -u runner.py (isolated rig adapter calling verify/giga/checks_volume_flush.py clean_checkpoint(ctx) against the existing localhost API with a preseeded fleet template)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "fbf10cc06022ee317d5dc043b361729ed95a8e70",
+      "result": "pass",
+      "detail": "39 Linux host scheduler and related tests passed under Go 1.26.10 race detection. The new case issued 2 real saves through a fake control plane, separated by at least 2 seconds even when guest sync exposed a previously invisible write.",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test -race -count=1 -run 'Test(CleanAPI|Flush|CutAhead|Explicit|Carrier|Hold|Ahead|CommitWait|Pending|MergeBehind|GuestSync)' -v ./internal/vold"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Latency on a deployed host with the feature enabled",
+      "why": "The registered Giga correctness check passed on the existing local rig. It measured 1843.46 ms for a clean repeat with no scheduler change deployed. The API cannot force a specific minimum interval or observe the guest page cache."
+    },
+    {
+      "what": "End-to-end API latency, live development and pre-production gate",
+      "why": "No host binary or per-organization grant was deployed. The bench covers the local scheduler with in-memory substitutes and does not measure VM, database or network latency."
+    }
+  ],
+  "rollback": "Unset volEarlyCleanCommit in the organization's limits and reopen opted-in mounts. Existing mounts retain their policy until reopened."
+}

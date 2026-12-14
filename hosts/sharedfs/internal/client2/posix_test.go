@@ -193,6 +193,53 @@ func TestDirVersionMovesOnEveryEntryChange(t *testing.T) {
 	}
 }
 
+// tar restores a dir's mtime after it extracted the dir's entries: the
+// time it set is what this mount serves, in shared mode and under a lease,
+// also after the stream echoed the entries' creates; only an entry change
+// after the set raises the dir's mtime again.
+func TestDirMtimeSetAfterItsEntriesSticks(t *testing.T) {
+	a, _, _ := realPair(t, nil)
+	old := time.Date(2020, 1, 2, 3, 4, 5, 6, time.UTC).UnixNano()
+	mtime := func(d uint64) int64 {
+		var out fuse.AttrOut
+		if errno := (&node{c: a, ino: d}).Getattr(bg, nil, &out); errno != 0 {
+			t.Fatal(errno)
+		}
+		return int64(out.Mtime)*1e9 + int64(out.Mtimensec)
+	}
+	for _, leased := range []bool{false, true} {
+		d := sharedMkdir(t, a, 1, fmt.Sprintf("untar-%v", leased))
+		if leased {
+			a.requestLease(d, "test")
+			waitLease(t, a, d)
+		}
+		for i := 0; i < 20; i++ {
+			if _, errno := a.LibCreateFile(d, fmt.Sprintf("f%d", i), []byte("x")); errno != 0 {
+				t.Fatal(errno)
+			}
+		}
+		if _, errno := a.LibMkdir(d, "sub"); errno != 0 {
+			t.Fatal(errno)
+		}
+		if _, errno := a.LibSetMtime(d, old); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := mtime(d); got != old {
+			t.Errorf("leased=%v: mtime %d after the set, want %d", leased, got, old)
+		}
+		time.Sleep(300 * time.Millisecond) // the stream's echo of the creates
+		if got := mtime(d); got != old {
+			t.Errorf("leased=%v: mtime %d after the echo, want %d", leased, got, old)
+		}
+		if _, errno := a.LibCreateFile(d, "later", []byte("x")); errno != 0 {
+			t.Fatal(errno)
+		}
+		if got := mtime(d); got <= old {
+			t.Errorf("leased=%v: a create after the set left mtime at %d", leased, got)
+		}
+	}
+}
+
 func TestXattrsSharedAcrossClients(t *testing.T) {
 	a, b, _ := realPair(t, nil)
 	ino, _ := a.LibCreateFile(1, "xf", []byte("x"))

@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -142,6 +143,39 @@ func sharedfsRunsWithoutCred(pid int) bool {
 	return sharedfsBinTakesCred()
 }
 
+// sharedfsRunsWithOtherTLS: the client pid's -tls-pins is not this host's
+// PT_SHAREDFS_TLS_PINS (a plaintext client after TLS was turned on, a TLS
+// one after it was turned off, or another pins file), and a client of the
+// current binary would be started with it.
+func sharedfsRunsWithOtherTLS(pid int) bool {
+	b, err := procCmdline(strconv.Itoa(pid))
+	if err != nil {
+		return false
+	}
+	have := ""
+	args := strings.Split(string(b), "\x00")
+	for i, a := range args {
+		if a == "-tls-pins" && i+1 < len(args) {
+			have = args[i+1]
+		} else if v, ok := strings.CutPrefix(a, "-tls-pins="); ok {
+			have = v
+		}
+	}
+	if have == sharedfsTLSPins {
+		return false
+	}
+	if sharedfsTLSPins == "" || sharedfsBinTakes("-tls-pins") {
+		return true
+	}
+	if !sharedfsTLSNoFlagLogged.Swap(true) {
+		log.Printf("[host-agent] sharedfs: PT_SHAREDFS_TLS_PINS is set but %s takes no -tls-pins: running clients stay in PLAINTEXT until a binary that does is installed", sharedfsBin)
+	}
+	return false
+}
+
+// sharedfsTLSNoFlagLogged: the binary-without-TLS line is said once.
+var sharedfsTLSNoFlagLogged atomic.Bool
+
 // sharedfsHandoverIfStale hands the volume over to a client of the current
 // binary (started with the credential argument) when its serving client
 // runs another binary or none.
@@ -183,6 +217,10 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 	// predates it) never presents one; metad refuses it once its -allow
 	// has "cred", so it is handed over to one that does
 	stale = stale || sharedfsRunsWithoutCred(oldPid)
+	// likewise a client whose TLS setting is not this host's: turning
+	// PT_SHAREDFS_TLS_PINS on (or off) moves every volume to a client that
+	// has it, with no remount
+	stale = stale || sharedfsRunsWithOtherTLS(oldPid)
 	if !stale && !force {
 		return errSharedfsNoHandover
 	}
@@ -205,7 +243,7 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 		// handover (still committing), or one an agent started before it
 		// restarted in the middle of a handover.
 		st, _, err := sharedfsStale(newPid)
-		if err != nil || st || !sharedfsMounted(to) {
+		if err != nil || st || sharedfsRunsWithOtherTLS(newPid) || !sharedfsMounted(to) {
 			k := fmt.Sprintf("%s/%d", volumeID, newPid)
 			sharedfsHandoverMu.Lock()
 			logged := sharedfsRetireLogged[k]
@@ -277,6 +315,8 @@ func sharedfsHandoverLocked(volumeID string, force bool) error {
 func sharedfsWaitServing(volumeID, slot string) error {
 	root := sharedfsSlotRoot(volumeID, slot)
 	deadline := time.Now().Add(sharedfsHandoverMountWait)
+	w := newMountWatch()
+	defer w.close()
 	for {
 		if sharedfsMounted(root) {
 			done := make(chan error, 1)
@@ -299,7 +339,9 @@ func sharedfsWaitServing(volumeID, slot string) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("not mounted after %v", sharedfsHandoverMountWait)
 		}
-		time.Sleep(100 * time.Millisecond)
+		// Woken by the new client's mount; the bound also catches the
+		// client exiting (no mount change) within a tick.
+		w.wait(context.Background(), sharedfsMountRecheck)
 	}
 }
 
