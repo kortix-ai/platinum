@@ -6,13 +6,11 @@ FEATURES.md
 git.md
 host-disk-layout.md
 LIMITATIONS.md
-PERFORMANCE-PLAN.md
 POSITIONING.md
 prod-bringup-runbook.md
 prod-rollout-scaleway.md
 README.md
 observability-rollout.md
-rename-to-pt.md
 SCALEWAY-INTEGRATION.md
 stateful-fork-snapshots.md
 STYLE.md
@@ -31,7 +29,6 @@ runbooks/
 # Internal engineering notes (2026-11-13): a back-merge review, the us-east rollout runbook and readiness snapshot,
 # and the per-region database design with its rollout status. They were public at platinum.dev/docs/<name> and in
 # llms-full.txt; they describe our operations, not the product.
-backmerge-billing-review.md
 multi-region-db.md
 us-east-deploy-runbook.md
 us-east-readiness.md
