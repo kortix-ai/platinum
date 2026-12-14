@@ -1171,15 +1171,20 @@ type cloneImage struct {
 	// an org with restoreFastNet; off by default, so every other restore runs
 	// the stamp exactly as before.
 	fastNet bool
+	// cpuHeadroom: CPUs the VM's scope may use above its vCPUs until this
+	// restore's prefault is done (restore_cpu_headroom.go). Set from the
+	// restore_clone payload (the control plane's flags.restore_cpu_headroom);
+	// 0, the default, leaves the scope's cap as it was.
+	cpuHeadroom int
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool) (string, error) {
+// may send (fastNet, cpuHeadroom: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1200,7 +1205,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 	return restoreCloneFrom(sandboxID, cloneImage{
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
-		thawFS: meta.FsFrozen,
+		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom),
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1479,6 +1484,11 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// every clone (the cause of multi-second stalls when 8+ clones of the same
 	// template spawned on one host under burst). All control below is over vsock,
 	// which is independent of the guest IP and of bridge membership.
+
+	// CPU headroom for the restore's own prefault and fault handler, which run
+	// in the VM's scope beside its vCPUs (restore_cpu_headroom.go): on before the
+	// guest runs, off once this session's prefault is done. Never fails the restore.
+	startRestoreCPUHeadroom(sandboxID, jailDir, cmd.Process.Pid, img.cpuHeadroom)
 
 	// Resume: CH 51 restore comes up Paused (verified empirically). A resume
 	// that fails leaves the guest paused, so fail now instead of after the 20 s

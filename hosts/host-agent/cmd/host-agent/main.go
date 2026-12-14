@@ -1173,6 +1173,17 @@ func main() {
 			sweepOrphanCH()
 		}
 	}()
+	// 1.61. A restore's CPU headroom a previous agent left on, or one whose put-back
+	// failed (restore_cpu_headroom.go): settled now and every 60 s, whichever path
+	// adopted the VM.
+	sweepRestoreCPUHeadroom(time.Now())
+	go func() {
+		defer guard("sweepRestoreCPUHeadroom")
+		t := time.NewTicker(60 * time.Second)
+		for range t.C {
+			sweepRestoreCPUHeadroom(time.Now())
+		}
+	}()
 	// 1.62. Re-probe VMs that recoverRunningVMs could not reach but which are
 	// provably alive. All retrying happens here, off the startup path, so the
 	// boot-time recovery keeps its 2 s-per-VM budget.
@@ -5623,9 +5634,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// The org has restoreFastNet (CP restoreFastNetEnabled): skip the shell
 			// MAC stamp for a native agent. Absent = false = the stamp, as before.
 			FastNet bool `json:"fastNet,omitempty"`
+			// The org's restore CPU headroom (CP restoreCpuHeadroomFor): CPUs the
+			// VM's scope may use above its vCPUs until its prefault is done
+			// (restore_cpu_headroom.go). Absent = 0 = the scope's cap as before.
+			CpuHeadroom int `json:"cpuHeadroom,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

@@ -545,6 +545,15 @@ func systemctlSetRuntimeProps(unit string, props []string) error {
 // the process rather than remembered from the launch, so a VM adopted by a
 // restarted agent resizes the same way.
 func vmScopeUnitForPid(procRoot string, pid int) string {
+	if path := vmScopeCgroupPath(procRoot, pid); path != "" {
+		return filepath.Base(path)
+	}
+	return ""
+}
+
+// vmScopeCgroupPath is the cgroup v2 path (below the cgroup root) of the
+// pt-vms.slice scope a hypervisor runs in, or "" when it runs in none.
+func vmScopeCgroupPath(procRoot string, pid int) string {
 	b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
 	if err != nil {
 		return ""
@@ -552,12 +561,13 @@ func vmScopeUnitForPid(procRoot string, pid int) string {
 	for _, line := range strings.Split(string(b), "\n") {
 		// cgroup v2: "0::/pt-vms.slice/pt-vm-sbx_x-1729.scope"
 		_, path, ok := strings.Cut(line, "::")
-		if !ok || !strings.Contains(path, "/pt-vms.slice/") {
+		path = strings.TrimSpace(path)
+		if !ok || !strings.Contains(path, "/pt-vms.slice/") || strings.Contains(path, "..") {
 			continue
 		}
-		unit := filepath.Base(strings.TrimSpace(path))
+		unit := filepath.Base(path)
 		if strings.HasPrefix(unit, "pt-vm-") && strings.HasSuffix(unit, ".scope") {
-			return unit
+			return path
 		}
 	}
 	return ""
@@ -639,6 +649,9 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	// Raise the caps first, to the larger of both sizes: the VM must never run
 	// above its quota, and memory caps are never lowered while it runs.
 	unit := vmScopeUnitForPid(liveResizeProcRoot, pid)
+	// A restore's CPU headroom still on (restore_cpu_headroom.go) ends here, its
+	// cap put back first: from now on the scope's cap is this resize's.
+	endRestoreCPUHeadroom(sandboxID, "resize")
 	if unit != "" {
 		if err := liveResizeSetProps(unit, liveScopeProps(max(cpu, before.BootVcpus), max(ramMb, before.requestedRamMb()), true)); err != nil {
 			return nil, fmt.Errorf("resize_live: raise cgroup limits: %w", err)
