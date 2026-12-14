@@ -68,3 +68,39 @@ def invoice_pdf_current(ctx):
             raise Fail(f"invoice {inv['id']} document link -> HTTP {e.code}") from None
         if not (head.startswith(b"%PDF") or inv.get("pdf_url") is None):
             raise Fail(f"invoice {inv['id']} document link served {head!r}, not a PDF")
+
+
+@check("billing.usage_statement_lines", "billing", needs=("user_token",))
+def usage_statement_lines(ctx):
+    """GET /v1/billing/usage-statement: this month's usage as the lines of a usage statement. One line per
+    resource with its quantity, all positive; then one balance line equal to minus their sum, so the
+    statement totals exactly $0; usage_usd is that sum. A future or malformed month is a 400. Before this,
+    one prod org's Nov 1 to Dec 14 usage read from the home region had $694.36 on a single 'other_regions'
+    line with no resource named."""
+    month = time.strftime("%Y-%m", time.gmtime())
+    code, b, ms = ctx.req("GET", f"/v1/billing/usage-statement?month={month}", retry_503=False)
+    ctx.time("usage_statement", ms)
+    if code != 200 or not isinstance(b, dict) or not isinstance(b.get("lines"), list):
+        raise Fail(f"GET /v1/billing/usage-statement -> HTTP {code} {str(b)[:160]}")
+    if b.get("month") != month:
+        raise Fail(f"asked for {month}, answered {b.get('month')!r}")
+    lines = b["lines"]
+    ctx.metric("usage_statement_lines", len(lines))
+    if lines:
+        *items, balance = lines
+        if not items or any(not isinstance(ln.get("amount_cents"), int) or ln["amount_cents"] <= 0
+                            or not ln.get("description") for ln in items):
+            raise Fail(f"resource lines must be positive whole cents with a description: {str(lines)[:200]}")
+        used = sum(ln["amount_cents"] for ln in items)
+        if balance.get("amount_cents") != -used:
+            raise Fail(f"balance line {balance.get('amount_cents')} is not minus the {used} cents of usage")
+        if round(float(b.get("usage_usd", -1)) * 100) != used:
+            raise Fail(f"usage_usd {b.get('usage_usd')} != {used} cents of lines")
+    elif b.get("usage_usd") not in (0, 0.0):
+        raise Fail(f"no lines but usage_usd {b.get('usage_usd')}")
+    now = time.gmtime()
+    future = f"{now.tm_year + (now.tm_mon == 12)}-{(now.tm_mon % 12) + 1:02d}"
+    for bad in (future, "2026-13", "nope"):
+        code, b, _ = ctx.req("GET", f"/v1/billing/usage-statement?month={bad}", retry_503=False)
+        if code != 400:
+            raise Fail(f"month={bad} -> HTTP {code} {str(b)[:120]} (want 400)")

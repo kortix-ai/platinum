@@ -191,7 +191,7 @@ async function globalPeriodMicros(orgId: string, monthMs: number): Promise<numbe
  * substitutes a fresh read of THIS region for its stored report (the dry run),
  * so an operator can preview a month no pass has reported yet.
  */
-export async function previewStatement(orgId: string, monthMs: number, opts: { live?: boolean } = {}): Promise<StatementPreview> {
+export async function previewStatement(orgId: string, monthMs: number, opts: { live?: boolean; ex?: Executor } = {}): Promise<StatementPreview> {
   const stored = rowsOf(await dbGlobal.execute(sql`
     SELECT region, usage, total_micros, reported_at FROM billing_usage_region_reports
      WHERE org_id = ${orgId} AND month = ${new Date(monthMs).toISOString()}::timestamptz
@@ -205,7 +205,7 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
     }));
   if (opts.live) {
     const here = usageRegionKey();
-    const read = await getOrgPeriodUsage(orgId, monthMs, db);
+    const read = await getOrgPeriodUsage(orgId, monthMs, opts.ex ?? db);
     const usage: UsageAmounts = {};
     for (const [k, v] of Object.entries(read?.by_event ?? {}) as [string, any][]) {
       usage[k] = { units: Number(v?.units) || 0, micros: Number(v?.micros) || 0 };
@@ -240,6 +240,15 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
     lines,
     usage_cents,
   };
+}
+
+/** The statement already raised for (org, month), if any. */
+export async function issuedStatement(orgId: string, monthMs: number): Promise<{ invoice_id: string; number: string | null } | null> {
+  const r = rowsOf(await db.execute(sql`
+    SELECT stripe_invoice_id, invoice_number FROM billing_usage_invoices
+     WHERE org_id = ${orgId} AND month = ${new Date(monthMs).toISOString()}::timestamptz AND state = 'issued'
+  `))[0];
+  return r?.stripe_invoice_id ? { invoice_id: String(r.stripe_invoice_id), number: r.invoice_number ?? null } : null;
 }
 
 /** The invoice body. A pure function of the claim, so a resume replays it exactly. */

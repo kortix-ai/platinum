@@ -48,6 +48,7 @@ import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
+import { monthKey, monthOf, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -672,6 +673,50 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .find((u) => typeof u === 'string' && u.startsWith('https://'));
     if (!url) return err(c, 404, 'not_found', 'this invoice has no document yet');
     return c.redirect(url, 302);
+  })
+
+  // GET /v1/billing/usage-statement?month=YYYY-MM — what this org's credit
+  // balance was charged for in one month, as the lines of a usage statement:
+  // one line per resource with its quantity, small ones folded into "Other
+  // usage", and the balance line that brings the total to $0 (usageInvoices.ts).
+  //
+  // This region is read live; other regions come from the shares their leaders
+  // record after the month closes, so a month in progress (or an org not opted
+  // in to statements) may be `complete: false`. Read-only: no Stripe call, no
+  // write. Owner/admin, like every other org-money read here. The month-long
+  // exact read costs real IO on a big org, hence the per-org throttle and the
+  // twelve-month bound.
+  .get('/usage-statement', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const now = monthOf(Date.now());
+    const raw = c.req.query('month');
+    const monthMs = raw === undefined ? now : parseMonth(raw);
+    if (monthMs == null) return err(c, 400, 'bad_request', 'month must be "YYYY-MM"');
+    if (monthMs > now) return err(c, 400, 'bad_request', 'month is in the future');
+    if (monthMs < Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth() - 12, 1)) {
+      return err(c, 400, 'bad_request', 'month is more than twelve months ago');
+    }
+    if (!rateAllow(`usage-stmt:${auth.orgId}`, 1 / 10, 3)) {
+      return err(c, 429, 'rate_limited', 'too many usage statement reads, try again shortly');
+    }
+    // Loaded on use, like ../billingEvents: the route suites stub ../billing and
+    // friends partially, and a static import would fail them at load.
+    const { issuedStatement, previewStatement } = await import('../usageInvoices');
+    const [p, issued] = await Promise.all([
+      previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
+      issuedStatement(auth.orgId, monthMs),
+    ]);
+    return c.json({
+      month: monthKey(monthMs),
+      // Every region's share is in, so these lines are the month's final word.
+      complete: p.complete,
+      usage_usd: p.usage_cents / 100,
+      lines: p.lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
+      // The Stripe statement raised for this month, once there is one.
+      invoice_id: issued?.invoice_id ?? null,
+      invoice_number: issued?.number ?? null,
+    });
   })
 
   // ── charges ────────────────────────────────────────────────────────────

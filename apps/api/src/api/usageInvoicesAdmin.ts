@@ -84,5 +84,11 @@ export const usageInvoicesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }
     const p = parse(await c.req.json().catch(() => null), { allowOpen: false });
     if (!p.ok) return c.json({ error: p.error, code: 'bad_request' }, 400);
     const r = await reportRegionUsage(p.orgId, p.monthMs);
+    await auditRaw({
+      orgId: p.orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.admin_usage_report', resourceType: 'usage_statement',
+      resourceId: `${p.orgId}:${new Date(p.monthMs).toISOString().slice(0, 7)}`,
+      metadata: { actor: actorOf(auth), region: r.region, total_micros: r.total_micros },
+    }).catch(() => {});
     return c.json({ org_id: p.orgId, month: new Date(p.monthMs).toISOString().slice(0, 7), region: r.region, total_usd: r.total_micros / 1e6 });
   });
