@@ -1,8 +1,8 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "git-clone-failure-reason",
-  "pr": 4553,
-  "commit": "ce1fee5c3688dff4734b9c7d7bb70a8c4a29ba01",
+  "pr": 4555,
+  "commit": "5f6d47c0fa729f2b7035573f750a50487e3bdd25",
   "claim": "With the switch on, 2 synthetic exit-128 Git failures add 2 safe reason tags; off and absent keep 0 tags and the original failures.",
   "metrics": [
     {
@@ -37,14 +37,15 @@
       "kind": "giga",
       "command": "uv run /workspace/out/run-live-git-reason.py",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "Removing main.go alert tagging makes the live handler check fail both enabled cases; disabled and absent payloads still pass."
     }
   ],
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "ce1fee5c3688dff4734b9c7d7bb70a8c4a29ba01",
-      "detail": "Candidate function replay through create/exec on a disposable 1 CPU, 512 MB Dev guest: real Git stderr yields 2 fixed reasons and default-off returns empty. Not deployed-host or rollout proof.",
+      "commit": "5f6d47c0fa729f2b7035573f750a50487e3bdd25",
+      "detail": "Candidate static host-handler binary through live files/exec on a disposable 1 CPU, 512 MB Dev guest: real Git, captured Sentry, HTTP completion, isolated cleanup; 2 safe reasons, off/absent unchanged. Not shared-host rollout proof.",
       "source": "uv run /workspace/out/run-live-git-reason.py; status pass; safe_git_reasons=2; pdev Dev API only",
       "result": "pass"
     }
@@ -52,7 +53,7 @@
   "not_measured": [
     {
       "what": "Pre-prod gate and deployed host enablement",
-      "why": "This development agent does not dispatch release workflows or change global host settings. Live Dev proof replays candidate source in its own guest, not the shared host binary."
+      "why": "This development agent does not dispatch release workflows or change global host settings. Live Dev proof executes the candidate host-handler binary in its own guest, not the shared host binary."
     },
     {
       "what": "Original incident root cause and 24-hour nonrecurrence",
