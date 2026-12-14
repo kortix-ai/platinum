@@ -1,7 +1,7 @@
 {
   "schema": "platinum.feature-evidence/v1",
   "feature": "restore-exec-priority",
-  "pr": 4571,
+  "pr": 4572,
   "commit": "828a6a247f79a274d3584e6c74ec557eefd85a45",
   "claim": "With flags.restore_exec_priority a fresh sandbox's commands outrank restores on a CPU-saturated host: a 109 ms command took 113 ms p50, not 214, on a busy Dev host.",
   "metrics": [
@@ -94,7 +94,7 @@
     {
       "id": "verify/giga/checks_sandbox_exec_priority.py::sandbox.first_exec_priority",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_sandbox_exec_priority: 8 pass. The registered check runs end to end against a fake control plane and host journal: with the agent's line it passes (3 restores), without it it fails, a cold template falls back to browser restores, no restore or an unread journal skips, the override is put back each time. Live: the lane's per-PR dynamic run of this head and the pre-prod gate.",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_exec_priority: 8 pass, the registered check run end to end against a fake control plane and host journal: with the agent's line it passes (3 restores), without it it fails, a cold template falls back to browser restores, no restore or an unread journal skips, the override is put back. Live: the lane's per-PR dynamic run.",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "A host journal with the restore's TOTAL line and no exec-priority line (the setting off, or an agent without exec_priority.go): Fail 'sbx_T1: its host-agent logged no exec-priority line while its commands ran'; on main the check module does not exist."
