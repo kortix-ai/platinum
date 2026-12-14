@@ -248,8 +248,11 @@ dbTest('no statement for an org whose balance was never debited: an internal org
   expect((await previewStatement(internal, NOV)).complete).toBe(true);
   expect(await issueStatement(internal, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
   expect(stripe.calls).toHaveLength(0);
-  expect((await claim(internal)).state).toBe('skipped');
+  // Not recorded: the answer is read at statement time and may change.
+  expect(await claim(internal)).toBeUndefined();
 
+  // Enforcement off for an hour (billing.mode moved off live): skipped, and
+  // NOT for good. The same org's statement is raised once enforcement is back.
   state.enforced = false;
   const org = await newOrg('unenforced');
   state.local[org] = EU;
@@ -257,14 +260,9 @@ dbTest('no statement for an org whose balance was never debited: an internal org
   await usReports(org);
   expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_billed' });
   expect(stripe.calls).toHaveLength(0);
-
-  // The same org once billing is enforced: raised.
+  expect(await claim(org)).toBeUndefined();
   state.enforced = true;
-  const billed = await newOrg('enforced');
-  state.local[billed] = EU;
-  await reportRegionUsage(billed, NOV);
-  await usReports(billed);
-  expect((await issueStatement(billed, NOV, AFTER_NOV)).status).toBe('issued');
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('issued');
 });
 
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {

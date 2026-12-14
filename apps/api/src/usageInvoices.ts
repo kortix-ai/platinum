@@ -391,8 +391,10 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     // not enforced (an internal org, enforcement off, or an org outside the
     // enforcement allowlist) the meters accrue but nothing is debited, so that
     // line would be false. Prod 2026-12-14: 3 internal orgs have a Stripe
-    // customer. A failed lookup throws, and the next pass retries it.
-    if (!(await billingEnforcedFor(orgId, dbGlobal, liveFlags(), 'throw'))) return recordSkip(orgId, monthMs, 'not_billed');
+    // customer. Not recorded, like no_customer: enforcement is read NOW, and an
+    // hour with billing.mode off live must not skip months that were debited
+    // for good; the next pass asks again. A failed lookup throws (retried too).
+    if (!(await billingEnforcedFor(orgId, dbGlobal, liveFlags(), 'throw'))) return { status: 'skipped', reason: 'not_billed' };
     const preview = await previewStatement(orgId, monthMs, { seen });
     if (!preview.complete) {
       // Nothing at all to say is a settled answer, not a wait.
