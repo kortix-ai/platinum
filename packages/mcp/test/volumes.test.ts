@@ -45,6 +45,23 @@ function api(files: Record<string, Uint8Array>, precise = false) {
 }
 
 describe('volume tools', () => {
+  it('volume_list distinguishes a Drive from a Disk even when both sync modes are drive', async () => {
+    const volumes = [
+      { ...VOL, type: 'sharedfs' },
+      { ...VOL, id: 'vol_01J0000000000000000000000B', name: 'cache', type: 'block' },
+    ];
+    const fetch = (async () => json(200, { volumes, next_cursor: null })) as typeof globalThis.fetch;
+    const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch }));
+    try {
+      const result = await callTool(client, 'volume_list', {});
+      const lines = result.text.split('\n').map((line) => line.trim().split(/\s+/));
+      expect(lines.map(([name, , type]) => [name, type])).toEqual([['data', 'Drive'], ['cache', 'Disk']]);
+      expect(result.structuredContent).toMatchObject({ volumes: [{ sync_mode: 'drive' }, { sync_mode: 'drive' }] });
+    } finally {
+      await close();
+    }
+  });
+
   it.each([false, true])('an unknown commit or mount is named as such, never as a missing sandbox (code %p)', async (precise) => {
     const { client, close } = await connectServer(api({}, precise).pt, { permissions: ALL_PERMISSIONS });
     for (const [tool, args] of [
@@ -140,6 +157,38 @@ describe('volume tools', () => {
     const r = await callTool(client, 'volume_delete', { volume: 'gone', missing_ok: true });
     expect(r.isError).toBeFalsy();
     expect(r.structuredContent!.deleted).toBe(false);
+    await close();
+  });
+});
+
+describe('volume_convert', () => {
+  it('starts a conversion either way, checks with dry_run, reads it with status, and names a refusal by its code', async () => {
+    const calls: Array<[string, string, any]> = [];
+    let refuse = false;
+    const fetch = (async (url: any, init?: any) => {
+      const p = new URL(String(url)).pathname;
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      calls.push([method, p, body]);
+      if (!p.endsWith('/convert')) return json(200, VOL);
+      if (method === 'GET') return json(200, { id: 'vcr_1', volume_id: VOL.id, state: 'done', result: 'converted', type: 'sharedfs' });
+      if (refuse) return json(409, { code: 'not_drive_mode', error: 'volume data is in git sync mode' });
+      if (body?.dry_run) return json(200, { dry_run: true, volume_id: VOL.id, to: 'shared', eligible: true });
+      return json(202, { id: 'vcr_1', volume_id: VOL.id, to: body?.to, state: 'running', result: null });
+    }) as typeof globalThis.fetch;
+    const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch }), { permissions: ALL_PERMISSIONS });
+    expect((await callTool(client, 'volume_convert', { volume: 'data', to: 'shared', dry_run: true })).text).toContain('can be converted to Drive');
+    expect((await callTool(client, 'volume_convert', { volume: 'data', to: 'shared' })).text).toContain('vcr_1');
+    expect((await callTool(client, 'volume_convert', { volume: 'data', to: 'block' })).text).toContain('converting data to Disk');
+    expect((await callTool(client, 'volume_convert', { volume: 'data' })).isError).toBe(true);
+    expect((await callTool(client, 'volume_convert', { volume: 'data', status: true })).text).toContain('converted (Drive)');
+    refuse = true;
+    const r = await callTool(client, 'volume_convert', { volume: 'data', to: 'shared' });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain('git sync mode');
+    expect(calls.filter((c) => c[1].endsWith('/convert')).map((c) => [c[0], c[2]])).toEqual([
+      ['POST', { to: 'shared', dry_run: true }], ['POST', { to: 'shared' }], ['POST', { to: 'block' }], ['GET', undefined], ['POST', { to: 'shared' }],
+    ]);
     await close();
   });
 });

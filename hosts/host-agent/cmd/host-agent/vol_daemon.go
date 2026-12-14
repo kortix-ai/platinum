@@ -264,9 +264,11 @@ func volLockDaemon() error {
 		return err
 	}
 	volDaemonLocks = append(volDaemonLocks, lock)
-	// The holder's pid, for the refusal of the next daemon and for operators.
+	// The holder's pid, for the refusal of the next daemon and for operators,
+	// and its start time: the agent's zombie watch acts on this process only
+	// (vol_zombie.go), never on a later one that reused the pid.
 	if err := lock.Truncate(0); err == nil {
-		_, _ = lock.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+		_, _ = lock.WriteAt([]byte(fmt.Sprintf("%d %d\n", os.Getpid(), volStartTime(os.Getpid()))), 0)
 	}
 	legacy, err := volFlock(volLegacyLockPath(), false)
 	if errors.Is(err, os.ErrNotExist) {
@@ -298,8 +300,8 @@ func volFlock(path string, create bool) (*os.File, error) {
 		f.Close()
 		holder := ""
 		if b, rerr := os.ReadFile(path); rerr == nil {
-			if pid := strings.TrimSpace(string(b)); pid != "" {
-				holder = " (pid " + pid + ")"
+			if f := strings.Fields(string(b)); len(f) > 0 {
+				holder = " (pid " + f[0] + ")"
 			}
 		}
 		return nil, fmt.Errorf("another daemon%s holds %s: %w", holder, path, err)
@@ -374,7 +376,11 @@ func runVoldChild() {
 		DataDir: volDataDir(),
 		// Backpressure's usable floor is a quarter of the guest disk's rate
 		// when that is more than 64 MiB/s (vold backpressure.go bpUsable).
-		GuestDiskBps:     int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		GuestDiskBps: int64(vmRateLimitsFromEnv().DiskMBps) * 1_000_000,
+		// A sandbox whose org has its own disk limits (vm_disklimits.go): this
+		// is the vold child, so it reads them from the agent's store
+		// (<data>/disk-limits/<id>.json, outside every jail).
+		GuestDiskBpsFor:  voldGuestDiskBps,
 		L1Dir:            filepath.Join(dataRoot, "vol-blocks"),
 		L1MaxBytes:       l1Fixed,
 		L1MaxFn:          l1Derive,
@@ -636,7 +642,7 @@ func startVolSupervisor(ctx context.Context) {
 				return
 			case <-t.C:
 			}
-			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && syscall.Kill(int(pid), 0) == syscall.ESRCH {
+			if pid := volDaemonPid.Load(); pid > 0 && volClient() != nil && (syscall.Kill(int(pid), 0) == syscall.ESRCH || volIsZombie(int(pid))) {
 				log.Printf("[host-agent] volumes: daemon pid=%d exited; restarting it", pid)
 				volSetClient(nil)
 				volDaemonPid.Store(0)
@@ -807,6 +813,9 @@ func volEnsureDaemon(ctx context.Context) error {
 	if pid := volHandoffPid(); pid > 0 && volAwaitHandoff(pid) {
 		return volHandingOff(pid)
 	}
+	// A dead daemon that cannot finish exiting refuses every new one its
+	// lock: watched off this path (vol_zombie.go).
+	volZombieKick()
 	c := vold.NewClient(volSocketPath())
 	envFP := voldEnvFingerprint(os.Environ())
 	want := voldBuildID(agentVersion, envFP)
@@ -1269,21 +1278,30 @@ func volRefreshCapability() {
 // until the next full beat.
 func volBeatFields(body map[string]any) {
 	body["volV"] = volAdvertisedV()
+	// Not a volume field, but it rides with volV on purpose: the control plane
+	// drops templatePageCacheV from a beat that carries volV without it
+	// (api/hosts.ts), so every beat that sends volV must send it too.
+	body["templatePageCacheV"] = templatePageCacheV
 	// sandbox.stop keepForkMemory is honoured (stop_discard_memory.go). Here, not in the main loop
 	// only: every beat that carries volV must carry it, or the control plane reads a short beat
 	// (the orphan sweep's, the secrets beat at start) as an agent that predates it and drops it.
 	// The giga check reads it to tell an old host from a fork stop that degraded.
 	body["forkKeepMemoryV"] = forkKeepMemoryWireVersion
+	// sandbox.delete keeps durable snapshots (snapshot_durable.go). The same rule: on every beat
+	// that carries volV, so the CP marks a snapshot durable only on a host that will keep it.
+	body["durableSnapshotsV"] = durableSnapshotsWireVersion
 	if volCapable.Load() {
 		body["volPrewarmV"] = volPrewarmV
 		body["volChunkV"] = vold.VolChunkV
 		body["volConvertV"] = volConvertV
+		body["volRedactV"] = volRedactV
 		body["volRecipeSpansV"] = vold.VolRecipeSpansV
 	} else {
 		body["volRecipeSpansV"] = 0
 		body["volPrewarmV"] = 0
 		body["volChunkV"] = 0
 		body["volConvertV"] = 0
+		body["volRedactV"] = 0
 	}
 	if fp := volConfigFingerprint(); fp != "" {
 		body["volConfigFingerprint"] = fp

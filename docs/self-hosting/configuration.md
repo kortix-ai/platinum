@@ -126,6 +126,16 @@ curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_allo
 | `overcommit.ram_alloc_ratio` | `0.8` | The share of a host's RAM that sandboxes may be allocated |
 | `overcommit.host_cpu_refuse_pct` | `85` | No new sandboxes on a host above this measured CPU use |
 | `overcommit.host_ram_refuse_pct` | `90` | No new sandboxes on a host above this measured memory use |
+| `flags.browser_proxy_saver` | `false` | Browsers on the managed proxy start with Chromium's own background fetches (component updater, push channel) pointed at a closed port in the guest, so they never cross the residential exit. Pages see the same browser. Applies to browsers created after the change |
+| `flags.browser_proxy_saver_ads` | `false` | With the saver, a browser also never requests a built-in list of ad, ad-measurement and analytics-beacon hosts: they resolve inside the guest, so nothing reaches the residential exit. Pages can tell those requests failed, as with any ad blocker. No effect without `flags.browser_proxy_saver` |
+
+Turn `flags.browser_proxy_saver` on for one organization only with its override (`proxySaverAds` adds the ad and tracker list; leave it out for the saver alone):
+
+```bash
+curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/$ORG_ID \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"set":{"proxySaver":true,"proxySaverAds":true}}'
+```
 
 `placement.regions` replaces the whole map. Include every region you keep:
 
@@ -133,9 +143,54 @@ curl -s -X PUT https://api.example.com/internal/admin/config/overcommit.ram_allo
 curl -s -X PUT https://api.example.com/internal/admin/config/placement.regions \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"value":{"eu-west":{"label":"EU West","datacenters":["eu-west"]},
-                 "lab":{"label":"Lab","datacenters":["lab"]}}}'
+                 "lab":{"label":"Lab","datacenters":["lab"],"egress_country":"DE"}}}'
 ```
 
+A [browser](../browsers-identity.md#match-the-place-to-the-address) with no proxy takes the main timezone of the country its region's hosts are in. Each ready host of the general pool is placed by its zone, else by its datacenter tag: `fr-par` is `FR`, `nl-ams` is `NL`, `pl-waw` is `PL` and `us-east` is `US`, zones such as `nl-ams-2` included. Hosts in more than one country, or a host neither places, leave the browser a US desktop.
+
+`egress_country` is optional. It names the region's country yourself, for hosts whose zone is a name of your own. It must be a country the browser fingerprint supports (ISO 3166-1 alpha-2); a write naming another, such as `UK`, is refused.
+
 A host registers with the region from its install command. That region must be a datacenter in this map.
+
+## Start browsers from live images
+
+A live image is a browser image whose memory holds a Chromium that is already running. A create resumes it instead of starting Chromium. In a Dev prototype (managed US proxy, headless), first CDP went from 2.99 s to 1.51 s.
+
+Live images are off by default. Turn them on for every organization, or for one:
+
+```bash
+curl -s -X PUT https://api.example.com/internal/admin/config/browsers.live_image \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"value":true}'
+
+curl -s -X PATCH https://api.example.com/internal/admin/org-overrides/org_123 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"set":{"browserLiveImage":true}}'
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `browsers.live_image` | `false` | Start in-class browsers from live images |
+| `browsers.live_image_max_age_hours` | `24` | The oldest a live image may be and still serve a create |
+| `limits.org_overrides[org].browserLiveImage` | none | `true` or `false` for one organization, whatever the flag |
+
+Live images only take effect when every condition here holds:
+
+- **Every ready host is Intel with RDRAND.** On other CPUs, the browser process's random state would be the same in every copy of the image, so any other CPU, AMD included, is refused. The browser's own guest checks its CPU again.
+- **The create is in a class.** It is headless, with the default fingerprint's user agent and languages (Linux, US English), and either the managed proxy or no proxy. It has no saved profile, restricted CDP, Web Bot Auth, console events or extensions. Every other create starts from the regular image, as before.
+- **A host holds a young enough image.** The image is no older than `browsers.live_image_max_age_hours`, and a host has captured it. The home region bakes a new image an hour before the current one ages out, and deletes old ones once no browser uses them.
+
+At each restore, Chromium's renderers and network service start again, so pages and TLS draw their own random values. The browser's timezone, screen, window and first tab are set before a client connects. Every new window gets the fingerprint's size.
+
+`POST /v1/sandboxes` refuses a live image with `403 template_reserved`: only the browser service creates from one. To bake a class's image now, send `POST /v1/browsers/template` with `{"live": "us-en-bare"}` or `{"live": "us-en-managed"}`.
+
+Know what copies of one image share:
+
+- **Memory layout.** The processes the restore does not restart keep the image's address-space layout in every copy. These are the browser process, the zygote, the GPU and storage processes, and the CDP proxy. A tenant who reads its own browser's memory map learns that layout for other browsers made from the same image.
+- **What Google sees.** Browser sign-in is off, so a live-image browser sends no `X-Chrome-ID-Consistency-Request` header to accounts.google.com. Chromium's startup requests, such as the spelling dictionary and `www.google.com/async/folae`, came from the image's builder, not from each browser's own exit IP.
+
+Before capture, the builder clears its cookies and HTTP cache and restarts its network service. An image that still holds a cookie, a cache entry, or a NEL or Reporting row is never used live.
+
+The giga check `browsers.live_image_randomness` compares 64 browser-process ids, page values and TLS hellos across three copies of one image. It fails on any value they share.
 
 A fresh install with no `STRIPE_SECRET_KEY` starts with billing off.

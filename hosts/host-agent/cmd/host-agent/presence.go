@@ -182,6 +182,11 @@ func scanDiskUsage() diskUsageSnapshot {
 // "snapshot-template warm-base-256 missing meta".
 type snapshotTemplateEntry struct {
 	Name string `json:"name"`
+	// PageCacheKept: baked with the guest page cache kept (pageCacheKeptFile).
+	PageCacheKept bool `json:"pageCacheKept,omitempty"`
+	// GuestSRSO: "microcode" when captured from a guest booted with
+	// spec_rstack_overflow=microcode (guestSRSOMarkFile, guest_srso.go).
+	GuestSRSO string `json:"guestSrso,omitempty"`
 }
 
 func scanSnapshotTemplates() []snapshotTemplateEntry {
@@ -202,7 +207,18 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil {
 			continue
 		}
-		out = append(out, snapshotTemplateEntry{Name: e.Name()})
+		// And every file a restore opens (restoreClone checks the same list): a
+		// dir that lost one is not listed, so the control plane neither routes
+		// restores to it (each would end in a cold boot) nor counts it as baked.
+		if checkSnapshotTemplateFiles(filepath.Join(dir, e.Name()), e.Name()) != nil {
+			continue
+		}
+		_, kerr := os.Stat(filepath.Join(dir, e.Name(), pageCacheKeptFile))
+		entry := snapshotTemplateEntry{Name: e.Name(), PageCacheKept: kerr == nil}
+		if _, serr := os.Stat(filepath.Join(dir, e.Name(), guestSRSOMarkFile)); serr == nil {
+			entry.GuestSRSO = "microcode"
+		}
+		out = append(out, entry)
 	}
 	return out
 }

@@ -124,9 +124,10 @@ _STREAM_MAX_SECONDS = 1800  # the server's own cap on one stream connection
 _MAX_CAPTURE_BYTES = 16 * 1024 * 1024
 
 # Request-size limits of the filesystem API. One PUT /files is capped by the
-# host proxy (PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 MiB by default, less 4
-# KiB of header room); a deployment with another cap answers 413 with its
-# `max_bytes`, and uploads shrink their parts to it.
+# host proxy (PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES less 4 KiB of header room:
+# 128 MiB by default since #4466, 16 MiB on older control planes); a deployment
+# with another cap answers 413 with its `max_bytes`, and uploads shrink their
+# parts to it. Parts stay at 16 MiB, which every deployment takes.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 _MAX_RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range
 _UPLOAD_PARTS_ROOT = "/tmp"  # where the parts of a large upload wait for the join
@@ -768,10 +769,12 @@ class PlatinumSandbox(BaseSandbox):
         return responses
 
     def _write(self, path: str, data: bytes) -> None:
+        # One request per part, never files.write(): that splits a large body itself, and this
+        # method already sizes its parts (to the limit a 413 states) and joins them under /tmp.
         part_size = _MAX_UPLOAD_PART_BYTES
         if len(data) <= part_size:
             try:
-                self._sandbox.files.write(path, data, timeout=self._file_transfer_timeout)
+                self._sandbox.files._put_once(path, data, self._file_transfer_timeout, False)
                 return
             except PlatinumError as e:
                 limit = _write_limit(e)
@@ -785,8 +788,8 @@ class PlatinumSandbox(BaseSandbox):
             while offset < len(data):
                 chunk = data[offset : offset + part_size]
                 try:
-                    self._sandbox.files.write(
-                        f"{parts_dir}/part-{index:06d}", chunk, timeout=self._file_transfer_timeout
+                    self._sandbox.files._put_once(
+                        f"{parts_dir}/part-{index:06d}", chunk, self._file_transfer_timeout, False
                     )
                 except PlatinumError as e:
                     # A deployment with a lower per-write cap says so: retry this part smaller.

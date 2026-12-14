@@ -17,6 +17,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/access"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/fileapi"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 )
 
 func init() {
@@ -255,6 +256,9 @@ func runMetad(args []string) error {
 	cacheMax := fs.String("cache-max", "0", "local chunk cache size (e.g. 200G; 0 = unbounded)")
 	filesAddr := fs.String("files", "", "serve the control plane's file API on this addr (\"\" = off); token from env SFS_FILES_TOKEN")
 	filesCache := fs.String("files-cache", "", "data cache of the file API's writers (default: <chunks>/../files-cache)")
+	tlsMode := fs.String("tls", envOr("SFS_TLS", "off"), "TLS on the ops, chunk and file API ports: off | prefer (TLS and plaintext) | require (TLS only) (default $SFS_TLS, else off)")
+	tlsDir := fs.String("tls-dir", envOr("SFS_TLS_DIR", "/etc/platinum/sharedfs-tls"), "this metad's key and certificate ("+sfstls.KeyFile+", "+sfstls.CertFile+"; `pt-sharedfs tls-cert` makes them)")
+	tlsPins := fs.String("tls-pins", os.Getenv("SFS_TLS_PINS"), "pins file (PEM, the lane's metad certificates) an https:// -peer is verified against")
 	fs.Parse(args)
 	cfg.S3Access, cfg.S3Secret = os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY")
 	// the secret shared with the control plane keys the host credentials
@@ -266,6 +270,22 @@ func runMetad(args []string) error {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	log.Printf("metad %s", version)
+	if cfg.TLSMode, err = sfstls.ParseMode(*tlsMode); err != nil {
+		return err
+	}
+	if cfg.TLSMode != sfstls.Off {
+		if cfg.TLS, cfg.TLSCert, err = sfstls.LoadServer(*tlsDir); err != nil {
+			return err
+		}
+		if *filesAddr != "" {
+			cfg.TLSFiles = &sfstls.Stats{}
+		}
+	}
+	if *tlsPins != "" {
+		if cfg.PeerTLS, err = sfstls.OpenPins(*tlsPins); err != nil {
+			return err
+		}
+	}
 	setMemLimit()
 	if *filesAddr != "" {
 		if err := startFiles(cfg, *filesAddr, *filesCache); err != nil {
@@ -283,11 +303,17 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 	if cache == "" {
 		cache = filepath.Join(filepath.Dir(filepath.Clean(cfg.Chunks)), "files-cache")
 	}
-	api, err := fileapi.New(fileapi.Config{
+	fc := fileapi.Config{
 		Metad: loopbackOf(cfg.Listen), MetadHTTP: loopbackOf(cfg.HTTP),
 		Token: cfg.AccessSecret, Cache: cache,
 		Keys: access.NewKeyring(cfg.AccessSecret), RequireCred: metad.AllowRequiresCred(cfg.Allow),
-	})
+	}
+	if cfg.TLSCert != nil {
+		// over loopback to this metad's own ports, pinned to its own
+		// certificate: a metad that requires TLS serves its file API too
+		fc.TLS = sfstls.FixedPins(cfg.TLSCert)
+	}
+	api, err := fileapi.New(fc)
 	if err != nil {
 		return err
 	}
@@ -300,7 +326,9 @@ func startFiles(cfg metad.Config, addr, cache string) error {
 		return err
 	}
 	log.Printf("metad file API listening on %s", ln.Addr())
-	go func() { log.Printf("metad file API stopped: %v", api.Serve(metad.WrapAllow(ln, allow, "files"))) }()
+	go func() {
+		log.Printf("metad file API stopped: %v", api.Serve(metad.FilesListen(metad.WrapAllow(ln, allow, "files"), cfg)))
+	}()
 	return nil
 }
 

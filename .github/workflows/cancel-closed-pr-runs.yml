@@ -1,0 +1,30 @@
+name: Cancel runs of closed PRs
+
+# A PR closed without merging leaves its queued and running jobs holding
+# runners until they finish. Cancel them so the capacity goes to live work.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    if: github.event.pull_request.merged == false
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Cancel queued and running runs for this PR's head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: ${{ github.run_id }}
+        run: |
+          for s in queued in_progress waiting pending; do
+            gh api "repos/$REPO/actions/runs?head_sha=$SHA&status=$s&per_page=100" \
+              -q '.workflow_runs[] | select(.event == "pull_request" or .event == "pull_request_target") | .id'
+          done | sort -u | grep -vx "$SELF" | while read -r id; do
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null && echo "cancelled $id" || echo "skip $id"
+          done

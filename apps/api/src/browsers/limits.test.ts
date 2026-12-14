@@ -1,16 +1,20 @@
 // The pure half of the browser cost guardrails (limits.ts): reading the stored policy, the
 // sandbox create body that carries it, expires_at, and the org default idle timeout's
-// resolution (config.ts browserIdleTimeoutDefault), and the per-GiB prices the limits carry. No database.
+// resolution (config.ts browserIdleTimeoutDefault), and the prices the limits carry. No database.
 import { afterEach, expect, test } from 'bun:test';
 import { MAX_DURATION_MAX, browserPrices, expiresAt, lifetimeCreateBody, lifetimeInputError, lifetimeView, readLifetime } from './limits';
-import { K, __setConfigValueForTest, browserIdleTimeoutDefault } from '../config';
+import { K, __setConfigValueForTest, browserCamoWave3, browserIdleTimeoutDefault } from '../config';
+import { quotedPrices } from '../billingFinalize';
+import { BROWSER_SANDBOX } from './image';
 
 afterEach(() => {
   __setConfigValueForTest(K.BROWSERS_DEFAULT_IDLE_TIMEOUT, undefined);
+  __setConfigValueForTest(K.BROWSERS_CAMO_WAVE3, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   __setConfigValueForTest(K.TIERS, undefined);
   __setConfigValueForTest(K.RESIDENTIAL_PRICE, undefined);
   __setConfigValueForTest(K.EGRESS_PRICE, undefined);
+  __setConfigValueForTest(K.BILL_STORAGE, undefined);
 });
 
 test('a create with max_duration_minutes carries the policy and its clock start on its sandbox; pause is the default', () => {
@@ -67,10 +71,38 @@ test('the default idle timeout: the org override wins, then its tier, then the g
   expect(browserIdleTimeoutDefault('org_unlisted')).toBe(30);
 });
 
-test('the limits carry the live per-GiB prices in dollars: the config defaults, then whatever the config says now', () => {
-  // pricing.residential_proxy_gib_micros 8000000 and pricing.egress_gib_micros 40000.
-  expect(browserPrices()).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
+test('the limits carry the live prices in dollars: the config defaults, then whatever the config says now', () => {
+  // pricing.residential_proxy_gib_micros 8000000 and pricing.egress_gib_micros 40000. A running hour of
+  // 2 vCPU, 2 GiB and 10 GB with disk metered (flags.bill_storage on, as billing.mode projects it):
+  // 2 × 9 µ$/s and 2 × 3 µ$/s for 3600 s, plus 10 × 72 µ$ of disk = 87120 µ$.
+  __setConfigValueForTest(K.BILL_STORAGE, true);
+  expect(browserPrices()).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04, running_hour_usd: 0.08712 });
   __setConfigValueForTest(K.RESIDENTIAL_PRICE, 6_500_000);
   __setConfigValueForTest(K.EGRESS_PRICE, 0);
-  expect(browserPrices()).toEqual({ residential_gib_usd: 6.5, egress_gib_usd: 0 });
+  // The compute and disk prices are billing policy (config.ts BILLING_POLICY): a change is a deploy, not a config write.
+  expect(browserPrices()).toEqual({ residential_gib_usd: 6.5, egress_gib_usd: 0, running_hour_usd: 0.08712 });
+});
+
+test('the running price is what billing charges: no disk while flags.bill_storage is off, as the sampler and the flushes bill none', () => {
+  // The flag's own default (off): vCPU and memory only, 2 × 9 + 2 × 3 µ$/s for 3600 s = 86400 µ$.
+  expect(browserPrices().running_hour_usd).toBe(0.0864);
+  // The same prices billingFinalize.ts quotes any sandbox's running time at, for this size.
+  const p = quotedPrices();
+  expect(p.storage).toBe(0);
+  const micros = (BROWSER_SANDBOX.cpu * p.cpu + (BROWSER_SANDBOX.ram_mb / 1024) * p.ram) * 3600 + BROWSER_SANDBOX.disk_gb * p.storage;
+  expect(browserPrices().running_hour_usd).toBe(micros / 1_000_000);
+  __setConfigValueForTest(K.BILL_STORAGE, true);
+  expect(quotedPrices().storage).toBe(72);
+  expect(browserPrices().running_hour_usd).toBe(0.08712);
+  __setConfigValueForTest(K.BILL_STORAGE, false);
+  expect(browserPrices().running_hour_usd).toBe(0.0864);
+});
+
+test('camouflage wave 3 is off by default, and an org\'s own boolean wins over the flag either way', () => {
+  expect(browserCamoWave3('org_a')).toBe(false);
+  expect(browserCamoWave3(null)).toBe(false);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { camoWave3: true }, org_b: { camoWave3: false }, org_c: { residentialProxy: true } });
+  expect([browserCamoWave3('org_a'), browserCamoWave3('org_b'), browserCamoWave3('org_c'), browserCamoWave3('org_d')]).toEqual([true, false, false, false]);
+  __setConfigValueForTest(K.BROWSERS_CAMO_WAVE3, true);
+  expect([browserCamoWave3('org_a'), browserCamoWave3('org_b'), browserCamoWave3('org_c'), browserCamoWave3('org_d'), browserCamoWave3(undefined)]).toEqual([true, false, true, true, true]);
 });

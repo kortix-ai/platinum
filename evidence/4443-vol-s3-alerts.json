@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-s3-alerts",
+  "pr": 4443,
+  "commit": "f997246c895b",
+  "claim": "Operators get paged through alert-cron on volume S3 5xx share (5%), small-object p95 (2000 ms), failing (5%) or busy (10%) shared volume file API calls, and a slow metad store.",
+  "metrics": [
+    {
+      "name": "volume S3 answers counted for alerting after 12 unsigned GETs of a missing volume (platinum_vol_s3_answers_total delta)",
+      "unit": "answers",
+      "before": 0,
+      "after": 12,
+      "n": 12,
+      "where": "local",
+      "source": "measure.sh: curl /metrics (admin) for platinum_vol_s3_answers_total, 12x curl GET /v1/s3/vol_00000000000000000000000000/k1 through k12 (each 403), curl /metrics again; local CP (bun 1.4.2, PORT 3018 then 3017) on a migrated scratch Postgres. Before: origin/main 8a050b5a1, metric absent, nothing counted. After: f997246c8, before=0 after=12"
+    },
+    {
+      "name": "cost of counting one S3 answer (recordS3Answer)",
+      "unit": "ns",
+      "after": 19.6,
+      "n": 2000000,
+      "where": "local",
+      "source": "bun 1.4.2 volapi-bench.ts: 2,000,000 recordS3Answer calls timed with performance.now() on f997246c8 (recordSfsCall: 9.5 ns)"
+    },
+    {
+      "name": "region_state entry per CP process with a full 15-minute ring",
+      "unit": "bytes",
+      "after": 1717,
+      "n": 1,
+      "where": "local",
+      "source": "bun 1.4.2 volapi-bench.ts: JSON of one instance entry after 15 minutes of 1000 S3 answers and 1000 file API calls each, on f997246c8"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/volApiStats.test.ts (11 tests: each threshold, minimum counts, throttle and 501 excluded, p95 from the histogram, window and ring bounds, the check reading the row, the S3 front counting and timing its answers)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/volApiStats.test.ts: 11 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with volumeS3.ts, sharedfsFiles.ts, sharedfsHealth.ts and alert-cron.ts restored from origin/main: SyntaxError: Export named 'noteAnswer' not found in module volumeS3.ts"
+    },
+    {
+      "id": "apps/api/src/sharedfsHealth.test.ts, apps/api/src/vol/sharedfsFiles.test.ts, apps/api/scripts/alert-cron.test.ts (sharedfs_kv_slow thresholds, /stats parsing, file API outcomes counted, run() raising the vol_* alerts with the configured limits, env knobs)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/volApiStats.test.ts src/vol/sharedfsFiles.test.ts src/sharedfsHealth.test.ts scripts/alert-cron.test.ts scripts/alert-cron.budget.test.ts: 229 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same production files restored from origin/main: 210 pass, 6 fail (run() volume alerts, config knobs, sharedfs_kv_slow, /stats parse, file API counting, volApiStats file load)"
+    },
+    {
+      "id": "apps/api/src/vol/volApiStats.int.test.ts (two instances merged into one row through the CP's own client, a silent instance pruned, the check summing them)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:5432/pt_volalerts_scratch bun test src/vol/volApiStats.int.test.ts: 1 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the flush writing sql.json(entry) (the first commit): 0 pass, 1 fail, the CP client refused the object and nothing was written"
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.alert_counters",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target localcp --check volume.s3.alert_counters: PASS (run 20261211T132930-7b55c6)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same check against a CP running origin/main 8a050b5a1 (run 20261211T132742-9a14c0): FAIL, /metrics has no platinum_vol_s3_answers_total"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f997246c895b",
+      "detail": "local CP of the commit on a migrated scratch Postgres: volume.s3.alert_counters PASS; the CP wrote its alert.vol_api_stats entry to region_state within a minute (170 bytes, 12 answers in the minute bucket)",
+      "source": "giga run 20261211T132930-7b55c6; psql SELECT value FROM region_state WHERE key = 'alert.vol_api_stats'",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run from this workstation; the gate runs volume.s3.alert_counters on the lane with the release"
+    },
+    {
+      "what": "production 5xx share, p95 and file API failure rates the thresholds sit against",
+      "why": "no production access for this change; the defaults are env knobs (PT_ALERT_VOL_*) to tune once prod has a week of counts"
+    },
+    {
+      "what": "sharedfs_kv_slow against a live FDB metad",
+      "why": "no metad reachable from this workstation; the thresholds read fields metad /stats already serves (live.commit_ewma_us, txn.grv.p50_us, txn.updates)"
+    }
+  ],
+  "rollback": "Revert the PR on main and promote the revert. No migration or flag; the alert.vol_api_stats region_state row can be deleted afterwards.",
+  "links": [
+    "apps/api/src/vol/volApiStats.ts",
+    "apps/api/scripts/alert-cron.ts",
+    "apps/api/src/sharedfsHealth.ts",
+    "verify/giga/checks_volume_s3.py"
+  ]
+}

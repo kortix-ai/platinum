@@ -32,7 +32,17 @@ const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fo
 // PUBLIC page for a routine drain (2026-10-30, the fast host drained for its
 // slow creates). A draining host that stops heartbeating counts again (a host
 // is down), and quarantined / lost always count: those are faults.
-export const COUNTED_HOST = sql`state <> 'gone'
+//
+// A host still joining ('installing', then 'verifying' until its first self-test
+// passes) is not fleet capacity yet, so it is not counted either. The installer
+// creates the row as 'installing' at its first step and the host sits there through
+// apt, the hypervisor build and its reboot (5-15 min), then in 'verifying' until the
+// self-test boots a sandbox (a first template comes from object storage). Counted,
+// every sample of a new host's install read "some hosts affected", and no operator
+// state avoids it: the bootstrap register refuses every row state but these two.
+// Only the first join puts a host in them (register keeps any later state), and
+// the reconciler already expects no heartbeat from them (EXPECTS_HEARTBEAT).
+export const COUNTED_HOST = sql`state NOT IN ('gone', 'installing', 'verifying')
   AND NOT (state = 'draining' AND last_heartbeat > now() - interval '60 seconds')`;
 
 /** What a sample saw beyond the public detail: the API probe's timings and the counted hosts

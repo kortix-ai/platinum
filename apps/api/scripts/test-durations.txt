@@ -96,7 +96,7 @@
 5 src/vol/driveLogFresh.int.test.ts
 5 src/vol/health.int.test.ts
 5 src/vol/mergeRetention.int.test.ts
-5 src/vol/oneSyncMode.int.test.ts
+5 src/vol/blockDriveOnly.int.test.ts
 5 src/vol/orgStoredBound.int.test.ts
 5 src/vol/sweep.int.test.ts
 5 src/vol/sweepInfraRetry.int.test.ts

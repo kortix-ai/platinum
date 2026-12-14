@@ -132,3 +132,22 @@ export function growTarget(v: { sizeBytes: number; logicalBytes: number; fileCou
   const next = VOL_SIZE_CLASSES_GIB.find((c) => c * GIB > size);
   return next !== undefined && next <= Math.min(ceilingGiB, VOL_GROW_MAX_GIB) ? next * GIB : null;
 }
+
+/** The most of a class a conversion to block may fill: past it the volume is too large to convert. */
+export const CONVERT_MAX_FULLNESS = 0.9;
+
+/**
+ * The size class (GiB) to hold `bytes` in `files` as a block volume, from
+ * `fromGiB` up to `ceilingGiB`: the first one a mount would not grow out of
+ * at once (below GROW_AT_FULLNESS), else the ceiling while it is below
+ * CONVERT_MAX_FULLNESS, else null (too large for a block volume of this org).
+ * Fullness as growTarget counts it: bytes over size, or files over inodes.
+ */
+export function classFor(bytes: number, files: number, fromGiB: number, ceilingGiB: number): number | null {
+  const full = (gib: number) => Math.max(bytes / (gib * GIB), files / ((gib * GIB) / BYTES_PER_INODE));
+  const classes = VOL_SIZE_CLASSES_GIB.filter((c) => c >= fromGiB && c <= ceilingGiB);
+  const roomy = classes.find((c) => full(c) < GROW_AT_FULLNESS);
+  if (roomy !== undefined) return roomy;
+  const top = classes[classes.length - 1];
+  return top !== undefined && full(top) < CONVERT_MAX_FULLNESS ? top : null;
+}

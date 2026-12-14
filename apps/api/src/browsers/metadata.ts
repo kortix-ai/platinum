@@ -34,6 +34,20 @@ export const MetadataBody = z.record(MetadataKey, z.string().min(1, VALUE_MSG).m
   .refine((m) => Object.keys(m).length <= METADATA_MAX_KEYS, { message: `at most ${METADATA_MAX_KEYS} metadata keys` })
   .refine(metadataFits, { message: METADATA_TOO_LARGE });
 
+/**
+ * Keys only the SDK compatibility layer writes (compat/browsers/core/mapping.ts BOOK): a vendor
+ * session's bookkeeping, such as the profile its release saves into. A native create or profile
+ * update carrying one is refused, so no browser holds compat state the compat layer did not set;
+ * the layer's own requests are in-process (internalRequest.ts) and pass.
+ */
+export const RESERVED_METADATA_PREFIX = 'pt.compat.';
+export const reservedMetadataKeys = (m: Metadata | null | undefined): string[] =>
+  Object.keys(m ?? {}).filter((k) => k.startsWith(RESERVED_METADATA_PREFIX));
+export const reservedMetadataRefusal = (keys: string[]) => ({
+  error: `metadata: keys starting with "${RESERVED_METADATA_PREFIX}" are reserved for the SDK compatibility layer (${keys.slice(0, 5).join(', ')})`,
+  code: 'bad_request',
+});
+
 /** The stored tags as reads show them: `{}` for a row that has none. */
 export const metadataView = (m: Metadata | null | undefined): Metadata => m ?? {};
 

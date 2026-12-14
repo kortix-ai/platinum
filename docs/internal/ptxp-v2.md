@@ -325,8 +325,9 @@ Rejected:
 **Make restarts rare, and make the ones that remain resume by intent.**
 
 - **Rare.** CPU, RAM and disk change live (P2, #2036). Idle-stop never fires
-  under a live window or agent (#2031). The remaining causes are host
-  maintenance or loss, idle stop, and machine restore.
+  under a live window or agent (#2031), and never on the primary at all
+  (2026-12-12: it runs until `ptxp stop`). The remaining causes are host
+  maintenance or loss, an extra machine's idle stop, and machine restore.
 - **Session record.** Every 30 s and before a stop, the box agent writes
   `/work/.pt/sessions/<box>.json`, which is saved with work. For each held
   session it records:
@@ -599,8 +600,9 @@ the last step: the user never has to see, choose or name a box.
      days (§5). This step needs metadata `PATCH` (§8 F), so it is P3. Until
      then a superseded machine is never a window's target, and `status -v`
      shows it as `superseded`.
-   - A machine's idle stop follows its role, not its name: 60 min for the
-     primary line and 30 min for an extra machine.
+   - A machine's idle stop follows its role, not its name: none for the
+     primary line (it runs until `ptxp stop`; founder, 2026-12-12) and 30
+     min for an extra machine.
 7. **Migration needs zero action.**
    - The first run of the new `ptxp` turns an existing `default-box` file
      (written by `ptxp use` or `repoint`) into the primary record. It is no

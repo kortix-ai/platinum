@@ -12,6 +12,9 @@ Type=simple
 #   METAD_ARGS=-allow cred,10.0.0.0/8 -files 0.0.0.0:7602 -chunks /var/platinum/sharedfs/chunks
 #     ("cred" refuses a client without a credential; add it only once every metad
 #     reports access.uncredentialed_live 0, see the runbook's access control section)
+#   TLS (off unless METAD_ARGS has -tls prefer|require; docs/internal/sharedfs-deploy.md,
+#   "Encryption in transit"): -tls-dir /etc/platinum/sharedfs-tls (pt-sharedfs tls-cert),
+#   -tls-pins <the lane's pins file> for an https:// -peer
 # metad refuses a store with no shared volumes and no store marker (a wrong DSN,
 # a wiped store). A new deployment's empty store is marked once, before the
 # first start: pt-sharedfs metad-init (same SFS_PG_DSN). A store with volumes

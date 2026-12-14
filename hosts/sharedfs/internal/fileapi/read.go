@@ -76,6 +76,9 @@ func (a *API) dialOpt(vol, at string, create bool, mode string) (*sess, error) {
 // client id.
 func (a *API) dialWith(vol, at string, create bool, cred func(cid string) string) (*sess, error) {
 	nc, err := net.DialTimeout("tcp", a.cfg.Metad, 5*time.Second)
+	if err == nil && a.cfg.TLS != nil {
+		nc, err = a.cfg.TLS.Client(nc, 5*time.Second)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -278,12 +281,22 @@ func joinPath(parts []string) string { return "/" + strings.Join(parts, "/") }
 
 // chunkList: the chunk names of a file version (as of the session's point).
 func (s *sess) chunkList(in *wire2.Inode) ([]string, error) {
+	return s.chunkRange(in, 0, in.NChunks)
+}
+
+// A conversion fetches missing upload blocks by range. Listing every hash
+// on each request would turn a cold file into quadratic metadata traffic.
+func (s *sess) chunkRange(in *wire2.Inode, first, end int) ([]string, error) {
+	end = min(end, in.NChunks)
+	if first >= end {
+		return nil, nil
+	}
 	var shas []string
 	if in.NChunks == 1 && in.C1 != "" {
 		return []string{in.C1}, nil
 	}
-	for len(shas) < in.NChunks {
-		r, err := s.do(wire2.ReqL{Req: wire2.Req{Op: wire2.OGetChunks, Ino: in.Ino, Ver: in.Ver, From: len(shas), Limit: 4096}})
+	for first+len(shas) < end {
+		r, err := s.do(wire2.ReqL{Req: wire2.Req{Op: wire2.OGetChunks, Ino: in.Ino, Ver: in.Ver, From: first + len(shas), Limit: min(4096, end-first-len(shas))}})
 		if err != nil {
 			return nil, err
 		}
@@ -316,19 +329,20 @@ func (a *API) copyRange(ctx context.Context, s *sess, in *wire2.Inode, off, n in
 		_, err := w.Write(in.Inline[off : off+n])
 		return err
 	}
-	shas, err := s.chunkList(in)
+	cs := int64(wire2.ChunkSize)
+	end := off + n
+	first := off / cs
+	shas, err := s.chunkRange(in, int(first), int((end-1)/cs+1))
 	if err != nil {
 		return err
 	}
-	cs := int64(wire2.ChunkSize)
-	end := off + n
 	for pos := off; pos < end; {
 		i := pos / cs
 		cstart := i * cs
 		cend := min(cstart+cs, in.Size)
 		var b []byte
-		if int(i) < len(shas) && shas[i] != "" {
-			if b, err = a.getChunk(ctx, s.org, shas[i]); err != nil {
+		if k := i - first; int(k) < len(shas) && shas[k] != "" {
+			if b, err = a.getChunk(ctx, s.org, shas[k]); err != nil {
 				return err
 			}
 		}

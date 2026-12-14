@@ -10,7 +10,8 @@ import { db } from '../db/client';
 import { regionState } from '../db/schema';
 import { sendEmail } from '../email/client';
 import { renderUsageEmail } from '../email/templates/usageLimit';
-import { orgStoredBytes } from './service';
+import { retentionDb } from '../retentionDb';
+import { orgStoredBytes, orgStoredUpperBound } from './service';
 
 const GIB = 1024 ** 3;
 const LEVELS = [70, 90];
@@ -19,6 +20,21 @@ const RESET_GAP_PCT = 5;
 const WATCH_FROM = 0.5;
 
 export type StoredAlert = { orgId: string; pct: number; usedGiB: number; limitGiB: number };
+
+/**
+ * How a pass reads an org's stored bytes. `exact` sums every counted volume's uploads since its sweep: for an
+ * org with many volumes that is tens of seconds of disk reads (prod 2026-12-07, 29 s each, on the request
+ * pool). So it runs on the background client, never the request pool, and only when `bound` cannot settle the
+ * org: the growth snapshot's number is never below the exact one, so a bound under the first level proves the
+ * exact number is under it too.
+ */
+export type StoredReads = { bound: (orgId: string) => Promise<number | null>; exact: (orgId: string) => Promise<number> };
+export const STORED_READS: StoredReads = {
+  bound: (orgId) => orgStoredUpperBound(orgId),
+  exact: (orgId) => orgStoredBytes(orgId, retentionDb()),
+};
+
+const pctOf = (bytes: number, limitGiB: number) => Math.floor((bytes / (limitGiB * GIB)) * 100);
 
 /** The level to record at `pct`, and whether reaching it is a mail. */
 export function nextStoredLevel(prev: number, pct: number): { level: number; mail: boolean } {
@@ -51,7 +67,9 @@ async function mailOwners(a: StoredAlert): Promise<boolean> {
 }
 
 /** One pass over the region's orgs. A mail not sent records nothing, so the next pass tries again. */
-export async function runStoredBudgetAlerts(mail: (a: StoredAlert) => Promise<boolean> = mailOwners): Promise<{ mailed: number }> {
+export async function runStoredBudgetAlerts(
+  mail: (a: StoredAlert) => Promise<boolean> = mailOwners, reads: StoredReads = STORED_READS,
+): Promise<{ mailed: number }> {
   const rows = await db.execute(sql`
     SELECT u.org_id, u.unique_bytes, s.value->>'level' AS level
       FROM volume_org_usage u LEFT JOIN region_state s ON s.key = 'vol.stored_alert.' || u.org_id`) as any[];
@@ -61,8 +79,14 @@ export async function runStoredBudgetAlerts(mail: (a: StoredAlert) => Promise<bo
     const prev = Number(r.level ?? 0);
     if (limitGiB === null || (!prev && Number(r.unique_bytes) < limitGiB * GIB * WATCH_FROM)) continue;
     try {
-      const used = await orgStoredBytes(r.org_id);
-      const pct = Math.floor((used / (limitGiB * GIB)) * 100);
+      // Nothing on record, so no level to come back down from: the only change a pass can make is a mail at the
+      // first level, and a bound under it rules that out without the exact read.
+      if (!prev) {
+        const bound = await reads.bound(r.org_id);
+        if (bound !== null && !nextStoredLevel(0, pctOf(bound, limitGiB)).mail) continue;
+      }
+      const used = await reads.exact(r.org_id);
+      const pct = pctOf(used, limitGiB);
       const next = nextStoredLevel(prev, pct);
       if (next.level === prev) continue;
       if (next.mail && !(await mail({ orgId: r.org_id, pct, usedGiB: used / GIB, limitGiB }))) continue;

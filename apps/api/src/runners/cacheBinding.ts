@@ -25,6 +25,12 @@ export type CacheBinding = {
   ownerId: number;
   repo: string;
   runnerName: string;
+  /**
+   * The VM's runner takes its repository's jobs alone (repository scope).
+   * False: an organization's runner, which the host's git warm cache serves
+   * only once `jobId` says which repository its job is of.
+   */
+  repoOnly: boolean;
   enriched: boolean;
   jobId: number | null;
   runId: number | null;
@@ -80,10 +86,16 @@ export async function cacheBindingFor(hostId: string, ip: string): Promise<Cache
   // repository has taken since must not hand this VM that repository's cache.
   const repoName = job ? job.repo : vm.repo;
   const recordedId = job ? job.repoId : vm.repoId;
-  const [repo] = await db.select({ repoId: runnerRepos.repoId, ownerId: runnerRepos.ownerId, defaultBranch: runnerRepos.defaultBranch })
-    .from(runnerRepos).where(and(eq(runnerRepos.orgId, vm.orgId),
-      recordedId !== null ? eq(runnerRepos.repoId, recordedId) : eq(runnerRepos.fullName, repoName))).limit(1);
+  const repoCols = { repoId: runnerRepos.repoId, ownerId: runnerRepos.ownerId, defaultBranch: runnerRepos.defaultBranch, ownerType: runnerRepos.ownerType, stickyDisk: runnerRepos.stickyDisk };
+  const repoRow = (id: number | null, name: string) => db.select(repoCols).from(runnerRepos)
+    .where(and(eq(runnerRepos.orgId, vm.orgId), id !== null ? eq(runnerRepos.repoId, id) : eq(runnerRepos.fullName, name))).limit(1);
+  const [repo] = await repoRow(recordedId, repoName);
   if (!repo || repo.repoId === null || repo.ownerId === null) return null;
+  // The scope the VM's runner registered with is its own repository's
+  // (controller.ts runnerScope): an organization's unless the owner is a
+  // user or the repository has a sticky disk. Not known: an organization's.
+  const own = !job || (vm.repoId !== null ? vm.repoId === repo.repoId : vm.repo === repoName) ? repo : (await repoRow(vm.repoId, vm.repo))[0];
+  const repoOnly = !!own && (own.stickyDisk || own.ownerType !== 'Organization');
   const [run] = job
     ? await db.select({ event: runnerRuns.event, headSha: runnerRuns.headSha, prNumber: runnerRuns.prNumber })
       .from(runnerRuns).where(and(eq(runnerRuns.orgId, vm.orgId), eq(runnerRuns.id, job.runId))).limit(1)
@@ -92,7 +104,7 @@ export async function cacheBindingFor(hostId: string, ip: string): Promise<Cache
   const ref = run?.prNumber != null && event?.startsWith('pull_request') ? `refs/pull/${run.prNumber}/merge`
     : job?.headBranch ? `refs/heads/${job.headBranch}` : null;
   return {
-    sandboxId: vm.sandboxId, orgId: vm.orgId, repoId: repo.repoId, ownerId: repo.ownerId, repo: repoName, runnerName: vm.runnerName,
+    sandboxId: vm.sandboxId, orgId: vm.orgId, repoId: repo.repoId, ownerId: repo.ownerId, repo: repoName, runnerName: vm.runnerName, repoOnly,
     // The write gate needs the event, which only the run carries.
     enriched: !!job && !!event,
     jobId: job?.id ?? null, runId: job?.runId ?? null, event,

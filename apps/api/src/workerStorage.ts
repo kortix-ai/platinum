@@ -21,8 +21,8 @@
 //
 // A worker's folder is the tenant's own: what a credential can do here is what
 // celld itself does there, and the worst it can reach is that worker's state.
-import { createHmac } from 'node:crypto';
-import { awsEncode, credentialKey, parseSigV4, signingKeyIfValid } from './sigv4';
+import { awsEncode, parseSigV4, signingKeyIfValid } from './sigv4';
+import { mintScoped, scopedGrantOf, scopedSecret } from './scopedCredential';
 import { isNull, and, eq } from 'drizzle-orm';
 
 export const WORKER_STORAGE_PATH = '/v1/worker-storage';
@@ -41,32 +41,10 @@ const ORG = /^[A-Za-z0-9_-]{1,128}$/;
 // the secret a signature has to be made with. Revocation is the expiry, the
 // minting API key (a credential minted by a key dies with that key), and the
 // Worker itself: deleting it revokes every credential issued before the delete.
+// The mechanism is scopedCredential.ts, shared with the volume S3 API's scoped
+// credentials; a Worker's id and secret are byte for byte what they were.
 
-function signingKey(): Buffer {
-  return credentialKey('platinum/worker-storage/v1');
-}
-
-const B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-function b32encode(bytes: Uint8Array): string {
-  let out = '', bits = 0, acc = 0;
-  for (const b of bytes) {
-    acc = (acc << 8) | b; bits += 8;
-    while (bits >= 5) { out += B32[(acc >> (bits - 5)) & 31]; bits -= 5; }
-  }
-  if (bits > 0) out += B32[(acc << (5 - bits)) & 31];
-  return out;
-}
-function b32decode(s: string): Uint8Array | null {
-  const out: number[] = [];
-  let bits = 0, acc = 0;
-  for (const ch of s) {
-    const v = B32.indexOf(ch);
-    if (v < 0) return null;
-    acc = (acc << 5) | v; bits += 5;
-    if (bits >= 8) { out.push((acc >> (bits - 8)) & 255); bits -= 8; }
-  }
-  return new Uint8Array(out);
-}
+const KIND = { prefix: AKID_PREFIX, purpose: 'platinum/worker-storage/v1' } as const;
 
 export type WorkerStorageGrant = {
   orgId: string;
@@ -83,26 +61,17 @@ export type WorkerStorageGrant = {
 
 export function mintWorkerStorageCredential(g: WorkerStorageGrant) {
   if (!ORG.test(g.orgId) || !WORKER.test(g.worker)) throw new Error('unusable org or worker for a storage credential');
-  const payload = JSON.stringify({ o: g.orgId, w: g.worker, x: g.expiresAt, k: g.apiKeyId, u: g.userId, i: g.issuedAt ?? Date.now() });
-  const accessKeyId = AKID_PREFIX + b32encode(new TextEncoder().encode(payload));
-  return { accessKeyId, secretAccessKey: secretFor(accessKeyId) };
+  return mintScoped(KIND, { o: g.orgId, w: g.worker, x: g.expiresAt, k: g.apiKeyId, u: g.userId, i: g.issuedAt ?? Date.now() });
 }
 
-function secretFor(accessKeyId: string): string {
-  return createHmac('sha256', signingKey()).update(accessKeyId).digest('hex');
-}
+const secretFor = (accessKeyId: string): string => scopedSecret(KIND, accessKeyId);
 
 /** The grant an access key id names, or null. Does NOT check the expiry or the signature. */
 export function parseWorkerStorageAccessKey(accessKeyId: string): WorkerStorageGrant | null {
-  if (!accessKeyId.startsWith(AKID_PREFIX)) return null;
-  const raw = b32decode(accessKeyId.slice(AKID_PREFIX.length));
-  if (!raw) return null;
-  try {
-    const p = JSON.parse(new TextDecoder().decode(raw));
-    if (typeof p?.o !== 'string' || !ORG.test(p.o) || typeof p?.w !== 'string' || !WORKER.test(p.w) || !Number.isSafeInteger(p?.x)) return null;
-    const issuedAt = Number.isSafeInteger(p.i) && p.i > 0 ? p.i : (p.x - CREDENTIAL_TTL_MAX_S) * 1000;
-    return { orgId: p.o, worker: p.w, expiresAt: p.x, apiKeyId: typeof p.k === 'string' ? p.k : null, userId: typeof p.u === 'string' ? p.u : null, issuedAt };
-  } catch { return null; }
+  const p: any = scopedGrantOf(KIND, accessKeyId);
+  if (!p || typeof p.o !== 'string' || !ORG.test(p.o) || typeof p.w !== 'string' || !WORKER.test(p.w) || !Number.isSafeInteger(p.x)) return null;
+  const issuedAt = Number.isSafeInteger(p.i) && p.i > 0 ? p.i : (p.x - CREDENTIAL_TTL_MAX_S) * 1000;
+  return { orgId: p.o, worker: p.w, expiresAt: p.x, apiKeyId: typeof p.k === 'string' ? p.k : null, userId: typeof p.u === 'string' ? p.u : null, issuedAt };
 }
 
 /** A credential issued at or before its Worker's last deletion names a Worker that no longer exists. */

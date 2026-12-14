@@ -1,6 +1,8 @@
 # Chunk catalog: the refs table, and retiring `volume_chunks`
 
-Code: `apps/api/src/vol/chunks.ts`, `apps/api/src/vol/chunkCatalogCopy.ts`, migration `0211_vol_chunk_refs`.
+Code: `apps/api/src/vol/chunks.ts`, migration `0211_vol_chunk_refs`.
+
+**Status (2026-12-05).** On prod `volume_chunks` has been renamed and dropped, and the CP logged `[vol] chunk catalog: volume_chunks is gone; claims ask volume_chunk_refs alone` with no errors. The CP code no longer reads, writes, copies or checks for `volume_chunks`; the copy job (`chunkCatalogCopy.ts`) and the legacy filter are deleted. Other databases (staging, US, local) may still hold the table: nothing touches it. The one step left is the schema follow-up (see the runbook, step 6).
 
 ## Why
 
@@ -24,8 +26,10 @@ Here is where the churn comes from, reading the code:
 The model is `chunkbench/bench.ts` (scratch): a 1/40 copy of prod with 3.98 M legacy rows and 256 chunks a pack. One day is 288 checkpoints, with the day's pack writes and sweeps spread over them and a 10% duplicate-report share. It ran on PG 16 with `wal_compression=off`, and the numbers above are ×40. At 1/40 scale the legacy table is 1,771 MB (660 MB of it PK) and the refs table holding the same sample is 24.6 MB (9.2 MB PK).
 
 - **`volume_chunk_refs`.** It has `bytea` shas and only the ref: no state, owner or `updated_at`. A report inserts `ON CONFLICT DO NOTHING`, which locks nothing. A row is never updated, only deleted with its pack.
-- **`volume_chunks`.** It is read beside the refs table, through its own filter (its old snapshot file), until it is retired. Nothing inserts into it. `forgetPacks` and gone packs delete from both tables.
-- **The copy job.** It runs on the region leader, 30 min after start. Each batch, on the volume reapers' client (never the request pool), copies one 256-page range of the legacy table's sample (hooks, plus each pack's first chunk by `(frame_off, frame_at)`) and moves a cursor (`volume_chunk_copy`) in the same transaction. So it is resumable, and two processes never copy the same range. Prod: ~27 k batches, ~3.1 M rows, ~2.1 GB of WAL once, a few hours at a pace of at most a fifth of one connection.
+The next three bullets describe the transition, which is over (see Status):
+
+- **`volume_chunks`.** It was read beside the refs table, through its own filter (its old snapshot file), until it was retired. Nothing inserted into it. `forgetPacks` and gone packs deleted from both tables.
+- **The copy job.** It ran on the region leader, 30 min after start. Each batch, on the volume reapers' client (never the request pool), copies one 256-page range of the legacy table's sample (hooks, plus each pack's first chunk by `(frame_off, frame_at)`) and moves a cursor (`volume_chunk_copy`) in the same transaction. So it is resumable, and two processes never copy the same range. Prod: ~27 k batches, ~3.1 M rows, ~2.1 GB of WAL once, a few hours at a pace of at most a fifth of one connection.
 - **Retiring.** `ALTER TABLE volume_chunks RENAME` takes no time and can be undone. A later `DROP` writes no WAL per row (the bench measured 94 KB). Calls notice through `to_regclass` (checked at most once a minute, never on a request's path) or through a statement failing with 42P01, which is retried once without the table.
 
 These alternatives were weighed and not built:
@@ -59,14 +63,14 @@ The follow-up is a reconcile: per org, the sweep already lists every pack, so it
 ## Invariants (tests: `chunkCatalogRefs.int.test.ts`, `chunks.int.test.ts`, `sweepChunked.test.ts`)
 
 1. There is at most one refs row per `(org, sha)`, and the first report wins. This holds under two control planes writing at once.
-2. A refs row names the pack its writer reported, and a claim answers with that ref. A refs row wins over a legacy row of the same sha.
-3. Once `forgetPacks(pack)` returns, neither table holds a row naming the pack. A copy batch in flight holds `CATALOG_COPY_LOCK`, and `forgetPacks` waits for it and deletes the copies too. Without the lock, the deterministic test leaves a copy behind.
-4. Every kept legacy pack's hooks and anchor reach the refs table. A forgotten pack's never do.
+2. A refs row names the pack its writer reported, and a claim answers with that ref.
+3. Once `forgetPacks(pack)` returns, no refs row names the pack.
+4. (Retired with the copy job: every kept legacy pack's hooks and anchor reached the refs table.)
 5. The catalog decides nothing GC keeps or deletes. The sweep's live set comes from the recipes that retained commits, shared volumes and pending intents reach. A writer claims every pack it reuses in the object store (`claimPack`) before a recipe names it. A stale row costs an upload, never data.
 
 ## Prod runbook
 
-Run each step only on Allen's go. None of it has been run on prod.
+Run each step only on Allen's go. Steps 1-5 are done on prod (rename and drop on 2026-12-05); step 6 is left.
 
 1. **Migrate before deploy.** Run `bun run db:migrate`, which applies `0211_vol_chunk_refs`: two new empty tables and one index, no lock on `volume_chunks`.
 2. **Deploy the CP.** Claims read both tables, and reports go to the refs table. Old hosts need nothing: the routes and bodies are unchanged.
@@ -74,6 +78,7 @@ Run each step only on Allen's go. None of it has been run on prod.
 4. **Retire.** Do this when the copy is done and every ready host runs a host-agent with the sampled catalog (#3585: claims ask hooks and run breaks and read pack footers). Hosts older than that claim every chunk, and would lose the legacy table's non-sample hits.
    `SET lock_timeout = '5s'; ALTER TABLE volume_chunks RENAME TO volume_chunks_retired;`
    Every CP stops using it within a minute. To undo, rename it back.
-5. **Drop.** A few days later, with no dedup regression in the `[vol] catalog:` lines (`already stored`): `DROP TABLE volume_chunks_retired;`. That frees 89 GB with ~no WAL. A later PR removes the legacy code and `schema.ts`'s `volumeChunks` and adds `DROP TABLE IF EXISTS volume_chunks`.
+5. **Drop.** A few days later, with no dedup regression in the `[vol] catalog:` lines (`already stored`): `DROP TABLE volume_chunks_retired;`. That frees 89 GB with ~no WAL. Done on prod 2026-12-05. The legacy code (claims, `forgetPacks` and the reaper on the old table, the legacy filter, the copy job) is then removed; that change works whether or not the table exists.
+6. **Schema follow-up (left).** Once the code-removal change is deployed everywhere, one PR removes `volumeChunks` and `volumeChunkCopy` from `schema.ts` and their entries from `db/ownership.ts`, and adds a migration with `DROP TABLE IF EXISTS volume_chunks, volume_chunk_copy` (and `volume_chunks_retired` where a rename was left behind). The hand-written `apps/api/migrations/2026-11-22-volume-chunks-autovacuum.sql` runs an unguarded `ALTER TABLE volume_chunks`, so it fails on a database without the table; guard or retire it in the same PR.
 
-**Rollback.** A CP before this one writes `volume_chunks` again. Rows it reports while it runs go only there. Once this code is back, re-run the copy with `DELETE FROM volume_chunk_copy;`. The copy is idempotent.
+**Rollback.** There is no rollback to the legacy table any more: the CP no longer reads it, and a CP before the code removal would find it gone and use the refs table alone.

@@ -87,3 +87,14 @@ regexes = ['''^-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PRIVATE 
 [[allowlists]]
 description = "The public domain-separation label the edge's route-hint key is derived under (apps/edge/src/routeHint.ts ROUTE_HINT_LABEL, #3249). A fixed, published string, not a credential: the key is HMAC-SHA256 of this label keyed by EDGE_HMAC_SECRET."
 regexes = ['''^platinum-route-hint-v1$''']
+
+[[allowlists]]
+description = """
+apps/api/src/scopedCredential.test.ts: the import name scopedVolumeS3Secret, and the
+known-answer Worker storage secret derived from the dummy PT_BAUTH_SECRET 'vector-secret'
+in that test (not a credential of any deployment).
+"""
+regexes = [
+  '''^scopedVolumeS3Secret$''',
+  '''^5556a9aa77919239604754c72732bad31c83af6d009961c2dc7a97ea4dad02ba$''',
+]

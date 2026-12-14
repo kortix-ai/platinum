@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-flush-pacing",
+  "pr": 4523,
+  "commit": "6cd0e580db7fbe9f4a646e466427c242feeeab27",
+  "claim": "After simulated 400 ms freezes on Drive, the median shortest writable interval rose from 62.8 ms to 401.1 ms.",
+  "metrics": [
+    {
+      "name": "median_shortest_unfrozen_interval",
+      "unit": "ms",
+      "before": 62.813375,
+      "after": 401.102073,
+      "n": 3,
+      "where": "bench",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test ./internal/vold -count=3 -run '^TestDriveFlushStorm' -v"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestDriveFlushStormLeavesTimeForWriters",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOMAXPROCS=2 go test ./internal/vold -count=3 -run '^TestDriveFlushStorm' -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "All three runs failed the 320 ms floor. The shortest intervals were 62.8, 59.1 and 99.9 ms."
+    },
+    {
+      "id": "verify/giga/checks_volume_flush.py::volume.parallel_flush",
+      "kind": "giga",
+      "command": "python3 runner.py invoking checks_volume_flush.parallel_flush with the local rig context and existing runner template",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "6cd0e580db7fbe9f4a646e466427c242feeeab27",
+      "detail": "Linux Go 1.26.10 with the switch enabled in the test. The three shortest writer intervals were 400.9, 401.2 and 401.1 ms. Each run had at least three freezes.",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test ./internal/vold -count=3 -run '^TestDriveFlushStorm' -v",
+      "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "6cd0e580db7fbe9f4a646e466427c242feeeab27",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test -c -race -o ../vold.race ./internal/vold && cd .. && TMPDIR=$(mktemp -d /dev/shm/kws-pace.XXXXXXXX) ./vold.race -test.v -test.run '^Test(DriveFlushStormLeavesTimeForWriters|FlushPaceHoldsAgainstAFlaglessWake|FlushPaceSkippedUnderBackpressure|ExplicitCommitIsNotFlushPaced|FlushCommitsArePacedByFreezeTime)$' -test.count=3",
+      "detail": "All 15 race-instrumented test cases passed on Linux using temporary memory-backed files. Shortest Drive writer windows were 400.9, 401.6 and 401.4 ms. This also exercised the backpressure bypass, explicit commits and a wake without a flush flag.",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Live writer latency with pacing enabled",
+      "why": "The rig ran its installed daemon. Its 512 synced writes verified readback only. The simulated guest isolates the scheduler."
+    },
+    {
+      "what": "Pre-production gate",
+      "why": "The release lane was not changed for this isolated host benchmark."
+    }
+  ],
+  "rollback": "Unset PT_VOL_DRIVE_FLUSH_PACING for new daemon loops or revert the scheduler change."
+}

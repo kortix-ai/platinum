@@ -1,0 +1,93 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sync-mode-ignored",
+  "pr": 4398,
+  "commit": "21af31a9b8fa985b52063c1a9a513ba8a9c2e50c",
+  "claim": "Every new block volume and data-volume fork is drive for every org: of 3 creates asking for sync_mode \"git\" (POST, PUT, fork), 0 are made in it, down from 3; a junk sync_mode is a 201, not a 400.",
+  "metrics": [
+    {
+      "name": "new volumes made in sync_mode \"git\" out of 3 creates that ask for it (POST, PUT, fork of a git volume)",
+      "unit": "volumes",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<scratch Postgres 16, bun run db:migrate> bun test src/vol/blockDriveOnly.int.test.ts (bun, macOS, 2026-12-10). Before = an origin/main 6639c3e09 copy (git archive of apps/api, apps/edge, hosts) with this PR's test file: the PUT, POST and fork cases fail on sync_mode git (Expected drive); after = this commit: 8 pass"
+    },
+    {
+      "name": "HTTP status of POST /v1/volumes with sync_mode \"nope\"",
+      "unit": "status",
+      "before": 400,
+      "after": 201,
+      "n": 1,
+      "where": "local",
+      "source": "the POST case of src/vol/blockDriveOnly.int.test.ts, same runs as above; before is api/volumes.ts on origin/main 6639c3e09 (sync_mode must be \"drive\" or \"git\")"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/vol/blockDriveOnly.int.test.ts (PostgreSQL 16, 9 pass, 139 assertions)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before adding the move lease check, rollback returned converted while a Drive-to-Shared run owned the volume. Eight cases passed and one failed."
+    },
+    {
+      "id": "apps/api volume neighbours",
+      "kind": "integration",
+      "command": "cd apps/api && bun test, one file per process: vol/service.int 3/0, vol/health.int 14/0, volcache/volcache.int 13/0, vol/commits.int 26/0, vol/policy 10/0, openapi/requestBodies 5/0; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages sdk-ts, sdk-py, mcp, cli",
+      "kind": "unit",
+      "command": "sdk-ts bun test test/volumes.test.ts 38/0; sdk-py pytest tests/test_volumes.py 39 passed; mcp bun test 310/0; cli bun test 361/0; apps/web bun run typecheck clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_sync_mode.py::volume.sync_mode_ignored",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig4429 --match volume.sync_mode_ignored --parallel 1, CP built from 1b54c6e09 on dev rig em-trusting-jang: CP on :3790 (own Postgres 16, migrated with db:migrate and the hand-written migrations) and a real host agent: run 20261211T090840-8c4b55, PASS",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "same command with the CP built from origin/main ab9119a7b (run 20261211T090845-f0a2d0): FAIL, POST sync_mode='git' made type 'block' sync_mode 'git', wanted block/drive"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "21af31a9b8fa985b52063c1a9a513ba8a9c2e50c",
+      "result": "pass",
+      "detail": "9 mode tests, 20 conversion and retention tests, 35 history tests and 3 DB egress checks passed. The history suite used an isolated filesystem for its free-space reserve.",
+      "source": "Local Bun 1.4.2 and PostgreSQL 16 with both migration lanes"
+    },
+    {
+      "kind": "ci",
+      "commit": "9c5b723f885343e3b8bb55d98e784747dbdd4585",
+      "result": "pass",
+      "detail": "Local run on a developer machine of the touched and neighbouring suites on this commit: 244 API test files one per process, 0 failures from this change; the failures seen (sweep*, scrub.int, platformSweep.int, sharedfsHistory.int) stop at the local disk floor or also fail on an origin/main copy here",
+      "source": "apps/api on this commit, scratch Postgres 16 with bun run db:migrate, each file in its own bun process"
+    },
+    {
+      "kind": "giga",
+      "commit": "1b54c6e09fc1d6655e300211f19cc637a711e410",
+      "result": "pass",
+      "detail": "volume.sync_mode_ignored passed live against a CP built from this head: 1 pass, 0 fail; it also passed against a CP built from #4429's 1958e01b8 (run 20261211T090628-059424).",
+      "source": "giga run 20261211T090840-8c4b55 on dev rig em-trusting-jang: CP on :3790 (own Postgres 16, migrated with db:migrate and the hand-written migrations) and a real host agent"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this head",
+      "why": "The change is control-plane request handling and one column default; the gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Migration 0260 changes the default only. Before reverting, ensure older readers accept explicit Git requests for volumes already created as Drive. Otherwise reopening them can return sync_mode_mismatch.",
+  "links": [
+    "apps/api/src/vol/blockDriveOnly.int.test.ts",
+    "apps/api/drizzle/migrations/0260_vol_sync_mode_default_drive.sql"
+  ]
+}

@@ -262,7 +262,7 @@ export async function recordPaymentMethod(args: {
   }
   const card = toCard(rows[0]);
   void grantCardMilestone(card.orgId);   // one-time card-linked bonus (new event)
-  void maybeEvaluateOrg(card.orgId);      // a saved card may unlock the next tier
+  void maybeEvaluateOrg(card.orgId);      // a ladder rung may ask for a saved card (the default ladder has none)
   await withCardLock(card.orgId, (tx) => healDefault(tx, card.orgId));
   const fresh = await getPaymentMethod(card.orgId, card.id);
   return fresh ?? card;
@@ -707,8 +707,9 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
     },
   });
 
-  // Removing a card can revoke tier qualification (t2 needs a card on file), so
-  // reclaim promptly instead of waiting for the sweep.
+  // Removing a card can revoke tier qualification when a ladder rung asks for a
+  // card on file (the default ladder has none), so reclaim promptly instead of
+  // waiting for the sweep.
   void maybeEvaluateOrg(orgId);
 
   return {

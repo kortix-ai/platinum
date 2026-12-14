@@ -20,7 +20,7 @@ export async function regionalCreate(c: Context, requested: string | undefined, 
   }
   if (servedHere(region)) return null;
   if (c.req.header(PROXY_HEADER) === '1') return c.json({ error: 'regional routing loop', code: 'region_loop' }, 502);
-  return forwardCreateToRegion(c, apiOriginForRegion(region));
+  return forwardCreateToRegion(c, apiOriginForRegion(region), region);
 }
 
 /** Call only after template ownership is checked. Cancellation and deletion

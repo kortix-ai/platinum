@@ -29,12 +29,13 @@ import (
 const walkCursorPrefix = "w1."
 
 type walker struct {
-	s      *sess
-	limit  int
-	refuse bool // past limit: 413 (the whole tree or nothing), not a page
-	out    []Entry
-	rel    []string // the last entry's path below the listed folder
-	more   bool     // an entry past limit exists
+	conversion bool
+	s          *sess
+	limit      int
+	refuse     bool // past limit: 413 (the whole tree or nothing), not a page
+	out        []Entry
+	rel        []string // the last entry's path below the listed folder
+	more       bool     // an entry past limit exists
 }
 
 // next: the cursor after the page (nil at the end).
@@ -104,6 +105,11 @@ func (w *walker) walkIn(ino uint64, prefix string, rel, after []string) (bool, e
 			return false, err
 		}
 		for i, d := range ds {
+			// A mount can create names that look like temporary uploads.
+			// Never certify a conversion from a silently filtered listing.
+			if w.conversion && (strings.HasPrefix(d.Name, tmpPrefix) || ins[i] == nil) {
+				return false, aerr(409, "incomplete_listing", "cannot convert an incomplete directory or reserved upload name")
+			}
 			if hidden(d.Name) || ins[i] == nil {
 				continue
 			}

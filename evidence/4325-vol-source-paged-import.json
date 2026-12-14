@@ -1,0 +1,266 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-source-paged-import",
+  "pr": 4325,
+  "commit": "06d4234008bc8d7beffd4582e993e6d5a92e2729",
+  "claim": "A bucket imports into a shared volume page by page and resumes after a crash: 50,001 objects in 148 s with a mid-run kill, all verified, each with its source Content-Type over S3.",
+  "metrics": [
+    {
+      "name": "objects imported into a shared volume, worker SIGKILLed mid-run and resumed by a second worker",
+      "unit": "objects",
+      "after": 50001,
+      "n": 50001,
+      "where": "bench",
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251b SFS_PG_DSN=postgres://127.0.0.1:55491/vs_fresh_0251b BENCH_KV=pg BENCH_SMALL=50000 BENCH_LARGE=1 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=8 BENCH_KILL_AFTER_MS=3000 bun scripts/vol-source-scale-bench.ts run on 06d423400 (Postgres 17, MinIO 2025.7.23 pinned image, metad -kv pg from this tree)"
+    },
+    {
+      "name": "import throughput with the kill and resume included",
+      "unit": "objects/s",
+      "after": 337.0,
+      "n": 50001,
+      "where": "bench",
+      "source": "same run: 50,001 objects / 148.4 s wall (73.1 s to the kill at 25,000 scanned, 75.3 s after the resume); 4.48 MB/s"
+    },
+    {
+      "name": "objects copied a second time after the kill (the batch in flight was adopted as already written)",
+      "unit": "objects",
+      "after": 0,
+      "n": 142,
+      "where": "bench",
+      "source": "same run: volume_source_runs copied 49,859 + unchanged 142 = 50,001 scanned; verify then matched all 50,001"
+    },
+    {
+      "name": "objects whose volume file matched the bucket (count, size, MD5) in the verify run",
+      "unit": "objects",
+      "after": 50001,
+      "n": 50001,
+      "where": "bench",
+      "source": "same run, direction verify: summary {objects: 50001, md5_checked: 50001}, failed 0, 60.5 s"
+    },
+    {
+      "name": "peak RSS of the worker process running the import",
+      "unit": "MiB",
+      "after": 191,
+      "n": 2,
+      "where": "bench",
+      "source": "same run: the maximum VmRSS read from /proc/PID/status of each worker every 200 ms"
+    },
+    {
+      "name": "state DB bytes per record row (heap + index), volume_source_objects",
+      "unit": "bytes",
+      "after": 400,
+      "n": 50001,
+      "where": "bench",
+      "source": "same run: pg_relation_size + pg_indexes_size of volume_source_objects / count(*) = 247 + 153; 700,000 rows extrapolate to 267 MiB"
+    },
+    {
+      "name": "bucket GETs to import one 5 MiB and one small object into a shared volume",
+      "unit": "requests",
+      "before": 8,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts -t 'read from the bucket once'; before: the same test file on c3387d4d6"
+    },
+    {
+      "name": "metad puts of 2.5 KB files at 16k-20k files in the volume, memory store vs Postgres store",
+      "unit": "files/s",
+      "before": 80,
+      "after": 406,
+      "n": 4000,
+      "where": "local",
+      "where_before": "local",
+      "where_after": "local",
+      "source": ".agentwork micro-benchmark through apps/api/src/vol/sharedfsFiles.ts put(): metad -kv mem (before) vs -kv pg (after); explains why the -kv mem run of the same bench took 925 s (54 objects/s)"
+    },
+    {
+      "name": "imported objects with an S3 record (source Content-Type on GET/HEAD), adopted ones included",
+      "unit": "objects",
+      "before": 0,
+      "after": 50001,
+      "n": 50001,
+      "where": "bench",
+      "source": "same run: SELECT count(*), count(*) FILTER (WHERE origin = 'import') FROM volume_s3_objects WHERE volume_id = 'vol_bench_01m99rt2nd8kf12d4h6c9p7h6b' -> 50001, 50001; before: feat(vol-source) at 241d7e544 wrote none"
+    },
+    {
+      "name": "longest statement deleting a disconnected source's 700,000 record rows, and where it runs",
+      "unit": "ms",
+      "before": 938,
+      "after": 67,
+      "n": 700000,
+      "where": "local",
+      "source": "vs_fresh_0251b, 700,000 generated rows per source: before, psql \\\\timing DELETE FROM volume_source_objects WHERE source_id = 'vsrc_PURGEBEFORE' (one statement, inside the disconnect request); after, purgeSourceRecords('vsrc_PURGEAFTER') after the response: 140 statements of 5,000 rows, 4,203 ms in all, the longest 67 ms. The 30 s statement timeout was not reached locally (no concurrent load)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/source/sharedfsSide.test.ts: a volume of more than 50,000 entries imports",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts (14/14)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on c3387d4d6 with the new test file: the import throws SourceError source_too_large (the 50,000-entry whole-tree listing)"
+    },
+    {
+      "id": "apps/api/src/vol/source/sharedfsSide.test.ts: a change by another writer right after the batch lands is still seen",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts -t 'another writer right after'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on c3387d4d6: the second import overwrote the other writer's same-size, same-mtime edit (expected 'v2', received 'v3')"
+    },
+    {
+      "id": "apps/api/src/vol/source/providers.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/providers.test.ts (9/9)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on c3387d4d6: 4 of 9 fail (an endpoint with a path refused, session_token dropped, a 1,025-character key accepted check, NoSuchKey not mapped to source_object_gone)"
+    },
+    {
+      "id": "apps/api/src/vol/source/scale.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_TEST_S3_ENDPOINT=http://127.0.0.1:19300 bun test src/vol/source/scale.int.test.ts (12/12): time-slice yield and resume, 2 running runs per org, cancel then resume, lapsed-lease resume at the checkpoint, credit check, verify, SigV4 with a session token through a gateway serving S3 under /storage/v1/s3, stored keys that no longer open",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with drive()'s key-open guard removed: the case 'a run whose stored keys no longer open fails at once' times out after 20 s, the run left running until its lease lapses"
+    },
+    {
+      "id": "apps/api/src/vol/source/s3Meta.int.test.ts: an object imported into a shared volume answers S3 GET and HEAD with its source Content-Type",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/s3Meta.int.test.ts (3/3; real metad, the volume S3 front, Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the run's meta sink unset in service.ts: HEAD /vsmeta-PID/img/photo answered application/octet-stream, expected image/png"
+    },
+    {
+      "id": "apps/api/src/vol/source/sharedfsSide.test.ts: a crash after the files were written keeps their source Content-Type",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts -t 'crash after the files'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with 61630e0c5's mover.ts change reverted: the meta sink received nothing for the adopted files (expected 2 rows, received [])"
+    },
+    {
+      "id": "apps/api/src/vol/source: mover, sync, keys, sharedfsSeam (real metad), routes.int, disconnect.int",
+      "kind": "integration",
+      "command": "cd apps/api && one bun test process per file on 06d423400: mover 21/21, sync 45/45, keys 3/3, sharedfsSeam 1/1, routes.int 8/8, disconnect.int 1/1; main's src/api/volumeS3.objectStore.int.test.ts 9/9 (1 failure in 10 runs of that file, not reproduced in 9 reruns)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/source/scale.int.test.ts: deleting the volume purges its bucket's records; the leader's sweep catches what a purge left",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/scale.int.test.ts -t 'deleting the volume purges'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with deleteVolume's purge call removed: 'timed out waiting for the deleted volume's records to be purged' (6,000 rows left)"
+    },
+    {
+      "id": "apps/api/src/vol/source/scale.int.test.ts: a disconnect answers at once; its records go in batches after it",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/scale.int.test.ts -t 'a disconnect answers at once' (30,000 rows purged after the response; a capped purge of 7,000 in 2,500-row statements leaves 5,000)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/source/scale.int.test.ts: a new sync never overtakes an older queued run, and a finished run starts the next",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/scale.int.test.ts -t 'never overtakes'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with enqueueRun kicking its own run by id: the new run started 160 ms before the older queued one (expected <= 1796697950023, received 1796697950183)"
+    },
+    {
+      "id": "apps/api/src/vol/source/scale.int.test.ts: a claim whose oldest candidate's org is held by another claimer takes the next",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/scale.int.test.ts -t 'held by another claimer'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the blocking pg_advisory_xact_lock: the other org's run never started ('timed out waiting for run ... to settle')"
+    },
+    {
+      "id": "apps/api/src/vol/source/s3Meta.int.test.ts: lifecycle never expires an imported object",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/s3Meta.int.test.ts -t 'lifecycle never expires'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the origin filter removed from objectsWrittenBefore: the imported img/photo was expired by the sweep (HEAD expected 200, received 404)"
+    },
+    {
+      "id": "apps/api/src/vol/source/mover.test.ts: a page of more than one batch yields between its batches",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/mover.test.ts -t 'more than one batch'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the in-page yield removed: the first run returned 'done' after copying the whole 1,000-object page (expected 'yield')"
+    },
+    {
+      "id": "apps/api/src/vol/source/sharedfsSide.test.ts: records from before fingerprints get one on the first run",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/sharedfsSide.test.ts -t 'from before fingerprints'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with adoptFingerprints disabled: the record kept no fingerprint (expected '100.1', received null), so every later run diffed the whole volume"
+    },
+    {
+      "id": "apps/api/src/vol/source/providers.test.ts: an endpoint with a backslash is refused",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/providers.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with ffe67d642's providers.ts: 'https://s3.example.com/a\\\\..\\\\b' was accepted (normalized to https://s3.example.com/b): Received function did not throw"
+    },
+    {
+      "id": "verify/giga/checks_volume_source.py::volume.source.paged_import_surface",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target vol-source-local --check volume.source.paged_import_surface (this branch's control plane at 06d423400 on :3191 with a fresh Postgres migrated 0000-0251 (vs_fresh_0251b), MinIO object storage and metad; run 20261208T025215-379980)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_source.py::volume.source.endpoint_guard_and_errors",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target vol-source-local --check volume.source.endpoint_guard_and_errors (same control plane; run 20261208T025222-96eaab)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "06d4234008bc8d7beffd4582e993e6d5a92e2729",
+      "detail": "local scale bench: 50,000 objects of 1-4 KiB plus one 512 MiB object, worker 1 SIGKILLed on the page holding the large object, lease expired, worker 2 resumed at the checkpoint; import done with 0 failed in 148.4 s, then verify 50,001/50,001; 50,001 S3 records, all origin 'import'",
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251b SFS_PG_DSN=postgres://127.0.0.1:55491/vs_fresh_0251b BENCH_KV=pg BENCH_SMALL=50000 BENCH_LARGE=1 BENCH_LARGE_MIB=512 BENCH_CONCURRENCY=8 BENCH_KILL_AFTER_MS=3000 bun scripts/vol-source-scale-bench.ts run on 06d423400 (Postgres 17, MinIO 2025.7.23 pinned image, metad -kv pg from this tree)",
+      "result": "pass"
+    },
+    {
+      "kind": "ci",
+      "commit": "06d4234008bc8d7beffd4582e993e6d5a92e2729",
+      "detail": "local run of the db-migrations job's steps: fresh Postgres (vs_fresh_0251b, with 0251 regenerated to add volume_s3_objects.origin): bun run db:migrate applied 0000..0251 (242 entries, assert-journal-applied: all applied), then infra/scripts/apply-hand-migrations.sh apps/api/migrations: every index valid; bun run db:gen afterwards: no schema changes",
+      "source": "cd apps/api && DATABASE_URL=postgres://127.0.0.1:55491/vs_fresh_0251b bun run db:migrate && bun src/db/assert-journal-applied.ts && bash infra/scripts/apply-hand-migrations.sh apps/api/migrations psql $DATABASE_URL",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "volume.source.paged_import_surface on the load lane",
+      "why": "run against a local control plane only (this box cannot reach the lane); the local run used a stand-in host row with a fresh heartbeat so a shared volume could be created"
+    },
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "the gate runs on the load lane, which this box cannot reach"
+    },
+    {
+      "what": "700,000 objects / 300 GB end to end",
+      "why": "the box is shared (16 GB, 6 agents); a 50,000 + 3 x 512 MiB run was stopped by the low-memory reaper during the resume, so the run was cut to 50,000 + 1 x 512 MiB; the large-object byte rate inside a run was not isolated (alone: MinIO GET 294 MB/s, one metad put 198 MB/s)"
+    }
+  ],
+  "rollback": "Revert the PR. Migration 0251_vol_source_paged only adds nullable or defaulted columns, which the reverted code ignores; no down migration. After a revert, imported S3 records (origin 'import') are lifecycle-eligible again.",
+  "links": [
+    "apps/api/scripts/vol-source-scale-bench.ts",
+    "apps/api/src/vol/source/mover.ts",
+    "apps/api/src/vol/source/sharedfsSide.ts",
+    "apps/api/src/vol/s3Objects.ts"
+  ]
+}

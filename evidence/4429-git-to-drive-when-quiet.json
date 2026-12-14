@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "git-to-drive-when-quiet",
+  "pr": 4429,
+  "commit": "2de817654461095c3dcea097f2bbbb113550b068",
+  "claim": "Rollback dry runs report a blocked volume while automatic conversion is enabled. Stopped sandboxes retain their mode until deletion and eligible detached volumes convert.",
+  "metrics": [
+    {
+      "name": "Drive rollback candidates incorrectly reported as convertible with the drain enabled",
+      "unit": "volumes",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "blockDriveOnly.int.test.ts, Git drain case on isolated PostgreSQL 16. The report returned null for blocker on b2465aaad and busy on the patched commit."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/blockDriveOnly.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/vol/blockDriveOnly.int.test.ts (10 pass, 157 assertions)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On b2465aaad the added assertion failed with expected busy, received null. Nine tests passed and one failed."
+    },
+    {
+      "id": "apps/api int tests with git fixtures or onSandboxState/runReapers",
+      "kind": "integration",
+      "command": "Earlier build 97fb2c6cc. cd apps/api && every *.int.test.ts that has a 'git' fixture or calls onSandboxState or runReapers (45 files), one bun process each, scratch Postgres 16: 454 pass, 0 fail; vol/gc.test.ts 30/0; gcCommitTrashOverlap.int 2/0; bunx tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_git_to_drive.py::volume.git_converts_when_quiet",
+      "kind": "giga",
+      "command": "Historical stop-only result, superseded by the parked-mount guard. cd verify/giga && python3 giga.py run --target convrig4429 --match volume.git_converts_when_quiet --parallel 1 (CP built from 1958e01b8 on dev rig em-trusting-jang, real host agent, a debian template built there): run 20261211T090749-e82630, PASS 4.7s, 1 sandbox, git_to_drive_after_stop_s 0.0",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "2de817654461095c3dcea097f2bbbb113550b068",
+      "result": "pass",
+      "detail": "10 passed, 0 failed, 157 assertions with Bun 1.4.2 and isolated PostgreSQL 16",
+      "source": "apps/api/src/vol/blockDriveOnly.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the sweep's query time on a prod-sized volumes table",
+      "why": "No prod or staging run for this head; volumes has no index on sync_mode, so the sweep runs every ten minutes with a 200 limit. To read on staging after merge from the [vol] sync mode sweep log line and pg_stat_statements"
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Not run from this branch; the gate runs on staging's head after merge"
+    },
+    {
+      "what": "Live parked sandbox deletion and reattach on this head",
+      "why": "The earlier Giga run used the retired stop-only behavior. This head was verified locally with simulated host responses."
+    }
+  ],
+  "rollback": "Disable flags.vol_git_drain_enabled before using the named rollback script. Existing Drive volumes remain Drive when the worker is disabled.",
+  "links": [
+    "apps/api/src/vol/convertSyncMode.ts",
+    "apps/api/src/vol/blockDriveOnly.int.test.ts",
+    "verify/giga/checks_volume_git_to_drive.py"
+  ]
+}

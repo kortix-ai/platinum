@@ -19,6 +19,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 export const requestScope = new AsyncLocalStorage<true>();
 const inRequest = (): boolean => requestScope.getStore() === true;
+/** Whether this code runs inside a request or WebSocket event's scope (server.ts scopeServe). */
+export const inRequestScope = inRequest;
 
 const BACKGROUND_SLOW_MS = 1_000;
 let slowMs = BACKGROUND_SLOW_MS;

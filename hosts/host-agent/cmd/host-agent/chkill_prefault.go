@@ -143,6 +143,9 @@ const (
 // signalled. alive reports whether a hypervisor is still running there (nil =
 // assume it is). Returns what it found; the caller kills either way.
 func awaitUFFDPrefaultBeforeKill(jailDir string, alive func() bool) prefaultKillOutcome {
+	// A template recording in this jail is settled before anything below can
+	// pause its guest: taken if CH wrote it, else withdrawn (template_hot.go).
+	templateHotBeforeKill(jailDir)
 	if !hasUFFDRestoreMarker(jailDir) {
 		return prefaultNotOndemand
 	}

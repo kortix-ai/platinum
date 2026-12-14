@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-ttl",
+  "pr": 4043,
+  "commit": "ca8b9aaf0b29e24520b1d6e780ff45afc2692c58",
+  "claim": "ttl_seconds gives a sandbox a hard lifetime: 4 of 4 sandboxes given 60 s were deleted by the sweep at most 30.2 s past expires_at, against 0 of 2 on main.",
+  "rollback": "Revert this PR: the sweep stops and ttl_seconds is no longer read. sandboxes.expires_at is nullable and stays (expand-only); sandboxes_expires_at_idx can be dropped with DROP INDEX CONCURRENTLY.",
+  "metrics": [
+    {
+      "name": "sandboxes given a 60 s lifetime (ttl_seconds) that are gone within 150 s",
+      "unit": "count",
+      "before": 0,
+      "after": 4,
+      "n_before": 2,
+      "n_after": 4,
+      "where": "local",
+      "source": "local CP (bun src/server.ts, PORT=3743) on a throwaway Postgres 17 on :55543 migrated with db:migrate plus apps/api/migrations, one host row. Before: CP at 39d442c36 (main), 2x POST /v1/sandboxes ttl_seconds=60, GET at +150 s: 200 provisioning, no expires_at. After: CP at ca8b9aaf0, 4 runs of giga lifecycle.ttl_deletes_sandbox, GET 404"
+    },
+    {
+      "name": "expires_at to sandbox gone (GET 404), expiry sweep every 30 s",
+      "unit": "ms",
+      "after": 27233,
+      "n": 4,
+      "where": "local",
+      "source": "ttl_expiry_to_gone_ms from 4 runs of python3 verify/giga/giga.py run --target local4043 --check lifecycle.ttl_deletes_sandbox against the ca8b9aaf0 CP above: 6189, 26269, 30201, 28196 ms, p50 shown; CP log has 4 lines '[ttl] expired sandboxes: deleted 1, refused 0'"
+    },
+    {
+      "name": "sandboxTtl.int.test.ts tests failing, branch before the review fix (bffcb08e9 sources) vs this head",
+      "unit": "count",
+      "before": 6,
+      "after": 0,
+      "n": 15,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55543/platinum_test bun test src/sandboxTtl.int.test.ts, once with git checkout bffcb08e9 -- src/api/sandboxes.ts src/compat/core/dispatch.ts src/sandboxTtl.ts (9 pass 6 fail), once on ca8b9aaf0 (15 pass 0 fail)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_sandbox_ttl.py::lifecycle.ttl_deletes_sandbox",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets4043.json (target local4043: http://127.0.0.1:3743, an org API key, the seeded template) python3 verify/giga/giga.py run --target local4043 --check lifecycle.ttl_deletes_sandbox against a CP at ca8b9aaf0 (4 of 4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a CP at 39d442c36 (main) on the same database, 2 of 2 runs FAIL at the first assertion: create with ttl_seconds=30 answered 201 and made a sandbox, where this head answers 400 invalid_ttl; main ignores ttl_seconds."
+    },
+    {
+      "id": "apps/api/src/sandboxTtl.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55543/platinum_test bun test src/sandboxTtl.int.test.ts (15 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's sandboxes.ts and dispatch.ts (39d442c36) and no sandboxTtl.ts the file cannot load (Cannot find module ./sandboxTtl). With the pre-fix bffcb08e9 sources 6 of 15 fail: atomic PATCH, extended-after-selected, extension race, uncommitted extension, INSERT probe, starvation."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.naming.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test of sandboxes.auto-resume, sandboxes.naming, sandboxes.reserveBeforeTx, sandboxes.reserved-metadata and createPhaseClock (14, 18, 4, 7 and 6 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ca8b9aaf0b29e24520b1d6e780ff45afc2692c58",
+      "result": "pass",
+      "detail": "Tests run 47342763265 attempt 2 on this head: api-int, api-unit and every other test job pass; sandboxTtl.int.test.ts 15 pass 0 fail in the api-int log. gate failed on policy only (feature label and this file).",
+      "source": "gh run view 47342763265 --json headSha,jobs; gh run view --job 145097998900 --log"
+    },
+    {
+      "kind": "giga",
+      "commit": "ca8b9aaf0b29e24520b1d6e780ff45afc2692c58",
+      "result": "pass",
+      "detail": "lifecycle.ttl_deletes_sandbox 4 of 4 pass against a local CP at this commit: 400 invalid_ttl for 30 s, expires_at on create and PATCH, sandbox gone 6.2 to 30.2 s past expires_at.",
+      "source": "python3 verify/giga/giga.py run --target local4043 --check lifecycle.ttl_deletes_sandbox"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "lane or rig run of lifecycle.ttl_deletes_sandbox with real VMs",
+      "why": "The shared rig CP runs main and deploying a branch CP there was out of scope for this track; the local runs used a host row with no host agent, so VM teardown after the delete was not exercised. The bench lane runs the check on this head."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run for this PR; the bench lane's dynamic run on this head is the first live run."
+    },
+    {
+      "what": "sweep duration and the FOR UPDATE on its deletes at prod row counts and load",
+      "why": "No prod access in this track; only local and CI Postgres were used. Normal user deletes do not take the guarded path."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4043",
+    "apps/api/src/sandboxTtl.ts",
+    "verify/giga/checks_sandbox_ttl.py"
+  ]
+}

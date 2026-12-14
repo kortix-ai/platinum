@@ -6,7 +6,7 @@
 #   infra/fdb/fdb-restore.sh --dest-cluster-file /etc/foundationdb/fdb.cluster \
 #       [--timestamp 2026/11/29.10:00:00+0000 --target-unix 1795946400 | --version V] \
 #       [--max-canary-age 900] [--expect-min-inodes N] [--sharedfs-bin /usr/local/bin/pt-sharedfs]
-#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only]
+#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only] [--catch-up-latest]
 #
 # Steps, each of which stops the restore when it fails:
 #   1. the destination answers, has backup agents (fdb-backup.sh setup on its
@@ -53,7 +53,7 @@ ADVANCE=100000000
 MAX_AHEAD=600000000
 
 DEST="" TS="" TARGET_UNIX="" VER="" MAX_AGE=900 MIN_INODES=0 SFS=/usr/local/bin/pt-sharedfs
-METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0
+METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0 CATCH_UP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest-cluster-file) DEST=$2; shift 2 ;;
@@ -65,10 +65,14 @@ while [ $# -gt 0 ]; do
     --sharedfs-bin) SFS=$2; shift 2 ;;
     --metad-env) METAD_ENV=$2; shift 2 ;;
     --verify-read) VERIFY_READ=$2; shift 2 ;;
+    --catch-up-latest) CATCH_UP=1; shift ;;
     --metadata-only) METADATA_ONLY=1; shift ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
 done
+if [ "$CATCH_UP" = 1 ] && [ -n "$TS$VER$TARGET_UNIX" ]; then
+  fdb_die "--catch-up-latest requires an unpinned restore"
+fi
 [ -f "$DEST" ] || fdb_die "--dest-cluster-file must name the destination cluster's file"
 [ -z "$TS" ] || [ -z "$VER" ] || fdb_die "--timestamp or --version, not both"
 [ -z "$VER" ] || [[ "$VER" =~ ^[0-9]+$ ]] || fdb_die "--version must be a number"
@@ -103,10 +107,14 @@ agents=$(printf '%s' "$st" | jq -r '.cluster.layers.backup.instances_running // 
 [ "$agents" -ge 1 ] || fdb_die "no backup_agent runs against the destination: run fdb-backup.sh setup on its boxes (the agents perform the restore)"
 # Every key but the destination's own canary (its fdb-watch writes one; stop
 # platinum-fdb-watch.timer on the destination boxes for the restore).
-if cli 'getrangekeys "" "\x01platinum/backup-canary" 1' 2>/dev/null | grep -q '^`' \
-  || cli 'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1' 2>/dev/null | grep -q '^`'; then
-  fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
-fi
+# A failed read is not proof of an empty range. Check the exit status separately.
+for query in 'getrangekeys "" "\x01platinum/backup-canary" 1' \
+             'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1'; do
+  keys=$(cli "$query" 2>/dev/null) || fdb_die "could not check whether the destination holds keys"
+  if grep -q '^`' <<< "$keys"; then
+    fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
+  fi
+done
 cli 'writemode on; clear "\x01platinum/backup-canary"' >/dev/null || fdb_die "could not clear the destination's canary"
 
 # 2. the version to restore to
@@ -117,14 +125,39 @@ V=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9]
 [ -n "$V" ] || fdb_die "the dry run did not name a version: $out"
 fdb_log "restoring to version $V"
 
+# The latest restore point is fixed now. Time spent replaying the backup
+# must not count as lag or hide a canary that was in the future.
+target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
+
 # 3. the destination is behind it
 D=$(read_version); [ -n "$D" ] || fdb_die "could not read the destination's version"
 [ "$D" -lt "$V" ] || fdb_die "the destination reads at $D, not below $V: it is not fresh. Wipe and configure it again (fdb-reset.sh), then restore"
 
 # 4. restore
+if [ "$CATCH_UP" = 1 ]; then
+  dest_id=$(fdb_sha256 "$DEST")
+fi
 "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" -v "$V" -w \
   || fdb_die "fdbrestore failed (fdbrestore status --dest-cluster-file $DEST)"
 fdb_log "restore done"
+
+# A slow replay can outlast the version window. On an offline destination
+# only, optionally follow the same continuous backup once. Never start an
+# incremental restore on an existing database supplied by the operator.
+if [ "$CATCH_UP" = 1 ]; then
+  out=$("$FDBRESTORE" start "${dry[@]}" 2>&1) || fdb_die "could not resolve the next restore point"
+  next=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9][0-9]*\).*/\1/p' | tail -1)
+  if [ -z "$next" ] || ! [ "$next" -gt "$V" ]; then
+    fdb_die "the backup did not advance beyond $V"
+  fi
+  target=${PT_FDB_RESTORE_NOW:-$(date +%s)}
+  [ "$(fdb_sha256 "$DEST")" = "$dest_id" ] || fdb_die "destination cluster file changed during restore"
+  # FDB applies mutations strictly newer than the per-key begin version.
+  fdb_log "catching up from $V to $next"
+  "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" \
+    --incremental --begin-version "$V" -v "$next" -w || fdb_die "incremental restore failed"
+  V=$next
+fi
 
 # 5. version clock
 cli "advanceversion $((V + ADVANCE))" >/dev/null || fdb_die "advanceversion failed"
@@ -147,9 +180,9 @@ elif [ -n "$VER" ] && [ -z "$TARGET_UNIX" ]; then
 elif [ -z "$canary" ]; then
   fdb_log "FAIL no backup canary in the restored database (fdb-watch.sh writes it every minute)"; fail=1
 else
-  target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
   age=$((target - canary))
-  if [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
+  if [ "$age" -lt 0 ]; then fdb_log "FAIL the canary is $((-age)) s newer than the restore point"; fail=1
+  elif [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
   else fdb_log "FAIL the canary is $age s older than the restore point (limit $MAX_AGE): the backup was behind"; fail=1; fi
 fi
 

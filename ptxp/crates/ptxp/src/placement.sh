@@ -4,7 +4,9 @@
 # start before anything else (ensure_box_services) and right after a
 # `git worktree add` or `git clone` (the git wrapper). The header placement.rs
 # writes sets MODE (ensure|scan|plan), WORK, SCR, PT_USER, ONLY, MIGRATE,
-# REHYDRATE.
+# REHYDRATE, MAX_MIGRATE and CHECKOUTS (the checkout list workscan.rs found
+# without walking /work), and starts with pace.sh (del_paced) and
+# rebuildable.sh (rebuildable, ignored_untracked).
 #
 # Rules, in this order, for every repository and worktree under $WORK:
 #   - Rebuildable output has a known name next to the file that makes it:
@@ -42,6 +44,7 @@ HAD=$WORK/.pt/placed-installed   # node_modules seen installed once: rehydrated 
 RULES=$WORK/.pt/storage-rules
 TRASH=$WORK/.pt/trash
 LOG=$SCR/.pt/rehydrate.log
+UNSETTLE=$SCR/.pt/unsettle
 MAX_MIGRATE=${MAX_MIGRATE:-2}
 MOUNTINFO=${PT_MOUNTINFO:-/proc/self/mountinfo}
 T=$(printf '\t')
@@ -67,30 +70,36 @@ kept() { # kept <path>: a keep rule names it or a folder above it
 }
 
 # A package manager or a build that writes rebuildable output runs now: a
-# folder is never moved under one.
+# folder is never moved under one. `busy <root>`: one whose working folder or
+# command line is in that checkout (a build in one worktree writes nothing of
+# another's: on a box with many agents some build nearly always runs, and a
+# box-wide check held every move back; main2, 2026-12-03). `busy` alone: any.
 # One look at every process is a second or two: kept for 10 s (a file, as
 # the callers run in subshells).
 busy() {
   [ -n "${PTXP_PLACE_BUSY+x}" ] && { [ "$PTXP_PLACE_BUSY" = 1 ]; return; }
   bf=$SCR/.pt/busy.$$
-  if [ -f "$bf" ] && [ $(( $(date +%s) - $(stat -c %Y "$bf" 2>/dev/null || echo 0) )) -lt 10 ]; then [ "$(cat "$bf")" = 1 ]; return; fi
-  if busy_now; then echo 1 > "$bf"; return 0; fi
-  echo 0 > "$bf"; return 1
+  if ! [ -f "$bf" ] || [ $(( $(date +%s) - $(stat -c %Y "$bf" 2>/dev/null || echo 0) )) -ge 10 ]; then busy_now > "$bf.new"; mv "$bf.new" "$bf"; fi
+  [ -s "$bf" ] || return 1
+  [ -n "${1:-}" ] || return 0
+  R=$1 awk -F '\t' 'BEGIN { r = ENVIRON["R"] } $1 == r || index($1, r "/") == 1 || index($2, r "/") > 0 || index($2, r " ") > 0 { f = 1; exit } END { exit !f }' "$bf"
 }
+# busy_now: `cwd<TAB>command line` of each install or build running now.
 busy_now() {
   # Not this script itself: its own command line (bash -c, and the sudo,
   # nice and timeout above it) holds every name below.
+  # (PTXP_PLACE_PROCS: a test's `cwd<TAB>command line` list instead of /proc.)
+  if [ -n "${PTXP_PLACE_PROCS:-}" ]; then cat "$PTXP_PLACE_PROCS"; else
   for p in /proc/[0-9]*; do
     c=$(tr '\0' ' ' 2>/dev/null < "$p/cmdline")
-    case "$c" in *"placement.sh: where each byte"*) continue ;; esac
-    printf '%s\n' "$c"
-  done | awk '
-    { n = $1; sub(/.*\//, "", n); s = $2
+    case "$c" in *"placement.sh: where each byte"*|'') continue ;; esac
+    printf '%s\t%s\n' "$(readlink "$p/cwd" 2>/dev/null)" "$c"
+  done; fi | awk -F '\t' '
+    { split($2, a, " "); n = a[1]; sub(/.*\//, "", n); s = a[2]
       if ((n ~ /^(pnpm|npm|yarn|bun|uv|pip|pip3|poetry)$/ && s ~ /^(install|i|add|ci|update|up|upgrade|remove|rm|rebuild|sync|link|dedupe|prune)$/) ||
-          (n == "node" && $0 ~ /(pnpm|npm|yarn)(\.c?js)? (install|i|add|ci|update|remove|rebuild)( |$)/) ||
+          (n == "node" && $2 ~ /(pnpm|npm|yarn)(\.c?js)? (install|i|add|ci|update|remove|rebuild)( |$)/) ||
           (n == "cargo" && s ~ /^(build|b|test|t|check|c|run|r|clippy|install|doc|bench)$/) || n == "rustc" ||
-          ($0 ~ /next(\.js)? build/) || ($0 ~ /turbo(\.js)? (run|build)/)) f = 1 }
-    END { exit !f }'
+          ($2 ~ /next(\.js)? build/) || ($2 ~ /turbo(\.js)? (run|build)/)) print }'
 }
 
 # ── the deps filesystem ──────────────────────────────────────────────────────
@@ -191,46 +200,85 @@ ensure() {
     if [ -d "$link" ] && [ -n "$(ls -A "$link" 2>/dev/null)" ]; then
       # Written while unmounted (a tool ran before this box's agent): moved
       # to the deps filesystem by the next scan, never mounted over.
-      emit pending "$link" "has files on the saved disk; the next scan moves them"; continue
+      : > "$UNSETTLE"; emit pending "$link" "has files on the saved disk; the next scan moves them"; continue
     fi
     bind "$link" "$tgt" && emit mounted "$link" "$kind"
   done < "$MAN"
 }
 
 # ── candidates in one worktree ───────────────────────────────────────────────
-# candidates <root>: `<kind><TAB><path>` for each folder the rules name.
+# The rules are rebuildable.sh's (shared with the cleanup), read from git's
+# index; git runs as the box's user.
+rgit() { as_user git "$@"; }
+# candidates <root>: `<kind><TAB><path>` for each folder the rules name, and
+# every `scratch <path>` rule under it.
 candidates() {
-  r=$1
-  find "$r" -maxdepth 5 \( -name .git -o -name node_modules -o -name target -o -name .next -o -name .turbo -o -name .venv -o -name dist -o -name build \) -prune -o \
-    -type f \( -name package.json -o -name pnpm-lock.yaml -o -name package-lock.json -o -name yarn.lock -o -name bun.lock -o -name bun.lockb -o \
-    -name 'next.config.*' -o -name turbo.json -o -name Cargo.toml -o -name uv.lock -o -name pyproject.toml \) -print 2>/dev/null |
-  awk -v r="$r" '
-    { f = $0; d = f; sub(/\/[^\/]*$/, "", d); n = f; sub(/.*\//, "", n); files[d, n] = 1; dirs[d] = 1 }
-    END {
-      for (d in dirs) {
-        lock = ((d, "pnpm-lock.yaml") in files) || ((d, "package-lock.json") in files) || ((d, "yarn.lock") in files) || ((d, "bun.lock") in files) || ((d, "bun.lockb") in files)
-        if (lock || (d == r && ((d, "package.json") in files))) print "node_modules\t" d "/node_modules"
-        if (((d, "next.config.js") in files) || ((d, "next.config.mjs") in files) || ((d, "next.config.ts") in files) || ((d, "next.config.cjs") in files)) print "next\t" d "/.next"
-        if ((d, "turbo.json") in files) print "turbo\t" d "/.turbo"
-        if ((d, "uv.lock") in files) print "venv\t" d "/.venv"
-        if ((d, "Cargo.toml") in files) {
-          top = 1; p = d
-          while (p != r && index(p, r "/") == 1) { sub(/\/[^\/]*$/, "", p); if ((p, "Cargo.toml") in files) { top = 0; break } }
-          if (top) print "target\t" d "/target"
-        }
-      }
-    }' | sort -u
-  # A .venv already there next to a pyproject.toml (pip, poetry, venv).
-  find "$r" -maxdepth 5 \( -name .git -o -name node_modules -o -name target \) -prune -o -type d -name .venv -print -prune 2>/dev/null |
-    while IFS= read -r v; do [ -f "${v%/.venv}/pyproject.toml" ] && printf 'venv\t%s\n' "$v"; done
-  rule scratch | while IFS= read -r p; do p=${p%/}; case "$p" in "$r"/*) printf 'rule\t%s\n' "$p" ;; esac; done
+  rebuildable "$1"
+  rule scratch | while IFS= read -r p; do p=${p%/}; case "$p" in "$1"/*) printf 'rule\t%s\n' "$p" ;; esac; done
 }
 
-# ignored_untracked <root> <path>: git ignores it and tracks none of its files.
-ignored_untracked() {
-  rel=${2#"$1"/}
-  as_user git -C "$1" check-ignore -q --no-index -- "$rel" 2>/dev/null || as_user git -C "$1" check-ignore -q -- "$rel/" 2>/dev/null || return 1
-  [ -z "$(as_user git -C "$1" ls-files -- "$rel" 2>/dev/null | head -n 1)" ]
+# procs_in <root>: a process has its working folder, an open file or a path
+# on its command line in it (every user's: this runs as root). Never this
+# scan or the cleanup (their command lines name the folders they act on).
+# One look at every process, kept for 10 s (a file: callers run in subshells).
+# (PTXP_PLACE_PROCPATHS: a test's list of such paths instead of /proc.)
+procs_in() {
+  pf=$SCR/.pt/procs.$$
+  if ! [ -f "$pf" ] || [ $(( $(date +%s) - $(stat -c %Y "$pf" 2>/dev/null || echo 0) )) -ge 10 ]; then
+    if [ -n "${PTXP_PLACE_PROCPATHS:-}" ]; then cat "$PTXP_PLACE_PROCPATHS"; else
+      for q in /proc/[0-9]*; do
+        c=$(tr '\0' '\n' < "$q/cmdline" 2>/dev/null)
+        case "$c" in *"placement.sh: where each byte"*|*ptxp-cleanup-pass*|'') continue ;; esac
+        readlink "$q/cwd"; for f in "$q"/fd/*; do readlink "$f"; done
+        printf '%s\n' "$c" | sed -n 's#^[^/]*=/#/#; /^\//p'
+      done 2>/dev/null | grep '^/' | sort -u
+    fi > "$pf.new"
+    mv "$pf.new" "$pf"
+  fi
+  R=$1 awk 'BEGIN { r = ENVIRON["R"] } $0 == r || index($0, r "/") == 1 { f = 1; exit } END { exit !f }' "$pf"
+}
+
+# reinstall <root> <node_modules> <target> <backoff>: a pnpm node_modules
+# moved off /work by installing it again on the deps filesystem, never by a
+# copy. Its files are hard links into pnpm's store: a copy makes every
+# package a full copy of its own (main2, 2026-12-03: 5.5-5.9 GB per suna
+# worktree; the deps filesystem went from 24 to 80 GB in 45 min while /work
+# fell 4 points). pnpm installs from the store on the same filesystem
+# (clones or links: no package is stored twice), offline when it has every
+# package. Only while no process is in the worktree: its node_modules is
+# empty until the install is done. A failed install puts the old one back.
+reinstall() {
+  r=$1 p=$2 tgt=$3 bo=$4 d=${2%/node_modules}
+  procs_in "$r" && { emit pending "$p" "a process is in its worktree (a pnpm node_modules is installed again, never copied)"; return; }
+  as_user bash -lc 'command -v pnpm' >/dev/null 2>&1 || { emit pending "$p" "pnpm is not installed here (a pnpm node_modules is never copied)"; return; }
+  free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
+  [ "${free:-0}" -ge 4194304 ] || { emit pending "$p" "the scratch disk has under 4 GB free"; return; }
+  mkdir -p "${bo%/*}" "$TRASH"
+  del_paced "$tgt"; mkdir_user "$tgt"
+  t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
+  pm=$(stat -c %y "${p%/*}" 2>/dev/null)
+  mv "$p" "$t" || { emit failed "$p" "could not move it aside"; return; }
+  bind "$p" "$tgt" || { rmdir "$p" 2>/dev/null; mv "$t" "$p"; emit failed "$p" "mount failed; put back"; return; }
+  t0=$(date +%s)
+  printf '%s %s: pnpm install (moving node_modules off /work)\n' "$(date -u +%FT%TZ)" "$d" >> "$LOG"
+  how=offline
+  if ! as_user nice -n 10 bash -lc "cd '$d' && CI=1 timeout 1800 pnpm install --frozen-lockfile --offline --store-dir '$DEPS/store'" >> "$LOG" 2>&1 </dev/null; then
+    how="from the registry"
+    as_user nice -n 10 bash -lc "cd '$d' && CI=1 timeout 1800 pnpm install --frozen-lockfile --prefer-offline --store-dir '$DEPS/store'" >> "$LOG" 2>&1 </dev/null || how=
+  fi
+  if [ -n "$how" ] && installed "$p"; then
+    record "$p" "$tgt" "$kind"; echo "$p" >> "$MOVED"
+    emit moved "$p" "$kind, installed again ($how) in $(( $(date +%s) - t0 )) s, $(du -sk "$tgt" 2>/dev/null | cut -f1) KB on the deps filesystem"
+  else
+    # Exactly as it was: the old folder back, the half-made one gone.
+    umount "$p" 2>/dev/null || umount -l "$p" 2>/dev/null
+    rmdir "$p" 2>/dev/null && mv "$t" "$p"
+    del_paced "$tgt"; : > "$bo"
+    emit failed "$p" "pnpm install failed (see $LOG); the old node_modules is back"
+  fi
+  # A move is no change of the user's: the folder holding it keeps its time
+  # (the cleanup reads a worktree's idleness from it).
+  [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
 }
 
 # Moves this scan made (a file: the loops below run in subshells).
@@ -250,8 +298,10 @@ place() {
     [ "$MODE" = plan ] && { emit would-place "$p" "$kind"; return; }
     # An empty folder may be one an install just made and holds open: never
     # mounted over while one runs. A missing one is made here first.
-    [ -d "$p" ] && busy && { emit pending "$p" "a package manager or build is running"; return; }
+    [ -d "$p" ] && busy "$r" && { emit pending "$p" "a package manager or build is running in it"; return; }
+    pm=$(stat -c %y "${p%/*}" 2>/dev/null)
     bind "$p" "$tgt" && record "$p" "$tgt" "$kind" && emit placed "$p" "$kind"
+    [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
     return
   fi
   # Full, on the saved disk: copied to the deps filesystem, checked that
@@ -260,28 +310,33 @@ place() {
   [ "$MODE" = plan ] && { emit would-move "$p" "$kind"; return; }
   [ "$MIGRATE" = 1 ] || { emit keep "$p" "moving existing folders is off on this box"; return; }
   [ "$(moved_n)" -lt "$MAX_MIGRATE" ] || { emit pending "$p" "moved by a later scan"; return; }
-  busy && { emit pending "$p" "a package manager or build is running"; return; }
+  busy "$r" && { emit pending "$p" "a package manager or build is running in it"; return; }
   # A move abandoned (written during its copy, or it failed) waits 30 min:
   # a folder something keeps writing is never copied over and over.
   bo=$SCR/.pt/backoff/$(printf '%s' "$p" | sha1sum | cut -c1-12)
   if [ -n "$(find "$bo" -mmin -30 2>/dev/null)" ]; then emit pending "$p" "tried less than 30 min ago"; return; fi
   if [ -n "$(find "$p" -newermt '-120 seconds' -print -quit 2>/dev/null)" ]; then emit pending "$p" "written in the last 2 minutes"; return; fi
+  if [ "$kind" = node_modules ] && [ -f "$p/.modules.yaml" ] && [ -f "${p%/node_modules}/pnpm-lock.yaml" ]; then
+    reinstall "$r" "$p" "$tgt" "$bo"; return
+  fi
   need=$(du -sk "$p" 2>/dev/null | cut -f1); free=$(df -k --output=avail "$DEPS" 2>/dev/null | tail -n 1 | tr -d ' ')
   if [ "${free:-0}" -lt $(( ${need:-0} * 12 / 10 + 1048576 )) ]; then emit pending "$p" "the scratch disk has no room for it ($(( ${need:-0} / 1024 )) MB)"; mkdir -p "${bo%/*}"; : > "$bo"; return; fi
   stamp=$SCR/.pt/stamp.$$; : > "$stamp"
-  rm -rf "$tgt"; mkdir_user "$tgt"
+  del_paced "$tgt"; mkdir_user "$tgt"
   mkdir -p "${bo%/*}"
-  if ! cp -a --reflink=auto "$p/." "$tgt/" 2>/dev/null; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit failed "$p" "copy to the deps filesystem failed"; return; fi
-  if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then rm -rf "$tgt"; rm -f "$stamp"; : > "$bo"; emit pending "$p" "written during the copy"; return; fi
+  if ! cp -a --reflink=auto "$p/." "$tgt/" 2>/dev/null; then del_paced "$tgt"; rm -f "$stamp"; : > "$bo"; emit failed "$p" "copy to the deps filesystem failed"; return; fi
+  if [ -n "$(find "$p" -newer "$stamp" -print -quit 2>/dev/null)" ]; then del_paced "$tgt"; rm -f "$stamp"; : > "$bo"; emit pending "$p" "written during the copy"; return; fi
   rm -f "$stamp"
   mkdir -p "$TRASH"; t=$TRASH/$(date +%s)-$(printf '%s' "$p" | sha1sum | cut -c1-8)
-  mv "$p" "$t" || { rm -rf "$tgt"; emit failed "$p" "could not move it aside"; return; }
+  pm=$(stat -c %y "${p%/*}" 2>/dev/null)
+  mv "$p" "$t" || { del_paced "$tgt"; emit failed "$p" "could not move it aside"; return; }
   if bind "$p" "$tgt"; then
     record "$p" "$tgt" "$kind"; echo "$p" >> "$MOVED"
     emit moved "$p" "$kind, $(du -sk "$tgt" 2>/dev/null | cut -f1) KB"
   else
-    rmdir "$p" 2>/dev/null; mv "$t" "$p"; rm -rf "$tgt"; emit failed "$p" "mount failed; put back"
+    rmdir "$p" 2>/dev/null; mv "$t" "$p"; del_paced "$tgt"; emit failed "$p" "mount failed; put back"
   fi
+  [ -n "$pm" ] && touch -d "$pm" "${p%/*}" 2>/dev/null
 }
 
 # ── caches the box's older layouts left on saved disks ───────────────────────
@@ -305,7 +360,7 @@ caches() {
       busy && continue
       mkdir_user "$SCR/cache/cargo/$d"
       t="$ch/.pt-trash-$d-$(date +%s)"
-      mv "$ch/$d" "$t" && ln -s "$SCR/cache/cargo/$d" "$ch/$d" && chown -h "$U:$U" "$ch/$d" && emit moved "$ch/$d" "cargo $d: refetched on use" && (nice -n 19 ionice -c 3 rm -rf "$t" &)
+      mv "$ch/$d" "$t" && ln -s "$SCR/cache/cargo/$d" "$ch/$d" && chown -h "$U:$U" "$ch/$d" && emit moved "$ch/$d" "cargo $d: refetched on use" && (del_paced "$t" >/dev/null 2>&1 &)
     elif [ ! -e "$ch/$d" ] && [ "$MODE" != plan ]; then
       mkdir_user "$SCR/cache/cargo/$d"; ln -s "$SCR/cache/cargo/$d" "$ch/$d" && chown -h "$U:$U" "$ch/$d"
     fi
@@ -337,7 +392,7 @@ gc() {
     # The empty folders the removal left behind it, up to its worktree.
     d=${link%/*}
     while [ "$d" != "$WORK" ] && [ -d "$d" ] && [ -z "$(ls -A "$d" 2>/dev/null)" ]; do rmdir "$d" 2>/dev/null || break; d=${d%/*}; done
-    case "$tgt" in "$DEPS"/p/*) rm -rf "$tgt" ;; esac
+    case "$tgt" in "$DEPS"/p/*) del_paced "$tgt" ;; esac
     unrecord "$link"
     if [ -f "$HAD" ]; then grep -vxF "$link" "$HAD" > "$HAD.new"; mv "$HAD.new" "$HAD"; fi
     emit freed "$link" "$kind"
@@ -346,12 +401,12 @@ gc() {
   if [ -d "$DEPS/p" ] && [ "$MODE" != plan ]; then
     for tg in "$DEPS"/p/*; do
       [ -d "$tg" ] || continue
-      grep -q "$T$tg$T" "$MAN" 2>/dev/null || { [ -n "$(find "$tg" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf "$tg"; }
+      grep -q "$T$tg$T" "$MAN" 2>/dev/null || { [ -n "$(find "$tg" -maxdepth 0 -mmin +60 2>/dev/null)" ] && del_paced "$tg"; }
     done
   fi
-  # The trash: what placement moved aside, deleted at the lowest priority.
+  # The trash: what placement moved aside, deleted paced on the disk's pressure.
   if [ -d "$TRASH" ] && [ "$MODE" != plan ]; then
-    for x in "$TRASH"/*; do [ -e "$x" ] && nice -n 19 ionice -c 3 rm -rf "$x"; done
+    for x in "$TRASH"/*; do [ -e "$x" ] && del_paced "$x"; done
   fi
 }
 
@@ -412,15 +467,43 @@ case "$MODE" in
   plan) ;;
   *) ensure ;;
 esac
-find "$WORK" -maxdepth 6 \( -name node_modules -o -name target -o -name .next -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" -o -path "$WORK/.pt" -o -name lost+found \) -prune -o -name .git -print -prune 2>/dev/null |
-  while IFS= read -r g; do
-    r=${g%/.git}
+# The checkouts: from the list workscan.rs wrote (git's own registry, no walk
+# of /work), else (an older caller) found the old way.
+checkouts() {
+  if [ -n "${CHECKOUTS:-}" ] && [ -f "$CHECKOUTS" ]; then
+    awk -F '\t' -v w="$WORK" 'index($3, w "/") == 1 { print $3 "\t" $5 }' "$CHECKOUTS"
+  else
+    find "$WORK" -maxdepth 6 \( -name node_modules -o -name target -o -name .next -o -name '.ptxp-old*' -o -path "$WORK/.cache" -o -path "$WORK/.recovered" -o -path "$WORK/.pt" -o -name lost+found \) -prune -o -name .git -print -prune 2>/dev/null |
+      while IFS= read -r g; do printf '%s\t\n' "${g%/.git}"; done
+  fi
+}
+# A worktree whose decisions were all final last time (every candidate placed
+# or kept, nothing waiting) is skipped while its index and the rules are the
+# same files: an idle box's scan stats a few hundred files instead of reading
+# trees. Only a full scan uses and writes this (not --plan, not one checkout).
+SETTLED=$SCR/.pt/settled
+key_of() { stat -c '%Y.%s.%i' "$1" 2>/dev/null; }
+CACHE=0; [ "$MODE" = scan ] && [ -z "$ONLY" ] && CACHE=1
+if [ "$CACHE" = 1 ]; then
+  RKEY=rules:$(key_of "$RULES")
+  # New rules, or a placed folder written while unmounted (ensure): all again.
+  if [ "$(head -n 1 "$SETTLED" 2>/dev/null)" != "$RKEY" ] || [ -e "$UNSETTLE" ]; then : > "$SETTLED"; fi
+  rm -f "$UNSETTLE"
+  echo "$RKEY" > "$SETTLED.new"
+fi
+checkouts | while IFS="$T" read -r r idx; do
     [ -n "$ONLY" ] && case "$r" in "$ONLY"|"$ONLY"/*) ;; *) continue ;; esac
-    candidates "$r" | while IFS="$T" read -r kind p; do place "$r" "$kind" "$p"; done
+    [ -d "$r" ] || continue
+    k=; [ "$CACHE" = 1 ] && [ -n "$idx" ] && k=$(key_of "$idx")
+    if [ -n "$k" ] && grep -qxF "$r$T$k" "$SETTLED" 2>/dev/null; then echo "$r$T$k" >> "$SETTLED.new"; continue; fi
+    o=$(candidates "$r" | while IFS="$T" read -r kind p; do place "$r" "$kind" "$p"; done)
+    [ -n "$o" ] && printf '%s\n' "$o"
+    case "$o" in *"${T}pending${T}"*|*"${T}failed${T}"*) ;; *) [ -n "$k" ] && echo "$r$T$k" >> "$SETTLED.new" ;; esac
   done
+[ "$CACHE" = 1 ] && mv "$SETTLED.new" "$SETTLED"
 caches
 gc
 rm -f "$MOVED"
 rehydrate
-rm -f "$SCR/.pt/busy.$$"
+rm -f "$SCR/.pt/busy.$$" "$SCR/.pt/busy.$$.new" "$SCR/.pt/procs.$$" "$SCR/.pt/procs.$$.new"
 exit 0

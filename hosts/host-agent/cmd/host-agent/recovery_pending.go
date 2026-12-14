@@ -472,11 +472,15 @@ func pendingRetryOnce(budget time.Duration) {
 			if q == nil {
 				return
 			}
-			if q.ipOct != 0 {
-				releaseIP(q.ipOct)
-			}
+			// The TAP before the address, as every other teardown does: a clone's
+			// TAP name comes from its address, so a start given this address
+			// could otherwise bring up a TAP of the same name that this
+			// teardown then strips.
 			if q.tap != "" {
 				teardownTAP(q.tap)
+			}
+			if q.ipOct != 0 {
+				releaseIP(q.ipOct)
 			}
 			_ = os.Remove(q.apiSock)
 			log.Printf("[recover-retry] %s: CH exited while held → released ip=%s tap=%s", id, q.ip, q.tap)

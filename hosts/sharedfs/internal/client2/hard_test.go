@@ -26,6 +26,7 @@ type henv struct {
 	ops, http  string
 	pops, phtp *netfault.Proxy
 	all        []*Client
+	tls        *tlsPair // SFS_TEST_TLS (tls_test.go): metad on require, clients pinned
 }
 
 func newHenv(t *testing.T, ttl time.Duration) *henv {
@@ -41,14 +42,16 @@ func newHenv(t *testing.T, ttl time.Duration) *henv {
 		cfg.Prefix = fmt.Sprintf("sfstest-c2-%d", time.Now().UnixNano())
 		t.Cleanup(func() { metad.Wipe(kv, cfg.Prefix, "hv") })
 	}
+	tp := testTLS(t)
+	tp.server(&cfg)
 	s, err := metad.New(cfg, kv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ol, _ := net.Listen("tcp", "127.0.0.1:0")
 	hl, _ := net.Listen("tcp", "127.0.0.1:0")
-	s.Serve(ol, hl)
-	e := &henv{t: t, ops: ol.Addr().String(), http: hl.Addr().String()}
+	s.Serve(s.WrapTLS(ol, hl))
+	e := &henv{t: t, ops: ol.Addr().String(), http: hl.Addr().String(), tls: tp}
 	if e.pops, err = netfault.Listen("127.0.0.1:0", e.ops); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +78,7 @@ func (e *henv) client(id, cache string, viaProxy bool, reqTimeout time.Duration)
 	if viaProxy {
 		ops, http = e.pops.Addr(), e.phtp.Addr()
 	}
-	c, err := New(Config{Metad: ops, HTTP: http, Vol: "hv", Cache: cache, ID: id, Mountpoint: "/x", ReqTimeout: reqTimeout})
+	c, err := New(Config{Metad: ops, HTTP: http, Vol: "hv", Cache: cache, ID: id, Mountpoint: "/x", ReqTimeout: reqTimeout, TLS: e.tls.client()})
 	if err != nil {
 		e.t.Fatal(err)
 	}

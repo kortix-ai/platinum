@@ -50,8 +50,8 @@ async function volume(path: string) {
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
              gateway_host_id, vol_format, commit_seq, sync_mode, mount_path)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'git',
-                   ${path === '/' ? '/' : null})`;
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1,
+                   ${path === '/' ? 'git' : 'drive'}, ${path === '/' ? '/' : null})`;
   await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, base_id, author_kind, mount_id, sub_path,
              image_sha, index_sha, size_bytes, s3_written)
            VALUES (${b}, ${id}, ${orgId}, 1, true, 'init', null, 'system', null, '', ${sha('1')}, ${sha('2')}, 1073741824, true)`;
@@ -212,7 +212,7 @@ dbTest('mountPolicy: asyncIndex and the RPO only for a single writer on a vol_v 
   const overrides = cfg.cfgJson<Record<string, unknown>>(cfg.K.ORG_OVERRIDES) || {};
   expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'git')).toBe(true);
   expect(singleWriterMount({ mountPath: '/work', readOnly: false, subPath: '' }, 'git')).toBe(false);
-  expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'drive')).toBe(false);
+  expect(singleWriterMount({ mountPath: '/', readOnly: false, subPath: '' }, 'drive')).toBe(true);
   // asyncIndex off (its default): no async index. The RPO is on by default
   // since M0; its policy is covered by vol/rpoPolicy.test.ts.
   const off = mountPolicy(orgId, 12, true, 1);

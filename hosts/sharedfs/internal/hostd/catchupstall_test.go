@@ -18,15 +18,23 @@ func TestCatchupHandoffRingMovedOn(t *testing.T) {
 	w := r.guest("w", false, nil)
 	s := r.rawSub(t, "s", "e1", "")
 	var want []string
-	add := func(i int) {
+	add := func(i int) string {
 		n := fmt.Sprintf("x%d", i)
-		mustOK(t, w, create(n, 1))
+		r := mustOK(t, w, create(n, 1))
 		want = append(want, n)
+		return r.Stamp
 	}
+	// Keep the initial subscriber caught up. The tiny ring must move past
+	// its cursor during the disconnect and the stalled handoff, not before.
 	for i := 0; i < 5; i++ {
-		add(i)
+		stamp := add(i)
+		waitFor(t, "initial subscriber cursor", func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.last >= stamp
+		})
 	}
-	waitFor(t, "first events", func() bool { return len(s.l.names()) == 5 })
+	checkStream(t, "first events", s.l.names(), want)
 	s.nc.Close()
 	time.Sleep(20 * time.Millisecond)
 	for i := 5; i < 60; i++ {

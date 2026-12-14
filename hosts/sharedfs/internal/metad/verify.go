@@ -2,12 +2,12 @@ package metad
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/volfmt"
 )
 
@@ -32,7 +32,10 @@ func VerifyChunks(kv KV, prefix string, legacy []string, base *S3, volRoot strin
 	if err != nil {
 		return st, err
 	}
-	v := &chunkVerifier{kv: kv, prefix: prefix, base: base, volRoot: volRoot, sample: int64(readSample),
+	// getBlob only needs the KV and its prefix. Use the same org and legacy
+	// lookup as a live read, without starting a server or its background jobs.
+	lookup := &Server{kv: kv, cfg: Config{Prefix: prefix}}
+	v := &chunkVerifier{lookup: lookup, base: base, volRoot: volRoot, sample: int64(readSample),
 		views: map[string]*S3{}, packs: map[string]bool{}, seen: map[string]map[string]bool{}}
 	for _, vol := range append(vols, legacy...) {
 		org, err := volumeOrg(kv, prefix, vol)
@@ -69,8 +72,7 @@ type VerifyStats struct {
 }
 
 type chunkVerifier struct {
-	kv      KV
-	prefix  string
+	lookup  *Server
 	base    *S3
 	volRoot string
 	sample  int64
@@ -156,14 +158,16 @@ func (v *chunkVerifier) readable(org, sha string) (string, error) {
 	if !validSha(sha) {
 		return "not a chunk name", nil
 	}
-	raw, _ := hex.DecodeString(sha)
-	r, err := v.kv.Read(func(tx Tx) (any, error) { return must(tx.Get(cat(pack(v.prefix+"-blob"), raw))), nil })
-	if err != nil {
-		return "", err
-	}
-	if b, _ := r.([]byte); b != nil {
+	b, err := v.lookup.getBlob(org, sha, true)
+	if err == nil {
+		if _, err := dedupe.Verify(sha, b); err != nil {
+			return "blob does not hash to its name", nil
+		}
 		v.blobs.Add(1)
 		return "", nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return "", err
 	}
 	stores := []*S3{v.view(org)}
 	if b := v.base; stores[0] != b {
@@ -315,7 +319,9 @@ func readRecipe(s *S3, sha string, rec *volfmt.Recipe) (string, error) {
 		}
 		return "does not assemble: " + err.Error(), nil
 	}
-	if shaHex(buf[:recipeLen(rec)]) != sha {
+	// a block writer's recipe of a whole block leaves its trailing zeros
+	// out (assembleRaw)
+	if n := recipeLen(rec); shaHex(buf[:n]) != sha && (n == len(buf) || shaHex(buf) != sha) {
 		return "assembles to other bytes", nil
 	}
 	return "", nil

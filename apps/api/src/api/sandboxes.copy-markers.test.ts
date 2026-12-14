@@ -26,6 +26,11 @@ test("a copy does not inherit the source's residential provider", () => {
   expect(carriedMetadata({ purpose: 'agent-run', residentialProvider: 'brightdata', residentialProviderMovedAt: '2026-12-03T00:00:00.000Z' })).toEqual({ purpose: 'agent-run' });
 });
 
+// Which exit of its session the source had; a copy's session starts at its own first exit.
+test("a copy does not inherit the source's residential exit", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', residentialSession: 2 })).toEqual({ purpose: 'agent-run' });
+});
+
 test("the caller's own keys are still carried", () => {
   expect(carriedMetadata({ team: 'a', nested: { k: 1 } })).toEqual({ team: 'a', nested: { k: 1 } });
 });

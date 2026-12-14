@@ -17,6 +17,8 @@ cat > "$T/bin/systemctl" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
   is-active) exit "\$(cat "$T/active")" ;;
+  is-enabled) exit "\$(cat "$T/enabled" 2>/dev/null || echo 1)" ;;
+  is-failed) exit "\$(cat "$T/failed" 2>/dev/null || echo 1)" ;;
   show) cat "$T/started" ;;
   restart) echo "restart \$2" >> "$T/restarted"; exit "\$(cat "$T/restart_rc" 2>/dev/null || echo 0)" ;;
   reset-failed) exit 0 ;;
@@ -37,7 +39,7 @@ printf '#!/bin/sh\necho conn1; echo conn2\n' > "$T/bin/ss"
 chmod +x "$T/bin/"*
 
 stamp() { date -u -d "@$1" '+%a %Y-%m-%d %H:%M:%S UTC'; }   # as `systemctl show -p ActiveEnterTimestamp --value` prints it
-reset() { rm -rf "$T/state" "$T/restarted" "$T/alerts" "$T/curl.calls" "$T/restart_rc"; echo 0 > "$T/active"; stamp $((NOW - 600)) > "$T/started"; echo ok > "$T/curl"
+reset() { rm -rf "$T/state" "$T/restarted" "$T/alerts" "$T/curl.calls" "$T/restart_rc" "$T/enabled" "$T/failed"; echo 0 > "$T/active"; stamp $((NOW - 600)) > "$T/started"; echo ok > "$T/curl"
           printf 'DATABASE_URL=postgres://edge:pw@db/x\nEDGE_PORT=8081\n' > "$T/edge.env"; }
 run() { env -u INVOCATION_ID PT_EDGE_WATCHDOG_STATE="$T/state" PT_EDGE_WATCHDOG_ENV="$T/edge.env" PT_EDGE_WATCHDOG_CURL="$T/bin/curl" \
           PT_EDGE_WATCHDOG_SYSTEMCTL="$T/bin/systemctl" PT_EDGE_WATCHDOG_SS="$T/bin/ss" PT_EDGE_WATCHDOG_ALERT="$T/bin/alert" \
@@ -121,6 +123,31 @@ grep -q 'http://127.0.0.1:8443/' "$T/curl.calls" && pass "a quoted EDGE_PORT is 
 reset; printf 'EDGE_PORT=80;rm -rf /\n' > "$T/edge.env"; run >/dev/null
 grep -q 'http://127.0.0.1:80/' "$T/curl.calls" && pass "an EDGE_PORT that is not a port is 80" || fail "bad port: $(cat "$T/curl.calls")"
 
+# 10b. The direct listener's watchdog: the same script on platinum-edge-direct, probing its close
+# socket, and reviving the unit when it is enabled but failed for good.
+rund() { env PT_EDGE_WATCHDOG_UNIT=platinum-edge-direct PT_EDGE_WATCHDOG_PROBE=unix PT_EDGE_WATCHDOG_REVIVE_FAILED=1 "$@"; }
+reset; printf 'EDGE_DIRECT_CONTROL_SOCKET=/var/lib/platinum-edge/x.sock\n' > "$T/edge.env"
+OUT=$(rund bash -c "$(declare -f run); T='$T'; S='$S'; NOW='$NOW'; run")
+grep -q -- '--unix-socket /var/lib/platinum-edge/x.sock' "$T/curl.calls" && grep -q 'http://direct-control.pt.invalid/health' "$T/curl.calls" && ! grep -q '127.0.0.1' "$T/curl.calls" \
+  && pass "the direct watchdog probes the close socket's /health, from the edge env" || fail "unix probe: $(cat "$T/curl.calls")"
+reset; echo timeout > "$T/curl"
+for i in 1 2 3; do OUT=$(rund bash -c "$(declare -f run); T='$T'; S='$S'; NOW='$NOW'; run"); done
+grep -qx 'restart platinum-edge-direct' "$T/restarted" && grep -q '^platinum-edge-watchdog | platinum-edge-direct on ' "$T/alerts" \
+  && pass "three unanswered probes restart platinum-edge-direct, and the alert names it" || fail "direct restart: $OUT / $(cat "$T/restarted" "$T/alerts" 2>/dev/null)"
+reset; echo 3 > "$T/active"; echo 0 > "$T/enabled"; echo 0 > "$T/failed"
+OUT=$(rund bash -c "$(declare -f run); T='$T'; S='$S'; NOW='$NOW'; run")
+[ "$(restarts)" = 1 ] && [ ! -f "$T/curl.calls" ] && grep -q 'failed and systemd stopped restarting it' "$T/alerts" \
+  && pass "enabled and failed for good (restarts exhausted): revived within the budget, with an alert" || fail "revive: $OUT / $(cat "$T/alerts" 2>/dev/null)"
+reset; echo 3 > "$T/active"; echo 1 > "$T/enabled"; echo 0 > "$T/failed"
+OUT=$(rund bash -c "$(declare -f run); T='$T'; S='$S'; NOW='$NOW'; run")
+[ "$(restarts)" = 0 ] && pass "failed but not enabled (a host that does not run it): left alone" || fail "not enabled: restarts=$(restarts)"
+reset; echo 3 > "$T/active"; echo 0 > "$T/enabled"; echo 0 > "$T/failed"; OUT=$(run)
+[ "$(restarts)" = 0 ] && pass "the proxy's watchdog (no REVIVE_FAILED) still skips a unit that is not active" || fail "proxy revive: restarts=$(restarts)"
+reset; echo 3 > "$T/active"; echo 0 > "$T/enabled"; echo 0 > "$T/failed"
+printf '%s\n%s\n%s\n' "$((NOW - 60))" "$((NOW - 120))" "$((NOW - 180))" > /dev/null; mkdir -p "$T/state"; printf '%s\n%s\n%s\n' "$((NOW - 60))" "$((NOW - 120))" "$((NOW - 180))" > "$T/state/restarts"
+OUT=$(rund bash -c "$(declare -f run); T='$T'; S='$S'; NOW='$NOW'; run")
+[ "$(restarts)" = 0 ] && grep -q 'restart budget spent' "$T/alerts" && pass "a revival counts against the same budget: none past 3 in 30 min" || fail "revive budget: $OUT"
+
 # 11. Wiring: every path that installs the edge installs and arms the watchdog,
 # and a change to it reaches the hosts.
 grep -q 'Type=oneshot' "$HERE/systemd/platinum-edge-watchdog.service" && grep -q 'ExecStart=/bin/bash /opt/platinum/infra/scripts/edge-watchdog.sh' "$HERE/systemd/platinum-edge-watchdog.service" \
@@ -138,6 +165,11 @@ grep -qE "^\s+- 'infra/scripts/edge-watchdog.sh'" "$HERE/../.github/workflows/de
   && pass "a change to the watchdog triggers a host roll (deploy-hosts.yml path filter)" || fail "deploy-hosts.yml path filter"
 grep -q 'journalctl -u platinum-edge-proxy' "$HERE/../.github/workflows/host-diagnostics.yml" && grep -q 'journalctl -u platinum-edge-watchdog' "$HERE/../.github/workflows/host-diagnostics.yml" \
   && pass "host-diagnostics reads the edge's and the watchdog's journals" || fail "host-diagnostics"
+grep -q 'PT_EDGE_WATCHDOG_UNIT=platinum-edge-direct' "$HERE/systemd/platinum-edge-direct-watchdog.service" && grep -q 'PT_EDGE_WATCHDOG_PROBE=unix' "$HERE/systemd/platinum-edge-direct-watchdog.service" \
+  && grep -q 'PT_EDGE_WATCHDOG_REVIVE_FAILED=1' "$HERE/systemd/platinum-edge-direct-watchdog.service" && grep -qx 'OnUnitActiveSec=20s' "$HERE/systemd/platinum-edge-direct-watchdog.timer" \
+  && grep -q 'systemctl enable --now platinum-edge-direct-watchdog.timer' "$HERE/deploy-hosts.sh" && grep -q '/opt/platinum/infra/systemd/platinum-edge-direct-watchdog.timer' "$HERE/deploy-hosts.sh" \
+  && grep -q 'infra/systemd/platinum-edge-direct-watchdog.timer' "$HERE/scripts/host-install.sh" \
+  && pass "the direct listener's watchdog: its unit, every 20 s, installed and armed by the roll and host-install" || fail "direct watchdog wiring"
 bash -n "$S" && pass "bash -n" || fail "syntax"
 
 echo "edge-watchdog: $PASS passed, $FAIL failed"

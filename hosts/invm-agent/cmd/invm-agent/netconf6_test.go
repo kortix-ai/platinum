@@ -135,3 +135,24 @@ func TestNetconf6AgainstTheKernel(t *testing.T) {
 		t.Fatal("hasIPv4 must match exactly the address the interface holds")
 	}
 }
+
+// A MAC change bounces the link, which re-adds the IPv6 link-local address;
+// dadOff makes it final at once instead of tentative for 1-2 s (netconf.go).
+func TestDadOffWritesAcceptDadZero(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(root+"/eth0", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/eth0/accept_dad", []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := ipv6ConfDir
+	ipv6ConfDir = root
+	defer func() { ipv6ConfDir = old }()
+	dadOff("eth0")
+	b, _ := os.ReadFile(root + "/eth0/accept_dad")
+	if string(b) != "0\n" {
+		t.Fatalf("accept_dad = %q, want 0", b)
+	}
+	dadOff("eth9") // no such interface: nothing happens, nothing fails
+}

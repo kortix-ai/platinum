@@ -32,6 +32,7 @@ func Mount(cfg Config) error {
 	if err := c.Start(); err != nil {
 		return err
 	}
+	c.prefetchRoot()
 	cfg = c.cfg
 
 	// a previous client killed -9 leaves a dead mount (ENOTCONN)
@@ -59,6 +60,8 @@ func Mount(cfg Config) error {
 		mopts = nil
 	}
 	opts := &fs.Options{
+		// Mode 000 is explicit. The bridge otherwise replaces it with 0644/0755.
+		NullPermissions: true,
 		EntryTimeout:    &et,
 		AttrTimeout:     &at,
 		NegativeTimeout: &nt,
@@ -118,6 +121,9 @@ func Mount(cfg Config) error {
 	if err != nil {
 		c.Close()
 		return fmt.Errorf("mount %s: %w", cfg.Mountpoint, err)
+	}
+	if err := mountReadahead(cfg.Mountpoint, mw>>10); err != nil {
+		c.logf("mount readahead: %v (kernel default kept)", err)
 	}
 	ks := srv.KernelSettings()
 	c.logf("fuse init: kernel %d.%d flags=%#x; max_write=%d max_background=%d exp=%v",
@@ -276,19 +282,21 @@ func (c *Client) Stats() map[string]any {
 	fw50, fw99, _ := c.stats.frameWait.pct()
 	return map[string]any{
 		"quota": c.quotaStats(),
-		"reads": rd, "read_barriers": c.stats.readBarriers.Load(), "frame_wait_us_p50": fw50, "frame_wait_us_p99": fw99,
+		"reads": rd, "read_barriers": c.stats.readBarriers.Load(), "read_loads": c.stats.readLoads.Load(), "frame_wait_us_p50": fw50, "frame_wait_us_p99": fw99,
 		"connected": c.k.connected(), "stamp": c.k.stamp.Load(),
 		"req_rtt_us_p50": r50, "req_rtt_us_p99": r99, "reqs": rn,
 		"publish_us_p50": p50, "publish_us_p99": p99, "publishes": pn, "create_data": c.stats.createData.Load(),
+		"delta_puts": c.stats.deltaPuts.Load(), "need_batches": c.stats.needBatches.Load(), "wb_named": c.stats.wbNamed.Load(), "dlock_ops": c.stats.dlockOps.Load(), "dlock_files": c.stats.dlockFiles.Load(), "dlock_refused": c.stats.dlockRefused.Load(), "delta_refused": c.st.deltaRefused.Load(),
 		"patches": c.stats.patches.Load(), "patch_stale": c.stats.patchStale.Load(), "merges": c.stats.merges.Load(), "fills": c.stats.fills.Load(), "leaves_reused": c.stats.leavesReused.Load(), "leaves_fetched": c.stats.leavesFetched.Load(),
 		"append_rounds": c.stats.appendRounds.Load(), "append_fallback": c.stats.appendFallback.Load(), "shed_retries": c.stats.shedRetries.Load(),
 		"apply_lag_us_p50": l50, "apply_lag_us_p99": l99, "events_remote": ln,
 		"events": c.stats.events.Load(), "events_late_skipped": c.stats.eventsLate.Load(), "chunk_fetches": c.stats.chunkFetch.Load(),
 		"bytes_fetched": c.st.bytesFetched.Load(), "bytes_sent": c.st.bytesSent.Load(),
 		"overwrites": c.stats.overwrites.Load(), "reconnects": c.stats.reconnects.Load(), "store_refused": c.stats.storeRefused.Load(),
-		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(),
+		"resyncs": c.stats.resyncs.Load(), "keep_cache_opens": c.stats.keepCache.Load(), "page_runs": c.stats.pageRuns.Load(), "c1_known": c.stats.c1Known.Load(), "c1_kept": c.stats.c1Kept.Load(),
 		"open_getattrs":  c.stats.openGetattr.Load(),
 		"replaced_attrs": c.stats.replacedAttr.Load(),
+		"mtime_folded":   c.stats.mtimeFolded.Load(),
 		"leases":         c.stats.leases.Load(), "releases": c.stats.releases.Load(), "recalls": c.stats.recalls.Load(), "trash_rotations": c.stats.trashRotations.Load(),
 		"local_ops": c.stats.localOps.Load(), "batches": c.stats.batches.Load(), "batch_fails": c.stats.batchFails.Load(),
 		"lost_ops_reported": c.stats.lostOps.Load(), "cancelled_ops": c.stats.cancelled.Load(),

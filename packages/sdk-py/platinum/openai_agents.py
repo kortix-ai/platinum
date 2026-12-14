@@ -162,7 +162,7 @@ _SWITCH_USER = (
 )
 
 # Request-size limits of the filesystem API (docs/filesystem.md#limits).
-# One write's limit: 16 MiB less header room is the smallest cap deployed (the host's vsock proxy on Dev; prod allows
+# One write's limit: 16 MiB less header room is the smallest cap deployed (control planes before #4466; prod allows
 # 128 MiB less 4 KiB). A deployment with another cap answers 413 with its `max_bytes`, and parts shrink to it.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 
@@ -794,10 +794,12 @@ class PlatinumSandboxSession(BaseSandboxSession):
         """Write ``data`` to ``path``. A payload past one request's limit is
         uploaded in parts and joined in the guest."""
         timeout = self.state.timeouts.file_transfer_s
+        # One request per part, never files.write(): that splits a large body itself, and this
+        # method already sizes its parts (to the limit a 413 states) and joins them under /tmp.
         part_size = _MAX_UPLOAD_PART_BYTES
         if len(data) <= part_size:
             try:
-                await self._sandbox.files.write(path, data, timeout=timeout)
+                await self._sandbox.files._put_once(path, data, timeout, False)
                 return
             except PlatinumError as e:
                 limit = _write_limit(e)
@@ -810,7 +812,7 @@ class PlatinumSandboxSession(BaseSandboxSession):
             while offset < len(data):
                 chunk = data[offset : offset + part_size]
                 try:
-                    await self._sandbox.files.write(f"{parts_dir}/part-{index:06d}", chunk, timeout=timeout)
+                    await self._sandbox.files._put_once(f"{parts_dir}/part-{index:06d}", chunk, timeout, False)
                 except PlatinumError as e:
                     # A deployment with a lower per-write cap says so: retry this part smaller.
                     limit = _write_limit(e)

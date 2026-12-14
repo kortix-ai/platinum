@@ -72,6 +72,8 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
 
 A write creates missing parent directories and replaces the whole file. There is no append. A new file gets mode `0644`, and an existing file keeps its mode. Over REST, `mode` sets octal bits on any write.
 
+The TypeScript SDK sends a body over 64 MiB in parts and joins them in the sandbox. Each part goes with `stream=true`, so the sandbox writes it while it uploads. Over REST, pass `stream=true` only for a file you delete when the upload fails: a failed upload leaves it partly written. A plain write leaves the file alone until the whole body has arrived.
+
 Move files over 256 MiB through a [volume](volumes.md), or download them from inside the sandbox with [exec](exec.md).
 
 ### Read part of a file

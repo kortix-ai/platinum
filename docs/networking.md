@@ -213,6 +213,7 @@ Unexposing a TCP port also closes its open connections.
 | Status | `code` | Cause |
 | --- | --- | --- |
 | `400` | | `public: false` with `protocol: "tcp"`. A TCP port is always public. |
+| `403` | `browser_sandbox_expose_refused` | The sandbox runs a [browser](browsers.md). Its ports are reached through its CDP URL and live links, not exposed through the sandbox API. |
 | `404` | | The preview token was revoked, or the port is not exposed. |
 | `409` | `sandbox_not_running` | Expose needs a `running` sandbox. |
 | `409` | `exposure_limit` | The sandbox has 64 exposed ports. |

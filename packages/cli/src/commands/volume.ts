@@ -19,10 +19,11 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, type Volume, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
+import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, VOLUME_CONVERT_TARGETS, type Volume, type VolumeConvertRun, type VolumeConvertTarget, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { mountCommands } from './volumeMount';
 
 const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
 // NAME:/path. A local path that happens to look like this is written ./NAME:/path.
@@ -119,9 +120,13 @@ const size = (n?: number | null) => {
 };
 const when = (iso?: string | number | null) => (iso === undefined || iso === null ? '-' : new Date(iso).toISOString().replace('T', ' ').slice(0, 19));
 
+const volumeLabel = (type?: string) =>
+  type === 'sharedfs' || type === 'shared' ? 'Drive' : type === 'block' ? 'Disk' : type ?? 'Volume';
+
 const VOL_COLS: Column[] = [
   { key: 'name' },
   { key: 'id' },
+  { key: 'type', get: (r) => volumeLabel(r.type) },
   { key: 'size', get: (r) => size(r.logical_bytes) },
   { key: 'files', get: (r) => r.file_count ?? '-' },
   { key: 'limit', get: (r) => size(r.size_limit_bytes) },
@@ -349,25 +354,28 @@ const source = defineCommand({
 });
 
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create a volume (shared unless --type block), optionally starting from a bucket (--bucket).' },
+  meta: { name: 'create', description: 'Create a Drive or Disk, optionally starting from a bucket (--bucket).' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
-    type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
-    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull); ignored where one sync mode is on for the organization' },
+    type: { type: 'string', description: 'sharedfs for a Drive (live filesystem) or block for a Disk (synced copies). Defaults to a Drive where available, otherwise a Disk.' },
+    mode: { type: 'string', description: 'Deprecated alias for --type block (Disk).' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
-    const type = args.type as string | undefined;
-    if (type !== undefined && type !== 'sharedfs' && type !== 'block') throw new CliError('--type must be sharedfs or block');
-    const mode = args.mode as string | undefined;
-    if (mode !== undefined && mode !== 'drive' && mode !== 'git') throw new CliError('--mode must be drive or git');
+    const requested = args.type as string | undefined;
+    if (requested !== undefined && requested !== 'sharedfs' && requested !== 'block') throw new CliError('--type must be sharedfs or block');
+    if (args.mode !== undefined) {
+      if (args.mode !== 'drive' && args.mode !== 'git') throw new CliError('Invalid --mode. Use --type block.');
+      if (requested === 'sharedfs') throw new CliError('--mode cannot be combined with --type sharedfs');
+    }
+    const type = args.mode !== undefined ? 'block' : requested;
     const src = args.bucket ? await sourceFromArgs(args) : undefined;
     const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
-      ...(type ? { type } : {}), ...(mode ? { syncMode: mode } : {}), ...(src ? { source: src } : {}),
+      ...(type ? { type } : {}), ...(src ? { source: src } : {}),
     }));
-    note(ctx, paint.green('✓') + ` created ${v.type} volume ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
-    render(v.data, ctx.output);
+    note(ctx, paint.green('✓') + ` created ${volumeLabel(v.type)} ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
+    render(ctx.output === 'table' ? { ...v.data, type: volumeLabel(v.type) } : v.data, ctx.output);
   }, { resourceIds: false }),
 });
 
@@ -399,7 +407,7 @@ const info = defineCommand({
   run: handler(async (ctx, args) => {
     const v = await vol(ctx, volumeArg(args.name));
     if (ctx.output !== 'table') return render(v.data, ctx.output);
-    render(v.data, ctx.output);
+    render({ ...v.data, type: volumeLabel(v.type) }, ctx.output);
     if (v.liveMounts) {
       process.stdout.write('\n');
       render(await call(() => v.mounts()), ctx.output, MOUNT_COLS);
@@ -446,24 +454,15 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`. Switching changes nothing where one sync mode is on for the organization." },
+  meta: { name: 'mode', description: "Show a volume's sync_mode value: `pt vol mode NAME`. It is not a setting." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },
-    mode: { type: 'positional', required: false, description: 'drive (mounts sync on their own) or git (explicit commit and pull)' },
   },
   run: handler(async (ctx, args) => {
-    const name = volumeArg(args.name);
-    if (args.mode === undefined) {
-      const v = await vol(ctx, name);
-      if (ctx.output !== 'table') return emit(ctx, { volume: v.name, sync_mode: v.syncMode });
-      return void process.stdout.write(v.syncMode + '\n');
-    }
-    const want = String(args.mode);
-    if (want !== 'drive' && want !== 'git') throw new CliError('mode must be drive or git');
-    const v = await call(() => sdk(ctx).volumes.setSyncMode(name, want));
-    note(ctx, paint.green('✓') + ` ${v.name} sync mode → ${v.syncMode}`);
-    emit(ctx, v.data);
+    const v = await vol(ctx, volumeArg(args.name));
+    if (ctx.output !== 'table') return emit(ctx, { volume: v.name, sync_mode: v.syncMode });
+    return void process.stdout.write(v.syncMode + '\n');
   }, { resourceIds: false }),
 });
 
@@ -471,6 +470,66 @@ const limits = defineCommand({
   meta: { name: 'limits', description: "Show this organization's volume limits and usage." },
   args: { ...GLOBAL_ARGS },
   run: handler(async (ctx) => render(await call(() => sdk(ctx).volumes.limits()), ctx.output)),
+});
+
+// ── the S3 API ──────────────────────────────────────────────────────────────
+
+const s3Credentials = defineCommand({
+  meta: { name: 'credentials', description: 'S3 credentials: this key\'s own, or with a volume a scoped one (one bucket, a prefix, read or --write, expiring).' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: false, description: 'Volume name or id: a scoped credential for that bucket only' },
+    prefix: { type: 'string', description: 'Keys the scoped credential reaches start with this' },
+    write: { type: 'boolean', description: 'Read-write (default: read-only)' },
+    ttl: { type: 'string', description: 'Seconds until it expires (default 3600, at most 604800)' },
+    'max-bytes': { type: 'string', description: 'The largest object it may write' },
+    'content-types': { type: 'string', description: 'Comma-separated Content-Types it may write (image/*, application/pdf)' },
+  },
+  run: handler(async (ctx, args) => {
+    const scoped = args.name !== undefined;
+    if (!scoped && (args.prefix !== undefined || args.write || args.ttl !== undefined || args['max-bytes'] !== undefined || args['content-types'] !== undefined)) {
+      throw new CliError('--prefix, --write, --ttl, --max-bytes and --content-types scope a credential to one volume', 'pt vol s3 credentials NAME --prefix uploads/');
+    }
+    const num = (v: string | undefined, what: string) => {
+      if (v === undefined) return undefined;
+      if (!/^\d+$/.test(v)) throw new CliError(`${what} is a whole number`);
+      return Number(v);
+    };
+    const c = await call(() => sdk(ctx).volumes.s3Credentials(scoped ? {
+      volume: volumeArg(args.name!), prefix: args.prefix, access: args.write ? 'read-write' : 'read', ttlSeconds: num(args.ttl, '--ttl'),
+      maxObjectBytes: num(args['max-bytes'], '--max-bytes'),
+      contentTypes: args['content-types']?.split(',').map((t: string) => t.trim()).filter(Boolean),
+    } : undefined));
+    render(c, ctx.output);
+  }, { resourceIds: false }),
+});
+
+const s3Config = defineCommand({
+  meta: { name: 'config', description: "Show a volume's S3 bucket configuration (CORS, lifecycle, upload limits), or replace it with --set FILE (- for stdin) or --clear." },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    set: { type: 'string', description: 'A JSON file: {"cors": [...], "lifecycle": [...], "upload": {...}}' },
+    clear: { type: 'boolean', description: 'Remove the whole configuration' },
+  },
+  run: handler(async (ctx, args) => {
+    const name = volumeArg(args.name);
+    if (args.set !== undefined && args.clear) throw new CliError('--set and --clear are each other\'s opposite: give one');
+    if (args.set === undefined && !args.clear) { emit(ctx, await call(() => sdk(ctx).volumes.s3Config(name))); return; }
+    let cfg: any = null;
+    if (args.set !== undefined) {
+      const text = readFileSync(args.set === '-' ? 0 : args.set, 'utf8');
+      try { cfg = JSON.parse(text); } catch { throw new CliError(`${args.set} is not JSON`); }
+    }
+    const out = await call(() => sdk(ctx).volumes.setS3Config(name, cfg));
+    note(ctx, paint.green('✓') + ` ${name}: S3 configuration ${cfg ? 'replaced' : 'cleared'}`);
+    emit(ctx, out);
+  }, { resourceIds: false }),
+});
+
+const s3 = defineCommand({
+  meta: { name: 's3', description: 'The volume S3 API (volumes are buckets): credentials, and a bucket\'s CORS, lifecycle and upload limits.' },
+  subCommands: { credentials: s3Credentials, config: s3Config },
 });
 
 // ── files ───────────────────────────────────────────────────────────────────
@@ -876,6 +935,51 @@ const restore = defineCommand({
   }, { resourceIds: false }),
 });
 
+const convert = defineCommand({
+  meta: { name: 'convert', description: `Convert a volume, live and in place (same name, id and mount paths): ${VOLUME_CONVERT_TARGETS.join(' or ')}. Without a target: show the latest conversion.` },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Volume name or id' },
+    to: { type: 'positional', required: false, description: `Target: shared (Drive) | block (Disk)` },
+    'dry-run': { type: 'boolean', description: 'Run the checks only; start nothing' },
+    wait: { type: 'boolean', description: 'Wait until the move ends and print its outcome' },
+  },
+  run: handler(async (ctx, args) => {
+    const v = await vol(ctx, volumeArg(args.name));
+    if (!args.to) return emitRun(ctx, v.name, await call(() => v.conversion()));
+    const to = String(args.to) as VolumeConvertTarget;
+    if (!(VOLUME_CONVERT_TARGETS as readonly string[]).includes(to)) throw new CliError(`target must be ${VOLUME_CONVERT_TARGETS.join(' or ')}`, `got "${to}"`);
+    if (args['dry-run']) {
+      const r = await call(() => v.convert(to, { dryRun: true }));
+      note(ctx, paint.green('✓') + ` ${v.name} can be converted to ${volumeLabel(to)} (nothing started)`);
+      return emit(ctx, r);
+    }
+    let run = await call(() => v.convert(to));
+    note(ctx, paint.green('✓') + ` converting ${v.name} to ${volumeLabel(to)} (${run.id})`);
+    if (!args.wait) {
+      note(ctx, paint.dim(`  follow it with \`pt vol convert ${v.name}\``));
+      return emit(ctx, run);
+    }
+    const until = Date.now() + 6 * 60 * 60_000;
+    while (run.state === 'running' && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 2000));
+      run = await call(() => v.conversion());
+    }
+    emitRun(ctx, v.name, run);
+    if (run.state !== 'done' || (run.result !== 'converted' && run.result !== 'already')) process.exitCode = 1;
+  }, { resourceIds: false }),
+});
+
+function emitRun(ctx: Ctx, name: string, r: VolumeConvertRun) {
+  const how = r.state === 'none' ? 'never converted'
+    : r.state === 'running' ? `converting to ${volumeLabel(r.to)}`
+    : r.state === 'interrupted' ? `conversion interrupted; run \`pt vol convert ${name} ${r.to}\` again to resume`
+    : r.result === 'converted' || r.result === 'already' ? `${volumeLabel(r.to ?? r.type)}${r.live_mounts ? ` (${r.live_mounts} running sandbox${r.live_mounts === 1 ? '' : 'es'} switched, writes paused ${r.pause_ms ?? 0} ms)` : ''}`
+    : `not converted: ${r.result}${r.step ? ` at ${r.step}` : ''}`;
+  note(ctx, `${name}: ${how}${r.detail && r.result !== 'converted' ? paint.dim(`\n  ${r.detail}`) : ''}`);
+  emit(ctx, r);
+}
+
 const fork = defineCommand({
   meta: { name: 'fork', description: 'Create a new volume from a commit (default head). No bytes are copied.' },
   args: {
@@ -1030,12 +1134,13 @@ const detach = defineCommand({
 });
 
 export const volumeCommand = defineCommand({
-  meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes or reach directly.' },
+  meta: { name: 'vol', description: 'Volumes: named, versioned filesystems you mount into sandboxes, onto your own machine (pt vol mount), or reach directly.' },
   subCommands: {
-    create, list, info, mounts, delete: del, rename, mode, limits, source,
+    create, list, info, mounts, delete: del, rename, mode, limits, source, s3,
     ls, cat, stat, du, cp, mv, rm,
     attach, detach, publish, wait,
-    log, diff, tag, restore, fork,
+    ...mountCommands,
+    log, diff, tag, restore, fork, convert,
     commit: mountOp('commit', 'Commit a mount now and wait until durable (inside a sandbox).'),
     pull: mountOp('pull', 'Commit, then switch a mount to the latest head (inside a sandbox).'),
     status: mountOp('status', "Show a mount's state and dirty bytes (inside a sandbox)."),

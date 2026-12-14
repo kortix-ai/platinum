@@ -34,6 +34,7 @@ import {
   FolderOpen,
   FolderPlus,
   ArrowElbowLeftUp as FolderUp,
+  GitBranch,
   HardDrive,
   ClockCounterClockwise as HistoryIcon,
   Link as LinkIcon,
@@ -68,6 +69,8 @@ const absTime = (d: any) => { try { return d ? new Date(d).toLocaleString() : ''
 const rethrow = (e: any): never => { throw new Error(volErrorText(e)); };
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const isShared = (v: any) => v?.type === 'sharedfs';
+// sync_mode 'drive' also occurs on Disks. Only the filesystem type identifies the product.
+const volumeLabel = (v: any) => isShared(v) ? 'Drive' : v?.type === 'block' ? 'Disk' : 'Volume';
 /** One Phosphor icon at the dashboard's size. */
 const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, className: 'shrink-0 ' + cls, 'aria-hidden': true });
 
@@ -193,10 +196,24 @@ async function fetchVolumes(api: any, opts: { before?: string | null; q?: string
 }
 const mergeRows = (a: any[], b: any[]) => { const seen = new Set(a.map(v => v.id)); return [...a, ...b.filter(v => !seen.has(v.id))]; };
 
-type Usage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large?: boolean; failed?: boolean };
-/** A block volume's usage is on its row; a shared volume's comes from GET /usage. */
-const rowUsage = (v: any): Usage | null => isShared(v) ? null
-  : { used_bytes: Number(v.logical_bytes ?? 0), file_count: Number(v.file_count ?? 0), last_change_at: v.last_commit_at ?? null };
+type Usage = { used_bytes: number | null; file_count: number | null; last_change_at: string | null; too_large?: boolean; failed?: boolean; pending?: boolean };
+/** The most entries GET /usage walks (the API's SFS_USAGE_MAX_ENTRIES); past it the walk only answers too_large. */
+const USAGE_WALK_MAX = 20_000;
+/** A shared volume small enough for GET /usage to walk to its last change. */
+const walkable = (v: any) => isShared(v) && Number(v.file_count ?? 0) <= USAGE_WALK_MAX;
+/**
+ * Usage from the volume row, for both types. A block volume's counters come from
+ * its head commit; a shared volume's bytes and file count are written onto its
+ * row every minute by the meter (api vol/sharedfsMeter.ts). A shared volume has
+ * no last-change time on its row: `walked` (its GET /usage) supplies it, and a
+ * volume too big to walk shows it as unknown.
+ */
+const rowUsage = (v: any, walked?: Usage | null): Usage => {
+  const u: Usage = { used_bytes: Number(v.logical_bytes ?? 0), file_count: Number(v.file_count ?? 0), last_change_at: isShared(v) ? null : v.last_commit_at ?? null };
+  if (!isShared(v)) return u;
+  if (!walkable(v)) return { ...u, too_large: true };
+  return { ...u, last_change_at: walked?.last_change_at ?? null, pending: !walked };
+};
 
 /**
  * GET /v1/volumes/:id/usage for the shared volumes on screen, four at a time,
@@ -207,7 +224,7 @@ function useSharedUsage(api: any, rows: any[], gen: number) {
   const asked = useRef<Set<string>>(new Set());
   useEffect(() => { asked.current = new Set(); setGot({}); }, [gen]);
   useEffect(() => {
-    const need = rows.filter((v) => isShared(v) && !asked.current.has(v.id)).map((v) => v.id as string);
+    const need = rows.filter((v) => walkable(v) && !asked.current.has(v.id)).map((v) => v.id as string);
     if (!need.length) return;
     need.forEach((id) => asked.current.add(id));
     let next = 0;
@@ -295,7 +312,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const [pageRows, setPageRows] = useState<any[]>([]);
   const shared = useSharedUsage(api, pageRows, listGen);
   const rows = useMemo(() => visible.map((v) => {
-    const u = rowUsage(v) ?? shared[v.id] ?? null;
+    const u = rowUsage(v, shared[v.id]);
     return { ...v, _u: u, _used: u?.used_bytes ?? -1, _changed: u?.last_change_at ?? '' };
   }), [visible, shared]);
   const { sorted, sort, onSort } = useSorted(rows, 'created_at', 'desc');
@@ -315,11 +332,11 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
     finally { setRefreshing(false); }
   }, [api]);
   useEffect(() => { load(); }, [load]);
-  const loadMore = async () => {
+  const loadMore = async (wholeList = false) => {
     if (loadingMore) return;
     setLoadingMore(true);
     try {
-      if (serverSearch && found?.cursor) {
+      if (!wholeList && serverSearch && found?.cursor) {
         const r = await fetchVolumes(api, { q: found.q, before: found.cursor });
         setFound(f => f && f.q === found.q ? { q: f.q, rows: mergeRows(f.rows, r.rows), cursor: r.cursor } : f);
       } else if (more) {
@@ -333,12 +350,30 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
   const create = () => setView({ kind: 'new' });
   const created = (row: any) => {
-    toast.success(`Created ${row.name}`);
+    toast.success(`Created ${volumeLabel(row)} ${row.name}`);
     pickerForget('vols');
     // Open it now from the created row; the list catches up behind it.
     setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs);
     setView({ kind: 'vol', id: row.id });
     load();
+  };
+  const branch = async (v: BranchVolume, version?: BranchVersion) => {
+    if (atCap) {
+      toast.error(`This organization has reached its ${limits.max_volumes}-volume limit.`);
+      return;
+    }
+    let result: BranchVolume | undefined;
+    const ok = await confirm({
+      title: 'New branch',
+      subtitle: version ? `${v.name} · ${commitName(version)}` : `${v.name} · Latest files`,
+      body: 'Create an independent volume. Changes on this branch stay separate from the original.',
+      input: { label: 'Branch name', placeholder: 'experiment', validate: volumeNameError },
+      confirmLabel: 'Create branch',
+      action: async (name: string) => {
+        result = await api.post(volPath(v.id, '/fork'), { name, at: version?.id ?? 'head' }, { quiet: true }).catch(rethrow);
+      },
+    });
+    if (ok && result) created(result);
   };
   const del = async (v: any): Promise<boolean> => {
     const ok = await confirm({
@@ -364,8 +399,9 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   return h(React.Fragment, null,
     view.kind === 'vol' && h(VolumeWorkbench, {
       key: view.id, api, ui, volume: view.id, initial: vols?.find(x => x.id === view.id) ?? null,
+      volumes: vols ?? [], more, loadingMore, loadMore: () => loadMore(true), onBranch: branch,
       onBack: () => { setView({ kind: 'list' }); load(); }, onChanged: load, onDelete: del,
-      onOpen: (v: string) => { load(); setView({ kind: 'vol', id: v }); },
+      onOpen: (id: string) => setView({ kind: 'vol', id }),
     }),
     view.kind === 'new' && h(CreateVolumeWizard, { api, onClose: () => setView({ kind: 'list' }), onCreated: created }),
     // The top bar already names the page: no breadcrumb or heading repeating it.
@@ -426,16 +462,22 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                     h('td', { className: 'min-w-0' },
                       h('div', { className: 'flex items-center gap-2 min-w-0' },
                         h('span', { className: 'truncate text-[14px] text-zinc-100', title: `${v.name} · ${v.id}` }, v.name),
-                        h(SourceChip, { source: v.source }))),
+                        v.forked_from && h(GitBranch, { size: 14, className: 'shrink-0 text-zinc-500', 'aria-label': 'Branch' }),
+                        h(SourceChip, { source: v.source })),
+                      h('div', { className: 'text-xs text-zinc-500' }, volumeLabel(v))),
                     h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
                     h('td', { className: 'whitespace-nowrap' }, h(MountsCell, { v })),
                     h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v._changed) },
-                      v._u ? (v._changed ? fmtDate(v._changed) : h('span', { className: 'text-zinc-600' }, 'none')) : h('span', { className: 'skeleton skel-line inline-block', style: { width: 48 } })),
+                      v._u.pending ? h('span', { className: 'skeleton skel-line inline-block', style: { width: 48 } })
+                        : v._changed ? fmtDate(v._changed)
+                        : v._u.too_large ? h('span', { className: 'text-zinc-600', title: 'Too many files to find the last change here' }, '—')
+                        : h('span', { className: 'text-zinc-600' }, 'none')),
                     h('td', { className: 'text-right whitespace-nowrap' },
                       h(ActionMenu, {
                         label: `actions for ${v.name}`,
                         items: [
                           ['Open', FolderOpen, open],
+                          ['New branch', GitBranch, () => branch(v), { disabled: atCap }],
                           ['Mount to sandbox', Container, () => setAttachFor(v)],
                           ['Copy id', Copy, () => copyText(v.id, toast, 'Copied the volume id')],
                           null,
@@ -453,7 +495,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
       h('span', null, serverSearch
         ? `Showing the first ${plural(found!.rows.length, 'match', 'matches')}.`
         : `Showing the newest ${plural(vols.length, 'volume')}${limits?.used_volumes != null ? ` of ${Number(limits.used_volumes).toLocaleString()}` : ''}. Search finds any volume.`),
-      h(UiButton, { variant: 'ghost', size: 'sm', onClick: loadMore, disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
+      h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => loadMore(), disabled: loadingMore }, loadingMore ? 'Loading…' : 'Load more')),
     attachFor && h(AttachModal, {
       api, ui, volume: { id: attachFor.id, name: attachFor.name },
       onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); load(); },
@@ -463,19 +505,148 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
 
 // ── volume workbench ─────────────────────────────────────────────────────────
 
-function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete, onOpen }: any) {
+type BranchVolume = {
+  id: string;
+  name: string;
+  forked_from?: { volume_id: string; commit_id: string | null } | null;
+  // What the volume itself is billed for: a branch leaves out what it shares.
+  unique_bytes?: number;
+  // From GET /v1/volumes/:id only.
+  branch?: { depth: number; max_depth: number } | null;
+  usage?: { stored_bytes: number };
+};
+
+function branchFamily(current: BranchVolume, volumes: BranchVolume[]) {
+  const byId = new Map(volumes.map(v => [v.id, v]));
+  byId.set(current.id, current);
+  const children = new Map<string, BranchVolume[]>();
+  for (const v of byId.values()) {
+    const parent = v.forked_from?.volume_id;
+    if (!parent) continue;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent)!.push(v);
+  }
+  // Stop at the highest visible ancestor. Older pages or a removed parent
+  // can leave a gap, so keep the source ID even when its name is unavailable.
+  let root = current;
+  const seen = new Set<string>();
+  while (root.forked_from && !seen.has(root.id)) {
+    seen.add(root.id);
+    const parent = byId.get(root.forked_from.volume_id);
+    if (!parent) break;
+    root = parent;
+  }
+  seen.clear();
+  const rows = [];
+  const missing = root.forked_from?.volume_id;
+  const roots = missing && !byId.has(missing) ? children.get(missing)! : [root];
+  const stack = roots.map(volume => ({ volume, depth: 0 }));
+  while (stack.length) {
+    const item = stack.pop()!;
+    if (seen.has(item.volume.id)) continue;
+    seen.add(item.volume.id);
+    rows.push(item);
+    for (const child of children.get(item.volume.id) ?? []) {
+      stack.push({ volume: child, depth: item.depth + 1 });
+    }
+  }
+  return { rows, byId };
+}
+
+type BranchVersion = { id: string; created_at: string; tags?: string[] };
+
+function Branches({ api, ui, current, volumes, more, loadingMore, loadMore, onOpen, onBranch }: {
+  api: any;
+  ui: any;
+  current: BranchVolume;
+  volumes: BranchVolume[];
+  more: string | null;
+  loadingMore: boolean;
+  loadMore: () => void;
+  onOpen: (id: string) => void;
+  onBranch: (version?: BranchVersion) => void;
+}) {
+  const { rows, byId } = useMemo(() => branchFamily(current, volumes), [current, volumes]);
+  // A branch of a branch of… stops at a limit the API states.
+  const limit = current.branch?.max_depth;
+  const full = !!current.branch && current.branch.depth >= current.branch.max_depth;
+  const [versions, setVersions] = useState<BranchVersion[] | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const loadVersions = async () => {
+    setBusy(true);
+    try {
+      const page = await api.get(volPath(current.id, '/commits') + volQuery({ limit: 25, before: cursor }), { quiet: true });
+      setVersions(prev => mergeRows(prev ?? [], page.commits));
+      setCursor(page.next_cursor);
+    } catch (e) { ui.toast.error(volErrorText(e)); }
+    finally { setBusy(false); }
+  };
+
+  return <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <h3 className="break-all text-sm font-medium text-zinc-100">Branch from {current.name}</h3>
+      <UiButton variant="accent" size="sm" disabled={full} onClick={() => onBranch()}><GitBranch size={14} />New branch</UiButton>
+    </div>
+    <p className="mt-2 text-[13px] text-zinc-400">Start from the latest files or a saved version. Each branch is a separate volume with its own files and mounts. It stores only what you change in it.</p>
+    {full && <p className="mt-2 text-[13px] text-amber-400">This branch is {limit} levels below the original, the deepest a branch can go. Branch from a volume higher up.</p>}
+    <div className="mt-4 divide-y divide-zinc-900 border-y border-zinc-900">
+      {rows.map(({ volume, depth }) => {
+        const source = volume.forked_from;
+        const selected = volume.id === current.id;
+        return <div key={volume.id} className="flex items-center gap-3 py-3" style={{ paddingLeft: Math.min(depth, 5) * 16 }}>
+          {source ? <GitBranch size={16} className="shrink-0 text-zinc-500" /> : <HardDrive size={16} className="shrink-0 text-zinc-500" />}
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] text-zinc-100" title={volume.name}>{volume.name}</div>
+            <div className="truncate text-xs text-zinc-500" title={source ? [source.volume_id, source.commit_id].join(' · ') : undefined}>
+              {source ? <>From {byId.get(source.volume_id)?.name ?? source.volume_id} {source.commit_id && <>· {shortCommit(source.commit_id)}</>}</> : 'Original volume'}
+            </div>
+          </div>
+          <span className="shrink-0 text-xs tabular-nums text-zinc-400" title={(source ? 'Stored by this branch alone' : 'Stored by this volume') + ', measured every few minutes'}>
+            {fmtVolBytes(Number((selected ? current.usage?.stored_bytes : undefined) ?? volume.unique_bytes ?? 0))}{source ? ' of its own' : ''}
+          </span>
+          {selected ? <ToneBadge cls="b-run">Current</ToneBadge> :
+            <UiButton variant="ghost" size="sm" aria-label={'Open ' + volume.name} onClick={() => onOpen(volume.id)}>Open <ChevronRight size={12} /></UiButton>}
+        </div>;
+      })}
+    </div>
+    {more && <UiButton variant="ghost" size="sm" disabled={loadingMore} onClick={loadMore}>
+      {loadingMore ? 'Loading…' : 'Load older volumes to see more branches'}
+    </UiButton>}
+    <div className="mt-5">
+      {versions === null ? <UiButton variant="secondary" size="sm" disabled={busy} onClick={loadVersions}>
+        <HistoryIcon size={14} />{busy ? 'Loading…' : 'Branch from a saved version'}
+      </UiButton> : <>
+        <h4 className="mb-2 text-[13px] font-medium text-zinc-200">Saved versions</h4>
+        {!versions.length && <p className="text-xs text-zinc-500">No saved versions yet.</p>}
+        {versions.map(c => <div key={c.id} className="flex items-center gap-2 py-2 text-xs text-zinc-400">
+          <span className="truncate font-mono" title={c.id}>{commitName(c)}</span>
+          <span className="ml-auto" title={absTime(c.created_at)}>{ui.fmtDate(c.created_at)}</span>
+          <UiButton variant="ghost" size="sm" disabled={full} onClick={() => onBranch(c)}>Branch</UiButton>
+        </div>)}
+        {cursor && <UiButton variant="ghost" size="sm" disabled={busy} onClick={loadVersions}>Older versions</UiButton>}
+      </>}
+    </div>
+  </div>;
+}
+
+function VolumeWorkbench({ volumes, more, loadingMore, loadMore, onBranch, api, ui, volume, initial, onBack, onChanged, onDelete, onOpen }: any) {
   const { toast, fmtDate } = ui;
   // The list row has the same shape as GET /v1/volumes/:id: the page paints
   // from it at once and the fetch below only freshens it.
   const [v, setV] = useState<any | null>(initial ?? null);
   const [err, setErr] = useState('');
-  const [tab, setTab] = useState<'files' | 'versions'>('files');
+  const [tab, setTab] = useState<'files' | 'versions' | 'branches'>('files');
   const [at, setAt] = useState<string | null>(null);     // a commit the file browser is pinned to; null = head
   const [nonce, setNonce] = useState(0);                   // bumps after every change this page makes
   const [cwd, setCwd] = useState('/');
   const [attaching, setAttaching] = useState(false);
-  const [usage, setUsage] = useState<Usage | null>(initial ? rowUsage(initial) : null);
+  // A shared volume's GET /usage answer: only its last change is read from it.
+  const [walked, setWalked] = useState<Usage | null>(null);
   const shared = isShared(v);
+  const row = v ?? initial ?? null;
+  const usage = row ? rowUsage(row, walked) : null;
+  const canWalk = !!row && walkable(row);
 
   const load = useCallback(async () => {
     try { setV(await api.get(volPath(volume), { quiet: true })); setErr(''); }
@@ -489,53 +660,53 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
     return () => clearInterval(t);
   }, [load]);
   const loadUsage = useCallback(async () => {
-    try { setUsage(await api.get(volPath(volume, '/usage'), { quiet: true })); }
-    catch { setUsage((u) => u ?? { used_bytes: null, file_count: null, last_change_at: null, failed: true }); }
+    try { setWalked(await api.get(volPath(volume, '/usage'), { quiet: true })); }
+    catch { setWalked((u) => u ?? { used_bytes: null, file_count: null, last_change_at: null, failed: true }); }
   }, [api, volume]);
-  // Block usage is on the volume itself; a shared volume's is counted, so it is
-  // read on open, after this page changes something, on focus and every 15 s.
-  useEffect(() => { if (v && !shared) setUsage(rowUsage(v)); }, [v, shared]);
-  useEffect(() => { if (shared) loadUsage(); }, [shared, loadUsage, nonce]);
+  // Bytes and files come from the volume row (reloaded every 5 s). A shared
+  // volume's last change is walked on open, after this page changes something,
+  // on focus and every 15 s; one too big to walk is never asked.
+  useEffect(() => { if (canWalk) loadUsage(); }, [canWalk, loadUsage, nonce]);
   useEffect(() => {
-    if (!shared) return;
+    if (!canWalk) return;
     const tick = () => { if (document.visibilityState === 'visible') loadUsage(); };
     const t = setInterval(tick, 15_000);
     window.addEventListener('focus', tick);
     return () => { clearInterval(t); window.removeEventListener('focus', tick); };
-  }, [shared, loadUsage]);
+  }, [canWalk, loadUsage]);
 
   const head = v?.head_commit_id ?? null;
   const committed = useCallback(() => { setAt(null); setNonce(n => n + 1); onChanged?.(); }, [onChanged]);
   const vid = v?.id || volume;
   const name = v?.name ?? initial?.name ?? volume;
   const mounts = Number(v?.live_mounts ?? 0);
-  // Versions are commits: a block volume's. A shared volume is one live file
-  // system with no commit history the API can list, so it has no tab for it.
   const versions = v !== null && !shared;
 
-  const title = h('div', { className: 'flex items-center gap-3 min-w-0' },
+  const title = h('div', { className: 'flex items-center gap-3 min-w-0 max-w-[calc(100vw-196px)] sm:max-w-[50vw]' },
     h(DriveTile, { size: 36 }),
     h('div', { className: 'min-w-0' },
-      h('div', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
+      h('div', { className: 'flex items-center gap-2 min-w-0' },
+        h('span', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
+        v && h('span', { className: 'text-xs text-zinc-500' }, volumeLabel(v))),
       h('button', {
         type: 'button', onClick: () => copyText(vid, toast, 'Copied the volume id'), title: 'Copy the volume id',
-        className: 'mt-0.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
-      }, vid, ic(Copy, 11))));
+        className: 'mt-0.5 inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
+      }, h('span', { className: 'truncate' }, vid), ic(Copy, 11))));
   const actions = h(React.Fragment, null,
-    h(UiButton, { variant: 'accent', className: 'mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
+    h(UiButton, { variant: 'accent', 'aria-label': 'Mount to sandbox', className: 'mr-1', onClick: () => setAttaching(true) }, ic(Container, 14), h('span', { className: 'hidden sm:inline' }, 'Mount to sandbox')),
     h(ActionMenu, {
       size: 'md', label: `actions for ${name}`,
       items: [
         ['Copy id', Copy, () => copyText(vid, toast, 'Copied the volume id')],
         ['Copy mount snippet', Code, () => copyText(mountSnippet(name), toast, 'Copied the mount snippet')],
-        ['Refresh', RefreshCw, () => setNonce(n => n + 1)],
+        ['Refresh', RefreshCw, () => { setNonce(n => n + 1); if (tab === 'branches') onChanged(); }],
         null,
         ['Delete volume', Trash2, async () => { if (await onDelete({ id: vid, name, type: v?.type })) onBack(); },
           { danger: true, disabled: mounts > 0, title: mounts > 0 ? 'Unmount it from every sandbox first' : undefined }],
       ],
     }));
 
-  const tabBtn = (id: 'files' | 'versions', Icon: any, label: string) => h('button', {
+  const tabBtn = (id: 'files' | 'versions' | 'branches', Icon: any, label: string) => h('button', {
     type: 'button', role: 'tab', 'aria-selected': tab === id, onClick: () => setTab(id),
     className: 'relative inline-flex items-center gap-2 h-10 px-3 text-[12.5px] transition-colors '
       + (tab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-200'),
@@ -551,21 +722,18 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
           const [num, unit] = fmtVolBytes(usage.used_bytes).split(' ');
           return h(React.Fragment, null, h('span', { className: 'text-[26px] leading-none tabular-nums' }, num), h('span', { className: 'text-[13px] text-zinc-500' }, unit));
         })()),
-      usage?.too_large && h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, 'Too many files to count here.'),
       h('dl', { className: 'grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 mt-4 text-[12.5px]' },
         h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Calendar, 13, 'text-zinc-600'), 'Created'),
         h('dd', { className: 'text-right text-zinc-300', title: absTime(v?.created_at) }, v?.created_at ? fmtDate(v.created_at) : '—'),
         h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(Clock, 13, 'text-zinc-600'), 'Last change'),
         h('dd', { className: 'text-right text-zinc-300', title: absTime(usage?.last_change_at) },
-          !usage ? '—' : usage.last_change_at ? fmtDate(usage.last_change_at) : usage.used_bytes == null ? '—' : 'none'),
+          !usage || usage.pending || usage.too_large || usage.failed ? '—' : usage.last_change_at ? fmtDate(usage.last_change_at) : 'none'),
         usage?.file_count != null && h(React.Fragment, null,
           h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(FileIcon, 13, 'text-zinc-600'), 'Files'),
           h('dd', { className: 'text-right text-zinc-300 tabular-nums' }, usage.file_count.toLocaleString())),
         v?.region && h(React.Fragment, null,
           h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(MapPin, 13, 'text-zinc-600'), 'Region'),
-          h('dd', { className: 'text-right text-zinc-300 font-mono text-[12px]' }, v.region))),
-      // A shared volume is always live; sync modes are a block volume's.
-      v && !shared && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } })),
+          h('dd', { className: 'text-right text-zinc-300 font-mono text-[12px]' }, v.region)))),
     v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, nonce, onChanged: committed }),
     h(RailSection, { icon: SquareTerminal, title: 'Mount in code', right: h(UiButton, {
@@ -573,7 +741,10 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
     }, ic(Copy, 12)) },
       h('pre', { className: 'font-mono text-[11.5px] leading-[1.6] text-zinc-400 whitespace-pre-wrap break-all border-l border-zinc-700 pl-3' }, mountSnippet(name))));
 
-  const center = tab === 'files'
+  const branch = (version?: BranchVersion) => onBranch(v, version);
+  const center = tab === 'branches' && v
+    ? h(Branches, { key: nonce, api, ui, current: v, volumes, more, loadingMore, loadMore, onOpen, onBranch: branch })
+    : tab === 'files'
     ? h('div', { className: 'flex flex-1 min-h-0 min-w-0' },
         h(FolderTree, { key: 'tree-' + vid + (at || ''), api, vol: vid, name, at, cwd, onPick: setCwd, nonce }),
         h(FileBrowser, {
@@ -583,16 +754,17 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
     : !v
       ? null
       : v.sync_mode === 'drive'
-        ? h(DriveVersions, { key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
+        ? h(DriveVersions, { onBranch: branch, key: 'ver-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed,
             onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } })
-        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onForked: onOpen,
+        : h(History, { key: 'hist-' + vid, api, ui, vol: vid, head, nonce, onCommitted: committed, onBranch: branch,
             onBrowse: (id: string) => { setAt(id === v?.head_commit_id ? null : id); setTab('files'); } });
 
   return h(ui.Drawer, { title, actions, onClose: onBack, width: 'min(1240px, 96vw)', flush: true },
     h('div', { className: 'flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto lg:overflow-hidden' },
     h('div', { className: 'flex flex-col flex-1 min-h-0' },
-      h('div', { role: 'tablist', className: 'flex items-stretch gap-1 px-2 border-b border-zinc-900 shrink-0' },
+      h('div', { role: 'tablist', className: 'flex items-stretch overflow-x-auto gap-1 px-2 border-b border-zinc-900 shrink-0' },
         tabBtn('files', Folder, 'Files'),
+        v && tabBtn('branches', GitBranch, 'Branches'),
         versions && tabBtn('versions', HistoryIcon, v?.sync_mode === 'drive' ? 'Versions' : 'History')),
       h('div', { className: 'flex flex-col lg:flex-row flex-1 min-h-0' },
         h('div', { className: 'flex flex-col flex-1 min-h-[420px] max-h-[70vh] lg:max-h-none lg:min-h-0 min-w-0' }, center),
@@ -719,7 +891,7 @@ function CreateVolumeWizard({ api, onClose, onCreated }: any) {
   return h(Dialog, { open: true, onOpenChange: (o: boolean) => { if (!o && !busy) onClose(); } },
     h(DialogContent, {
       title: 'Create volume',
-      description: 'Persistent storage you mount into any sandbox. It grows as it fills.',
+      description: 'A Drive shares one live filesystem across sandboxes. Where Drives are unavailable, you get a Disk with a synced copy per mount.',
       className: 'dx-create-vol',
       onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
       actions: h(React.Fragment, null,
@@ -1466,7 +1638,7 @@ function CommitNode({ kind, head }: { kind: string; head: boolean }) {
 /** A commit by its first tag when it has one, else its short id. */
 const commitName = (c: any) => (c?.tags?.[0] as string | undefined) ?? shortCommit(c?.id);
 
-function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }: any) {
+function History({ api, ui, vol, head, nonce, onCommitted, onBranch, onBrowse }: any) {
   const { confirm, toast, fmtDate } = ui;
   const [commits, setCommits] = useState<any[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -1523,18 +1695,6 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
       action: async () => { result = await api.post(volPath(vol, '/restore'), { to: c.id }, { quiet: true }).catch(rethrow); },
     });
     if (ok) { toast.success(`Restored to ${commitName(c)}`); onCommitted?.(); }
-  };
-  const fork = async (c: any) => {
-    const name = await confirm({
-      title: 'Fork into a new volume', subtitle: `from ${commitName(c)}`,
-      body: 'The new volume starts with these files and its own history. No data is copied, so it is ready at once.',
-      input: { label: 'New volume name', placeholder: 'data-copy', validate: (s: string) => (s.trim() ? volumeNameError(s) : 'Enter a name.') },
-      confirmLabel: 'Fork',
-      action: (n: string) => api.post(volPath(vol, '/fork'), { name: n, at: c.id }, { quiet: true }).catch(rethrow),
-    });
-    if (!name) return;
-    toast.success(`Forked into ${name}`);
-    if (onForked) onForked(name); else onCommitted?.();
   };
 
   if (commits === null) return h('div', { className: 'p-5 space-y-5' },
@@ -1600,45 +1760,12 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
                 h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBrowse(c.id) }, 'Browse files'),
                 h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => tag(c) }, 'Tag'),
                 !isHead && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => restore(c) }, 'Restore'),
-                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => fork(c) }, 'Fork'),
+                h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBranch(c) }, 'Branch'),
               ),
             );
           })),
     cursor && h('div', { className: 'pl-7' }, h(UiButton, { variant: 'secondary', onClick: more }, 'Load older commits')),
   );
-}
-
-// ── sync mode ───────────────────────────────────────────────────────────────
-
-const SYNC_MODES = [
-  { id: 'drive', label: 'Drive', points: ['Automatic', 'Instant', 'Keeps both'],
-    blurb: 'Syncs automatically: every sandbox sees changes within seconds, and a file two changed is kept twice.' },
-  { id: 'git', label: 'Git', points: ['Commit', 'Pull', 'History'],
-    blurb: 'You commit and pull: sandboxes see changes when they pull, and the last commit wins a file two changed.' },
-] as const;
-
-function SyncModeRow({ api, ui, v, onChanged }: any) {
-  const { confirm, toast } = ui;
-  const mode = v.sync_mode === 'drive' ? 'drive' : 'git';
-  const other = mode === 'drive' ? 'git' : 'drive';
-  const label = SYNC_MODES.find(m => m.id === mode)!.label;
-  const switchMode = async () => {
-    let row: any = null;
-    const ok = await confirm({
-      title: `Switch ${v.name} to ${SYNC_MODES.find(m => m.id === other)!.label}?`,
-      body: SYNC_MODES.find(m => m.id === other)!.blurb + ' Mounted sandboxes follow the new mode from their next change.',
-      confirmLabel: 'Switch',
-      action: () => api.patch(volPath(v.id), { sync_mode: other }, { quiet: true }).then((r: any) => { row = r; }).catch(rethrow),
-    });
-    if (!ok || !row) return;
-    toast.success(`${v.name} now syncs like ${other === 'drive' ? 'a drive' : 'git'}`);
-    onChanged(row);
-  };
-  return h('div', { className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
-    h('span', { className: 'text-zinc-500 shrink-0' }, 'Sync'),
-    h('span', { className: 'flex items-center gap-2 text-zinc-200' },
-      h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
-      h(UiButton, { variant: 'ghost', size: 'sm', onClick: switchMode }, 'Switch')));
 }
 
 // ── drive versions ──────────────────────────────────────────────────────────
@@ -1649,7 +1776,7 @@ function SyncModeRow({ api, ui, v, onChanged }: any) {
 const VERSION_GAP_MS = 10 * 60 * 1000;
 const isEdit = (kind: string) => !['init', 'restore', 'fork', 'import'].includes(kind);
 
-function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
+function DriveVersions({ onBranch, api, ui, vol, head, nonce, onCommitted, onBrowse }: any) {
   const { confirm, toast, fmtDate } = ui;
   const [commits, setCommits] = useState<any[] | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -1710,8 +1837,9 @@ function DriveVersions({ api, ui, vol, head, nonce, onCommitted, onBrowse }: any
               isEdit(g.top.kind) && h('span', { className: 'tabular-nums' }, g.files ? plural(g.files, 'change') : 'no changes'),
               g.saves > 1 && h('span', { className: 'tabular-nums text-zinc-600' }, `${g.saves} saves`),
               h('span', { className: 'tabular-nums' }, fmtVolBytes(g.top.logical_bytes ?? 0)))),
-          h('div', { className: 'flex items-center justify-end gap-1.5 shrink-0 w-[150px] opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100' },
+          h('div', { className: 'flex items-center justify-end gap-1.5 flex-wrap opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100' },
             h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBrowse(g.top.id) }, 'View files'),
+            h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => onBranch(g.top) }, 'Branch'),
             !current && h(UiButton, { variant: 'ghost', size: 'sm', onClick: () => restore(g.top) }, 'Restore')));
       })),
     cursor && h('div', { className: 'pt-3' }, h(UiButton, { variant: 'ghost', size: 'sm', onClick: more }, 'Older versions')));

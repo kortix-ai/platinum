@@ -153,18 +153,26 @@ export async function solveTurnstileOn<W extends { box: Box }>(s: TurnstileSurfa
   const t0 = Date.now();
   const timeout = o.timeoutMs ?? 45_000, autoWait = o.autoWaitMs ?? 3_000, perClick = o.perClickMs ?? 8_000;
   const r = rng(o.seed);
-  const challenge = await s.isChallengePage();
-  const kind = challenge ? 'challenge' : 'turnstile';
+  // A read that throws (the document was replaced between two CDP calls, as a challenge's own reload
+  // does) counts as "not yet", and the next pass reads again.
+  const safe = <T>(p: Promise<T>, d: T) => p.catch(() => d);
+  // The interstitial is looked for on every pass until it is seen: a solve sent just after a navigation
+  // starts on the page before it (about:blank, or a document still loading), and the page the
+  // interstitial is then replaced by has no token, so a kind fixed at the start reported a pass as
+  // { ok: false, kind: 'none' }, or gave up on a challenge still verifying.
+  let challenge = false;
+  const kind = () => (challenge ? 'challenge' : 'turnstile');
   let clicks = 0, lastClick = 0, lastText = '';
   const done = async (): Promise<SolveResult | undefined> => {
+    if (!challenge) challenge = await safe(s.isChallengePage(), false);
     if (challenge) {
       // cleared = the site's own page is loaded twice in a row (a navigation in flight reads as "not a challenge")
-      if (await s.challengeCleared() && (await sleep(700), await s.challengeCleared())) {
-        return { ok: true, kind, clicks, ms: Date.now() - t0, lastText };
+      if (await safe(s.challengeCleared(), false) && (await sleep(700), await safe(s.challengeCleared(), false))) {
+        return { ok: true, kind: 'challenge', clicks, ms: Date.now() - t0, lastText };
       }
     } else {
-      const token = await s.token();
-      if (token) return { ok: true, kind, token, clicks, ms: Date.now() - t0, lastText };
+      const token = await safe(s.token(), undefined);
+      if (token) return { ok: true, kind: 'turnstile', token, clicks, ms: Date.now() - t0, lastText };
     }
     return undefined;
   };
@@ -185,5 +193,5 @@ export async function solveTurnstileOn<W extends { box: Box }>(s: TurnstileSurfa
   }
   const ws = await s.widgets().catch(() => [] as W[]);
   if (ws.length) lastText = (await s.readWidget(ws[0]).catch(() => ({ text: lastText }))).text;
-  return { ok: false, kind, clicks, ms: Date.now() - t0, lastText };
+  return { ok: false, kind: kind(), clicks, ms: Date.now() - t0, lastText };
 }

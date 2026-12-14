@@ -67,6 +67,17 @@ async with AsyncPlatinum() as client:
 
 Close a standalone async client with `await client.aclose()`.
 
+### Log in from CI with OIDC
+
+A CI job can trade its own OIDC token (GitHub Actions, GitLab, Buildkite) for a short-lived API key. An organization admin first creates a trust with `pt auth oidc trusts create`. The trust names the issuer, the audience, a glob on the token's `sub`, and the scopes the key gets. The exchange sends no API key.
+
+```python
+client = Platinum.from_oidc(os.environ["CI_JOB_JWT_V2"])
+# or, with a client in hand: client.auth.oidc_exchange(jwt) -> {api_key, key_id, expires_at, org_id, scopes, trust_id}
+```
+
+A token that matches trusts of more than one organization needs `org_id`: `Platinum.from_oidc(jwt, org_id=...)` or `client.auth.oidc_exchange(jwt, org_id=...)`. Without it, the API answers 409 `ambiguous_org`. `AsyncPlatinum.from_oidc` works the same way.
+
 ## Manage sandboxes
 
 Create a sandbox by template name. `wait_for_running=True` returns when the sandbox is `running`.
@@ -80,7 +91,9 @@ page = client.sandboxes.list(state="running", limit=20)
 # {"rows": [...], "total": ..., "offset": 0, "limit": 20, "has_more": ...}
 ```
 
-`create(**kwargs)` returns a `Sandbox` handle. Pass `template` or `image` (a [`Template`](#build-templates) builder), not both. The other keyword arguments are `name`, `region`, `runtime`, `pool`, `pool_fallback`, `cpu`, `ram_mb`, `disk_gb`, `env`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `auto_resume`, `parent_id`, `metadata`, `expose`, `network`, `secrets` and `volumes`. See [Sandboxes](../sandboxes.md) for what each one does.
+`create(**kwargs)` returns a `Sandbox` handle. Pass `template` or `image` (a [`Template`](#build-templates) builder), not both. The other keyword arguments are `name`, `region`, `runtime`, `pool`, `pool_fallback`, `cpu`, `ram_mb`, `disk_gb`, `env`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `auto_resume`, `parent_id`, `metadata`, `expose`, `network`, `secrets`, `volumes` and `ttl_seconds`. See [Sandboxes](../sandboxes.md) for what each one does.
+
+`ttl_seconds` (60 to 86400) is a hard lifetime. The sandbox is deleted, not stopped, at `expires_at`. `update(sandbox_id, ttl_seconds=)` sets a new one, counted from then.
 
 `wait_for_running` and `wait_timeout_ms` control the wait. A wait that expires raises `PlatinumTimeoutError`.
 
@@ -93,7 +106,7 @@ page = client.sandboxes.list(state="running", limit=20)
 | `iter(state=None, page_size=100)` | A generator over every sandbox |
 | `children(sandbox_id)` | The sandboxes created with `parent_id=sandbox_id` |
 | `rename(sandbox_id, name)` | The sandbox state. `None` clears the name |
-| `update(sandbox_id, name=None, auto_resume=None)` | The sandbox state |
+| `update(sandbox_id, name=None, auto_resume=None, ttl_seconds=None)` | The sandbox state. `ttl_seconds` sets a new hard lifetime, counted from now |
 | `delete(sandbox_id)` | `None` |
 
 ### Control a sandbox
@@ -241,15 +254,17 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, sync_mode=None)` | `Volume`. Creates it when the name is free |
-| `create(name, sync_mode=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
+| `open(name, type=None)` | `Volume`. Creates it when the name is free |
+| `create(name, type=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
 | `get(name_or_id)` | `Volume` |
 | `list(limit=None, before=None, include_temporary=False)` | Iterate it for every volume, or call `.page()` for one page with `volumes` and `next_cursor` |
 | `rename(old_name, new_name)` | `Volume` |
-| `set_sync_mode(name_or_id, sync_mode)` | `Volume`. `sync_mode` is `drive` or `git` |
 | `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3_credentials(volume=None, prefix=None, access=None, ttl_seconds=None, max_object_bytes=None, content_types=None)` | [S3 credentials](../volumes-files.md#use-any-s3-client) for your API key, or for one volume |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -264,6 +279,7 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `tag(name, commit=None)` / `untag(name)` / `tags()` | Named commits |
 | `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume` |
 | `subdir(path)` / `read_only()` / `optional()` | Mount specs for `volumes=` and `attach` |
+| `convert(to, dry_run=False)` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / `None` |
 
@@ -294,22 +310,60 @@ client.browsers.delete(browser["id"])
 
 | `client.browsers` | Returns |
 | --- | --- |
-| `create(name=None, idle_timeout_minutes=None, region=None, idempotency_key=None, profile_id=None, fingerprint=None, proxy=None, cdp_access=None, headful=None, web_bot_auth=None, metadata=None)` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option |
+| `create(name=None, idle_timeout_minutes=None, region=None, idempotency_key=None, profile_id=None, fingerprint=None, proxy=None, cdp_access=None, headful=None, web_bot_auth=None, metadata=None, record=None, viewport=None, start_url=None)` | The browser with `cdp_url` and `cdp_url_expires_at`. See [Browsers](../browsers.md#create-a-browser) for each option. `start_url` [opens a page](../browsers.md#open-a-page-at-create) before it returns |
 | `list(limit=None, offset=None, metadata=None)` | `{rows, total, has_more}`. Rows carry no CDP URL. `metadata` keeps the browsers [tagged](../browsers-manage.md#tag-browsers-and-profiles) with every pair |
 | `get(browser_id)` | The browser |
 | `pause(browser_id)` | The browser. Every CDP connection closes |
 | `resume(browser_id)` | The browser with a fresh `cdp_url` |
 | `cdp_url(browser_id, ttl_seconds=None, rotate=None)` | `{cdp_url, expires_at}`. `rotate` stops every earlier URL and live link |
-| `live_url(browser_id, mode=None, ttl_seconds=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}` / `{id, revoked: True}` |
+| `live_url(browser_id, mode=None, ttl_seconds=None, allowed_origins=None, allow_subdomains=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowed_origins` / `{id, revoked: True}` |
 | `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A control link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `recordings.list(browser_id, limit=None, before=None)` / `recordings.get(browser_id, recording_id)` / `recordings.delete(browser_id, recording_id)` | `{rows, has_more}`, newest first / the recording with its MP4 `url` / `{id, deleted}`. See [Record sessions](../browsers-recordings.md) |
 | `delete(browser_id)` | `{id, status: "deleted"}`. The profile goes too |
-| `save_profile(browser_id, profile_id)` | The saved profile. It holds the browser's cookies and localStorage |
+| `save_profile(browser_id, profile_id, require_origins=None, min_cookies=None)` | The saved profile. It holds the browser's cookies and localStorage. `require_origins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |
 | `profiles.create(name, exportable=None, metadata=None)` / `profiles.list(limit=None, offset=None, metadata=None)` / `profiles.get(profile_id)` / `profiles.delete(profile_id)` | [Saved profiles](../browsers-profiles.md). Reads carry counts and origins, never values. `exportable=False` [seals](../browsers-profiles.md#seal-a-profile) a profile |
 | `profiles.update(profile_id, exportable=None, metadata=None)` | The profile, sealed (`exportable=False`, permanent) or with new metadata |
 | `profiles.upload(profile_id, state)` / `profiles.download(profile_id)` | The profile / its Playwright `storageState` JSON |
 | `signing_keys.create(name=None, signature_agent=None, private_key=None)` / `signing_keys.list()` / `signing_keys.get(key_id)` / `signing_keys.rotate(key_id, overlap_seconds=None, private_key=None)` / `signing_keys.delete(key_id)` | Your organization's [Web Bot Auth keys](../browsers-identity.md#create-a-signing-key). Never the private key |
 
 `create` and `resume` wait until CDP is ready. Their deadline is 260 seconds, or `timeout` when it is longer. `create` takes no `max_duration_minutes` or `on_expire`. Send those with `client.request`. See [Browsers](../browsers.md).
+
+## Run CI work on runners
+
+`client.runners` creates CI runner VMs. A runner is an Ubuntu sandbox that the API sizes, images and places for build and test work. It has a hard lifetime (`ttl_seconds`, default 3600, max 86400) and is deleted at `expires_at`.
+
+Named caches are volumes, one per tag in your organization. Each runner mounts its own fork of a cache at `path`. `finish(id, success=True)` keeps the runner's cache writes as the next version, and the last writer wins. `success=False` drops them. Both delete the runner. A runner that expires, or is deleted without a finish, drops its cache writes.
+
+```python
+runner = client.runners.create(
+    size="4vcpu", caches=[{"tag": "npm", "path": "/root/.npm"}], ttl_seconds=1800,
+    wait_for_running=True,
+)
+p = runner.sandbox.process.start("npm ci && npm test", cwd="/src")
+for chunk in p.stream():
+    if chunk.type == "stdout":
+        print(chunk.data, end="")
+done = p.wait()
+client.runners.finish(runner.id, success=done.exit_code == 0)
+```
+
+| `client.runners` | Returns |
+| --- | --- |
+| `create(size=, image=, caches=, ttl_seconds=, name=, region=, env=, ssh_keys=, metadata=, wait_for_running=, wait_timeout_ms=, idempotency_key=)` | A `Runner` with `id`, `state`, `expires_at`, `runner`, `replayed` and `sandbox`, the handle to run commands with. `runner` is a dict with `size`, `image`, `expires_at` and each cache's `volume_id` (`None` on first use) and `fork_volume_id` |
+| `finish(runner_id, success=)` | `{id, success, deleted, caches}`. It keeps (`True`) or drops (`False`) the cache writes, then deletes the runner |
+| `delete(runner_id)` | `None`. The runner's cache writes are dropped |
+| `caches.list()` / `caches.delete(tag)` | Your organization's caches (`tag`, `size`, `last_used`, `versions`) / deletes one and every version of it |
+
+| `create` argument | Values |
+| --- | --- |
+| `size` | `2vcpu`, `4vcpu`, `8vcpu`, `16vcpu` or `32vcpu` |
+| `image` | `ubuntu-2404` (default) or `ubuntu-2204` |
+| `caches` | Up to 8 of `{"tag", "path", "size_gb"?}`. A tag is 1 to 63 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit. `size_gb` is 1 to 1000 |
+| `idempotency_key` | 8 to 255 characters. A retried create returns the first runner, with `replayed` set to `True`, instead of a second VM |
+
+In a `finish` result, each cache's `outcome` is `promoting` or `discarding`, with a `reason`. A cache that did not stop cleanly is discarded even with `success=True`. When only the delete failed, `finish` returns `deleted` set to `False` and `code` set to `delete_failed` instead of raising. The runner's TTL still deletes it.
+
+The async client has the same methods.
 
 ## Build templates
 
@@ -342,7 +396,7 @@ You can also pass `image=` to `sandboxes.create` without a build. Raise `wait_ti
 | `get(template_id)` | One template with its build fields |
 | `delete(template_id)` | `None`. Refused while a sandbox uses it |
 
-See [Templates](../templates.md) and [Declarative builder](../declarative-builder.md).
+See [Templates](../templates.md).
 
 ## Spend a secret without holding it
 

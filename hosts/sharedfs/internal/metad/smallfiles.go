@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"runtime"
+	"sync"
 	"sync/atomic"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
@@ -93,6 +95,7 @@ func (c *txc) smallChunk(data []byte) string {
 	sha := shaHex(data)
 	raw, _ := hex.DecodeString(sha)
 	c.tx.Set(c.v.srv.blobKeys(org, raw)[0], dedupe.EncodeFast(data))
+	c.claim(raw) // a sweep must not delete the row this version names (blobgc.go)
 	smallStored.Add(1)
 	return sha
 }
@@ -243,22 +246,52 @@ func (c *txc) attachSmallTx(ins []wire2.Inode) {
 			ps = append(ps, p)
 		}
 	}
-	for _, p := range ps {
-		var b []byte
+	// The reads are collected in order (a store's futures are not all safe
+	// to wait on from several goroutines); decoding and checking the bytes
+	// is most of a listing page's cost (a 1000-entry page of 8 KiB files:
+	// 22 ms against 2.6 ms without them) and each entry is independent, so
+	// a long page spreads that across cores.
+	got := make([][]byte, len(ps))
+	for j, p := range ps {
 		for _, f := range p.f {
 			if v, err := f.Get(); err == nil && v != nil {
-				b = v
+				got[j] = v
 				break
 			}
 		}
-		if b == nil {
-			continue
+	}
+	one := func(j int) {
+		in := &ins[ps[j].i]
+		if got[j] == nil {
+			return
 		}
-		if raw, err := dedupe.Verify(ins[p.i].C1, b); err == nil && int64(len(raw)) == ins[p.i].Size {
-			ins[p.i].Inline = raw
+		if raw, err := dedupe.Verify(in.C1, got[j]); err == nil && int64(len(raw)) == in.Size {
+			in.Inline = raw
 		}
 	}
+	w := min(runtime.GOMAXPROCS(0), len(ps)/smallPerWorker)
+	if w <= 1 {
+		for j := range ps {
+			one(j)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	var next atomic.Int64
+	for range w {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := int(next.Add(1) - 1); j < len(ps); j = int(next.Add(1) - 1) {
+				one(j)
+			}
+		}()
+	}
+	wg.Wait()
 }
+
+// smallPerWorker: entries per decoding goroutine in attachSmallTx.
+const smallPerWorker = 32
 
 // acceptChunk checks a PUT body (bare or enveloped) against its name (the
 // sha of the RAW bytes) and returns the form to store: a bare body from an
@@ -274,7 +307,9 @@ func acceptChunk(sha string, b []byte, h http.Header) ([]byte, *freshChunk, erro
 	if len(raw) > wire2.ChunkSize {
 		return nil, nil, errors.New("chunk too big")
 	}
-	if len(b) == len(raw) && h.Get("X-Sfs-Replica") == "" && h.Get("X-Sfs-Codec") == "" {
+	// a replica stores the primary's stored form as sent; a streamed
+	// replica copy is the client's body, encoded as the primary encodes it
+	if len(b) == len(raw) && h.Get("X-Sfs-Replica") != replicaStored && h.Get("X-Sfs-Codec") == "" {
 		b = dedupe.Encode(raw)
 	}
 	// stored as its raw bytes: whoever encoded it (the client, its peer,

@@ -1,5 +1,5 @@
 // Bounded read-only first-page speculation, never an authorization decision.
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes } from './db/schema';
 import { sandboxPage } from './sandboxInventoryPage';
@@ -23,7 +23,11 @@ function shape(req: Request, orgId: string, scopes: string[]) {
 async function readSandboxListOpening(orgId: string, limit: number): Promise<any[]> {
   // Builder inventory is never eligible, so the route's builder exclusion is
   // implied by org_id here. The same page projection retains timestamp precision.
-  return await sandboxPage(db, and(eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt))!, limit, 0, true, true);
+  // An org's own warm-pool browsers (metadata.pool) stay hidden exactly as the
+  // route hides them, in the same literal predicate, so this page and its total
+  // agree with every later page and read sandboxes_org_list_visible_idx.
+  return await sandboxPage(db, and(eq(sandboxes.orgId, orgId), isNull(sandboxes.deletedAt),
+    sql`(metadata->>'pool') IS DISTINCT FROM 'true'`)!, limit, 0, true, true);
 }
 type Result = { ok: true; rows: any[] } | { ok: false };
 export function createListOpeningStore(

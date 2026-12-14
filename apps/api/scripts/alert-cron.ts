@@ -30,6 +30,8 @@ import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
+import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
+import { globalReplicationCheck } from '../src/replicationAlert';
 
 export type Severity = 'critical' | 'warning';
 
@@ -120,6 +122,11 @@ export interface Config {
   runnerQueueP90Sec: number;
   runnerQueueP90WindowMin: number;
   runnerWebhookMinDeliveries: number;
+  /** Volume S3 API and shared volume file API, as the control planes count them (src/vol/volApiStats.ts). */
+  volApi: VolApiLimits;
+  /** sharedfs_kv_slow: metad commit latency EWMA and median read-version wait (ms) that warn. */
+  sharedfsKvCommitMs: number;
+  sharedfsKvGrvMs: number;
   webhookUrl: string;
 }
 
@@ -295,6 +302,26 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // A healthy start is well inside a minute; five is a queue customers feel.
     runnerQueueP90Sec:       num('PT_ALERT_RUNNER_QUEUE_P90_SEC', 300),
     runnerQueueP90WindowMin: num('PT_ALERT_RUNNER_QUEUE_P90_WINDOW_MIN', 15),
+    // Volume S3 API and the shared volume file API, from the counters every
+    // control plane writes once a minute (src/vol/volApiStats.ts; at most its
+    // RING_MIN, 15, minutes). Minimum counts keep a quiet region from paging
+    // on two failed calls. 5x a threshold is critical.
+    volApi: {
+      windowMin:     num('PT_ALERT_VOL_API_WINDOW_MIN', 10),
+      s3ErrPct:      num('PT_ALERT_VOL_S3_5XX_PCT', 5),
+      s3MinRequests: num('PT_ALERT_VOL_S3_MIN_REQUESTS', 20),
+      // small GET/HEAD/PUT (<= 8 MiB): a healthy one answers well inside a second
+      s3P95Ms:       num('PT_ALERT_VOL_S3_P95_MS', 2000),
+      s3MinLatency:  num('PT_ALERT_VOL_S3_MIN_LATENCY_SAMPLES', 20),
+      sfsFailPct:    num('PT_ALERT_VOL_SHAREDFS_FAIL_PCT', 5),
+      sfsBusyPct:    num('PT_ALERT_VOL_SHAREDFS_BUSY_PCT', 10),
+      sfsMinCalls:   num('PT_ALERT_VOL_SHAREDFS_MIN_CALLS', 20),
+    },
+    // A healthy FDB commits in a few ms and hands out read versions in about
+    // one; 100 ms of commit EWMA, or a 50 ms median GRV (ratekeeper throttling),
+    // is a store every shared-volume op is queueing behind.
+    sharedfsKvCommitMs:   num('PT_ALERT_SHAREDFS_KV_COMMIT_MS', 100),
+    sharedfsKvGrvMs:      num('PT_ALERT_SHAREDFS_KV_GRV_MS', 50),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -536,6 +563,19 @@ export interface Metrics {
   // (root, work and home) whose oldest unsaved write, as their host reports
   // it in volSave, is past the target, and past volRpoPageX times it.
   /** Live writable mounts unsaved for longer than volRpoTargetS. */
+  /**
+   * Held commit metadata (volume_commit_meta) whose stored object a check
+   * found missing or holding other bytes in the last 24 h: the bucket lost
+   * an acknowledged write (vol/meta.ts verifyHeldMeta writes the held copy
+   * back). Optional: 0 before 0247.
+   */
+  volMetaLost?: number;
+  /**
+   * Objects the volume scrub (vol/scrub.ts) found missing and could not write
+   * back from a held copy: region_state 'vol.scrub' -> missing. Optional: 0
+   * before the scrub ran.
+   */
+  volObjectsMissing?: number;
   volRpoBreached?: number;
   /** Of those, the ones unsaved for longer than volRpoPageX * volRpoTargetS. */
   volRpoBreachedLong?: number;
@@ -2165,6 +2205,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
             FROM jsonb_each(COALESCE((SELECT CASE WHEN jsonb_typeof(value->'capped') = 'object' THEN value->'capped' END FROM region_state WHERE key = 'runners.controller'), '{}'::jsonb)) AS e(k, v)
            WHERE (v->>'seen_at')::timestamptz > now() - interval '5 minutes'
            ORDER BY (v->>'waiting')::int DESC LIMIT 3) d), '') AS n`],
+    // One probe of the partial lost_at index (0247): rows a check found lost.
+    ['volMetaLost', sql`SELECT count(*)::int AS n FROM volume_commit_meta WHERE lost_at > now() - interval '24 hours'`],
+    ['volObjectsMissing', sql`SELECT COALESCE((SELECT CASE WHEN jsonb_typeof(value->'missing') = 'array' THEN jsonb_array_length(value->'missing') END
+          FROM region_state WHERE key = 'vol.scrub'), 0)::int AS n`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
@@ -3012,6 +3056,18 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.volMetaFlushLag} volume commit(s) still hold their inline metadata only in Postgres after 5 minutes (the CP flushes it `
         + `to S3 at 30 s): their commit.json waits, and past an hour the block sweep stops for that org. The CP leader's '[vol] metadata flush' `
         + `lines say why; usually the CP cannot write to the volume bucket. SELECT id, volume_id, created_at FROM volume_commits WHERE meta_flushed = false` });
+  if ((m.volMetaLost ?? 0) > 0)
+    alerts.push({ key: 'vol_meta_lost', severity: 'critical', count: m.volMetaLost!,
+      message: `object storage lost ${m.volMetaLost} volume metadata object(s) it had acknowledged (map segments, index pages, image.json or `
+        + `index.bin) in the last 24 h. The CP wrote each back from its held copy (volume_commit_meta) when it could; the leader's '[vol] held metadata LOST' `
+        + `lines name every key and whether it was restored. Other objects written at the same time may be gone too and have no held copy: `
+        + `check the provider's status. SELECT org_id, volume_id, commit_id, kind, sha, lost_at, checks FROM volume_commit_meta `
+        + `WHERE lost_at > now() - interval '24 hours'` });
+  if ((m.volObjectsMissing ?? 0) > 0)
+    alerts.push({ key: 'vol_object_missing', severity: 'critical', count: m.volObjectsMissing!,
+      message: `the volume scrub found ${m.volObjectsMissing} object(s) a live commit references missing from object storage, with no held copy `
+        + `to write back: those commits do not read. The leader's '[vol-scrub] MISSING' lines name each key; a host's map cache `
+        + `(/var/platinum/data/vol/maps, images) or its L1 may still hold one. SELECT value->'missing' FROM region_state WHERE key = 'vol.scrub'` });
   if (m.volFastAckPendingStale > 0)
     alerts.push({ key: 'vol_fast_ack_pending_age', severity: 'warning', count: m.volFastAckPendingStale,
       message: `${m.volFastAckPendingStale} volume(s) have fast-acked blocks that are not in S3 after 5 minutes: they exist only on the writing `
@@ -3261,6 +3317,10 @@ export interface RunDeps {
   inference?: (sql: postgres.Sql, cfg: { windowMin: number; unservedMin: number }) => Promise<Alert[]>;
   /** The shared-volume checks (main() passes sharedfsHealthCheck); unset = not checked. */
   sharedfs?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** Global-table replication into this region (main() passes globalReplicationCheck); unset = not checked. */
+  replication?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** The volume S3 API / shared volume file API counters (main() passes volApiHealthCheck); unset = not checked. */
+  volApi?: (sql: postgres.Sql, limits: VolApiLimits) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3611,6 +3671,26 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] sharedfs check failed:', (e as Error)?.message ?? e);
     }
   }
+  // Global-table replication into a regional database (src/replicationAlert.ts):
+  // 2026-12-10 the home database lost us-east's slot and nothing paged for 12 h.
+  // Its streak lives in region_state, so only on a tick where the database answered.
+  if (deps.replication && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.replication(sql));
+    } catch (e) {
+      console.error('[alert-cron] replication check failed:', (e as Error)?.message ?? e);
+    }
+  }
+  // The volume S3 API and the shared volume file API, as the control planes
+  // count them (src/vol/volApiStats.ts): 5xx share, small-object p95, failed
+  // and busy file API calls. The counters live in region_state.
+  if (deps.volApi && !alerts.some((a) => a.key === 'db_unreachable')) {
+    try {
+      alerts.push(...await deps.volApi(sql, cfg.volApi));
+    } catch (e) {
+      console.error('[alert-cron] volume API check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   enterPhase('deliver');
@@ -3762,7 +3842,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s) });
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l) });
     enterPhase('heartbeat');
     await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
       release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });

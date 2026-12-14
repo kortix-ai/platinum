@@ -41,6 +41,11 @@ WorkingDirectory=/opt/platinum/apps/edge
 EnvironmentFile=-/etc/platinum/edge-proxy.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
+# The key and self-signed certificate of the control plane's TLS listener (EDGE_CP_TLS_PORT,
+# apps/edge/src/cpTls.ts) live in /var/lib/platinum-edge/cp-tls: owned by the edge's user, closed
+# to everyone else, kept across restarts. The direct listener's unit shares the directory.
+StateDirectory=platinum-edge
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 # When the host runs out of memory the kernel kills the process with the highest

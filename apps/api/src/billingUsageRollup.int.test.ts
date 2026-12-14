@@ -11,10 +11,10 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { ulid } from 'ulid';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, cleanupOrg } from './test/factories';
+import { makeOrg, cleanupOrg, makeTemplate, makeSandbox } from './test/factories';
 import { db } from './db/client';
 import { HOUR_MS, rebuildUsage, STATE_KEY } from './adminRollups';
-import { getOrgUsage, getOrgUsageFromRollup, USAGE_ROLLUP_SETTLE_MS } from './billing';
+import { getOrgUsage, getOrgUsageFromRollup, getOrgUsageSeries, countSandboxesCreated, USAGE_ROLLUP_SETTLE_MS } from './billing';
 import { K, loadConfig } from './config';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -44,6 +44,7 @@ afterAll(async () => {
   for (const o of ORGS) {
     await pg`DELETE FROM admin_usage_hourly WHERE org_id = ${o}`;
     await pg`DELETE FROM billing_events WHERE org_id = ${o}`;
+    await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
     await cleanupOrg(pg, o);
   }
   if (savedState === undefined) await pg`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
@@ -140,4 +141,41 @@ dbTest('without rollup coverage, or with too few settled hours, it is the raw re
   await coverage(NOW - 5 * HOUR_MS, NOW);
   const short = await getOrgUsageFromRollup(o, NOW - 8 * HOUR_MS, db, NOW);
   expect(short.rollup).toBeUndefined();
+}, 60_000);
+
+dbTest('the usage chart series reads settled hours from the rollup and answers what the raw series answers', async () => {
+  const o = await orgWithUsage();
+  await rebuildUsage(db, H0, Math.floor(NOW / HOUR_MS) * HOUR_MS);
+  const since = at(0, 20).getTime();
+  for (const step of ['hour', 'day'] as const) {
+    await pg!`DELETE FROM region_state WHERE key = ${STATE_KEY}`;
+    const raw = await getOrgUsageSeries(o, since, step, db);
+    await coverage(H0, NOW);
+    const fast = await getOrgUsageSeries(o, since, step, db);
+    expect(fast.points.map((p: any) => p.bucket)).toEqual(raw.points.map((p: any) => p.bucket));
+    raw.points.forEach((w: any, i: number) => {
+      const g = fast.points[i];
+      expect(g.cpu_seconds).toBeCloseTo(w.cpu_seconds, 3);
+      expect(g.ram_gib_seconds).toBeCloseTo(w.ram_gib_seconds, 1);
+      expect(g.requests).toBeCloseTo(w.requests, 3);
+      expect(g.cost_usd).toBeCloseTo(w.cost_usd, 4);
+    });
+    expect(raw.points.reduce((a: number, p: any) => a + p.cost_usd, 0)).toBeGreaterThan(0);
+  }
+}, 60_000);
+
+dbTest('sandboxes created counts sandbox rows made in the window, deleted ones included', async () => {
+  const o = await makeOrg(pg!);
+  ORGS.push(o);
+  const before = await countSandboxesCreated(o, NOW - HOUR_MS, db);
+  expect(before).toBe(0);
+  const tpl = await makeTemplate(pg!);
+  const mk = async (created: Date, deleted: Date | null) => {
+    const id = await makeSandbox(pg!, { orgId: o, templateId: tpl });
+    await pg!`UPDATE sandboxes SET created_at = ${created}, deleted_at = ${deleted} WHERE id = ${id}`;
+  };
+  await mk(new Date(NOW - 10 * 60_000), null);
+  await mk(new Date(NOW - 20 * 60_000), new Date(NOW - 5 * 60_000));
+  await mk(new Date(NOW - 3 * HOUR_MS), null);   // before the window
+  expect(await countSandboxesCreated(o, NOW - HOUR_MS, db)).toBe(2);
 }, 60_000);

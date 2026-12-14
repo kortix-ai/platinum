@@ -603,6 +603,7 @@ func (c *txc) applyLand(cc *txc, ch landChange, lt *landTxn) {
 				c.tx.Set(c.k.cver(ino, t.Ver), []byte{1})
 			}
 		}
+		c.claimRefs(t)
 		c.vset(kI, ch.theirs, ino)
 		if ours != nil {
 			kind := wire2.EvAttr
