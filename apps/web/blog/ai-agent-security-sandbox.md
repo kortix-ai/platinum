@@ -4,7 +4,6 @@ description: "Isolation, an egress allowlist and API keys the agent can spend bu
 date: 2026-11-19
 author: Platinum team
 tags: [security, agents, sandboxes]
-unlisted: true
 ---
 
 AI agent security comes down to three controls you can check: isolate the agent, limit where it can connect, and give it keys it can use but not read. We ran each one on Platinum with a coding agent and a fake key, and wrote down what each control stops and what it does not.

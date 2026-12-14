@@ -7,14 +7,14 @@ import { BlogCover, BlogShell } from './shell';
 import { BlogFilter } from './blog-filter';
 import CtaRow from '../_landing/cta-row';
 import { Row } from './blog-row';
-import { listedPosts as posts } from '@/lib/blog-source';
+import { listedPosts, posts } from '@/lib/blog-source';
 import { blogIndexJsonLd, blogIndexMetadata, formatDate, jsonLdScript, requirePosts } from '@/lib/blog';
 import { SITE_ORIGIN } from '@/lib/site';
 import type { Metadata } from 'next';
 
 export const metadata: Metadata = blogIndexMetadata(SITE_ORIGIN);
 
-type Post = (typeof posts)[number];
+type Post = (typeof listedPosts)[number];
 
 /** The topics the tabs offer: the most used tags, at most seven, most used first. */
 function topTags(list: readonly Post[]): string[] {
@@ -53,11 +53,13 @@ function Card({ post }: { post: Post }) {
 }
 
 export default function BlogIndex() {
-  const list = requirePosts(posts);
+  // People see the listed posts; the structured data names every published post, so crawlers and agents get the
+  // whole blog (no hidden links: hidden text reads as cloaking).
+  const list = requirePosts(listedPosts);
   const lead = list[0];
   return (
     <BlogShell>
-      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogIndexJsonLd(list, SITE_ORIGIN)) }} />
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: jsonLdScript(blogIndexJsonLd(posts, SITE_ORIGIN)) }} />
       <Row wide>
         <div className="pl-cell">
           <div className="pt-bl-head">

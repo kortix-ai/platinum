@@ -4,7 +4,6 @@ description: "Choose a code execution sandbox for AI agents by its isolation bou
 date: 2026-11-18
 author: Platinum team
 tags: [sandboxes, agents, isolation]
-unlisted: true
 ---
 
 A code execution sandbox runs the code your agent writes where it cannot touch your app, your keys or other users. Choose one by three things: the isolation boundary, what survives between calls, and what the code may reach. Startup speed comes after.

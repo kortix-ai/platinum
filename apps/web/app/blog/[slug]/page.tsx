@@ -64,7 +64,7 @@ export default async function BlogPostPage(props: { params: Promise<{ slug: stri
   // in the side column and cluttered every post (all ran 2-3 minutes on 2026-11-22).
   const sections = minutes >= TOC_MIN_MINUTES ? toc.filter((t) => t.depth === 2 || t.depth === 3) : [];
   // posts is newest first: the one before this is newer, the one after it older
-  // (listed posts only: an unlisted post links to none, and no listed post links to it)
+  // (listed posts only: a post without `listed: true` links to none, and no listed post links to it)
   const at = listedPosts.findIndex((p) => p.slug === post.slug);
   const newer = at > 0 ? listedPosts[at - 1] : undefined;
   const older = at >= 0 && at < listedPosts.length - 1 ? listedPosts[at + 1] : undefined;

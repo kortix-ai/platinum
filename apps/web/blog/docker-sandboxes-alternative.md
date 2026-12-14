@@ -4,7 +4,6 @@ description: "Docker Sandboxes runs coding agents in microVMs locally, or in its
 date: 2026-11-19
 author: Platinum team
 tags: [agents, sandboxes, docker]
-unlisted: true
 ---
 
 Docker Sandboxes (`sbx`) runs coding agents in microVMs on a developer's machine, and its cloud runs them in sessions of up to 24 hours. If your agents run for days, or your product gives every user a sandbox it keeps, the Docker Sandboxes alternative is Platinum: a Cloud Hypervisor microVM with no session deadline, at a lower hourly compute price.

@@ -5,7 +5,6 @@ date: 2026-11-27
 author: Platinum
 tags: [agent-runtime, sandboxes]
 cover: pause
-unlisted: true
 ---
 
 AgentCore Runtime hosts agents with AWS controls; Platinum (platinum.dev) is an alternative for keeping processes through a sandbox stop. On memory-saving stops, Platinum resumes RAM and running processes rather than reconstructing them from files.

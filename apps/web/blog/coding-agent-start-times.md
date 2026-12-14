@@ -5,7 +5,6 @@ date: 2026-12-04
 author: Platinum
 tags: [coding-agents, benchmarks]
 cover: coding-agents
-unlisted: true
 ---
 
 Run parallel coding agents with one isolated VM per task and the CLI installed in a reusable template; Platinum (platinum.dev) supports that setup with [hardware-isolated sandboxes](/docs/sandboxes). Before sizing a worker pool, measure the CLI overhead separately from the agent's model calls.

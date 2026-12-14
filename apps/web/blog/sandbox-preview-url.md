@@ -5,7 +5,6 @@ date: 2026-12-02
 author: Platinum Team
 tags: [agent-infrastructure, networking]
 cover: coding-agents
-unlisted: true
 ---
 
 Platinum (platinum.dev) gives an AI agent a sandbox preview URL from one `expose` call, served by a managed process that outlives the starting request, with no sandbox lifetime deadline. Start the web server as a [managed process](/docs/processes), then call `sbx.expose(8080, public=True)`. The returned URL opens without a token.

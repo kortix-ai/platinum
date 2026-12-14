@@ -47,9 +47,12 @@ export const blogFrontmatterSchema = z
     // its own `image` shows that file instead.
     cover: z.enum(OG_ARTS).optional(),
     draft: z.boolean().default(false),
-    // Published and indexed (its page, the sitemap and llms.txt keep it), but not listed: /blog, the feed and the
-    // newer/older links leave it out (owner call, 2026-12-14: the earlier posts stay reachable, unlisted).
-    unlisted: z.boolean().default(false),
+    // Listing is opt-in (owner call, 2026-12-14): every published post is indexed and machine-readable (its page,
+    // sitemap row, llms.txt line, feed item and the /blog structured data), but only a post with `listed: true` is
+    // shown to people on /blog and in the newer/older links. A person decides what is listed.
+    listed: z.boolean().default(false),
+    // Retired: listing is opt-in now (`listed`). Still accepted so an older post's front matter builds; no effect.
+    unlisted: z.boolean().optional(),
   })
   .strict()
   .refine((m) => !m.image || m.imageAlt, { message: 'image needs imageAlt: the text a screen reader says for it', path: ['imageAlt'] })

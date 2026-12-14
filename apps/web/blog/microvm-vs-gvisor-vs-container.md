@@ -4,7 +4,6 @@ description: "MicroVM vs container for untrusted agent code: compare shared kern
 date: 2026-11-24
 author: Platinum team
 tags: [microvm, security, agents]
-unlisted: true
 ---
 Run mutually untrusted agent tenants in separate sandboxes, using gVisor when its application-kernel boundary fits or microVMs when each tenant needs its own Linux kernel. For microVM vs container choices, review credentials, mounts and network access separately from compute isolation.
 

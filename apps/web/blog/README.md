@@ -20,7 +20,7 @@ This README is the only file here that is not a post.
    imageAlt: What the cover image shows             # required when image is set
    cover: fork                                       # optional, the voxel piece on the generated cover (see below)
    draft: true                                       # optional, default false
-   unlisted: true                                    # optional: page and sitemap only, not on /blog or the feed
+   listed: true                                      # optional, default false: show it to people on /blog
    ---
    ```
 
@@ -35,7 +35,8 @@ This README is the only file here that is not a post.
 4. Preview: `cd apps/web && bun run dev`, then open `http://localhost:3000/blog/<slug>`.
    A draft renders nowhere, not even in `next dev`: preview with `draft: false`.
 5. Publish by merging the post with `draft: false` (or no `draft` line). A draft is never built into any page,
-   feed or file.
+   feed or file. A published post always has its own page, a sitemap row, an llms.txt line, a feed item and an entry
+   in /blog's structured data, but people see it on /blog only with `listed: true`. Only a person sets `listed: true`; an agent writing a post leaves it out.
 
 The front matter is validated at build by `lib/blog-schema.ts`: a missing or unknown field fails the build with the
 file and the field named.

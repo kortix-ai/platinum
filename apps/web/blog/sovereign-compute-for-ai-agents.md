@@ -4,6 +4,7 @@ description: "Why we are building Platinum: a self-hostable platform of building
 date: 2026-12-14
 author: Platinum team
 tags: [vision, sovereignty, self-hosting]
+listed: true
 ---
 
 Every company will soon run more agents than it has people. Each of those agents needs a computer to work on, files that outlive the task, a browser, a CI pipeline that keeps up with the code it pushes, and models to think with. Today that means five vendors stacked on a hyperscaler, and your agents' code and data living in other companies' clouds.
