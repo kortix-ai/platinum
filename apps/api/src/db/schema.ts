@@ -4618,6 +4618,52 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
   orgPeriodIdx: index('billing_usage_period_user_org_period_idx').on(t.orgId, t.periodStart),
 }));
 
+// ── Monthly usage statements (usageInvoices.ts) ───────────────────────────
+// Each REGION's exact month of one org's usage, per usage key, as that region's
+// own reader (getOrgPeriodUsage) reports it. Global: the invoicer in the home
+// region sums every region's row into one statement. Rewritten in place when a
+// region reports again; the statement keeps its own copy of the lines it sent.
+export const billingUsageRegionReports = pgTable('billing_usage_region_reports', {
+  orgId:       text('org_id').notNull().references(() => bauthOrganization.id),
+  // The UTC month start the report covers.
+  month:       timestamp('month', { withTimezone: true }).notNull(),
+  // The public region whose database was read (usageRegionKey()).
+  region:      text('region').notNull(),
+  // { "<event_type>/<size_class>": { "units": n, "micros": n } }, the by_event map.
+  usage:       jsonb('usage').notNull().default(sql`'{}'::jsonb`),
+  totalMicros: numeric('total_micros', { precision: 38, scale: 6 }).notNull().default('0'),
+  reportedAt:  timestamp('reported_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.month, t.region] }),
+  // The passes ask "which orgs has THIS region reported for this month".
+  monthRegionIdx: index('billing_usage_region_reports_month_idx').on(t.month, t.region),
+}));
+
+// One row per (org, month): the CLAIM that decides who raises the statement,
+// written before any Stripe call, and the lines it sends, so a resumed run
+// replays the same request under the same idempotency keys.
+export const billingUsageInvoices = pgTable('billing_usage_invoices', {
+  orgId:            text('org_id').notNull().references(() => bauthOrganization.id),
+  month:            timestamp('month', { withTimezone: true }).notNull(),
+  // issuing → issued; skipped (no usage, no Stripe customer); stuck (a claim
+  // that outlived Stripe's idempotency window, left for an operator).
+  state:            text('state').notNull().default('issuing'),
+  reason:           text('reason'),
+  lines:            jsonb('lines').notNull().default(sql`'[]'::jsonb`),
+  usageCents:       integer('usage_cents').notNull().default(0),
+  stripeCustomerId: text('stripe_customer_id'),
+  stripeInvoiceId:  text('stripe_invoice_id'),
+  invoiceNumber:    text('invoice_number'),
+  issuedAt:         timestamp('issued_at', { withTimezone: true }),
+  createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:        timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.month] }),
+  monthIdx: index('billing_usage_invoices_month_idx').on(t.month, t.state),
+  stateCk: check('billing_usage_invoices_state_ck', sql`${t.state} in ('issuing', 'issued', 'skipped', 'stuck')`),
+}));
+
+
 // ── Usage segments — the immutable evidence, at lifecycle grain ────────────
 //
 // This is what replaces two immutable rows per sandbox per minute.

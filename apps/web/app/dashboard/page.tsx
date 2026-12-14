@@ -6972,7 +6972,7 @@ const CHARGE_TONE = {
 // Stripe's stored PDF link goes stale, so every PDF link asks the API, which
 // fetches the current link and redirects to it (GET /v1/billing/invoices/:id/pdf).
 const invoicePdfHref = (id) => API + '/v1/billing/invoices/' + encodeURIComponent(id) + '/pdf';
-const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', other: 'Other' };
+const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', usage: 'Usage statement', other: 'Other' };
 // The statuses GET /v1/billing/invoices?status= accepts, plus "all".
 const INVOICE_STATUS_FILTERS = [['', 'All statuses'], ['paid', 'Paid'], ['open', 'Open'], ['draft', 'Draft'], ['void', 'Void'], ['uncollectible', 'Uncollectible']];
 
