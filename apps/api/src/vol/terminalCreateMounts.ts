@@ -6,7 +6,7 @@ import { sql } from 'drizzle-orm';
 import { volumeMounts } from '../db/schema';
 import { inOrder } from '../db/pipeline';
 import { volLimits } from '../config';
-import { freshMountRow, volMountPayload, type MountRow, type PreparedMount } from './mounts';
+import { freshMountRow, mountedImages, mountedImagesSql, volMountPayload, type MountRow, type PreparedMount } from './mounts';
 import { shareColumns } from './nodeShare';
 import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 
@@ -45,7 +45,7 @@ export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId
       syncMode: p.vol.syncMode, volFormat: p.vol.volFormat ?? 1, durability: p.vol.durability ?? 'async',
       fork: !!p.vol.forkedFromVolumeId, commit: p.commit };
   });
-  return { sandboxId, orgId, rows, checks, variants };
+  return { sandboxId, orgId, rows, checks, variants, images: mountedImages(prepared) };
 }
 export type TerminalCreateMountPlan = NonNullable<ReturnType<typeof terminalCreateMountPlan>>;
 
@@ -53,9 +53,19 @@ export type TerminalCreateMountPlan = NonNullable<ReturnType<typeof terminalCrea
  * a failed INSERT and aborted checks, before the connection may be retried. */
 export function writeTerminalCreateMounts(tx: any, plan: TerminalCreateMountPlan): Promise<void> {
   const ids = [...new Set(plan.rows.map(r => r.volumeId))].sort();
+  // The mounted versions read again FOR SHARE (mounts.ts mountedImages: a
+  // redaction may have scrubbed one since it was prepared). The lock is what
+  // this read is for: a redaction's final transaction that locked the version
+  // first is waited for, and one that comes later waits for this create and
+  // then sees its row. The comparison is the plan check's: it reads the image
+  // sha after this read and refuses a changed one (PTA05 "terminal mount
+  // commit bytes changed"). This create takes no volume row lock of its own
+  // (the rows' foreign key takes KEY SHARE).
+  const imagesQ = mountedImagesSql(plan.images);
   const sent = inOrder(tx, [
     sql`SELECT set_config('pt.mount_prior_timeout', current_setting('lock_timeout'), true),
                set_config('lock_timeout', '2000ms', true)`,
+    ...(imagesQ ? [imagesQ] : []),
     // Keep ordinary insertMountRows/assertSingleWriter order: FK locks first,
     // then rootvol shared locks in volume-id order, then live writer checks.
     tx.insert(volumeMounts).values(plan.rows),

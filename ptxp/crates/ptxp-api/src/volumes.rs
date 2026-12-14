@@ -55,7 +55,8 @@ const DEFLATE_MIN: usize = 4096;
 pub struct VolumeData {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    /// A new volume has no commit yet: the API sends null.
+    #[serde(default, deserialize_with = "null_str")]
     pub head_commit_id: String,
     #[serde(default)]
     pub logical_bytes: u64,
@@ -87,8 +88,18 @@ pub struct CommitResult {
     /// `fast`, `merged`, `queued`, `noop`.
     #[serde(default)]
     pub outcome: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_str")]
     pub head_commit_id: String,
+}
+
+/// The create body of a block volume.
+pub fn block_body() -> serde_json::Value {
+    serde_json::json!({ "type": "block" })
+}
+
+/// A string field the API may send as null: read as empty.
+fn null_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(<Option<String> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -181,6 +192,15 @@ impl Volume {
             return Volume::get(client, name).await;
         }
         let data = client.put(format!("/v1/volumes/{}", volume_segment(name)?)).json(&serde_json::json!({})).send().await?;
+        Ok(Volume { client: client.clone(), data })
+    }
+    /// Open or create a **block** volume. An untyped create is a shared
+    /// (sharedfs) volume wherever a host serves them (apps/api vol/sharedfs.ts
+    /// createFsType), and a shared volume cannot be mounted `exclusive`: the
+    /// work volume of the v2 layout must ask (prod, 2026-12-03: every v2 create
+    /// failed with "exclusive applies to block volumes only").
+    pub async fn open_block(client: &Client, name: &str) -> Result<Volume> {
+        let data = client.put(format!("/v1/volumes/{}", volume_segment(name)?)).json(&block_body()).send().await?;
         Ok(Volume { client: client.clone(), data })
     }
     pub async fn get(client: &Client, name_or_id: &str) -> Result<Volume> {
@@ -1280,6 +1300,28 @@ mod tests {
 
     fn planned(size: u64) -> Planned {
         Planned { dst: "/x".into(), size, mode: 0o644, mtime_ms: 0, source: Source::Bytes(Bytes::new()) }
+    }
+
+    #[test]
+    fn a_new_volume_has_no_head_commit_yet() {
+        // Prod, 2026-12-03: a fresh home volume answers `"head_commit_id":null`,
+        // and `ptxp up` with a new home failed to read it.
+        let v: VolumeData = serde_json::from_str(r#"{"id":"vol_1","name":"home-x","kind":"volume","temporary":false,"head_commit_id":null,"region":"eu-west"}"#).unwrap();
+        assert_eq!((v.head_commit_id.as_str(), v.region.as_deref()), ("", Some("eu-west")));
+        let v: VolumeData = serde_json::from_str(r#"{"id":"vol_1","name":"home-x","head_commit_id":"c_1"}"#).unwrap();
+        assert_eq!(v.head_commit_id, "c_1");
+        let v: VolumeData = serde_json::from_str(r#"{"id":"vol_1","name":"home-x"}"#).unwrap();
+        assert_eq!(v.head_commit_id, "");
+        let c: CommitResult = serde_json::from_str(r#"{"commit_id":"c","outcome":"noop","head_commit_id":null}"#).unwrap();
+        assert_eq!(c.head_commit_id, "");
+    }
+
+    #[test]
+    fn the_work_volume_is_asked_for_as_a_block_volume() {
+        // An untyped create is a shared volume, which refuses `exclusive`.
+        assert_eq!(block_body(), serde_json::json!({ "type": "block" }));
+        let src = include_str!("boxes.rs");
+        assert!(src.contains("Volume::open_block(&ctx.client, &spec::new_work_volume_name())"), "the v2 work volume must be created as a block volume");
     }
 
     #[test]

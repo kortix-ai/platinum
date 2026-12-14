@@ -32,9 +32,7 @@ func needFuse(t *testing.T) {
 }
 
 const (
-	opLookup  = 1
 	opForget  = 2
-	opGetattr = 3
 	opInit    = 26
 	opBForget = 42
 	inHdrLen  = 40

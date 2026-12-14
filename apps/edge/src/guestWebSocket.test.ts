@@ -321,6 +321,43 @@ test('a client that is backed up pauses the guest: nothing is sent past the mess
   expect(budget.diagnostics().heldBytes).toBe(0);
 });
 
+test('EOF while paused preserves buffered messages and the close frame across drains', async () => {
+  // Use a real handshake, then force the data → pause → EOF order seen on
+  // macOS, independent of how the kernel splits or schedules the last read.
+  scripts.set('/paused-eof', { script: () => {} });
+  let lastRead!: () => void;
+  let closed = false;
+  const connect = ((o: Bun.TCPSocketConnectOptions<unknown>) => Bun.connect<unknown>({
+    ...o, socket: {
+      ...o.socket,
+      open(s) {
+        lastRead = () => {
+          const bytes = Buffer.concat([frame(1, 'one'), frame(1, 'two'), frame(8, closePayload(1000, 'done'))]);
+          o.socket.data!(s, bytes);
+          s.terminate();
+        };
+        o.socket.open!(s);
+      },
+      close(s, e) { closed = true; o.socket.close!(s, e); },
+    },
+  })) as typeof Bun.connect;
+  const budget = watchedBudget();
+  const p = await prepareGuestWebSocket(R('/paused-eof'), LIMITS, { connect, budget });
+  const c = fakeClient();
+  c.nextSend = [-1, -1];
+  p.attach(c);
+  lastRead();
+  await until(() => closed);
+  expect(c.sent).toEqual(['one']);
+  expect(c.closed).toBeNull();
+  p.drain();
+  expect(c.sent).toEqual(['one', 'two']);
+  expect(c.closed).toBeNull();
+  p.drain();
+  expect(c.closed).toEqual([1000, 'done']);
+  expect(budget.diagnostics().heldBytes).toBe(0);
+});
+
 test('a send the client leg dropped ends the connection instead of losing the message silently', async () => {
   const p = await prepareGuestWebSocket(T('/many'), LIMITS, { log: () => {} });
   const c = fakeClient();

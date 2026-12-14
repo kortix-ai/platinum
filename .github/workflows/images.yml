@@ -70,7 +70,23 @@ jobs:
           if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then publish=true; fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
+      # The builder, and where the layer cache lives (infra/ci/image-builder.sh
+      # says why): on a Platinum runner with a sticky disk, dockerd's own
+      # BuildKit with its cache on the disk, plus the GitHub Actions cache for a
+      # job whose copy of the disk is discarded (a pull request), so its next
+      # revision still finds its layers. Anywhere else: a docker-container
+      # builder and the GitHub Actions cache.
+      - name: Builder
+        id: builder
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash infra/ci/image-builder.sh
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          driver: ${{ steps.builder.outputs.driver }}
 
       - name: Metadata (api)
         id: meta_api
@@ -110,8 +126,8 @@ jobs:
           load: true
           tags: platinum-api:ci
           labels: ${{ steps.meta_api.outputs.labels }}
-          cache-from: type=gha,scope=platinum-api
-          cache-to: type=gha,scope=platinum-api,mode=max,ignore-error=true
+          cache-from: ${{ steps.builder.outputs.from_api }}
+          cache-to: ${{ steps.builder.outputs.to_api }}
 
       - name: Build web
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -122,8 +138,8 @@ jobs:
           load: true
           tags: platinum-web:ci
           labels: ${{ steps.meta_web.outputs.labels }}
-          cache-from: type=gha,scope=platinum-web
-          cache-to: type=gha,scope=platinum-web,mode=max,ignore-error=true
+          cache-from: ${{ steps.builder.outputs.from_web }}
+          cache-to: ${{ steps.builder.outputs.to_web }}
 
       - name: Smoke test (stack from the built images)
         env:
@@ -155,7 +171,7 @@ jobs:
           tags: ${{ steps.meta_api.outputs.tags }}
           labels: ${{ steps.meta_api.outputs.labels }}
           annotations: ${{ steps.meta_api.outputs.annotations }}
-          cache-from: type=gha,scope=platinum-api
+          cache-from: ${{ steps.builder.outputs.from_api }}
 
       - name: Publish web
         id: push_web
@@ -171,7 +187,7 @@ jobs:
           tags: ${{ steps.meta_web.outputs.tags }}
           labels: ${{ steps.meta_web.outputs.labels }}
           annotations: ${{ steps.meta_web.outputs.annotations }}
-          cache-from: type=gha,scope=platinum-web
+          cache-from: ${{ steps.builder.outputs.from_web }}
 
       # Builds of consecutive main commits can finish out of order, so :edge only
       # moves when this commit is still the head of main, and then to the exact

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { automationIngress, automationRoute } from './automationPolicy';
+import { KEEP_ALIVE_HINT_S, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { createUserAgentCollector, type UserAgentObservation } from './userAgents';
 
 describe('automation ingress and public routes', () => {
@@ -60,6 +61,28 @@ describe('automation ingress and public routes', () => {
     await collector.flush();
     expect(rows).toHaveLength(1);
     expect(rows[0].rawUserAgent).toBe('NoContact/1.0');
+  });
+
+  // Node's fetch (undici) drops an idle keep-alive connection after 4 s unless the response says how
+  // long the server keeps it; a client calling every 5 s or more reconnected on every call.
+  test('every response tells the client how long its idle connection lives, below the server idle timeout', async () => {
+    expect(KEEP_ALIVE_HINT_S).toBeGreaterThan(4);
+    expect(KEEP_ALIVE_HINT_S).toBeLessThan(SERVER_IDLE_TIMEOUT_S);
+    const app = new Hono();
+    app.onError((_error, c) => c.text('internal error', 500));
+    app.get('/ok', (c) => c.json({ ok: true }));
+    app.get('/error', () => { throw new Error('fixture'); });
+    const handle = automationIngress(() => {}, async (request: Request, _server: undefined) => {
+      const path = new URL(request.url).pathname;
+      // A proxied answer can carry its upstream's own hint; it describes that connection, not ours.
+      if (path === '/proxy') return new Response('proxied', { headers: { 'keep-alive': 'timeout=600' } });
+      if (path === '/immutable') return fetch('data:text/plain,upstream');
+      return app.fetch(request);
+    });
+    for (const path of ['/ok', '/error', '/missing', '/proxy', '/immutable']) {
+      const response = await handle(new Request(`http://api.test${path}`), undefined);
+      expect([path, response?.headers.get('Keep-Alive')]).toEqual([path, `timeout=${KEEP_ALIVE_HINT_S}`]);
+    }
   });
 
   test('preserves immutable response body/status and successful websocket upgrades', async () => {

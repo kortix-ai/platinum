@@ -1,0 +1,155 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-block-ads",
+  "pr": 4208,
+  "commit": "824a56a65013aaf8daa32f2351737a8632de8e51",
+  "claim": "block_ads: true cuts a page's load event 13% (median per site, -32% summed over 27 popular sites) and its bytes 20% through the managed US exit.",
+  "metrics": [
+    {
+      "name": "load event per page, managed US, median per-site change with the block on",
+      "unit": "percent",
+      "before": 0,
+      "after": -13,
+      "n": 27,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "load event summed over the sites, managed US",
+      "unit": "s",
+      "before": 205.6,
+      "after": 139.7,
+      "n": 27,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "bytes summed over 30 sites (encodedDataLength of every request), managed US",
+      "unit": "MB",
+      "before": 113.5,
+      "after": 90.9,
+      "n": 30,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "requests summed over 30 sites, managed US",
+      "unit": "count",
+      "before": 5017,
+      "after": 3680,
+      "n": 30,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "first useful content (site selector with text), median per-site change with the block on",
+      "unit": "percent",
+      "before": 0,
+      "after": -2,
+      "n": 25,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl; 13 of 25 sites lower: the main content does not wait on ads"
+    },
+    {
+      "name": "ESPN load event, managed US",
+      "unit": "ms",
+      "before": 28491,
+      "after": 12628,
+      "n": 2,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "weather.com requests per page, managed US",
+      "unit": "count",
+      "before": 166,
+      "after": 38,
+      "n": 2,
+      "where": "dev",
+      "source": "scratchpad browser-sites-speed/sites.ts PAIRED=hostsads on Dev, 2026-12-06 22:29-22:47 UTC: one managed-US browser per site (proxy {type: managed, country: US}), root remounted barrier=0, one warm-up load, then 4 loads of the site in the same browser (off,on,on,off or on,off,off,on by site), HTTP cache cleared before each; on = Network.setBlockedURLs with every host of adHosts.ts before this PR's 29 additions (the same hosts the guest's /etc/hosts block holds); per site the mean of each arm; paired.py paired-ads.jsonl"
+    },
+    {
+      "name": "bot-wall pages passed (Target, Newegg, Walmart, Yelp, Reddit, eBay, Glassdoor), real /etc/hosts block",
+      "unit": "count",
+      "before": 10,
+      "after": 9,
+      "n": 21,
+      "where": "dev",
+      "source": "sites.ts SITES=wall_* LEVERS=nobarrier,nobarrier-hosts ROUNDS=3 (fresh managed-US browser each; hosts arm appends the adHosts.ts lines to /etc/hosts by exec), walls-hosts.jsonl: the one difference is Glassdoor's Cloudflare challenge, 1 of 3 without and 0 of 3 with"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts: block_ads: the ad and tracker hosts go into the guest before the create answers, with or without a proxy; the answer says so; a failed write fails the create",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr_blockads (bun run db:migrate + apps/api/migrations) mise exec bun@1.4.2 -- bun test src/api/browsers.int.test.ts (80 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with service.ts, warmPool.ts and api/browsers.ts from main: 79 pass, 1 fail (the create answers 400 Unrecognized key block_ads)"
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.route.int.test.ts: block_ads is served from the pool: the claim writes the ad hosts into that guest before it answers; a failed write fails the create",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pr_blockads (bun run db:migrate + apps/api/migrations) mise exec bun@1.4.2 -- bun test src/browsers/warmPool.route.int.test.ts (5 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "4 pass, 1 fail with the three files from main"
+    },
+    {
+      "id": "apps/api/src/browsers/warmPool.test.ts: which creates a pool serves > a plain create, and the fields a claim sets, are served",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/warmPool.test.ts src/browsers/adHosts.test.ts src/browsers/proxySaver.test.ts (27 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "poolBucketOf({block_ads: true, ...}) is null on main: 12 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_browsers_block_ads.py::browsers.block_ads",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json (dev, key_file ~/.config/pt-climb/dev.key) python3 -I giga.py run --target dev --check browsers.block_ads",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on Dev before this change (run 20261206T223032-4465c8): FAIL the create refuses block_ads: body: Unrecognized key: \"block_ads\""
+    },
+    {
+      "id": "the whole api-unit set the way CI runs it",
+      "kind": "unit",
+      "command": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' (minus the two known local-load files) | flock heavy-test.lock bun 1.4.2 scripts/test-files.sh 4: 919 file(s) in 581s, 0 failed",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "824a56a65013aaf8daa32f2351737a8632de8e51",
+      "result": "pass",
+      "detail": "the guest mechanism this PR uses (the adHosts.ts lines appended to /etc/hosts by exec) on fresh Dev browsers through the managed US exit: listed hosts fail with net::ERR_CONNECTION_REFUSED under DNS-over-HTTPS (ESPN: googletagservices, rubiconproject), useful-content success 22 of 30 with the block vs 19 of 30 without",
+      "source": "sites.ts LEVERS=nobarrier,nobarrier-hosts on Dev 2026-12-06, levers-res2.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.block_ads passing on a deployed control plane",
+      "why": "Dev runs main; the check runs on the lane with this PR and on Dev once it merges"
+    },
+    {
+      "what": "pre-prod gate run on the PR head",
+      "why": "the gate runs on the bench lane, which development agents do not drive"
+    },
+    {
+      "what": "the effect of the 29 hosts this PR adds",
+      "why": "the paired measurement used the list as it was on main; the added hosts are ad and identity-sync hosts seen in that same measurement"
+    },
+    {
+      "what": "per-site speed with the real /etc/hosts block in a paired design",
+      "why": "the paired run blocks the same hosts with Network.setBlockedURLs, which fails them before any connection as the hosts file does; the real file was measured between fresh browsers (levers-res2.jsonl), where exit-to-exit variance hides timing effects"
+    }
+  ],
+  "rollback": "git revert of this PR: the field goes away (a create that sends it gets the 400 for an unknown key); no migration, no config",
+  "links": [
+    "apps/api/src/browsers/adHosts.ts",
+    "apps/api/src/browsers/service.ts",
+    "verify/giga/checks_browsers_block_ads.py"
+  ]
+}

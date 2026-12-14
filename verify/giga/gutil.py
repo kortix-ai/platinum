@@ -7,9 +7,12 @@ make the check Skip when absent.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import glob
 import http.client
 import json
 import os
+import pathlib
+import shutil
 import socket
 import subprocess
 import time
@@ -21,15 +24,44 @@ import core
 
 from core import Fail, Skip
 
+REPO = pathlib.Path(__file__).resolve().parents[2]
 
-def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True):
+
+def tool_dirs() -> list[str]:
+    """Where a runner-side tool lives when it is not on PATH. A transient systemd unit (the lane's giga) gets
+    systemd's default PATH, not a login shell's, so a `curl | bash` Bun in ~/.bun/bin is invisible to it, and
+    infra/scripts/install-host-bun.sh puts a pinned Bun at /opt/bun-<version>/bun (PT_HOST_BUN_BIN)."""
+    dirs = [os.path.join(os.environ["BUN_INSTALL"], "bin")] if os.environ.get("BUN_INSTALL") else []
+    dirs += [os.path.expanduser("~/.bun/bin"), "/root/.bun/bin", "/usr/local/bin"]
+    dirs += sorted(glob.glob("/opt/*/bin"), reverse=True) + sorted(glob.glob("/opt/*/"), reverse=True)
+    return list(dict.fromkeys(os.path.normpath(d) for d in dirs))
+
+
+def find_tool(name: str) -> str | None:
+    """`name` on PATH, else the first executable `name` in tool_dirs(); None when there is none."""
+    return shutil.which(name) or next((p for p in (os.path.join(d, name) for d in tool_dirs())
+                                       if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
+def find_in_repo(rel, extra=()) -> pathlib.Path | None:
+    """A checkout file. The lane runs a copy of verify/giga that may sit outside a full checkout, so look beside
+    it, under GIGA_REPO / PT_REPO, in `extra`, and above the working directory; None when none of them has it."""
+    roots = [REPO, *(pathlib.Path(os.environ[k]) for k in ("GIGA_REPO", "PT_REPO") if os.environ.get(k))]
+    roots += [pathlib.Path(r) for r in extra]
+    roots += [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]
+    return next((r / rel for r in roots if (r / rel).exists()), None)
+
+
+def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absolute=False, retry_429=True,
+        response_headers=None):
     """(status, body bytes) for any request: raw bodies, no JSON coercion. Like core's client,
     a 429 (the org write limit, never the contract under test) is retried with its back-off
     excluded from timings and counted in rate_limited; pass retry_429=False to see the 429
-    (a prod journey check failed on a co-tenant's 429 through this helper, 2026-10-17)."""
+    (a prod journey check failed on a co-tenant's 429 through this helper, 2026-10-17).
+    response_headers: a dict the answer's headers are written into, names lower-cased."""
     for attempt in range(6):
         t0 = time.perf_counter()
-        code, body = _raw_once(ctx, method, path, data, headers, timeout, auth, absolute)
+        code, body = _raw_once(ctx, method, path, data, headers, timeout, auth, absolute, response_headers)
         if code != 429 or not retry_429 or attempt == 5:
             return code, body
         pause = min(10.0, 1.5 * (attempt + 1))
@@ -42,18 +74,25 @@ def raw(ctx, method, path, data=None, headers=None, timeout=60, auth=True, absol
     return code, body
 
 
-def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute):
+def _raw_once(ctx, method, path, data, headers, timeout, auth, absolute, response_headers=None):
     url = path if absolute else ctx.t.api + path
     h = {"User-Agent": "giga-eval/1", **(headers or {})}
     if auth:
         h["Authorization"] = f"Bearer {ctx.t.key}"
     req = urllib.request.Request(url, data=data, method=method, headers=h)
     timeout = core.request_timeout(ctx, method, timeout)
+
+    def keep_headers(msg):
+        if response_headers is not None:
+            response_headers.clear()
+            response_headers.update({k.lower(): v for k, v in (msg.items() if msg else [])})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
+            keep_headers(r.headers)
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         with e:
+            keep_headers(e.headers)
             return e.code, e.read()
     except Exception as e:  # noqa: BLE001
         if data and reset_while_sending(e):
@@ -112,6 +151,18 @@ def q(path):
 import threading as _threading  # noqa: E402
 
 VOLUME_LOCK = _threading.Lock()
+
+# ---- egress: a deliberate flood of the guests' internet link, and the checks it skews ----
+# network.fair_share_concurrent_downloads pulls 1 GB files into three guests at full speed for 15 s each; the browser
+# side runs beside it (giga.py correctness: browser_side beside other_side). A browser check that judges a page's
+# internet fetch then reads a timeout as a block: browsers.block_ads failed the release gates on e82987d83 and
+# a98e60abd (2026-12-14), its non-ad fetch "blocked" after ~42 s, both times fetching ~15 s into the downloads;
+# when it passed it started 0-1 s in, or beside no download at all, and alone on the same lane it passed in 3.5 s.
+# Correlated, not a proven mechanism: the three guests still got 481-512 Mb/s each (as much as one alone), so the
+# link was not saturated, and two volume/snapshot checks overlapped only those failing fetches too. If a guest's
+# fetch really stalls beside other guests' downloads, that is a fairness bug for network.* to find, not one this hides.
+# The flood holds this lock while its guests download; a check that judges an internet fetch holds it while it fetches.
+EGRESS_LOAD_LOCK = _threading.Lock()
 STALE_VOLUME_MIN = 120  # no giga check holds a volume this long; a run killed mid-check does
 _swept_volumes: set = set()
 

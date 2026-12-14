@@ -437,8 +437,8 @@ func applyEgressPolicyToTapGated(sandboxID, tapName, vmIP string, w egresspolicy
 		go removeCAFromGuest(sandboxID)
 	}
 
-	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s allow=%d deny=%d domains=%d rules=%d proxy=%v",
-		sandboxID, tapName, len(pol.Allow), len(pol.Deny), len(pol.Domains), len(pol.Rules), pol.Proxy)
+	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s allow=%d deny=%d domains=%d rules=%d proxy=%v webOnly=%v",
+		sandboxID, tapName, len(pol.Allow), len(pol.Deny), len(pol.Domains), len(pol.Rules), pol.Proxy, pol.WebOnly)
 	return nil
 }
 
@@ -497,7 +497,12 @@ func sandboxBootReady(sandboxID string) bool {
 //	   resolves only allow-listed names (egressdns.go); refusals and drops
 //	   are recorded per sandbox (egressblocked.go, op sandbox.egress_blocked);
 //	   a restrictive policy is refused on a TAP anti-spoof does not cover.
-const netPolicyVersion = 4
+//	5  webOnly (egresspolicy.Wire.WebOnly): a managed-proxy browser's sandbox
+//	   sends nothing past its egress chain but DNS to its resolvers; its
+//	   :80/:443 still go through the proxy and the upstream. The control plane
+//	   does not gate placement on it: an older agent ignores the field and
+//	   keeps that sandbox's other ports and DNS open, as before it existed.
+const netPolicyVersion = 5
 
 // egressNatTable is a table of our own rather than a chain in platinum_nat:
 // 03-network.sh deletes and recreates that table wholesale on every run, which

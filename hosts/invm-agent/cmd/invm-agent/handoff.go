@@ -929,12 +929,15 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// execve. This removes the old 50ms window in which a tenant fork could
 		// inherit the listener or a managed process pipe.
 		finalState.clearCloexec()
+		// The image it becomes sets its own OOM protection (control.go).
+		oomExecFailed := oomBeforeExecve()
 		if err := syscall.Exec(self, argv, env); err != nil {
 			// Exec only returns on failure. The installed binary is already
 			// the new one, so the old image keeps serving until something
 			// restarts it — degraded, but alive, which is the right side to
 			// fail on inside a guest with no supervisor.
 			log.Printf("[invm-agent] execve %s failed: %v — continuing on the old image", self, err)
+			oomExecFailed()
 			undo()
 		}
 	}

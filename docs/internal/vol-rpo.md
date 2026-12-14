@@ -78,6 +78,16 @@ With a target, a cadence commit:
   epoch from the host side (the #2494 path): the device as it stands. The
   epoch's journal replay is kept off the running guest's device
   (`shieldReplay`).
+- **Unless that mount's replays are expensive** (`fixedcost.go`): when its
+  crash-consistent saves have cost at least 4 s of journal replay (an EWMA),
+  a cadence commit past the deadline first gives the guest's sync a quarter
+  of that, 1 to 5 s. A sync that answers in time is followed by the usual
+  short freeze and a consistent cut with no replay; one that does not (or a
+  guest without the sync op) is cut at once. Without this a slow replay fed
+  itself: prod 2026-12-03, main2's root disk, each replay ~48 s, so every
+  next commit began ~50 s unsaved, past the deadline, and was cut and
+  replayed again for 22 minutes, while the guest froze in 33-110 ms once it was
+  finally asked.
 - **Inside the deadline** asks the guest to sync, with only what is left of
   the deadline to answer. If the sync times out, the guest is writing hard
   and is cut at once. A sync that is fast but leaves dirt still gets the
@@ -122,6 +132,14 @@ the drain counted the index: on 2026-11-05 main2's `/work` saves spent ~35 s
 in the index, the drain read 14 MB/s, writes were held to 13 MB/s against a
 steady dev load of tens of MB/s, and the guest sat at io PSI full 64% with
 its execs timing out.
+
+The age the brake judges leaves out the journal replay the oldest unsaved
+write has waited through (crash-consistent saves; `fixedStages`), as the
+drain leaves a chunked index out: no brake can shorten a replay, and braking
+for it starved main2 on 2026-12-03 (writes held to ~137 MB/s at 7 MB dirty,
+because the age was a replay). The breach alert still goes by the whole age,
+and the at-risk warning adds the replay the next save is expected to cost
+when the last one was crash-consistent, and says so.
 
 A writer faster than the uploads settles where the allowed rate meets the
 drain, inside the bound. One request is never held longer than 2 s, the guest
@@ -191,14 +209,22 @@ agent start (the baseline exec):
 
 1. **Bounded dirty memory.** `vm.dirty_bytes` = 2 s of the disk's rate,
    `dirty_background_bytes` = 0.25 s, expire 5 s, flusher every 1 s (at
-   200 MB/s: 400 MB and 50 MB). A sync or freeze has at most ~2 s to write
-   back, writers are throttled one by one (balance_dirty_pages) instead of the
-   filesystem stalling, and guest-side RPO is ≤ ~6 s on top of the host's.
+   200 MB/s: 400 MB and 50 MB), and never more than 15 % / 5 % of the guest's
+   RAM (a 512 MB guest: 69 MiB and 23 MiB). A sync or freeze has at most ~2 s
+   to write back, writers are throttled one by one (balance_dirty_pages)
+   instead of the filesystem stalling, and guest-side RPO is ≤ ~6 s on top of
+   the host's.
 2. **Isolation.** cgroup v2 `pt-control` (invm-agent, pt-ka, the terminal
-   holder, sshd, the guard) and `pt-work` (everything else; invm-agent puts its
-   exec, process and terminal children there as they start, and the guard
-   sweeps every second). `cpu.weight` 1000 vs 100, `memory.min` 256 MiB for
-   control. The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
+   holder, sshd, the guard) and `pt-work` (everything else; invm-agent starts
+   its exec, process and terminal children there with clone3
+   `CLONE_INTO_CGROUP`, so what they fork at once is charged there too, and the
+   guard sweeps every second). `cpu.weight` 1000 vs 100; `memory.min` for
+   control follows what its processes use (`memory.stat` anon + file_mapped +
+   kernel) plus 64 MiB, from a floor of the smaller of 256 MiB and 1/8 of RAM,
+   never page cache charged to it that no one maps. The
+   agent runs at `oom_score_adj` -999 (0 while it starts a command, so commands
+   start at 0) and pt-ka at -900: under OOM the kernel takes a command first.
+   The agent locks its pages (`mlockall(MCL_CURRENT)`). The keepalive's
    lock and the guard live on `/run/pt` (tmpfs). Host-internal execs use
    `sh -c` with an explicit PATH, not a login shell that reads profile files
    from the disk.
@@ -276,7 +302,10 @@ must never be the default.
 
 ## Tests and drills
 
-- Go: `hosts/host-agent/internal/vold/rpo_test.go` (rate curve, cut
+- Go: `hosts/host-agent/internal/vold/fixedcost_test.go` (expensive replays
+  try the guest past the deadline; the brake leaves the replay out; the
+  at-risk warning counts the next one),
+  `hosts/host-agent/internal/vold/rpo_test.go` (rate curve, cut
   deadline with a timed-out, wedged or absent guest, explicit commits still
   freezing, alerts, the token bucket, the closed-loop simulation),
   `asyncindex_test.go` (the older limits).

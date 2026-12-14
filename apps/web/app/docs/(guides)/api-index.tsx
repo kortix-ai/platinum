@@ -2,16 +2,28 @@
 // grouped by resource, with method chips. Data comes straight from the same
 // source the sidebar uses, so it can never list a dead endpoint.
 import Link from 'next/link';
+import { BracketsAngle } from '@phosphor-icons/react/dist/ssr';
 import { source } from '@/lib/source';
 
 const METHOD_ORDER = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const GROUP_TITLES: Record<string, string> = {
   sandboxes: 'Sandboxes',
   files: 'Files',
+  volumes: 'Volumes',
+  browsers: 'Browsers',
   templates: 'Templates',
-  webhooks: 'Webhooks',
+  runners: 'Runners',
   inference: 'Inference',
+  secrets: 'Secrets',
+  webhooks: 'Webhooks',
+  billing: 'Billing',
+  audit: 'Audit',
   platform: 'Platform',
+};
+const GROUP_ORDER = Object.keys(GROUP_TITLES);
+const groupRank = (key: string) => {
+  const idx = GROUP_ORDER.indexOf(key);
+  return idx === -1 ? GROUP_ORDER.length : idx;
 };
 /** A group's heading: its title, or its key with a capital. */
 const groupTitle = (key: string) => GROUP_TITLES[key] ?? key.charAt(0).toUpperCase() + key.slice(1);
@@ -39,15 +51,16 @@ export function ApiIndex() {
     );
   }
   const ordered = [...groups.entries()].sort(
-    ([a], [b]) =>
-      (Object.keys(GROUP_TITLES).indexOf(a) + 99) - (Object.keys(GROUP_TITLES).indexOf(b) + 99) ||
-      a.localeCompare(b),
+    ([a], [b]) => groupRank(a) - groupRank(b) || a.localeCompare(b),
   );
 
   return (
     <main className="pt-index">
-      <header className="pt-index-cell pt-index-hero">
-        <span className="pt-index-eyebrow">API reference</span>
+      <header className="pt-index-hero">
+        <span className="pt-docs-eyebrow pt-index-chip">
+          <span className="pt-docs-eyebrow-icon" aria-hidden><BracketsAngle /></span>
+          <span>API reference</span>
+        </span>
         <h1 className="pt-index-title">Every endpoint, <strong>with a live playground.</strong></h1>
         <p className="pt-index-lede">
           Every endpoint of the Platinum REST API, generated from the OpenAPI spec. Open any
@@ -56,13 +69,11 @@ export function ApiIndex() {
       </header>
 
       {ordered.map(([key, list]) => (
-        <section key={key} className="pt-index-cell pt-api-cell" aria-label={groupTitle(key)}>
-          <div className="pt-index-head">
-            <h2>
-              {groupTitle(key)}
-              <span className="pt-api-count">{list.length}</span>
-            </h2>
-          </div>
+        <section key={key} className="pt-api-cell" aria-label={groupTitle(key)}>
+          <h2 className="pt-index-h2 pt-api-h2">
+            {groupTitle(key)}
+            <span className="pt-api-count">{list.length}</span>
+          </h2>
           <div className="pt-api-list">
             {list.map((op) => (
               <Link key={op.url} href={op.url} className="pt-api-row">

@@ -430,6 +430,9 @@ type Mount struct {
 	// drainBps is an EWMA of how fast this mount's commits drain their
 	// dirty bytes (noteDrain), bytes/s; 0 until the first commit.
 	drainBps atomic.Int64
+	// fixedNs is an EWMA of the part of this mount's commits that does not
+	// scale with their bytes (noteFixed), nanoseconds; 0 until the first.
+	fixedNs atomic.Int64
 	// commitSince is when the commit try in flight began (a monoclock
 	// stamp; 0: none). Set and cleared by commitEpochFinish, under commitMu.
 	commitSince atomic.Int64
@@ -453,6 +456,10 @@ type Mount struct {
 	// rpoCuts counts the cadence commits taken crash-consistently because
 	// the RPO's cut deadline passed (or the guest's sync timed out).
 	rpoCuts atomic.Int64
+	// fixed is when this mount's commits replayed a journal (no brake
+	// shortens that), replays what those replays cost (fixedcost.go).
+	fixed   fixedStages
+	replays replayCosts
 	// dropped is the warning of a close that dropped unsaveable changes: a
 	// mount whose volume was deleted (markVolumeGone). The close answers it,
 	// so the host reports the mount ended instead of unflushed.
@@ -1264,6 +1271,12 @@ func (m *Mount) switchEpoch(crash bool) (*epoch, error) { return m.switchEpochAs
 // switchEpochAs is switchEpoch; live marks a crash epoch of a guest that is
 // still running (see epoch.live).
 func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
+	return m.switchEpochAt(crash, live, 0)
+}
+
+// Set the cut before publishing the frozen epoch. The backpressure monitor
+// can read it through the layer set as soon as publish returns.
+func (m *Mount) switchEpochAt(crash, live bool, cut int64) (*epoch, error) {
 	t0 := time.Now()
 	// The records the image can hold copies of. Every caller has the guest
 	// frozen or not writing here, and a record goes in before its copy is
@@ -1292,6 +1305,7 @@ func (m *Mount) switchEpochAs(crash, live bool) (*epoch, error) {
 	frozen := cur.active
 	frozen.commitID = NewID("vc")
 	frozen.crash = crash
+	frozen.cut = cut
 	frozen.live.Store(crash && live)
 	frozen.adopt, frozen.adoptTaken = adopt, true
 	m.stMu.Lock()

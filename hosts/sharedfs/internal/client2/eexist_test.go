@@ -11,6 +11,9 @@ import (
 
 // sharedPair: two clients in shared mode (no delegations), as `sfs mount -no-leases`.
 func sharedPair(t *testing.T) (*Client, *Client) {
+	return sharedPairWithCounter(t, nil)
+}
+func sharedPairWithCounter(t *testing.T, counter *opCounter) (*Client, *Client) {
 	cfg := metad.DefaultConfig()
 	cfg.Prefix, cfg.Chunks, cfg.Fsync = "sfstest", t.TempDir(), false
 	s, err := metad.New(cfg, metad.NewMemKV())
@@ -25,6 +28,9 @@ func sharedPair(t *testing.T) (*Client, *Client) {
 		c, err := New(Config{Metad: ol.Addr().String(), HTTP: hl.Addr().String(), Vol: "lt", Cache: t.TempDir(), ID: id, Mountpoint: "/x", NoLeases: true})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if id == "a" && counter != nil {
+			c.cfg.OnOp = counter.hook
 		}
 		if err := c.Start(); err != nil {
 			t.Fatal(err)

@@ -143,7 +143,7 @@ _OUTPUT_PREVIEW_CHARS = 64 * 1024
 _PROCESS_RING_BYTES = 256 * 1024
 
 # Request-size limits of the filesystem API. One PUT /files is capped by the host proxy
-# (16 MiB less 4 KiB of header room on Dev; prod allows 128 MiB less 4 KiB). A deployment
+# (16 MiB less 4 KiB of header room before #4466 outside prod; prod allows 128 MiB less 4 KiB). A deployment
 # with another cap answers 413 with its `max_bytes`, and parts shrink to it.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 _MAX_RANGE_READ_BYTES = 50 * 1024 * 1024  # GET /files?offset&limit cap per range
@@ -1042,10 +1042,12 @@ class PlatinumSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
     async def _write(self, handle: AsyncSandbox, path: str, data: bytes) -> None:
         """One PUT (it creates parents and writes through a symlink); past one request's limit, parts
         joined in the guest."""
+        # One request per part, never files.write(): that splits a large body itself, and this
+        # method already sizes its parts (to the limit a 413 states) and joins them under /tmp.
         part_size = _MAX_UPLOAD_PART_BYTES
         if len(data) <= part_size:
             try:
-                await handle.files.write(path, data, timeout=self._file_transfer_timeout)
+                await handle.files._put_once(path, data, self._file_transfer_timeout, False)
                 return
             except PlatinumError as e:
                 limit = _write_limit(e)
@@ -1058,7 +1060,7 @@ class PlatinumSandboxBackend(WorkspaceBackend, SupportsCommands, SupportsFilesys
             while offset < len(data):
                 chunk = data[offset : offset + part_size]
                 try:
-                    await handle.files.write(f"{parts_dir}/part-{index:06d}", chunk, timeout=self._file_transfer_timeout)
+                    await handle.files._put_once(f"{parts_dir}/part-{index:06d}", chunk, self._file_transfer_timeout, False)
                 except PlatinumError as e:
                     limit = _write_limit(e)  # a deployment with a lower per-write cap says so
                     if limit is None or limit >= len(chunk):

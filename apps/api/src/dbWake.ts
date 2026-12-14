@@ -1,0 +1,194 @@
+// Cross-process wakes over Postgres LISTEN/NOTIFY.
+//
+// commandWake.ts, sandboxEvents.ts and runners/wake.ts are in-process buses:
+// a write in one control-plane process wakes the waiters of that process
+// only. A second process (the other blue-green colour, a second CP of the
+// region) learns of the write on its own poll: the runner controller's
+// receipt scan (FOLLOWER_WAKE_MS), a host's long-poll window. This module
+// carries the same "look again" hint between processes, through the database
+// every process already shares.
+//
+// THE CONNECTION. LISTEN is session state, so it needs a session: a
+// transaction pooler (port 6432, db/client.ts isTransactionPooler) cannot
+// carry it. The listener is one dedicated connection (max 1, never idled out)
+// to PT_DB_LISTEN_URL when set, else to DATABASE_URL when that is Postgres
+// itself. Behind a pooler with no PT_DB_LISTEN_URL there is no listener and
+// nothing is published: every wait keeps its poll, exactly as before.
+// PT_DB_LISTEN_URL=off turns it off anywhere. NOTIFY itself is one statement
+// and goes through the ordinary pool.
+//
+// A HINT, NEVER THE TRUTH. A notification carries only "look again": the
+// receiver re-reads its rows, so a duplicate or early one costs a query, and
+// a lost one (the listener reconnecting, a full notify queue, a process
+// started after the write) costs the receiver's own poll, which stays as the
+// backstop. dbWakeHealthy() says whether this process's listener has heard its own
+// ping lately, so a caller can keep its poll fast while notifications are not
+// arriving, and slow it down while they are.
+
+import { randomBytes } from 'crypto';
+import postgres from 'postgres';
+import { isTransactionPooler, url as dbUrl, sql as pool } from './db/client';
+import { setCrossProcessWakeHook, wakeLocal } from './commandWake';
+
+/** This process, so it can skip what it sent itself. */
+const SELF = `${process.pid}-${randomBytes(4).toString('hex')}`;
+/** How often the listener checks that its own notifications come back. */
+export const PING_MS = 10_000;
+const PING_CHANNEL = 'pt_wake_ping';
+/** NOTIFY payloads are capped at 8000 bytes by Postgres. */
+const PAYLOAD_MAX = 7_500;
+
+/** Where the listener connects, or null for no cross-process wakes. */
+export function listenUrl(env: Record<string, string | undefined> = process.env, main = dbUrl): string | null {
+  const v = env.PT_DB_LISTEN_URL?.trim();
+  if (v === 'off' || v === '0' || v === 'false') return null;
+  if (v) return v;
+  return isTransactionPooler(main) ? null : main;
+}
+
+type Handler = (payload: unknown) => void;
+const handlers = new Map<string, Set<Handler>>();
+let target: string | null | undefined;
+let client: ReturnType<typeof postgres> | null = null;
+const listened = new Set<string>();
+let lastPingHeard = 0;
+let pingTimer: ReturnType<typeof setInterval> | null = null;
+let send: (channel: string, text: string) => Promise<unknown> = (channel, text) => pool`SELECT pg_notify(${channel}::text, ${text}::text)`;
+
+/** Counters for /metrics and tests. */
+export const dbWakeStats = { sent: 0, sendFailed: 0, received: 0, ownSkipped: 0, badPayload: 0 };
+
+function configured(): string | null {
+  if (target === undefined) target = listenUrl();
+  return target;
+}
+
+/** Whether this process takes part (it listens and publishes). */
+export function dbWakeOn(): boolean { return configured() !== null && client !== null; }
+
+/**
+ * Whether notifications are arriving: this process heard its own ping within
+ * two ping intervals. False before the first ping, and whenever the listener
+ * is down, so a caller's poll stays at its fast rate until the path is proven.
+ */
+export function dbWakeHealthy(now = Date.now()): boolean {
+  return dbWakeOn() && now - lastPingHeard < 2 * PING_MS + 2_000;
+}
+
+function deliver(channel: string, raw: string): void {
+  let msg: { from?: string; d?: unknown };
+  try { msg = JSON.parse(raw); } catch { dbWakeStats.badPayload++; return; }
+  if (channel === PING_CHANNEL) { if (msg.from === SELF) lastPingHeard = Date.now(); return; }
+  if (msg.from === SELF) { dbWakeStats.ownSkipped++; return; }
+  dbWakeStats.received++;
+  for (const fn of [...(handlers.get(channel) ?? [])]) {
+    try { fn(msg.d); } catch { /* a handler's failure is its own */ }
+  }
+}
+
+function listenOn(channel: string): void {
+  const c = client;
+  if (!c || listened.has(channel)) return;
+  listened.add(channel);
+  // postgres.js re-issues the LISTEN itself after a reconnect.
+  c.listen(channel, (raw) => deliver(channel, raw)).catch((e: any) => {
+    if (client !== c) return;                // stopped meanwhile
+    listened.delete(channel);
+    console.warn(`[db-wake] LISTEN ${channel} failed: ${e?.message ?? e}`);
+  });
+}
+
+/**
+ * Hear `channel`'s notifications from OTHER processes. Returns the
+ * unsubscribe. Registering before startDbWake() is fine: the LISTEN is
+ * issued once the listener exists.
+ */
+export function onDbWake(channel: string, fn: Handler): () => void {
+  const set = handlers.get(channel) ?? new Set<Handler>();
+  handlers.set(channel, set);
+  set.add(fn);
+  listenOn(channel);
+  return () => { set.delete(fn); };
+}
+
+/**
+ * Tell other processes to look again. Fire-and-forget, never throws, never
+ * blocks the caller; a no-op when this process does not take part.
+ */
+export function publishDbWake(channel: string, payload: unknown): void {
+  if (!dbWakeOn()) return;
+  const text = JSON.stringify({ from: SELF, d: payload });
+  if (text.length > PAYLOAD_MAX) { dbWakeStats.sendFailed++; return; }
+  send(channel, text).then(() => { dbWakeStats.sent++; }, (e: any) => {
+    dbWakeStats.sendFailed++;
+    warn(`NOTIFY ${channel} failed: ${e?.message ?? e}`);
+  });
+}
+
+let lastWarn = 0;
+function warn(msg: string): void {
+  if (Date.now() - lastWarn < 30_000) return;
+  lastWarn = Date.now();
+  console.warn(`[db-wake] ${msg}`);
+}
+
+/**
+ * Open the listener and LISTEN on every channel registered so far. Once per
+ * process, at startup; a no-op when listenUrl() says none.
+ */
+export function startDbWake(): void {
+  const u = configured();
+  if (!u || client) return;
+  client = postgres(u, {
+    max: 1, connect_timeout: 5, prepare: false,
+    connection: { application_name: 'platinum-cp-listen' } as any,
+  });
+  listenOn(PING_CHANNEL);
+  for (const ch of handlers.keys()) listenOn(ch);
+  const ping = () => publishDbWake(PING_CHANNEL, null);
+  pingTimer = setInterval(ping, PING_MS);
+  pingTimer.unref?.();
+  // The first ping as soon as the LISTEN has gone out.
+  setTimeout(ping, 500).unref?.();
+  console.log(`[db-wake] listening for cross-process wakes${u === dbUrl ? '' : ' (PT_DB_LISTEN_URL)'}`);
+}
+
+/** The channel a host's "you have work" goes to other processes on. */
+export const HOST_WAKE_CHANNEL = 'pt_host_wake';
+
+/**
+ * Hosts: a command enqueued here for a host whose long-poll is held by
+ * another process wakes that poll at once, instead of at the end of its
+ * window (MAX_POLL_WAIT_MS). The receiver resolves its own waiters only
+ * (wakeLocal), so a hand-off never travels on.
+ */
+export function installHostDbWake(): void {
+  if (!configured()) return;
+  setCrossProcessWakeHook((hostId) => publishDbWake(HOST_WAKE_CHANNEL, hostId));
+  onDbWake(HOST_WAKE_CHANNEL, (hostId) => { if (typeof hostId === 'string' && hostId) wakeLocal(hostId); });
+}
+
+/** Drain: stop listening (SIGTERM path). */
+export async function stopDbWake(): Promise<void> {
+  if (pingTimer) clearInterval(pingTimer);
+  pingTimer = null;
+  const c = client;
+  client = null;
+  listened.clear();
+  lastPingHeard = 0;
+  if (c) await c.end({ timeout: 2 }).catch(() => {});
+}
+
+/** Test-only: listen at `u` (null: as no listener), with an optional fake sender. */
+export async function resetDbWakeForTests(u: string | null, fakeSend?: (channel: string, text: string) => Promise<unknown>): Promise<void> {
+  await stopDbWake();
+  handlers.clear();
+  for (const k of Object.keys(dbWakeStats) as Array<keyof typeof dbWakeStats>) dbWakeStats[k] = 0;
+  target = u;
+  send = fakeSend ?? ((channel, text) => pool`SELECT pg_notify(${channel}::text, ${text}::text)`);
+}
+
+/** Test-only: deliver a raw notification as the listener would. */
+export const deliverForTests = deliver;
+/** Test-only: this process's sender id. */
+export const selfForTests = SELF;

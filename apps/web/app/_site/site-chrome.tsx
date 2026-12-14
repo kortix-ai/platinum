@@ -1,6 +1,6 @@
 // The site's chrome: one header and one footer for every Site page except the landing ("/", which keeps its own
-// tab bar and journey pane). Used by /blog, /blog/<slug>, /changelog, /contact, /design-system, /privacy, /terms
-// and the 404. Server components; the Products disclosure and the phone menu are the client islands in
+// tab bar and journey pane). Used by /blog, /blog/<slug>, /changelog, /contact, /design-system, /privacy, /terms,
+// /subprocessors and the 404. Server components; the Products disclosure and the phone menu are the client islands in
 // site-nav.tsx. Links come from lib/site-nav.ts; the Blog link appears only once a post is published.
 //
 //   ■ PLATINUM   Products ▾  Pricing  Docs  Blog  Changelog  Contact        Sign in  [Start building]

@@ -25,10 +25,11 @@ afterAll(async () => { cfgRows = []; await loadConfig(); });
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 
-describe('the admin page shows two volume settings', () => {
-  test('the sweep pause and the one-sync-mode rollout switch; every other vol key is retired and hidden', () => {
+describe('the admin page shows one volume setting', () => {
+  test('the sweep pause; every other vol key is retired and hidden', () => {
     const shown = effectiveConfig().map((c) => c.key).filter((k) => k.startsWith('vol.') || k.startsWith('flags.vol_')).sort();
-    expect(shown).toEqual(['flags.vol_one_sync_mode', 'vol.gc.block_sweep_paused']);
+    expect(shown).toEqual(['vol.gc.block_sweep_paused']);
+    expect(REGISTRY['flags.vol_one_sync_mode']).toBeUndefined();
     expect(REGISTRY[K.VOL_SHAREDFS_WRITERS]!.internal).toBe(true);
     expect([REGISTRY[K.VOL_RPO_TARGET_S]!.internal, REGISTRY[K.VOL_RETENTION_DAYS]!.internal]).toEqual([true, true]);
     expect(REGISTRY['flags.vol_chunked_format']).toBeUndefined();
@@ -73,7 +74,7 @@ describe('at the defaults, every derived value is the old default', () => {
       [K.VOL_SUBDIR_MAX_BYTES, SUBDIR_MAX_BYTES], [K.VOL_SUBIMAGE_SETTLE_MS, SUBIMAGE_SETTLE_MS],
       [K.VOL_SUBIMAGE_FALLBACK_MAX_AGE_S, SUBIMAGE_FALLBACK_MAX_AGE_S], [K.VOL_SUBIMAGE_FAILED_FALLBACK, SUBIMAGE_FAILED_FALLBACK],
       [K.VOL_STORED_BYTES_FACTOR, STORED_BYTES_FACTOR], [K.VOL_FORK_GROW, true], [K.VOL_RPO, true],
-      [K.VOL_PLATFORM_SWEEP, 'off'], [K.VOL_ROOT_SEED_POLICY, 'eager'], [K.VOL_ONE_SYNC_MODE, false],
+      [K.VOL_PLATFORM_SWEEP, 'off'], [K.VOL_ROOT_SEED_POLICY, 'eager'],
     ];
     for (const [k, v] of pairs) expect([k, REGISTRY[k]!.default] as unknown[]).toEqual([k, v]);
     expect([intentLeaseMs(), seedIdleMs(), sharedfsWriterCap(), maxTags(), volStoredBytesFactor(), platformSweepMode(), rootSeedPolicy()])

@@ -35,7 +35,8 @@ for f in scripts/host-install.sh 01-bootstrap.sh deploy-hosts.sh; do
 done
 # 01-bootstrap chowns /var/platinum to platinum; the store must come after, and
 # the chown must leave the store alone (a re-run used to hand it to platinum).
-chown_ln=$(grep -n '^find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
+# The prune also skips data/os (/tmp, /var/tmp and the journal of an encrypted host, setup-data-crypt.sh).
+chown_ln=$(grep -n '^find /var/platinum \\( -path /var/platinum/data/pt-builder -o -path /var/platinum/data/os \\) -prune -o -exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
 if grep -qE '^[^#]*chown -R[^|]*/var/platinum([[:space:]]|$)' 01-bootstrap.sh; then bad "01-bootstrap chowns /var/platinum recursively, pt-builder's store included"
 else pass "01-bootstrap's chown of /var/platinum skips pt-builder's store"; fi
 ens_ln=$(grep -n '^[^#]*scripts/ensure-build-rootless\.sh' 01-bootstrap.sh | cut -d: -f1)

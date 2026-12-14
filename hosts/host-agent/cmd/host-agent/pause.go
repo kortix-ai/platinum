@@ -1956,6 +1956,14 @@ func claimGuestIP(sandboxID, ip string, commit, arriving bool) (int, error) {
 		return -1, nil
 	}
 	idx := (hi << 8) | lo
+	ipMu.Lock()
+	baked := templateIPClaims[idx]
+	ipMu.Unlock()
+	if baked {
+		// Allowed (the box needs this exact address back), but every fork of the
+		// template wakes up holding it too (template_ip_claims.go, #4434).
+		log.Printf("[host-agent] %s claims %s, a snapshot template's baked address", sandboxID, ip)
+	}
 
 	// Who holds it? A tracked VM names the thief in the error, which is what an
 	// operator needs to act (stop that box, or resume this one elsewhere).
@@ -2392,6 +2400,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		return "", fmt.Errorf("re-apply network policy on start: %w", policyErr)
 	}
 	meterBindTap(sandboxID, meta.Tap, meta.IP)
+	rcRelayEnsure(sandboxID, meta.IP)
 	step("tap-ready")
 
 	// Unlink stale unix sockets left behind by the previous CH process.
@@ -2407,7 +2416,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// rewriteSnapConfigForRestore for the CH --restore stall it causes) and
 	// clear mergeable so legacy v51 stop-snaps restore.
 	timing.begin("snapshot_config")
-	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
+	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json"), vmRateLimitsFor(sandboxID)); err != nil {
 		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
 	}
 	step("config-ready")

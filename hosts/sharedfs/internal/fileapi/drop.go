@@ -30,7 +30,7 @@ func (a *API) hDrop(w http.ResponseWriter, r *http.Request) {
 		wait = n
 	}
 	a.dropWriter(vol)
-	hc := &http.Client{Timeout: time.Duration(wait+30) * time.Second}
+	hc := &http.Client{Timeout: time.Duration(wait+30) * time.Second, Transport: a.hc.Transport}
 	resp, err := hc.Post(a.httpBase+"/vol/"+url.PathEscape(vol)+"/drop?wait="+strconv.Itoa(wait), "", nil)
 	if err != nil {
 		fail(w, err)

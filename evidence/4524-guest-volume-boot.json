@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-volume-boot",
+  "pr": 4524,
+  "commit": "76a73200e32ce25c9d363e06629928f141f0f524",
+  "claim": "With the boot check enabled, the guest refuses exec while an attached block volume has no mount and permits exec once mounted.",
+  "metrics": [
+    {
+      "name": "Exec requests accepted with the workspace disk present but unmounted",
+      "unit": "requests",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "Linux, hosts/invm-agent, go test -race -count=1 -run TestVolumeBootReadiness ./cmd/invm-agent with the handler unchanged and then with the boot check enabled"
+    },
+    {
+      "name": "Exec wrote into the bare workspace directory after a forced guest reset",
+      "unit": "writes",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "qemu-system-x86_64 -accel tcg -smp 1 -m 512M -nic none with Linux 6.8.0-88, a disposable initramfs and two 64 MiB virtio disks. A guest-only driver used the candidate wire handler to execute echo bad > /workspace/root-leak before vol_mount after a guest reset, then checked os.Stat on that path. pt_vol_boot_guard=0 versus 1."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/wirecompat_test.go::TestVolumeBootReadiness",
+      "kind": "integration",
+      "command": "cd hosts/invm-agent && go test -race -count=1 -run TestVolumeBootReadiness ./cmd/invm-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The unchanged handler answered ping without runtime_ready=false and accepted /bin/true with exit_code 0 despite the unmounted disk."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.required_workspace_first_exec",
+      "kind": "giga",
+      "command": "python3 pt-required-smoke-run.py (local RigCtx invoking checks_deep_volumes.required_workspace_first_exec with fast pool placement)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "76a73200e32ce25c9d363e06629928f141f0f524",
+      "result": "pass",
+      "detail": "The real guest request handler with synthetic sysfs and mountinfo inputs refused exec, process start, file upload, PTY and staging. It kept the mount repair operation reachable and allowed exec after the mount appeared.",
+      "source": "Linux amd64 Go 1.26.10, cd hosts/invm-agent && go test -race -count=1 -run 'TestVolumeBootReadiness|TestOldVerbsAnswerByteIdentically' ./cmd/invm-agent"
+    },
+    {
+      "kind": "giga",
+      "commit": "76a73200e32ce25c9d363e06629928f141f0f524",
+      "result": "pass",
+      "detail": "One sandbox on the existing local runner image read the preseeded marker on the first exec after a managed boot. This exercises the normal path with the installed agent.",
+      "source": "Called checks_deep_volumes.required_workspace_first_exec directly with a local Ctx, fast pool, 2 vCPU, 8192 MiB, 45 GiB disk."
+    },
+    {
+      "kind": "bench",
+      "commit": "76a73200e32ce25c9d363e06629928f141f0f524",
+      "result": "pass",
+      "detail": "Two isolated Linux boots per setting, with different boot IDs across each forced reset. The enabled agent reported volume_not_mounted after reset and refused the write. After vol_mount, exec read the saved marker from ext4 in both runs.",
+      "source": "Temporary TestResetBootOnQEMU driver compiled with CGO_ENABLED=0 go test -c ./cmd/invm-agent. Framed requests over net.Pipe inside QEMU, real virtio-blk serial and mountinfo, ext4 workspace on vdb. The driver mounted via vol_mount, wrote and synced a marker, reset the guest, then checked the response and marker again."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Guest reset using a deployed candidate on Development and the pre-production lane",
+      "why": "The candidate guest binary was tested in isolation. No guest image was rolled out or lane deployment requested."
+    }
+  ],
+  "rollback": "Remove pt_vol_boot_guard=1 from the host guest command line and cold start the affected sandbox."
+}

@@ -343,6 +343,9 @@ export class BrowserPool {
     //    itself) is minted for anyway: the mint answers 503 browser_not_ready with
     //    Retry-After until it answers, and the client's own retries honour that,
     //    so a quick restart is waited out and a long one ends in that 503.
+    //    A starting browser that a create already handed out (Chromium has not
+    //    answered yet) is minted for too, and the connection waits for Chromium:
+    //    nothing restarted, so no tab was lost.
     const minted = await client.browsers.cdpUrl(id, { ttlSeconds: this.urlTtlSeconds });
     // A connect that wakes a browser can be refused while its CDP server starts (the resume is a
     // cold boot): dialled again for a while, on a refusal only, never after a timeout.
@@ -362,6 +365,7 @@ export class BrowserPool {
       e.connExpiresAt = Date.parse(minted.expires_at) || Date.now() + this.urlTtlSeconds * 1000;
       if (status === 'paused' || cachedRefused) notes.push(`browser ${id} was paused; connecting woke it (it bills again while running)`);
       else if (status === 'unresponsive') notes.push(`browser ${id} was unresponsive and its browser server restarted; tabs open before are gone`);
+      else if (status === 'starting') notes.push(`browser ${id} was still starting; connected once Chromium answered`);
       else if (status !== 'running') notes.push(`browser ${id} was ${status}; connected`);
       return conn;
     } catch (err) {

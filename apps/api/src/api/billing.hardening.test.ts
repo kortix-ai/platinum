@@ -35,6 +35,8 @@ const state: any = {
   ledgerRows: [] as any[],
   ledgerCalls: [] as any[],
   usageCalls: [] as any[],
+  usageEx: undefined as unknown,
+  otherEx: undefined as unknown,
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
@@ -139,8 +141,9 @@ mock.module('../credits', () => ({
 mock.module('../billing', () => ({
   getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   // The route reads usage through the rollup-backed reader now (billing.ts); it is the same usage read.
-  getOrgUsageFromRollup: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  getOrgUsageFromRollup: async (o: string, since?: number, ex?: unknown) => { state.usageCalls.push(['usage', since]); state.usageEx = ex; return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
+  countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
   getUserSpendMicros: async () => 0,
 }));
@@ -150,7 +153,7 @@ mock.module('../spendLimits', () => ({
   refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
-  otherRegionsUsageMicros: async () => 0,
+  otherRegionsUsageMicros: async (o: string, since: number, ex?: unknown) => { state.otherEx = ex; return 0; },
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
@@ -255,6 +258,8 @@ beforeEach(() => {
   state.ledgerRows = [];
   state.ledgerCalls = [];
   state.usageCalls = [];
+  state.usageEx = undefined;
+  state.otherEx = undefined;
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
@@ -317,6 +322,15 @@ test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', as
   expect(r.status).toBe(200);
   const [, since] = state.usageCalls[0];
   expect(() => new Date(since).toISOString()).not.toThrow();
+});
+
+// Prod 2026-12-09: the cross-region figure is an exact month-to-date aggregate
+// per period (seconds of IO for a heavy org), and it ran on the request pool
+// while every other read of this route ran on the route's own client.
+test('GET /usage reads the other regions\' share on the same client as the usage itself, not the request pool', async () => {
+  expect((await get('/usage')).status).toBe(200);
+  expect(state.usageEx).toBeDefined();
+  expect(state.otherEx).toBe(state.usageEx);
 });
 
 test('GET /usage?since_ms=abc → 200, no since filter applied', async () => {

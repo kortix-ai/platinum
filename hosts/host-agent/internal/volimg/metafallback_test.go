@@ -45,12 +45,41 @@ func TestMetaFallback(t *testing.T) {
 	}
 	// Once S3 has the object, S3 answers.
 	fake.mu.Lock()
-	fake.objs["vol/org/vol_a/commits/vc_2/image.json"] = []byte("s3 copy")
+	fake.objs["vol/org/vol_a/commits/vc_2/image.json"] = append([]byte(nil), img...)
 	fake.mu.Unlock()
-	if b, err := GetFileSha(vctx, st, "org/vol_a/commits/vc_2/image.json", "image", "org", Sum(img).String()); err != nil || string(b) != "s3 copy" {
-		t.Fatalf("S3 first: %q %v", b, err)
+	n := len(asked)
+	if b, err := GetFileSha(vctx, st, "org/vol_a/commits/vc_2/image.json", "image", "org", Sum(img).String()); err != nil || !bytes.Equal(b, img) || len(asked) != n {
+		t.Fatalf("S3 first: %q %v, %d fallback calls", b, err, len(asked)-n)
 	}
 	if !errors.Is(ErrNotFound, fs.ErrNotExist) {
 		t.Fatal("ErrNotFound must be an fs.ErrNotExist")
+	}
+}
+
+// A redaction gives a kept commit a new image.json and holds it in the
+// control plane until it is in S3: until then S3 has the old bytes under the
+// commit's key. A read by the new sha takes the held copy; with none held it
+// returns S3's bytes and the caller reports the mismatch.
+func TestGetFileShaTakesTheHeldCopyOverAStaleOne(t *testing.T) {
+	st, fake := newFakeStore(t)
+	img := []byte(`{"v":1,"scrubbed":true}`)
+	held := true
+	st.SetMetaFallback(func(ctx context.Context, kind, org, sha string) ([]byte, error) {
+		if held && kind == "image" && sha == Sum(img).String() {
+			return img, nil
+		}
+		return nil, errors.New("not held")
+	})
+	fake.mu.Lock()
+	fake.objs["vol/org/vol_a/commits/vc_3/image.json"] = []byte(`{"v":1}`)
+	fake.mu.Unlock()
+	vctx := WithVolume(context.Background(), "vol_a")
+	b, err := GetFileSha(vctx, st, "org/vol_a/commits/vc_3/image.json", "image", "org", Sum(img).String())
+	if err != nil || !bytes.Equal(b, img) {
+		t.Fatalf("stale S3 copy: got %q %v, want the held copy", b, err)
+	}
+	held = false
+	if b, err := GetFileSha(vctx, st, "org/vol_a/commits/vc_3/image.json", "image", "org", Sum(img).String()); err != nil || string(b) != `{"v":1}` {
+		t.Fatalf("nothing held: got %q %v, want S3's bytes", b, err)
 	}
 }

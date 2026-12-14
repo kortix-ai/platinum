@@ -1,0 +1,187 @@
+"""Platinum Agents: a hosted PI agent, end to end, as a user drives it.
+
+One check defines an agent on the worker's scripted test model (deterministic, no model
+account), starts a session, sends a message that makes the agent run bash, follows the
+session's SSE stream to the end of the turn and asserts the command ran in the session's
+sandbox as the unprivileged agent user. It then stops the session, reads the history back
+(which wakes the sandbox on its state volume: the history must be unchanged), sends a second
+turn, and deletes the session, asserting its sandbox is gone. Where agents are switched off and the target gives no
+operator credential, it asserts the off contract instead: /v1/agents and /v1/sessions answer
+404 exactly like a route that does not exist.
+"""
+import contextlib
+import json
+import os
+import time
+import urllib.request
+import uuid
+
+from core import Fail, Skip, check
+
+TEST_MODEL_FLAG = "agents.test_model_enabled"
+FLAG_OPEN_S = 90          # the config refresh is ~20 s on every control-plane instance
+FIRST_TURN_S = 900        # the first session on a target builds the worker image
+
+
+def _operator_key(ctx):
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _set(ctx, key, flag, value):
+    code, b, _ = ctx.req("PUT", f"/internal/admin/config/{flag}", {"value": value}, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PUT /internal/admin/config/{flag} {value} -> {code}: {str(b)[:160]}")
+    return b.get("old")
+
+
+def _grant(ctx, key, org, body):
+    code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{org}", body, retry_503=False,
+                         headers={"Authorization": f"Bearer {key}"})
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {code}: {str(b)[:160]}")
+    return (b.get("old") or {}) if isinstance(b.get("old"), dict) else {}
+
+
+@contextlib.contextmanager
+def agents_on(ctx):
+    """Agents on for this check's org only (a per-org grant, not the global flag), and the test
+    model on; both back to how they were after. Serial: the test model switch is global."""
+    key = _operator_key(ctx)
+    org = None
+    old_grant = None
+    old_test_model = None
+    if key:
+        code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+        org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
+        if not org:
+            raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+        old_grant = _grant(ctx, key, org, {"set": {"agents": True}}).get("agents")
+        old = _set(ctx, key, TEST_MODEL_FLAG, True)
+        old_test_model = bool(old) if isinstance(old, bool) else False
+    elif ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
+        raise Skip("agents are off on this target and it gives no operator credential (meta.admin_key_file)")
+    try:
+        end = time.monotonic() + FLAG_OPEN_S
+        while ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
+            if time.monotonic() > end:
+                raise Fail(f"this org's agents grant is on but /v1/agents still answers 404 after {FLAG_OPEN_S} s")
+            time.sleep(2)
+        yield
+    finally:
+        if key and org:
+            if old_test_model is not True:
+                _set(ctx, key, TEST_MODEL_FLAG, old_test_model)
+            if isinstance(old_grant, bool):
+                _grant(ctx, key, org, {"set": {"agents": old_grant}})
+            else:
+                _grant(ctx, key, org, {"unset": ["agents"]})
+
+
+def _stream_until(ctx, sid, after, want, timeout):
+    """Follows GET /v1/sessions/:id/events/stream and returns the events up to the first `want`."""
+    url = f"{ctx.t.api.rstrip('/')}/v1/sessions/{sid}/events/stream?after={after}"
+    # giga's own User-Agent, as ctx.req sends: the edge refuses Python's default one (403).
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {ctx.t.key}", "Accept": "text/event-stream",
+                                               "User-Agent": "giga-eval/1"})
+    seen = []
+    deadline = time.monotonic() + timeout
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if "text/event-stream" not in r.headers.get("content-type", ""):
+            raise Fail(f"the event stream answered {r.headers.get('content-type')!r}, not text/event-stream")
+        for raw in r:
+            line = raw.decode().rstrip("\n")
+            if line.startswith("data: "):
+                e = json.loads(line[6:])
+                seen.append(e)
+                if want(e):
+                    return seen
+            if time.monotonic() > deadline:
+                break
+    raise Fail(f"no matching event within {timeout} s; saw {[e.get('type') for e in seen]}")
+
+
+def _end_turn(e):
+    return e.get("type") == "session.status_idle" and e.get("stop_reason", {}).get("type") in ("end_turn", "error")
+
+
+@check("agents.session_roundtrip", "agents", kind="correctness", cost="heavy", serial=True)
+def agents_session_roundtrip(ctx):
+    """An agent's bash runs in its sandbox as the agent user, and a stopped session wakes with its history intact."""
+    if not _operator_key(ctx):
+        code, _, _ = ctx.req("GET", "/v1/agents?limit=1", retry_503=False)
+        if code == 404:
+            code2, _, _ = ctx.req("GET", "/v1/sessions?limit=1", retry_503=False)
+            if code2 != 404:
+                raise Fail(f"agents are off (/v1/agents 404) but /v1/sessions answers {code2}")
+            ctx.note("agents are off here: asserted the off contract")
+            return
+    with agents_on(ctx):
+        mark = uuid.uuid4().hex[:12]
+        code, agent, _ = ctx.req("POST", "/v1/agents", {
+            "name": f"giga-{mark}", "model": {"provider": "platinum-test", "id": "scripted"},
+            "system": "giga check agent", "tools": [{"type": "agent_toolset"}],
+        })
+        if code != 201:
+            raise Fail(f"POST /v1/agents -> {code}: {str(agent)[:200]}")
+        sid = None
+        try:
+            t0 = time.monotonic()
+            code, ses, _ = ctx.req("POST", "/v1/sessions", {"agent": agent["id"], "title": "giga"})
+            if code != 201:
+                raise Fail(f"POST /v1/sessions -> {code}: {str(ses)[:200]}")
+            sid = ses["id"]
+            # The first event waits out provisioning (up to 120 s) and answers 409
+            # session_provisioning past that: retry until the worker is up.
+            body = {"events": [{"type": "user.message", "content": [{"type": "text", "text": f"/bash echo giga-{mark}-$(id -un) | tee /tmp/giga-mark"}]}]}
+            end = time.monotonic() + FIRST_TURN_S
+            while True:
+                code, sent, _ = ctx.req("POST", f"/v1/sessions/{sid}/events", body, timeout=180)
+                if code == 200:
+                    break
+                if code != 409 or time.monotonic() > end or (isinstance(sent, dict) and sent.get("code") == "session_failed"):
+                    raise Fail(f"POST /v1/sessions/{sid}/events -> {code}: {str(sent)[:300]}")
+                time.sleep(5)
+            events = _stream_until(ctx, sid, 0, _end_turn, FIRST_TURN_S)
+            ctx.metric("first_turn_ms", [round((time.monotonic() - t0) * 1000)])
+            result = next((e for e in events if e.get("type") == "agent.tool_result"), None)
+            if not result or f"giga-{mark}-agent" not in json.dumps(result.get("content")):
+                raise Fail(f"the bash result does not carry the mark; events: {[e.get('type') for e in events]}")
+            final = [e for e in events if e.get("type") == "agent.message"]
+            if not final or final[-1]["content"][0]["text"] != f"done: giga-{mark}-agent":
+                raise Fail(f"the agent's last message is {final[-1] if final else None!r}")
+            code, got, _ = ctx.req("GET", f"/v1/sessions/{sid}")
+            if not (got or {}).get("resources", {}).get("sandbox_id"):
+                raise Fail(f"the session names no sandbox: {str(got)[:200]}")
+
+            code, history, _ = ctx.req("GET", f"/v1/sessions/{sid}/events?limit=1000")
+            code, stopped, _ = ctx.req("POST", f"/v1/sessions/{sid}/stop")
+            if code != 200 or stopped.get("worker_status") != "stopped":
+                raise Fail(f"POST /stop -> {code}: {str(stopped)[:200]}")
+            t1 = time.monotonic()
+            code, again, _ = ctx.req("GET", f"/v1/sessions/{sid}/events?limit=1000", timeout=300)
+            ctx.metric("wake_ms", [round((time.monotonic() - t1) * 1000)])
+            if code != 200 or again["data"][: len(history["data"])] != history["data"]:
+                raise Fail("the history read back after a stop differs from the one before it")
+
+            after = again["last_seq"]
+            code, _, _ = ctx.req("POST", f"/v1/sessions/{sid}/events",
+                                 {"events": [{"type": "user.message", "content": [{"type": "text", "text": "still there?"}]}]}, timeout=180)
+            turn2 = _stream_until(ctx, sid, after, _end_turn, 300)
+            if [e for e in turn2 if e.get("type") == "agent.message"][-1]["content"][0]["text"] != "echo: still there?":
+                raise Fail(f"the second turn did not answer: {[e.get('type') for e in turn2]}")
+        finally:
+            if sid:
+                box = None
+                c, got, _ = ctx.req("GET", f"/v1/sessions/{sid}")
+                if c == 200:
+                    box = got.get("resources", {}).get("sandbox_id")
+                c, b, _ = ctx.req("DELETE", f"/v1/sessions/{sid}", timeout=180)
+                if c != 204:
+                    raise Fail(f"DELETE /v1/sessions/{sid} -> {c}: {str(b)[:200]}")
+                if box and ctx.req("GET", f"/v1/sandboxes/{box}")[0] not in (404, 410):
+                    raise Fail(f"the session sandbox {box} outlived its session")
+            ctx.req("POST", f"/v1/agents/{agent['id']}/archive")

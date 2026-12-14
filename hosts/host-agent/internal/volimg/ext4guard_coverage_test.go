@@ -101,6 +101,10 @@ var notBytes = map[string]string{
 	"volimg/format.go:Entry.SameContent":                 "compares two entries",
 	"volimg/format.go:appendEntry":                       "index encoding",
 	"volimg/format.go:readEntry":                         "index decoding",
+	"volimg/pieces.go:fileRecipes":                       "the recipes (piece lists) of the image blocks a file's extents name; reads no file bytes, and its only caller LoadFilePieces calls the guard first",
+	"volimg/redact.go:RedactedUnits":                     "hashes the 4 KiB image units a redacted commit's changed files cover, to match and scrub them as raw units; never answered as a file (an image with inline_data is refused whole first)",
+	"volimg/redact.go:fileOwners":                        "block ownership accounting: which file covers a matched unit",
+	"volimg/redact.go:fileRanges":                        "block ownership accounting: the units an index's files cover",
 	"host-agent/vol_chunks.go:volChunker.WriteChunked":   "stores image blocks by file for dedupe; read back as blocks, never as a file",
 	"host-agent/vol_drivelog.go:volLogSameData":          "compares two entries",
 	"host-agent/vol_index.go:volChangedFiles":            "which files a commit changed",
@@ -112,6 +116,7 @@ var notBytes = map[string]string{
 	"volgw/convert.go:clipFiles":                         "format conversion, block for block",
 	"volgw/diff.go:extentsKey":                           "an identity key",
 	"volgw/merge.go:edgeReads.add":                       "read-ahead hints",
+	"volgw/upload.go:freedBytes":                         "block accounting: the image bytes a remove frees, for the size check; never read as a file",
 }
 
 // Every reader that answers for a file's bytes from the index calls the ext4

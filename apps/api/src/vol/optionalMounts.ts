@@ -31,8 +31,8 @@ import { mountKey, notifyVol } from './events';
 import { createPhaseClock } from '../createPhaseClock';
 import { classifyMountFailure, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import {
-  hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS, optionalSubimageWaitMs, prepareOne, privateMountRefusal,
-  runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
+  assertMountedImagesCurrent, hostCanMount, hostServesSharedfs, hostVolFacts, isHeld, mountedImages, mountsWithNames, OPTIONAL_DEPARTING_WAIT_MS,
+  optionalSubimageWaitMs, prepareOne, privateMountRefusal, runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
 
@@ -201,7 +201,7 @@ async function retryHeld(mountId: string): Promise<boolean> {
       throw withHoldCode(new VolConflict(409, 'conflict', "this sandbox's host cannot mount this volume; a stop and start moves it to one that can"), 'host_cannot_mount');
     }
     if (prepared.sharedfs && !hostServesSharedfs(await hostVolFacts(sbx.hostId))) {
-      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve shared volumes right now"), 'host_cannot_mount');
+      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve Drives right now"), 'host_cannot_mount');
     }
     if (prepared.sharedfs) {
       // A guest that cannot mount shares never will: held failed for good.
@@ -221,6 +221,11 @@ async function retryHeld(mountId: string): Promise<boolean> {
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
       await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol);
+      // The image it was prepared with is still its version's, read as an
+      // attach reads it (mounts.ts mountedImages): the held row names no
+      // version, so a redaction does not see it as a blocker until this
+      // transaction gives it one.
+      await assertMountedImagesCurrent(tx, mountedImages([prepared]));
       const sfs = prepared.sharedfs ? await import('./sharedfs') : null;
       if (sfs) await sfs.admitSharedfsWriter(tx, prepared.vol.id, prepared.readOnly, [m.id]);
       const share = sfs ? { ...sfs.SHAREDFS_SHARE_COLUMNS } : shareColumns(spec.share);

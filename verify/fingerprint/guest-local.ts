@@ -5,7 +5,10 @@
 // connects there as it would to a Platinum browser. Linux only (the guest's OS).
 //
 //   bun verify/fingerprint/guest-local.ts [--seed s] [--country DE] [--platform windows]
-//       [--no-fingerprint] [--chrome <path>] [--port 39222]
+//       [--no-fingerprint] [--chrome <path>] [--port 39222] [--camo 3|4]
+//
+// --camo N: camouflage wave N (3 or 4) as a browser created with the org's camoWave<N> grant gets it:
+// the wave's switch list (wave 3's for both), PT_BROWSER_CAMO=N for the proxy, and the wave's draw.
 //
 // Ctrl-C stops both.
 
@@ -13,7 +16,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CHROMIUM_FLAGS, FINGERPRINT_FLAGS } from '../../apps/api/src/browsers/image';
+import * as image from '../../apps/api/src/browsers/image';
 import { fingerprintEnv, fingerprintFor, type FingerprintInput } from '../../apps/api/src/browsers/fingerprint';
 
 const args = process.argv.slice(2);
@@ -24,8 +27,13 @@ const cdpPort = port + 1;
 const input: FingerprintInput = { country: opt('country'), platform: opt('platform') as any, timezone: opt('timezone'), locale: opt('locale') };
 // The fingerprint names the Chromium that runs here, as the guest's names the image's.
 const version = /(\d+\.\d+\.\d+\.\d+)/.exec(Bun.spawnSync([chrome, '--version']).stdout.toString())?.[1];
-const fp = args.includes('--no-fingerprint') ? null : fingerprintFor(opt('seed') ?? 'local', input, version);
-const env: Record<string, string> = { ...process.env as Record<string, string>, ...(fp ? fingerprintEnv(fp) : {}) };
+const camo = Number(opt('camo') ?? 0);
+// The supervisor's pick (image.ts): waves 3 and 4 start Chromium with wave 3's switches.
+const CHROMIUM_FLAGS: readonly string[] = camo === 3 || camo === 4 ? image.CHROMIUM_FLAGS_CAMO3 : image.CHROMIUM_FLAGS;
+if (camo && camo !== 3 && camo !== 4) throw new Error(`--camo: 3 or 4 (this checkout's waves)`);
+const FINGERPRINT_FLAGS = image.FINGERPRINT_FLAGS;
+const fp = args.includes('--no-fingerprint') ? null : fingerprintFor(opt('seed') ?? 'local', input, version, camo >= 3);
+const env: Record<string, string> = { ...process.env as Record<string, string>, ...(fp ? fingerprintEnv(fp) : {}), ...(camo ? { PT_BROWSER_CAMO: String(camo) } : {}) };
 
 const profile = mkdtempSync(join(tmpdir(), 'pt-guest-'));
 const flags = CHROMIUM_FLAGS.map((f) => f.startsWith('--remote-debugging-port=') ? `--remote-debugging-port=${cdpPort}`

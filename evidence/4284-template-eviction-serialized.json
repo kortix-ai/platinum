@@ -1,0 +1,89 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "template-eviction-serialized",
+ "pr": 4284,
+ "commit": "e1699532514beb1ba92d6f3ab67383fcae6d303d",
+ "claim": "With flags.template_eviction_serialized on, a host never unlinks a template directory a CAS materialization is writing: the eviction waits for the writer, then moves the directory to vms-trash.",
+ "metrics": [
+  {
+   "name": "eviction races lost by the CAS writer or by a freshness HEAD, go test -race, 20 runs of 3 race tests",
+   "unit": "runs",
+   "before": 60,
+   "after": 0,
+   "n": 60,
+   "where": "local",
+   "source": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race ./internal/cas -run '^TestEvict(DirDefersDuringMaterializePublication|DuringFreshnessHEAD)$' -count=20 (publication test + HEAD subtests false/true = 60 runs). After: this head, ok 7.005s. Before: the same tests in a scratch worktree with main's eviction (EvictDir = os.RemoveAll) and main's materialize.go: 20/20 publication runs 'cas.materialize rename: ... no such file or directory', 40/40 HEAD subtests failed ('read rootfs: open ... no such file or directory', 'Fresh accepted an evicted inode')"
+  },
+  {
+   "name": "Platinum Dev Better Stack errors 'host-command template.materialize failed: rename ... no such file or directory'",
+   "unit": "errors",
+   "before": 3,
+   "n_before": 3,
+   "where_before": "dev",
+   "window": "2026-11-05 to 2026-11-09 15:30Z (4.6 days)",
+   "source": "Better Stack Platinum Dev metrics query recorded in KRTX-4556 on 2026-11-09: one per day on giga pipeline templates (giga-spec 11-07, giga-ctx 11-08, giga-patch 11-09), each a DELETE about 90-110 s after the build while a prewarm materialized it; 0 users"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/internal/cas/evict_test.go (TestEvictDirDefersDuringMaterializePublication, TestEvictDirContainsOnlyItsOwnWriters, TestEvictDuringFreshnessHEAD/false,true)",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race ./internal/cas -run '^TestEvict' -count=1: ok 2.071s",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's eviction (os.RemoveAll) and main's materialize.go: the publication test fails 'evicted active writer ... cas.materialize rename: ... rootfs.ext4: no such file or directory'; the HEAD subtests fail 'read rootfs: open ... no such file or directory' and 'Fresh accepted an evicted inode'."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/template_evict_test.go (TestTemplateEvictCommandReportsItsWaitForAWriter and 3 more) with the jail-trash, template-materialize and source-guard tests",
+   "kind": "unit",
+   "command": "docker golang:1.26.10, uid 65534, e2fsprogs, hosts/host-agent: go test -race ./cmd/host-agent -run '^Test(Evict|TemplateEvict|TemplateMaterialize|Trash|SweepJailTrash|Drain|IsDeferred|Deferred|Materialize|Fresh|SourceGuard)' -count=1 -v: 57 PASS, 0 FAIL; go test -race ./internal/cas -count=1 -v: 254 PASS, 4 SKIP, 0 FAIL",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main evictTemplateDir, evictTemplateCommand, deferredMs and templateTombstoneRe do not exist (git grep on origin/main finds none), so template_evict_test.go does not compile."
+  },
+  {
+   "id": "apps/api/src/hostCommandPolicy.templateEvict.test.ts (4 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostCommandPolicy.templateEvict.test.ts: 4 pass, 0 fail (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's config.ts, hostCommandPolicy.ts, buildRetry.ts and api/hosts.ts the first 2 tests fail ('config: unknown key undefined (not in REGISTRY)'; a deferred eviction expected true, received false) and templateEvictDeferral does not exist."
+  },
+  {
+   "id": "verify/giga/checks_template_evict.py::template.delete_during_materialize",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_template_evict: Ran 19 tests, OK (the check against a fake API and host: a host that reports its deferral passes, also after its eviction was retried; main's unlink and every unreported overlap fail). Live run: the pre-prod gate on the load lane (target lane: heavy, operator key) with the release that carries this merge",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "e1699532514beb1ba92d6f3ab67383fcae6d303d",
+   "result": "pass",
+   "detail": "The CI commands for the touched code ran on this head: Go race tests of internal/cas on macOS, cmd/host-agent and internal/cas tests and go vet for Linux in a container, 32 API test files on bun 1.4.2, tsc for apps/api, and the giga harness with the two modules that load every check",
+   "source": "commands and output in the PR body, section How was this tested"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test run against a live API before merge",
+   "why": "PR lane runs are off since 2026-12-06, Dev hosts get this host agent only from main, and no Dev operator key was available to the author; the pre-prod gate runs the check on the lane with the release, where a host must report template_evict_deferred for it to pass"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the lane gates Prod only, under the 2026-12-06 rule; it runs after merge with the release that carries this change"
+  },
+  {
+   "what": "Dev Better Stack errors after the flag is on",
+   "why": "the flag ships off; a person with the Dev operator key turns it on after merge, then 7 days without the rename error is the after number"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/flags.template_eviction_serialized {\"value\": false} with the operator key, or DELETE the key: hosts evict with os.RemoveAll again on the next command or heartbeat. Or revert this PR.",
+ "links": [
+  "verify/giga/checks_template_evict.py",
+  "hosts/host-agent/internal/cas/evict.go",
+  "hosts/host-agent/cmd/host-agent/template_evict.go"
+ ]
+}

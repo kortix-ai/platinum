@@ -6,6 +6,9 @@
 // the docs say to) was a 404 there.
 //
 // So the default resolves in two steps:
+//   0. (only for an org given one, limits.org_overrides[org].defaultTemplate:
+//      that template, own-org row first, then a global one; see
+//      resolveOrgDefaultTemplate below. Nothing usable: on to step 1.)
 //   1. a ready template with the configured name (PT_DEFAULT_TEMPLATE, default
 //      `pt-base`), own-org row first, then a global one: unchanged behaviour
 //      wherever an operator has registered it;
@@ -75,3 +78,42 @@ export function displayTemplateName(name: string | null | undefined, env: NodeJS
 /** What may follow `inline-<hash>-` on a default build: a guest contract, a
  *  region hash, or both, in the order templates.ts composes them. */
 const INLINE_SUFFIX = /^(?:g[1-9][0-9]*|[0-9a-f]{8}|g[1-9][0-9]*-[0-9a-f]{8})$/;
+
+/** What resolveOrgDefaultTemplate judges of a template row. */
+export type DefaultTemplateRow = { id: string; orgId: string | null; state: string };
+
+const ORG_DEFAULT_WARN_EVERY_MS = 60_000;
+const orgDefaultWarnedAt = new Map<string, number>();
+
+/**
+ * One org's own default template (config.ts orgDefaultTemplate, the org setting
+ * defaultTemplate), looked up with the create's own template lookup: the org's
+ * row first, then a global one. The row is used when it is the org's own or a
+ * global one (never another org's, whatever the lookup returned) and is ready
+ * or building. Anything else (no setting, a name that matches nothing, a dead
+ * row) is null, and the create falls back to the environment's default exactly
+ * as before: a typo or a deleted template never breaks the org's creates. Such
+ * a miss is logged, at most once a minute per org.
+ */
+export async function resolveOrgDefaultTemplate<T extends DefaultTemplateRow>(
+  orgId: string,
+  name: string | null,
+  lookup: (key: string) => Promise<T | null | undefined>,
+  now: () => number = Date.now,
+): Promise<T | null> {
+  if (!name) return null;
+  const row = await lookup(name);
+  const visible = !!row && (row.orgId == null || row.orgId === orgId);
+  if (row && visible && (row.state === 'ready' || row.state === 'building')) return row;
+  const t = now();
+  if (t - (orgDefaultWarnedAt.get(orgId) ?? -Infinity) >= ORG_DEFAULT_WARN_EVERY_MS) {
+    orgDefaultWarnedAt.set(orgId, t);
+    console.warn(`[default-template] org ${orgId}: its defaultTemplate ${JSON.stringify(name)} names no ready template `
+      + `of its own or global (${!row ? 'none found' : !visible ? 'another org\'s' : `state ${row.state}`}); `
+      + `using the environment default ${JSON.stringify(defaultTemplateName())}`);
+  }
+  return null;
+}
+
+/** Test seam: forget when each org's miss was last logged. */
+export function __resetOrgDefaultTemplateWarnings(): void { orgDefaultWarnedAt.clear(); }

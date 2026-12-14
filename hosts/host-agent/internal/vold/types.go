@@ -10,6 +10,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
 )
 
 // Wire constants shared with the control plane, the gateway and the guest.
@@ -116,7 +118,9 @@ type Policy struct {
 	DenseRecipes  bool  `json:"denseRecipes,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
-	L2            bool  `json:"l2"`
+	// EarlyCleanCommit lets a guest-confirmed API no-op finish during the minimum interval.
+	EarlyCleanCommit bool `json:"earlyCleanCommit,omitempty"`
+	L2               bool `json:"l2"`
 	// DriveLog (a drive-mode read/write mount, behind the control plane's
 	// per-volume flag): after each durable commit the host appends the
 	// ordinary files the commit created, replaced or removed to the volume's
@@ -1130,6 +1134,13 @@ type IndexBuilder interface {
 // scratch overlay (the image it reads is the scratch's own).
 type JournalReplayer interface {
 	Replay(ctx context.Context, into *Scratch, helper string) error
+}
+
+// JournalMarker is a JournalReplayer that replays from a mark (replaymark.go):
+// from nil replays the whole log. The outcome is nil from a helper too old
+// for marks (it replayed the whole log).
+type JournalMarker interface {
+	ReplayFrom(ctx context.Context, into *Scratch, helper string, from *volimg.JournalMark) (*volimg.ReplayOutcome, error)
 }
 
 // Errors with a code the control plane maps to an API error.

@@ -22,9 +22,14 @@ import (
 type rawClient struct {
 	t      *testing.T
 	conn   net.Conn
+	sess   *Session
 	unique uint64
 	seq    uint64
 	buf    []byte
+	// recv is the last reply Seq read, acknowledged on each request as a
+	// relay does; noAck leaves every reply unacknowledged.
+	recv  uint64
+	noAck bool
 }
 
 const (
@@ -68,8 +73,19 @@ func hello(t *testing.T, conn net.Conn, m nodefswire.HelloMsg) (nodefswire.Heade
 
 func dialRaw(t *testing.T, opts Options) *rawClient {
 	t.Helper()
-	hub := newTestHub()
+	return dialRawOn(t, newTestHub(), opts)
+}
+
+// dialRawOn is dialRaw on hub.
+func dialRawOn(t *testing.T, hub *Hub, opts Options) *rawClient {
+	t.Helper()
 	peer, id := grantRaw(t, opts)
+	return dialRawAs(t, hub, peer, id)
+}
+
+// dialRawAs opens a new session of peer on attachment id (granted).
+func dialRawAs(t *testing.T, hub *Hub, peer, id string) *rawClient {
+	t.Helper()
 	srv, cli, err := streamPair()
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +107,7 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
+	c.sess = r.s
 	init := make([]byte, 64)
 	binary.LittleEndian.PutUint32(init[0:], 7)
 	binary.LittleEndian.PutUint32(init[4:], 38)
@@ -109,7 +126,11 @@ func dialRaw(t *testing.T, opts Options) *rawClient {
 // send frames one raw FUSE request.
 func (c *rawClient) send(msg []byte) {
 	c.seq++
-	if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, 0, msg)); err != nil {
+	var ack uint64
+	if !c.noAck {
+		ack = c.recv
+	}
+	if _, err := c.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Request, c.seq, ack, msg)); err != nil {
 		c.t.Fatal(err)
 	}
 }
@@ -133,6 +154,9 @@ func (c *rawClient) call(op uint32, nodeid uint64, payload ...[]byte) (syscall.E
 		h, p, err := nodefswire.ReadFrame(c.conn, c.buf)
 		if err != nil {
 			c.t.Fatalf("reply: %v", err)
+		}
+		if h.Type == nodefswire.Reply && h.Seq > c.recv {
+			c.recv = h.Seq
 		}
 		if h.Type != nodefswire.Reply || len(p) < 16 || binary.LittleEndian.Uint64(p[8:]) != c.unique {
 			continue // a notification or an ack

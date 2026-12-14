@@ -100,6 +100,12 @@
 //                         legacy array volume_id/mount_path/subpath entries with
 //                         omitted share/required (required, private, read/write).
 //                         The optional node-share fixtures above remain controls.
+// from_snapshot_wait       POST /v1/sandboxes/from-snapshot?wait_for_state=running, a
+//                         new sandbox from a user snapshot on the host that holds it
+//                         (the snapshot benchmarks' restore). Slow host as above. Also
+//                         prints <s>_complete_db_rt / _stmts: the host report's own
+//                         round trips before the waiting request answered, which run in
+//                         the host's request and stand between its report and the answer.
 // Legacy unnamed / explicit-id creates and unmounted starts remain controls.
 // A request that fails any check fails the run (exit 1): fewer round trips from
 // a request that stopped doing its work are not an improvement.
@@ -542,8 +548,10 @@ async function subpathVolume(t: Tenant, subpaths = SUBPATHS): Promise<string> {
   return vol;
 }
 
-/** The host agent: claim the sandbox's pending command and report it running. */
-async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<boolean> {
+/** The host agent: claim the sandbox's pending command and report it running. `completion`, when given, counts
+ *  the report's own round trips (POST /internal/hosts/:id/commands/complete): they stand between the host's
+ *  report and the waiting request's answer, but run in the host's request, not in the counted one. */
+async function hostCompletes(sandboxId: string, timeoutMs = 5_000, completion?: Trace): Promise<boolean> {
   const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     const [cmd] = await pg`SELECT id, op FROM host_commands
@@ -552,7 +560,7 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
       await pg`UPDATE host_commands SET status = 'in_progress', picked_at = now(), acked_at = now(), attempts = attempts + 1 WHERE id = ${cmd.id}`;
       const [row] = await pg`SELECT internal_ip FROM sandboxes WHERE id = ${sandboxId}` as any[];
       hostAuth = { orgId: 'org_admin', apiKeyId: 'key_cprt_host', role: 'host', hostId: HOST, scopes: ['host:*'] };
-      const res = await hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
+      const report = () => hostApp.request(`/internal/hosts/${HOST}/commands/complete`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(cmd.op === 'sandbox.stop' ? {
           // What a current agent reports for a stop that saved memory
@@ -570,6 +578,8 @@ async function hostCompletes(sandboxId: string, timeoutMs = 5_000): Promise<bool
           sandboxStateUpdate: { sandboxId, state: 'running', internalIp: row?.internal_ip ?? '10.77.250.1' },
         }),
       });
+      const res = completion ? await als.run(completion, report) : await report();
+      completion?.end();
       if (res.status !== 200) log(`fake host: completing ${cmd.op} answered ${res.status}: ${await res.text()}`);
       return res.status === 200;
     }
@@ -602,12 +612,12 @@ async function slowHostCompletesCreate(t: Trace, orgId: string): Promise<void> {
   if (sandboxId) await reportWhenParked(t, sandboxId);
 }
 
-async function reportWhenParked(t: Trace, sandboxId: string): Promise<void> {
+async function reportWhenParked(t: Trace, sandboxId: string, completion?: Trace): Promise<void> {
   while (!t.ended && (t.inflight > 0 || performance.now() - t.lastActivity < 3 * LATENCY_MS)) await Bun.sleep(2);
   if (t.ended) return;
   const visible = t.visibility();
   if (visible && visible.depth < t.clock) t.clock = visible.depth;
-  await hostCompletes(sandboxId);
+  await hostCompletes(sandboxId, undefined, completion);
 }
 
 // ── one request ──────────────────────────────────────────────────────────────
@@ -615,6 +625,8 @@ async function reportWhenParked(t: Trace, sandboxId: string): Promise<void> {
 type Result = {
   label: string; status: number; body: any;
   rt: number; stmts: number; tx: number; bgStmts: number; preRt: number; preStmts: number;
+  /** from_snapshot_wait: the host report's own round trips and statements (hostCompletes' `completion`). */
+  completeRt?: number; completeStmts?: number;
   phases: Map<string, { rt: number; stmts: number }>;
 };
 
@@ -952,6 +964,59 @@ async function checkNamedCreate(t: Tenant, id: string, name: string, key: string
   if (key ? keys.length !== 1 || keys[0].key !== key : keys.length !== 0) problems.push(`idempotency rows ${JSON.stringify(keys)}`);
 }
 
+/** A running sandbox on HOST with one user snapshot of it, held on HOST: what POST /v1/sandboxes/from-snapshot restores. */
+async function snapshottedSandbox(t: Tenant): Promise<string> {
+  const id = await runningSandbox(t);
+  const snapId = `snap_cprt_${RUN}_${++seq}`;
+  await pg`INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature, size_bytes, unique_bytes, kind, host_id, created_at)
+           VALUES (${snapId}, ${id}, ${`snapshots/${id}/${snapId}`}, 'cprt', 4096, 4096, 'user', ${HOST}, now())`;
+  return snapId;
+}
+
+/** The same slow host for a waited from-snapshot, whose new sandbox exists only once the request made it:
+ *  the org's pending sandbox.clone names it. */
+async function slowHostCompletesClone(t: Trace, orgId: string, completion: Trace): Promise<void> {
+  let sandboxId = '';
+  while (!t.ended && !sandboxId) {
+    const [cmd] = await pg`SELECT hc.sandbox_id FROM host_commands hc JOIN sandboxes s ON s.id = hc.sandbox_id
+      WHERE s.org_id = ${orgId} AND hc.op = 'sandbox.clone' AND hc.status = 'pending' LIMIT 1` as any[];
+    if (cmd) sandboxId = cmd.sandbox_id; else await Bun.sleep(1);
+  }
+  if (sandboxId) await reportWhenParked(t, sandboxId, completion);
+}
+
+/** POST /v1/sandboxes/from-snapshot?wait_for_state=running: a new sandbox from one of the org's user
+ *  snapshots, on the host that holds it, waited the way the SDKs and the snapshot benchmarks wait. The host
+ *  is slow, as for start: round trips to the clone's enqueue + round trips after the host's report.
+ *  Checked: 201 running, one sandbox.clone done on HOST naming the snapshot, row running, one audit row. */
+async function fromSnapshotOnce(label: string, t: Tenant, snapId: string): Promise<Result> {
+  await resetHost();
+  const completion = new Trace(`${label}/complete`);
+  // The report's round trips that had completed when the waiting request answered: the ones between the host's
+  // report and the caller's answer (the report goes on after its COMMIT wakes the waiter; that tail is not counted).
+  let woke = { rt: -1, stmts: -1 };
+  const r = await traced(label, () => api.request(`/v1/sandboxes/from-snapshot${WAITED}`, {
+    method: 'POST', headers: headers(t), body: JSON.stringify({ snapshot_id: snapId }),
+  }).then((res) => { woke = { rt: completion.clock, stmts: completion.stmts.filter((x) => x.done).length }; return res; }),
+  (trace) => slowHostCompletesClone(trace, t.orgId, completion));
+  r.completeRt = woke.rt;
+  r.completeStmts = woke.stmts;
+  if (TRACE) for (const x of completion.stmts) log(`  complete #${String(x.n).padStart(2)} d=${String(x.depth).padStart(2)} ${x.beforeEnd ? '  ' : 'BG'} ${x.sql}`);
+  const id = r.body?.id;
+  const cmds = id ? await pg`SELECT op, status, host_id, payload FROM host_commands WHERE sandbox_id = ${id}` as any[] : [];
+  const [row] = id ? await pg`SELECT state, host_id FROM sandboxes WHERE id = ${id}` as any[] : [];
+  await flushAudit();
+  const [aud] = await pg`SELECT count(*)::int AS n FROM audit_events WHERE org_id = ${t.orgId} AND action = 'sandbox.clone' AND resource_id = ${id ?? ''}` as any[];
+  const problems: string[] = [];
+  if (r.status !== 201 || r.body?.state !== 'running' || r.body?.snapshot_id !== snapId) problems.push(`HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  if (cmds.length !== 1 || cmds[0].op !== 'sandbox.clone' || cmds[0].status !== 'done' || cmds[0].host_id !== HOST
+    || cmds[0].payload?.snapshotId !== snapId) problems.push(`commands ${JSON.stringify(cmds.map((c: any) => [c.op, c.status, c.host_id, c.payload?.snapshotId]))}`);
+  if (row?.state !== 'running' || row?.host_id !== HOST) problems.push(`row ${JSON.stringify(row)}`);
+  if (aud.n !== 1) problems.push(`sandbox.clone audit rows: ${aud.n}`);
+  fail(label, problems);
+  return r;
+}
+
 async function stoppedMountedSandbox(t: Tenant): Promise<string> {
   const id = await stoppedSandbox(t);
   const drive = await subpathVolume(t);
@@ -967,10 +1032,12 @@ async function stoppedMountedSandbox(t: Tenant): Promise<string> {
 
 const KINDS = ['start', 'stop', 'get', 'list', 'delete', 'create', 'create_idem', 'create_mounts', 'create_mounts_opt', 'create_mounts_subpath',
   'create_named', 'create_named_idem', 'create_named_idem_mounts', 'start_mounts',
-  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets'] as const;
+  'create_wait', 'create_named_wait', 'create_named_idem_mounts_wait', 'create_kortix_shape', 'create_named_secrets',
+  'from_snapshot_wait'] as const;
 type Kind = typeof KINDS[number];
 const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
-  kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
+  kind === 'from_snapshot_wait' ? fromSnapshotOnce(label, t, sbx)
+    : kind === 'create_named_secrets' ? createOnce(label, t, true, true, false, true)
     : kind === 'start_mounts' ? startOnce(label, t, sbx, true)
     : kind === 'create_kortix_shape' ? createSubpathMountsOnce(label, t, true, true, true)
     : kind === 'create_wait' ? createOnce(label, t, false, false, true)
@@ -987,7 +1054,7 @@ const once = (kind: Kind, label: string, t: Tenant, sbx: string) =>
 /** One measured request: an org that made the same request GAP ago, on a busy CP. */
 async function iteration(kind: Kind, label: string): Promise<Result> {
   const me = await freshTenant();
-  const fixture = (t: Tenant) => kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
+  const fixture = (t: Tenant) => kind === 'from_snapshot_wait' ? snapshottedSandbox(t) : kind === 'start_mounts' ? stoppedMountedSandbox(t) : kind === 'start' ? stoppedSandbox(t) : kind === 'stop' || kind === 'get' || kind === 'list' || kind === 'delete' ? runningSandbox(t) : Promise.resolve('');
   const sbx = await fixture(me);
   // The org's previous call, on another of its sandboxes: whatever that path
   // caches per org or per key is now cached.
@@ -1016,6 +1083,7 @@ const lines = (scenario: string, r: Result): string[] => {
     `${scenario}_pre_enqueue_db_rt=${r.preRt}`,
     `${scenario}_pre_enqueue_db_stmts=${r.preStmts}`,
     `${scenario}_bg_db_stmts=${r.bgStmts}`,
+    ...(r.completeRt !== undefined ? [`${scenario}_complete_db_rt=${r.completeRt}`, `${scenario}_complete_db_stmts=${r.completeStmts}`] : []),
   ];
   for (const [p, v] of r.phases) {
     if (p === '_tail' && v.rt === 0 && v.stmts === 0) continue;

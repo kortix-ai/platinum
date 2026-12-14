@@ -81,6 +81,9 @@ func (c *Client) createEntryWith(kind string, parent uint64, name string, mode, 
 		return nil, false, false, errno
 	}
 	req := wire2.Req{Op: kind, Parent: parent, Name: name, Mode: mode & 0o7777, NewIno: ino, Uid: uid, Gid: gid, Excl: excl, Target: target}
+	if req.Mode == 0 && (kind == wire2.OCreate || kind == wire2.OMkdir) {
+		req.Set |= wire2.SetMode
+	}
 	if kind == wire2.OMknod {
 		req.Mode, req.Flags = mode, rdev // file type bits travel in Mode
 	}
@@ -200,18 +203,26 @@ func (c *Client) linkEntry(ino, parent uint64, name string) (*wire2.Inode, sysca
 
 // unlinkEntry; hint = the child's ino if the caller knows it (kernel node).
 func (c *Client) unlinkEntry(parent uint64, name string, hint uint64) syscall.Errno {
+	return c.LibUnlinkIf(parent, name, hint, "")
+}
+
+func (c *Client) LibUnlinkIf(parent uint64, name string, hint uint64, expected string) syscall.Errno {
 	victim := hint
 	if victim == 0 {
 		victim = c.childAny(parent, name)
 	}
-	if handled, errno := c.leasedUnlink(parent, name); handled {
-		return errno
+	op := wire2.OUnlinkIf
+	if expected == "" {
+		op = wire2.OUnlink
+		if handled, errno := c.leasedUnlink(parent, name); handled {
+			return errno
+		}
 	}
 	done, errno := c.shared(parent)
 	if errno != 0 {
 		return errno
 	}
-	r, errno := c.call(wire2.Req{Op: wire2.OUnlink, Parent: parent, Name: name, IfIno: c.takeLostName(parent, name)})
+	r, errno := c.call(wire2.Req{Op: op, IfDest: expected, Parent: parent, Name: name, IfIno: c.takeLostName(parent, name)})
 	if errno != 0 {
 		c.learnFailed(wire2.OUnlink, parent, name, 0, "", victim, r, errno)
 		done()
@@ -384,6 +395,15 @@ func (c *Client) renameEntryIf(p1 uint64, n1 string, p2 uint64, n2 string, flags
 
 // setattrEntry applies attr changes (not size: data.go) leased or shared.
 func (c *Client) setattrEntry(req wire2.Req) (*wire2.Inode, syscall.Errno) {
+	at := WallNow()
+	in, errno := c.sendSetattr(req)
+	if errno == 0 && in != nil && in.Type == "d" && req.Set&wire2.SetMtime != 0 {
+		c.dvers.setTime(req.Ino, at) // the set mtime is served, not the last entry change (dirver.go)
+	}
+	return in, errno
+}
+
+func (c *Client) sendSetattr(req wire2.Req) (*wire2.Inode, syscall.Errno) {
 	if !c.multiLinked(req.Ino) {
 		if in, handled, errno := c.leasedSetattr(req); handled {
 			return in, errno

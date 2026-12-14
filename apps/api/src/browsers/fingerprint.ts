@@ -14,9 +14,12 @@
 //   - Overrides the CDP proxy sets on each target before it runs: the client hints that match the
 //     UA (brands, platform, versions), and the init script (stealthPatch.ts) for what no switch
 //     reaches: hardware, WebGL strings.
-//   - The CDP proxy hiding the client's own CDP use (Runtime.enable) from the page.
+//   - The CDP proxy answering a client's Runtime.enable itself, so no page can time the client's
+//     console use (guest/cdp-proxy.cjs part 4), unless the browser was created with console_events.
 
 import { createHash } from 'node:crypto';
+import { FONTS_ENV, fontSetFor } from './fontPersona';
+import { type WebglProfile, webglProfileFor } from './webglProfile';
 
 /** Bump on any change to the tables or the draw: fingerprints drawn before it change. */
 export const FINGERPRINT_VERSION = 1;
@@ -35,9 +38,47 @@ export type FingerprintInput = {
   timezone?: string;
   /** BCP 47, over the country's, e.g. "de-DE". */
   locale?: string;
-  /** Default linux: the guest's real OS, so its fonts, emoji and TCP stack agree with the UA. */
+  /** Left out: the profile's pinned platform, else browsers.default_platform (machineFor), linux:
+   *  the guest's real OS, so its fonts, emoji and TCP stack agree with the UA. */
   platform?: Platform;
 };
+
+/**
+ * The machine a browser is, apart from where it is: the seed its fingerprint is drawn from and its
+ * platform. Screen, cores, memory, GPU and OS version all follow from these two. The place
+ * (country, timezone, languages) is not part of it: it follows each browser's proxy or create.
+ *
+ * A saved profile is pinned to the machine of the first browser saved into it
+ * (browser_profiles.fingerprint), because sites tie a login to the device it was made on. A
+ * browser's own row records the machine it presents (browsers.fingerprint): `seed` is absent for
+ * one that presents Chromium as it is (no fingerprint), whose platform is the guest's own, linux.
+ */
+export type Machine = { platform: Platform; seed?: string };
+
+/** A stored machine (either column), or null for none or anything that is not one. */
+export function parseMachine(v: unknown): Machine | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const { platform, seed } = v as { platform?: unknown; seed?: unknown };
+  if (typeof platform !== 'string' || !PLATFORMS.includes(platform as Platform)) return null;
+  return typeof seed === 'string' && seed ? { platform: platform as Platform, seed } : { platform: platform as Platform };
+}
+
+/**
+ * The machine a new browser presents. The platform: the create's own fingerprint.platform, else the
+ * profile's pin, else `defaultPlatform` (browsers.default_platform). The seed: the profile's pinned
+ * seed, else the profile, else the browser. So every browser from a pinned profile is the machine
+ * the profile was saved from, and an explicit platform on a create still wins for that browser.
+ */
+export function machineFor(
+  input: { fingerprint?: FingerprintInput | false; profileId?: string; profilePin?: Machine | null },
+  browserId: string, defaultPlatform: Platform,
+): Required<Machine> {
+  const asked = input.fingerprint ? input.fingerprint.platform : undefined;
+  return {
+    seed: input.profilePin?.seed ?? input.profileId ?? browserId,
+    platform: asked ?? input.profilePin?.platform ?? defaultPlatform,
+  };
+}
 
 export type Fingerprint = {
   v: number;
@@ -65,9 +106,15 @@ export type Fingerprint = {
   window: { width: number; height: number };
   hardwareConcurrency: number;
   deviceMemory: number;
-  webgl: { vendor: string; renderer: string };
-  /** navigator.connection.rtt (ms, a multiple of 25 like Chrome's) and downlink (Mbit/s). */
-  network: { rtt: number; downlink: number };
+  /** performance.memory.jsHeapSizeLimit: V8's heap limit on a machine of deviceMemory's size
+   *  (heapLimitFor). The guest's own (987 MiB on 2 GiB) says a 2 GiB machine. Camouflage wave 3 only. */
+  jsHeapSizeLimit?: number;
+  /** The unmasked WebGL strings, and with camouflage wave 3, what Chrome's WebGL reports on that GPU
+   *  (webglProfile.ts). */
+  webgl: { vendor: string; renderer: string } & Partial<WebglProfile>;
+  /** navigator.connection: the network's RTT (ms) and downlink (Mbit/s), the effective type of
+   *  that RTT, and what a page reads of them on each site (`sites`, siteFigures). */
+  network: { rtt: number; downlink: number; effectiveType: string; sites: [number, number][] };
   /** speechSynthesis.getVoices(): what Chrome on this platform lists with no speech service of
    *  the guest's own (its network voices, plus the OS's local ones). */
   voices: { name: string; lang: string; local: boolean; default?: boolean }[];
@@ -106,6 +153,22 @@ const MAX_WINDOW = { width: 1920, height: 1080 };
 
 const RTTS: readonly (readonly [number, number])[] = [[50, 40], [75, 20], [100, 25], [150, 15]];
 const DOWNLINKS: readonly (readonly [number, number])[] = [[10, 50], [5.65, 15], [8.75, 15], [3.4, 20]];
+/** Chromium's per-site noise on the RTT and downlink is 0.90 to 1.10 in 21 steps, picked by the
+ *  site's host plus a salt of the browser's own (network_state_notifier.cc GetRandomMultiplier). */
+const NET_SALTS: readonly (readonly [number, number])[] = Array.from({ length: 21 }, (_, i) => [i, 1] as const);
+
+/** navigator.connection's [rtt, downlink] as Chromium shows them (network_state_notifier.cc): the
+ *  network's times the site's multiplier, then the RTT in 50 ms steps to 3 s and the downlink in
+ *  50 kbit/s steps to 10 Mbit/s. Entry i is the site whose host hashes to i (guest/stealth.cjs
+ *  connection), at multiplier step i + salt; entry 21 is a context with no host (a worker,
+ *  about:blank), at 1. Drawn here, so the guest only picks. */
+export function siteFigures(rtt: number, downlink: number, salt: number): [number, number][] {
+  const shown = (m: number): [number, number] => [Math.min(Math.round(rtt * m / 50) * 50, 3000), Math.min(Math.round(downlink * m * 20) / 20, 10)];
+  return [...Array.from({ length: 21 }, (_, i) => shown(0.9 + ((i + salt) % 21) / 100)), shown(1)];
+}
+
+/** The effective type Chromium gives an RTT (net/nqe thresholds: 272 ms 3g, 1420 2g, 2010 slow-2g). */
+export const effectiveTypeOf = (rtt: number) => rtt < 272 ? '4g' : rtt < 1420 ? '3g' : rtt < 2010 ? '2g' : 'slow-2g';
 
 // Chrome's network voices (listed by Chrome on every desktop OS), then the OS's own local voices.
 const NETWORK_VOICES: { name: string; lang: string }[] = [
@@ -117,6 +180,8 @@ const NETWORK_VOICES: { name: string; lang: string }[] = [
   ['Google 普通话（中国大陆）', 'zh-CN'], ['Google 粤語（香港）', 'zh-HK'], ['Google 國語（臺灣）', 'zh-TW'],
 ].map(([name, lang]) => ({ name, lang }));
 const LOCAL_VOICES: Record<Platform, { name: string; lang: string }[]> = {
+  // None: Chrome on Linux reads the OS's voices (speech-dispatcher) only when started with
+  // --enable-speech-dispatcher (Chromium content/browser/speech/tts_linux.cc), which a desktop's is not.
   linux: [],
   windows: [['Microsoft David - English (United States)', 'en-US'], ['Microsoft Mark - English (United States)', 'en-US'],
     ['Microsoft Zira - English (United States)', 'en-US']].map(([name, lang]) => ({ name, lang })),
@@ -138,11 +203,11 @@ function voicesFor(platform: Platform, locale: string): Fingerprint['voices'] {
     .map((v) => v.name === lead?.name ? { ...v, default: true } : v);
 }
 
-const CORES: readonly (readonly [number, number])[] = [[4, 25], [8, 40], [12, 15], [16, 20]];
-const MEMORY: readonly (readonly [number, number])[] = [[8, 85], [4, 15]];
-
-// Unmasked WebGL vendor and renderer as Chrome reports them on each platform's usual GPUs.
-const GPUS: Record<Platform, readonly (readonly [{ vendor: string; renderer: string }, number])[]> = {
+// The draw every browser gets while camouflage wave 3 (browsers.camo_wave3) is off: the cores and
+// GPUs as they were, so a fingerprint drawn without it is the one it always was (macOS's GPUs did
+// not change).
+const CORES_V1: readonly (readonly [number, number])[] = [[4, 25], [8, 40], [12, 15], [16, 20]];
+const GPUS_V1: Record<'windows' | 'linux', readonly (readonly [{ vendor: string; renderer: string }, number])[]> = {
   windows: [
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 30],
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x0000A7A0) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
@@ -152,6 +217,57 @@ const GPUS: Record<Platform, readonly (readonly [{ vendor: string; renderer: str
   linux: [
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 40],
     [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) Xe Graphics (TGL GT2), OpenGL 4.6)' }, 30],
+    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.54, 6.5.0-35-generic), OpenGL 4.6)' }, 30],
+  ],
+};
+
+// Camouflage wave 3. Cores: what a page measures. The guest has 2 vCPUs, and a page that times the same work in 1 to 8
+// workers sees them: 2, 4 and 8 workers finish 1.6 to 2.0 times the work of one (Dev, 2026-12-04),
+// where 8 or more cores finish 4 times as much and more. 4 is a 2-core, 4-thread laptop's (whose
+// second threads add a quarter), the CPU every drawn Windows and Linux GPU below ships with
+// (Intel HD and UHD 620: Core i3/i5 of 7th and 8th generation; GTX 1650: desktop Core i3-9100F;
+// Radeon Vega 3: Ryzen 3 3200U; Renoir: Ryzen 3 4300U). Every Apple M1 to M3 has 8, whatever the
+// timing says. Same label as before, so a draw of 4 stays 4.
+const CORES: Record<Platform, readonly (readonly [number, number])[]> = { windows: [[4, 1]], linux: [[4, 1]], mac: [[8, 1]] };
+const MEMORY: readonly (readonly [number, number])[] = [[8, 85], [4, 15]];
+/** The memory an 8 or 4 GB machine reports in MiB (less what its firmware and integrated GPU keep):
+ *  Chrome rounds it to deviceMemory (the nearer power of two), V8 sizes its heap from it. */
+const PHYSICAL_MIB: Record<number, [number, number]> = { 8: [7700, 8050], 4: [3750, 3990] };
+
+/**
+ * performance.memory.jsHeapSizeLimit on a 64-bit desktop Chrome with this much memory: V8's
+ * Heap::MaxReserved() as Chrome 155 configures it (v8 heap.cc, ResourceConstraints::ConfigureDefaults
+ * from the physical memory; the scavenger's three semispaces). The old generation is half the
+ * memory, from 256 MiB to 4 GiB; a semispace is a 32nd of a quarter of it, from 2 to 32 MiB,
+ * rounded up to a page (256 KiB) and then to a power of two. Checked against Chrome 155 itself:
+ * 33288936 kB of memory gave 4395630592 (a dev box), and the guest's 1034944512 (Dev) is what this
+ * gives for its 1878 MiB.
+ */
+export function heapLimitFor(physicalBytes: number): number {
+  const KiB = 1024, MiB = 1024 * KiB, GiB = 1024 * MiB, page = 256 * KiB;
+  const up = (x: number, to: number) => Math.ceil(x / to) * to;
+  const old = up(Math.min(Math.max(Math.floor(physicalBytes / 2), 256 * MiB), 4 * GiB), page);
+  const semi0 = up(Math.min(Math.max(Math.floor(Math.floor(physicalBytes / 4) / 32), 2 * MiB), 32 * MiB), page);
+  const semi = 2 ** Math.ceil(Math.log2(semi0));
+  return 3 * semi + old;
+}
+
+// Unmasked WebGL vendor and renderer as Chrome reports them on each platform's usual GPUs. Chosen to
+// agree with the cores above (a 2-core, 4-thread CPU ships with each) and, on Linux, with WebGPU:
+// Chrome 155 on Linux gives an adapter only on Intel Gen12+ and NVIDIA (gpu/config
+// software_rendering_list.json, entry 186), and the guest has none, so the Linux GPUs are Gen9 Intel
+// and AMD, where Chrome's navigator.gpu.requestAdapter() resolves null too. Same weights as before,
+// so a profile that drew a row draws the row in its place.
+const GPUS: Record<Platform, readonly (readonly [{ vendor: string; renderer: string }, number])[]> = {
+  windows: [
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 30],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Intel(R) HD Graphics 620 (0x00005916) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+    [{ vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00001F82) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 20],
+    [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon(TM) Vega 3 Graphics (0x000015DD) Direct3D11 vs_5_0 ps_5_0, D3D11)' }, 25],
+  ],
+  linux: [
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 40],
+    [{ vendor: 'Google Inc. (Intel)', renderer: 'ANGLE (Intel, Mesa Intel(R) HD Graphics 620 (KBL GT2), OpenGL 4.6)' }, 30],
     [{ vendor: 'Google Inc. (AMD)', renderer: 'ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.54, 6.5.0-35-generic), OpenGL 4.6)' }, 30],
   ],
   mac: [
@@ -398,7 +514,16 @@ export function countryPlace(country: string): { timezone: string; locale: strin
   return { timezone, locale: COUNTRIES[cc].languages[0] };
 }
 
-/** Without a country: a US desktop, the most common one there is. */
+/** The zones a country's fingerprints are drawn from; empty for a country with no row. A country
+ *  with one zone gives every fingerprint drawn for it that zone. */
+export function countryZones(country: string): string[] {
+  const cc = country.toUpperCase();
+  return Object.hasOwn(COUNTRIES, cc) ? COUNTRIES[cc].zones.map(([zone]) => zone) : [];
+}
+
+/** Without a country: a US desktop, the most common one there is. A create that names no place
+ *  passes the proxy's country, or with no proxy its region's (service.ts); a profile's browser
+ *  with no proxy keeps this one. */
 const DEFAULT_COUNTRY = 'US';
 
 // Intl knows every IANA zone and link (UTC, Asia/Calcutta); the charset keeps the value a plain word.
@@ -441,8 +566,9 @@ const OS: Record<Platform, { ua: string; navigator: string; ch: string; versions
   mac: { ua: 'Macintosh; Intel Mac OS X 10_15_7', navigator: 'MacIntel', ch: 'macOS', versions: [['15.5.0', 40], ['14.6.1', 35], ['26.1.0', 25]], arch: 'arm' },
 };
 
-/** The fingerprint for a seed. Same seed and input, same fingerprint. */
-export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullVersion = CHROME_FULL_VERSION): Fingerprint {
+/** The fingerprint for a seed. Same seed and input, same fingerprint. `camo`: camouflage wave 3
+ *  (browsers.camo_wave3) for this browser's org; off, the draw is the one it always was. */
+export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullVersion = CHROME_FULL_VERSION, camo = false): Fingerprint {
   checkFingerprintInput(input);
   const platform = input.platform ?? 'linux';
   const pick = picker(`${seed}:${platform}`);
@@ -457,7 +583,10 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
   const { brands, fullVersionList } = chromeBrands(major, fullVersion);
   const screen = pick('screen', SCREENS[platform]);
   const workArea = WORK_AREA[platform];
-  return {
+  const rtt = pick('rtt', RTTS), downlink = pick('downlink', DOWNLINKS);
+  const deviceMemory = pick('memory', MEMORY);
+  const gpu = pick('gpu', (camo ? GPUS : { ...GPUS, ...GPUS_V1 })[platform]);
+  const fp: Fingerprint = {
     v: FINGERPRINT_VERSION,
     platform,
     userAgent: `Mozilla/5.0 (${os.ua}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
@@ -476,12 +605,95 @@ export function fingerprintFor(seed: string, input: FingerprintInput = {}, fullV
       width: Math.min(screen.width, MAX_WINDOW.width),
       height: Math.min(screen.height - workArea.top - workArea.bottom, MAX_WINDOW.height),
     },
-    hardwareConcurrency: pick('cores', CORES),
-    deviceMemory: pick('memory', MEMORY),
-    webgl: pick('gpu', GPUS[platform]),
-    network: { rtt: pick('rtt', RTTS), downlink: pick('downlink', DOWNLINKS) },
+    hardwareConcurrency: pick('cores', camo ? CORES[platform] : CORES_V1),
+    deviceMemory,
+    webgl: gpu,
+    network: { rtt, downlink, effectiveType: effectiveTypeOf(rtt), sites: siteFigures(rtt, downlink, pick('netsalt', NET_SALTS)) },
     voices: voicesFor(platform, languages[0]),
   };
+  if (!camo) return fp;
+  const [lo, hi] = PHYSICAL_MIB[deviceMemory];
+  const physicalMiB = pick('physmem', Array.from({ length: (hi - lo) / 10 + 1 }, (_, i) => [lo + 10 * i, 1] as const));
+  return { ...fp, webgl: { ...gpu, ...webglProfileFor(gpu.renderer) }, jsHeapSizeLimit: heapLimitFor(physicalMiB * 1024 * 1024) };
+}
+
+// ── a viewport the caller chose ─────────────────────────────────────────────
+
+/** What the pinned build's headless Chromium draws around the page: its window is this much taller
+ *  than the page's viewport (window.innerHeight), and as wide. Moves with CHROME_FULL_VERSION and
+ *  with the bars CHROMIUM_FLAGS leave: Chrome's tab strip and toolbar, 87 px. Measured on Dev
+ *  2026-12-06 with the guest's own switches: viewports 800x600, 1280x720 and 1920x1080, with a
+ *  fingerprint and without, recording or not, all read a window 87 px taller. The 143 measured
+ *  before (2026-12-04) held Chrome for Testing's 56 px "automated testing" bar too, which
+ *  --disable-infobars (image.ts) takes away: with 143 every viewport read 56 px taller than asked.
+ *  giga browsers.recording_viewport checks it on a real guest. */
+export const HEADLESS_FRAME_HEIGHT = 87;
+/** A viewport a create may ask for. Headless Chromium draws no window narrower than 500 px; the
+ *  largest is 1920x1080, the page the software renderer draws per frame being the cost. */
+export const VIEWPORT_LIMITS = { minWidth: 500, maxWidth: 1920, minHeight: 300, maxHeight: 1080 } as const;
+export type Viewport = { width: number; height: number };
+
+/** Why a viewport is refused, or null. */
+export function viewportError(v: Viewport): string | null {
+  const L = VIEWPORT_LIMITS;
+  if (!Number.isInteger(v.width) || v.width < L.minWidth || v.width > L.maxWidth) return `viewport.width must be an integer from ${L.minWidth} to ${L.maxWidth}`;
+  if (!Number.isInteger(v.height) || v.height < L.minHeight || v.height > L.maxHeight) return `viewport.height must be an integer from ${L.minHeight} to ${L.maxHeight}`;
+  return null;
+}
+
+/** The window a headless page's viewport `vp` needs: the viewport and Chromium's frame above it. */
+export const viewportWindow = (vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT) => ({ width: vp.width, height: vp.height + frameHeight });
+
+/** The viewport's window fits the fingerprint's own screen, inside its work area: withViewport keeps
+ *  that screen, so the viewport changes only the window (what a warm-pool claim can apply to a running
+ *  browser, warmPool.ts). */
+export function viewportFitsScreen(fp: Pick<Fingerprint, 'screen' | 'workArea'>, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): boolean {
+  const w = viewportWindow(vp, frameHeight);
+  return fp.screen.width >= w.width && fp.screen.height - fp.workArea.top - fp.workArea.bottom >= w.height;
+}
+
+/**
+ * The fingerprint with its window sized so the page's viewport is `vp`, on a screen that holds
+ * that window in its work area: the drawn screen when it does, else the smallest of the platform's
+ * common screens that does, else one exactly that large (an uncommon size, which the caller chose).
+ * Everything else drawn stays, so a profile's machine changes only in what the viewport needs.
+ */
+export function withViewport(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
+  const window = viewportWindow(vp, frameHeight);
+  const insets = fp.workArea.top + fp.workArea.bottom;
+  const fits = (s: { width: number; height: number }) => s.width >= window.width && s.height - insets >= window.height;
+  const common = SCREENS[fp.platform].map(([s]) => s).sort((a, b) => a.width * a.height - b.width * b.height);
+  const screen = fits(fp.screen) ? fp.screen : common.find(fits) ?? { width: window.width, height: window.height + insets };
+  return { ...fp, screen, window };
+}
+
+/**
+ * The fingerprint on the screen a create with viewport `vp` would have drawn (withViewport's screen),
+ * with the window a fingerprint draws on that screen (fingerprintFor), not `vp`'s: a warm-pool fill for an
+ * org whose creates ask for `vp` (browsers/warmPool.ts usualViewport). Its claim with `vp` then changes
+ * only the window, as it does for a browser whose own screen held it. Unchanged when that screen holds it.
+ */
+export function onViewportScreen(fp: Fingerprint, vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Fingerprint {
+  const screen = withViewport(fp, vp, frameHeight).screen;
+  if (screen.width === fp.screen.width && screen.height === fp.screen.height) return fp;
+  const window = {
+    width: Math.min(screen.width, MAX_WINDOW.width),
+    height: Math.min(screen.height - fp.workArea.top - fp.workArea.bottom, MAX_WINDOW.height),
+  };
+  return { ...fp, screen, window };
+}
+
+/** The screen a pooled browser has: its machine's own (`natural`), or the one its fill drew for its org's
+ *  usual viewport (`poolViewport`, onViewportScreen). */
+export function pooledScreen(natural: Pick<Fingerprint, 'screen' | 'workArea' | 'platform'>, poolViewport: Viewport | null): { width: number; height: number } {
+  return poolViewport ? withViewport(natural as Fingerprint, poolViewport).screen : natural.screen;
+}
+
+/** A viewport without a fingerprint (fingerprint: false): the window it needs, on a screen of
+ *  exactly that size with no OS bars. */
+export function viewportEnv(vp: Viewport, frameHeight = HEADLESS_FRAME_HEIGHT): Record<string, string> {
+  const h = vp.height + frameHeight;
+  return { PT_BROWSER_SCREEN: `{0,0 ${vp.width}x${h} workAreaTop=0 workAreaBottom=0}`, PT_BROWSER_WINDOW: `${vp.width},${h}` };
 }
 
 /**
@@ -498,6 +710,11 @@ export function fingerprintEnv(fp: Fingerprint): Record<string, string> {
     // Chromium's headless --screen-info: the screen and its work area's insets.
     PT_BROWSER_SCREEN: `{0,0 ${fp.screen.width}x${fp.screen.height} workAreaTop=${fp.workArea.top} workAreaBottom=${fp.workArea.bottom}}`,
     PT_BROWSER_WINDOW: `${fp.window.width},${fp.window.height}`,
+    // Where a maximized window sits: the left edge, below the work area's top (a taskbar or menu bar).
+    PT_BROWSER_WINDOW_POS: `0,${fp.workArea.top}`,
     PT_BROWSER_FP: Buffer.from(JSON.stringify(fp)).toString('base64'),
+    // A Windows fingerprint's font set (fontPersona.ts): Chromium starts with it, so a page finds
+    // Windows' families by name and none of Linux's. Not drawn, so no fingerprint moves with it.
+    ...(fontSetFor(fp) ? { [FONTS_ENV]: fontSetFor(fp)! } : {}),
   };
 }

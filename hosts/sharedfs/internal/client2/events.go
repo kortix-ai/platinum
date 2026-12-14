@@ -93,7 +93,13 @@ func (c *Client) applier() {
 				c.fillMu.Lock()
 				c.applyEvent(&es.Events[i])
 				c.setApplied(es.Events[i].Stamp)
+				if lastOfStamp(es.Events, i) {
+					c.setDone(es.Events[i].Stamp)
+				}
 				c.fillMu.Unlock()
+			}
+			if n := len(es.Events); n > 0 {
+				c.setDone(es.Events[n-1].Stamp) // a frame ends on a whole stamp
 			}
 			if es.Head != "" {
 				c.k.stamp.Store(es.Head)
@@ -112,6 +118,12 @@ func (c *Client) applier() {
 		}
 		c.emu.Unlock()
 	}
+}
+
+// lastOfStamp: es[i] is the last event of its stamp in es (the events of a
+// shared group share one stamp and arrive together, in group order).
+func lastOfStamp(es []wire2.Event, i int) bool {
+	return i+1 >= len(es) || es[i+1].Stamp != es[i].Stamp
 }
 
 // applyEvent updates caches for one committed mutation and queues the kernel

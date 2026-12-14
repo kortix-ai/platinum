@@ -190,6 +190,40 @@ curl -sH "$A" -XPOST $U -d '{"volumes":["vol_…"],"rollback":true}'            
 
 Watch while it runs: `pg_stat_activity` count, metad latency, the shared meter, the outcomes'
 `pauseMs`. Rerun an org until only `busy` is left; `busy` ones convert as their sandboxes stop.
+A drive with its own `retention` is never moved: an org's listing leaves it out, and a dry run
+that names it in `volumes` lists it with `blocked: "own_retention"`. `max` counts only the drives a
+run will try, so a named blocked one never takes a slot. A move that stops after its copy because a
+`PATCH` gave the volume a retention removes that copy, every root entry of it (the outcome's detail
+says how many; a partial failure says how many failed and how many remain).
+
+One move of a volume at a time, across control planes: a move holds a lease row in `leader_lease`
+(scope `drive-to-shared:<volume id>`, 10 min TTL, renewed every minute) from its first step to its
+outcome. A second move, or a rollback, meanwhile answers `busy` at `check` ("another run is moving
+it"); a rollback holds the same lease. A control plane that dies mid-move frees the volume one TTL
+later.
+
+A lost lease stays lost. A renew only extends the run's own row while it is live (`holder` is the
+run and `expires_at > now()`); it never re-creates a row that lapsed, was released, or that
+another run claimed. The run records the loss (a renew that found no live row, or no successful
+renew for 480 s by its own clock: 120 s before the row can lapse, so one missed renew is harmless
+and a write checked just before the limit still lands before the row lapses) and checks that
+record before each step that writes: each copy pass, each attempt of each file write (a retry
+after a 503 is checked again), the seal, each detach, the final pass, the flip and each attempt of
+each remove of a stopped move's copy. Recording the loss aborts the file API calls in flight. The
+limit that remains: metad can still apply an aborted call after another run claimed the volume. A
+request it received in full completes. An aborted streaming put without a declared size is
+published with the bytes metad received, possibly none (an empty or truncated file); the copy pass
+declares every file's size, metad refuses a short body, and its aborted puts leave nothing. The next
+holder's first pass is a full compare and rewrites what differs. Only a fencing token that metad
+checks on each write closes this. A run that finds the lease lost stops (`failed`, the detail says "this run
+no longer holds the move lease") and the volume stays block. A stopped move renews the lease
+first, then reads `fs_type` and `retention`, and removes its copy only when the volume is still
+block, has a retention, and the run still holds the lease (checked again before each remove).
+Before the flip the run reads the shared copy's head stamp (outside the transaction, so no row is
+locked across the file API call) and compares it with the stamp after the final pass; the flip's
+transaction then checks that the lease row is still its own (`FOR UPDATE`). Since a lost lease is
+never held again, a row the run still holds there was held without a break, so no other move ran
+between the head read and the flip. Either check failing is `failed` at `flip`.
 
 ## 10. Open decisions
 

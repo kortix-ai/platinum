@@ -1,0 +1,124 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-challenge-click",
+ "pr": 4191,
+ "commit": "8a362ecc104e581135118e7b4ab74e58f2cbe20f",
+ "claim": "A captcha auto browser clicks Cloudflare's challenge page checkbox itself, free: Glassdoor challenged runs on Dev 0/5 to 15/15 passed, nopecha 0/6 to 9/9.",
+ "metrics": [
+  {
+   "name": "Glassdoor home: challenged runs (cf-mitigated) that passed in 70 s, client never clicks",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 5,
+   "n_after": 15,
+   "where": "dev",
+   "source": "scratch bench.ts on Dev: Playwright connectOverCDP, client never clicks, managed US exit, captcha auto, headful Linux, headless Linux, headful Windows. Before: gh/main (5 of 6 runs challenged, 0 passed). After: this branch's captcha-agent.cjs written into each guest with click on and the new openbox config: agent of 923b9adf0 10 of 12 challenged, 10 passed, median 20.6 s (other 2: edge 403 Forbidden, no challenge); agent of 8a362ecc1 3 of 3; old openbox config 2 of 2 via Chromium input"
+  },
+  {
+   "name": "nopecha.com/demo/cloudflare (cf-mitigated) passed in 70 s, client never clicks",
+   "unit": "%",
+   "before": 0.0,
+   "after": 100.0,
+   "n_before": 6,
+   "n_after": 9,
+   "where": "dev",
+   "source": "scratch bench.ts on Dev: Playwright connectOverCDP, client never clicks, managed US exit, captcha auto, headful Linux, headless Linux, headful Windows. Before: gh/main, 0 of 6. After: this branch's agent written into each guest with click on: agent of 923b9adf0 6 of 6 (14.5 to 22.4 s), agent of 8a362ecc1 3 of 3"
+  },
+  {
+   "name": "spend on the challenge passes (solver tasks asked by the click rung)",
+   "unit": "usd",
+   "after": 0.0,
+   "n": 24,
+   "where": "dev",
+   "source": "GET /v1/browsers/{id}/captcha after each after-run above: totals.spend_usd 0 and totals.solved 0 on every one; the rows that had settled by the read are status passed, price_usd 0"
+  },
+  {
+   "name": "xdotool clicks that reached the page in a headful guest, before and after the openbox config change",
+   "unit": "clicks",
+   "before": 0.0,
+   "after": 1.0,
+   "n_before": 3,
+   "n_after": 1,
+   "where": "dev",
+   "source": "xprobe2.ts/xprobe5.ts: a headful Dev browser, a page logging trusted pointerdown/click, DISPLAY=:1 xdotool mousemove + click; with openbox's Frame/Client press bindings 0 of 3 forms (click, mousedown/up, separate calls) reached the page; with them removed (openbox --reconfigure) the click arrived trusted, screen 330,730 = client 330,611"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-click.e2e.test.ts (4 tests, real Chromium 159; Xvfb + xdotool for the display click)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-click.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs: 0 pass, 4 fail (the 2025-layout page with a non-English title is not detected, nothing clicks, the page stays challenged)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-click.test.ts (8 tests: checkbox from the DOM snapshot, frame URL, pointer start, xdotool argv, openbox config takes no presses, hold, hourly budget)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-click.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs and openbox-rc.xml: 0 pass, 8 fail"
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts (a pass by the browser's own click is free: one passed row at $0, no billing event, webhook clicks)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/api/browserLive.int.test.ts (a handoff holds the click rung of a browser with captcha.click)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/browserLive.int.test.ts (DATABASE_URL at a database migrated as tests.yml api-int does)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/captchaAgentStart.test.ts (click reaches the agent's config only for an auto browser created with it)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_challenge_click",
+   "kind": "giga",
+   "command": "python3 -I giga-flow.py: the check's _welcome_ms and _report through giga's Ctx against Dev, one browser with this commit's agent written into its guest with click on (the grant step needs an operator credential), one with main's agent",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's agent as Dev deploys it: still 'Just a moment...' after 25 s, no rows, $0. With this commit's agent: 'welcome' in 5.1 s, one cloudflare_challenge passed row at $0."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "8a362ecc104e581135118e7b4ab74e58f2cbe20f",
+   "detail": "This commit's guest agent, written into fresh Dev browsers (our org, managed US exit) with click on and the new openbox config applied in the guest: Glassdoor home 3/3 and nopecha.com/demo/cloudflare 3/3 passed, headful Linux and Windows by the display's pointer, headless by Chromium input, $0",
+   "source": "SWAP_AGENT=agent-final.cjs (sha256 of apps/api/src/browsers/guest/captcha-agent.cjs at this commit) bun bench.ts, SITES=glassdoor,nopecha ROUNDS=1, after4-final.jsonl",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the giga check's grant step (captchaSolving and captchaClick through org overrides) end to end",
+   "why": "it needs the target's operator credential; its page flow ran on Dev through giga's Ctx with the agent written in by hand, and the whole check runs on the lane from this PR's giga"
+  },
+  {
+   "what": "Dev after deploy, with the flag set through the control plane and the rebuilt headful template",
+   "why": "Dev runs main; the after numbers put this branch's agent and openbox config into Dev guests by hand. After merge: the captchaClick org override and the same bench without SWAP_AGENT"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane gates Prod only under the 12-06 rule; it runs after merge with the release"
+  }
+ ],
+ "rollback": "Turn it off: limits.org_overrides[org].captchaClick = false, or browsers.captcha_click = false (the default). Revert the PR to drop the rung, the detection change and the openbox config change (the headful template rebuilds). No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4191",
+  "docs/browsers-captcha.md",
+  "apps/api/src/browsers/guest/captcha-agent.cjs",
+  "verify/giga/checks_browsers_captcha_click.py"
+ ]
+}

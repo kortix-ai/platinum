@@ -1,0 +1,151 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "compact-reservation-sql",
+ "pr": 4472,
+ "commit": "64e861c46911750ef41eb1d6429e520f67613b7f",
+ "claim": "With placement.compact_reservation_sql a c100 burst's host reservation is 1 round trip on every connection, not 3: reserve p50 99 -> 46 ms, p90 191 -> 60 ms at 15 ms RTT, pool 24.",
+ "metrics": [
+  {
+   "name": "Prod EU c100 from one org (bench-lab): [create-timing] reserve p50 (the host reservation beside the org admission)",
+   "unit": "ms",
+   "before": 325,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-11 14:49Z, 100 concurrent POST /v1/sandboxes",
+   "source": "pt-cp: journalctl -u 'platinum-control-plane@*' --since '2026-12-11 14:48:30' --until '14:51:00' -o cat | grep -F '[create-timing]' | grep org_01M9347ZDHN1W2R1Z8WDJ8VEZN, percentiles in python (resv~ p50 323 p90 461, admit~ p50 242 p90 383, slot_begin p50 305, total p50 734)"
+  },
+  {
+   "name": "Prod EU c100, the burst's first 6 creates (no queue ahead): host reservation resv~, lowest",
+   "unit": "ms",
+   "before": 139,
+   "n": 6,
+   "where": "prod",
+   "window": "2026-12-11 14:49Z, the 6 earliest-started creates of the burst",
+   "source": "the same journal lines with -o short-unix, ordered by line time minus total: resv~ 139-180 ms against admit~ 24-82 ms"
+  },
+  {
+   "name": "c100 reserve p50, real route, 15 ms RTT, pool 24, statement cold on the burst's connections (median of 3)",
+   "unit": "ms",
+   "before": 99,
+   "after": 46,
+   "n": 300,
+   "where": "local",
+   "source": "scratch harness: app.request POST /v1/sandboxes x100 in requestScope over 400 ms, DATABASE_URL through a Bun TCP proxy adding 7.5 ms each way to PG18, PT_DB_POOL_MAX=24, prod flags (reserve_before_spawn_tx, collapse_spawn_tx, spawn_skip_lock) and bench-lab org settings, 3 hosts with 1,270-template metadata, one create of the shape first (WARM_ONE), EXTRA_FLAGS=placement.compact_reservation_sql=false|true"
+  },
+  {
+   "name": "c100 [create-timing] reserve p90, the same runs",
+   "unit": "ms",
+   "before": 191,
+   "after": 60,
+   "n": 300,
+   "where": "local",
+   "source": "the same harness runs (per-run p90 off 191/197/149, on 64/57/60)"
+  },
+  {
+   "name": "c100 [create-timing] total p50, the same runs",
+   "unit": "ms",
+   "before": 201,
+   "after": 85,
+   "n": 300,
+   "where": "local",
+   "source": "the same harness runs (per-run p50 off 209/186/201, on 87/85/84; admit~ p50 off 60-73, on 40-44; slot_begin p50 off 55-67, on 3-7)"
+  },
+  {
+   "name": "c100 [create-timing] reserve p50 on 2 hosts (the us-east shape), median of 2 runs",
+   "unit": "ms",
+   "before": 130,
+   "after": 42,
+   "n": 200,
+   "where": "local",
+   "source": "the same harness with 2 hosts (per-run p50 off 131/128, on 47/37; p90 off 198/222, on 60/53)"
+  },
+  {
+   "name": "c100 server time from the reservation's BEGIN to its apply, p90 (trigger timestamps)",
+   "unit": "ms",
+   "before": 144,
+   "after": 5,
+   "n": 300,
+   "where": "local",
+   "source": "the same harness runs with PROBE=1 (per-run p90 off 144/156/110, on 5/5/5)"
+  },
+  {
+   "name": "Round trips of one reservation on a new connection, after the pool has described its statements (100 ms RTT proxy)",
+   "unit": "round trips",
+   "before": 3.16,
+   "after": 1.13,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/scheduler.compactSql.int.test.ts coldConnectionReservation(): wall time / RTT, flag off vs on; 3 reviewer runs gave 3.17 and 1.13"
+  },
+  {
+   "name": "Dev c50 burst from the Dev bench org: [create-timing] reserve p50 (main, flag absent)",
+   "unit": "ms",
+   "before": 139,
+   "n": 50,
+   "where": "dev",
+   "source": "bun burst.ts 50 (POST /v1/sandboxes cpu 1 ram 1024 ttl 600, Dev full-scope key from file, deleted by id after); Dev CP journalctl ... | grep '[create-timing]', org filter; a c40 run: p50 59 p90 70"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/scheduler.compactSql.int.test.ts: a reservation on a new connection is 1 round trip with the flag on (< 1.8 RTT), 3 off (> 2.5); 3 overlapping reservations with a create open (no 40P01); 12 at once all count",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/platinum bun test ./src/scheduler.compactSql.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "scheduler.ts reverted to main (config key kept): 'flag on: one round trip, BEGIN through COMMIT' fails, Expected < 1.8, Received 3.16 round trips"
+  },
+  {
+   "id": "apps/api/src/scheduler.compactSql.test.ts: every reservation variant renders to the same SQL without comments with identical parameters; the pick fits under the driver's 16,384-character limit; off by default; the stripper refuses quoted line breaks, $, CR, block comments, backslashes and E-strings",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/scheduler.compactSql.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "scheduler.ts reverted to main: the file fails to load (no export stripSqlLineComments), 0 pass 1 fail"
+  },
+  {
+   "id": "43 related files (scheduler*, sandboxes placement, terminal, identity and burst suites, db/describedTypes) with the flag forced on",
+   "kind": "integration",
+   "command": "cd apps/api && for f in <the 43 files>; do DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55497/platinum bun test ./$f; done (default flipped to true in config.ts for the run)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_placement_compact.py::placement.compact_reservation_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=giga-targets.json python3 verify/giga/giga.py run --target dev --check placement.compact_reservation_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "f2b6bce20591",
+   "result": "pass",
+   "detail": "placement.compact_reservation_burst on Development main, as-is mode (no operator key here, and main has no such flag yet): 9 creates at once all ran, on 3 hosts, every one named its host; run 20261211T210234-5b243f, 3.6 s",
+   "source": "GIGA_TARGETS=<scratch giga-targets.json: the committed dev target with this box's Dev key file> python3 verify/giga/giga.py run --target dev --check placement.compact_reservation_burst --cost heavy"
+  },
+  {
+   "kind": "ci",
+   "commit": "64e861c46911750ef41eb1d6429e520f67613b7f",
+   "result": "pass",
+   "detail": "local, bun 1.3.14, one file per process: 43 related unit and integration files pass with the flag off; with it forced on all pass but compactSql's own off-by-default case; tsc --noEmit (apps/api) exit 0",
+   "source": "cd apps/api && for f in $(cat list); do bun test ./$f; done (DATABASE_URL to a migrated PG18); node_modules/.bin/tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev and Prod after numbers with the flag on",
+   "why": "the flag is off by default and the code is not on Dev before merge; Dev's database is on the control plane (sub-ms round trips), so Dev shows the event-loop share only; measured after the release with placement.compact_reservation_sql on (the same [create-timing] reserve and resv~ percentiles)"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; placement.compact_reservation_burst runs there with the operator key, flag on"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/placement.compact_reservation_sql {\"value\": false} (or DELETE the row): the statements go out with their comments as before; or git revert the PR; no migration",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4472"
+ ]
+}

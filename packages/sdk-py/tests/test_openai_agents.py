@@ -761,12 +761,13 @@ def test_uploads_shrink_their_parts_to_the_cap_a_413_states() -> None:
         inner = session._inner if hasattr(session, "_inner") else session
         writes: list[tuple[str, int]] = []
 
-        async def capped_write(path: str, data: bytes, **_: Any) -> None:
+        # The upload sends each part as one request (files._put_once): files.write() would split it itself.
+        async def capped_write(path: str, data: bytes, *_: Any, **__: Any) -> None:
             if len(data) > 1000:
                 raise pao.PlatinumError(413, {"code": "payload_too_large", "max_bytes": 1000}, "too large", "payload_too_large")
             writes.append((path, len(data)))
 
-        inner._sandbox.files.write = capped_write  # type: ignore[method-assign]
+        inner._sandbox.files._put_once = capped_write  # type: ignore[method-assign]
         ran: list[list[str]] = []
 
         async def fake_run(argv: list[str], *, timeout: Any, cwd: Any) -> Any:

@@ -8,7 +8,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { sql } from 'drizzle-orm';
 import { dbTest, DB_READY } from '../test/integration';
 import { url } from './client';
-import { pipelinedTransaction } from './pipeline';
+import { pipelinedTransaction, refusalDetail, refuseWhen } from './pipeline';
 import { withPreparedStatements } from './prepare';
 
 let pg: ReturnType<typeof postgres>;
@@ -147,3 +147,31 @@ dbTest('a COMMIT that did not commit is an error, not an answer', async () => {
   expect(err?.message).toContain('boom');
   expect(await ids()).toEqual([]);
 });
+
+// refuseWhen: a check statement that fails when it refuses, so a batch can
+// carry its writes and COMMIT behind it. Prepared statements run with custom
+// plans first and a generic plan from the sixth run: a cast of a constant
+// folded while planning would fail every run, refused or not.
+dbTest('refuseWhen fails its statement only when it refuses, the batch behind it keeps nothing, and check gets the refusal', async () => {
+  await other`TRUNCATE pipelined_tx_probe`;
+  await other`INSERT INTO pipelined_tx_probe (id) VALUES (1), (2)`;
+  const probe = (cap: number) => sql`SELECT c.n, ${refuseWhen(sql`c.n >= ${cap}`, sql`c.n`)} AS refused FROM (SELECT count(*)::int AS n FROM pipelined_tx_probe) c`;
+  for (let i = 0; i < 8; i++) {
+    const [rows] = await pipelinedTransaction(db, (tx) => tx.send([probe(3), ins(100 + i)], { commit: true }));
+    expect((rows as any[])[0]).toMatchObject({ n: 2, refused: null });
+    await other`DELETE FROM pipelined_tx_probe WHERE id = ${100 + i}`;
+  }
+  for (let i = 0; i < 8; i++) {
+    let judged: { answers: number; detail: string | null } | null = null;
+    const e = await pipelinedTransaction(db, (tx) => tx.send([sql`SELECT 1`, probe(2), ins(200 + i)], {
+      commit: true, check: (answers, failed) => { judged = { answers: answers.length, detail: refusalDetail(failed) }; },
+    })).catch((x) => x);
+    expect(refusalDetail(e)).toBe('2');
+    expect(judged!).toEqual({ answers: 1, detail: '2' });
+  }
+  expect(await ids()).toEqual([1, 2]);
+  // Any other error is not a refusal.
+  const other22 = await pipelinedTransaction(db, (tx) => tx.send([sql`SELECT 'x'::int`])).catch((x) => x);
+  expect(refusalDetail(other22)).toBeNull();
+  expect(refusalDetail(new Error('boom'))).toBeNull();
+}, 30_000);

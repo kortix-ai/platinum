@@ -9,6 +9,7 @@
 //   - a delete is never copied (it is the one thing a bucket cannot undo):
 //     the key is reported as only in the volume or only in the bucket.
 
+import { isBackingPath, mappedName } from '../s3MappedKeys';
 import { isLostFound } from '../validate';
 
 /** The volume's limits on one path (vol/paths.ts normalizeVolPath). */
@@ -19,17 +20,30 @@ export const MAX_KEY_BYTES = 1024;
 
 const utf8Len = (s: string) => Buffer.byteLength(s, 'utf8');
 
-export type SkipReason = 'folder_marker' | 'unsafe_name' | 'too_long' | 'reserved';
+export type SkipReason = 'folder_marker' | 'unsafe_name' | 'too_long' | 'reserved' | 'mapped_backing';
+
+/** Paths on both sides are relative to the connected bucket prefix. */
+export type KeyMapping = { byKey: ReadonlyMap<string, string>; byPath: ReadonlyMap<string, string> };
+export function keyMapping(keys?: string[]): KeyMapping | undefined {
+  if (!keys?.length) return;
+  const byKey = new Map(keys.map(key => [key, mappedName(key)]));
+  return { byKey, byPath: new Map([...byKey].map(([key, path]) => [path, key])) };
+}
 
 /**
  * The volume path (relative, no leading '/') an object key maps to: the key
- * minus the prefix. Refused, never rewritten: keys ending in '/' (folder
- * markers), keys with empty, '.' or '..' segments, a leading '/', NUL or
+ * minus the prefix. Explicit S3 mappings take precedence. Otherwise refuse
+ * folder markers, empty, '.' or '..' segments, a leading '/', NUL or
  * other control bytes, paths over the volume's limits, and /lost+found.
  */
-export function keyToPath(key: string, prefix: string): { path: string } | { skip: SkipReason } {
+export function keyToPath(key: string, prefix: string, mapped?: KeyMapping): { path: string } | { skip: SkipReason } {
   if (!key.startsWith(prefix)) return { skip: 'unsafe_name' };
   const rel = key.slice(prefix.length);
+  if (isBackingPath(rel)) return { skip: 'mapped_backing' };
+  if (mapped) {
+    const path = mapped.byKey.get(rel);
+    if (path) return utf8Len(key) > MAX_KEY_BYTES ? { skip: 'too_long' } : { path };
+  }
   if (rel === '' || rel.endsWith('/')) return { skip: 'folder_marker' };
   if (/[\x00-\x1f\x7f]/.test(rel)) return { skip: 'unsafe_name' };
   const segs = rel.split('/');
@@ -43,17 +57,26 @@ export function keyToPath(key: string, prefix: string): { path: string } | { ski
 }
 
 /** The object key a volume path (relative) exports to, or null when S3 cannot hold it. */
-export function pathToKey(path: string, prefix: string): string | null {
-  const key = `${prefix}${path}`;
+export function pathToKey(path: string, prefix: string, mapped?: KeyMapping): string | null {
+  const key = prefix + (mapped?.byPath.get(path) ?? path);
   return utf8Len(key) > MAX_KEY_BYTES ? null : key;
 }
 
 /** The bucket side of one key now. */
 export type ObjectState = { etag: string; size: number; mtimeMs: number | null };
-/** The volume side of one path now (a regular file). */
-export type FileState = { size: number; mtime: number };
-/** Both sides as they were when they last agreed. A null file mark is "changed in the volume". */
-export type SyncRecord = { etag: string | null; size: number | null; fileSize: number | null; fileMtime: number | null };
+/**
+ * The volume side of one path now (a regular file). `fp`: its content
+ * fingerprint where the volume keeps one (a shared volume: "<ino>.<ver>",
+ * moved by every publish, truncate or replace).
+ */
+export type FileState = { size: number; mtime: number; fp?: string | null };
+/**
+ * Both sides as they were when they last agreed. A null file mark is
+ * "changed in the volume". `fileFp`: the file's fingerprint then, where the
+ * volume keeps one; with it, "changed in the volume" is exact (the
+ * fingerprint moved), not inferred from size, mtime and the commit diff.
+ */
+export type SyncRecord = { etag: string | null; size: number | null; fileSize: number | null; fileMtime: number | null; fileFp?: string | null };
 
 export type Facts = {
   rec: SyncRecord | null;
@@ -80,8 +103,11 @@ export type Outcome =
   | 'none';           // on neither side
 
 const bucketChanged = (f: Facts) => !!f.obj && (!f.rec || f.rec.etag !== f.obj.etag || f.rec.size !== f.obj.size);
-const volumeChanged = (f: Facts) => !!f.file && (!f.rec || f.touched || f.rec.fileSize === null
-  || f.rec.fileSize !== f.file.size || f.rec.fileMtime !== f.file.mtime);
+/** Both the record and the file carry a fingerprint: the comparison is exact. */
+const byFingerprint = (f: Facts) => !!f.rec?.fileFp && !!f.file?.fp;
+const volumeChanged = (f: Facts) => !!f.file && (!f.rec || (byFingerprint(f)
+  ? f.rec.fileFp !== f.file.fp
+  : f.touched || f.rec.fileSize === null || f.rec.fileSize !== f.file.size || f.rec.fileMtime !== f.file.mtime));
 
 /**
  * What an import does with one key. The volume already holding the object
@@ -100,7 +126,9 @@ export function decideImport(f: Facts): Outcome {
   if (!bc && !vc) return 'unchanged';
   // Not when the volume is known to have changed the path (the diff, or a
   // folded mark): equal size and mtime would not prove equal bytes there.
-  const known = !f.touched && (!f.rec || f.rec.fileSize !== null);
+  // With fingerprints the diff and the folded marks are not needed: our own
+  // copy of a batch whose records were lost has the object's size and mtime.
+  const known = byFingerprint(f) || (!f.touched && (!f.rec || f.rec.fileSize !== null));
   if (known && f.obj.mtimeMs !== null && f.file.size === f.obj.size && f.file.mtime === f.obj.mtimeMs) return 'adopt';
   if (bc && !vc) return 'copy';
   if (!bc && vc) return 'volume_newer';

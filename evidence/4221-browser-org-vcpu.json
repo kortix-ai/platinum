@@ -1,0 +1,104 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-org-vcpu",
+  "pr": 4221,
+  "commit": "c67eaa754174",
+  "claim": "One org can have 4 vCPU, 4 GiB browsers on their own template: the same browser loop ran 6.71 actions/s on 2 cores and 8.66 on 4 (local, n=10 each).",
+  "rollback": "Unset limits.org_overrides[org].browserVcpu: the org's next browsers are 2 vCPU again and the 4 vCPU templates are no longer built; or revert.",
+  "metrics": [
+    {
+      "name": "browser actions per second, the throughput loop, 2 vs 4 cores, mean",
+      "unit": "actions/s",
+      "before": 6.71,
+      "after": 8.66,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "local CfT 159 headless pinned by taskset to 2 cores (8-9) or 4 cores (8-11) of a 16-core box, the throughput bench's 10-action Wikipedia loop (benchmarks/browser/local/cpuscale.ts in the benchmark checkout), 10 rounds interleaved 2,4,2,4 so box load hits both alike, 2026-12-07 00:1x UTC, load average 0.5-2.3; cpuscale-local.jsonl"
+    },
+    {
+      "name": "browser task time (10 actions), 2 vs 4 cores, p50",
+      "unit": "ms",
+      "before": 1424,
+      "after": 1136,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "local CfT 159 headless pinned by taskset to 2 cores (8-9) or 4 cores (8-11) of a 16-core box, the throughput bench's 10-action Wikipedia loop (benchmarks/browser/local/cpuscale.ts in the benchmark checkout), 10 rounds interleaved 2,4,2,4 so box load hits both alike, 2026-12-07 00:1x UTC, load average 0.5-2.3; cpuscale-local.jsonl"
+    },
+    {
+      "name": "page navigation (load), 2 vs 4 cores, p50",
+      "unit": "ms",
+      "before": 217,
+      "after": 154,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "local",
+      "source": "local CfT 159 headless pinned by taskset to 2 cores (8-9) or 4 cores (8-11) of a 16-core box, the throughput bench's 10-action Wikipedia loop (benchmarks/browser/local/cpuscale.ts in the benchmark checkout), 10 rounds interleaved 2,4,2,4 so box load hits both alike, 2026-12-07 00:1x UTC, load average 0.5-2.3; cpuscale-local.jsonl"
+    },
+    {
+      "name": "Dev browser actions per second at 2 vCPU (the throughput suite), mean",
+      "unit": "actions/s",
+      "before": 2.49,
+      "after": null,
+      "n_before": 10,
+      "where": "dev",
+      "source": "~/dev/sbx-bench/runs/2026-12-06-browser/run.sh throughput-dev-vcpu2-before benchmarks/browser/browser-throughput.bench.ts --iterations 10 against https://api-dev.platinum.dev (Dev main 6d1d6c37e, our org), 2026-12-06 23:47-23:51 UTC: 10 of 10 ok, p50 2.47 (2.03-2.85), task p50 4,053 ms, screenshot p50 394 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browserVcpu.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browserVcpu.test.ts (5 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's config.ts and image.ts the file does not load: no browserVcpuFor, browserSpec or ALL_BROWSER_TEMPLATE_PREFIXES."
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/restrictedCdp.int.test.ts (21 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's service.ts the 4 vCPU test fails: the org's sandbox create asks 2 vCPU and 2048 MB on the default template."
+    },
+    {
+      "id": "apps/api/src/orgOverridePatch.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/orgOverridePatch.int.test.ts (8 pass, 0 fail), twice",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_vcpu.py::browsers.vcpu_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.vcpu_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261206T234916-5e9bb4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against an API without the field: FAIL, run 20261206T234919-c01baa, the PATCH {set: {browserVcpu: 2}} answered 400."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6d1d6c37eee3",
+      "result": "pass",
+      "detail": "Dev main, our org, 2 vCPU browsers: the throughput suite, 10 tasks one at a time, 10 of 10 ok, 2.49 actions/s mean. Every browser was deleted by the suite.",
+      "source": "~/dev/sbx-bench/runs/2026-12-06-browser/throughput-dev-vcpu2-before (log.txt, meta.txt), 2026-12-06 23:47-23:51 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.vcpu4 (heavy: a 4 vCPU browser's guest CPUs and memory, its limits, a page) on the load lane",
+      "why": "It needs browser hosts and a deployed build, and Dev runs main. It runs on this PR's lane pass (timings browser_vcpu4_create, browser_vcpu4_commit)."
+    },
+    {
+      "what": "Dev actions per second at 4 vCPU (the throughput suite, n=10)",
+      "why": "Dev deploys main only. Once this is on Dev, our Dev org gets browserVcpu 4 (and keeps it for the benchmark runs) and the same suite runs; the result is posted on the PR."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4221"
+  ]
+}

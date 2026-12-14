@@ -319,4 +319,29 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     const again = await del(hostId, orgId);
     expect(again.status).toBe(404);
   });
+
+  // Security re-review of #4309: the delete answered before its DNS record was removed, so an
+  // operator could not tell a host whose name still pointed at its released address.
+  dbTest('a host with a direct-routing name: the answer waits for its DNS removal and says how it went', async () => {
+    const orgId = await org();
+    const plain = await host();
+    expect(await (await del(plain, orgId)).json()).toMatchObject({ ok: true, direct_dns: 'none' });
+    // A host id with a usable direct label (apps/edge/src/directRouting.ts directHostLabel).
+    const named = await makeHost(pg, { id: `host_01kdel${process.pid.toString(36)}${Date.now().toString(36)}`, state: 'ready' });
+    made.hosts.push(named);
+    const key = `edge.direct.cert.${named}`;
+    await pg`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${key}, ${pg.json({ name: '*.x.h.direct-int.example', status: 'issued', spki: 'x', ip: '203.0.113.9', started_at: new Date().toISOString(), orders: [] } as any)}, 'test', now())`;
+    const saved = process.env.PT_DIRECT_SUFFIX;
+    delete process.env.PT_DIRECT_SUFFIX;
+    try {
+      // No DNS configuration here: the record cannot be removed, so the row stays for the reconciler.
+      const res = await del(named, orgId);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ ok: true, id: named, direct_dns: 'kept' });
+      expect((await pg`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(1);
+    } finally {
+      if (saved !== undefined) process.env.PT_DIRECT_SUFFIX = saved;
+      await pg`DELETE FROM region_state WHERE key = ${key}`;
+    }
+  });
 });

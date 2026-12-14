@@ -28,6 +28,8 @@
 //   egress     connections to a mining pool (blocklist.ts), as the hosts'
 //              flow samplers report them (egressFlows.ts, abuseResponse.ts
 //              onEgressSample), stop the job and suspend the org on any tier.
+//   api        API runner VMs (apiRunners.ts, metadata runner=api) get the
+//              job time and mining checks too (apiAbuse.ts), each pass.
 //
 // The guard runs on the region leader every GUARD_MS. Its sample history is
 // in memory: a new leader starts it empty and needs one detection window
@@ -43,6 +45,7 @@ import { evaluateCpu, prune, type Point } from './detector';
 import { prune as pruneSamples, record as recordSample } from './rightsize';
 import { runnerAbuseFlags, runnerRepos, runnerSpawnFailures, runnerVms } from './schema';
 import { respond, stopSuspendedOrgs } from './abuseResponse';
+import { apiGuardPass } from './apiAbuse';
 
 export const GUARD_MS = 30_000;
 const MIB = 1024 * 1024;
@@ -213,6 +216,11 @@ export async function guardPass(now = Date.now()): Promise<{ stopped: string[]; 
     prunedAt = now;
     await pruneSamples(now).catch((e: any) => console.warn(`[runners] metric prune failed: ${e?.message ?? e}`));
   }
+  // API runner VMs: the same checks (apiAbuse.ts); a failure there never stops the guard.
+  try {
+    const api = await apiGuardPass(now);
+    stopped.push(...api.stopped); flagged.push(...api.flagged);
+  } catch (e: any) { console.warn(`[runners] api runner guard failed: ${e?.message ?? e}`); }
   // A suspended org runs nothing: its VMs (a miner's other matrix jobs too) are stopped.
   for (const id of await stopSuspendedOrgs()) if (!stopped.includes(id)) stopped.push(id);
   return { stopped, flagged };

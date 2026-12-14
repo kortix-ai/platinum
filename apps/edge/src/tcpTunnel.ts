@@ -131,7 +131,8 @@ export async function trustedProxyV1Line(
 // Host header to route one. Such a tunnel reaches only a tcp exposure, which
 // is public anyway, but it skips all the CP does per connection: the per-port
 // and per-address connection caps and the request meter. And everything the
-// CP sends on that leg is plain HTTP, so a v1 claim read off it could be
+// CP sends on that leg is plain HTTP (unless flags.edge_tls takes it to the
+// edge's pinned TLS port, cpTls.ts), so a v1 claim read off it could be
 // replayed for 5 minutes.
 //
 // So the CP signs each tunnel it opens, once:

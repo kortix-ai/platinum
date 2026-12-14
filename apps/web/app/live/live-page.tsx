@@ -3,22 +3,75 @@
 // tab strip, follow-agent, and, on a control link, the person's mouse and keyboard. A view link
 // shows "View only" and sends no input; the control plane refuses input on it anyway, so the
 // page is never the boundary. On a handoff's own link, the instructions and the Done button.
+// A drive link also gets an address bar. A link limited to origins (allowed_origins) names them,
+// and a navigation the browser refused (the guest's Platinum.navigationBlocked, or the link's own
+// refusal of an address) is said in words; the refusal itself is the guest's and the relay's.
+//
+// A headful browser (Platinum.getLiveInfo's `screen`) is drawn from its display stream instead
+// (app/dashboard/screen-view.tsx), the same link on SCREEN_PATH, once that connects; the CDP socket
+// stays for the tabs, the handoff and its Done button. Anything else, or a stream that does not
+// connect, is the CDP screencast.
+//
+// The page is drawn as Chrome draws one under its toolbar (page-fill.ts): as large as the screen allows at the
+// page's own aspect, against the toolbar, never cropped, with the area it leaves painted the colour of the page's
+// edge beside it. Watching never changes the browser's viewport: the frames are asked at the picture's size. Only a
+// handoff's own link, while its person drives, has the browser's window take the screen's size (fitAsk,
+// Platinum.fitWindow; flags.browser_fit_window): the page then fills the screen 1:1. The handoff's end puts it back.
 //
 // The parent window gets `{ type: 'platinum.live', event }` messages: connected, disconnected,
 // handoff_ended (with status). They carry no link and no page content.
 
 import { useEffect, useRef, useState } from 'react';
+import { Crosshair, Globe, Info, LockSimple } from '@phosphor-icons/react';
 import { useLiveView } from '../dashboard/use-live';
-import { keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
+import { isPasteKey, keyParams, linkFromFragment, mouseParams, wheelParams } from '../dashboard/live-session';
+import { ScreenInput, ScreenView } from '../dashboard/screen-view';
+import { screenUrlFrom, showScreen, type ScreenState } from '../dashboard/screen';
 import { hostOf, tabName, urlLabel } from '../dashboard/browser-tabs';
+import { FIT_DEBOUNCE_MS, fitAsk, isSecure, needsRescreen, screencastSize } from '../dashboard/browser-view';
+import type { Shot } from '../dashboard/live-session';
+import { afterRead, bandsOf, edgeLines, fillStyle, fittedShot, pageRect, sameEdges, type Bands, type Edges } from './page-fill';
 
 /** Hosts a link's socket may be on: NEXT_PUBLIC_LIVE_WS_HOSTS (comma-separated suffixes), else platinum.dev. */
 const HOSTS = (process.env.NEXT_PUBLIC_LIVE_WS_HOSTS || 'platinum.dev').split(',').map((s) => s.trim()).filter(Boolean);
 
 type Info = {
-  mode: 'view' | 'control'; expires_at: string; own_handoff: boolean;
+  mode: 'view' | 'control' | 'drive'; expires_at: string; own_handoff: boolean; screen?: boolean;
+  /** Platinum.fitWindow may be asked on this link (a person in control: the window takes the screen's size). */
+  fit_window?: boolean;
+  clipboard_paste?: boolean;
   handoff: { id: string; instructions: string | null; expires_at: string } | null;
+  /** The link's allowed origins as enforced (https://*.example.com: the site and its subdomains), or null. */
+  origin_rules?: string[] | null;
 };
+
+/** How often the page's edge colour is read again while the page leaves a band in its screen. */
+const EDGE_MS = 500;
+/** The longer side of the frame's small copy the edges are read from (page-fill.ts edgeLines). */
+const EDGE_POINTS = 128;
+
+/** The colours of the frame's edges a band touches, read from one small copy of the whole frame on a canvas of
+ *  its own, drawn without smoothing: the shown canvas is drawn out once per read and never read back itself.
+ *  The copy's outer pixels sample a few of the frame's pixels in, clear of a JPEG's ringing at its edge. */
+function readEdges(cv: HTMLCanvasElement, bands: Bands, probe: HTMLCanvasElement): Edges {
+  const W = cv.width, H = cv.height;
+  if (W < 4 || H < 4) return {};
+  const w = W >= H ? EDGE_POINTS : Math.max(8, Math.round((EDGE_POINTS * W) / H));
+  const h = W >= H ? Math.max(8, Math.round((EDGE_POINTS * H) / W)) : EDGE_POINTS;
+  if (probe.width !== w || probe.height !== h) { probe.width = w; probe.height = h; }
+  const ctx = probe.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return {};
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, w, h);
+  ctx.drawImage(cv, 0, 0, W, H, 0, 0, w, h);
+  return edgeLines(ctx.getImageData(0, 0, w, h).data, w, h, bands);
+}
+
+/** How long a refused navigation's message stays up. */
+const BLOCKED_MS = 8000;
+/** A refused navigation, for the person: where it was going and why it stayed. */
+const blockedText = (url: string, rules: readonly string[] | null | undefined) =>
+  `${url || 'That page'} was blocked: this link opens only ${rules?.length ? rules.join(', ') : 'its allowed sites'}.`;
 
 const tell = (event: string, extra: object = {}) => {
   if (typeof window === 'undefined' || window.parent === window) return;
@@ -54,9 +107,13 @@ function Viewer({ url }: { url: string }) {
   const [ended, setEnded] = useState<string | null>(null);   // the handoff's end, as the page saw it
   const [interact, setInteract] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [blocked, setBlocked] = useState<string | null>(null);
+  const [address, setAddress] = useState('');
+  const rulesRef = useRef<string[] | null>(null);
   const interactRef = useRef(false);
   interactRef.current = interact;
   const cvRef = useRef<HTMLCanvasElement | null>(null);
+  const screenRef = useRef<HTMLDivElement | null>(null);
 
   const live = useLiveView({
     key: url,
@@ -72,15 +129,49 @@ function Viewer({ url }: { url: string }) {
         setInfo((i) => (i ? { ...i, handoff: null } : i));
       }
       if (method === 'Platinum.handoffStarted') setInfo((i) => (i ? { ...i, handoff: p } : i));
+      if (method === 'Platinum.navigationBlocked') setBlocked(blockedText(String(p?.url ?? ''), rulesRef.current));
     },
   });
-  const control = info?.mode === 'control';
+  rulesRef.current = info?.origin_rules ?? null;
+  const drive = info?.mode === 'drive';
+  const control = info?.mode === 'control' || drive;
+
+  // An address the link refused (live-session.ts says why), as the same message.
+  useEffect(() => { if (live.navError) setBlocked(live.navError); }, [live.navError]);
+  useEffect(() => {
+    if (!blocked) return;
+    const t = setTimeout(() => setBlocked(null), BLOCKED_MS);
+    return () => clearTimeout(t);
+  }, [blocked]);
   const isLive = live.state === 'live';
+  // The display stream, for a headful browser: shown once live; the screencast until then, and for good once it fails.
+  const screenUrl = info?.screen ? screenUrlFrom(url) : null;
+  const [screenState, setScreenState] = useState<ScreenState>('off');
+  const screenBox = useRef<HTMLDivElement | null>(null);
+  const screenOn = showScreen(screenUrl, screenState) && !ended;
+  const screenLive = screenOn && screenState === 'live';
+  useEffect(() => { live.setScreenShown(screenLive); }, [screenLive]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (info?.clipboard_paste && control && interact && !screenLive) cvRef.current?.focus({ preventScroll: true });
+  }, [info?.clipboard_paste, control, interact, screenLive]);
 
   useEffect(() => {
     if (live.state === 'live') tell('connected');
     if (live.state === 'closed') { tell('disconnected'); setInteract(false); }
   }, [live.state]);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A handoff's own link (own_handoff): the person was handed the browser to act in it, so their mouse and keys
+  // go to the page at once, without a second "Take control" inside the frame (Kortix's take-over on Dev, 12-07:
+  // two presses before the first key reached the page). Once per handoff: Esc or Take control turns it off and
+  // it stays off. A drive or control link without a handoff of its own still starts watching.
+  const tookFor = useRef<string | null>(null);
+  const handedId = control && info?.own_handoff && !ended ? info.handoff?.id ?? null : null;
+  useEffect(() => {
+    if (!handedId || tookFor.current === handedId) return;
+    tookFor.current = handedId;
+    setInteract(true);
+    cvRef.current?.focus({ preventScroll: true });
+  }, [handedId]);
 
   // Headless Chromium takes input in its front tab only: taking control brings the watched tab forward.
   useEffect(() => { if (interact) live.cmd('Page.bringToFront', {}); }, [interact, live.watched]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -94,17 +185,87 @@ function Viewer({ url }: { url: string }) {
     return () => { live.canvases.current.delete(el); };
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Wheel must be non-passive so the embedding page does not scroll.
+  // The screen's box, and the shown frame's size: use-live.ts sets the canvas's width and height (reflected
+  // attributes) whenever a frame of another size comes.
+  const [box, setBox] = useState({ w: 0, h: 0 });
+  const [page, setPage] = useState({ w: 0, h: 0 });
   useEffect(() => {
-    const cv = cvRef.current;
-    if (!cv) return;
+    const el = screenRef.current, cv = cvRef.current;
+    if (!el || !cv || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(([e]) => setBox((o) => {
+      const w = Math.floor(e.contentRect.width), h = Math.floor(e.contentRect.height);
+      return o.w === w && o.h === h ? o : { w, h };
+    }));
+    ro.observe(el);
+    const read = () => setPage((o) => (o.w === cv.width && o.h === cv.height ? o : { w: cv.width, h: cv.height }));
+    read();
+    const mo = new MutationObserver(read);
+    mo.observe(cv, { attributes: true, attributeFilter: ['width', 'height'] });
+    return () => { ro.disconnect(); mo.disconnect(); };
+  }, []);
+  const rect = pageRect(box.w, box.h, page.w, page.h);
+  const bands = bandsOf(box.w, box.h, rect);
+
+  // The handoff's own person, driving: the browser's window takes the screen's size (the frame resized, the tab
+  // shown), so the page fills it 1:1. A refusal changes nothing: the page stays scaled to fit.
+  const fit = fitAsk({ on: !!info?.fit_window && !screenLive && !ended, driving: interact && control && !!info?.own_handoff, targetId: live.watched, box });
+  const fitKey = fit ? JSON.stringify(fit) : '';
+  useEffect(() => {
+    if (!fit) return;
+    const t = setTimeout(() => { void live.call('Platinum.fitWindow', fit); }, FIT_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [fitKey]);
+
+  // Frames as big as the screen is on this display (browser-view.ts screencastSize): Chromium fits the page inside,
+  // so a frame is the picture's own size. A new ask restarts the screencast only when the frame it gives differs
+  // (fittedShot), so a band that grows or shrinks restarts nothing. Small frames in a narrow panel; on a high-DPI
+  // screen, sharp up to the page's own size (Chromium never sends a frame larger than the page, so a smaller page
+  // is scaled up to fill). Not while the display stream is shown: the screencast is off then.
+  const shotRef = useRef<Shot | null>(null);
+  useEffect(() => {
+    if (!box.w || !box.h || screenLive) return;
+    const next = screencastSize({ width: box.w, height: box.h }, window.devicePixelRatio || 1);
+    const was = shotRef.current;
+    if (!was || needsRescreen(fittedShot(was, page.w, page.h), fittedShot(next, page.w, page.h))) { shotRef.current = next; live.screencast(next); }
+  }, [box.w, box.h, page.w, page.h, screenLive]);
+
+  // The band's paint: the page's edge colour, read again every EDGE_MS while one shows (the page scrolls and
+  // moves), only on a live picture of the screencast (a dimmed or absent one keeps the stylesheet's). Between
+  // two tabs the canvas is cleared: one read of nothing keeps the last colour, a second drops it (afterRead).
+  const switchingRef = useRef(false);
+  switchingRef.current = live.switching;
+  const [edges, setEdges] = useState<Edges>({});
+  useEffect(() => {
+    if (!isLive || screenLive || bands === 'none') { setEdges((o) => (sameEdges(o, {}) ? o : {})); return; }
+    const probe = document.createElement('canvas');
+    let empties = 0;
+    const tick = () => {
+      const cv = cvRef.current;
+      if (!cv || document.hidden || switchingRef.current) return;
+      let read: Edges;
+      try { read = readEdges(cv, bands, probe); } catch { return; /* a canvas that cannot be read keeps what it has */ }
+      setEdges((o) => { const r = afterRead(o, read, empties); empties = r.empties; return sameEdges(o, r.edges) ? o : r.edges; });
+    };
+    tick();
+    const t = setInterval(tick, EDGE_MS);
+    return () => clearInterval(t);
+  }, [isLive, screenLive, bands]);
+
+  // Wheel must be non-passive so the embedding page does not scroll. It is the screen's, not only the canvas's:
+  // the band under the page is painted as the page, so a wheel there scrolls the page too (at its nearest edge,
+  // toPage) and never the embedding page. The display stream's own input layer takes it while that is shown.
+  const screenLiveRef = useRef(false);
+  screenLiveRef.current = screenLive;
+  useEffect(() => {
+    const el = screenRef.current, cv = cvRef.current;
+    if (!el || !cv) return;
     const onWheel = (e: WheelEvent) => {
-      if (!interactRef.current) return;
+      if (!interactRef.current || screenLiveRef.current) return;
       e.preventDefault();
       live.cmd('Input.dispatchMouseEvent', wheelParams(e, cv.getBoundingClientRect(), live.sess.current));
     };
-    cv.addEventListener('wheel', onWheel, { passive: false });
-    return () => cv.removeEventListener('wheel', onWheel);
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
   }, []);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const mouse = (type: 'mousePressed' | 'mouseReleased' | 'mouseMoved') => (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -114,13 +275,15 @@ function Viewer({ url }: { url: string }) {
   };
   const key = (type: 'keyDown' | 'keyUp') => (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (e.key === 'Escape' && interactRef.current) { setInteract(false); return; }
+    // A canceled shortcut never produces Chromium's trusted paste event.
+    if (interactRef.current && info?.clipboard_paste && isPasteKey(e, { metaAsCtrl: true })) return;
     const params = interactRef.current && keyParams(type, e);
     if (!params) return;
     e.preventDefault();
     live.cmd('Input.dispatchKeyEvent', params);
   };
   const paste = (e: React.ClipboardEvent<HTMLCanvasElement>) => {
-    if (!interactRef.current) return;
+    if (!e.isTrusted || !control || !isLive || ended || !interactRef.current) return;
     const text = e.clipboardData.getData('text/plain');
     if (text) { e.preventDefault(); live.cmd('Input.insertText', { text }); }
   };
@@ -133,8 +296,9 @@ function Viewer({ url }: { url: string }) {
 
   const cur = live.tabs.find((t) => t.id === live.watched);
   const handoff = info?.handoff;
+  const foot = interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : '';
   const msg = live.state === 'closed' ? (ended ? 'The handoff has ended. Control went back to the agent.' : live.note || 'disconnected')
-    : isLive ? (live.switching ? 'loading tab…' : '') : live.note || 'connecting…';
+    : isLive ? (live.switching ? 'loading tab…' : '') : live.state === 'empty' ? 'No page is open in this browser.' : live.note || 'connecting…';
 
   return (
     <main className="lv-root">
@@ -154,41 +318,72 @@ function Viewer({ url }: { url: string }) {
         <section className="lv-handoff lv-handoff-quiet" aria-live="polite">A person has control of this browser right now.</section>
       )}
       {ended && <section className="lv-handoff lv-handoff-quiet" aria-live="polite">Handoff {ended}. Control went back to the agent.</section>}
+      {blocked && <section className="lv-handoff lv-blocked" role="status">{blocked}</section>}
 
       <nav className="lv-tabs" aria-label="Tabs">
         {live.tabs.map((t) => (
-          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url}
+          <button key={t.id} className={'lv-tab' + (t.id === live.watched ? ' on' : '')} title={tabName(t) + '\n' + t.url + (t.id === live.agent ? '\nThe agent is using this tab' : '')}
             aria-current={t.id === live.watched ? 'true' : undefined} onClick={() => live.show(t.id)}>
-            {t.id === live.agent && <span className="lv-agent-line" title="the agent is here" />}
-            <Fav url={t.url} /><span className="lv-trunc">{tabName(t)}</span>
+            <span className="lv-tab-ic"><Fav url={t.url} />{t.id === live.agent && <span className="lv-tab-mark" aria-hidden />}</span>
+            <span className="lv-trunc">{tabName(t)}{t.id === live.agent && <span className="lv-sr">, the agent is using this tab</span>}</span>
           </button>
         ))}
       </nav>
       <div className="lv-bar">
         <span className={'lv-dot ' + (isLive ? 'on' : live.state === 'closed' ? 'off' : 'wait')} aria-hidden />
-        <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>
-        <button className={'lv-btn lv-seg' + (live.follow ? ' on' : '')} aria-pressed={live.follow} title="Show whichever tab the agent is using"
-          onClick={() => live.setFollow(!live.follow)}>Follow agent</button>
+        {/* The address bar, as Chrome's: a lock for https, the shown tab's address (typed into on a drive link). */}
+        <div className="lv-omni">
+          <span className="lv-omni-ic" aria-hidden>
+            {cur && isSecure(cur.url) ? <LockSimple size={15} /> : cur?.url && cur.url !== 'about:blank' ? <Info size={15} /> : <Globe size={15} />}
+          </span>
+          {drive ? (
+            <form className="lv-go" onSubmit={(e) => { e.preventDefault(); if (address.trim()) void live.navigate(address).then((ok) => { if (ok) setAddress(''); }); }}>
+              <input className="lv-address" value={address} onChange={(e) => setAddress(e.target.value)} disabled={!isLive}
+                placeholder={cur ? (urlLabel(cur.url) || tabName(cur)) : 'Type an address'} aria-label="Address" spellCheck={false} autoComplete="off" />
+            </form>
+          ) : <span className="lv-trunc lv-url">{cur ? (urlLabel(cur.url) || tabName(cur)) : ''}</span>}
+        </div>
+        <button className={'lv-btn lv-seg lv-icon-btn' + (live.follow ? ' on' : '')} aria-pressed={live.follow} aria-label="Follow agent"
+          title="Follow agent: show whichever tab the agent is using" onClick={() => live.setFollow(!live.follow)}><Crosshair size={18} aria-hidden /></button>
         {info && !control && <span className="lv-badge" title="This link can watch but not act">View only</span>}
         {control && (
-          <button className={'lv-btn lv-seg' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
-            title="Send your mouse and keyboard to the page" onClick={() => setInteract(!interact)}>Take control</button>
+          <button className={'lv-btn lv-seg lv-take' + (interact ? ' on' : '')} aria-pressed={interact} disabled={!isLive}
+            title={interact ? 'Stop sending your mouse and keyboard (Esc)' : 'Send your mouse and keyboard to the page'} onClick={() => setInteract(!interact)}>
+            {/* Both labels in one cell (live.css .lv-take), only the current one shown and named: the button never changes width. */}
+            <span aria-hidden={interact || undefined}>Take control</span><span aria-hidden={!interact || undefined}>Release</span>
+          </button>
         )}
       </div>
-      <div className={'lv-screen' + (interact ? ' driving' : '')}>
+      <div ref={screenRef} className={'lv-screen' + (interact ? ' driving' : '') + (screenLive ? ' lv-display' : '')} style={fillStyle(bands, edges)}>
+        {screenOn && screenUrl && (
+          <ScreenView url={screenUrl} onState={setScreenState} boxRef={screenBox}
+            style={{ position: 'absolute', inset: 0, opacity: screenLive ? 1 : 0 }} />
+        )}
+        {screenLive && control && interact && <ScreenInput live={live} boxRef={screenBox} clipboardPaste={info?.clipboard_paste} onEscape={() => setInteract(false)} />}
         <canvas ref={cvRef} className="lv-canvas" tabIndex={control ? 0 : -1} aria-label="the browser's screen"
-          style={{ cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4 }}
+          style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height,
+            cursor: interact ? 'crosshair' : 'default', opacity: isLive ? 1 : 0.4, ...(screenLive ? { display: 'none' } : {}) }}
           onMouseDown={mouse('mousePressed')} onMouseUp={mouse('mouseReleased')} onMouseMove={mouse('mouseMoved')}
           onContextMenu={(e) => { if (interactRef.current) e.preventDefault(); }}
           onKeyDown={key('keyDown')} onKeyUp={key('keyUp')} onPaste={paste} />
+        {/* The message is centred on the picture (the screen, before it has one), in whole pixels: no transform. */}
         {msg && (
-          <div className="lv-msg-over">
-            <span>{msg}</span>
-            {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
+          <div className="lv-msg-at" style={rect.width > 0 && !screenLive
+            ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height, right: 'auto', bottom: 'auto' } : undefined}>
+            <div className="lv-msg-over">
+              <span>{msg}</span>
+              {live.state === 'closed' && !ended && <button className="lv-btn" onClick={() => live.restart()}>Reconnect</button>}
+            </div>
           </div>
         )}
       </div>
-      <footer className="lv-foot">{interact ? 'You are driving. Press Esc to stop.' : control ? 'Press Take control to use your mouse and keyboard.' : ''}</footer>
+      {/* Only with something to say: an empty bar under the page is not Chrome's. */}
+      {(foot || info?.origin_rules?.length) ? (
+        <footer className="lv-foot">
+          {foot}
+          {info?.origin_rules?.length ? <span className="lv-sites"> This link opens only {info.origin_rules.join(', ')}.</span> : null}
+        </footer>
+      ) : null}
     </main>
   );
 }

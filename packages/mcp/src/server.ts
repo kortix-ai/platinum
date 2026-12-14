@@ -23,6 +23,7 @@ import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
   type CommitResult, type Volume,
+  VOLUME_CONVERT_TARGETS,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -31,6 +32,7 @@ import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
 } from './defaultSandbox.js';
 import { registerBrowserTools } from './browserTools.js';
+import { registerRunnerTools } from './runnerTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
 export type { CdpRoute } from './browserPool.js';
@@ -113,14 +115,16 @@ type ToolResult = {
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
-/** How a mount stays in step with other writers, for each sync mode. Tool
- *  descriptions reuse it so none of them claims one mode's behaviour for both. */
+const volumeLabel = (type?: string) =>
+  type === 'sharedfs' || type === 'shared' ? 'Drive' : type === 'block' ? 'Disk' : type ?? 'Volume';
+
+/** How a Disk mount stays in step with other writers. Tool
+ *  descriptions reuse it. */
 const VOLUME_SYNC_NOTE =
-  "How a mount stays in step depends on the volume's sync_mode. drive (the default): the mount syncs on its own, "
+  "A Disk (type block) syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
   + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
-  + 'git: the mount changes only when you pull (sandbox_volume_pull); its writes are committed every few seconds '
-  + 'and on sandbox_volume_commit, and a file two writers changed keeps the last commit (last writer wins).';
+  + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
 
 /** No volume is mounted at the path a sandbox_volume_* call named. */
 class MountMissing extends Error {
@@ -1023,6 +1027,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      pool: z.string().min(1).max(64).regex(/^[a-z0-9-]+$/, 'pool name').optional()
+        .describe("Host pool to place on (e.g. 'fast'); omit for the general fleet. Falls back to the general fleet when the pool is full."),
+      ssh_keys: z.array(z.string().min(1).max(16_384)).max(16).optional()
+        .describe('OpenSSH public keys written to /root/.ssh/authorized_keys.'),
+      ttl_seconds: z.number().int().min(60).max(86_400).optional()
+        .describe('Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after creation.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -1056,6 +1066,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
+      expires_at: z.string().nullable().optional().describe('Only with ttl_seconds: when the sandbox is deleted.'),
       secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
       mounts: z.array(z.object({
@@ -1077,6 +1088,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
+        ...(a.pool ? { pool: a.pool } : {}),
+        ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
+        ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),
         secrets: a.secrets,
         volumes: a.volumes
           ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
@@ -1092,7 +1106,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: ${idle}, archives ${EPHEMERAL_ARCHIVE_DAYS}d after it stops, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it stops`
         : `persistent: ${idle}, archives to S3 once stopped past your org's retention window `
-          + '(resumes transparently on next use), never auto-deletes — delete it when done';
+          + '(resumes transparently on next use), '
+          + (a.ttl_seconds !== undefined ? 'deleted at its hard lifetime below' : 'never auto-deletes — delete it when done');
       const region = st.region ?? a.region ?? null;
       // Attached credentials are reported back by ALIAS and STATE, never by
       // value (there is none to report). Best effort: the box exists either
@@ -1113,6 +1128,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
+      const expiresAt = a.ttl_seconds !== undefined ? (st.expires_at ?? null) : undefined;
+      if (a.ttl_seconds !== undefined) lines.push(`[hard lifetime: deleted at ${expiresAt ?? `${a.ttl_seconds}s after creation`}]`);
+      if (a.pool && st.placedPool && st.placedPool !== a.pool) lines.push(`[pool ${a.pool} was full: placed on ${st.placedPool}]`);
       if (mounts?.length) {
         lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}${m.code ? ` (${m.code})` : ''}`).join(', ')}]`);
       }
@@ -1125,6 +1143,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
+          ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
           ...(attached ? { secrets: attached } : {}),
           ...(mounts ? { mounts } : {}),
         },
@@ -1891,7 +1910,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   };
   const openVol = (v: string): Promise<Volume> => client.volumes.get(v);
   const volLine = (v: Volume) =>
-    `${v.name.padEnd(24)} ${v.id}  ${v.syncMode}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
+    `${v.name.padEnd(24)} ${v.id}  ${volumeLabel(v.type)}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
 
   if (canVolumeRegister('read')) server.registerTool('volume_list', {
     title: 'List volumes',
@@ -1922,20 +1941,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
-      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
-      + 'its own copy, shared by commits, with history, tags and fork. sync_mode applies to block volumes only. ' + VOLUME_SYNC_NOTE,
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. Defaults to a Drive where available, otherwise a Disk. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull. Ignored where one sync mode is on for the organization (the volume is drive).'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs for a Drive (one live filesystem) or block for a Disk (a synced copy per mount).'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block (Disk).'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ name, type, sync_mode }) => {
+    if (sync_mode && type === 'sharedfs') return errText('sync_mode cannot be combined with type sharedfs');
+    const volumeType = sync_mode ? 'block' : type;
     try {
-      const v = await client.volumes.create(name, { ...(type ? { type } : {}), ...(sync_mode ? { syncMode: sync_mode } : {}) });
-      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
+      const how = volumeLabel(v.type);
       return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
@@ -2196,6 +2215,45 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     } catch (e) { return errResult(e); }
   });
 
+  if (canVolumeRegister('manage')) server.registerTool('volume_convert', {
+    title: 'Convert a volume',
+    description:
+      `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
+      + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
+      + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to update the legacy sync mode), '
+      + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
+      + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
+      + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
+    inputSchema: {
+      volume: volumeRef,
+      to: z.enum(VOLUME_CONVERT_TARGETS).optional().describe('shared for a Drive or block for a Disk. Needed unless status=true.'),
+      dry_run: z.boolean().default(false).describe('Check only; start nothing.'),
+      status: z.boolean().default(false).describe('Read the latest conversion instead of starting one.'),
+    },
+    outputSchema: {
+      volume: z.string(), state: z.string(), result: z.string().nullable(), detail: z.string().nullable(),
+      eligible: z.boolean().optional(), type: z.string().optional(),
+    },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, to, dry_run, status }) => {
+    try {
+      if (!status && !to) return errResult(new Error(`to is needed to start a conversion: ${VOLUME_CONVERT_TARGETS.join(' or ')}`));
+      const v = await openVol(volume);
+      if (status) {
+        const r = await v.conversion();
+        const line = r.state === 'done' ? `${r.result}${r.detail && r.result !== 'converted' ? `: ${r.detail}` : ''}` : r.state;
+        return { content: [text(`${volume}: ${line} (${volumeLabel(r.type)})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
+      }
+      if (dry_run) {
+        await v.convert(to!, { dryRun: true });
+        return { content: [text(`${volume} can be converted to ${volumeLabel(to)} (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
+      }
+      const r = await v.convert(to!);
+      return { content: [text(`converting ${volume} to ${volumeLabel(to)} (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
+    } catch (e) { return errResult(e); }
+  });
+
   const mountPathSchema = z.string().min(2).max(255).regex(/^\//, 'absolute mount path').describe('Where the volume is mounted in the sandbox, e.g. /data.');
   // Address the mount by its vm_ id: a path is a percent-encoded URL segment,
   // which the API refuses from a scoped (confined) key.
@@ -2269,6 +2327,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (!confined) {
     registerBrowserTools(server, client, { can: enabled, pool: opts.browserPool ?? defaultBrowserPool });
   }
+
+  // ═══ Runners ═════════════════════════════════════════════════════════════
+  // See runnerTools.ts. A runner VM is outside the confined sandbox too.
+  if (!confined) registerRunnerTools(server, client, { can: enabled });
 
   return server;
 }

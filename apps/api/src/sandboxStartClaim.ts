@@ -101,11 +101,13 @@ export type ResidentReady = {
   vsockCid: number | null; hasLiveSecrets: boolean; hasVolMounts: boolean; secretPolicyV: number | null;
   usedCpu: number; usedRam: string; usedDisk: number;
   heldMounts: unknown; noScratch: boolean; secretsEpoch: number; gpus: number;
+  // The org: its own disk limits ride on the start (hostCommandPolicy withDiskLimits).
+  orgId?: string | null;
 };
 // A guarded, read-only tail. A failed COMMIT cannot authorize it; tail read
 // failure only loses the optimization, never the acknowledged claim.
 function residentReadySQL(id: string, token: string): SQL {
-  return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId",
+  return sql`SELECT s.metadata, s.env_version AS "envVersion", s.host_id AS "hostId", s.org_id AS "orgId",
     s.cpu, s.ram_mb AS "ramMb", s.disk_gb AS "diskGb", s.vsock_cid AS "vsockCid",
     s.secrets_epoch AS "secretsEpoch", coalesce(s.gpus, 0) AS gpus,
     NOT EXISTS (SELECT 1 FROM sandbox_scratch_disks d WHERE d.id = s.id AND d.state <> 'deleted') AS "noScratch",

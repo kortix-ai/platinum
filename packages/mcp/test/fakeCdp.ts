@@ -28,7 +28,8 @@ const quad = (b: { x: number; y: number; width: number; height: number }) =>
   ({ model: { border: [b.x, b.y, b.x + b.width, b.y, b.x + b.width, b.y + b.height, b.x, b.y + b.height], width: b.width, height: b.height } });
 
 export function startFakeCdp(mode: FakeMode) {
-  const st = { mode, methods: [] as string[], clicks: 0, solved: false, presses: [] as Array<{ x: number; y: number }> };
+  const st = { mode, methods: [] as string[], clicks: 0, solved: false, presses: [] as Array<{ x: number; y: number }>,
+    fileInputs: [] as Array<{ nodeId: number; files: string[] }> };
   let sessions = 0;
   const sessionTarget = new Map<string, string>();
   const challengeUp = () => st.mode === 'challenge' && !st.solved;
@@ -72,6 +73,8 @@ export function startFakeCdp(mode: FakeMode) {
         const sel = String(p.selector);
         if (sel.includes('#challenge-form')) return { nodeId: challengeUp() ? 5 : 0 };
         if (sel.includes('.cf-turnstile')) return { nodeId: hasWidget() ? 6 : 0 };
+        // The page's file input (browser_upload's selector).
+        if (sel === 'input[type=file]') return { nodeId: 30 };
         return { nodeId: 0 };
       }
       case 'DOM.querySelectorAll': {
@@ -83,6 +86,9 @@ export function startFakeCdp(mode: FakeMode) {
       case 'DOM.getAttributes':
         if (p.nodeId === 22) return { attributes: ['id', 'recaptcha-anchor', 'aria-checked', 'false'] };
         return { attributes: ['type', 'hidden', 'name', 'cf-turnstile-response', 'value', st.solved && st.mode !== 'challenge' ? TOKEN : ''] };
+      case 'DOM.setFileInputFiles':
+        st.fileInputs.push({ nodeId: p.nodeId, files: p.files });
+        return {};
       case 'DOM.getFrameOwner':
         return { backendNodeId: 9 };
       case 'DOM.getBoxModel':

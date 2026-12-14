@@ -31,9 +31,14 @@ function homeRegionOf(v: Pick<VolumeRecord, 'region'>): string {
   return landingRegionFor(null, PT_REGION) ?? normalizeToPublicRegion(v.region) ?? v.region ?? PT_HOME_REGION;
 }
 
-/** Only v1 volumes with a stable name are routable; temporary ones never leave their caller. */
+/**
+ * Only v1 volumes with a stable name are routable; temporary ones never leave
+ * their caller, and a cache entry's volume (kind 'cache', api/caches.ts) is
+ * reached only through its cache: listed, it made another region answer
+ * volume_in_other_region for a name no caller can use.
+ */
 function listed(v: VolumeRecord): boolean {
-  return v.driver === 'vold' && !v.temporary;
+  return v.driver === 'vold' && !v.temporary && v.kind !== 'cache';
 }
 
 function entryOf(v: VolumeRecord) {
@@ -107,6 +112,7 @@ export function resetDirectoryPassForTests(): void { lastPass = null; }
 export async function reconcileVolumeDirectory(since?: Date): Promise<{ upserted: number; tombstoned: number }> {
   const live = await db.select().from(volumes)
     .where(and(eq(volumes.driver, 'vold'), isNull(volumes.deletedAt), eq(volumes.temporary, false),
+      sql`${volumes.kind} IS DISTINCT FROM 'cache'`,
       since ? sql`COALESCE(${volumes.updatedAt}, ${volumes.createdAt}) >= ${since.toISOString()}::timestamptz` : undefined));
 
   // Upsert only what differs, so a quiet region writes nothing.
