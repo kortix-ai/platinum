@@ -113,9 +113,9 @@ dbTest('each refusal answers its own code and starts nothing', async () => {
     expect(await runs(v.id)).toBe(0);
     expect((await pg`SELECT fs_type FROM volumes WHERE id = ${v.id}`)[0]!.fs_type).toBe(opts?.fsType ?? 'block');
   }
-  // The git refusal says how to switch it.
+  // The deprecated PATCH cannot switch a legacy volume.
   const g = await volume({ syncMode: 'git' });
-  expect((await (await convert(g.name, { to: 'shared' })).json() as any).error).toContain('"sync_mode": "drive"');
+  expect((await (await convert(g.name, { to: 'shared' })).json() as any).error).toContain('Detach');
 });
 
 dbTest('dry run on an eligible drive: 200 eligible, no run', async () => {

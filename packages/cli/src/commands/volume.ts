@@ -355,17 +355,20 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
     type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
-    mode: { type: 'string', description: 'block volumes only: drive (default: syncs on its own) or git (commit and pull); ignored where one sync mode is on for the organization' },
+    mode: { type: 'string', description: 'Deprecated alias for --type block. New block volumes always sync as drives.' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
-    const type = args.type as string | undefined;
+    let type = args.type as string | undefined;
     if (type !== undefined && type !== 'sharedfs' && type !== 'block') throw new CliError('--type must be sharedfs or block');
-    const mode = args.mode as string | undefined;
-    if (mode !== undefined && mode !== 'drive' && mode !== 'git') throw new CliError('--mode must be drive or git');
+    if (args.mode !== undefined) {
+      if (args.mode !== 'drive' && args.mode !== 'git') throw new CliError('Invalid --mode. Use --type block.');
+      if (type === 'sharedfs') throw new CliError('--mode cannot be combined with --type sharedfs');
+      type = 'block';
+    }
     const src = args.bucket ? await sourceFromArgs(args) : undefined;
     const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
-      ...(type ? { type } : {}), ...(mode ? { syncMode: mode } : {}), ...(src ? { source: src } : {}),
+      ...(type ? { type } : {}), ...(src ? { source: src } : {}),
     }));
     note(ctx, paint.green('✓') + ` created ${v.type} volume ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
     render(v.data, ctx.output);
@@ -447,24 +450,15 @@ const rename = defineCommand({
 });
 
 const mode = defineCommand({
-  meta: { name: 'mode', description: "Show or switch a volume's sync mode: `pt vol mode NAME [drive|git]`. Switching changes nothing where one sync mode is on for the organization." },
+  meta: { name: 'mode', description: "Show a volume's sync_mode value: `pt vol mode NAME`. It is not a setting." },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },
-    mode: { type: 'positional', required: false, description: 'drive (mounts sync on their own) or git (explicit commit and pull)' },
   },
   run: handler(async (ctx, args) => {
-    const name = volumeArg(args.name);
-    if (args.mode === undefined) {
-      const v = await vol(ctx, name);
-      if (ctx.output !== 'table') return emit(ctx, { volume: v.name, sync_mode: v.syncMode });
-      return void process.stdout.write(v.syncMode + '\n');
-    }
-    const want = String(args.mode);
-    if (want !== 'drive' && want !== 'git') throw new CliError('mode must be drive or git');
-    const v = await call(() => sdk(ctx).volumes.setSyncMode(name, want));
-    note(ctx, paint.green('✓') + ` ${v.name} sync mode → ${v.syncMode}`);
-    emit(ctx, v.data);
+    const v = await vol(ctx, volumeArg(args.name));
+    if (ctx.output !== 'table') return emit(ctx, { volume: v.name, sync_mode: v.syncMode });
+    return void process.stdout.write(v.syncMode + '\n');
   }, { resourceIds: false }),
 });
 

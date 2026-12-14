@@ -6292,10 +6292,10 @@ export interface operations {
             content: {
                 "application/json": {
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /** @description For a create: the volume's own history retention. */
                     retention?: components["schemas"]["VolumeRetention"] | null;
                 };
@@ -6410,10 +6410,10 @@ export interface operations {
                 "application/json": {
                     name?: string;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
                      * @description "fsync": an acknowledged fsync survives losing the host, on a root disk or an exclusive mount only, from each mount's next start.
                      * @enum {string}
@@ -9327,10 +9327,10 @@ export interface operations {
                     name?: string;
                     temporary?: boolean;
                     /**
-                     * @description "drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.
-                     * @enum {string}
+                     * @deprecated
+                     * @description Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.
                      */
-                    sync_mode?: "drive" | "git";
+                    sync_mode?: string;
                     /**
                      * @description The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit "sharedfs" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead.
                      * @enum {string}

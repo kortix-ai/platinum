@@ -115,14 +115,13 @@ type ToolResult = {
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
-/** How a mount stays in step with other writers, for each sync mode. Tool
- *  descriptions reuse it so none of them claims one mode's behaviour for both. */
+/** How a mount of a type block volume stays in step with other writers. Tool
+ *  descriptions reuse it. */
 const VOLUME_SYNC_NOTE =
-  "How a mount stays in step depends on the volume's sync_mode. drive (the default): the mount syncs on its own, "
+  "A mount of a type block volume syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
   + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
-  + 'git: the mount changes only when you pull (sandbox_volume_pull); its writes are committed every few seconds '
-  + 'and on sandbox_volume_commit, and a file two writers changed keeps the last commit (last writer wins).';
+  + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
 
 /** No volume is mounted at the path a sandbox_volume_* call named. */
 class MountMissing extends Error {
@@ -1941,17 +1940,19 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Create volume',
     description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
       + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
-      + 'its own copy, shared by commits, with history, tags and fork. sync_mode applies to block volumes only. ' + VOLUME_SYNC_NOTE,
+      + 'its own copy, shared by commits, with history, tags and fork. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
       type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Block volumes only. drive (default): mounts sync on their own. git: mounts change only on commit and pull. Ignored where one sync mode is on for the organization (the volume is drive).'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block. New block volumes always sync as drives.'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ name, type, sync_mode }) => {
+    if (sync_mode && type === 'sharedfs') return errText('sync_mode cannot be combined with type sharedfs');
+    const volumeType = sync_mode ? 'block' : type;
     try {
-      const v = await client.volumes.create(name, { ...(type ? { type } : {}), ...(sync_mode ? { syncMode: sync_mode } : {}) });
+      const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
       const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
       return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
@@ -2219,7 +2220,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
       + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
       + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
-      + 'dry_run=true only checks. Refused with a code: not_drive_mode (switch sync_mode to drive first), '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), '
       + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
       + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
       + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',

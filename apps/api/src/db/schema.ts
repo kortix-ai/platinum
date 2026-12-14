@@ -1667,13 +1667,15 @@ export const volumes = pgTable('volumes', {
   createMs: integer('create_ms'),
   volFormat: integer('vol_format'),
   // How mounts stay in step: 'drive' syncs both ways on its own and keeps
-  // both versions of a file two writers changed; 'git' is explicit commit and
-  // pull with per-file last-writer-wins. Rows from before the column are git.
+  // both versions of a file two writers changed; every new block volume is
+  // drive (vol/service.ts SYNC_MODE). 'git' (explicit commit and pull,
+  // per-file last-writer-wins) marks volumes made before, until the converter
+  // moves them (vol/convertSyncMode.ts), and root disks (rootVolume.ts).
   // Mount mechanism, fixed at create (0191): 'block' = the ext4 volume
   // (vold, every volume before shared volumes); 'sharedfs' = the shared
   // file system (hosts/sharedfs), served to guests over the node-share path.
   fsType: text('fs_type').notNull().default('block'),
-  syncMode: text('sync_mode').notNull().default('git'),
+  syncMode: text('sync_mode').notNull().default('drive'),
   // What an acknowledged fsync survives (docs/internal/shared-volumes.md,
   // milestone A). 'async': a host loss loses at most the RPO (M0's bound);
   // 'fsync': an acknowledged fsync survives the host, on a single-writer

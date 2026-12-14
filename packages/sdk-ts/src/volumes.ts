@@ -104,7 +104,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** `drive`: syncs on its own and keeps both versions on a conflict. `git`: commit and pull. */
+  /** `drive`: syncs on its own and keeps both versions on a conflict (every new volume). `git`: a volume made before that changes only on commit and pull, until it is converted. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
@@ -1251,7 +1251,7 @@ export class Volume {
    * running sandboxes are switched without a restart. `'shared'` takes a block volume in drive sync mode;
    * `'block'` takes a shared volume. Returns the run (`state: 'running'`): read it
    * with `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
-   * 409 `already_shared`, `already_block`, `not_drive_mode` (switch with `update({ sync_mode: 'drive' })` first),
+   * 409 `already_shared`, `already_block`, `not_drive_mode` (detach all mounts and wait for the platform to convert this legacy volume to drive),
    * `temporary_volume`, `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`,
    * `guest_cannot_share`, `host_cannot_share`, `too_large`, `block_head_gone`, `convert_in_progress`;
    * 503 `sharedfs_unavailable`, `volume_not_ready`.
@@ -1762,7 +1762,7 @@ export class VolumeListing implements AsyncIterable<Volume>, PromiseLike<VolumeP
   }
 }
 
-/** The `type` and `sync_mode` of a create or open body, each only when given. */
+/** The `type` and the deprecated `sync_mode` of a create or open body, each only when given (a `sync_mode` without a `type` still asks for block). */
 function typeBody(opts?: { type?: VolumeType; syncMode?: SyncMode }): Record<string, string> {
   return { ...(opts?.type ? { type: opts.type } : {}), ...(opts?.syncMode ? { sync_mode: opts.syncMode } : {}) };
 }
@@ -1775,14 +1775,13 @@ export class Volumes {
   /**
    * The volume called `name`, created if it does not exist.
    *
-   * A new volume is `sharedfs` unless `type` is `block` or `syncMode` is `git` (`drive` alone does not ask
-   * for block here); with no `type` and no host serving shared volumes it is `block`. `type: 'sharedfs'`
-   * where no host serves them is a 503 `sharedfs_unavailable`, and with `syncMode: 'git'` a 400.
+   * A new volume is `sharedfs` unless `type` is `block`; with no `type` and no host serving shared volumes
+   * it is `block`. `type: 'sharedfs'` where no host serves them is a 503 `sharedfs_unavailable`.
    *
    * An existing volume opens as it is: `type` is ignored, so a volume of the other type comes back without
-   * an error (check `volume.type`). With `syncMode`, an existing volume in the other mode is a 409
-   * `sync_mode_mismatch`: switch it with `setSyncMode`. Where the operator has turned on one sync mode for
-   * your organization, `syncMode` is ignored.
+   * an error (check `volume.type`).
+   *
+   * `syncMode` is deprecated and ignored by the API (`'git'` still asks for a block volume when no `type` is given).
    *
    * `retention` is the new volume's history retention (see `create`), for a `block` volume: with no `type`
    * it makes the new volume `block`, and with `type: 'sharedfs'` it is a 400. An open never changes it. It
@@ -1790,7 +1789,7 @@ export class Volumes {
    * another setting is a 409 `retention_mismatch` (change it with `setRetention`), and an existing shared
    * volume is a 400.
    */
-  async open(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
+  async open(name: string, opts?: { type?: VolumeType; /** @deprecated Accepted and ignored by the API. */ syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
     if (VOLUME_ID.test(String(name ?? ''))) return this.get(name);
     return this.wrap(await this.client.request('PUT', `/v1/volumes/${volumeSegment(name)}`, {
@@ -1799,15 +1798,15 @@ export class Volumes {
   }
 
   /**
-   * Create a volume: `sharedfs` unless `type` says `block`, no host serves shared volumes, or `syncMode`
-   * is given (which asks for a block volume; one without it is `drive`). Where the operator has turned
-   * on one sync mode for your organization, the value of `syncMode` is ignored: every new block volume is `drive`.
+   * Create a volume: `sharedfs` unless `type` says `block` or no host serves shared volumes.
+   * `syncMode` is deprecated and ignored (given without a `type`, it
+   * still asks for a block volume).
    * Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
    * With `retention`, the volume keeps its history by that rule (block only: it asks for a block volume).
    */
-  async create(name: string, opts?: { type?: VolumeType; syncMode?: SyncMode; source?: VolumeSourceInput; retention?: VolumeRetention }): Promise<Volume> {
+  async create(name: string, opts?: { type?: VolumeType; /** @deprecated Accepted and ignored by the API. */ syncMode?: SyncMode; source?: VolumeSourceInput; retention?: VolumeRetention }): Promise<Volume> {
     volumeSegment(name);
     return this.wrap(await this.client.request('POST', '/v1/volumes', {
       name, ...typeBody(opts), ...(opts?.source ? { source: sourceBody(opts.source) } : {}),
@@ -1820,7 +1819,7 @@ export class Volumes {
     return this.client.request('POST', '/v1/volumes/sources/test', { source: sourceBody(source) });
   }
 
-  /** Switch a volume between `drive` and `git`. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing. */
+  /** @deprecated Accepted and ignored by the API. Returns the volume unchanged. */
   async setSyncMode(nameOrId: string, syncMode: SyncMode): Promise<Volume> {
     return this.wrap(await this.client.request('PATCH', `/v1/volumes/${volumeSegment(nameOrId)}`, { sync_mode: syncMode }));
   }

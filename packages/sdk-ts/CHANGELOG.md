@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+### Deprecated
+- `syncMode` on `volumes.open/create` and `volumes.setSyncMode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
 ### Changed
 - `files.write()` of a body over one request (64 MiB, or the `max_bytes` an API's 413 states) sends each part with
   `stream=true`. An API that has it writes the part into the sandbox while it uploads, instead of after the whole

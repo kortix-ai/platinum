@@ -229,12 +229,11 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, { syncMode? })` | `Volume`. Creates it when the name is free |
-| `create(name, { syncMode? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
+| `open(name, { type? })` | `Volume`. Creates it when the name is free |
+| `create(name, { type? })` | `Volume`. Throws `VolumeExistsError` when the name is taken |
 | `get(nameOrId)` | `Volume` |
 | `list({ limit?, before?, includeTemporary? })` | Await it for one page `{ volumes, nextCursor }`, or use `for await` for every volume |
 | `rename(oldName, newName)` | `Volume` |
-| `setSyncMode(nameOrId, syncMode)` | `Volume`. `syncMode` is `drive` or `git` |
 | `delete(nameOrId, { missingOk? })` | Nothing. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` deletes it |
 | `limits()` | The volume limits and usage of your organization |

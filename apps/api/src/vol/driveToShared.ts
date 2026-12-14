@@ -1207,9 +1207,10 @@ async function convertLeased(volumeId: string, hooks: Hooks, lease: MoveLease, t
       }
     }
     attaches = await db.transaction(async (tx: any) => {
-      const [v] = await tx.execute(sql`SELECT fs_type, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
+      const [v] = await tx.execute(sql`SELECT fs_type, sync_mode, head_commit_id, deleted_at, retention FROM volumes WHERE id = ${volumeId} FOR UPDATE`) as any[];
       if (!v || v.deleted_at) throw new Error('deleted meanwhile');
       if (v.fs_type !== 'block') throw new Error(`fs_type is ${v.fs_type}`);
+      if (v.sync_mode !== 'drive') throw new Error('not_drive_mode: sync mode changed during conversion');
       // A PATCH gave it its own retention after the check (driveBlocker own_retention).
       if (v.retention != null) throw new Error('own_retention: the volume was given its own retention meanwhile');
       if (v.head_commit_id !== final) throw new Error('the head moved after the final pass');

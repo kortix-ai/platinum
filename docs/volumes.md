@@ -194,7 +194,7 @@ What every mount of a shared volume can count on:
 
 Each mount of a block volume is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
 
-A block mount commits on its own in the background. Force a commit when the next step needs your changes in the volume now:
+A block mount commits on its own in the background. It also takes in other mounts' commits on its own, file by file. Force a commit when the next step needs your changes in the volume now:
 
 ```ts
 const mount = sbx.volumes.get("/data");
@@ -219,6 +219,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 ```
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
+
+The `sync_mode` field is deprecated: the API accepts it and ignores it. A volume made before keeps its old behaviour until Platinum converts it.
 
 ## Convert a volume between block and shared
 
@@ -259,7 +261,7 @@ When `state` is `done`, `result` says how it ended:
 
 `interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
 
-A shared volume converts to block the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one converted from block goes back to its block history, with what changed while it was shared written onto it, and one created shared gets a new block history holding its files. Running sandboxes get a block mount back at the same path. A block volume keeps each file's bytes, permission bits and modification time. It does not keep links, extended attributes or owners, and hard-linked names become separate files. `detail` counts what was left out. A volume larger than the organization's largest block volume is refused (`too_large`).
+A shared volume converts to block the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one converted from block goes back to its block history, with what changed while it was shared written onto it, and one created shared gets a new block history holding its files. Running sandboxes get a block mount back at the same path. A block volume keeps each file's bytes, permission bits and modification time. Symbolic links are copied. Hard-linked files and unsupported entries block conversion. Extended attributes and ownership are not guaranteed. A volume larger than the organization's largest block volume is refused (`too_large`).
 
 After a move to shared:
 

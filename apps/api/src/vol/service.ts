@@ -12,7 +12,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql, type SQL } from
 import { db } from '../db/client';
 import { retentionDb } from '../retentionDb';
 import { regionState, volumes, volumeCommits, volumeMergeJobs, volumeMounts, volumeRetentionMarks, volumeTags } from '../db/schema';
-import { K, oneSyncMode, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits, volStoredBytesFactor } from '../config';
+import { K, retiredBool, VOL_EAGER_EMPTY_MAX_GIB, VOL_GROW_MAX_GIB, VOL_SIZE_CLASSES_GIB, volLimits, volStoredBytesFactor } from '../config';
 import { maxTags } from './policy';
 import { publicRegionForDatacenter } from '../regions';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -392,27 +392,16 @@ export type Author = { kind: 'api_key' | 'user' | 'system' | 'sandbox'; id: stri
  */
 export type SyncMode = 'drive' | 'git';
 /**
- * The one sync mode a new block volume gets when its org has one sync mode
- * (config.ts oneSyncMode, flags.vol_one_sync_mode, default off): every mount
- * follows the head, saves on its own, keeps both versions of a file two
- * writers changed (conflict copies), and every save is a commit (history,
- * tags, restore and fork read them). A request's sync_mode is then accepted
- * and ignored. With the switch off, sync_mode is the request's choice
- * (parseSyncMode). Volumes made in 'git' keep it and sync as before until the
- * converter moves them (vol/convertSyncMode.ts); the column is that marker.
+ * The sync mode every new block volume, and every fork of a data volume, is
+ * made in: every mount follows the head, saves on its own, keeps both
+ * versions of a file two writers changed (conflict copies), and every save is
+ * a commit (history, tags, restore and fork read them). A request's sync_mode
+ * is accepted and ignored. Volumes made in 'git' before keep it and sync as
+ * before until the converter moves them (vol/convertSyncMode.ts); the column
+ * is that marker. A root disk is the exception: it is one writer, never
+ * synced into (rootVolume.ts).
  */
 export const SYNC_MODE: SyncMode = 'drive';
-
-/** A sync_mode from a request (switch off): absent is drive, the default for new volumes. */
-export function parseSyncMode(v: unknown): SyncMode | null {
-  if (v === undefined || v === null || v === '') return 'drive';
-  return v === 'drive' || v === 'git' ? v : null;
-}
-
-/** The mode a new block volume of `orgId` is made in: the one mode when the org has it, else what was asked (absent: drive). */
-export function newVolumeSyncMode(orgId: string, asked?: SyncMode): SyncMode {
-  return oneSyncMode(orgId) ? SYNC_MODE : (asked ?? 'drive');
-}
 
 /** Volume format 1 stores each block whole; format 2 as a recipe of chunks (vol/chunks.ts). */
 export const VOL_FORMAT_CHUNKED = 2;
@@ -439,8 +428,6 @@ export function assertNewVolumeFormat(format: number): number {
 
 export async function createVolume(orgId: string, opts: {
   name?: string | null; temporary?: boolean; author: Author;
-  /** The requested sync mode; ignored when the org has one sync mode (newVolumeSyncMode). */
-  syncMode?: SyncMode;
   /** The volume's type (vol/sharedfs.ts); absent = block. Fixed for the volume's life. */
   fsType?: FsType;
   /** Created to take over a legacy volume's data: its billing ends the instant this one's starts (see handoffLegacyBilling). */
@@ -492,7 +479,7 @@ export async function createVolume(orgId: string, opts: {
       const now = new Date();
       const [v] = await tx.insert(volumes).values({
         id, orgId, name: name!, type: 'vol', driver: 'vold', kind: 'volume', state: 'available',
-        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: newVolumeSyncMode(orgId, opts.syncMode),
+        sizeGb: sizeGiB, maxBytes: sizeGiB * GIB, backingType: 'local_nvme', mountPath: null, syncMode: SYNC_MODE,
         storageConfigFingerprint: gw.fingerprint, region: gw.region, gatewayHostId: gw.id,
         temporary, tempHeartbeatAt: temporary ? now : null, volFormat: format, createdBy: opts.author.userId ?? null, updatedAt: now,
         createMs: Date.now() - t0, retention: canonical(opts.retention),
@@ -694,9 +681,9 @@ export async function forkVolume(src: VolumeRecord, at: CommitRecord, name: stri
       const [v] = await tx.insert(volumes).values({
         id, orgId: src.orgId, name, type: 'vol', driver: 'vold', kind: opts.cache ? CACHE_VOLUME_KIND : 'volume', state: 'available',
         sizeGb: gib, maxBytes: ref.sizeBytes, backingType: 'local_nvme', mountPath: opts.root ? '/' : null,
-        // A fork keeps its source's mode; with one sync mode a new data volume
-        // gets it (a root disk still keeps its source's: it is never synced into).
-        syncMode: !opts.root && oneSyncMode(src.orgId) ? SYNC_MODE : (src.syncMode ?? 'git'),
+        // A data volume's fork is SYNC_MODE; a root disk keeps its source's
+        // (it is never synced into).
+        syncMode: opts.root ? (src.syncMode ?? 'git') : SYNC_MODE,
         ...(src.s3Config?.mapped_keys?.length ? { s3Config: { mapped_keys: src.s3Config.mapped_keys } } : {}),
         storageConfigFingerprint: src.storageConfigFingerprint, region: src.region, gatewayHostId: src.gatewayHostId,
         // Format 2 whatever the source's format. The head shares the
@@ -945,19 +932,19 @@ export function restored(row: CommitRecord): void {
 }
 
 /**
- * PATCH: a rename, a sync_mode change, a durability change and a retention
- * change as one update. Every field is validated before anything is written,
- * so a request that is refused (a bad or taken name, a temporary volume, a bad
- * retention) changes nothing, not half of itself. With one sync mode
- * (oneSyncMode) sync_mode is ignored: a volume moves to the one mode only
- * through the converter (vol/convertSyncMode.ts), which checks it is safe to.
+ * PATCH: a rename, a durability change and a retention change as one
+ * update. Every field is validated before anything is written, so a request
+ * that is refused (a bad or taken name, a temporary volume, a bad retention)
+ * changes nothing, not half of itself. sync_mode is not a setting (SYNC_MODE):
+ * the route accepts and ignores it, and a volume made in 'git' moves to drive
+ * only through the converter (vol/convertSyncMode.ts), which checks it is safe to.
  *
  * A retention change is never refused for what it drops: from never_expire to
  * a window (or the default), the next retention run expires the history
  * outside the new rule. The same transaction drops the volume's retention
  * mark (vol/gc.ts nextRetentionVisit), so that next run reads it.
  */
-export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; syncMode?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; syncModeChanged: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
+export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; durability?: unknown; retention?: unknown }): Promise<{ row: VolumeRecord; renamed: boolean; durabilityChanged?: boolean; retentionChanged?: boolean }> {
   const retention = parseRetention(patch.retention);
   // null (the default) is accepted on a shared volume: it is what one has. No shared volume
   // carries a setting: create and PATCH refuse one, and the drive-to-shared move skips a
@@ -974,11 +961,6 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     durability = patch.durability;
   }
   const durabilityChanged = durability !== undefined && durability !== (vol.durability ?? 'async');
-  let syncMode: SyncMode | undefined;
-  if (patch.syncMode !== undefined && !oneSyncMode(vol.orgId)) {
-    if (patch.syncMode !== 'drive' && patch.syncMode !== 'git') throw new VolConflict(400, 'bad_request', 'sync_mode must be "drive" or "git"');
-    syncMode = patch.syncMode;
-  }
   let name: string | undefined;
   if (patch.name !== undefined && patch.name !== vol.name) {
     if (vol.temporary) throw new VolConflict(400, 'bad_request', 'a temporary volume cannot be renamed');
@@ -986,12 +968,11 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
     if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
     name = patch.name as string;
   }
-  const syncModeChanged = syncMode !== undefined && syncMode !== vol.syncMode;
-  if (name === undefined && !syncModeChanged && !durabilityChanged && !retentionChanged) return { row: vol, renamed: false, syncModeChanged: false, durabilityChanged: false, retentionChanged: false };
+  if (name === undefined && !durabilityChanged && !retentionChanged) return { row: vol, renamed: false, durabilityChanged: false, retentionChanged: false };
   try {
     const row = await db.transaction(async (tx: Tx) => {
       const [r] = await tx.update(volumes).set({
-        ...(name !== undefined ? { name } : {}), ...(syncModeChanged ? { syncMode } : {}), ...(durabilityChanged ? { durability } : {}),
+        ...(name !== undefined ? { name } : {}), ...(durabilityChanged ? { durability } : {}),
         ...(retentionChanged ? { retention: canonical(retention) } : {}), updatedAt: new Date(),
         // A setting only on a block volume, also against a drive-to-shared move that
         // flipped it after this request read it (vol/driveToShared.ts).
@@ -1005,7 +986,7 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; s
       return r as VolumeRecord;
     });
     if (name !== undefined) void publishVolume(row);
-    return { row, renamed: name !== undefined, syncModeChanged, durabilityChanged, retentionChanged };
+    return { row, renamed: name !== undefined, durabilityChanged, retentionChanged };
   } catch (e) {
     if (uniqueViolation(e)) throw new VolConflict(409, 'volume_exists', `a volume named ${name} already exists`, { name });
     throw e;

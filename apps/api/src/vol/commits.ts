@@ -80,8 +80,10 @@ export async function beginIntent(args: {
   // redaction's final transaction (vol/redact.ts) locks it FOR UPDATE before
   // it reads the blockers, so this intent is either seen there or opened
   // after the redaction committed, on the image this read returns. The
-  // intent takes no volume row lock (its row has no foreign key).
-  if (args.baseCommitId && ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  // intent has no FK. Take KEY SHARE explicitly before the base lock:
+  // compatible with ordinary head movement, excludes a sync mode flip.
+  if (ex === db) return db.transaction((tx: Tx) => beginIntent(args, tx));
+  await ex.execute(sql`SELECT id FROM volumes WHERE id = ${args.volumeId} FOR KEY SHARE`);
   if (args.baseCommitId) {
     const [b] = await ex.select({ id: volumeCommits.id, imageSha: volumeCommits.imageSha }).from(volumeCommits)
       .where(eq(volumeCommits.id, args.baseCommitId)).limit(1).for('share');
@@ -137,6 +139,7 @@ export async function beginIntentGuarded(args: {
           FROM volumes v
          WHERE v.id = ${args.volumeId} AND ${served}
            AND NOT EXISTS (SELECT 1 FROM volume_commit_intents i WHERE ${mine})
+           FOR KEY SHARE OF v
         RETURNING id`,
     sql`SELECT i.id, i.lease_expires_at FROM volume_commit_intents i WHERE ${mine} AND ${served} LIMIT 1`,
   ], { commit: true }));

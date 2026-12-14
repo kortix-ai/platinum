@@ -1737,6 +1737,13 @@
       "when": 1797037555011,
       "tag": "0259_volume_move_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "7",
+      "when": 1797037714259,
+      "tag": "0260_vol_sync_mode_default_drive",
+      "breakpoints": true
     }
   ]
 }

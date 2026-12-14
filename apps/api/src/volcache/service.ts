@@ -34,7 +34,7 @@ import { volumeCacheMaxBytes } from '../config';
 import { VolConflict, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import {
   CACHE_VOLUME_KIND, createVolume, deleteVolume, forkVolume, resolveRef, resolveVolume, restorableCommit,
-  type Author, type SyncMode,
+  type Author,
 } from '../vol/service';
 import { fsTypeOf } from '../vol/sharedfs';
 
@@ -312,7 +312,7 @@ export async function dropEntries(orgId: string, ids: string[]): Promise<number>
 
 // ── restore ───────────────────────────────────────────────────────────────
 
-export type RestoreInput = { namespace: string; key: string | null; restoreKeys: string[]; name: string; syncMode?: SyncMode };
+export type RestoreInput = { namespace: string; key: string | null; restoreKeys: string[]; name: string };
 
 /** The entry a restore starts from: the exact key, else the newest entry whose key starts with the first matching prefix. */
 export async function lookupEntry(orgId: string, namespace: string, key: string | null, restoreKeys: string[]): Promise<{ entry: CacheEntry; hit: Exclude<Hit, 'miss'> } | null> {
@@ -333,8 +333,8 @@ export async function lookupEntry(orgId: string, namespace: string, key: string 
 /**
  * A new volume named `name` for the caller: a fork of the matching entry, or
  * an empty block volume when nothing matches, so a client runs the same
- * steps either way and finds them done on a hit. A hit's volume keeps the
- * saved volume's sync mode; a miss is made in `syncMode`.
+ * steps either way and finds them done on a hit. Either is a drive volume
+ * (vol/service.ts SYNC_MODE).
  */
 export async function restoreEntry(orgId: string, author: Author, input: RestoreInput): Promise<{ hit: Hit; entry: CacheEntry | null; volume: VolumeRecord }> {
   if (!volumeCacheMaxBytes(orgId)) throw new VolConflict(404, 'not_found', 'no such route');
@@ -353,7 +353,7 @@ export async function restoreEntry(orgId: string, author: Author, input: Restore
     await db.update(volumeCacheEntries).set({ evictedAt: new Date(), evictReason: 'volume_missing' })
       .where(and(eq(volumeCacheEntries.id, found.entry.id), isNull(volumeCacheEntries.evictedAt)));
   }
-  const volume = await createVolume(orgId, { name: input.name, author, syncMode: input.syncMode, fsType: 'block' });
+  const volume = await createVolume(orgId, { name: input.name, author, fsType: 'block' });
   return { hit: 'miss', entry: null, volume };
 }
 

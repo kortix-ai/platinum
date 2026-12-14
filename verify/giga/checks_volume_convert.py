@@ -1,8 +1,7 @@
 """Convert a volume between block and shared from the API (docs/volumes.md, "Convert a volume between
 block and shared"). To shared: a written block volume in drive mode, a dry run, POST /convert {"to":
 "shared"}, GET /convert until it ends, then every file reads back byte for byte from the shared volume
-under the same name; a second move answers 409 already_shared, and a git-mode block volume is 409
-not_drive_mode. To block: the converted volume, changed on the shared side, converts back and reads the
+under the same name; a second move answers 409 already_shared, and legacy sync_mode hints create drives. To block: the converted volume, changed on the shared side, converts back and reads the
 shared side's files; a volume created shared converts to block with every file."""
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ def convert_drive_to_shared(ctx):
     """A block drive with five files moves onto a shared volume in place: the dry run is 200 eligible,
     the POST is 202 running, GET /convert ends done/converted with type sharedfs, GET /v1/volumes reads
     type sharedfs under the same id, and every file reads back with the same bytes. Converting it again
-    is 409 already_shared; a git-mode block volume is 409 not_drive_mode."""
+    is 409 already_shared; legacy sync_mode hints create drives."""
     with _VOL:
         vols = Vols(ctx)
         try:
@@ -57,10 +56,9 @@ def _convert(ctx, vols):
     if code != 409 or (b or {}).get("code") != "already_shared":
         raise Fail(f"second convert -> {code}: {str(b)[:200]}")
 
-    git, _ = vols.make("convgit", type="block", sync_mode="git")
-    code, b, _ = ctx.req("POST", f"/v1/volumes/{git}/convert", {"to": "shared"}, retry_503=False)
-    if code != 409 or (b or {}).get("code") != "not_drive_mode":
-        raise Fail(f"convert of a git-mode volume -> {code}: {str(b)[:200]}")
+    _, legacy = vols.make("convgit", type="block", sync_mode="git")
+    if legacy.get("sync_mode") != "drive":
+        raise Fail("legacy mode hint did not create a drive")
 
 
 def _convert_to(ctx, v, made, to, fs_type, timer):

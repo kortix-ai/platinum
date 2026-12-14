@@ -348,6 +348,7 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	initVolumeBootCheck()
 	// Preparation may overlap faulting in the control pages, but no request
 	// can run until the same best-effort lock as before has finished. This
 	// also covers the inherited-listener path during an agent upgrade.
@@ -541,6 +542,12 @@ func handle(c net.Conn) {
 			}
 			return
 		}
+		// Before the streaming verbs take over the connection. Close after
+		// refusal so any trailing payload cannot be parsed as another request.
+		if userVolumeOp(r.Op) && bootVolumes.pending() {
+			_ = writeJSON(c, resp{Error: volErrVolumeBusy + ": an attached volume is not mounted after boot; restart the sandbox from the control plane"})
+			return
+		}
 		// pty + file modes hijack the connection — after handshake reply, raw bytes flow.
 		if r.Op == "pty" {
 			handlePTY(c, r)
@@ -607,7 +614,10 @@ func handle(c net.Conn) {
 			// is NOT the same as the in-VM runtime being ready — so we also
 			// attach the runtime's own readiness (best-effort, loopback HTTP).
 			out = resp{OK: true}
-			if ready, reason := probeRuntimeReady(); ready != nil {
+			if bootVolumes.pending() {
+				out.RuntimeReady = new(bool)
+				out.RuntimeReason = "volume_not_mounted"
+			} else if ready, reason := probeRuntimeReady(); ready != nil {
 				out.RuntimeReady = ready
 				out.RuntimeReason = reason
 			}

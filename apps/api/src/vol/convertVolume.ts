@@ -18,7 +18,6 @@
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { oneSyncMode } from '../config';
 import { auditRaw } from '../audit';
 import type { VolumeRecord } from './commits';
 import { convertDrive, driveCheck, rollbackCheck, rollbackDrive, type DriveCheck, type D2sOutcome } from './driveToShared';
@@ -72,9 +71,8 @@ export async function convertRefusal(vol: VolumeRecord, to: ConvertTarget): Prom
   if (!c) return null;
   switch (c.code) {
     case 'not_drive_mode':
-      return new VolConflict(409, 'not_drive_mode', oneSyncMode(vol.orgId)
-        ? `volume ${vol.name} is in git sync mode; only a drive-mode volume can become a shared volume, and this organization's git-mode volumes are moved to drive mode by the platform, not from the API`
-        : `volume ${vol.name} is in git sync mode; only a drive-mode volume can become a shared volume. Switch it first with PATCH /v1/volumes/${vol.name} {"sync_mode": "drive"}`,
+      return new VolConflict(409, 'not_drive_mode',
+        `volume ${vol.name} is in legacy git sync mode. Detach it from all sandboxes and wait for Platinum to move it to drive mode before retrying.`,
         { sync_mode: vol.syncMode });
     case 'own_retention':
       return new VolConflict(409, 'own_retention', `volume ${vol.name} has its own history retention, which a shared volume cannot keep (it keeps history on the default policy). Remove it first with PATCH /v1/volumes/${vol.name} {"retention": null}`);

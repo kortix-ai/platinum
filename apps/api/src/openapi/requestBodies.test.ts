@@ -60,11 +60,11 @@ test('PATCH /v1/volumes/{v} publishes name, sync_mode, durability and retention,
   expect(required).toEqual([]);
 });
 
-test('POST and PUT /v1/volumes publish sync_mode, which both handlers read unless the org has one sync mode, and retention', () => {
+test('POST and PUT /v1/volumes publish sync_mode (deprecated, accepted and ignored) and retention', () => {
   const volumes = src('api/volumes.ts');
-  expect(volumes).toContain('parseSyncMode(body?.sync_mode)');
+  expect(volumes).not.toContain('parseSyncMode');
+  // PUT reads it only to ask for a block volume when it names "git".
   expect(volumes).toContain("body.sync_mode ?? c.req.query('sync_mode')");
-  expect(volumes).toContain('oneSyncMode(auth.orgId)');
   // Naming a mode also asks POST for a block volume.
   expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
   expect(volumes.match(/parseRetention\(body\.retention\)/g)?.length).toBe(2);

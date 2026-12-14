@@ -254,12 +254,11 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, sync_mode=None)` | `Volume`. Creates it when the name is free |
-| `create(name, sync_mode=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
+| `open(name, type=None)` | `Volume`. Creates it when the name is free |
+| `create(name, type=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
 | `get(name_or_id)` | `Volume` |
 | `list(limit=None, before=None, include_temporary=False)` | Iterate it for every volume, or call `.page()` for one page with `volumes` and `next_cursor` |
 | `rename(old_name, new_name)` | `Volume` |
-| `set_sync_mode(name_or_id, sync_mode)` | `Volume`. `sync_mode` is `drive` or `git` |
 | `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
 | `limits()` | The volume limits and usage of your organization |

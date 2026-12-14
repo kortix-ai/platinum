@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Deprecated
+- `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
+  volume of that type takes in other mounts' commits on its own.
+
 ## 0.11.1
 
 A create the API saved and then answered 503 is no longer sent again (#4377), as in the TypeScript SDK 0.13.2. Needs

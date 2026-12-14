@@ -583,9 +583,7 @@ function VolumeWorkbench({ api, ui, volume, initial, onBack, onChanged, onDelete
           h('dd', { className: 'text-right text-zinc-300 tabular-nums' }, usage.file_count.toLocaleString())),
         v?.region && h(React.Fragment, null,
           h('dt', { className: 'flex items-center gap-2 text-zinc-500' }, ic(MapPin, 13, 'text-zinc-600'), 'Region'),
-          h('dd', { className: 'text-right text-zinc-300 font-mono text-[12px]' }, v.region))),
-      // A shared volume is always live; sync modes are a block volume's.
-      v && !shared && h(SyncModeRow, { api, ui, v, onChanged: (nv: any) => { setV(nv); onChanged?.(); } })),
+          h('dd', { className: 'text-right text-zinc-300 font-mono text-[12px]' }, v.region)))),
     v !== null && h(SourceSection, { key: 'src-' + vid, api, ui, vol: vid, initial: v.source ?? null, onChanged: committed }),
     h(MountsSection, { api, ui, vol: vid, nonce, onChanged: committed }),
     h(RailSection, { icon: SquareTerminal, title: 'Mount in code', right: h(UiButton, {
@@ -1626,39 +1624,6 @@ function History({ api, ui, vol, head, nonce, onCommitted, onForked, onBrowse }:
           })),
     cursor && h('div', { className: 'pl-7' }, h(UiButton, { variant: 'secondary', onClick: more }, 'Load older commits')),
   );
-}
-
-// ── sync mode ───────────────────────────────────────────────────────────────
-
-const SYNC_MODES = [
-  { id: 'drive', label: 'Drive', points: ['Automatic', 'Instant', 'Keeps both'],
-    blurb: 'Syncs automatically: every sandbox sees changes within seconds, and a file two changed is kept twice.' },
-  { id: 'git', label: 'Git', points: ['Commit', 'Pull', 'History'],
-    blurb: 'You commit and pull: sandboxes see changes when they pull, and the last commit wins a file two changed.' },
-] as const;
-
-function SyncModeRow({ api, ui, v, onChanged }: any) {
-  const { confirm, toast } = ui;
-  const mode = v.sync_mode === 'drive' ? 'drive' : 'git';
-  const other = mode === 'drive' ? 'git' : 'drive';
-  const label = SYNC_MODES.find(m => m.id === mode)!.label;
-  const switchMode = async () => {
-    let row: any = null;
-    const ok = await confirm({
-      title: `Switch ${v.name} to ${SYNC_MODES.find(m => m.id === other)!.label}?`,
-      body: SYNC_MODES.find(m => m.id === other)!.blurb + ' Mounted sandboxes follow the new mode from their next change.',
-      confirmLabel: 'Switch',
-      action: () => api.patch(volPath(v.id), { sync_mode: other }, { quiet: true }).then((r: any) => { row = r; }).catch(rethrow),
-    });
-    if (!ok || !row) return;
-    toast.success(`${v.name} now syncs like ${other === 'drive' ? 'a drive' : 'git'}`);
-    onChanged(row);
-  };
-  return h('div', { className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
-    h('span', { className: 'text-zinc-500 shrink-0' }, 'Sync'),
-    h('span', { className: 'flex items-center gap-2 text-zinc-200' },
-      h('span', { title: SYNC_MODES.find(m => m.id === mode)!.blurb }, label),
-      h(UiButton, { variant: 'ghost', size: 'sm', onClick: switchMode }, 'Switch')));
 }
 
 // ── drive versions ──────────────────────────────────────────────────────────

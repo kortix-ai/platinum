@@ -685,7 +685,8 @@ class _VolumeBase:
 
     @property
     def sync_mode(self) -> str:
-        """``"drive"`` (syncs on its own, keeps both versions on a conflict) or ``"git"`` (commit and pull)."""
+        """``"drive"``: syncs on its own, keeps both versions on a conflict (every new volume).
+        ``"git"``: a volume made before that changes only on commit and pull, until it is converted."""
         return self._data.get("sync_mode") or "git"
 
     @property
@@ -839,7 +840,7 @@ class Volume(_VolumeBase):
         the run (``state == "running"``): read it with ``conversion()``.
         ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
         their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
-        (switch with ``update(sync_mode="drive")`` first), ``temporary_volume``,
+        (detach all mounts and wait for the platform to convert this legacy volume to drive), ``temporary_volume``,
         ``own_retention`` (set ``retention=None`` first), ``root_disk``,
         ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
         ``too_large``, ``block_head_gone``, ``convert_in_progress``; 503
@@ -1367,7 +1368,7 @@ class VolumeListing:
 
 
 def _sync_body(sync_mode: Optional[str]) -> Dict[str, Any]:
-    # The server validates the value (a bad one is a ValidationError, as in TS).
+    # Deprecated: the server accepts and ignores it (without a type it still asks for block).
     return {} if sync_mode is None else {"sync_mode": sync_mode}
 
 
@@ -1390,15 +1391,15 @@ class _Volumes:
     def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """The volume called ``name``, created if it does not exist.
 
-        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"`` or ``sync_mode`` is ``"git"``
-        (``"drive"`` alone does not ask for block here); with no ``type`` and no host serving shared
-        volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
-        ``sharedfs_unavailable``, and with ``sync_mode="git"`` a 400.
+        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"``; with no ``type`` and no host
+        serving shared volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
+        ``sharedfs_unavailable``.
 
         An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
-        back without an error (check :attr:`Volume.type`). With ``sync_mode``, an existing volume in
-        the other mode is a 409 ``sync_mode_mismatch``: switch it with :meth:`set_sync_mode`. Where
-        the operator has turned on one sync mode for your organization, ``sync_mode`` is ignored.
+        back without an error (check :attr:`Volume.type`).
+
+        ``sync_mode`` is deprecated and ignored by the API (``"git"`` still asks for a block volume
+        when no ``type`` is given).
 
         ``retention`` is the new volume's history retention (see :meth:`create`), for a ``"block"``
         volume: with no ``type`` it makes the new volume ``"block"``, and with ``type="sharedfs"`` it is a
@@ -1411,16 +1412,15 @@ class _Volumes:
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
-        ``type`` is ``"block"`` (a private copy per mount, shared by commits). ``sync_mode`` (``"drive"``
-        or ``"git"``) asks for a block volume; a block volume without one is ``"drive"``. Where the
-        operator has turned on one sync mode for your organization, its value is ignored.
+        ``type`` is ``"block"`` (a private copy per mount, shared by commits).
+        ``sync_mode`` is deprecated and ignored (given without a ``type``, it still asks for a block volume).
         ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
         block volume. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
         return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
     def set_sync_mode(self, name_or_id: str, sync_mode: str) -> Volume:
-        """Switch a volume between ``"drive"`` and ``"git"``. Where the operator has turned on one sync mode for your organization, this is accepted and changes nothing."""
+        """Deprecated: accepted and ignored; returns the volume unchanged."""
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:

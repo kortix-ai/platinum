@@ -172,11 +172,11 @@ pt vol log data                              # history, newest first
 
 | Command | What it does |
 | --- | --- |
-| `pt vol create <name> [--mode drive\|git]` | Creates a volume |
+| `pt vol create <name>` | Creates a volume |
 | `pt vol list [--all] [--limit n]` | Lists volumes. `--all` includes temporary ones |
 | `pt vol info <name>` / `pt vol mounts <name>` | Shows a volume / its live mounts |
 | `pt vol rename <old> <new>` | Renames a volume. Mounts keep working |
-| `pt vol mode <name> [drive\|git]` | Shows or changes the sync mode |
+| `pt vol mode <name>` | Shows the volume's `sync_mode` value |
 | `pt vol delete <name>` | Deletes a volume and its history. Refused while it is mounted |
 | `pt vol limits` | Shows the volume limits and usage of your organization |
 | `pt vol ls <NAME:/dir> [-r] [--at ref]` | Lists a folder, at head or at a commit or tag |

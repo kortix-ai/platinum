@@ -2164,8 +2164,8 @@ const NetworkSpec: JSON = {
   },
 };
 const syncMode: JSON = {
-  type: 'string', enum: ['drive', 'git'],
-  description: '"drive" (the default for new block volumes): live mounts take in each new commit file by file, on their own. "git": a mount takes others\' commits only on pull, which swaps the whole disk. Where the operator has turned on one sync mode for the organization, it is accepted and ignored: every new block volume is "drive", and a volume made before in "git" keeps it until it is converted; GET says which.',
+  type: 'string', deprecated: true,
+  description: 'Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block.',
 };
 const allowInternetAccess: JSON = { type: 'boolean', description: 'false blocks every outbound connection: the same as network {"deny_out": ["0.0.0.0/0"]}.' };
 
@@ -2611,7 +2611,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   },
   'PUT /v1/volumes/{v}': {
     type: 'object',
-    description: 'Open the volume named in the path, or create it as a block volume. A sync_mode that differs from an existing volume\'s is a 409 sync_mode_mismatch; omit it to open whatever exists. With one sync mode for the organization, sync_mode is accepted and ignored and an existing volume opens in whatever mode it has. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
+    description: 'Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window\'s days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.',
     properties: { sync_mode: syncMode, retention: { oneOf: [ref('VolumeRetention'), { type: 'null' }], description: 'For a create: the volume\'s own history retention.' } },
   },
   'POST /v1/volumes/{v}/source': ref('VolumeSourceInput'),
@@ -2622,7 +2622,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   } },
   'PATCH /v1/volumes/{v}': {
     type: 'object',
-    description: 'Any of name, sync_mode, durability and retention, in one update (vol/service.ts updateVolume). With one sync mode for the organization, sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
+    description: 'Any of name, durability and retention, in one update (vol/service.ts updateVolume). sync_mode is accepted and ignored. An empty body is a 400. A retention change writes a volume.update audit entry (the old and the new setting) before the answer; if that write fails, the change stands and the failure is logged. It applies at the next hourly retention run.',
     minProperties: 1,
     properties: {
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' },
@@ -2634,7 +2634,7 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PUT /v1/volumes/{v}/tags/{tag}': { type: 'object', properties: { commit: { type: 'string', description: 'A commit id, a tag, or "head" (default).' } } },
   'POST /v1/volumes/{v}/convert': {
     type: 'object',
-    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (switch it with PATCH sync_mode "drive" first), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
+    description: `${SMALL_BODY} Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to "shared" takes a block volume in drive sync mode; to "block" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.`,
     properties: {
       to: { type: 'string', enum: [...CONVERT_TARGETS] },
       dry_run: { type: 'boolean', description: 'Run the checks and start nothing: 200 eligible, or the refusal.' },

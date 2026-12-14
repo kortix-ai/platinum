@@ -20,7 +20,7 @@ import { audit } from '../audit';
 import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled, oneSyncMode } from '../config';
+import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless, hostCommandInsert } from '../hostCommandPolicy';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -35,12 +35,11 @@ import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
 import {
-  assertCountQuota, createVolume, parseSyncMode, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
+  assertCountQuota, createVolume, deleteTag, deleteVolume, forkVolume, history, listLegacyVolumes, listTags, listVolumes, liveMountCounts, putTag,
   updateVolume, resolveRef, resolveVolume, restorableCommit, restoreVolume, serializeCommit, serializeTag, serializeVolume, splitOverwritten, tagsFor, volumeFormat,
   type Author,
 } from '../vol/service';
 import { claimCommitObjects } from '../vol/gc';
-import { scheduleDriveSync } from '../vol/driveSync';
 import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
@@ -451,13 +450,9 @@ export const volumesRoute = new Hono<Env>()
     const temporary = boolField(body.temporary, 'temporary');
     const nameProblem = temporary ? null : volumeNameProblem(body?.name);
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
-    // sync_mode: the request's choice (absent: drive), unless the org has
-    // one sync mode (config.ts oneSyncMode), when it is accepted and ignored
-    // and a new block volume gets vol/service.ts SYNC_MODE. Naming it still
-    // asks for a block volume when no type is given (vol/sharedfs.ts parseFsType).
-    const one = oneSyncMode(auth.orgId);
-    const syncMode = one ? undefined : parseSyncMode(body?.sync_mode);
-    if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // sync_mode is accepted and ignored: a new block volume gets
+    // vol/service.ts SYNC_MODE. Naming it still asks for a block volume when
+    // no type is given (vol/sharedfs.ts parseFsType).
     // The volume's own history retention (vol/retention.ts): a 400 names the
     // rule. Naming it asks for a block volume, as sync_mode does.
     const retention = parseRetention(body.retention) ?? null;
@@ -509,8 +504,8 @@ export const volumesRoute = new Hono<Env>()
       if (limited) return limited;
       await testSource(source);
     }
-    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
-    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, ...(syncMode ? { sync_mode: syncMode } : {}), type: fsType, ...(retention ? { retention } : {}), ...(source ? { source: sourceAudit(source) } : {}) } });
+    const vol = await createVolume(auth.orgId, { name: body?.name, temporary, fsType, author: authorOf(auth), retention });
+    await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, temporary, type: fsType, ...(retention ? { retention } : {}), ...(source ? { source: sourceAudit(source) } : {}) } });
     if (!source) return c.json(serializeVolume(vol), 201);
     const view = await connectSource(auth.orgId, vol.id, source, actorId(auth), { tested: true });
     await audit(c, 'volume.source.connect', { resourceType: 'volume', resourceId: vol.id, metadata: sourceAudit(source) });
@@ -673,22 +668,17 @@ export const volumesRoute = new Hono<Env>()
     const auth = c.get('auth');
     const name = c.req.param('v');
     const body = await jsonObjectBody(c.req);
-    // With one sync mode (config.ts oneSyncMode) the sync_mode in the body or
-    // the query is accepted and ignored: a new volume gets vol/service.ts
-    // SYNC_MODE, and an existing one is opened in whatever mode it has (a
-    // volume made before keeps 'git' until the converter moves it), never a 409.
-    const one = oneSyncMode(auth.orgId);
-    const asked = one ? undefined : body.sync_mode ?? c.req.query('sync_mode');
-    const syncMode = one ? undefined : parseSyncMode(asked);
-    if (!one && !syncMode) return err(c, 400, 'bad_request', 'sync_mode must be "drive" or "git"');
+    // The sync_mode in the body or the query is accepted and ignored: a new
+    // volume gets vol/service.ts SYNC_MODE, and an existing one is opened in
+    // whatever mode it has (a volume made before keeps 'git' until the
+    // converter moves it), never a 409.
+    const asked = body.sync_mode ?? c.req.query('sync_mode');
     // The volume's own history retention, for a create; null or absent opens
     // whatever exists. One that names a retention gets a volume with that
-    // retention or a 409, as for sync_mode: an open never changes it. The
+    // retention or a 409: an open never changes it. The
     // compare is vol/retention.ts openMatches: the mode, a window's numbers,
     // and max_stored_bytes only when the open names it.
     const retention = parseRetention(body.retention) ?? null;
-    // Otherwise an open that names a sync_mode gets a volume in that mode or
-    // a 409, never silently the other one: the two modes sync very differently.
     const mismatch = (v: VolumeRecord) => {
       // A shared volume takes no setting at all (create and PATCH answer the same).
       if (retention && isSharedfs(v)) {
@@ -698,11 +688,7 @@ export const volumesRoute = new Hono<Env>()
         return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
           { retention: canonical(v.retention), requested: canonical(retention), volume_id: v.id });
       }
-      if (one) return null;
-      const have = (v.syncMode ?? 'git') as string;
-      return asked !== undefined && asked !== null && asked !== '' && have !== syncMode
-        ? new VolConflict(409, 'sync_mode_mismatch', `volume ${v.name} exists with sync_mode "${have}", not "${syncMode}"; change it with PATCH, or open it without sync_mode`, { sync_mode: have, requested: syncMode, volume_id: v.id })
-        : null;
+      return null;
     };
     const existing = await resolveVolume(auth.orgId, name);
     if (existing) {
@@ -726,10 +712,6 @@ export const volumesRoute = new Hono<Env>()
     }
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
-    // that an open naming sync_mode "drive" (the default every open of a drive
-    // sends) is an untyped open, so it gets a shared volume; only "git" asks
-    // for a block volume.
     // The create half, with volumes following placement: made where the org's
     // region-less sandboxes land, as a POST that names no region is.
     if (placed) {
@@ -739,6 +721,10 @@ export const volumesRoute = new Hono<Env>()
         if (regional) return regional;
       }
     }
+    // The type as a POST create picks it (vol/sharedfs.ts createFsType), except
+    // that an open naming sync_mode "drive" (the default every open of a drive
+    // sends) is an untyped open, so it gets a shared volume; "git" still asks
+    // for a block volume (the mode itself is ignored: the volume is drive).
     const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
@@ -746,8 +732,8 @@ export const volumesRoute = new Hono<Env>()
         { retryable: true, retry_after: 30 });
     }
     try {
-      const vol = await createVolume(auth.orgId, { name, syncMode: syncMode ?? undefined, fsType, author: authorOf(auth), retention });
-      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(syncMode ? { sync_mode: syncMode } : {}), ...(retention ? { retention } : {}) } });
+      const vol = await createVolume(auth.orgId, { name, fsType, author: authorOf(auth), retention });
+      await audit(c, 'volume.create', { resourceType: 'volume', resourceId: vol.id, metadata: { name: vol.name, via: 'open', type: fsType, ...(retention ? { retention } : {}) } });
       return c.json(serializeVolume(vol), 201);
     } catch (e) {
       // Lost a create race to another open of the same name: that one is ours too.
@@ -814,15 +800,14 @@ export const volumesRoute = new Hono<Env>()
   .patch('/:v', wrap(async (c) => {
     const vol = await loadVolume(c);
     const body = await jsonObjectBody(c.req, { allowEmpty: false });
-    // With one sync mode (config.ts oneSyncMode) sync_mode is accepted and
-    // ignored (vol/service.ts updateVolume): a body of only sync_mode changes
-    // nothing and answers 200.
+    // sync_mode is accepted and ignored (vol/service.ts updateVolume): a body
+    // of only sync_mode changes nothing and answers 200.
     if (body.name === undefined && body.sync_mode === undefined && body.durability === undefined && body.retention === undefined) {
-      return err(c, 400, 'bad_request', 'nothing to update: send name, sync_mode, durability and/or retention');
+      return err(c, 400, 'bad_request', 'nothing to update: send name, durability and/or retention');
     }
-    // One validated update: a refused rename leaves the sync_mode, the
-    // durability and the retention of the same request unapplied.
-    const r = await updateVolume(vol, { name: body.name, syncMode: body.sync_mode, durability: body.durability, retention: body.retention });
+    // One validated update: a refused rename leaves the durability and the
+    // retention of the same request unapplied.
+    const r = await updateVolume(vol, { name: body.name, durability: body.durability, retention: body.retention });
     if (r.retentionChanged) {
       // From never_expire to a window: the next retention run expires what
       // falls outside it. The entry keeps what the volume had.
@@ -832,10 +817,6 @@ export const volumesRoute = new Hono<Env>()
     }
     if (r.durabilityChanged) {
       await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { durability: r.row.durability } });
-    }
-    if (r.syncModeChanged) {
-      await audit(c, 'volume.update', { resourceType: 'volume', resourceId: vol.id, metadata: { sync_mode: r.row.syncMode } });
-      if (r.row.syncMode === 'drive') void scheduleDriveSync(vol.id);
     }
     if (r.renamed) await audit(c, 'volume.rename', { resourceType: 'volume', resourceId: vol.id, metadata: { from: vol.name, to: r.row.name } });
     // The setting is per volume, the level per mount: say what the mounts get.

@@ -10,7 +10,7 @@ import { bootImageMountColumns, bootImageMountWhere, type BootImageMount } from 
 import { inOrder, refusalDetail, refuseWhen } from '../db/pipeline';
 import { dbGlobal } from '../db/global';
 import { hosts, sandboxes, templates, volumes, volumeCommits, volumeMounts, volumeNodeReplicas, volumeSubimages } from '../db/schema';
-import { K, oneSyncMode, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
+import { K, retiredBool, retiredNumber, rootDiskCapGb, volAsyncIndexEnabled, volLimits, volPrewarmEnabled, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volumeMountPathsOverlap, VolPathError, apiPath } from './paths';
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
@@ -1226,14 +1226,10 @@ export const syncSubimageServed = { behind: 0 };
  * no departing writer to wait for. It shows its commit and nothing else: it
  * is never a view (volMountPayload), and volume.sync and the drive log pass
  * it over (driveSync.ts enqueueStale, driveLog.ts). A drive volume takes one
- * only when its org has one sync mode (config.ts oneSyncMode), where every
- * new volume is drive and refusing would take mounting history away;
- * otherwise a drive volume is refused, because its read-only mounts are
- * views caught up with the head file by file. A pinned mount already open
- * keeps working either way: a restart re-reads its row (pinnedRefFor), not this.
+ * like any other: every new volume is drive, and refusing would take
+ * mounting history away. A restart re-reads its row (pinnedRefFor), not this.
  */
 async function preparePinned(vol: VolumeRecord, s: MountSpec, subimageWaitMs: number, optional = false): Promise<PreparedMount> {
-  if (vol.syncMode === 'drive' && !oneSyncMode(vol.orgId)) throw new VolConflict(409, 'conflict', `volume ${vol.name} syncs as a drive; mount its head instead of a ref`);
   const c = await resolveRef(vol, s.ref);
   if (!c) throw new VolConflict(404, 'ref_not_found', `${s.ref} is not a tag or commit of volume ${vol.name}`, { volume: vol.name, ref: s.ref });
   if (c.subPath) throw new VolConflict(409, 'conflict', `commit ${c.id} holds only a sub_path mount's subdirectory; mount a tag or a commit of the whole volume`);
@@ -2078,10 +2074,10 @@ export function mountPolicy(orgId: string, hostVolV = 0, root = false, format = 
  * carries the work RPO. An exclusive mount runs git semantics whatever the
  * volume's sync mode (volMountPayload sends it no drive sync or drive log).
  */
-export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, syncMode?: string | null): boolean {
+export function singleWriterMount(row: { mountPath: string; readOnly: boolean; subPath: string; exclusive?: boolean | null }, _syncMode?: string | null): boolean {
   if (row.readOnly || row.subPath) return false;
-  if (row.exclusive === true) return true;
-  return row.mountPath === '/' && syncMode !== 'drive';
+  // An existing data volume used as a root keeps its stored sync mode.
+  return row.exclusive === true || row.mountPath === '/';
 }
 
 /**
