@@ -4,9 +4,8 @@ package metad
 //
 // Counters. A fork starts with its source's files and bytes as of its fork
 // stamp. At the head those are the source's counters; at an earlier point
-// they are counted from the tree as of it (countAt), up to countScanMax
-// inodes. A bigger volume answers what the saved version at that point
-// recorded, and is refused when none did.
+// they are counted from the tree as of it (countAt). A big volume takes
+// what the saved version at that point recorded, when it did.
 //
 // Stored bytes follow the block volumes' rule (apps/api vol/service.ts
 // sweepForkLanding): what several volumes share is counted once, on the
@@ -32,8 +31,11 @@ import (
 )
 
 var (
-	// countScanMax: the most inodes a fork or a snapshot at a point counts.
-	countScanMax int64 = 100_000
+	// countScanMax: past this many inodes a fork at a point takes what the
+	// saved version recorded, if it did (it can be off by the writes that
+	// landed while it was saved). countScanLimit: the most one counts.
+	countScanMax   int64 = 100_000
+	countScanLimit int64 = 5_000_000
 	// viewCacheMax: chunk names (8 bytes each) kept for all forks of a metad.
 	viewCacheMax = 8 << 20
 	// payerTTL: how long the fork that pays for a deleted volume is remembered.
@@ -267,30 +269,21 @@ func (v *Volume) countPoint(at []byte) (*pointCount, error) {
 		}
 		// what a saved version of the same point recorded, if one did
 		var rec pointCount
-		for _, s := range readSnaps(tx, v.k) {
-			if s.Stamp == stampHex(at) && (s.Files != 0 || s.Bytes != 0) {
-				rec = pointCount{s.Files, s.Bytes}
-			}
-		}
+		rec.files, rec.bytes = recordedAt(tx, v.k, at)
 		return &rec, nil
 	})
 	if err != nil || r == nil {
 		return nil, err
 	}
 	rec := r.(*pointCount)
-	if rec.files <= countScanMax {
-		f, b, err := v.countAt(at, countScanMax)
-		if err == nil {
-			return &pointCount{f, b}, nil
-		}
-		if !errors.Is(err, errTooManyInodes) {
-			return nil, err
-		}
+	if rec.files > countScanMax {
+		return rec, nil
 	}
-	if rec.files == 0 && rec.bytes == 0 {
-		return nil, errTooManyInodes
+	f, b, err := v.countAt(at, countScanLimit)
+	if err != nil {
+		return nil, err
 	}
-	return rec, nil
+	return &pointCount{f, b}, nil
 }
 
 func (v *Volume) isFork() bool { return len(v.chain) > 1 }

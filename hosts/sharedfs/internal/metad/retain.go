@@ -42,7 +42,8 @@ import (
 type snapMeta struct {
 	Ns   int64  `json:"ns"`
 	Kind string `json:"k,omitempty"`
-	// the volume's statfs counters at its stamp
+	// the volume's statfs counters when it was made (one at an earlier
+	// point carries another's of that point, or none)
 	Files int64 `json:"f,omitempty"`
 	Bytes int64 `json:"b,omitempty"`
 }
@@ -101,9 +102,7 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 	}
 	now := time.Now().UnixNano()
 	var files, nbytes int64
-	var r any
-	var stamp []byte
-	snap := func(tx Tx, pc *pointCount) (any, error) {
+	snap := func(tx Tx) (any, error) {
 		if !replace && must(tx.Get(v.k.snap(name))) != nil {
 			return nil, fail(wire2.EEXIST, "snapshot %s exists", name)
 		}
@@ -130,17 +129,17 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 			return nil, err
 		}
 		var err error
-		if m.Files, m.Bytes, err = countersAt(tx, v.k, at, head, pc); err != nil {
-			return nil, err
+		if m.Files, m.Bytes, err = countersAt(tx, v.k, at, head, nil); errors.Is(err, errCountMoved) {
+			// not counted here: a checkpoint of a busy volume comes this way
+			// every time. What another snapshot of the point recorded, or none
+			// (0, 0: the control plane counts it when someone lists it)
+			m.Files, m.Bytes = recordedAt(tx, v.k, at)
 		}
 		put()
 		tx.Set(v.k.snap(name), at)
 		return at, nil
 	}
-	n, err := v.atPoint(at, func(pc *pointCount) (n int, err error) {
-		r, stamp, n, err = v.srv.kv.Update(func(tx Tx) (any, error) { return snap(tx, pc) })
-		return n, err
-	})
+	r, stamp, n, err := v.srv.kv.Update(snap)
 	if err != nil {
 		return resultL(nil, err), n
 	}
@@ -155,6 +154,17 @@ func (v *Volume) snapshotOpt(name, kind string, at []byte, replace bool) (*wire2
 // errCountMoved: the volume changed after countPoint found its counters of
 // now good for the point: count again (atPoint).
 var errCountMoved = errors.New("the volume changed while it was counted")
+
+// recordedAt: the counters a snapshot of the point at recorded (0, 0: none did).
+func recordedAt(tx Tx, k *keys, at []byte) (int64, int64) {
+	st := stampHex(at)
+	for _, s := range readSnaps(tx, k) {
+		if s.Stamp == st && (s.Files != 0 || s.Bytes != 0) {
+			return s.Files, s.Bytes
+		}
+	}
+	return 0, 0
+}
 
 // countersAt: the volume's counters (files, bytes) as of at, for a snapshot
 // or a fork made there. The counters are kept for now only, so they are the
@@ -179,7 +189,7 @@ func (v *Volume) atPoint(at []byte, do func(*pointCount) (int, error)) (n int, e
 	for try := 0; try < 5; try++ {
 		pc, cerr := v.countPoint(at)
 		if errors.Is(cerr, errTooManyInodes) {
-			return n, fail(wire2.EINVAL, "this volume holds too many files to go back to a point that is not a saved version; pick a saved version")
+			return n, fail(wire2.EINVAL, "this volume holds too many files to branch from that version; branch from the latest files")
 		} else if cerr != nil {
 			return n, cerr
 		}
