@@ -50,6 +50,10 @@ SETTLE_S = 25              # app_config refreshes every 20 s on every control-pl
 LIVE_WAIT_S = 1200         # a new live template is used once a host's seed baker captured it (Dev, 2026-12-14,
                            # right after a deploy rebuilt the headless template: 11-14 min)
 TIMED = 3                  # creates timed per arm
+REFUSED_CREATES = 3        # creates refused for the image's profile before the check takes it as the image's
+# The one profile audit failure taken as a refusal, not a failure (tracked: the image's Chromium makes a GCM
+# check-in in the builder, Chromium 155, 2026-12-14). Any other reason, or none, still fails.
+KNOWN_REFUSAL = "a GCM check-in"
 
 # Inside a clone, once released: what its Chromium draws at random, read on its own DevTools port.
 _RNG_JS = r"""
@@ -215,16 +219,17 @@ def restart_reasons(guest):
 
 class Refused(Exception):
     """The live image itself was refused by its guest for a reason no create can change: its profile
-    failed the builder's audit (image.ts LIVE_SH live-unsafe), so every restore of it starts a fresh
-    Chromium. What it guards is then the refusal: no client ever gets the image's Chromium."""
+    failed the builder's audit (image.ts LIVE_SH live-unsafe) with the known reason (KNOWN_REFUSAL), so
+    every restore of it starts a fresh Chromium. What it guards is then the refusal: no client ever gets
+    the image's Chromium."""
     def __init__(self, guest):
         super().__init__(guest.get("unsafe") or "the image's profile")
         self.guest = guest
 
 
 def _refused(ctx, e, any_cpu):
-    """A live image whose profile its audit refused: every create restarted (asserted by the caller's
-    create), and under the any-CPU grant the guest reseeded before it decided."""
+    """A live image whose profile its audit refused (REFUSED_CREATES creates in a row, none live), and
+    under the any-CPU grant the guest reseeded before it decided."""
     g = e.guest
     if any_cpu and not reseeded(g):
         raise Fail(f"a restore under the any-CPU grant did not say it reseeded: {g['log']}")
@@ -348,7 +353,10 @@ def _connect_now(ctx, b):
 def _until_live(ctx, name, deadline, bids):
     """Default creates until one resumed a live Chromium (a new live template serves once a host's
     seed baker captured it): (browser, create ms, guest facts, first CDP ms), or None past the
-    deadline. Each create's client connects first, the moment it answers."""
+    deadline. Each create's client connects first, the moment it answers. A create whose image its
+    guest refused for the known profile reason is counted, and creates go on (each host captures an
+    image of its own): REFUSED_CREATES of them, or the deadline with one, and none live, raise Refused."""
+    refused = []
     while True:
         b, ms = _create_browser(ctx, {"name": name}, "a default create with live images on")
         bids.append(b["id"])
@@ -357,12 +365,16 @@ def _until_live(ctx, name, deadline, bids):
         if resumed_live(g):
             return b, ms, g, first
         why = restart_reasons(g)
-        if why == ["profile"]:
-            raise Refused(g)
-        if why is not None:
-            raise Fail(f"a default create restored a live image and restarted its Chromium: {g['log']}")
+        if why == ["profile"] and str(g.get("unsafe") or "").startswith(KNOWN_REFUSAL):
+            refused.append(g)
+            if len(refused) >= REFUSED_CREATES:
+                raise Refused(g)
+        elif why is not None:
+            raise Fail(f"a default create restored a live image and restarted its Chromium: {g['log']} (profile: {g.get('unsafe')!r})")
         _delete_browser(ctx, b["id"])
         if time.monotonic() > deadline:
+            if refused:
+                raise Refused(refused[-1])
             return None
         time.sleep(20)
 

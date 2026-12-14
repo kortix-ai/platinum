@@ -38,6 +38,8 @@ class LiveImageChecks(unittest.TestCase):
         self.assertEqual(c.restart_reasons({"log": ["x", "[pt-browser] restored from a live image: restart vendor:AuthenticAMD no-rdrand"]}),
                          ["vendor:AuthenticAMD", "no-rdrand"])
         self.assertEqual(str(c.Refused({"unsafe": "a GCM check-in (000003.log)"})), "a GCM check-in (000003.log)")
+        self.assertTrue("a GCM check-in (000003.log, CURRENT)".startswith(c.KNOWN_REFUSAL))
+        self.assertFalse("a UMA client id (client_id2)".startswith(c.KNOWN_REFUSAL))
         self.assertEqual(c._kv("unsafe=a GCM check-in (000003.log, CURRENT) \n")["unsafe"], "a GCM check-in (000003.log, CURRENT)")
 
     def test_the_overrides_are_put_back_as_they_were(self):
