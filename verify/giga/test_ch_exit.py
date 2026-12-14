@@ -1,19 +1,28 @@
 """Offline controls for the live lane check; not a claim of a live VMM crash run."""
 import unittest
+from contextlib import nullcontext
+import io
+import json
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import checks_ch_exit as c
-from core import Fail, Skip, REGISTRY
+from core import Fail, Skip, REGISTRY, Ctx, Target
+from dynamic_cases import Guard, Incomplete
 
 
 class CHExitCheck(unittest.TestCase):
     def ctx(self, evidence="pid=123 exit status 0", severity="error"):
         ctx = Mock()
         ctx.t = SimpleNamespace(api="http://lane.invalid", meta={"lane": True}, allow=("destructive",))
+        ctx.cleanup_phase.side_effect = lambda **kw: nullcontext()
         ctx.run_id = "owned"
         ctx.create.return_value = ("sbx_owned", 1)
         def req(method, path, body=None, **kw):
+            if path == "/internal/admin/config.json":
+                return 200, {"config": [{"key": c.FLAG, "value": False}]}, 1
             if method == "PUT":
                 return 200, {"old": False}, 1
             if method == "POST":
@@ -26,6 +35,33 @@ class CHExitCheck(unittest.TestCase):
         with patch.object(c, "_admin_key", return_value="synthetic-test-key"), patch.object(c.time, "sleep"), \
                 patch.object(c.g, "state_of", return_value="failed-start"):
             c.ch_exit_evidence(ctx)
+
+    def test_real_client_restores_after_deadline_cancel_or_lost_enable_reply(self):
+        for mode in ("deadline", "cancel", "lost"):
+            with self.subTest(mode=mode):
+                ctx = Ctx(Target("lane", "http://lane.invalid", "synthetic", allow=("destructive",), meta={"lane": True}), "owned")
+                cancel = threading.Event()
+                ctx._case_guard = Guard(time.monotonic() + 100, cancel)
+                ctx._case_local = threading.local()
+                ctx._case_cleanup_guard = lambda timeout=None: Guard(time.monotonic() + (timeout or 30))
+                puts = []
+                class Response(io.BytesIO):
+                    status = 200
+                def transport(req, **kw):
+                    if req.method == "GET":
+                        return Response(json.dumps({"config": [{"key": c.FLAG, "value": False}]}).encode())
+                    value = json.loads(req.data)["value"]
+                    puts.append(value)
+                    if value:
+                        if mode == "deadline": ctx._case_guard.deadline = time.monotonic() - 1
+                        if mode == "cancel": cancel.set()
+                        if mode == "lost": raise OSError("reply lost after commit")
+                    return Response(b'{}')
+                with patch.object(c, "_admin_key", return_value="synthetic-test-key"), patch.object(c.time, "sleep"), \
+                        patch("urllib.request.urlopen", side_effect=transport):
+                    with self.assertRaises((Incomplete, Fail)):
+                        c.ch_exit_evidence(ctx)
+                self.assertEqual(puts, [True, False])
 
     def test_registered_serial_destructive(self):
         spec = REGISTRY["hosts.ch_exit_evidence"]

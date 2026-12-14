@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import gutil as g
 from checks_meta import _admin_key
+from checks_inference import _config_value
 from core import Fail, Skip, check
 
 FLAG = "flags.ch_exit_evidence"
@@ -23,11 +24,13 @@ def ch_exit_evidence(ctx):
         raise Skip("needs the lane's operator credential to switch the flag and read its own event")
     headers = {"Authorization": f"Bearer {key}"}
     path = f"/internal/admin/config/{FLAG}"
-    code, body, _ = ctx.req("PUT", path, {"value": True}, headers=headers, retry_503=False)
-    if code != 200 or not isinstance(body, dict) or not isinstance(body.get("old"), bool):
-        raise Fail(f"enabling CH exit evidence answered HTTP {code}, without a prior boolean")
-    old = body["old"]
+    old = _config_value(ctx, key, FLAG)
+    if not isinstance(old, bool):
+        raise Fail("CH exit evidence has no prior boolean value")
     try:
+        code, _, _ = ctx.req("PUT", path, {"value": True}, headers=headers, retry_503=False)
+        if code != 200:
+            raise Fail(f"enabling CH exit evidence answered HTTP {code}")
         # Config refresh 20 s plus the host's next 5 s heartbeat.
         time.sleep(30)
         sid, _ = ctx.create(name=f"pdev-krtx-3466-{ctx.run_id}")
@@ -56,6 +59,8 @@ def ch_exit_evidence(ctx):
             time.sleep(1)
         raise Fail("owned guest powered off but its failed-start and ch_died evidence did not arrive within 90 s")
     finally:
-        code, _, _ = ctx.req("PUT", path, {"value": old}, headers=headers, retry_503=False)
-        if code != 200:
-            raise Fail(f"restoring CH exit evidence flag answered HTTP {code}")
+        # A check deadline/cancellation must not veto its bounded teardown.
+        with ctx.cleanup_phase(timeout=30):
+            code, _, _ = ctx.req("PUT", path, {"value": old}, headers=headers, timeout=30, retry_503=False)
+            if code != 200:
+                raise Fail(f"restoring CH exit evidence flag answered HTTP {code}")

@@ -76,7 +76,7 @@
   "not_measured": [
     {
       "what": "dynamic test live execution: hosts.ch_exit_evidence",
-      "why": "Registered destructive serial lane check creates and powers off only its own guest, reads its durable event and restores the flag. This session has no dedicated lane or admin credential; only its offline controls and the real local route ran."
+      "why": "Registered destructive serial lane check creates and powers off only its own guest, reads its durable event and restores the flag. This session has no dedicated lane or admin credential; only its 6 offline controls and the real local route ran."
     },
     {
       "what": "pre-prod gate and deployed changed-behavior eval",
