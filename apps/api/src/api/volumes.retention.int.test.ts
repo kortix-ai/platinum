@@ -120,7 +120,7 @@ dbTest('a bad setting is a 400 and creates nothing; on a shared volume it is a 4
   }
   const shared = await send('POST', '', { name: name('shared'), type: 'sharedfs', retention: { mode: 'never_expire' } });
   expect(shared.status).toBe(400);
-  expect(((await shared.json()) as any).error).toMatch(/retention applies to block volumes only/);
+  expect(((await shared.json()) as any).error).toMatch(/retention applies to Disks only/);
   const [n] = await pg`SELECT count(*)::int AS n FROM volumes WHERE org_id = ${org} AND name LIKE ${'ret-%'} AND name IN ${pg([
     name('zero-days'), name('no-keep'), name('huge-budget'), name('bad-mode'), name('string'), name('shared')])}`;
   expect(n!.n).toBe(0);
@@ -170,7 +170,7 @@ dbTest('open-by-name: creates with the setting; an existing volume is never chan
   const sob = await so.json() as any;
   expect(so.status).toBe(400);
   expect(sob.code).toBe('bad_request');
-  expect(sob.error).toMatch(/retention applies to block volumes only/);
+  expect(sob.error).toMatch(/retention applies to Disks only/);
   expect((await send('PUT', `/${name('shared-open')}`, {})).status).toBe(200);
 }, 60_000);
 
@@ -215,7 +215,7 @@ dbTest('PATCH changes the setting, writes the audit entry, and drops the retenti
            VALUES (${sharedId}, ${org}, ${name('shared-patch')}, 'vol', 'vold', 'volume', 'available', 10, ${10 * GIB}, 'sharedfs')`;
   const s = await send('PATCH', `/${sharedId}`, { retention: { mode: 'never_expire' } });
   expect(s.status).toBe(400);
-  expect(((await s.json()) as any).error).toMatch(/retention applies to block volumes only/);
+  expect(((await s.json()) as any).error).toMatch(/retention applies to Disks only/);
   expect((await send('PATCH', `/${sharedId}`, { retention: null })).status).toBe(200);
   // A PATCH that names no retention is not held to block volumes: the shared volume is renamed.
   const renamed = await send('PATCH', `/${sharedId}`, { name: name('shared-renamed') });

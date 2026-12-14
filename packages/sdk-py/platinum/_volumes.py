@@ -234,9 +234,9 @@ class VolumeMountSpec:
     def share(self, mode: str, fallback: Optional[str] = None) -> "VolumeMountSpec":
         """Name a share mode: ``"node"`` or ``"private"``. Accepted for
         compatibility and ignored, as is ``fallback`` (``"refuse"`` or
-        ``"private"``): a block volume mount is always private (its own disk)
+        ``"private"``): a Disk mount is always private (its own copy)
         and counts toward ``max_mounts_per_sandbox``, ``"node"`` included; a
-        sharedfs volume mount is always shared (see the mount's
+        Drive mount is always shared (see the mount's
         ``share_effective``)."""
         fb = self.share_fallback if fallback is None else _share_fallback(fallback)
         return VolumeMountSpec(self.volume, self.subdir_path, self.is_read_only, _share_mode(mode), fb, self.is_required)
@@ -685,18 +685,18 @@ class _VolumeBase:
 
     @property
     def sync_mode(self) -> str:
-        """``"drive"``: syncs on its own, keeps both versions on a conflict (every new volume).
-        ``"git"``: a volume made before that changes only on commit and pull, until it is converted."""
+        """How a Disk syncs; not its type. ``"drive"``: on its own, keeping both versions on a conflict
+        (every new volume). ``"git"``: an older volume that changes only on commit and pull, until it is converted."""
         return self._data.get("sync_mode") or "git"
 
     @property
     def type(self) -> str:
-        """``"sharedfs"`` or ``"block"``, fixed at create (an older control plane names none: block)."""
+        """``"sharedfs"`` (a Drive) or ``"block"`` (a Disk), fixed at create (an older control plane names none: block)."""
         return self._data.get("type") or "block"
 
     @property
     def retention(self) -> Optional[Dict[str, Any]]:
-        """The block volume's own history retention: ``{"mode": "never_expire"}`` (optionally with
+        """The Disk's own history retention: ``{"mode": "never_expire"}`` (optionally with
         ``max_stored_bytes``) or ``{"mode": "window", "days": D, "keep_last": K}``. ``None``: the
         default policy (also from an older control plane, which names none)."""
         return self._data.get("retention")
@@ -833,14 +833,14 @@ class Volume(_VolumeBase):
         return dict(c)
 
     def convert(self, to: str, *, dry_run: bool = False) -> Dict[str, Any]:
-        """Convert this volume between block and shared, live and in place: the
+        """Convert this volume between a Disk and a Drive, live and in place: the
         same id, name, size and mount paths; running sandboxes are switched
-        without a restart. ``"shared"`` takes a block volume in drive sync mode;
-        ``"block"`` takes a shared volume. Returns
+        without a restart. ``"shared"`` makes a Disk a Drive;
+        ``"block"`` makes a Drive a Disk. Returns
         the run (``state == "running"``): read it with ``conversion()``.
         ``dry_run=True`` runs the checks and starts nothing. Refusals raise with
         their code: 409 ``already_shared``, ``already_block``, ``not_drive_mode``
-        (detach all mounts and wait for the platform to convert this legacy volume to drive), ``temporary_volume``,
+        (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), ``temporary_volume``,
         ``own_retention`` (set ``retention=None`` first), ``root_disk``,
         ``exclusive_mount``, ``guest_cannot_share``, ``host_cannot_share``,
         ``too_large``, ``block_head_gone``, ``convert_in_progress``; 503
@@ -1391,31 +1391,31 @@ class _Volumes:
     def open(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
         """The volume called ``name``, created if it does not exist.
 
-        A new volume is ``"sharedfs"`` unless ``type`` is ``"block"``; with no ``type`` and no host
-        serving shared volumes it is ``"block"``. ``type="sharedfs"`` where no host serves them is a 503
+        A new volume is a Drive (``"sharedfs"``) unless ``type`` is ``"block"`` (a Disk); with no ``type`` and no host
+        serving Drives it is a Disk. ``type="sharedfs"`` where no host serves them is a 503
         ``sharedfs_unavailable``.
 
         An existing volume opens as it is: ``type`` is ignored, so a volume of the other type comes
         back without an error (check :attr:`Volume.type`).
 
-        ``sync_mode`` is deprecated and ignored by the API (``"git"`` still asks for a block volume
+        ``sync_mode`` is deprecated and ignored by the API (``"git"`` still asks for a Disk
         when no ``type`` is given).
 
-        ``retention`` is the new volume's history retention (see :meth:`create`), for a ``"block"``
-        volume: with no ``type`` it makes the new volume ``"block"``, and with ``type="sharedfs"`` it is a
+        ``retention`` is the new volume's history retention (see :meth:`create`), for a Disk:
+        with no ``type`` it makes the new volume a Disk, and with ``type="sharedfs"`` it is a
         400. An open never changes it: it compares the mode, a window's ``days`` and ``keep_last``, and
         ``max_stored_bytes`` only when you name it. Another setting is a 409 ``retention_mismatch``
-        (change it with :meth:`set_retention`); an existing shared volume is a 400."""
+        (change it with :meth:`set_retention`); an existing Drive is a 400."""
         if _VOLUME_ID.match(str(name or "")):
             return self.get(name)  # an id names an existing volume: missing is a 404, not a create
         return Volume(self._c, self._c.request("PUT", f"/v1/volumes/{_volume_segment(name)}", json={**_type_body(type, sync_mode), **_retention_body(retention)}))
 
     def create(self, name: str, *, type: Optional[str] = None, sync_mode: Optional[str] = None, retention: Optional[Dict[str, Any]] = None) -> Volume:
-        """Create a volume: ``"sharedfs"`` (one live file system every mount shares, no commits) unless
-        ``type`` is ``"block"`` (a private copy per mount, shared by commits).
-        ``sync_mode`` is deprecated and ignored (given without a ``type``, it still asks for a block volume).
-        ``retention`` (a block volume's own history retention, see :meth:`set_retention`) asks for a
-        block volume. Raises :class:`VolumeExistsError` when the name is taken."""
+        """Create a volume: a Drive (``"sharedfs"``: one live file system every mount shares, no commits)
+        unless ``type`` is ``"block"``, a Disk (a private copy per mount, shared by commits).
+        ``sync_mode`` is deprecated and ignored (given without a ``type``, it still asks for a Disk).
+        ``retention`` (a Disk's own history retention, see :meth:`set_retention`) asks for a
+        Disk. Raises :class:`VolumeExistsError` when the name is taken."""
         _volume_segment(name)
         return Volume(self._c, self._c.request("POST", "/v1/volumes", json=_create_body(name, type, sync_mode, retention)))
 
@@ -1424,7 +1424,7 @@ class _Volumes:
         return Volume(self._c, self._c.request("PATCH", f"/v1/volumes/{_volume_segment(name_or_id)}", json={"sync_mode": sync_mode}))
 
     def set_retention(self, name_or_id: str, retention: Optional[Dict[str, Any]]) -> Volume:
-        """Change a block volume's history retention; ``None`` goes back to the default policy (the
+        """Change a Disk's history retention; ``None`` goes back to the default policy (the
         newest 50 commits and every commit of the last 7 days). ``{"mode": "never_expire"}`` keeps every
         commit (optional ``max_stored_bytes``); ``{"mode": "window", "days": D, "keep_last": K}`` keeps
         the newest ``K`` and every commit of the last ``D`` days. It applies at the next retention run

@@ -69,6 +69,8 @@ const absTime = (d: any) => { try { return d ? new Date(d).toLocaleString() : ''
 const rethrow = (e: any): never => { throw new Error(volErrorText(e)); };
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const isShared = (v: any) => v?.type === 'sharedfs';
+// sync_mode 'drive' also occurs on Disks. Only the filesystem type identifies the product.
+const volumeLabel = (v: any) => isShared(v) ? 'Drive' : v?.type === 'block' ? 'Disk' : 'Volume';
 /** One Phosphor icon at the dashboard's size. */
 const ic = (Icon: any, size = 14, cls = '') => h(Icon, { size, className: 'shrink-0 ' + cls, 'aria-hidden': true });
 
@@ -348,7 +350,7 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
   const atCap = !!limits && limits.max_volumes != null && (limits.used_volumes ?? vols?.length ?? 0) >= limits.max_volumes;
   const create = () => setView({ kind: 'new' });
   const created = (row: any) => {
-    toast.success(`Created ${row.name}`);
+    toast.success(`Created ${volumeLabel(row)} ${row.name}`);
     pickerForget('vols');
     // Open it now from the created row; the list catches up behind it.
     setVols(vs => vs && !vs.some(x => x.id === row.id) ? [row, ...vs] : vs);
@@ -461,7 +463,8 @@ export function VolumesTab({ api, ui }: { api: any; ui: any }) {
                       h('div', { className: 'flex items-center gap-2 min-w-0' },
                         h('span', { className: 'truncate text-[14px] text-zinc-100', title: `${v.name} · ${v.id}` }, v.name),
                         v.forked_from && h(GitBranch, { size: 14, className: 'shrink-0 text-zinc-500', 'aria-label': 'Branch' }),
-                        h(SourceChip, { source: v.source }))),
+                        h(SourceChip, { source: v.source })),
+                      h('div', { className: 'text-xs text-zinc-500' }, volumeLabel(v))),
                     h('td', { className: 'whitespace-nowrap font-mono text-[13px] text-zinc-200 tabular-nums' }, usedText(v._u)),
                     h('td', { className: 'whitespace-nowrap' }, h(MountsCell, { v })),
                     h('td', { className: 'hidden sm:table-cell text-zinc-400 text-[13px] whitespace-nowrap', title: absTime(v._changed) },
@@ -682,7 +685,9 @@ function VolumeWorkbench({ volumes, more, loadingMore, loadMore, onBranch, api, 
   const title = h('div', { className: 'flex items-center gap-3 min-w-0 max-w-[calc(100vw-196px)] sm:max-w-[50vw]' },
     h(DriveTile, { size: 36 }),
     h('div', { className: 'min-w-0' },
-      h('div', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
+      h('div', { className: 'flex items-center gap-2 min-w-0' },
+        h('span', { className: 'text-[17px] leading-tight font-medium text-zinc-100 truncate' }, name),
+        v && h('span', { className: 'text-xs text-zinc-500' }, volumeLabel(v))),
       h('button', {
         type: 'button', onClick: () => copyText(vid, toast, 'Copied the volume id'), title: 'Copy the volume id',
         className: 'mt-0.5 inline-flex max-w-full items-center gap-1.5 font-mono text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors',
@@ -886,7 +891,7 @@ function CreateVolumeWizard({ api, onClose, onCreated }: any) {
   return h(Dialog, { open: true, onOpenChange: (o: boolean) => { if (!o && !busy) onClose(); } },
     h(DialogContent, {
       title: 'Create volume',
-      description: 'Persistent storage you mount into any sandbox. It grows as it fills.',
+      description: 'A Drive shares one live filesystem across sandboxes. Where Drives are unavailable, you get a Disk with a synced copy per mount.',
       className: 'dx-create-vol',
       onOpenAutoFocus: (e: any) => { e.preventDefault(); document.getElementById('vol-name')?.focus(); },
       actions: h(React.Fragment, null,

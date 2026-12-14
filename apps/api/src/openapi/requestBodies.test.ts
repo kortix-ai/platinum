@@ -11,6 +11,7 @@ import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REQUEST_BODIES } from './registry';
+import { parseFsType } from '../vol/sharedfs';
 
 const src = (rel: string) => readFileSync(join(import.meta.dir, '..', rel), 'utf8');
 const published = (op: string) => {
@@ -70,6 +71,22 @@ test('POST and PUT /v1/volumes publish sync_mode (deprecated, accepted and ignor
   expect(volumes.match(/parseRetention\(body\.retention\)/g)?.length).toBe(2);
   expect(published('POST /v1/volumes').fields).toEqual(['name', 'region', 'retention', 'source', 'sync_mode', 'temporary', 'type']);
   expect(published('PUT /v1/volumes/{v}').fields).toEqual(['retention', 'sync_mode']);
+});
+
+test('volumes called Drive and Disk keep every value clients send and read', () => {
+  expect(parseFsType({})).toBe('sharedfs');
+  expect(parseFsType({ type: 'sharedfs' })).toBe('sharedfs');
+  expect(parseFsType({ type: 'block' })).toBe('block');
+  for (const sync_mode of ['git', 'drive']) {
+    expect(parseFsType({ sync_mode })).toBe('block');
+    expect(parseFsType({ type: 'block', sync_mode })).toBe('block');
+  }
+  expect(parseFsType({ type: 'Drive' })).toHaveProperty('problem');
+  const spec = JSON.parse(readFileSync(join(import.meta.dir, '../../openapi.codegen.json'), 'utf8'));
+  const body = (op: string) => spec.paths[op].post.requestBody.content['application/json'].schema.properties;
+  expect(body('/v1/volumes').type.enum).toEqual(['sharedfs', 'block']);
+  expect(spec.components.schemas.Volume.properties.type.enum).toEqual(['sharedfs', 'block']);
+  expect([...body('/v1/volumes/{v}/convert').to.enum].sort()).toEqual(['block', 'shared']);
 });
 
 test('POST /v1/sandboxes/{id}/network and the create network field publish what NetworkInputZ takes', () => {

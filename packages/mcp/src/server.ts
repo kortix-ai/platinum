@@ -115,10 +115,13 @@ type ToolResult = {
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
-/** How a mount of a type block volume stays in step with other writers. Tool
+const volumeLabel = (type?: string) =>
+  type === 'sharedfs' || type === 'shared' ? 'Drive' : type === 'block' ? 'Disk' : type ?? 'Volume';
+
+/** How a Disk mount stays in step with other writers. Tool
  *  descriptions reuse it. */
 const VOLUME_SYNC_NOTE =
-  "A mount of a type block volume syncs on its own, "
+  "A Disk (type block) syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
   + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
   + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
@@ -1907,7 +1910,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   };
   const openVol = (v: string): Promise<Volume> => client.volumes.get(v);
   const volLine = (v: Volume) =>
-    `${v.name.padEnd(24)} ${v.id}  ${v.syncMode}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
+    `${v.name.padEnd(24)} ${v.id}  ${volumeLabel(v.type)}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
 
   if (canVolumeRegister('read')) server.registerTool('volume_list', {
     title: 'List volumes',
@@ -1938,13 +1941,11 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
-      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
-      + 'its own copy, shared by commits, with history, tags and fork. ' + VOLUME_SYNC_NOTE,
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. Defaults to a Drive where available, otherwise a Disk. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block. New block volumes always sync as drives.'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs for a Drive (one live filesystem) or block for a Disk (a synced copy per mount).'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block (Disk).'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -1953,7 +1954,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const volumeType = sync_mode ? 'block' : type;
     try {
       const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
-      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      const how = volumeLabel(v.type);
       return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
@@ -2220,13 +2221,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
       + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
       + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
-      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to update the legacy sync mode), '
       + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
       + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
       + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
     inputSchema: {
       volume: volumeRef,
-      to: z.enum(VOLUME_CONVERT_TARGETS).optional().describe('What to make the volume. Needed unless status=true.'),
+      to: z.enum(VOLUME_CONVERT_TARGETS).optional().describe('shared for a Drive or block for a Disk. Needed unless status=true.'),
       dry_run: z.boolean().default(false).describe('Check only; start nothing.'),
       status: z.boolean().default(false).describe('Read the latest conversion instead of starting one.'),
     },
@@ -2242,14 +2243,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       if (status) {
         const r = await v.conversion();
         const line = r.state === 'done' ? `${r.result}${r.detail && r.result !== 'converted' ? `: ${r.detail}` : ''}` : r.state;
-        return { content: [text(`${volume}: ${line} (type ${r.type ?? '?'})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
+        return { content: [text(`${volume}: ${line} (${volumeLabel(r.type)})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
       }
       if (dry_run) {
         await v.convert(to!, { dryRun: true });
-        return { content: [text(`${volume} can be converted to ${to} (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
+        return { content: [text(`${volume} can be converted to ${volumeLabel(to)} (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
       }
       const r = await v.convert(to!);
-      return { content: [text(`converting ${volume} to ${to} (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
+      return { content: [text(`converting ${volume} to ${volumeLabel(to)} (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
     } catch (e) { return errResult(e); }
   });
 

@@ -8218,7 +8218,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // shared volumes (scheduler volGate). With none live the answer is the
       // one a shared-volume create gets (api/volumes.ts), not "capacity".
       if (mountNeeds.minSharedfsV && !(await sharedfsServed(db))) {
-        return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or mount it with "required": false',
+        return err(c, 503, 'sharedfs_unavailable', 'no host serves Drives right now; retry, or mount it with "required": false',
           { retryable: true, retry_after: 30 });
       }
       // Record which ready hosts were skipped and why. "no capacity" is the
@@ -10846,7 +10846,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // volumes. Block mounts are always private now, so there is nothing to move
   // onto; a caller that still sends it gets a 410 that says so, not a route miss.
   .post('/:id/move', (c) => err(c, 410, 'gone',
-    'POST /v1/sandboxes/:id/move is retired: block volume mounts are always private, so there is no shared copy to move onto.'))
+    'POST /v1/sandboxes/:id/move is retired: Disk mounts are always private, so there is no shared copy to move onto.'))
 
   // ── stop / start lifecycle (identity preserved) ──
   .post('/:id/stop', async (c) => {

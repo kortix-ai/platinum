@@ -288,7 +288,7 @@ async function pickRedactHost(vol: Pick<VolumeRecord, 'storageConfigFingerprint'
  * forks included, and the volume is not changed.
  */
 export async function startRedaction(vol: VolumeRecord, input: { commits: string[]; reason: string; dryRun: boolean }, who: { apiKeyId: string | null; userId: string | null }): Promise<RedactionRow> {
-  if (isSharedfs(vol)) throw new VolConflict(400, 'bad_request', 'redaction applies to block volumes only');
+  if (isSharedfs(vol)) throw new VolConflict(400, 'bad_request', 'redaction applies to Disks only');
   const wanted = [...new Set(input.commits)];
   const rows: CommitRecord[] = wanted.length ? await db.select().from(volumeCommits).where(inArray(volumeCommits.id, wanted)) : [];
   const byId = new Map(rows.filter((r) => r.volumeId === vol.id).map((r) => [r.id, r]));

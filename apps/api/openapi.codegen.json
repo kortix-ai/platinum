@@ -4221,7 +4221,7 @@
                 "type": "null"
               }
             ],
-            "description": "The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
+            "description": "The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO."
           }
         },
         "required": [
@@ -4562,7 +4562,7 @@
         ]
       },
       "VolumeRetention": {
-        "description": "A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.",
+        "description": "A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.",
         "oneOf": [
           {
             "type": "object",
@@ -4637,7 +4637,7 @@
               "sharedfs",
               "block"
             ],
-            "description": "How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits."
+            "description": "How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits."
           },
           "temporary": {
             "type": "boolean",
@@ -5273,7 +5273,7 @@
           },
           "version": {
             "type": "string",
-            "description": "Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
+            "description": "Drives: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes."
           }
         },
         "required": [
@@ -5368,7 +5368,7 @@
       },
       "VolumeConvertRun": {
         "type": "object",
-        "description": "A volume's latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.",
+        "description": "A volume's latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.",
         "properties": {
           "id": {
             "type": "string",
@@ -5408,7 +5408,7 @@
               "rolled_back",
               null
             ],
-            "description": "converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running."
+            "description": "converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running."
           },
           "step": {
             "type": [
@@ -5422,7 +5422,7 @@
               "string",
               "null"
             ],
-            "description": "Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries)."
+            "description": "Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries)."
           },
           "live_mounts": {
             "type": [
@@ -5543,14 +5543,14 @@
                 "type": "null"
               }
             ],
-            "description": "Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with."
+            "description": "Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with."
           },
           "message": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs."
+            "description": "Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive's own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs."
           },
           "created_at": {
             "type": "string"
@@ -5606,7 +5606,7 @@
       },
       "VolumeRedaction": {
         "type": "object",
-        "description": "One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.",
+        "description": "One redaction of a Disk's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.",
         "properties": {
           "id": {
             "type": "string"
@@ -5868,7 +5868,7 @@
       },
       "SharedfsFileWrite": {
         "type": "object",
-        "description": "A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.",
+        "description": "A Drive's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive's version that holds it.",
         "properties": {
           "outcome": {
             "type": "string",
@@ -6002,14 +6002,14 @@
               "node",
               "private"
             ],
-            "description": "What the mount runs: \"node\" for a sharedfs volume (shared), \"private\" for a block volume (its own disk)."
+            "description": "What the mount runs: \"node\" for a Drive (shared live), \"private\" for a Disk (its own copy)."
           },
           "share_fallback_reason": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why a \"node\" request runs private: \"block_private\" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise."
+            "description": "Why a \"node\" request runs private: \"block_private\" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise."
           },
           "stale": {
             "type": "boolean",
@@ -6184,7 +6184,7 @@
               "private"
             ],
             "default": "private",
-            "description": "Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, \"node\" included; a sharedfs volume mount is always shared. share_effective says what runs."
+            "description": "Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, \"node\" included; a Drive mount is always shared. share_effective says what runs."
           },
           "share_fallback": {
             "type": "string",
@@ -6342,6 +6342,25 @@
               "limits": {
                 "$ref": "#/components/schemas/VolumeLimitsOfVolume"
               },
+              "branch": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.",
+                "properties": {
+                  "depth": {
+                    "type": "integer"
+                  },
+                  "max_depth": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "depth",
+                  "max_depth"
+                ]
+              },
               "usage": {
                 "type": "object",
                 "properties": {
@@ -6354,7 +6373,7 @@
                   },
                   "stored_bytes": {
                     "type": "integer",
-                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion."
+                    "description": "Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from."
                   },
                   "file_count": {
                     "type": "integer"
@@ -9268,7 +9287,7 @@
                       "private"
                     ],
                     "default": "private",
-                    "description": "Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, \"node\" included; a sharedfs volume mount is always shared. share_effective says what runs."
+                    "description": "Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, \"node\" included; a Drive mount is always shared. share_effective says what runs."
                   },
                   "share_fallback": {
                     "type": "string",
@@ -9688,7 +9707,7 @@
                   "sync_mode": {
                     "type": "string",
                     "deprecated": true,
-                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "durability": {
                     "type": "string",
@@ -9707,7 +9726,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A shared volume takes only null (400 otherwise)."
+                    "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise)."
                   }
                 }
               }
@@ -9772,12 +9791,12 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing shared volume is a 400.",
+                "description": "Open the volume named in the path, or create it. sync_mode is accepted and ignored: an existing volume opens as it is. An open never changes retention: it compares the mode, a window's days and keep_last, and max_stored_bytes only when the open names it; a difference is a 409 retention_mismatch. Omit it (or send null) to open whatever exists. A retention on an existing Drive is a 400.",
                 "properties": {
                   "sync_mode": {
                     "type": "string",
                     "deprecated": true,
-                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "retention": {
                     "oneOf": [
@@ -9883,7 +9902,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 32,
-              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
+              "description": "Disks: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
             }
           },
           {
@@ -9894,7 +9913,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
-              "description": "Block volumes: on_behalf_of.id on the commit."
+              "description": "Disks: on_behalf_of.id on the commit."
             }
           },
           {
@@ -9905,7 +9924,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "Block volumes: on_behalf_of.label on the commit."
+              "description": "Disks: on_behalf_of.label on the commit."
             }
           },
           {
@@ -9916,7 +9935,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Block volumes: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
+              "description": "Disks: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           }
         ],
@@ -9939,7 +9958,7 @@
                       "$ref": "#/components/schemas/SharedfsFileWrite"
                     }
                   ],
-                  "description": "A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome removed)."
+                  "description": "A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome removed)."
                 }
               }
             }
@@ -10061,7 +10080,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
+                "description": "Drives only (a Disk answers 422 block_unsupported). Sets an existing file's, folder's or link's permission bits and/or modification time without rewriting it: the bytes and the version stay. At least one of mode (not 0) and mtime_ms is required. A link takes no mode (400). The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "path": {
                     "type": "string"
@@ -14674,7 +14693,7 @@
                   "sync_mode": {
                     "type": "string",
                     "deprecated": true,
-                    "description": "Deprecated: accepted and ignored. Every new volume of type block has live mounts that take in each new commit file by file, on their own, and keep both versions of a file two writers changed. A volume made before keeps its old value until it is converted; GET says which. Naming sync_mode without a type still asks for type block."
+                    "description": "Deprecated: every value is accepted and ignored. It is how a Disk syncs, not the volume type. Every new Disk answers \"drive\": its mounts take in each new commit file by file, on their own, and keep both versions of a file two writers changed. An older Disk may answer \"git\" until it is converted. Naming sync_mode without a type still asks for type block (a Disk); with type sharedfs it is a 400."
                   },
                   "type": {
                     "type": "string",
@@ -14682,7 +14701,7 @@
                       "sharedfs",
                       "block"
                     ],
-                    "description": "The volume type, fixed at create. Default sharedfs while a host serves shared volumes, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves shared volumes answers 503 sharedfs_unavailable, never block instead."
+                    "description": "The volume type, fixed at create: sharedfs is a Drive, block is a Disk. Default sharedfs while a host serves Drives, block otherwise; block when only sync_mode is given. An explicit \"sharedfs\" where no host serves Drives answers 503 sharedfs_unavailable, never block instead."
                   },
                   "region": {
                     "type": "string",
@@ -14700,7 +14719,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The volume's own history retention; absent or null: the default policy. Block volumes only: it asks for a block volume when no type is given, and with type \"sharedfs\" it is a 400."
+                    "description": "The volume's own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type \"sharedfs\" it is a 400."
                   }
                 }
               }
@@ -14797,7 +14816,7 @@
                     },
                     "max_mounts_per_sandbox": {
                       "type": "integer",
-                      "description": "Private (block volume) mounts per sandbox, each a disk in the VM, share \"node\" included. Shared (sharedfs) volume mounts do not count."
+                      "description": "Disk mounts per sandbox, each a disk in the VM, share \"node\" included. Drive mounts do not count."
                     },
                     "max_total_mounts_per_sandbox": {
                       "type": "integer",
@@ -14805,7 +14824,7 @@
                     },
                     "node_share": {
                       "type": "boolean",
-                      "description": "Always false, kept for compatibility: a share \"node\" mount of a block volume runs private and counts toward max_mounts_per_sandbox."
+                      "description": "Always false, kept for compatibility: a share \"node\" mount of a Disk runs private and counts toward max_mounts_per_sandbox."
                     },
                     "subdir_max_bytes": {
                       "type": "integer",
@@ -15075,14 +15094,15 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between block and shared, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" takes a block volume in drive sync mode; to \"block\" takes a shared volume, one converted from block or one created shared. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
+                "description": "The body is read up to 64 KiB (413 payload_too_large past it). Converts a volume between a Disk and a Drive, in place: the same id, name, size and mount paths, with running sandboxes switched without a restart. to \"shared\" makes a Disk a Drive; to \"block\" makes a Drive a Disk, whether it was converted before or created as a Drive. Refused, starting nothing: 409 already_shared, already_block, not_drive_mode (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), temporary_volume, own_retention (PATCH retention null first), root_disk, exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress; 503 sharedfs_unavailable, volume_not_ready.",
                 "properties": {
                   "to": {
                     "type": "string",
                     "enum": [
                       "shared",
                       "block"
-                    ]
+                    ],
+                    "description": "shared makes the volume a Drive (type sharedfs); block makes it a Disk (type block)."
                   },
                   "dry_run": {
                     "type": "boolean",
@@ -15408,7 +15428,7 @@
             "schema": {
               "type": "integer",
               "minimum": 0,
-              "description": "Shared volumes: the file's modification time, unix milliseconds (default now)."
+              "description": "Drives: the file's modification time, unix milliseconds (default now)."
             }
           },
           {
@@ -15419,7 +15439,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 32,
-              "description": "Block volumes: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
+              "description": "Disks: who the write is for (on_behalf_of.kind on the commit). Send on_behalf_of_kind, on_behalf_of_id and on_behalf_of_label together, or none. Each follows the rules of the OnBehalfOf field it sets."
             }
           },
           {
@@ -15430,7 +15450,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 128,
-              "description": "Block volumes: on_behalf_of.id on the commit."
+              "description": "Disks: on_behalf_of.id on the commit."
             }
           },
           {
@@ -15441,7 +15461,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200,
-              "description": "Block volumes: on_behalf_of.label on the commit."
+              "description": "Disks: on_behalf_of.label on the commit."
             }
           },
           {
@@ -15452,7 +15472,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 2000,
-              "description": "Block volumes: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
+              "description": "Disks: why, recorded as the commit's message. Not blank; no control characters except newline and tab. The encoded request line and headers must stay under 16 KiB (431 otherwise): send a long non-ASCII message in an upload's JSON body."
             }
           },
           {
@@ -16724,7 +16744,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "What the volume holds now. A block volume answers from its head commit; a shared volume counts its files (null with too_large past 20,000 entries).",
+                  "description": "What the volume holds now. A Disk answers from its head commit; a Drive counts its files (null with too_large past 20,000 entries).",
                   "properties": {
                     "used_bytes": {
                       "type": [
@@ -16743,7 +16763,7 @@
                         "string",
                         "null"
                       ],
-                      "description": "Block: the last commit. Shared: the newest change time of any file or folder."
+                      "description": "Disk: the last commit. Drive: the newest change time of any file or folder."
                     },
                     "too_large": {
                       "type": "boolean"
@@ -20224,42 +20244,52 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Omit volume to mint org-wide S3 credentials for the calling API key, or pass volume to scope the credential to a single volume.",
+                "description": "Call it with the API key the credentials act as. Without volume: that key's own credentials, for every volume it may reach. With volume: a credential for that one volume, which stops working when it expires, when the API key is revoked or when the volume is deleted. Every other field needs volume (400 otherwise).",
                 "properties": {
                   "volume": {
                     "type": "string",
-                    "description": "Optional volume name or ID to scope the credential to."
+                    "description": "The volume (name or id) the credential is for."
                   },
                   "prefix": {
                     "type": "string",
                     "maxLength": 1024,
-                    "description": "Optional key prefix (no leading \"/\"); requires volume."
+                    "description": "The credential reaches only keys that start with this, with no leading \"/\". Default: the whole volume."
                   },
                   "access": {
                     "type": "string",
                     "enum": [
                       "read",
-                      "write",
-                      "readwrite"
+                      "read-write"
                     ],
-                    "description": "Access level for a volume-scoped credential."
+                    "default": "read",
+                    "description": "What the credential may do. read-write needs an API key that may write volumes (403 otherwise)."
                   },
                   "ttl_seconds": {
                     "type": "integer",
                     "minimum": 60,
-                    "description": "Credential lifetime in seconds; requires volume."
+                    "maximum": 604800,
+                    "default": 3600,
+                    "description": "How long the credential lives, in seconds. At most 7 days."
                   },
                   "max_object_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum uploaded object size in bytes; requires volume."
+                    "description": "The largest object a write may have, in bytes."
                   },
                   "content_types": {
                     "type": "array",
                     "items": {
                       "type": "string"
                     },
-                    "description": "Allowed Content-Type prefixes; requires volume."
+                    "description": "The Content-Types a write may have: type/subtype, type/* or */*."
+                  },
+                  "read_only_keys": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Exact file keys the credential may read (GET and HEAD) and never change, inside prefix or outside it. At most 1024 bytes as JSON. It also refuses a write, copy, delete or upload to a folder that holds one of them. The access_key_id then starts with PTV2 instead of PTV1."
                   }
                 }
               }
@@ -20278,9 +20308,11 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "description": "bucket and every field after it: only for a credential made with volume.",
                   "properties": {
                     "access_key_id": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "For a credential made with volume: starts with PTV1, or PTV2 when it has read_only_keys. Treat the rest as opaque."
                     },
                     "secret_access_key": {
                       "type": "string"
@@ -20290,6 +20322,46 @@
                     },
                     "region": {
                       "type": "string"
+                    },
+                    "bucket": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The volume's name."
+                    },
+                    "prefix": {
+                      "type": "string"
+                    },
+                    "access": {
+                      "type": "string",
+                      "enum": [
+                        "read",
+                        "read-write"
+                      ]
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "max_object_bytes": {
+                      "type": "integer"
+                    },
+                    "content_types": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "volume_id": {
+                      "type": "string",
+                      "description": "Only with read_only_keys."
+                    },
+                    "read_only_keys": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
@@ -20601,7 +20673,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -20669,11 +20741,11 @@
                   },
                   "mode": {
                     "type": "integer",
-                    "description": "Shared volumes: the folder's mode."
+                    "description": "Drives: the folder's mode."
                   },
                   "mtime_ms": {
                     "type": "integer",
-                    "description": "Shared volumes: its modification time, unix ms."
+                    "description": "Drives: its modification time, unix ms."
                   },
                   "on_behalf_of": {
                     "oneOf": [
@@ -20684,7 +20756,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -20714,7 +20786,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "description": "A block volume answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A shared volume answers a SharedfsFileWrite (outcome created).",
+                  "description": "A Disk answers a CommitResult with files and path. It has no on_behalf_of and no message: GET /v1/volumes/{v}/commits returns the pair a commit recorded. A Drive answers a SharedfsFileWrite (outcome created).",
                   "oneOf": [
                     {
                       "allOf": [
@@ -20786,7 +20858,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -20825,7 +20897,7 @@
                       "$ref": "#/components/schemas/SharedfsFileWrite"
                     }
                   ],
-                  "description": "A block volume answers a CommitResult, a shared volume a SharedfsFileWrite (outcome moved)."
+                  "description": "A Disk answers a CommitResult, a Drive a SharedfsFileWrite (outcome moved)."
                 }
               }
             }
@@ -20854,7 +20926,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "description": "Shared volumes only (a block volume answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
+                "description": "Drives only (a Disk answers 422 block_unsupported). Makes path a symbolic link to target, with any missing parents; a link already at path is replaced, a file or folder there is 409 path_exists. The body is read up to 64 KiB (413 payload_too_large past it).",
                 "properties": {
                   "path": {
                     "type": "string",
@@ -20940,7 +21012,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [
@@ -21323,7 +21395,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A shared volume answers 422 sharedfs_unsupported when it is given."
+                    "description": "Who this write is for. Recorded on the commit beside its author (the API key or user), never in its place. null is the same as leaving it out. A Drive answers 422 sharedfs_unsupported when it is given."
                   },
                   "message": {
                     "type": [

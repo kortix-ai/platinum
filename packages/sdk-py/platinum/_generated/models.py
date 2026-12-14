@@ -1382,7 +1382,7 @@ class TemplateInfo(BaseModel):
 
 class VolumeRetention1(BaseModel):
     """
-    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -1393,7 +1393,7 @@ class VolumeRetention1(BaseModel):
 
 class VolumeRetention2(BaseModel):
     """
-    A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+    A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.
     """
     model_config = ConfigDict(
         extra='forbid',
@@ -1404,7 +1404,7 @@ class VolumeRetention2(BaseModel):
 
 
 class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
-    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A block volume's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A shared volume takes none (400), and a block volume with one is never moved to a shared volume.")
+    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.")
 
 
 class Kind(Enum):
@@ -1413,7 +1413,7 @@ class Kind(Enum):
 
 class Type5(Enum):
     """
-    How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.
+    How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.
     """
     sharedfs = 'sharedfs'
     block = 'block'
@@ -1601,7 +1601,7 @@ class FileEntry(BaseModel):
     type: Type6
     size: int
     mtime: int = Field(..., description='Unix milliseconds.')
-    version: str | None = Field(None, description="Shared volumes: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes.")
+    version: str | None = Field(None, description="Drives: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes.")
 
 
 class VolumeStat(FileEntry):
@@ -1647,7 +1647,7 @@ class State3(Enum):
 
 class Result(Enum):
     """
-    converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.
+    converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.
     """
     converted = 'converted'
     already = 'already'
@@ -1668,15 +1668,15 @@ class Type9(Enum):
 
 class VolumeConvertRun(BaseModel):
     """
-    A volume's latest conversion between block and shared (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.
+    A volume's latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.
     """
     id: str | None = Field(None, description='vcr_…; absent when state is none.')
     volume_id: str
     to: To | None = None
     state: State3 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
-    result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the shared mounts could not be attached, so the volume went back to block. null while running.')
+    result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.')
     step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).')
-    detail: str | None = Field(None, description='Why it stopped; for a finished run to block, what the block volume could not carry (links, hard links as separate files, skipped special entries).')
+    detail: str | None = Field(None, description='Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries).')
     live_mounts: int | None = Field(None, description='Running sandboxes switched without a restart.')
     pause_ms: int | None = Field(None, description='How long writes under the mount path were refused (EPERM) while the mounts were switched.')
     started_at: AwareDatetime | None = None
@@ -1712,8 +1712,8 @@ class VolumeCommit(BaseModel):
     base_id: str | None = None
     merged_from: list[str] | None = None
     author: Author | None = None
-    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a shared volume's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, drive-to-shared). A volume that was moved from block to shared keeps its earlier block commits in its history, each with the pair it was recorded with.")
-    message: str | None = Field(None, description="Why, paired with on_behalf_of: same sources and the same merge rule. Null on a shared volume's own commits; the earlier block commits of a volume moved from block to shared keep theirs.")
+    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with.")
+    message: str | None = Field(None, description="Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive's own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs.")
     created_at: str
     logical_bytes: int | None = None
     file_count: int | None = None
@@ -1789,7 +1789,7 @@ class Plan(BaseModel):
 
 class VolumeRedaction(BaseModel):
     """
-    One redaction of a block volume's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.
+    One redaction of a Disk's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.
     """
     id: str
     volume_id: str
@@ -1834,7 +1834,7 @@ class Outcome2(Enum):
 
 class SharedfsFileWrite(BaseModel):
     """
-    A shared volume's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the shared volume's version that holds it.
+    A Drive's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive's version that holds it.
     """
     outcome: Outcome2
     commit_id: str = Field(..., description='The same value as stamp.')
@@ -1864,7 +1864,7 @@ class Share(Enum):
 
 class ShareEffective(Enum):
     """
-    What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).
+    What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).
     """
     node = 'node'
     private = 'private'
@@ -1898,8 +1898,8 @@ class VolumeMount(BaseModel):
     unflushed: bool | None = None
     error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
     share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
-    share_effective: ShareEffective | None = Field(None, description='What the mount runs: "node" for a sharedfs volume (shared), "private" for a block volume (its own disk).')
-    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private: "block_private" (a block volume mount is always private). Mounts made earlier may show an older reason. null otherwise.')
+    share_effective: ShareEffective | None = Field(None, description='What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private: "block_private" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise.')
     stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
     durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
     durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
@@ -1935,7 +1935,7 @@ class VolumeTag(BaseModel):
 
 class Share1(Enum):
     """
-    Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.
+    Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.
     """
     node = 'node'
     private = 'private'
@@ -1957,7 +1957,7 @@ class SandboxVolumeSpec(BaseModel):
     exclusive: bool | None = Field(False, description="Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.")
     delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
     required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
-    share: Share1 | None = Field('private', description='Accepted for compatibility and ignored: a block volume mount is always private (its own disk) and counts toward max_mounts_per_sandbox, "node" included; a sharedfs volume mount is always shared. share_effective says what runs.')
+    share: Share1 | None = Field('private', description='Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.')
     share_fallback: ShareFallback | None = Field(None, description='Accepted for compatibility and ignored.')
 
 
@@ -2003,10 +2003,18 @@ class VolumeTransfer(BaseModel):
     max_inflight_bytes_per_volume: int | None = Field(None, description='Organization view only: the per-volume cap.')
 
 
+class Branch(BaseModel):
+    """
+    Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.
+    """
+    depth: int
+    max_depth: int
+
+
 class Usage(BaseModel):
     logical_bytes: int
     free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
-    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion.')
+    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.')
     file_count: int
 
 
@@ -2475,7 +2483,7 @@ class Volume(BaseModel):
     id: str = Field(..., description='vol_<ulid>')
     name: str
     kind: Kind
-    type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs: one live file system every mount reads and writes at once. block: a private copy per mount, shared by commits.')
+    type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.')
     temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
     head_commit_id: str | None
     size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
@@ -2499,6 +2507,7 @@ class Volume(BaseModel):
 
 class VolumeDetail(Volume):
     limits: VolumeLimitsOfVolume
+    branch: Branch | None = Field(None, description='Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.')
     usage: Usage
     folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
     transfer: VolumeTransfer
@@ -2565,7 +2574,7 @@ class SandboxState(BaseModel):
     root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
     scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
     work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
-    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a shared volume under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")
+    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")
 
 
 class BrowserLimits(BaseModel):

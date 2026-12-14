@@ -201,7 +201,7 @@ async function retryHeld(mountId: string): Promise<boolean> {
       throw withHoldCode(new VolConflict(409, 'conflict', "this sandbox's host cannot mount this volume; a stop and start moves it to one that can"), 'host_cannot_mount');
     }
     if (prepared.sharedfs && !hostServesSharedfs(await hostVolFacts(sbx.hostId))) {
-      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve shared volumes right now"), 'host_cannot_mount');
+      throw withHoldCode(new VolConflict(503, 'sharedfs_unavailable', "this sandbox's host does not serve Drives right now"), 'host_cannot_mount');
     }
     if (prepared.sharedfs) {
       // A guest that cannot mount shares never will: held failed for good.

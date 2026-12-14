@@ -448,7 +448,7 @@ export async function createVolume(orgId: string, opts: {
   if (nameProblem) throw new VolConflict(400, 'bad_request', nameProblem);
   if (opts.fsType === 'sharedfs') {
     // Its history is the metadata service's, kept on the default policy (vol/sharedfsHistory.ts).
-    if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+    if (opts.retention) throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
     return createSharedfsVolume(orgId, name!, temporary, opts.author, t0);
   }
   // Made at the org's new-volume class, not its ceiling: it grows on demand
@@ -991,7 +991,7 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; d
   // carries a setting: create and PATCH refuse one, and the drive-to-shared move skips a
   // volume that has one (vol/driveToShared.ts driveBlocker).
   if (retention && fsTypeOf(vol) === 'sharedfs') {
-    throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+    throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
   }
   const retentionChanged = retention !== undefined && !sameRetention(retention, vol.retention);
   // What an acknowledged fsync survives (milestone A). It applies from each
@@ -1020,7 +1020,7 @@ export async function updateVolume(vol: VolumeRecord, patch: { name?: unknown; d
       }).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt), retentionChanged && retention ? eq(volumes.fsType, 'block') : undefined)).returning();
       if (!r && retentionChanged && retention) {
         const [live] = await tx.select({ id: volumes.id }).from(volumes).where(and(eq(volumes.id, vol.id), isNull(volumes.deletedAt))).limit(1);
-        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+        if (live) throw new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
       }
       if (!r) throw new VolConflict(404, 'volume_not_found', 'volume not found');
       if (retentionChanged) await tx.delete(volumeRetentionMarks).where(eq(volumeRetentionMarks.volumeId, vol.id));

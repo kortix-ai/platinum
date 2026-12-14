@@ -138,7 +138,7 @@ dbTest('a PATCH that names a setting on a volume a move flipped after the PATCH 
   await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${id}`;
   const e = await updateVolume(stale!, { retention: { mode: 'never_expire' } }).then(() => null, (x: any) => x);
   expect(e).toMatchObject({ status: 400, code: 'bad_request' });
-  expect(e.message).toMatch(/retention applies to block volumes only/);
+  expect(e.message).toMatch(/retention applies to Disks only/);
   const [row] = await pg`SELECT retention FROM volumes WHERE id = ${id}`;
   expect(row!.retention).toBeNull();
   // null stays accepted.

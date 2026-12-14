@@ -152,7 +152,7 @@ export async function saveEntry(orgId: string, author: Author, input: SaveInput)
   let vol = await resolveVolume(orgId, input.volume);
   if (!vol) throw new VolConflict(404, 'volume_not_found', 'volume not found');
   if (fsTypeOf(vol) === 'sharedfs') {
-    throw new VolConflict(422, 'cache_unsupported_volume', `volume ${vol.name} is a shared volume; a cache entry is saved from a block volume`);
+    throw new VolConflict(422, 'cache_unsupported_volume', `volume ${vol.name} is a Drive; a cache entry is saved from a Disk`);
   }
   if (!input.ref || input.ref.toLowerCase() === 'head') {
     // A just-stopped sandbox's last save lands first, as a fork of head waits for it.

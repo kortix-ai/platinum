@@ -80,8 +80,8 @@ Modal creates a sandbox inside an App. Platinum creates it through a client: `cl
 | [`Volume.from_name(name, create_if_missing=True)`](https://modal.com/docs/guide/volumes) | `client.volumes.open(name)` | `client.volumes.open(name)` | [Volumes](volumes.md#create-a-volume) |
 | [`volumes={"/data": vol}`](https://modal.com/docs/guide/volumes) | `client.sandboxes.create({ volumes: { "/data": vol } })` | `client.sandboxes.create(volumes={"/data": vol})` | [Mount volumes](volumes.md#mount-a-volume) |
 | [`vol.with_mount_options(sub_path=..., read_only=True)`](https://modal.com/docs/guide/volumes) | `vol.subdir(path)`, `vol.readOnly()` | `vol.subdir(path)`, `vol.read_only()` | [Mount volumes](volumes.md#mount-a-volume) |
-| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()` | `sbx.volumes.get("/data").commit()` | [Commit and pull](volumes.md#commit-and-pull-a-block-volume) |
-| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()` | `sbx.volumes.get("/data").pull()` | [Commit and pull](volumes.md#commit-and-pull-a-block-volume) |
+| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()` | `sbx.volumes.get("/data").commit()` | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
+| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()` | `sbx.volumes.get("/data").pull()` | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
 | [`secrets=[modal.Secret.from_name(name)]`](https://modal.com/docs/guide/secrets) | `client.sandboxes.create({ secrets: ["name"] })` for an HTTP header credential. Else use `env`. | `client.sandboxes.create(secrets=["name"])` for an HTTP header credential. Else use `env`. | [Secrets](secrets.md) |
 | [`set_tags(tags)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ metadata })`, at create only | `client.sandboxes.create(metadata={...})`, at create only | [Create](sandboxes.md#create-a-sandbox) |
 | [`gpu="A100"`](https://modal.com/docs/guide/gpu) | No general equivalent. See [Differences](#differences). | No general equivalent. See [Differences](#differences). | [Differences](#differences) |
@@ -306,7 +306,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template":"pt-base","volumes":{"/data":{"volume":"data"}}}'
 ```
 
-`volumes.open` creates a block volume when the name is new. Each mount of it is a private copy, and writes commit in the background. `commit()` makes them durable now. `pull()` brings in other mounts' commits now and replaces `reload_volumes()`. An older custom template fails the mount with `template_lacks_volume_support`: rebuild it.
+`volumes.open` creates a Drive when the name is new, and every mount sees each write live. With `type: "block"` it creates a Disk: each mount is a private copy, and writes commit in the background. `commit()` makes them durable now. `pull()` brings in other mounts' commits now and replaces `reload_volumes()`. An older custom template fails the mount with `template_lacks_volume_support`: rebuild it.
 
 ## Templates
 
@@ -494,7 +494,7 @@ An identical spec reuses the cached build. An inline build must finish within 24
 | Snapshots | `snapshot_filesystem()` returns an `Image`. It expires after 30 days by default. Memory snapshots restore into a new sandbox. | `snapshot()` holds the disk only. It stays until you delete it or its sandbox. `clone()` and `fork()` cold-boot the copy. Only `stop()` and `start()` keep memory. See [Compare what survives what](snapshots.md#pick-an-operation). |
 | Directory snapshots | `snapshot_directory()` and `mount_image()` copy one directory. | No directory snapshot. Keep the directory on a [volume](volumes.md): it has history, tags, and fork. |
 | Secrets | A Secret becomes environment variables in the sandbox. | A secret's value never enters the sandbox. The egress proxy writes it into an HTTP header for exact hosts, over HTTPS on port 443. For a value your code must read, use `env`. See [Know what a secret can carry](secrets.md#know-what-a-secret-can-carry). |
-| Volumes | Changes commit in the background. `reload()` shows other writers' commits. | On a block volume, each mount is a private copy. Commits run in the background, and `detach` commits first. `pull()` brings in other mounts' commits now. Snapshots and forks do not include volumes. |
+| Volumes | Changes commit in the background. `reload()` shows other writers' commits. | On a Disk, each mount is a private copy. Commits run in the background, and `detach` commits first. `pull()` brings in other mounts' commits now. Snapshots and forks do not include volumes. |
 | GPUs | `gpu="A100"` picks a GPU type and count. | GPU sandboxes are not generally available. `gpus` sets a count, not a type. An org without GPU access gets `403 gpu_not_enabled`. |
 | Templates | Each `Image` method is a cached layer. `from_dockerfile()` parses a Dockerfile. `from_registry()` takes registry credentials. | A step chain is one spec, cached by its content. The SDK has no Dockerfile parser. Image tags must be pinned. No build field carries registry credentials. |
 | Billing | CPU bills per physical core and memory per GiB, per second. | Each vCPU and each GiB of RAM bills per second while the sandbox runs. A stopped sandbox bills only its disk and snapshots. See [Billing](billing.md). |
