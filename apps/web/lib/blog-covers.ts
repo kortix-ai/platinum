@@ -25,6 +25,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
   'rl-environments-fork': { art: 'fork', label: 'Reinforcement learning' },
   'sandbox-preview-url': { art: 'coding-agents', label: 'Agent infrastructure' },
+  'shared-volume-agent-sandboxes': { art: 'scale', label: 'Shared volumes' },
   'stop-keeps-memory': { art: 'pause', label: 'Persistence' },
   // the test fixtures (test/fixtures/blog), so a preview with PT_BLOG_DIR shows real covers
   'fork-a-sandbox-per-eval': { art: 'evaluations', label: 'Evals' },
