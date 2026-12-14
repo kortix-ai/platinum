@@ -175,6 +175,14 @@ def alert_cron_reuses_slow_checks(ctx):
 
 # A cron has no public RPC. Drive its deployed DB adapter on a dedicated lane,
 # in a rolled-back transaction, with every delivery path replaced by a sink.
+def _systemd_literal(arg):
+    """systemd-run expands ${VAR} and $VAR in its command's arguments (unset ones become empty strings), so a script
+    passed as an argument keeps its own `$` only as `$$`. The 2026-12-14 gate on c4024c904 ran this probe with every
+    template literal (${flag}, ${sandboxId}, ${sql.json(value)}) emptied and failed it (exit 1); the lane journal said
+    'Referenced but unset environment variable evaluates to an empty string: flag, sandboxId'."""
+    return arg.replace("$", "$$")
+
+
 _GUEST_EVIDENCE_TS = r"""
 import postgres from 'postgres';
 import { run, readConfig } from './scripts/alert-cron';
@@ -235,7 +243,7 @@ EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
 systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
   /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1 \
   | grep -E '^GUEST_EVIDENCE_PASS$'
-""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_GUEST_EVIDENCE_TS))
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_systemd_literal(_GUEST_EVIDENCE_TS)))
     code, out, _ = _cp_shell(ctx, script)
     if code or out.strip() != "GUEST_EVIDENCE_PASS":
         raise Fail(f"deployed cron evidence probe failed (exit {code}); inspect the lane journal")
