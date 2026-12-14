@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "usage-statements",
+  "pr": 4562,
+  "commit": "8943364b424983864c6a80f7fd78c5c131cac5e7",
+  "claim": "Opted-in orgs get a monthly $0 Stripe statement, one line per resource across regions; one prod org's unattributed usage went from $694.36 to $0.",
+  "metrics": [
+    {
+      "name": "USD of one prod org's Nov 1 to Dec 14 usage not attributed to any resource",
+      "unit": "USD",
+      "before": 694.36,
+      "after": 0,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-01T00:00Z to 2026-12-14T12:00Z, read 2026-12-14",
+      "source": "before: GET /v1/billing/usage?org_id=ORG&since_ms=1793491200000 on the eu-west prod CP, by_event['other_regions/-'] = $694.36 of $849.21. after: the same read on the us-east prod CP, both replies' local by_event merged by mergeUsage and printed by statementLines (this PR): 9 resource lines, Other usage $0, total $849.19"
+    },
+    {
+      "name": "Stripe invoices raised when five callers claim one org-month at once",
+      "unit": "invoices",
+      "after": 1,
+      "n": 5,
+      "where": "local",
+      "source": "bun 1.4.2: bun test src/usageInvoices.int.test.ts on Postgres 16 migrated with both lanes; Promise.all of five claimStatement calls, one returns true"
+    },
+    {
+      "name": "total of a usage statement after per-line rounding",
+      "unit": "cents",
+      "after": 0,
+      "n": 9,
+      "where": "local",
+      "source": "bun test src/usageInvoices.int.test.ts and src/usageInvoiceLines.test.ts: every statement's Stripe line items sum to 0; the reference org-month prints 4 resource lines and a -57,379 cent balance line"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_billing_invoices.py::billing.usage_statement_lines",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_billing_invoices (the registered check run by core.run_check against loopback control planes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a loopback control plane without the route: fail, 'HTTP 404'. A statement whose balance line is not minus the usage: fail, 'is not minus the 250 cents of usage'."
+    },
+    {
+      "id": "apps/api/src/usageInvoices.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55491/platinum_test bun test src/usageInvoices.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the module and tables do not exist and the file cannot load. Mutations: a resume that rebuilds the lines instead of the frozen claim fails 1 test (Expected issued, Received failed: Stripe idempotency_error); a claim of ON CONFLICT DO UPDATE fails 1 test (five racing claims, Expected length 1, Received 5)."
+    },
+    {
+      "id": "apps/api/src/usageInvoiceLines.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/usageInvoiceLines.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main usageInvoiceLines.ts does not exist; the file fails to load."
+    },
+    {
+      "id": "apps/api/src/api/usageInvoicesAdmin.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/usageInvoicesAdmin.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the admin route does not exist; the file fails to load."
+    },
+    {
+      "id": "apps/api/src/api/billing.hardening.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/billing.hardening.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the usage-statement route the 3 new tests get 404 instead of 200, 403 and 400."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8943364b424983864c6a80f7fd78c5c131cac5e7",
+      "result": "pass",
+      "detail": "Postgres 16 integration: usageInvoices 9, orgErasure 13, billingInvoices 10, schema-columns-exist and migrate-skip-guard pass. Unit: usageInvoiceLines 7, usageInvoicesAdmin 6, billing.hardening 88, audit-coverage 7, ownership, lint-migrations and config suites pass; giga loopback 7 pass. API tsc --noEmit exit 0. db:gen after merging main: no schema changes. Full api-unit run: only this box's environment failures (1.9 GiB /tmp, no browser guest).",
+      "source": "bun 1.4.2 bun test per file against a local postgres:16 container migrated with bun run db:migrate plus migrations/*.sql; bunx tsc --noEmit; bun src/db/lint-migrations.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the admin levers and the Stripe statement on the lane",
+      "why": "Every lever is admin-only and giga targets carry an org or user key, never an admin credential; raising a statement also needs an org with a Stripe customer. The customer read billing.usage_statement_lines exercises the same line builder and preview on the lane."
+    },
+    {
+      "what": "a live statement on Dev or prod, and the pre-prod gate on this commit",
+      "why": "Off by default and not deployed before merge; enabling it for an org and running the dry run is the owner's step after release."
+    }
+  ],
+  "rollback": "Unset flags.usage_invoices and every limits.org_overrides usageInvoices grant: nothing runs. Or revert the PR; the two new tables are unreferenced by other code.",
+  "links": [
+    "apps/api/src/usageInvoices.ts",
+    "apps/api/src/usageInvoiceLines.ts",
+    "apps/api/src/api/usageInvoicesAdmin.ts",
+    "apps/api/drizzle/migrations/0261_usage_statements.sql"
+  ]
+}
