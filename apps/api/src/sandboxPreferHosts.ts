@@ -3,10 +3,10 @@
 // WHY. A region can hold a host whose cores run CPU-bound work about twice as fast as the rest's: Prod us-east has
 // a Ryzen 9 9950X3D (Zen 5) beside an EPYC 7452 (Zen 2). Sequential creates alternate between the two, so a
 // CPU-bound job lands on the slow or the fast host by turn. Measured 2026-12-12..14 (three suites of a public
-// sandbox benchmark, every task mapped to its host): SHA-256 per vCPU 1,690-1,960 MB/s on the 9950X3D against
-// 760-840 MB/s on the EPYC, and an 8 vCPU clone + install + typecheck in 43 s against 73 s. An org whose large
-// creates are CPU-bound can have them placed on the fast host first, while its 1 vCPU creates (the shape every
-// create burst uses) keep the whole region.
+// sandbox benchmark, every task mapped to its host): SHA-256 per vCPU median 1,760 MB/s on the 9950X3D against
+// 778 on the EPYC (18 tasks each), and an 8 vCPU clone + install + typecheck in 42.9 s against 71.9 s (median).
+// An org whose large creates are CPU-bound can have them placed on the fast host first, while its 1 vCPU creates
+// (the shape every create burst uses) keep the whole region.
 //
 // THE MODEL. The browsers' (browsers/preferHosts.ts): a preference, never a fence. The listed hosts become the
 // create's preferHostIds, which scheduler.ts ranks first among the hosts it would place on anyway (after
@@ -14,12 +14,17 @@
 // A preferred host that is full, cordoned, draining, unhealthy or out of the create's region or pool is simply not
 // a candidate, and the create lands where it would have. A create that succeeds without the setting succeeds with it.
 //
-// WHICH CREATES. A plain create (no browser, no runner, no Worker cell, no volume locality of its own) of
-// sandboxPreferHostsMinCpu vCPUs or more. The threshold is 2 at the least (config.ts
+// WHICH CREATES. A create of the org's own (no browser, no runner VM, no Worker cell, no cross-org actor, no volume
+// locality of its own) of sandboxPreferHostsMinCpu vCPUs or more: an API, SDK or compat create, and the org's own
+// sandbox warm-pool fills of such a size (so claims find them there). The threshold is 2 at the least (config.ts
 // SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR), whatever is stored, so a 1 vCPU create never takes the preference: a burst of
 // small creates on one host is what the burst-spread pick exists to avoid. A claim from the org's sandbox warm pool
 // is not a placement and is unchanged. Unset or [] (the default): nothing changes, and the create path reads only
 // the org's config entry.
+//
+// WHAT IT DOES NOT DO. It never gives way on CPU load: every large create of the org goes to the listed hosts until
+// one stops being a candidate (its room, or hostHealthGate's refuse lines). It is meant for an org whose large creates
+// come one or a few at a time; an org that bursts large creates would crowd the preferred host.
 
 import { sandboxPreferHostsFor } from './config';
 import { preferListHostIds } from './browsers/preferHosts';

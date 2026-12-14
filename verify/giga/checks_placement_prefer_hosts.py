@@ -25,7 +25,7 @@ import gutil as g
 from core import Fail, Skip, check, request_pause
 
 LARGE = 3
-SMALL = 4
+SMALL = 6
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node
 FIELDS = ("sandboxPreferHosts", "sandboxPreferHostsMinCpu")
 
@@ -55,6 +55,16 @@ def shapes(min_shape, shape):
     lo = min_shape or (1, 1024, shape[2] if shape else 10)
     small = (int(lo[0]), int(lo[1]), int(lo[2]))
     return small, (small[0] * 2, small[1] * 2, small[2])
+
+
+def own_entry(config_rows, org):
+    """This org's limits.org_overrides entry from GET /internal/admin/config.json's rows ({} when it has none)."""
+    for r in config_rows or []:
+        if isinstance(r, dict) and r.get("key") == "limits.org_overrides":
+            v = r.get("value")
+            own = v.get(org) if isinstance(v, dict) else None
+            return own if isinstance(own, dict) else {}
+    return {}
 
 
 def small_followed(rounds):
@@ -115,11 +125,15 @@ def sandbox_prefer_hosts(ctx):
     if c != 400 or "from 2 to" not in str(b):
         raise Fail(f"sandboxPreferHostsMinCpu 1 was not refused: {c} {str(b)[:200]}")
 
-    old = None
+    # The org's old values, read before the first write: put back on every path, even a write whose answer was lost.
+    c, cfg, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False, headers=_as(admin))
+    if c != 200 or not isinstance(cfg, dict):
+        raise Fail(f"GET /internal/admin/config.json -> {c}: {str(cfg)[:160]}")
+    old = own_entry(cfg.get("config"), org)
+    ctx.metric("prefer_hosts_old", ", ".join(f"{f}={old.get(f)!r}" for f in FIELDS))
     rounds = []
     try:
-        old = patch({"set": {"sandboxPreferHosts": [hosts[0]], "sandboxPreferHostsMinCpu": large[0]}}).get("old") or {}
-        ctx.metric("prefer_hosts_old", ", ".join(f"{f}={old.get(f)!r}" for f in FIELDS))
+        patch({"set": {"sandboxPreferHosts": [hosts[0]], "sandboxPreferHostsMinCpu": large[0]}})
         ctx.metric("shapes", f"small {small[0]}c/{small[1]}MB, large {large[0]}c/{large[1]}MB")
         for i, want in enumerate((hosts[0], hosts[1])):
             if i:
@@ -145,7 +159,6 @@ def sandbox_prefer_hosts(ctx):
         with ctx.cleanup_phase():
             for sid in list(ctx.sandboxes):
                 ctx.delete(sid)
-            if old is not None:
-                back = {"set": {f: old[f] for f in FIELDS if old.get(f) is not None},
-                        "unset": [f for f in FIELDS if old.get(f) is None]}
-                patch({k: v for k, v in back.items() if v})
+            back = {"set": {f: old[f] for f in FIELDS if old.get(f) is not None},
+                    "unset": [f for f in FIELDS if old.get(f) is None]}
+            patch({k: v for k, v in back.items() if v})

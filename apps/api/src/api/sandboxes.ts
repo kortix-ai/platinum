@@ -6752,9 +6752,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       : null;
     // SANDBOXES PREFER HOSTS (limits.org_overrides[org].sandboxPreferHosts, sandboxPreferHosts.ts): a plain create
     // of the org's sandboxPreferHostsMinCpu vCPUs or more (2 at the least: a 1 vCPU create never) ranks its listed
-    // hosts first, as a browser's preference does. Only a ranking, never a fence. Not a browser's, a runner's or a
-    // Worker cell's, nor over a volume's own locality. Unset (the default): one config read, nothing changes.
-    const sandboxPrefer = !serviceMeta && !c.get('runnerCreate') && worker === null && !mountNeeds.preferHostIds?.length
+    // hosts first, as a browser's preference does (its own warm-pool fills too, so claims sit there). Only a ranking,
+    // never a fence. Not a browser's, a runner's, a Worker cell's or a cross-org actor's (as the org default pool),
+    // nor over a volume's own locality. Unset (the default): one config read, nothing changes.
+    const sandboxPrefer = !serviceMeta && !c.get('runnerCreate') && !isCrossOrgActor(auth) && worker === null && !mountNeeds.preferHostIds?.length
       && sandboxPreferApplies(auth.orgId, body.cpu)
       ? await sandboxPreferHostIds(auth.orgId, body.cpu)
         .catch((e) => { console.warn(`[sandboxes] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
