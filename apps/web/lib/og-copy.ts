@@ -21,14 +21,14 @@ export type OgArt = (typeof OG_ARTS)[number];
  * The five product covers, in brand order, each with its one-liner. The art is the existing voxel piece
  * closest to each product's planned drawing, until those drawings exist: Sandboxes is the isolate piece
  * the spec describes; Volumes the fork (versions that share a base); Runners the one-to-many fan-out (a job
- * matrix); Inference the prompt cube with its output leaving; Browsers the cube with a browser window.
+ * matrix); AI Gateway the prompt cube with its output leaving; Browsers the cube with a browser window.
  * "OpenAI‑compatible" holds a non-breaking hyphen (U+2011) so the line never breaks inside the name.
  */
 export const OG_PRODUCTS = [
   { slug: 'sandboxes', name: 'Sandboxes', line: 'A microVM per agent that stops, resumes and forks without losing its place.', art: 'isolate' },
   { slug: 'volumes', name: 'Volumes', line: 'Versioned disks that outlive every machine and roll back to any commit.', art: 'fork' },
   { slug: 'runners', name: 'Runners', line: 'Change one runs-on: line. Pay about 70% less per CI minute.', art: 'evaluations' },
-  { slug: 'inference', name: 'Inference', line: 'Open models over an OpenAI‑compatible API, billed from the same credits.', art: 'code-interpreter' },
+  { slug: 'inference', name: 'AI Gateway', line: 'Open models over an OpenAI‑compatible API, billed from the same credits.', art: 'code-interpreter' },
   { slug: 'browsers', name: 'Browsers', line: 'Headless Chromium that stays signed in between runs.', art: 'vibe-coding' },
 ] as const satisfies readonly { slug: string; name: string; line: string; art: OgArt }[];
 export type OgProduct = (typeof OG_PRODUCTS)[number];

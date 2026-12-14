@@ -84,3 +84,16 @@
 
 /* long lines wrap like the install block instead of clipping behind the card */
 .landing-root .mx-demo-code, .landing-root .mx-demo-code code { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+
+.landing-root .mx-h1-sub { display: block; color: var(--pt-500); }
+.landing-root .mx-price { color: var(--pt-100); font-size: 28px; letter-spacing: -0.02em; }
+
+/* Copy prompt: the C key hint inside the button, and the Get started prompt box */
+.landing-root .mx-kbd {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 5px;
+  border: 1px solid currentColor; opacity: 0.55; font-size: 11px; font-family: var(--font-mono), ui-monospace, monospace;
+}
+.landing-root .mx-copy-quiet { display: inline-flex; align-items: center; gap: 8px; }
+.landing-root .mx-prompt { border: 1px solid var(--pt-800); max-width: 860px; }
+.landing-root .mx-prompt-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 10px 10px 20px; border-bottom: 1px solid var(--pt-800); }
+.landing-root .mx-prompt-body { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--pt-900); font-size: 12.5px; }

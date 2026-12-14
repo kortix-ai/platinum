@@ -4,9 +4,9 @@
 
 <h1>Platinum</h1>
 
-**The self-hosted sandbox cloud for AI agents.**
+**Building blocks for AI infrastructure. In your cloud or ours.**
 
-Micro-VM sandboxes, volumes, browsers, CI runners and more. Run it on machines you own, or use ours.
+The self-hosted sandbox cloud for AI agents: micro-VM sandboxes, volumes, browsers, CI runners and an AI gateway.
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
@@ -20,7 +20,7 @@ Micro-VM sandboxes, volumes, browsers, CI runners and more. Run it on machines y
 
 ## What is Platinum?
 
-Platinum gives every AI agent its own computer. A sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM with its own kernel, disk and network, running in about 0.6 s. Around it sit the other things agents need: volumes for files that outlive the sandbox, real browsers, CI runners and an OpenAI-compatible inference API.
+Platinum gives every AI agent its own computer. A sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM with its own kernel, disk and network, running in under a second. Around it sit the other things agents need: volumes for files that outlive the sandbox, real browsers, CI runners and an AI gateway that puts open models behind one OpenAI-compatible API.
 
 - **Isolated.** Every sandbox, browser and runner job is its own micro-VM. The boundary is the hypervisor, not a kernel shared with other tenants.
 - **Stateful.** Stop a sandbox and resume it later with its memory kept. Snapshot it and fork it into identical copies.
@@ -37,8 +37,8 @@ Platinum gives every AI agent its own computer. A sandbox is a [Cloud Hypervisor
 | **[Sandboxes](https://www.platinum.dev/docs/sandboxes)** | A full Linux machine per agent. Run commands, read and write files, run long-lived processes, open a terminal. Snapshot, fork, or stop and resume with memory kept. |
 | **[Volumes](https://www.platinum.dev/docs/volumes)** | Named file systems that outlive any sandbox. Every change is a commit you can tag, fork or go back to. Many sandboxes can mount one volume, and each volume is also an S3 bucket. |
 | **[Browsers](https://www.platinum.dev/docs/browsers)** | Chromium in its own micro-VM, driven over CDP from Playwright, Puppeteer or any agent framework. Saved profiles stay signed in; a live view lets you watch and take over. |
-| **[CI Runners](https://www.platinum.dev/docs/runners)** | GitHub Actions jobs on Platinum. Change one `runs-on:` line and each job gets a fresh sandbox, deleted when the job ends, with sticky disks for build caches. |
-| **[Inference](https://www.platinum.dev/docs/inference)** | Open models over an OpenAI-compatible API, billed per token. A self-hosted deployment points it at any OpenAI-compatible model server. |
+| **[CI Runners](https://www.platinum.dev/docs/runners)** | CI rebuilt for agents that push all day. Change one `runs-on:` line and each GitHub Actions job gets a fresh sandbox, billed by the second with no minimum, deleted when the job ends, with sticky disks for build caches. |
+| **[AI Gateway](https://www.platinum.dev/docs/inference)** | Open models over one OpenAI-compatible API, with failover between providers, billed per token. A self-hosted deployment points it at any OpenAI-compatible model server. |
 
 Every product is built on the same pieces: **templates** from any container image, **networking** with signed preview URLs and egress rules, **secrets** the host adds to outbound requests so the sandbox never sees them, **webhooks**, and **teams** with scoped API keys and an audit log.
 
@@ -50,10 +50,7 @@ Shipped, behind a switch. An operator turns each one on for a deployment or for 
 |---|---|
 | **[Managed PI](docs/internal/hosted-agents.md)** | Hosted [PI](https://pi.dev) coding agents. Define an agent once, start sessions over REST, stream their events, and keep each session's messages and files on volumes you own. |
 | **Apps** | Long-running services on a stable URL, deployed from an image or a build. |
-| **[Workers](docs/runtimes.md)** | Cloudflare Workers projects on your own hosts. Each Worker is a folder that `cell` sandboxes boot from. |
-| **Schedules** | Cron schedules that start a stopped sandbox, run a command in it and stop it again. |
-| **SDK compatibility** | The E2B, Daytona, Browserbase, Steel, Kernel, Browser Use, Hyperbrowser and Anchor APIs on Platinum, so an unmodified SDK works with a new base URL. |
-| **PTXP** | Your dev machine on Platinum: every terminal and coding agent on your own box, its ports on your `localhost`. Private beta. |
+| **[Workers](docs/runtimes.md)** | Managed Cloudflare Workers: run Workers projects unmodified on your own hosts, next to your sandboxes. Each Worker is a folder that `cell` sandboxes boot from. |
 
 ### Planned
 
@@ -62,7 +59,7 @@ Not built yet. Each item says what it will do, not when.
 | Product | What it will do |
 |---|---|
 | **Managed GPU** | GPU machines enrolled the way KVM hosts are, and GPU sandboxes scheduled on them next to everything else. |
-| **Inference on your GPUs** | Serve open models on your own GPU machines, behind the same Inference API. |
+| **Inference** | Serve open models on your own GPU machines, behind the AI Gateway. |
 | **Hybrid inference** | Split each model's traffic between your own GPUs and on-demand API providers. |
 | **Managed PI Cloud** | Managed PI for every organization: agents, sessions and their volumes as a hosted product, on by default. |
 
@@ -254,13 +251,10 @@ Sandboxes, volumes, templates, secrets and webhooks work out of the box. The res
 |---|---|---|---|
 | Browsers | `flags.browsers_enabled` | Off | The first switch-on builds the browser template (about 1-2 minutes). |
 | CI Runners | `runners.enabled` | On | Configure the runner GitHub App (`runners.github_app_*`); until then the runner routes answer 503. |
-| Inference | `flags.inference_enabled` | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
+| AI Gateway | `flags.inference_enabled` | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
 | Managed PI | `flags.agents_enabled` | Off | Per organization: `{"set": {"agents": true}}`. |
 | Apps | `flags.apps_enabled` | Off | Per organization: the `apps` override. |
 | Workers | `flags.cell_runtime_enabled` | Off | Per organization: the `cell` override. |
-| Schedules | `flags.sandbox_schedules` | Off | |
-| SDK compatibility | `flags.compat_<name>_enabled` | Off | One switch per API: `e2b`, `daytona`, `browserbase`, `steel`, `kernel`, `browser_use`, `hyperbrowser`, `anchor`. |
-| PTXP | `flags.ptxp_enabled` | Off | Per organization: the `ptxp` override. |
 
 ## How it works
 
@@ -328,7 +322,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. For anyth
 | [Networking](https://www.platinum.dev/docs/networking) | Preview URLs and egress rules. |
 | [Browsers](https://www.platinum.dev/docs/browsers) | Headless and headful Chromium, CDP, profiles, live view and handoff. |
 | [Runners](https://www.platinum.dev/docs/runners) | GitHub Actions on Platinum: labels, machine sizes, sticky disks. |
-| [Inference](https://www.platinum.dev/docs/inference) | Models, keys, usage and self-hosted setup. |
+| [AI Gateway](https://www.platinum.dev/docs/inference) | Models, keys, usage and self-hosted setup. |
 | [Secrets](https://www.platinum.dev/docs/secrets) | Encrypted secrets added on the way out, never seen by the sandbox. |
 | [Webhooks](https://www.platinum.dev/docs/webhooks) | Signed events and delivery retries. |
 | [Self-hosting](https://www.platinum.dev/docs/self-hosting) | Installation, hosts, domains, object storage, upgrades and backups. |

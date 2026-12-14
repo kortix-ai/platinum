@@ -22,7 +22,7 @@ export const metadata: Metadata = {
     template: "%s — Platinum",
   },
   description:
-    "MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
+    "MicroVM sandboxes for AI agents: running in under a second, stop/resume anytime, snapshot & fork, billed by the second — a third cheaper than other sandbox clouds.",
   keywords: [
     "AI agent sandbox", "code execution sandbox", "microVM sandbox", "code interpreter API",
     "AI sandbox cloud", "run AI-generated code", "agent infrastructure", "E2B alternative",
@@ -43,14 +43,14 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Platinum: the self-hosted sandbox cloud for AI agents",
     description:
-      "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+      "Running in under a second, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
     images: [OG_MASTER_IMAGE],
   },
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the self-hosted sandbox cloud for AI agents",
-    description: "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
+    description: "Running in under a second, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     images: [OG_MASTER_IMAGE],
   },
 };

@@ -250,3 +250,4 @@ html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='major_outa
 @media (hover: hover) and (pointer: fine) {
   .landing-root .pt-site-foot-legal a:hover { color: var(--pt-100); }
 }
+.landing-root .pt-site-star { align-items: center; gap: 6px; }

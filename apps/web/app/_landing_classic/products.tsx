@@ -13,7 +13,7 @@ export const PRODUCT_STAGES: { stage: string; line: string; items: Product[] }[]
       { t: 'Volumes',    href: '/docs/volumes',   d: 'Versioned file systems that outlive every sandbox. Each one is also an S3 bucket.' },
       { t: 'Browsers',   href: '/docs/browsers',  d: 'Chromium in its own micro-VM over CDP. Profiles stay signed in; watch and take over live.' },
       { t: 'CI Runners', href: '/docs/runners',   d: 'GitHub Actions jobs, each in a fresh sandbox. Change one runs-on: line.' },
-      { t: 'Inference',  href: '/docs/inference', d: 'Open models over an OpenAI-compatible API, billed per token.' },
+      { t: 'AI Gateway', href: '/docs/inference', d: 'Open models over an OpenAI-compatible API, billed per token.' },
     ],
   },
   {
@@ -22,10 +22,7 @@ export const PRODUCT_STAGES: { stage: string; line: string; items: Product[] }[]
     items: [
       { t: 'Managed PI',        d: 'Hosted PI coding agents. Sessions over REST, their messages and files on your volumes.' },
       { t: 'Apps',              d: 'Long-running services on a stable URL, deployed from an image or a build.' },
-      { t: 'Workers',           d: 'Serverless Workers on Platinum hosts, each one booting from a folder.' },
-      { t: 'Schedules',         d: 'Cron that starts a sandbox, runs a command and stops it again.' },
-      { t: 'SDK compatibility', d: 'Keep the sandbox or browser SDK you already use. Change its base URL.' },
-      { t: 'PTXP',              d: 'Your dev machine on Platinum. Private beta.' },
+      { t: 'Workers',           d: 'Managed Cloudflare Workers: run Workers projects unmodified on Platinum hosts, next to your sandboxes.' },
     ],
   },
   {
@@ -33,7 +30,7 @@ export const PRODUCT_STAGES: { stage: string; line: string; items: Product[] }[]
     line: 'Not built yet.',
     items: [
       { t: 'Managed GPU',            d: 'GPU machines and GPU sandboxes, scheduled next to everything else.' },
-      { t: 'Inference on your GPUs', d: 'Serve open models on your own GPUs, behind the same Inference API.' },
+      { t: 'Inference',              d: 'Serve open models on your own GPUs, behind the AI Gateway.' },
       { t: 'Hybrid inference',       d: 'Split each model’s traffic between your GPUs and API providers.' },
       { t: 'Managed PI Cloud',       d: 'Managed PI for every organization, on by default.' },
     ],

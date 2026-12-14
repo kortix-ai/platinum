@@ -10,12 +10,11 @@ import JourneyQuote from './_landing_classic/journey-quote';
 import ScaleHud from './_landing_classic/scale-hud';
 import RightPane from './_landing_classic/right-pane';
 import InstallCode from './_landing_classic/install-code';
-import UseCases from './_landing_classic/use-cases';
 import Products from './_landing_classic/products';
+import { CopyPromptButton, CopyPromptHotkey, PromptBox } from './_landing_classic/copy-prompt';
 import Platform from './_landing_classic/platform';
-import Workloads from './_landing_classic/workloads';
+import ProductSection from './_landing_classic/product-section';
 import { WORKLOADS } from './_landing_classic/workloads-data';
-import Economics from './_landing_classic/economics';
 import WheelForwarder from './_landing_classic/wheel-forwarder';
 import ThemeToggle from './_landing_classic/theme-toggle';
 import BrandMenu from './_landing_classic/brand-menu';
@@ -84,7 +83,7 @@ export default async function Home() {
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: running in 0.6 s, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: running in under a second, stop/resume, snapshot & fork, billed by the second, a third cheaper than other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
                   price: '0.0324',
@@ -147,9 +146,7 @@ export default async function Home() {
           style={{ flexShrink: 0, position: 'relative', zIndex: 3, columnGap: '1.5rem' }}
         >
           <div>
-            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
-              Get Started <span style={{ marginLeft: 5 }}>→</span>
-            </a>
+            <CopyPromptButton quiet id="hero-cta-primary" />
           </div>
           <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />
@@ -158,6 +155,7 @@ export default async function Home() {
         </div>
 
         <LandingCtaProbe />
+        <CopyPromptHotkey />
         <WheelForwarder />
       </aside>
 
@@ -166,14 +164,16 @@ export default async function Home() {
         {/* ── HERO (Modal-style: headline, line, two buttons, then the products as rows) ── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Self-hosted or hosted</div>
-          <h1 className="mx-h1" style={{ maxWidth: 820 }}>The self-hosted sandbox cloud for AI agents.</h1>
+          <h1 className="mx-h1" style={{ maxWidth: 860 }}>
+            Building blocks for AI infrastructure.
+            <span className="mx-h1-sub">In your cloud or ours.</span>
+          </h1>
           <p className="mx-sub mt-6" style={{ maxWidth: 620 }}>
-            Micro-VM sandboxes, volumes, browsers, CI runners and inference, on machines you own or on ours.
-            Sandboxes are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong> and
-            bill by the second.
+            The self-hosted sandbox cloud for AI agents: micro-VM sandboxes, volumes, browsers, CI runners and
+            an AI gateway, on one API.
           </p>
           <div className="mt-9 flex flex-wrap gap-3">
-            <a href="/dashboard#login" className="mx-btn mx-btn-primary">Get started <span aria-hidden>→</span></a>
+            <CopyPromptButton />
             <a href="/docs" className="mx-btn mx-btn-ghost">Read the docs</a>
             <a href="https://github.com/kortix-ai/platinum" target="_blank" rel="noopener noreferrer" className="mx-btn mx-btn-ghost">Self-host it</a>
           </div>
@@ -188,21 +188,19 @@ export default async function Home() {
           </div>
         </section>
 
-        {/* ── PRODUCTS (one tab per available product; the README lists the same) ── */}
-        <section id="products" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+        {/* ── PRODUCTS: an intro, one section per available product, then early access + planned ── */}
+        <section id="products" className="px-6 sm:px-10 lg:px-14 pt-20 pb-4 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">Products</div>
           <h2 className="mx-h2" style={{ maxWidth: 760 }}>Everything an agent needs to do real work.</h2>
-          <p className="mx-sub mt-4 mb-10" style={{ maxWidth: 620 }}>
+          <p className="mx-sub mt-4" style={{ maxWidth: 620 }}>
             One platform, one API and one bill. Every product runs in its own hardware-isolated micro-VM.
           </p>
-          <Workloads html={workloadHtml} />
         </section>
-
-        {/* ── USE CASES (what people actually run on Platinum) ──────────── */}
-        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="mx-eyebrow mb-4">Use cases</div>
-          <h2 className="mx-h2 mb-10">What runs on Platinum.</h2>
-          <UseCases />
+        {WORKLOADS.map((w) => <ProductSection key={w.id} w={w} html={workloadHtml[w.id]} />)}
+        <section id="more" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">More products</div>
+          <h2 className="mx-h2 mb-10">In early access, and coming next.</h2>
+          <Products stages={['Early access', 'Planned']} />
         </section>
 
         {/* ── PLATFORM (numbered cards: what every product shares) ──────── */}
@@ -212,21 +210,30 @@ export default async function Home() {
           <Platform />
         </section>
 
-        {/* ── ROADMAP (early access + planned; the README's Products section says the same) ── */}
-        <section id="roadmap" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="mx-eyebrow mb-4">Roadmap</div>
-          <h2 className="mx-h2 mb-10">What comes next.</h2>
-          <Products stages={['Early access', 'Planned']} />
-        </section>
-
         {/* The Features word grid (feature-words.tsx) gave way to Platform (2026-12-14); RUNTIME and ACCESS stay
             PARKED (user, 2026-07-22). The components stay in the repo; restore from git history of this file. */}
 
-        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
+        {/* ── PRICING teaser: the rates themselves and the calculator live on /pricing ── */}
         <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">Pricing</div>
-          <h2 className="mx-h2 mb-10">Same sandboxes. Lower bill.</h2>
-          <Economics />
+          <h2 className="mx-h2" style={{ maxWidth: 760 }}>Pay for the seconds it runs.</h2>
+          <p className="mx-sub mt-4" style={{ maxWidth: 620 }}>
+            A third under other sandbox clouds. A stopped sandbox bills only its disk. Self-hosting is free.
+          </p>
+          <div className="grid sm:grid-cols-3 mt-10" style={{ borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)', maxWidth: 940 }}>
+            {[
+              { k: 'vCPU', v: '$0.0324', u: 'per vCPU-hour' },
+              { k: 'RAM', v: '$0.0108', u: 'per GiB-hour' },
+              { k: 'Disk', v: '$0.0526', u: 'per GB-month' },
+            ].map((r) => (
+              <div key={r.k} className="p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
+                <div className="mx-card-label">{r.k}</div>
+                <div className="mx-price tabular-nums mt-3">{r.v}</div>
+                <div className="mx-feature-d">{r.u}</div>
+              </div>
+            ))}
+          </div>
+          <a href="/pricing" className="mx-link mt-8">See every price and the calculator <span aria-hidden>→</span></a>
         </section>
 
         {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
@@ -304,9 +311,15 @@ export default async function Home() {
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
         <section id="start" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">Get started</div>
-          <h2 className="mx-h2 mb-4">Ship your first sandbox in a minute.</h2>
-          <p className="mx-sub mb-8" style={{ maxWidth: 620 }}>Install the CLI or an SDK, create a key, and start a sandbox.</p>
-          <div className="pt-frame mb-10" style={{ maxWidth: 760 }}>
+          <h2 className="mx-h2 mb-4">Let your agent set it up.</h2>
+          <p className="mx-sub mb-8" style={{ maxWidth: 640 }}>
+            Paste one prompt into Claude Code, Codex, Cursor or any coding agent. It installs the CLI, signs you in
+            through your browser, runs a first sandbox and suggests where Platinum fits your project. Press C anywhere
+            on this page to copy it.
+          </p>
+          <PromptBox />
+          <div className="mx-eyebrow mt-12 mb-4">Or install it yourself</div>
+          <div className="pt-frame mb-10" style={{ maxWidth: 860 }}>
             <InstallCode html={codeHtml} />
           </div>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>

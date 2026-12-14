@@ -17,9 +17,7 @@ import { setProgress, setLenis } from './journey-store';
 const TABS: Tab[] = [
   { id: 'readme',       label: 'Overview', short: 'Top' },
   { id: 'products',     label: 'Products'     },
-  { id: 'usecases',     label: 'Use cases', short: 'Cases' },
-  { id: 'roadmap',      label: 'Roadmap', wide: true },
-  { id: 'pricing',      label: 'Pricing'      },
+  { id: 'pricing',      label: 'Pricing', href: '/pricing' },
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
 // Blog sits after Docs once a post is published (page.tsx passes lib/blog-source hasPosts), on a wide bar only:

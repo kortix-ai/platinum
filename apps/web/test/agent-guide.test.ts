@@ -29,7 +29,7 @@ test('every pt command in the prompt is one docs/cli.md documents', () => {
 test('the prompt names only what this organization can use, each with a docs page', () => {
   const none = buildAgentPrompt({ features: { namedInferenceEnabled: false } });
   assert.match(none, /cloud computers: sandboxes \(.+\) and templates from any Docker image\.$/m);
-  for (const off of ['browsers', 'volumes', 'runners', 'inference']) assert.ok(!none.includes(off), off);
+  for (const off of ['browsers', 'volumes', 'runners', 'AI gateway']) assert.ok(!none.includes(off), off);
   assert.deepEqual(guideProducts(ALL).map((p) => p.key), ['sandboxes', 'browsers', 'volumes', 'templates', 'inference', 'runners']);
   for (const p of guideProducts(ALL)) assert.ok(existsSync(join(DOCS, `${p.doc.replace('/docs/', '')}.md`)), p.doc);
 });

@@ -621,14 +621,14 @@ const fmtCost = (usd) => usd === 0 ? '$0' : usd < 0.01 ? '$' + usd.toFixed(6).re
 // for every org by default.
 function InferenceOff() {
   return h(UiFrame, { className: 'max-w-3xl p-6' },
-    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'Inference is turned off for this organization'),
+    h('div', { className: 'text-[18px] text-zinc-100 mb-2' }, 'AI Gateway is turned off for this organization'),
     h('p', { className: 'text-[13px] text-zinc-400 leading-relaxed mb-4 max-w-xl' },
       'Contact us to turn it back on.'),
     h('a', { href: '/contact', className: 'btn-primary inline-block' }, 'Contact us'),
   );
 }
 
-const INFERENCE_402 = 'Add credits to use Inference.';
+const INFERENCE_402 = 'Add credits to use the AI Gateway.';
 // ⌘ on Apple platforms, Ctrl elsewhere (read at render; the playground only renders client-side after data loads).
 const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent);
 
@@ -783,7 +783,7 @@ console.log(r.choices[0].message.content);`;
         tabs: [codeTab('py', py), codeTab('ts', ts), codeTab('curl', curl)],
       }),
       h('div', { className: 'flex justify-end mt-4' },
-        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an Inference key'))),
+        h(UiButton, { type: 'button', variant: 'secondary', onClick: createKey }, h(AddIcon), 'Create an AI Gateway key'))),
 
     // ── Playground ──
     // Metering is written just after the response ends: refetch a moment later.
@@ -2000,7 +2000,7 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['Inference', [['inference', 'Inference', 'inference']]]] : []),
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -6851,11 +6851,11 @@ const USAGE_RESOURCES = [
   { match: k => k.startsWith('sandbox.requests'), label: 'Network requests', unit: 'requests',  qty: u => u },
   { match: k => k.startsWith('sandbox.create'), label: 'Sandboxes created', unit: 'sandboxes',  qty: u => u },
   // Inference: tokens against a per-1M price (named models), or per token (the GPU box).
-  { match: k => k === 'inference.tokens/input_mtok',        label: 'Inference · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'Inference · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_mtok',       label: 'Inference · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/input_tokens',      label: 'Inference · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
-  { match: k => k === 'inference.tokens/output_tokens',     label: 'Inference · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_mtok',        label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/cached_input_mtok', label: 'AI Gateway · cached input tokens', unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_mtok',       label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/input_tokens',      label: 'AI Gateway · input tokens',       unit: 'M tokens', qty: u => u / 1e6 },
+  { match: k => k === 'inference.tokens/output_tokens',     label: 'AI Gateway · output tokens',      unit: 'M tokens', qty: u => u / 1e6 },
   // Volume lines already carry GiB-hours.
   { match: k => k === 'volume.storage/volume',          label: 'Volumes',          unit: 'GiB-hours', qty: u => u },
   { match: k => k === 'volume.storage/volume_snapshot', label: 'Volume snapshots', unit: 'GiB-hours', qty: u => u },
@@ -9082,7 +9082,7 @@ const TAB_META = {
   apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   workers:      ['Workers',      'Folders a cell boots from: an active version and the cells running it.'],
   volumes:      ['Volumes',      'Files that persist across sandboxes. Mount them anywhere, browse them without one.'],
-  inference:    ['Inference',    'Open models over an OpenAI-compatible API, zero data retention.'],
+  inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],

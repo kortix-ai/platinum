@@ -9,7 +9,7 @@ const CARDS: { w: string; d: string; a: FeatureArtKind }[] = [
   { w: 'Isolate', a: 'isolate', d: 'Every sandbox is a microVM. Own kernel, own disk, own network.' },
   { w: 'Pause',   a: 'pause',   d: 'Suspend to disk mid-process. Resume in seconds, fastest while its state is still on its host.' },
   { w: 'Fork',    a: 'fork',    d: 'Snapshot a running sandbox. Fork copies on demand.' },
-  { w: 'Boot',    a: 'migrate', d: 'Running in 0.6 s (p50, production). From create call to running code.' },
+  { w: 'Boot',    a: 'migrate', d: 'Running in under a second. From create call to running code.' },
   { w: 'Scale',   a: 'scale',   d: 'Thousands of concurrent sandboxes. Capacity-aware placement.' },
 ];
 

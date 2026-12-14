@@ -13,6 +13,7 @@ import './site.css';
 import '../_landing/grid.css';
 import type { ReactNode } from 'react';
 import BrandMenu from '@/components/brand-menu';
+import GitHubStar from '@/components/github-star';
 import { hasPosts } from '@/lib/blog-source';
 import { PRODUCTS, SIGN_IN, START, STATUS_PATH, footerColumns, headerLinks, type SiteSection } from '@/lib/site-nav';
 import { FooterStatus, ThemeSwitch } from './footer-bits';
@@ -36,6 +37,7 @@ export function SiteHeader({ current = 'none' }: { current?: SiteSection }) {
           ))}
         </nav>
         <div className="pt-site-actions">
+          <GitHubStar className="pt-site-signin pt-site-star hit-area-y-3 hit-area-x-2" />
           <a href={SIGN_IN.href} className="pt-site-signin hit-area-y-3 hit-area-x-2">{SIGN_IN.label}</a>
           <a href={START.href} className="pt-btn-primary pt-site-start">{START.label}</a>
           <MobileMenu products={PRODUCTS} art={PRODUCT_ART} links={links} current={current} signIn={SIGN_IN} start={START} />
