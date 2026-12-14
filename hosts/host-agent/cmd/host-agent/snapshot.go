@@ -1609,6 +1609,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	// Bound to the NEW address only: the baked one is the source sandbox's,
 	// and mapping it here would take its counter's element away.
+	// The lock order this attach ran under (netlocks_create_first.go), for the
+	// TOTAL line's netlocks=.
+	netLocksAt := netLocksLabel()
 	meterBindTap(sandboxID, tapName, newIP)
 	rcRelayEnsure(sandboxID, newIP)
 	if err := attachTAPBridge(tapName, binds...); err != nil {
@@ -1674,7 +1677,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// outside and one of them is the whole cost: ch=507791ms on node-1
 	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
 	// those commands had to assume which.
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms scope=%s (oldIp=%s newIp=%s tap=%s)",
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms warm=%dms(%s) jail=%dms tapup=%dms cfg=%dms hot=%dms launch=%dms resume=%dms ready=%dms reseed=%dms reconf=%dms identity_wait=%dms attach=%dms net=%dms env=%dms ca=%dms scope=%s netlocks=%s (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
@@ -1708,6 +1711,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		// the whole scope job), or a prelaunched gate admitted native or by
 		// systemd-run (launch= is what the release still waited for).
 		launchedVia,
+		// first: this attach's meterBindTap and bridge staging went ahead of
+		// queued TAP teardowns; fifo: it waited its turn behind them.
+		netLocksAt,
 		img.bakedIP, newIP, tapName,
 	)
 	return newIP, nil

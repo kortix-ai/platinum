@@ -2198,6 +2198,9 @@ func heartbeatLoop(ctx context.Context) {
 			ReapDisk                  []string `json:"reapDisk"`
 			ReapTemplates             []string `json:"reapTemplates"`
 			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
+			// flags.net_locks_create_first (netlocks_create_first.go). Absent
+			// from a CP that predates it: the order stays as it was.
+			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2297,6 +2300,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
+		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 		// Only a CHANGED answer costs a reconcile. A cell ensemble that has
@@ -2498,7 +2502,7 @@ func reapStaleVM(sandboxID string) {
 	// referenced chain). A bare link-del leaked the chain, so a recycled IP
 	// inherited the dead sandbox's egress policy (connectivity loss / security).
 	if v.tapName != "" {
-		teardownTAP(v.tapName)
+		teardownTAPBehindStarts(v.tapName)
 	}
 	// Release the IP slot back to the pool. Without this the reaped VM's IP
 	// leaked in usedIPs until a host-agent restart (no periodic pool rebuild),
@@ -6173,9 +6177,14 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		return "", fmt.Errorf("apply create-time network policy: %w", policyErr)
 	}
 	// setupTAP= includes the network policy since prepareTapNetwork (2026-10-31).
-	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	tSetup := time.Now()
 	// Egress meter: a fresh counter for this lifecycle, before CH launches.
+	// netlocks= is the order the bridge staging (in setupTAP=) and this bind
+	// (meter=) ran under (netlocks_create_first.go).
+	netLocksAt := netLocksLabel()
 	meterBindTap(sandboxID, tapName, ip)
+	log.Printf("[perf] %s setupTAP=%dms meter=%dms netlocks=%s", sandboxID, tSetup.Sub(tClone).Milliseconds(),
+		time.Since(tSetup).Milliseconds(), netLocksAt)
 	rcRelayEnsure(sandboxID, ip)
 	// Pin this sandbox's storage credential to the address it just got. Minted
 	// unbound at sandbox.create because allocIP had not run yet; closed HERE,
@@ -6668,7 +6677,7 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// even though this wasn't a deliberate stop.
 	if v != nil {
 		if v.tapName != "" {
-			teardownTAP(v.tapName)
+			teardownTAPBehindStarts(v.tapName)
 		}
 		if v.ip != "" {
 			var hi, lo int
@@ -7667,7 +7676,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		tapGone = make(chan struct{})
 		go func() {
 			defer close(tapGone)
-			teardownTAP(v.tapName)
+			teardownTAPBehindStarts(v.tapName)
 		}()
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
@@ -7693,7 +7702,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		return
 	}
 	if v.tapName != "" && tapGone == nil {
-		teardownTAP(v.tapName)
+		teardownTAPBehindStarts(v.tapName)
 	}
 	if v.ip != "" {
 		// HOLD, don't release, when this teardown leaves a resumable stop-snap

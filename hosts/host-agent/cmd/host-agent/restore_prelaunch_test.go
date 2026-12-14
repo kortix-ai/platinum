@@ -313,7 +313,7 @@ func TestRestoreClonePrelaunchesBeforeTheCloneAndReleasesAtTheSpawn(t *testing.T
 	if !strings.Contains(fn, "if pre == nil || errors.Is(err, errPrelaunchArgs) || errors.Is(err, errPrelaunchGone) {") {
 		t.Fatal("startCH must take over when there is no prelaunch (flag off), the gate refused the arguments or it died waiting")
 	}
-	if !strings.Contains(fn, " scope=%s (oldIp=") {
+	if !strings.Contains(fn, " scope=%s netlocks=%s (oldIp=") {
 		t.Fatal("the TOTAL line must say how CH got its scope (classic, native or systemd-run)")
 	}
 }

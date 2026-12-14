@@ -472,16 +472,35 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 	return nil
 }
 
-func teardownTAP(tapName string) {
+// teardownTAP removes a TAP and everything keyed on it, in the plain lock
+// order. A start's or resume's own TAP cleanup (a stale TAP before setupTAP,
+// a start that fails before its VM is registered) uses it, so that cleanup
+// never waits behind other starts. A start that fails after registering is
+// stopped through teardownVM, which yields: that create has already failed.
+func teardownTAP(tapName string) { teardownTAPOrdered(tapName, false) }
+
+// teardownTAPBehindStarts is teardownTAP for a VM that is going away (a
+// delete, a stop, a dead or stale VM): its meter and bindings steps run nft
+// processes under the two host-wide locks every VM start also takes, so with
+// flags.net_locks_create_first they let queued starts go first
+// (netlocks_create_first.go).
+func teardownTAPBehindStarts(tapName string) { teardownTAPOrdered(tapName, true) }
+
+func teardownTAPOrdered(tapName string, behindStarts bool) {
 	delLinkIfPresent(tapName)
 	// Its fair-share classes (vm_fairshare.go); its TAP filter went with it.
 	fairShareDetachTap(tapName)
 	// Final egress read for this lifecycle, AFTER the link is gone so the guest
 	// can send nothing more into it. Spooled, then the counter is deleted.
-	meterReleaseTap(tapName)
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
-	releaseTapBindings(tapName)
+	if behindStarts {
+		meterReleaseTapBehindStarts(tapName)
+		releaseTapBindingsBehindStarts(tapName)
+	} else {
+		meterReleaseTap(tapName)
+		releaseTapBindings(tapName)
+	}
 	// And any per-TAP egress chain, its jumps and its proxy state.
 	clearEgressZombie(tapName)
 }

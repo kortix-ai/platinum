@@ -3344,6 +3344,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests, peerGroups,
       serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
+      // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
+      netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),

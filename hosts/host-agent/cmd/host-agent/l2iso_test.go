@@ -668,7 +668,10 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	if s, j := strings.Index(prep, "tapNet.stageBindings("), strings.Index(prep, "tapNet.joinBridge("); s < 0 || j < 0 || s > j {
 		t.Fatal("prepareTapNetwork must stage the TAP's bindings before it joins the bridge")
 	}
-	if !strings.Contains(src, "releaseTapBindings(tapName)") {
+	// Both orders of the teardown (netlocks_create_first.go) drop the registry
+	// entry and the nft bindings.
+	if td := body("func teardownTAPOrdered("); !strings.Contains(td, "releaseTapBindingsBehindStarts(tapName)") ||
+		!strings.Contains(td, "releaseTapBindings(tapName)") {
 		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")
 	}
 }
