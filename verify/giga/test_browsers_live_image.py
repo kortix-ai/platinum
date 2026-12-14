@@ -32,6 +32,14 @@ class LiveImageChecks(unittest.TestCase):
         for g in ({"reseeded": "0", "log": ["[pt-browser] restored from a live image: live"]}, {}, {"reseeded": ""}):
             self.assertFalse(c.reseeded(g))
 
+    def test_a_restart_names_its_reasons_and_only_the_images_own_profile_is_a_refusal(self):
+        self.assertIsNone(c.restart_reasons({"log": ["[pt-browser] restored from a live image: live"]}))
+        self.assertEqual(c.restart_reasons({"log": ["[pt-browser] restored from a live image: restart profile"]}), ["profile"])
+        self.assertEqual(c.restart_reasons({"log": ["x", "[pt-browser] restored from a live image: restart vendor:AuthenticAMD no-rdrand"]}),
+                         ["vendor:AuthenticAMD", "no-rdrand"])
+        self.assertEqual(str(c.Refused({"unsafe": "a GCM check-in (000003.log)"})), "a GCM check-in (000003.log)")
+        self.assertEqual(c._kv("unsafe=a GCM check-in (000003.log, CURRENT) \n")["unsafe"], "a GCM check-in (000003.log, CURRENT)")
+
     def test_the_overrides_are_put_back_as_they_were(self):
         keys = [c.OVERRIDE, c.ANY_CPU]
         self.assertEqual(c.restore_body(keys, {}), {"unset": keys})

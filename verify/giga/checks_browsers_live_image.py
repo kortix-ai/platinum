@@ -47,7 +47,8 @@ ANY_CPU_KEY = "browsers.live_image_any_cpu"
 ANY_CPU = "browserLiveImageAnyCpu"
 RESEEDED = "live image: random state reseeded"
 SETTLE_S = 25              # app_config refreshes every 20 s on every control-plane node
-LIVE_WAIT_S = 600          # a new live template is used once a host's seed baker captured it
+LIVE_WAIT_S = 1200         # a new live template is used once a host's seed baker captured it (Dev, 2026-12-14,
+                           # right after a deploy rebuilt the headless template: 11-14 min)
 TIMED = 3                  # creates timed per arm
 
 # Inside a clone, once released: what its Chromium draws at random, read on its own DevTools port.
@@ -131,6 +132,7 @@ _GUEST = ("for i in $(seq 1 %d); do grep -q 'identity applied\\|restored from a 
           "grep '^flags' /proc/cpuinfo | grep -qw rdrand && echo rdrand=1 || echo rdrand=0; "
           "printf 'boot=%%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"; "
           "printf 'reseeded=%%s\\n' \"$(grep -a -c 'live image: random state reseeded' /var/log/pt-app.log)\"; "
+          "printf 'unsafe=%%s\\n' \"$(head -c 300 /run/pt-browser/live-unsafe 2>/dev/null | tr '\\n' ' ')\"; "
           "grep -a 'restored from a live image\\|live image' /var/log/pt-app.log | tail -n 3 | sed 's/^/log=/'") % (RELEASE_WAIT_S * 4)
 
 
@@ -200,6 +202,36 @@ def reseeded(guest):
 
 def resumed_live(guest):
     return any("restored from a live image: live" in line for line in guest.get("log") or [])
+
+
+def restart_reasons(guest):
+    """Why a restore of the live image started a fresh Chromium (image.ts LIVE_WHY), or None when none did."""
+    for line in guest.get("log") or []:
+        i = line.find("restored from a live image: restart")
+        if i >= 0:
+            return line[i + len("restored from a live image: restart"):].split()
+    return None
+
+
+class Refused(Exception):
+    """The live image itself was refused by its guest for a reason no create can change: its profile
+    failed the builder's audit (image.ts LIVE_SH live-unsafe), so every restore of it starts a fresh
+    Chromium. What it guards is then the refusal: no client ever gets the image's Chromium."""
+    def __init__(self, guest):
+        super().__init__(guest.get("unsafe") or "the image's profile")
+        self.guest = guest
+
+
+def _refused(ctx, e, any_cpu):
+    """A live image whose profile its audit refused: every create restarted (asserted by the caller's
+    create), and under the any-CPU grant the guest reseeded before it decided."""
+    g = e.guest
+    if any_cpu and not reseeded(g):
+        raise Fail(f"a restore under the any-CPU grant did not say it reseeded: {g['log']}")
+    ctx.note(f"the live image's profile failed its audit ({str(e)[:200]}): every restore starts a fresh Chromium, no client gets "
+             f"the image's; on {g.get('vendor')}{' (any CPU, reseeded)' if any_cpu else ''}")
+    ctx.metric("live_image_refused", "profile")
+    ctx.metric("live_image_cpu", g.get("vendor"))
 
 
 def _config_rows(ctx, admin):
@@ -324,7 +356,10 @@ def _until_live(ctx, name, deadline, bids):
         g = _guest_of(ctx, b)
         if resumed_live(g):
             return b, ms, g, first
-        if any("restored from a live image: restart" in line for line in g["log"]):
+        why = restart_reasons(g)
+        if why == ["profile"]:
+            raise Refused(g)
+        if why is not None:
             raise Fail(f"a default create restored a live image and restarted its Chromium: {g['log']}")
         _delete_browser(ctx, b["id"])
         if time.monotonic() > deadline:
@@ -342,7 +377,10 @@ def browsers_live_image_randomness(ctx):
         tpl = _live_template(ctx, admin)
         any_cpu = _has_any_cpu(ctx, admin)
         with live_on(ctx, admin, any_cpu):
-            _randomness(ctx, tpl, any_cpu)
+            try:
+                _randomness(ctx, tpl, any_cpu)
+            except Refused as e:
+                _refused(ctx, e, any_cpu)
 
 
 def _randomness(ctx, tpl, any_cpu=False):
@@ -436,10 +474,16 @@ def browsers_live_image(ctx):
         # Live images alone first: on a CPU that does not qualify, every create must take the regular
         # template (what every org without the grant gets). Then, where the API has it, the grant.
         with live_on(ctx, admin):
-            done = _live_e2e(ctx, tpl)
+            try:
+                done = _live_e2e(ctx, tpl)
+            except Refused as e:
+                return _refused(ctx, e, False)
         if not done and _has_any_cpu(ctx, admin):
             with live_on(ctx, admin, any_cpu=True):
-                _live_e2e(ctx, tpl, any_cpu=True)
+                try:
+                    _live_e2e(ctx, tpl, any_cpu=True)
+                except Refused as e:
+                    _refused(ctx, e, True)
 
 
 def _first_cdp_ms(url):
