@@ -6754,10 +6754,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // of the org's sandboxPreferHostsMinCpu vCPUs or more (2 at the least: a 1 vCPU create never) ranks its listed
     // hosts first, as a browser's preference does (its own warm-pool fills too, so claims sit there). Only a ranking,
     // never a fence. Not a browser's, a runner's, a Worker cell's or a cross-org actor's (as the org default pool),
-    // nor over a volume's own locality. Unset (the default): one config read, nothing changes.
+    // nor over a volume's own locality. Unset (the default): one config read, nothing changes. With the org's
+    // sandboxPreferHostsLone, a LONE create of any size takes it too (!arrival.inBurst: no other create of the org in
+    // flight in this process); a create in a burst is judged by the minimum alone, exactly as without that setting.
     const sandboxPrefer = !serviceMeta && !c.get('runnerCreate') && !isCrossOrgActor(auth) && worker === null && !mountNeeds.preferHostIds?.length
-      && sandboxPreferApplies(auth.orgId, body.cpu)
-      ? await sandboxPreferHostIds(auth.orgId, body.cpu)
+      && sandboxPreferApplies(auth.orgId, body.cpu, !arrival.inBurst)
+      ? await sandboxPreferHostIds(auth.orgId, body.cpu, !arrival.inBurst)
         .catch((e) => { console.warn(`[sandboxes] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
       : null;
     // The unpinned placement request. ONE builder for the early reservation

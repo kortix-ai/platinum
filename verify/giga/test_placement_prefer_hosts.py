@@ -2,7 +2,7 @@
 import unittest
 
 import giga
-from checks_placement_prefer_hosts import own_entry, shapes, small_followed
+from checks_placement_prefer_hosts import lone_shape, own_entry, shapes, small_followed
 from core import REGISTRY
 
 giga.load_checks()
@@ -14,6 +14,15 @@ class PreferHostsCheck(unittest.TestCase):
         self.assertTrue(c.serial)
         self.assertEqual(c.cost, "heavy")
         self.assertIn("fleet", c.needs)
+
+    def test_lone_check_registered_and_its_shape_misses_the_snapshot(self):
+        c = REGISTRY["placement.sandbox_prefer_hosts_lone"]
+        self.assertTrue(c.serial)
+        self.assertEqual(c.cost, "heavy")
+        self.assertIn("fleet", c.needs)
+        # The lane's kortix-twin minimum (4 vCPU / 8 GB, its warm snapshot's shape) gets 1 GiB more.
+        self.assertEqual(lone_shape((4, 8192, 20)), (4, 9216, 20))
+        self.assertEqual(lone_shape((1, 1024, 10)), (1, 2048, 10))
 
     def test_shapes_follow_the_template_minimum(self):
         # The lane: kortix-twin needs 4 vCPU / 8 GB, so the small create is that and the large one twice its vCPUs.

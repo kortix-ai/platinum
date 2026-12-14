@@ -22,6 +22,7 @@ const realInvm = await import('./invmAgent');
 mock.module('./invmAgent', () => ({ ...realInvm, execInvm: async () => ({ ok: true, exit_code: 0, stdout: '', stderr: '' }) }));
 const { __setConfigValueForTest, loadConfig } = await import('./config');
 const { __resetPreferHostsForTests } = await import('./browsers/preferHosts');
+const { noteCreateArrival, __resetCreateArrivalsForTest } = await import('./scheduler');
 const { internalRequest } = await import('./compat/core/dispatch');
 
 const KERNEL = `6.8.0-sbxprefer-${process.pid}`;
@@ -71,6 +72,7 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET zone = ${ZONE} WHERE id = ${P}`;
 });
 beforeEach(async () => {
+  __resetCreateArrivalsForTest();
   __setConfigValueForTest('flags.browsers_enabled', true);
   __setConfigValueForTest('placement.unreported_guest_kernel', `6.8.0-elsewhere-${process.pid}`);
   __setConfigValueForTest('overcommit.ram_alloc_ratio', 1);
@@ -151,6 +153,42 @@ dbTest('a preferred host that cannot take the create is not a candidate: full, c
     await resetHosts();
     await setP(change);
     const r = await create(8);
+    expect(r.status, `${name}: ${JSON.stringify(r.body)}`).toBe(201);
+    expect(r.host, name).toBe(R);
+  }
+}, 60_000);
+
+/** One create per size while another create of the org is in flight in this process (scheduler.ts noteCreateArrival,
+ *  what a burst's creates see), each on hosts reset first: the host each got. */
+async function hostsBySizeInBurst(sizes: number[]): Promise<Array<string | null>> {
+  const inFlight = noteCreateArrival(org);
+  try { return await hostsBySize(sizes); } finally { inFlight.end(); }
+}
+
+dbTest('sandboxPreferHostsLone: a lone create of any size goes to the preferred host; in a burst only the minimum counts', async () => {
+  overrides({ sandboxPreferHosts: [P], sandboxPreferHostsMinCpu: 4, sandboxPreferHostsLone: true });
+  // Lone (nothing else of the org in flight): every size, the 1 vCPU shape included.
+  expect(await hostsBySize([1, 2, 4, 8])).toEqual([P, P, P, P]);
+  // In a burst: placed exactly as without sandboxPreferHostsLone (under the minimum on the lottery's host R).
+  expect(await hostsBySizeInBurst([1, 2, 4, 8])).toEqual([R, R, P, P]);
+  // Once the other create is over, the next one is lone again.
+  expect(await hostsBySize([1])).toEqual([P]);
+  // Off (unset or false): a lone create under the minimum is placed as before.
+  overrides({ sandboxPreferHosts: [P], sandboxPreferHostsMinCpu: 4 });
+  expect(await hostsBySize([1, 2])).toEqual([R, R]);
+  overrides({ sandboxPreferHosts: [P], sandboxPreferHostsMinCpu: 4, sandboxPreferHostsLone: false });
+  expect(await hostsBySize([1, 2])).toEqual([R, R]);
+  // Without a list it does nothing.
+  overrides({ sandboxPreferHostsLone: true });
+  expect(await hostsBySize([1, 8])).toEqual([R, R]);
+}, 60_000);
+
+dbTest('sandboxPreferHostsLone never fences: a lone create with the preferred host full or cordoned lands on the other host', async () => {
+  overrides({ sandboxPreferHosts: [P], sandboxPreferHostsLone: true });
+  for (const [name, change] of [['full', `ram_allocated_mb = ${RAM}`], ['cordoned', `metadata = metadata || '{"cordoned":"true"}'::jsonb`]] as const) {
+    await resetHosts();
+    await setP(change);
+    const r = await create(1);
     expect(r.status, `${name}: ${JSON.stringify(r.body)}`).toBe(201);
     expect(r.host, name).toBe(R);
   }

@@ -22,29 +22,44 @@
 // is not a placement and is unchanged. Unset or [] (the default): nothing changes, and the create path reads only
 // the org's config entry.
 //
+// LONE CREATES (sandboxPreferHostsLone, off unless set): a create of ANY size takes the preference too while it is
+// lone, meaning no other create of the org is in flight in this control-plane process (scheduler.ts
+// noteCreateArrival, the adaptive burst detector: arrived and its spawn transaction not ended). A benchmark's or a
+// job's one-at-a-time creates are lone; a create that arrives while another of its org is in flight is in a burst
+// and is decided exactly as without the setting (its minimum alone, then today's ranking and the burst-spread pick),
+// so a 100-create burst never piles onto the preferred host: only its first create, which arrives alone, goes there.
+// Why: on the same pair of hosts a 1 vCPU SQLite workload ran a third the time on the 9950X3D (median 909 vs 3,186
+// ms) and a 1 vCPU rootfs small-file loop 4.6x the ops (1,122 vs 245 ops/s).
+//
 // WHAT IT DOES NOT DO. It never gives way on CPU load: every large create of the org goes to the listed hosts until
 // one stops being a candidate (its room, or hostHealthGate's refuse lines). It is meant for an org whose large creates
-// come one or a few at a time; an org that bursts large creates would crowd the preferred host.
+// come one or a few at a time; an org that bursts large creates would crowd the preferred host. With
+// sandboxPreferHostsLone, an org that creates one sandbox after another without overlap sends every one of them there
+// too, until the host stops being a candidate.
 
 import { sandboxPreferHostsFor } from './config';
 import { preferListHostIds } from './browsers/preferHosts';
 
 /**
  * Whether a create of `cpu` vCPUs by this org takes its preferred hosts (sandboxPreferHostsFor): the org has a
- * list and the create asks for at least its minimum. Synchronous: an org without a list pays one config read.
+ * list and the create asks for at least its minimum, or the org takes lone creates (sandboxPreferHostsLone) and
+ * this one is lone (`lone`: no other create of the org in flight, noteCreateArrival's !inBurst). A create in a
+ * burst (`lone` false) is judged by its minimum alone, as without the setting. Synchronous: an org without a list
+ * pays one config read.
  */
-export function sandboxPreferApplies(orgId: string | null | undefined, cpu: number): boolean {
+export function sandboxPreferApplies(orgId: string | null | undefined, cpu: number, lone = false): boolean {
   const rule = sandboxPreferHostsFor(orgId);
-  return rule !== null && Number.isFinite(cpu) && cpu >= rule.minCpu;
+  if (rule === null || !Number.isFinite(cpu)) return false;
+  return cpu >= rule.minCpu || (rule.lone && lone === true);
 }
 
 /**
  * The hosts a plain create of `cpu` vCPUs by this org ranks first, as scheduler preferHostIds (listed ids, and
- * every host of a listed zone), or null for no preference: no list, a create under the org's minimum, or a list
- * that names no host.
+ * every host of a listed zone), or null for no preference: no list, a create that does not take it
+ * (sandboxPreferApplies), or a list that names no host.
  */
-export async function sandboxPreferHostIds(orgId: string | null | undefined, cpu: number): Promise<string[] | null> {
-  if (!sandboxPreferApplies(orgId, cpu)) return null;
+export async function sandboxPreferHostIds(orgId: string | null | undefined, cpu: number, lone = false): Promise<string[] | null> {
+  if (!sandboxPreferApplies(orgId, cpu, lone)) return null;
   const ids = await preferListHostIds(sandboxPreferHostsFor(orgId)!.hosts);
   return ids.length ? ids : null;
 }

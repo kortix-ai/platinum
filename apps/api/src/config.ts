@@ -288,7 +288,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // completePipelined: a host's running report of one org's create, restore or start commits in one round trip (completePipelinedEnabled).
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -462,8 +462,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // browsers.warm_pool_fallback_floor (browserWarmPoolFallbackFloorFor, browsers/preferHosts.ts).
   'browserWarmPoolFallbackFloor',
   // Sandboxes: the hosts one org's plain creates of sandboxPreferHostsMinCpu vCPUs or more (2 at the least)
-  // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference.
-  'sandboxPreferHosts', 'sandboxPreferHostsMinCpu',
+  // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference. With
+  // sandboxPreferHostsLone, a lone create of any size too (no other create of the org in flight here).
+  'sandboxPreferHosts', 'sandboxPreferHostsMinCpu', 'sandboxPreferHostsLone',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
@@ -3367,19 +3368,20 @@ export const SANDBOX_PREFER_HOSTS_MIN_CPU_MAX = 64;
 
 /**
  * One org's sandbox host preference (sandboxPreferHosts.ts): its limits.org_overrides[org].sandboxPreferHosts
- * list, and the fewest vCPUs a create needs to take it (sandboxPreferHostsMinCpu, never under
- * SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR). Null when the org has none: unset, [], malformed, or a config read that
+ * list, the fewest vCPUs a create needs to take it (sandboxPreferHostsMinCpu, never under
+ * SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR), and whether a lone create of any size takes it too
+ * (sandboxPreferHostsLone === true). Null when the org has no list: unset, [], malformed, or a config read that
  * fails. There is no global list: the preference is a per-org grant. Never throws.
  */
-export function sandboxPreferHostsFor(orgId: string | null | undefined): { hosts: string[]; minCpu: number } | null {
+export function sandboxPreferHostsFor(orgId: string | null | undefined): { hosts: string[]; minCpu: number; lone: boolean } | null {
   if (!orgId) return null;
   try {
-    const own = (cfgJson<Record<string, { sandboxPreferHosts?: unknown; sandboxPreferHostsMinCpu?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    const own = (cfgJson<Record<string, { sandboxPreferHosts?: unknown; sandboxPreferHostsMinCpu?: unknown; sandboxPreferHostsLone?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
     const list = own?.sandboxPreferHosts;
     if (list === undefined || preferHostsError(list) || !(list as string[]).length) return null;
     const raw = own?.sandboxPreferHostsMinCpu;
     const minCpu = typeof raw === 'number' && Number.isSafeInteger(raw) ? Math.max(SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR, raw) : SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR;
-    return { hosts: list as string[], minCpu };
+    return { hosts: list as string[], minCpu, lone: own?.sandboxPreferHostsLone === true };
   } catch { return null; }
 }
 

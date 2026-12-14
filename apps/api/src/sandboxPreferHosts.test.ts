@@ -22,10 +22,10 @@ test('an org\'s list and its minimum, the minimum 2 when unset and never under 2
     browserOnly: { browserPreferHosts: [P] },
   });
   expect(SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR).toBe(2);
-  expect(sandboxPreferHostsFor('plain')).toEqual({ hosts: [P], minCpu: 2 });
-  expect(sandboxPreferHostsFor('four')).toEqual({ hosts: [P, 'zone:vin1'], minCpu: 4 });
-  expect(sandboxPreferHostsFor('low')).toEqual({ hosts: [P], minCpu: 2 });
-  expect(sandboxPreferHostsFor('zero')).toEqual({ hosts: [P], minCpu: 2 });
+  expect(sandboxPreferHostsFor('plain')).toEqual({ hosts: [P], minCpu: 2, lone: false });
+  expect(sandboxPreferHostsFor('four')).toEqual({ hosts: [P, 'zone:vin1'], minCpu: 4, lone: false });
+  expect(sandboxPreferHostsFor('low')).toEqual({ hosts: [P], minCpu: 2, lone: false });
+  expect(sandboxPreferHostsFor('zero')).toEqual({ hosts: [P], minCpu: 2, lone: false });
   for (const org of ['empty', 'minOnly', 'browserOnly', 'nobody', '', null, undefined]) expect(sandboxPreferHostsFor(org)).toBeNull();
 });
 
@@ -63,5 +63,36 @@ test('the stored map types both fields; the admin PATCH takes them, the minimum 
   for (const v of [1, 0, 65, 2.5, -1, '4', true, null]) {
     await expect(patchOrgOverride('org_x', { set: { sandboxPreferHostsMinCpu: v } }, 'test'))
       .rejects.toThrow('set.sandboxPreferHostsMinCpu must be an integer from 2 to 64');
+  }
+});
+
+test('sandboxPreferHostsLone: a lone create of any size takes it; a create in a burst is judged by its minimum alone', async () => {
+  __setConfigValueForTest('limits.org_overrides', {
+    lone: { sandboxPreferHosts: [P], sandboxPreferHostsMinCpu: 4, sandboxPreferHostsLone: true },
+    notLone: { sandboxPreferHosts: [P], sandboxPreferHostsMinCpu: 4, sandboxPreferHostsLone: false },
+    loneNoList: { sandboxPreferHostsLone: true },
+  });
+  expect(sandboxPreferHostsFor('lone')).toEqual({ hosts: [P], minCpu: 4, lone: true });
+  expect(sandboxPreferHostsFor('notLone')?.lone).toBe(false);
+  expect(sandboxPreferHostsFor('loneNoList')).toBeNull();
+  // Lone: every size. In a burst: 4 vCPU and up only, as without the setting.
+  expect([1, 2, 4, 8].map((c) => sandboxPreferApplies('lone', c, true))).toEqual([true, true, true, true]);
+  expect([1, 2, 4, 8].map((c) => sandboxPreferApplies('lone', c, false))).toEqual([false, false, true, true]);
+  expect([1, 2, 4, 8].map((c) => sandboxPreferApplies('lone', c))).toEqual([false, false, true, true]);
+  // Without the setting a lone create is judged by its minimum, as before.
+  expect([1, 2, 4, 8].map((c) => sandboxPreferApplies('notLone', c, true))).toEqual([false, false, true, true]);
+  expect(sandboxPreferApplies('loneNoList', 1, true)).toBe(false);
+  expect(sandboxPreferApplies('nobody', 1, true)).toBe(false);
+  expect(await sandboxPreferHostIds('lone', 1, true)).toEqual([P]);
+  expect(await sandboxPreferHostIds('lone', 1, false)).toBeNull();
+  expect(await sandboxPreferHostIds('notLone', 1, true)).toBeNull();
+});
+
+test('sandboxPreferHostsLone is a patchable boolean: the stored map and the PATCH refuse anything else', async () => {
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('sandboxPreferHostsLone')).toBe(true);
+  expect(validateOrgOverrides({ o: { sandboxPreferHostsLone: true } })).toBeNull();
+  expect(validateOrgOverrides({ o: { sandboxPreferHostsLone: false } })).toBeNull();
+  for (const bad of ['true', 1, null]) {
+    expect(validateOrgOverrides({ o: { sandboxPreferHostsLone: bad } })).toContain('sandboxPreferHostsLone must be a boolean');
   }
 });
