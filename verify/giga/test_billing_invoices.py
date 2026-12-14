@@ -3,6 +3,7 @@ predates it (a route miss), one whose redirect lands on a stale HTML page. Real 
 import http.server
 import json
 import threading
+import time
 import unittest
 
 import checks_billing_invoices  # noqa: F401 — registers the check under test
@@ -31,6 +32,7 @@ class _Doc(http.server.BaseHTTPRequestHandler):
 class _Api(http.server.BaseHTTPRequestHandler):
     mode = "route"          # "route" | "old"
     doc_url = ""
+    statement = None        # the /v1/billing/usage-statement body to answer with
 
     def _json(self, code, out):
         body = json.dumps(out).encode()
@@ -42,6 +44,11 @@ class _Api(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/v1/billing/usage-statement" and _Api.mode == "route":
+            month = self.path.split("month=")[1] if "month=" in self.path else ""
+            if month == time.strftime("%Y-%m", time.gmtime()):
+                return self._json(200, {"month": month, **(_Api.statement or {})})
+            return self._json(400, {"error": "month must be YYYY-MM", "code": "bad_request"})
         if path == "/v1/billing/invoices":
             return self._json(200, {"invoices": [{"id": "in_A1", "pdf_url": "https://stale.example/pdf", "hosted_url": None}]})
         if _Api.mode == "route" and path.startswith("/v1/billing/invoices/") and path.endswith("/pdf"):
@@ -58,7 +65,9 @@ class _Api(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class InvoicePdfCheckTests(unittest.TestCase):
+class _Servers(unittest.TestCase):
+    """A loopback control plane and a loopback document host, both torn down after each test."""
+
     def setUp(self):
         self.api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Api)
         self.doc = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Doc)
@@ -75,6 +84,9 @@ class InvoicePdfCheckTests(unittest.TestCase):
         _Doc.body = b"%PDF-1.7 fake"
         _Doc.saw_auth = False
 
+
+
+class InvoicePdfCheckTests(_Servers):
     def run_check(self, mode):
         _Api.mode = mode
         t = Target(name="lane", api=f"http://127.0.0.1:{self.api.server_address[1]}", key="not-a-credential",
@@ -121,6 +133,41 @@ class InvoicePdfCheckTests(unittest.TestCase):
         r = self.run_check("route")
         self.assertEqual(r["status"], "fail")
         self.assertIn("not a PDF", r["detail"])
+
+
+class UsageStatementCheckTests(_Servers):
+    """billing.usage_statement_lines against the same loopback control planes."""
+
+    GOOD = {"complete": False, "usage_usd": 2.5, "lines": [
+        {"description": "Compute: 10 vCPU-hours", "amount_cents": 200, "amount_usd": 2.0},
+        {"description": "Memory: 40 GiB-hours", "amount_cents": 50, "amount_usd": 0.5},
+        {"description": "Charged to your Platinum credit balance", "amount_cents": -250, "amount_usd": -2.5}]}
+
+    def run_stmt(self, mode, statement):
+        _Api.mode = mode
+        _Api.statement = statement
+        t = Target(name="lane", api=f"http://127.0.0.1:{self.api.server_address[1]}", key="not-a-credential",
+                   budget_sandboxes=0, meta={})
+        return core.run_check(REGISTRY["billing.usage_statement_lines"], t, "run")
+
+    def test_a_statement_that_totals_zero_passes(self):
+        r = self.run_stmt("route", self.GOOD)
+        self.assertEqual(r["status"], "pass", r.get("detail"))
+
+    def test_an_empty_month_passes(self):
+        r = self.run_stmt("route", {"complete": False, "usage_usd": 0, "lines": []})
+        self.assertEqual(r["status"], "pass", r.get("detail"))
+
+    def test_a_control_plane_without_the_route_fails(self):
+        r = self.run_stmt("old", self.GOOD)
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("HTTP 404", r["detail"])
+
+    def test_a_statement_that_does_not_total_zero_fails(self):
+        bad = {**self.GOOD, "lines": self.GOOD["lines"][:2] + [{"description": "Charged", "amount_cents": -200}]}
+        r = self.run_stmt("route", bad)
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("is not minus the 250 cents", r["detail"])
 
 
 if __name__ == "__main__":

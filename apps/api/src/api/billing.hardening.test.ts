@@ -55,6 +55,8 @@ const state: any = {
   postpaid: false,
   // Invoices the mirror holds, and what Stripe returns for a fresh retrieve.
   invoiceRows: [] as any[],
+  stmtCalls: [] as any[],
+  stmtIssued: null as any,
   invoiceRetrieve: [] as string[],
   invoiceRetrieveImpl: null as null | ((id: string) => Promise<any>),
 };
@@ -133,6 +135,23 @@ mock.module('../stripe', () => ({
 
 // billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
 // (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../usageInvoices', () => ({
+  STATEMENT_DELAY_MS: 6 * 3600_000,
+  previewStatement: async (org: string, month: number, opts: any) => {
+    state.stmtCalls.push([org, month, !!opts?.live]);
+    return {
+      org_id: org, month: 'x', regions: [], global_usd: 2.5, reported_usd: 2.5, missing_regions: [], complete: true,
+      usage_cents: 250,
+      lines: [
+        { description: 'Compute: 10 vCPU-hours', amount_cents: 200, keys: ['sandbox.uptime/cpu'] },
+        { description: 'Memory: 40 GiB-hours', amount_cents: 50, keys: ['sandbox.uptime/ram_gib'] },
+        { description: 'Charged to your Platinum credit balance', amount_cents: -250, keys: [] },
+      ],
+    };
+  },
+  issuedStatement: async () => state.stmtIssued,
+}));
+
 mock.module('../tierUpgrade', () => ({
   getTierStatus: async () => ({ enabled: false, managed: false, currentTier: 'free', limits: {} }),
 }));
@@ -297,6 +316,8 @@ beforeEach(() => {
   state.orderBySession = {};
   state.enforced = false;
   state.invoiceRows = [];
+  state.stmtCalls = [];
+  state.stmtIssued = null;
   state.invoiceRetrieve = [];
   state.invoiceRetrieveImpl = null;
   state.postpaid = false;
@@ -1189,4 +1210,42 @@ test('an invoice with no PDF yet falls back to its hosted page', async () => {
   const r = await get('/invoices/in_a1/pdf');
   expect(r.status).toBe(302);
   expect(r.headers.get('location')).toBe('https://invoice.stripe.com/i/fresh');
+});
+
+// ── usage statement: what the credit paid for, one month ──────────────────
+
+test('the usage statement reads this org\'s month, live, as lines that total $0', async () => {
+  const r = await get('/usage-statement?month=2026-11');
+  expect(r.status).toBe(200);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: true, usage_usd: 2.5, invoice_id: null });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+  expect(b.lines[0]).toEqual({ description: 'Compute: 10 vCPU-hours', amount_cents: 200, amount_usd: 2 });
+  expect(state.stmtCalls).toEqual([['org_a', Date.UTC(2026, 10, 1), true]]);
+  // Internal region names never reach a customer.
+  expect(JSON.stringify(b)).not.toContain('regions');
+});
+
+test('the usage statement names the Stripe statement once one was raised', async () => {
+  state.stmtIssued = { invoice_id: 'in_usage_1', number: 'USG-0001' };
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b.invoice_id).toBe('in_usage_1');
+  expect(b.invoice_number).toBe('USG-0001');
+});
+
+test('the usage statement: members are refused, and only real, recent, non-future months are read', async () => {
+  as(MEMBER_A);
+  expect((await get('/usage-statement?month=2026-11')).status).toBe(403);
+  as(OWNER_A);
+  const d = new Date();
+  const ym = (y: number, m: number) => new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() + 1)}`)).status).toBe(400);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() - 13)}`)).status).toBe(400);
+  for (const m of ['2026-13', 'nope', '2026-1']) expect((await get(`/usage-statement?month=${m}`)).status).toBe(400);
+  expect(state.stmtCalls).toEqual([]);
+  // No month = this month, and a month still running is never complete.
+  const cur = await get('/usage-statement');
+  expect(cur.status).toBe(200);
+  expect((await cur.json() as any).complete).toBe(false);
+  expect(state.stmtCalls[0][1]).toBe(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
 });

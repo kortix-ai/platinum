@@ -290,7 +290,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -467,6 +467,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference. With
   // sandboxPreferHostsLone, a lone create of any size too (no other create of the org in flight here).
   'sandboxPreferHosts', 'sandboxPreferHostsMinCpu', 'sandboxPreferHostsLone',
+  // Billing: one org's monthly usage statement, on or off whatever flags.usage_invoices says (usageInvoicesEnabled, usageInvoices.ts).
+  'usageInvoices',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
@@ -1132,6 +1134,11 @@ const BILLING_POLICY: Record<string, PolicyValue | (() => PolicyValue)> = {
   'billing.order_ttl_hours': 72,
   'flags.purchase_invoices': true,
   'flags.topup_invoices': false,
+  // Monthly usage statements (usageInvoices.ts): after a month closes, one $0
+  // Stripe invoice per org listing what its credit balance was charged for.
+  // Off by default; limits.org_overrides[org].usageInvoices turns one org on
+  // (or off while this is on).
+  'flags.usage_invoices': false,
   // Auto top-up rails. The daily cap stays >= the max amount, or an org that
   // configures the max can never top up at all.
   'billing.auto_topup_min_amount_usd': 5,
@@ -2355,6 +2362,7 @@ export const K = {
   ORDER_TTL_HOURS:       'billing.order_ttl_hours',
   PURCHASE_INVOICES:     'flags.purchase_invoices',
   TOPUP_INVOICES:        'flags.topup_invoices',
+  USAGE_INVOICES:        'flags.usage_invoices',
   REGIONS:          'placement.regions',
   RESUME_FLAP_HOST_CAP: 'placement.resume_flap_host_cap',
   WARM_SPARE_HOSTS: 'placement.warm_spare_hosts',

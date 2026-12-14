@@ -99,6 +99,10 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   // month-to-date usage per org/user is what invoices read: one copy, written by
   // the settlement path through dbGlobal
   'billing_usage_period_org', 'billing_usage_period_user',
+  // monthly usage statements (usageInvoices.ts): each region's share of an
+  // org's month, written by that region through dbGlobal, and the claim row
+  // that raises the one Stripe invoice from the home region
+  'billing_usage_region_reports', 'billing_usage_invoices',
   // exactly-once gate for shipped settlements (billingSettlementShip.ts)
   'billing_settlement_claims',
   // A TRIGGER ON app_config WRITES THIS. volume_billing_capture_config() fires

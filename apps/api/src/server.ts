@@ -85,6 +85,8 @@ import { tierAdminRoute } from './api/tierAdmin';
 import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
+import { usageInvoicesAdminRoute } from './api/usageInvoicesAdmin';
+import { startUsageStatementLoops } from './usageInvoices';
 import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
 import { secretsRoute } from './api/secrets';
@@ -3477,6 +3479,8 @@ app.route(PTXP_LINK_PATH, ptxpAgentLinkRoute);
 // org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
 // credit adjustment adminRoute already owns.
 app.route('/internal/admin', paymentsAdminRoute);
+// Monthly usage statements: dry run, raise one by hand, record a region's share.
+app.route('/internal/admin', usageInvoicesAdminRoute);
 
 // The browser-facing UI (landing, /dashboard, /_admin, /docs, /llms.txt) lives
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
@@ -3759,6 +3763,10 @@ startAuthInvalidationRetention(() => globalLeader.isLeader());
 // and accrues anything a write missed. referral_* tables are global.
 setAfterCashMoved(accrueAfterCash);
 startReferralSweep(() => globalLeader.isLeader());
+// Monthly usage statements (usageInvoices.ts). Each region's leader records its
+// own share of last month's usage in the global table; the home region's global
+// leader raises the statement once the shares add up to the global period total.
+startUsageStatementLoops(() => regionLeader.isLeader(), () => globalLeader.isLeader());
 // The post-cutover sentinel. Leader-only, same 60s cadence as the sampler, and
 // it issues NO queries at all until billing.compact_read_from is set.
 //
