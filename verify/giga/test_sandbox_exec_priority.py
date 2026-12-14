@@ -37,14 +37,18 @@ class ExecPriorityCheck(unittest.TestCase):
         self.assertEqual(int(re.search(r"cgroupWeightMax = (\d+)", src).group(1)), c.WEIGHT_MAX)
         with open(SNAPSHOT_GO) as f:
             self.assertIn('log.Printf("[perf] %s restoreClone TOTAL=%dms ', f.read())
-        self.assertEqual(c.parse_host(RESTORE + "\n" + GOOD, SID), (True, [(100, 1000, 96, "answered", "yes")]))
-        self.assertEqual(c.parse_host(GOOD, "sbx_other"), (False, []))
-        self.assertEqual(c.parse_host("", SID), (False, []))
+        self.assertEqual(c.parse_host(RESTORE + "\n" + GOOD, SID), (True, [(100, 1000, 96, "answered", "yes")], []))
+        self.assertEqual(c.parse_host(GOOD, "sbx_other"), (False, [], []))
+        self.assertEqual(c.parse_host("", SID), (False, [], []))
+        for fmt in re.findall(r'log\.Printf\("\[host-agent\] %s (exec-priority not [a-z]+): ', src):
+            line = f"[host-agent] {SID} {fmt}: why"
+            self.assertEqual(c.parse_host(line, SID)[2], ["why"], fmt)
 
     def test_boost_verdict(self):
         self.assertIsNone(c.boost_verdict([(100, 1000, 96, "answered", "yes")]))
         self.assertIsNone(c.boost_verdict([(2000, 10000, 5, "window", "yes")]))
         self.assertIn("no exec-priority line", c.boost_verdict([]))
+        self.assertIn("not in a pt-vms.slice scope", c.boost_verdict([], ["not in a pt-vms.slice scope (launched uncapped)"]))
         self.assertIn("100->500", c.boost_verdict([(100, 500, 9, "answered", "yes")]))
         self.assertIn("changed-meanwhile", c.boost_verdict([(100, 1000, 9, "answered", "changed-meanwhile")]))
         self.assertIn("resize", c.boost_verdict([(100, 1000, 9, "resize", "yes")]))
@@ -108,7 +112,7 @@ class ExecPriorityCheckRun(unittest.TestCase):
         c.SETTLE_S, c.LINE_WAIT_S, c._host_lines, c._sleep, c.browsers_on = self.saved
 
     def run_with(self, lines):
-        c._host_lines = lambda ctx, sid: lines(sid)
+        c._host_lines = lambda ctx, sid: c.READ_OK + "\n" + lines(sid)
         ctx = FakeCtx(self.admin)
         try:
             return ctx, REGISTRY["sandbox.first_exec_priority"].fn(ctx), None

@@ -46,7 +46,8 @@ test('the create sends it on the restore_clone payload, beside cpuHeadroom', () 
   expect(at).toBeGreaterThan(0);
   const restorePayload = src.slice(at, src.indexOf('[COLD_FALLBACK_KEY]', at));
   expect(restorePayload).toContain('...restoreExecPriorityPayload(auth.orgId),');
-  // Only the restore: a cold boot has no restore to give priority after.
+  // Not among the cold-only fields: a create the host boots cold opens no window (a cold fallback of a restore
+  // carries the restore's fields, this one included, and the host's create path ignores it).
   const coldPayload = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('[COLD_FALLBACK_KEY]', at) + 4000);
   expect(coldPayload).not.toContain('restoreExecPriorityPayload');
 });

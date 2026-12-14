@@ -39,12 +39,16 @@ FACTOR = 10  # exec_priority.go execPriorityFactor
 WEIGHT_MAX = 10000  # cgroup v2's highest cpu.weight
 LINE = re.compile(r"(sbx_[0-9A-Za-z]+) exec-priority weight=(\d+)->(\d+) held=(\d+)ms end=(\S+) restored=(\S+)")
 RESTORE = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=")
+# The agent's lines when a window or a boost did not go on (exec_priority.go): reported in a failure.
+REFUSED = re.compile(r"(sbx_[0-9A-Za-z]+) exec-priority not (?:granted|applied): (.*)")
+READ_OK = "__journal_read__"
 _sleep = time.sleep  # a seam for the offline run (test_sandbox_exec_priority.py)
 
 
 def parse_host(out, sid):
-    """(was a restore, [(orig, boosted, held ms, end, restored), ...]) for sid from its host's journal lines."""
-    restored, boosts = False, []
+    """(was a restore, [(orig, boosted, held ms, end, restored), ...], [why a window or boost did not go on]) for sid
+    from its host's journal lines."""
+    restored, boosts, refused = False, [], []
     for line in (out or "").splitlines():
         m = RESTORE.search(line)
         if m and m.group(1) == sid:
@@ -52,12 +56,17 @@ def parse_host(out, sid):
         m = LINE.search(line)
         if m and m.group(1) == sid:
             boosts.append((int(m.group(2)), int(m.group(3)), int(m.group(4)), m.group(5), m.group(6)))
-    return restored, boosts
+        m = REFUSED.search(line)
+        if m and m.group(1) == sid:
+            refused.append(m.group(2)[:160])
+    return restored, boosts, refused
 
 
-def boost_verdict(boosts):
+def boost_verdict(boosts, refused=()):
     """What is wrong with a restored sandbox's exec-priority lines, or None."""
     if not boosts:
+        if refused:
+            return f"its host-agent did not boost it: {'; '.join(refused)}"
         return "its host-agent logged no exec-priority line while its commands ran (an agent without exec_priority.go?)"
     for orig, boosted, _held, end, restored in boosts:
         if boosted != min(orig * FACTOR, WEIGHT_MAX) or boosted <= orig:
@@ -85,10 +94,14 @@ def _operator_key(ctx):
 
 
 def _host_lines(ctx, sid):
-    """sid's restoreClone TOTAL and exec-priority lines from its host's agent journal; raises Skip without host access."""
+    """sid's restoreClone TOTAL and exec-priority lines from its host's agent journal; raises Skip without host access
+    or when the journal could not be read (ssh or sudo refused), so an unread journal never reads as a cold boot."""
     pat = shlex.quote(f"{sid} (restoreClone TOTAL=|exec-priority )")
-    return g.host_ssh("sudo -n journalctl -u platinum-host-agent --since '-15min' --no-pager -o cat | "
-                      f"grep -E {pat} || true", timeout=60, ctx=ctx, sid=sid) or ""
+    out = g.host_ssh("J=$(sudo -n journalctl -u platinum-host-agent --since '-15min' --no-pager -o cat) && "
+                     f"echo {READ_OK} && printf '%s\\n' \"$J\" | grep -E {pat} || true", timeout=60, ctx=ctx, sid=sid) or ""
+    if READ_OK not in out:
+        raise Skip(f"{sid}'s host-agent journal was not read (ssh or sudo refused: {out.strip()[:120]!r})")
+    return out
 
 
 def _browser(ctx, n):
@@ -140,7 +153,7 @@ def sandbox_first_exec_priority(ctx):
                 try:
                     deadline = time.monotonic() + LINE_WAIT_S
                     while True:
-                        was_restore, boosts = parse_host(_host_lines(ctx, sid), sid)
+                        was_restore, boosts, refused = parse_host(_host_lines(ctx, sid), sid)
                         if not was_restore or boosts or time.monotonic() >= deadline:
                             break
                         _sleep(2)
@@ -157,7 +170,7 @@ def sandbox_first_exec_priority(ctx):
                     mode = "browser"
                 continue
             restores += 1
-            bad = boost_verdict(boosts)
+            bad = boost_verdict(boosts, refused)
             if bad:
                 raise Fail(f"{sid}: {bad}")
             seen.extend({"weight": f"{b[0]}->{b[1]}", "held_ms": b[2], "end": b[3], "via": mode} for b in boosts)

@@ -1176,7 +1176,7 @@ type cloneImage struct {
 	// restore_clone payload (the control plane's flags.restore_cpu_headroom);
 	// 0, the default, leaves the scope's cap as it was.
 	cpuHeadroom int
-	// execPriority: for execPriorityWindow after the guest resumes, the control
+	// execPriority: for execPriorityWindow after the restore is done, the control
 	// plane's RPCs to it raise the VM scope's cpu.weight while they run
 	// (exec_priority.go). Set from the restore_clone payload (the control
 	// plane's flags.restore_exec_priority); false, the default, leaves the
@@ -1505,12 +1505,6 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	openVsockSock(filepath.Join(jailDir, "vsock.sock"))
 	tResume := time.Now()
-	// The guest runs: for its first execPriorityWindow, the control plane's RPCs
-	// to it (a create's first commands) outrank the host's background work
-	// (exec_priority.go). Never fails the restore.
-	if img.execPriority {
-		grantExecPriority(sandboxID, cmd.Process.Pid, execPriorityWindow)
-	}
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
 	// (Vsock is independent of guest IP, so the previous "snapshot's original
@@ -1684,6 +1678,14 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		go migrateGuestTmp(sandboxID)
 		go applyGuestBaseline(sandboxID)
 	}()
+
+	// The restore is done and the control plane is told running next: for the
+	// guest's first execPriorityWindow, the RPCs it relays to it (a create's first
+	// commands) outrank the host's background work (exec_priority.go). Never
+	// fails the restore.
+	if img.execPriority {
+		grantExecPriority(sandboxID, cmd.Process.Pid, execPriorityWindow)
+	}
 
 	// clone= is broken out of ch= because the two cannot be told apart from the
 	// outside and one of them is the whole cost: ch=507791ms on node-1

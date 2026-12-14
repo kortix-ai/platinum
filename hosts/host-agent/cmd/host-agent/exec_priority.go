@@ -31,8 +31,8 @@ import (
 //
 // With execPriority, the control plane's RPCs to the guest (vsockrpc.go: exec,
 // stat, write_file, ...) raise the VM scope's cpu.weight by execPriorityFactor
-// while they run, for the first execPriorityWindow after the restore resumed
-// the guest. Only that RPC's own time is boosted, so the weight goes back when
+// while they run, for the first execPriorityWindow after the restore is done
+// (the control plane is told running right after). Only that RPC's own time is boosted, so the weight goes back when
 // it answers; a VM that is only restoring or prefaulting keeps its weight. The
 // guest sees nothing; the work done is the same, only its order on the host
 // changes: what a user is waiting for runs before background work.
@@ -45,7 +45,7 @@ import (
 // sweepExecPriority at start and every 60 s.
 
 const (
-	// execPriorityWindow is how long after the guest resumes its RPCs are
+	// execPriorityWindow is how long after the restore is done its RPCs are
 	// boosted: a create's first commands, not the sandbox's life.
 	execPriorityWindow = 10 * time.Second
 	// execPriorityFactor multiplies the scope's cpu.weight (100 per vCPU,
@@ -100,7 +100,7 @@ func boostedCPUWeight(orig int) int {
 
 // grantExecPriority opens sandboxID's window: until window from now, the RPCs
 // the control plane relays to its guest raise its scope's cpu.weight while they
-// run (holdExecPriority). Called once the restore resumed the guest. Never fails
+// run (holdExecPriority). Called once the restore is done. Never fails
 // the restore: a VM outside a pt-vms.slice scope gets no window.
 func grantExecPriority(sandboxID string, pid int, window time.Duration) *execPriority {
 	if pid <= 0 || window <= 0 {
@@ -111,14 +111,19 @@ func grantExecPriority(sandboxID string, pid int, window time.Duration) *execPri
 		log.Printf("[host-agent] %s exec-priority not granted: not in a pt-vms.slice scope (launched uncapped)", sandboxID)
 		return nil
 	}
-	p := &execPriority{sandboxID: sandboxID, scope: path, dir: filepath.Join(cgroupFSRoot, path), pid: pid, until: time.Now().Add(window)}
+	// A previous window of this sandbox (an earlier restore) ends, its boost put
+	// back, before this one is published: a hold in between must not read that
+	// boost as this scope's own weight.
 	execPrioMu.Lock()
 	prev := execPrioActive[sandboxID]
-	execPrioActive[sandboxID] = p
 	execPrioMu.Unlock()
 	if prev != nil {
 		prev.end("replaced")
 	}
+	p := &execPriority{sandboxID: sandboxID, scope: path, dir: filepath.Join(cgroupFSRoot, path), pid: pid, until: time.Now().Add(window)}
+	execPrioMu.Lock()
+	execPrioActive[sandboxID] = p
+	execPrioMu.Unlock()
 	time.AfterFunc(window, func() { p.end("window") })
 	return p
 }
@@ -176,13 +181,28 @@ func (p *execPriority) boostLocked() error {
 	if boosted <= orig {
 		return fmt.Errorf("cpu.weight %d is already the most there is", orig)
 	}
-	// The record first: a boost the agent cannot find again after a restart must not exist.
+	// The record first: a boost the agent cannot find again after a restart must
+	// not exist. Created exclusively: a record still there is a boost not put back
+	// yet (a put-back that failed, a previous agent's), whose weight this read may
+	// have taken for the scope's own; no boost goes on until the sweep settles it.
 	if err := os.MkdirAll(execPriorityDir(), 0o700); err != nil {
 		return fmt.Errorf("record dir: %w", err)
 	}
 	rec := filepath.Join(execPriorityDir(), p.sandboxID)
-	if err := os.WriteFile(rec, []byte(execPriorityRecord(p.pid, p.scope, orig, boosted)), 0o600); err != nil {
+	f, err := os.OpenFile(rec, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return errors.New("a boost of this sandbox is not put back yet (the sweep settles it)")
+		}
 		return fmt.Errorf("record: %w", err)
+	}
+	_, werr := f.WriteString(execPriorityRecord(p.pid, p.scope, orig, boosted))
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(rec)
+		return fmt.Errorf("record: %w", werr)
 	}
 	if err := writeCPUWeight(p.dir, boosted); err != nil {
 		_ = os.Remove(rec)
@@ -315,14 +335,15 @@ func sweepExecPriority() {
 		execPrioMu.Lock()
 		p := execPrioActive[sandboxID]
 		execPrioMu.Unlock()
-		if p != nil {
-			p.mu.Lock()
-			holding := p.held > 0
-			p.mu.Unlock()
-			if holding {
-				continue
-			}
+		if p == nil {
+			settleExecPriorityRecord(sandboxID, "sweep")
+			continue
 		}
-		settleExecPriorityRecord(sandboxID, "sweep")
+		// Under the window's lock, so no hold of it starts between the look and the settle.
+		p.mu.Lock()
+		if p.held == 0 {
+			settleExecPriorityRecord(sandboxID, "sweep")
+		}
+		p.mu.Unlock()
 	}
 }

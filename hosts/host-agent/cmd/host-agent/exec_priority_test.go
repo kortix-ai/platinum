@@ -227,17 +227,60 @@ func TestSweepExecPriorityPutsBackALeftBoost(t *testing.T) {
 	r()
 }
 
-// The window opens in restoreCloneFrom once the guest resumed and only for a
-// restore the control plane asked it for; the relay holds it around the dial
+// A put-back that failed leaves the boosted weight and its record: no later
+// hold may take that weight for the scope's own and boost on top of it; the
+// sweep settles it, and holds boost again after.
+func TestExecPriorityNoBoostOverAnUnsettledOne(t *testing.T) {
+	pid := os.Getpid()
+	scope := fakeExecPriorityHost(t, pid, 1000)
+	own := "/pt.slice/pt-vms.slice/pt-vm-sbx_test-1.scope"
+	rec := execPriorityRecordFor(pid, own, 100, 1000)
+	hrMust(t, os.MkdirAll(execPriorityDir(), 0o700))
+	hrMust(t, os.WriteFile(filepath.Join(execPriorityDir(), "sbx_test"), rec, 0o600))
+	grantExecPriority("sbx_test", pid, time.Minute)
+	again := holdExecPriority("sbx_test")
+	if got := cpuWeightOf(t, scope); got != "1000" {
+		t.Fatalf("a hold boosted over an unsettled boost: cpu.weight %s, want 1000 left for the sweep", got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(execPriorityDir(), "sbx_test")); string(b) != string(rec) {
+		t.Fatalf("the unsettled boost's record was overwritten: %q", b)
+	}
+	again()
+	sweepExecPriority()
+	if got := cpuWeightOf(t, scope); got != "100" || !execPriorityRecordGone() {
+		t.Fatalf("after the sweep cpu.weight %s (record gone %v), want 100", got, execPriorityRecordGone())
+	}
+	r := holdExecPriority("sbx_test")
+	if got := cpuWeightOf(t, scope); got != "1000" {
+		t.Fatalf("after the sweep a hold did not boost: cpu.weight %s", got)
+	}
+	r()
+}
+
+// A resize of a VM whose boost only its record knows (a previous agent's)
+// puts that boost back too, so the resize's weight is not overwritten later.
+func TestExecPriorityResizeEndsARecordOnlyBoost(t *testing.T) {
+	pid := os.Getpid()
+	scope := fakeExecPriorityHost(t, pid, 1000)
+	hrMust(t, os.MkdirAll(execPriorityDir(), 0o700))
+	hrMust(t, os.WriteFile(filepath.Join(execPriorityDir(), "sbx_test"), execPriorityRecordFor(pid, "/pt.slice/pt-vms.slice/pt-vm-sbx_test-1.scope", 100, 1000), 0o600))
+	endExecPriority("sbx_test", "resize")
+	if got := cpuWeightOf(t, scope); got != "100" || !execPriorityRecordGone() {
+		t.Fatalf("the resize found cpu.weight %s (record gone %v), want the weight put back and the record gone", got, execPriorityRecordGone())
+	}
+}
+
+// The window opens at the end of restoreCloneFrom, once the restore is done,
+// and only for a restore the control plane asked it for; the relay holds it around the dial
 // and the reply; a live resize ends it before setting its own weight; the agent
 // sweeps left boosts at start and every 60 s; the payload's field reaches the restore.
 func TestExecPriorityWiring(t *testing.T) {
 	clone := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
-	resume := strings.Index(clone, `chRemoteCtx(apiSock, 30*time.Second, "resume")`)
-	grant := strings.Index(clone, "if img.execPriority {\n\t\tgrantExecPriority(sandboxID, cmd.Process.Pid, execPriorityWindow)")
 	ready := strings.Index(clone, "dialGuestForSandboxWithPause(")
-	if resume < 0 || grant < 0 || ready < 0 || !(resume < grant && grant < ready) {
-		t.Fatalf("restoreCloneFrom must open the window after the resume, before the guest-ready wait (resume=%d grant=%d ready=%d)", resume, grant, ready)
+	grant := strings.Index(clone, "if img.execPriority {\n\t\tgrantExecPriority(sandboxID, cmd.Process.Pid, execPriorityWindow)")
+	total := strings.Index(clone, `log.Printf("[perf] %s restoreClone TOTAL=`)
+	if ready < 0 || grant < 0 || total < 0 || !(ready < grant && grant < total) {
+		t.Fatalf("restoreCloneFrom must open the window once the restore is done, after the guest-ready wait (ready=%d grant=%d total=%d)", ready, grant, total)
 	}
 	if !strings.Contains(readSource(t, "snapshot.go"), "execPriority: execPriority,") {
 		t.Fatal("restoreCloneOpts must pass execPriority into the clone image")
