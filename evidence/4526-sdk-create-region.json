@@ -1,0 +1,147 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-create-region",
+ "pr": 4526,
+ "commit": "93159f605b071d57d49f87469e67e858600f6433",
+ "claim": "GET /v1/me names where region-less creates land; the TS SDK reads it once, so a fresh 100-create burst sends 100 of 100 creates to us-east instead of 0.",
+ "metrics": [
+  {
+   "name": "client time to interactive, fresh TS SDK, 100 concurrent region-less creates, org landing in us-east",
+   "unit": "ms",
+   "before": 2721,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-13T23:12Z/2026-12-13T23:43Z",
+   "source": "c100 time-to-interactive burst of a third-party sandbox benchmark run from a US runner against https://api.platinum.dev with the published TS SDK (default options), 2026-12-13 23:12-23:43Z: p50 of the 100 per-sandbox time-to-interactive values the benchmark reported"
+  },
+  {
+   "name": "the us-east control plane's own create time for the same 100 creates (each reached it forwarded from eu-west)",
+   "unit": "ms",
+   "before": 1241,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-13T23:12Z/2026-12-13T23:43Z",
+   "source": "the us-east control plane's [req] log lines for POST /v1/sandboxes during the same burst, 2026-12-13 23:12-23:43Z: p50 of the 100 request durations"
+  },
+  {
+   "name": "creates of a fresh client's 100-create region-less burst sent to the us-east host, region named",
+   "unit": "count",
+   "before": 0,
+   "after": 100,
+   "n": 100,
+   "where": "local",
+   "source": "cd packages/sdk-ts && bun test test/regional-create-region.test.ts -t '100 concurrent region-less sandbox' (bun 1.3.14, recording fetch answering GET /v1/me create_region us-east): before = gh/main's src/index.ts, 100 to https://api.platinum.dev with no region; after = commit 93159f605, 100 to https://us-east.api.platinum.dev naming us-east"
+  },
+  {
+   "name": "GET /v1/me reads made for that 100-create burst (single flight)",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n": 100,
+   "where": "local",
+   "source": "the same bun test run: requests to /v1/me recorded by the fetch, before = gh/main's src/index.ts, after = commit 93159f605"
+  },
+  {
+   "name": "GET /v1/me with create_region on a local control plane (PT_REGION=eu-west, Postgres 16, default template in us-east)",
+   "unit": "ms",
+   "after": 0.864,
+   "n": 50,
+   "where": "local",
+   "source": "this tree's apps/api/src/server.ts on bun 1.4.2 against a throwaway postgres:16 migrated with both lanes; for i in $(seq 1 50); do curl -s -o /dev/null -w '%{time_total}\\n' -H @hdr-us http://127.0.0.1:39123/v1/me; done | sort -n: p50 (p90 1.081 ms, max 4.023 ms); answer {\"browser_create_region\":\"us-east\",\"create_region\":\"us-east\"}"
+  },
+  {
+   "name": "SDK vs live Dev (API without the field): creates of a 5-create burst sent to the default host as written",
+   "unit": "count",
+   "after": 5,
+   "n": 5,
+   "where": "dev",
+   "source": "bun live-dev-flow.mjs (packages/sdk-ts/src at 93159f605, apiUrl https://api-dev.platinum.dev, regionalRouting: true, recording fetch, key from the environment), 2026-12-14T00:05Z: 1 GET /v1/me (200, no field), 5 POST /v1/sandboxes to https://api-dev.platinum.dev with no region, all 201, all landed eu-west, all 5 deleted (200)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "packages/sdk-ts/test/regional-create-region.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-create-region.test.ts (bun 1.3.14, recording fetch on the hosted API's hosts)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's packages/sdk-ts/src/index.ts: 15 of 24 fail; the 100-create burst sends all 100 to https://api.platinum.dev with no region and reads GET /v1/me 0 times; the fallback cases read it 0 times instead of once"
+  },
+  {
+   "id": "packages/sdk-ts/test/regional-creates.test.ts + regional-routing.test.ts (an API without the field)",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-creates.test.ts test/regional-routing.test.ts (bun 1.3.14): every learned-create case unchanged with one GET /v1/me read before the first create; none with PLATINUM_REGIONAL_CREATES=0 or regionalRouting: false",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/createRegion.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/createRegion.test.ts (bun 1.4.2, real config and region map, stand-in template lookup): 11 pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/createRegion.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<throwaway postgres:16 migrated with both lanes> bun test src/createRegion.int.test.ts (bun 1.4.2): create_region equals the region of a real region-less create through the sandboxes router; a us-east default template answers us-east only once the org is granted us-east",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sdk_create_region.py::sdk.create_region",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=<dev target, key file> python3 verify/giga/giga.py run --target dev --check sdk.create_region: PASS run 20261213T235916-5a9cc3 (Dev lists one region and its API has no field yet: the single-region branch)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts (whole suite) + typecheck",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit (bun 1.3.14): 496 pass, 2 skip, 0 fail; tsc exit 0",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api typecheck + OpenAPI",
+   "kind": "shell",
+   "command": "cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit (exit 0, 0 errors) && bun scripts/emit-openapi.ts --check (up to date); packages/sdk-ts bun run gen and packages/sdk-py scripts/gen.sh regenerated",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "93159f605b071d57d49f87469e67e858600f6433",
+   "result": "pass",
+   "detail": "This commit's TS SDK against https://api-dev.platinum.dev (an API without the field): one GET /v1/me, then the 5-create burst went to the default host as written and every sandbox was served and deleted, which is the fallback path every API before this release takes; the giga check sdk.create_region passed there on its single-region branch",
+   "source": "bun live-dev-flow.mjs output in the PR body (2026-12-14T00:05Z); giga run 20261213T235916-5a9cc3"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "client time to interactive of the same Prod 100-create burst with this change",
+   "why": "needs this API on Prod (a promotion) and an SDK release carrying the lookup; a development agent does neither. Measure it with the same c100 burst once both are out"
+  },
+  {
+   "what": "dynamic test sdk.create_region against a live API that has the field",
+   "why": "no live API has the server half before merge; it ran against this tree's control plane locally (answer in the metrics), and runs on Dev once main deploys and on the lane in the pre-prod gate"
+  },
+  {
+   "what": "a pre-prod gate run with this change",
+   "why": "development agents do not dispatch it; the gate runs the release's verify/giga, including sdk.create_region, on the load lane after merge"
+  },
+  {
+   "what": "the Python SDK",
+   "why": "not in this PR; packages/sdk-py/platinum/_regional.py does not read the field yet"
+  }
+ ],
+ "rollback": "git revert of the merge commit: GET /v1/me loses the fields and released SDKs fall back to learned creates. Client side: PLATINUM_REGIONAL_CREATES=0 (learned creates and this lookup) or regionalRouting: false. No schema change",
+ "links": [
+  "apps/api/src/createRegion.ts",
+  "packages/sdk-ts/src/regional.ts",
+  "packages/sdk-ts/test/regional-create-region.test.ts",
+  "verify/giga/checks_sdk_create_region.py"
+ ]
+}
