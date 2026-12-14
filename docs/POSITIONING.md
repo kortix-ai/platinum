@@ -31,7 +31,7 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 ## What we're optimised for
 
 1. **Agent workloads.** An LLM that needs to spawn a sandbox, run something, snapshot, fork into N branches, kill the losers, persist the winner.
-2. **Self-hosting.** Apache 2.0, single repo, one `01-bootstrap.sh`. No SaaS dependency, no per-sandbox markup, no `aws sts get-caller-identity` chains.
+2. **Self-hosting.** Elastic License 2.0, single repo, one `01-bootstrap.sh`. No SaaS dependency, no per-sandbox markup, no `aws sts get-caller-identity` chains.
 3. **Transparency.** Every shipped feature has a script in [`verify/`](../verify/) and every security claim is backed by a test we run ourselves. The methodology is what we publish, not just the conclusions.
 4. **Low latency.** Pool warm-claim in ~14 ms p50. The control plane is a Bun process; a sandbox lifecycle is a Postgres row flip.
 
