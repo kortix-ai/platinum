@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "usage-statements",
   "pr": 4562,
-  "commit": "8943364b424983864c6a80f7fd78c5c131cac5e7",
+  "commit": "5a508a38e4ced0f2c44c203d979ebfd16b0fb26d",
   "claim": "Opted-in orgs get a monthly $0 Stripe statement, one line per resource across regions; one prod org's unattributed usage went from $694.36 to $0.",
   "metrics": [
     {
@@ -77,9 +77,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "8943364b424983864c6a80f7fd78c5c131cac5e7",
+      "commit": "5a508a38e4ced0f2c44c203d979ebfd16b0fb26d",
       "result": "pass",
-      "detail": "Postgres 16 integration: usageInvoices 9, orgErasure 13, billingInvoices 10, schema-columns-exist and migrate-skip-guard pass. Unit: usageInvoiceLines 7, usageInvoicesAdmin 6, billing.hardening 88, audit-coverage 7, ownership, lint-migrations and config suites pass; giga loopback 7 pass. API tsc --noEmit exit 0. db:gen after merging main: no schema changes. Full api-unit run: only this box's environment failures (1.9 GiB /tmp, no browser guest).",
+      "detail": "Postgres 16 integration: usageInvoices 11 (claim race, resume replay, stuck parking under the lease, share refresh after a late settlement, three-month lookback), orgErasure 13, billingInvoices 10 pass. Unit: usageInvoiceLines 8, usageInvoicesAdmin 7, billing.hardening 88, audit-coverage 7, ownership, lint-migrations and config suites pass; giga loopback 7 pass. API tsc --noEmit exit 0. db:gen after merging main: no schema changes.",
       "source": "bun 1.4.2 bun test per file against a local postgres:16 container migrated with bun run db:migrate plus migrations/*.sql; bunx tsc --noEmit; bun src/db/lint-migrations.ts"
     }
   ],
