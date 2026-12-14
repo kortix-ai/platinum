@@ -81,7 +81,7 @@ describe('what a request says about its caller (placementCallerOf)', () => {
   app.use('*', async (c: any, next) => { c.set('auth', auth); if (inProcess) c.set('inProcessCaller', true); await next(); });
   app.all('*', (c: any) => c.json(placementCallerOf(c)));
   const member = { role: 'member', orgId: 'org_a', userId: 'usr_1', sessionId: 'ses_1' };
-  const read = async (req: Request) => (await app.request(req)).json();
+  const read = async (req: Request): Promise<any> => (await app.request(req)).json();
 
   test('an API caller: its org, forwardable', async () => {
     auth = member; inProcess = false;
