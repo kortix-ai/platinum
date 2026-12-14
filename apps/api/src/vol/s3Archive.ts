@@ -30,6 +30,8 @@ const binding = z.strictObject({
   // The operator selects the provider key. Never forward client encryption overrides.
   kmsKeyArn: z.string().regex(/^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key\/[a-zA-Z0-9-]+$/).optional(),
   kmsKeyId: z.uuid().optional(),
+  /** Scaleway only: it encrypts with a key it manages. Said out loud, never inferred from a missing key. */
+  providerEncryption: z.literal(true).optional(),
   testEndpoint: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/).optional(),
 });
 type Binding = z.infer<typeof binding>;
@@ -45,8 +47,8 @@ export async function archiveBinding(org: string, bucket: string, keyId: string 
   } catch { throw unavailable(); } // never log validation inputs
   if (!PROVIDERS[b.provider].region.test(b.region)) throw unavailable();
   // Each provider names a key its own way. Scaleway encrypts nothing unless
-  // asked, so a binding without a key would store plaintext: refuse it.
-  if (b.provider === 'aws' ? b.kmsKeyId || (b.kmsKeyArn && b.kmsKeyArn.split(':')[3] !== b.region) : b.kmsKeyArn || !b.kmsKeyId) throw unavailable();
+  // asked, so its binding names exactly one: a key, or the provider's own encryption.
+  if (b.provider === 'aws' ? b.kmsKeyId || b.providerEncryption || (b.kmsKeyArn && b.kmsKeyArn.split(':')[3] !== b.region) : b.kmsKeyArn || !b.kmsKeyId === !b.providerEncryption) throw unavailable();
   if (b.testEndpoint && (process.env.NODE_ENV !== 'test' || process.env.PT_PRODUCTION === '1')) throw denied();
   if (b.orgId !== org || bucket !== b.bucket || b.writerKeyId === b.adminKeyId ||
       (keyId !== b.writerKeyId && keyId !== b.adminKeyId)) throw denied();
@@ -138,6 +140,7 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
     // Scaleway answers 400 to a customer key without a bucket key (checked live 2026-12-14).
     if (b.provider === 'scaleway') headers.set('x-amz-server-side-encryption-bucket-key-enabled', 'true');
   }
+  if (method === 'PUT' && key && !op && b.providerEncryption) headers.set('x-amz-server-side-encryption', 'AES256');
   let reservation = 0;
   pending++;
   try {

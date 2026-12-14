@@ -809,6 +809,11 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       expect(received[1]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyId);
       expect(received[1]!.get('x-amz-server-side-encryption-bucket-key-enabled')).toBe('true');
       expect(received[1]!.get('authorization')).toContain('/nl-ams/s3/');
+      // Or encrypts with a key of its own, when the binding says so.
+      await fs.writeFile(file, JSON.stringify({ ...binding, provider: 'scaleway', region: 'nl-ams', providerEncryption: true, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received[2]!.get('x-amz-server-side-encryption')).toBe('AES256');
+      expect(received[2]!.has('x-amz-server-side-encryption-aws-kms-key-id')).toBe(false);
     } finally {
       probe.stop(true);
     }

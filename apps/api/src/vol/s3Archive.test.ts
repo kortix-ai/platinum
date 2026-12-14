@@ -49,6 +49,9 @@ test('an unknown provider, a region it does not have, or a missing or foreign ke
     { ...scaleway, region: 'eu-central-1' },
     { ...scaleway, kmsKeyArn: aws.kmsKeyArn },
     { ...scaleway, kmsKeyId: 'not-a-key' },
+    { ...scaleway, providerEncryption: true },
+    { ...noKey, providerEncryption: false },
+    { ...aws, providerEncryption: true },
     { ...scaleway, endpoint: 'https://s3.evil.example' },
     noKey,
   ]) await expect(bind(b)).rejects.toMatchObject({ status: 503 });
