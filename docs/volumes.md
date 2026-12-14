@@ -41,17 +41,21 @@ The sandbox is gone and the file is still on the volume. Mount `data` into the n
 
 ## Pick a type
 
-A volume is shared unless you ask for a block volume. The type is fixed at create.
+A volume is a **Drive** or a **Disk**. You get a Drive unless you ask for a Disk.
 
-| | **Shared** (default) | **Block** |
+- **Drive**: one live file system that many sandboxes read and write at once.
+- **Disk**: a private copy in each sandbox, with changes shared as commits.
+
+| | **Drive** (default) | **Disk** |
 | --- | --- | --- |
+| `type` in the API | `sharedfs` | `block` |
 | What a mount sees | One live file system. Every mount sees each write. | Its own copy. Changes move between mounts as commits. |
 | Many writers | Yes | Yes. Commits merge file by file. |
 | Locks across sandboxes | `flock`, POSIX `fcntl` and OFD locks | No. Locks hold inside one sandbox. |
 | History, tags, restore, fork | Yes | Yes |
 | Create it from | dashboard, SDK, CLI, MCP, API | SDK, CLI, MCP or API, with `type: "block"` |
 
-Pick **shared** when sandboxes work on the same files at the same time. Pick **block** when each sandbox works on its own copy and publishes changes when it is ready.
+Pick a **Drive** when sandboxes work on the same files at the same time. Pick a **Disk** when each sandbox works on its own copy and publishes changes when it is ready.
 
 ## Create a volume
 
@@ -162,11 +166,11 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-On a block volume, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
+On a Disk, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
 
 ## Share a volume across sandboxes
 
-Share a volume by mounting the same shared volume in each sandbox. Every mount reads and writes the same files.
+Share a volume by mounting the same Drive in each sandbox. Every mount reads and writes the same files.
 
 ```ts
 const team = await client.volumes.create("team");
@@ -184,17 +188,17 @@ workers[0].exec("echo ready > /team/status")
 print(workers[1].exec("cat /team/status").stdout)  # ready
 ```
 
-What every mount of a shared volume can count on:
+What every mount of a Drive can count on:
 
 - **Close-to-open.** After a writer closes a file, every later `open` on any sandbox sees the new contents.
 - **Locks.** `flock`, POSIX `fcntl` and OFD locks hold across every mount. Locks of a sandbox that stops answering expire with its lease.
-- **Writer limit.** A shared volume takes a fixed number of live read/write mounts. Read-only mounts and stopped sandboxes do not count.
+- **Writer limit.** A Drive takes a fixed number of live read/write mounts. Read-only mounts and stopped sandboxes do not count.
 
-## Commit and pull a block volume
+## Commit and pull a Disk
 
-Each mount of a block volume is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
+Each mount of a Disk is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
 
-A block mount commits on its own in the background. It also takes in other mounts' commits on its own, file by file. Force a commit when the next step needs your changes in the volume now:
+A Disk mount commits on its own in the background. It also takes in other mounts' commits on its own, file by file. Force a commit when the next step needs your changes in the volume now:
 
 ```ts
 const mount = sbx.volumes.get("/data");
@@ -220,13 +224,13 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-The `sync_mode` field is deprecated: the API accepts it and ignores it. A volume made before keeps its old behaviour until Platinum converts it.
+The `sync_mode` field is deprecated. The API still accepts every value and ignores it, and a create that names it without a `type` still makes a Disk (with `type: "sharedfs"` it is a `400`). New Disks sync on their own as described here, and answer `"sync_mode": "drive"`. That value is how a Disk syncs, not the Drive type. An older Disk may answer `"git"`: it syncs only on commit and pull until Platinum converts it.
 
-## Convert a volume between block and shared
+## Convert between a Disk and a Drive
 
-A block volume in `drive` sync mode can become a shared volume in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the shared volume without a restart. Its history stays: earlier commits still read, restore and fork.
+A Disk can become a Drive in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the Drive without a restart. Its history stays: earlier commits still read, restore and fork.
 
-The move runs in the background. Check first with a dry run, then start it and read its state:
+The target names the result: `shared` makes a Drive, `block` makes a Disk. The move runs in the background. Check first with a dry run, then start it and read its state:
 
 ```ts
 const vol = await client.volumes.get("data");
@@ -255,19 +259,19 @@ When `state` is `done`, `result` says how it ended:
 
 | `result` | Meaning |
 | --- | --- |
-| `converted` | The volume is shared now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
-| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still block. Start the move again once that sandbox is stopped. |
-| `blocked`, `failed` | The volume is still block. `detail` says why. |
+| `converted` | The volume is a Drive now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
+| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still a Disk. Start the move again once that sandbox is stopped. |
+| `blocked`, `failed` | The volume is still a Disk. `detail` says why. |
 
 `interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
 
-A shared volume converts to block the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one converted from block goes back to its block history, with what changed while it was shared written onto it, and one created shared gets a new block history holding its files. Running sandboxes get a block mount back at the same path. A block volume keeps each file's bytes, permission bits and modification time. Symbolic links are copied. Hard-linked files and unsupported entries block conversion. Extended attributes and ownership are not guaranteed. A volume larger than the organization's largest block volume is refused (`too_large`).
+A Drive converts to a Disk the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one that was a Disk before goes back to its Disk history, with what changed while it was a Drive written onto it, and one created as a Drive gets a new history holding its files. Running sandboxes get a Disk mount back at the same path. A Disk keeps each file's bytes, permission bits and modification time. Symbolic links are copied. Hard-linked files and unsupported entries block conversion. Extended attributes and ownership are not guaranteed. A volume larger than the organization's largest Disk is refused (`too_large`).
 
-After a move to shared:
+After a move to a Drive:
 
-- The volume follows the shared volume rules above, such as the writer limit.
-- It bills at the same rate on what the shared volume stores. The history kept from its block days is not billed.
-- A volume with its own `retention` cannot move: shared volumes keep history on the default policy.
+- The volume follows the Drive rules above, such as the writer limit.
+- It bills at the same rate on what the Drive stores. The history kept from its Disk days is not billed.
+- A volume with its own `retention` cannot move: Drives keep history on the default policy.
 
 ## Delete a volume
 
@@ -299,9 +303,9 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Size of one volume | Depends on your tier: `max_bytes_per_volume` |
 | Stored data per organization, history included | Depends on your tier: `max_stored_bytes` |
 | Stored data of one volume, history included | 4 x its size. A `never_expire` volume: the larger of 400 GiB and 4 x its size, or its `max_stored_bytes` when that is smaller (see [Keep every version](volumes-history.md#keep-every-version)) |
-| Block volume mounts per sandbox | 8 |
+| Disk mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
-| Live read/write mounts of one shared volume | Fixed per volume |
+| Live read/write mounts of one Drive | Fixed per volume |
 
 A full volume behaves like a full disk inside the sandbox. The limits of the files API and the S3 API are on [Volume files and S3](volumes-files.md#limits).
 
@@ -314,24 +318,24 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `volume_busy` | 409 | The volume is mounted. Detach it first. |
 | `retention_mismatch` | 409 | An open named a `retention` other than the existing volume's. Change it with `PATCH`, or open without it. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
-| `sharedfs_writers_full` | 409 | The shared volume is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
-| `template_lacks_shared_volume_support` | 409 | The template is too old to mount a shared volume. Build a new template from any image (see [Templates](templates.md)). |
+| `sharedfs_writers_full` | 409 | The Drive is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
+| `template_lacks_shared_volume_support` | 409 | The template is too old to mount a Drive. Build a new template from any image (see [Templates](templates.md)). |
 | `template_lacks_volume_support` | 409 | The template is too old to mount volumes. Build a new template. |
 | `quota_exceeded` | 403 | A limit was hit. `limit` names it, with `max` and `used`. |
-| `sharedfs_unsupported` | 422 | The call works on block volumes only. |
-| `sharedfs_unavailable` | 503 | Shared volumes are unavailable now. Retry, or create a block volume. |
-| `already_shared` | 409 | Move to shared: the volume is already shared. |
-| `not_drive_mode` | 409 | Move to shared: only a `drive` sync mode volume moves. Set `sync_mode` to `drive` with `PATCH` first. |
-| `own_retention` | 409 | Move to shared: the volume has its own `retention`. Set it to `null` with `PATCH` first. |
-| `temporary_volume` | 409 | Move to shared: a temporary volume cannot move. |
-| `root_disk` | 409 | Move to shared: a sandbox's root disk cannot move. |
-| `exclusive_mount` | 409 | Move to shared: an exclusive mount holds the volume. Detach it first. |
-| `guest_cannot_share`, `host_cannot_share` | 409 | Move to shared: a sandbox mounting the volume runs a template or host that cannot mount a shared volume. `error` names it. |
-| `already_block` | 409 | Convert to block: the volume is already block. |
-| `too_large` | 409 | Convert to block: the shared volume holds more than the organization's largest block volume takes. |
-| `block_head_gone` | 409 | Convert to block: the block version the volume was converted from is gone. |
+| `sharedfs_unsupported` | 422 | The call works on Disks only. |
+| `sharedfs_unavailable` | 503 | Drives are unavailable now. Retry, or create a Disk. |
+| `already_shared` | 409 | Move to a Drive: the volume is already a Drive. |
+| `not_drive_mode` | 409 | Move to a Drive: an older Disk whose sync has not been updated yet. Detach it from every sandbox, wait for Platinum to update it, then retry. |
+| `own_retention` | 409 | Move to a Drive: the volume has its own `retention`. Set it to `null` with `PATCH` first. |
+| `temporary_volume` | 409 | Move to a Drive: a temporary volume cannot move. |
+| `root_disk` | 409 | Move to a Drive: a sandbox's root disk cannot move. |
+| `exclusive_mount` | 409 | Move to a Drive: an exclusive mount holds the volume. Detach it first. |
+| `guest_cannot_share`, `host_cannot_share` | 409 | Move to a Drive: a sandbox mounting the volume runs a template or host that cannot mount a Drive. `error` names it. |
+| `already_block` | 409 | Convert to a Disk: the volume is already a Disk. |
+| `too_large` | 409 | Convert to a Disk: the Drive holds more than the organization's largest Disk takes. |
+| `block_head_gone` | 409 | Convert to a Disk: the Disk version the volume was converted from is gone. |
 | `convert_in_progress` | 409 | A conversion of this volume is running, either way. Read it with `GET …/convert`. |
-| `volume_not_ready` | 503 | Move to shared: the volume is still being created. Retry. |
+| `volume_not_ready` | 503 | Move to a Drive: the volume is still being created. Retry. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.
 

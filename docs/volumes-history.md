@@ -26,7 +26,7 @@ pt vol log data
 curl "$PT_API_URL/v1/volumes/data/commits?limit=20" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A block volume commits each file API write and each mount commit. A shared volume takes a version on its own once its writes settle. Call `vol.commit()` to take one now.
+A Disk commits each file API write and each mount commit. A Drive takes a version on its own once its writes settle. Call `vol.commit()` to take one now.
 
 ## Tag a version
 
@@ -66,7 +66,7 @@ curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT
   -H "Content-Type: application/json" -d '{"to": "before-migration"}'
 ```
 
-On a shared volume, every mount sees the restore at once, and `"path": "/config"` restores one path.
+On a Drive, every mount sees the restore at once, and `"path": "/config"` restores one path.
 
 ## Fork a volume
 
@@ -108,11 +108,11 @@ curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&at=before-migr
 
 ## How long versions are kept
 
-By default, history keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. A write through the API, a restore, a fork and any commit that names `on_behalf_of` or `message` are never thinned. A merge commit that carries a pair is not thinned either; one without a pair is thinned like a sandbox's commits. Tags are kept until you remove them, so tag anything you want to keep longer. A block volume can keep every commit, or keep a window of its own: see [Keep every version](#keep-every-version).
+By default, history keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. A write through the API, a restore, a fork and any commit that names `on_behalf_of` or `message` are never thinned. A merge commit that carries a pair is not thinned either; one without a pair is thinned like a sandbox's commits. Tags are kept until you remove them, so tag anything you want to keep longer. A Disk can keep every commit, or keep a window of its own: see [Keep every version](#keep-every-version).
 
 ### Keep every version
 
-A block volume takes its own `retention`, at create or by `PATCH`:
+A Disk takes its own `retention`, at create or by `PATCH`:
 
 | `retention` | What history keeps |
 |---|---|
@@ -134,11 +134,11 @@ curl -X PATCH "$PT_API_URL/v1/volumes/config" -H "Authorization: Bearer $PT_TOKE
 - A change takes effect at the next hourly retention run. When the new setting keeps less, the commits outside it expire, and their data is deleted 48 hours later. Tag anything you want to keep first.
 - A `never_expire` volume may store up to 4 times its size (at least 400 GiB) of history. Past that, file API writes fail with `403 quota_exceeded`. Set `max_stored_bytes` to lower the budget, or switch to a window.
 - A `never_expire` volume is billed for everything it stores, history included.
-- Shared volumes always use the default policy.
+- Drives always use the default policy.
 
 ## Record who a change is for, and why
 
-On a block volume, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
+On a Disk, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
 
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
@@ -154,7 +154,7 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 
 ## Redact versions
 
-A redaction removes the content that one or more versions of a block volume added or changed, for good. Use it when a version holds data that must not stay, such as a credential written by mistake. Every other version reads as before.
+A redaction removes the content that one or more versions of a Disk added or changed, for good. Use it when a version holds data that must not stay, such as a credential written by mistake. Every other version reads as before.
 
 ```curl
 # 1. See the plan. Nothing changes.
@@ -191,10 +191,10 @@ done = vol.redact(["vc_..."], reason="A credential was written by mistake", conf
 
 | `code` | Status | Meaning |
 | --- | --- | --- |
-| `commit_not_found` | 404 | No commit or tag of that name on a block volume. |
+| `commit_not_found` | 404 | No commit or tag of that name on a Disk. |
 | `tag_not_found` | 404 | `untag` named a tag the volume does not have. |
 | `quota_exceeded` | 403 | The volume is at its tag limit (`limit: "tags"`), or the organization at its volume limit (`limit: "volumes"`). |
-| `block_unsupported` | 422 | A block volume restores whole. Leave out `path`. |
+| `block_unsupported` | 422 | A Disk restores whole. Leave out `path`. |
 | `version_redacted` | 410 | The version was redacted. Its files are deleted; only `GET /commits/{id}` reads its tombstone. |
 | `content_still_live` | 409 | A redaction found the content in a kept version as live data. `holders` names each version and path. |
 | `content_in_fork` | 409 | A fork in another volume holds the content a redaction removes. `forks` names them. |

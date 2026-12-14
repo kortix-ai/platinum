@@ -1891,7 +1891,7 @@ export interface RunnerCreateWait {
 
 export {
   Volume, Volumes, VolumeListing, VolumeMountSpec, VolumeUploader, SandboxVolume, SandboxVolumes,
-  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES, VOLUME_CONVERT_TARGETS,
+  VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES, VOLUME_CONVERT_TARGETS, VOLUME_TYPE_NAMES,
 } from './volumes.js';
 export type {
   VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeConvertRun, VolumeConvertCheck, VolumeConvertTarget, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,

@@ -249,7 +249,7 @@ function progressDeadline(ctl: AbortController, ms: number) {
 export async function call(method: string, vol: string, op: string, q: Record<string, string | number | boolean | undefined>, init: CallInit = {}): Promise<Response> {
   const c = conf();
   // Not configured is a deployment fact (no shared volumes here), not a failing service: not counted.
-  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service; shared volume files cannot be reached from here');
+  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the Drive service; Drive files cannot be reached from here');
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== false && v !== '') qs.set(k, v === true ? '1' : String(v));
   // A credential for this volume alone (read-only for a read); the bearer
@@ -294,7 +294,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
       throw new VolConflict(503, 'unavailable', 'the call was stopped by its caller');
     }
     recordSfsCall('unreachable');
-    throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
+    throw new VolConflict(503, 'unavailable', 'the Drive service could not be reached; try again');
   }
   // A JSON answer is read under the same timer, started again at its headers.
   if (res.ok && init.streamAnswer) cur.d?.stop(); else cur.d?.touch();
@@ -320,7 +320,7 @@ export async function call(method: string, vol: string, op: string, q: Record<st
   }
   if (res.status === 401) console.warn('[sharedfs-files] the file API refused the token (PT_SHAREDFS_FILES_TOKEN)');
   recordSfsCall('failed');
-  throw new VolConflict(503, 'unavailable', 'the shared volume service could not complete the request; try again');
+  throw new VolConflict(503, 'unavailable', 'the Drive service could not complete the request; try again');
 }
 
 const json = async <T>(r: Promise<Response>): Promise<T> => (await r).json() as Promise<T>;
@@ -396,18 +396,18 @@ export type SfsMeter = {
 async function usageFetch(path: string, init: RequestInit, timeoutMs: number, extra: Record<string, string> = {}): Promise<any> {
   const c = conf();
   // Not configured is a deployment fact (no shared volumes here), not a failing service: not counted.
-  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the shared volume service');
+  if (!c) throw new VolConflict(503, 'sharedfs_files_unavailable', 'this control plane is not connected to the Drive service');
   let res: Response;
   try {
     // Both usage calls are idempotent (a read; quotas set to given values), so any failure moves on.
     res = await withFailover(c, true, () => true, (base) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${c.token}`, 'content-type': 'application/json', ...extra }, signal: AbortSignal.timeout(timeoutMs), ...sharedfsTlsFor(base) }));
   } catch {
     recordSfsCall('unreachable');
-    throw new VolConflict(503, 'unavailable', 'the shared volume service could not be reached; try again');
+    throw new VolConflict(503, 'unavailable', 'the Drive service could not be reached; try again');
   }
   if (!res.ok) {
     recordSfsCall('failed');
-    throw new VolConflict(503, 'unavailable', `the shared volume service answered ${res.status}`);
+    throw new VolConflict(503, 'unavailable', `the Drive service answered ${res.status}`);
   }
   recordSfsCall('ok');
   return res.json();

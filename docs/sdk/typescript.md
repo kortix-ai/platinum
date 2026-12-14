@@ -237,6 +237,9 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 | `delete(nameOrId, { missingOk? })` | Nothing. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3Credentials({ volume?, prefix?, access?, ttlSeconds?, maxObjectBytes?, contentTypes? })` | [S3 credentials](../volumes-files.md#use-any-s3-client) for your API key, or for one volume |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -251,6 +254,7 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 | `tag(name, commit?)` / `untag(name)` / `tags()` | Named commits |
 | `restore(ref)` / `fork(name, { at? })` | A new head commit / a new `Volume` |
 | `subdir(path)` / `readOnly()` / `optional()` | Mount specs for `volumes` and `attach` |
+| `convert(to, { dryRun? })` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / nothing |
 

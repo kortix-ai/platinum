@@ -982,17 +982,17 @@ export type DriveCheck = { code: string; detail: string };
 export async function driveCheck(vol: VolumeRecord): Promise<DriveCheck | null> {
   const why = driveBlocker(vol);
   if (why) return { code: why, detail: why };
-  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)' };
-  if (!(await sharedfsServed(db))) return { code: 'sharedfs_unavailable', detail: 'no live host serves shared volumes' };
+  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no Drive file API (PT_SHAREDFS_FILES_URL)' };
+  if (!(await sharedfsServed(db))) return { code: 'sharedfs_unavailable', detail: 'no live host serves Drives' };
   const rows0 = await liveRows(vol.id);
   const incompatible = incompatibleSlot(rows0);
   if (incompatible) return incompatible;
   const { moves, old } = await oldGuests(vol.id);
   const why0 = moves ? `no ${GUEST_SHARE_CAP} or ${GUEST_UPGRADE_CAP}` : `no ${GUEST_SHARE_CAP}, and a host serving shared volumes is below sharedfsV ${SHAREDFS_V_MOVES_AGENT}`;
-  if (old.length) return { code: 'guest_cannot_share', detail: `a sandbox's guest cannot mount a shared volume (${why0}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}` };
+  if (old.length) return { code: 'guest_cannot_share', detail: `a sandbox's guest cannot mount a Drive (${why0}): ${old.slice(0, 5).join(', ')}${old.length > 5 ? ` and ${old.length - 5} more` : ''}` };
   for (const r of rows0.filter(switchable)) {
     const [h] = await db.execute(sql`SELECT metadata FROM hosts WHERE id = ${r.host_id}`) as any[];
-    if (hostSharedfsV(h) < 1) return { code: 'host_cannot_share', detail: `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve shared volumes` };
+    if (hostSharedfsV(h) < 1) return { code: 'host_cannot_share', detail: `host ${r.host_id} (sandbox ${r.sandbox_id}) does not serve Drives` };
   }
   return null;
 }
@@ -1011,7 +1011,7 @@ export async function rollbackCheck(vol: VolumeRecord): Promise<DriveCheck | nul
   if (vol.driver !== 'vold') return { code: 'not_a_vold_volume', detail: 'not_a_vold_volume' };
   if (vol.mountPath === '/') return { code: 'root_disk', detail: 'root_disk' };
   if (vol.headCommitId && !(await commitById(vol.headCommitId))) return { code: 'block_head_gone', detail: 'the block head is gone' };
-  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no shared volume file API (PT_SHAREDFS_FILES_URL)' };
+  if (!sharedfsFilesConfigured()) return { code: 'sharedfs_unavailable', detail: 'this control plane has no Drive file API (PT_SHAREDFS_FILES_URL)' };
   const incompatible = incompatibleSlot(await liveRows(vol.id));
   if (incompatible) return incompatible;
   const size = await blockClass(vol).catch(() => null);
@@ -1540,7 +1540,7 @@ async function blockClass(vol: VolumeRecord): Promise<{ gib: number; bytes: numb
   const m = await sfsMeter(vol.id, 10_000);
   const { volNewGiB, volMaxGiB } = volLimits(vol.orgId);
   const gib = classFor(Number(m.bytes), Number(m.files), volNewGiB, volMaxGiB);
-  if (gib === null) return { tooLarge: `it holds ${m.bytes} bytes in ${m.files} entries, more than a ${volMaxGiB} GiB block volume of this organization takes` };
+  if (gib === null) return { tooLarge: `it holds ${m.bytes} bytes in ${m.files} entries, more than a ${volMaxGiB} GiB Disk of this organization takes` };
   return { gib, bytes: Number(m.bytes), files: Number(m.files) };
 }
 

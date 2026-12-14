@@ -489,7 +489,7 @@ export const volumesRoute = new Hono<Env>()
     const fsType = await createFsType(body, () => servedP);
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
-      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves Drives right now; retry, or pass "type": "block" for a Disk',
         { retryable: true, retry_after: 30 });
     }
     // A bucket to start from: checked and tested before the volume exists,
@@ -682,7 +682,7 @@ export const volumesRoute = new Hono<Env>()
     const mismatch = (v: VolumeRecord) => {
       // A shared volume takes no setting at all (create and PATCH answer the same).
       if (retention && isSharedfs(v)) {
-        return new VolConflict(400, 'bad_request', 'retention applies to block volumes only: a shared volume keeps its history on the default policy');
+        return new VolConflict(400, 'bad_request', 'retention applies to Disks only: a Drive keeps its history on the default policy');
       }
       if (retention && !openMatches(retention, v.retention)) {
         return new VolConflict(409, 'retention_mismatch', `volume ${v.name} exists with retention ${JSON.stringify(canonical(v.retention))}, not ${JSON.stringify(canonical(retention))}; change it with PATCH, or open it without retention`,
@@ -728,7 +728,7 @@ export const volumesRoute = new Hono<Env>()
     const fsType = await createFsType({ type: body.type, ...(asked === 'git' ? { sync_mode: 'git' } : {}), retention }, () => sharedfsServed(db));
     if (typeof fsType !== 'string' && 'problem' in fsType) return err(c, 400, 'bad_request', fsType.problem);
     if (typeof fsType !== 'string') {
-      return err(c, 503, 'sharedfs_unavailable', 'no host serves shared volumes right now; retry, or pass "type": "block" for a block volume',
+      return err(c, 503, 'sharedfs_unavailable', 'no host serves Drives right now; retry, or pass "type": "block" for a Disk',
         { retryable: true, retry_after: 30 });
     }
     try {
@@ -1207,7 +1207,7 @@ export const volumesRoute = new Hono<Env>()
       await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: body.to, path: `/${rpath}`, commit_id: r.commit.id } });
       return c.json({ ...r.commit, restore: r.restore });
     }
-    if (rpath !== '') return err(c, 422, 'block_unsupported', 'a block volume restores whole: restore without path, or copy the path from the commit');
+    if (rpath !== '') return err(c, 422, 'block_unsupported', 'a Disk restores whole: restore without path, or copy the path from the commit');
     const to = await pinnable(vol, await resolveOr404(vol, body.to), { auth, paced: true });
     const row = await restoreVolume(vol, to, authorOf(auth, said));
     await audit(c, 'volume.restore', { resourceType: 'volume', resourceId: vol.id, metadata: { to: to.id, commit_id: row.id } });
@@ -1836,10 +1836,10 @@ async function assertSharedfsRoom(vol: VolumeRecord, size: number): Promise<void
 // STREAMED_BODY_MAX_BYTES.
 
 /** Routes a shared volume answers 422 on: they work on block commits. */
-const SHAREDFS_BLOCK_ONLY = 'this works on block volumes only; on a shared volume write files with PUT /files/content and create folders with POST /files/folder';
+const SHAREDFS_BLOCK_ONLY = 'this works on Disks only; on a Drive write files with PUT /files/content and create folders with POST /files/folder';
 
 /** Routes a block volume answers 422 on: they change a shared volume's files in place. */
-const SHAREDFS_ONLY = 'this works on shared volumes only; a block volume changes by commits (PUT /files/content, the upload protocol)';
+const SHAREDFS_ONLY = 'this works on Drives only; a Disk changes by commits (PUT /files/content, the upload protocol)';
 
 /**
  * Commit, pull, tag, restore and fork on a shared volume. The host's volume
@@ -1847,7 +1847,7 @@ const SHAREDFS_ONLY = 'this works on shared volumes only; a block volume changes
  * come back as a detached mount (404), and the rest found no commit "head"
  * (404); the answer is given here instead.
  */
-const SHAREDFS_NO_COMMITS = 'a shared volume has no pull: every write is live on every mount already';
+const SHAREDFS_NO_COMMITS = 'a Drive has no pull: every write is live on every mount already';
 
 /**
  * A mount of a shared volume. Only such a mount is node-shared
@@ -2328,7 +2328,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // A shared volume is served by the host's shared-volume client: a host
     // without one cannot attach it (sharedfsBootEntry refuses it at boot too).
     if (prepared?.sharedfs && !hostServesSharedfs(hostFacts)) {
-      const why = "this sandbox's host does not serve shared volumes right now; retry, or attach it with \"required\": false";
+      const why = "this sandbox's host does not serve Drives right now; retry, or attach it with \"required\": false";
       if (required) return err(c, 503, 'sharedfs_unavailable', why, { retryable: true, retry_after: 30 });
       held = await holdFor(auth.orgId, spec, withHoldCode(new VolConflict(503, 'sharedfs_unavailable', why), 'host_cannot_mount'), mayWriteVolumes(auth));
       prepared = undefined;
@@ -2753,7 +2753,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
           if (cur.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');
           if (sbx.state !== 'running' || !sbx.hostId || cur.state !== 'mounted') return err(c, 409, 'sandbox_not_running', 'the mount is not attached to a running sandbox');
           if (cur.pinnedCommitId) throw new VolConflict(409, 'conflict', 'this mount is pinned to a ref; detach it and mount the new ref instead');
-          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is a shared volume: every write is live on every mount, so there is nothing to pull');
+          if (cur.shareEffective === 'node') throw new VolConflict(409, 'conflict', 'this mount is a Drive: every write is live on every mount, so there is nothing to pull');
           const [vol] = await db.select().from(volumes).where(eq(volumes.id, cur.volumeId)).limit(1);
           const head = vol?.headCommitId ? await commitById(vol.headCommitId) : null;
           if (!vol || !head) return err(c, 404, 'volume_not_found', 'volume not found');

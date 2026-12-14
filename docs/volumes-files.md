@@ -52,18 +52,18 @@ Every write lands in the volume's history. Pass `at` (a commit id or a tag) to a
 
 How a large file gets in depends on the volume's type.
 
-| | **Shared** | **Block** |
+| | **Drive** | **Disk** |
 | --- | --- | --- |
 | `PUT /files/content` | Up to the volume's size, with a `Content-Length` header | Up to 64 MiB |
 | SDK `files.write` | Up to 8 MiB | Any size. Over 8 MiB, it uploads in 1 MiB blocks. |
 | SDK `files.upload`, `files.copy` | No | Yes |
 | `pt vol cp` | Files up to 8 MiB | Files and directories, any size |
 
-On a shared volume, put larger files through a mount ([on your machine](volumes-mount.md) or in a sandbox) or the [S3 API](#use-any-s3-client). On a block volume, `files.upload` sends a whole directory and skips data the volume already holds.
+On a Drive, put larger files through a mount ([on your machine](volumes-mount.md) or in a sandbox) or the [S3 API](#use-any-s3-client). On a Disk, `files.upload` sends a whole directory and skips data the volume already holds.
 
 ### Make links and change attributes
 
-On a shared volume, make a symbolic link, or change a file's mode or modification time without rewriting it. Block volumes answer `422 block_unsupported`.
+On a Drive, make a symbolic link, or change a file's mode or modification time without rewriting it. Disks answer `422 block_unsupported`.
 
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/files/symlink" -H "Authorization: Bearer $PT_TOKEN" \
@@ -72,11 +72,11 @@ curl -X PATCH "$PT_API_URL/v1/volumes/data/files" -H "Authorization: Bearer $PT_
   -H "Content-Type: application/json" -d '{"path": "/bin/run.sh", "mode": "755", "mtime_ms": 1700000000000}'
 ```
 
-Every listed file on a shared volume carries its `version`, the same value as its read `ETag`. Pass it as `If-Match` on a write to replace only that version.
+Every listed file on a Drive carries its `version`, the same value as its read `ETag`. Pass it as `If-Match` on a write to replace only that version.
 
 ### Save several changes as one version
 
-On a block volume, one upload can remove paths and write files in the same commit. A rename plus an edit is one version, not two.
+On a Disk, one upload can remove paths and write files in the same commit. A rename plus an edit is one version, not two.
 
 ```ts
 await vol.files.upload((up) => {
@@ -148,6 +148,37 @@ aws s3 ls s3://models/ --recursive --endpoint-url "$S3_ENDPOINT"
 
 The credentials act as the API key that asked for them, with its scopes. Revoke the key and they stop working. A read-only key gives read-only credentials. Get, put, list, delete, copy and multipart uploads work, and creating a bucket creates a volume.
 
+### Limit credentials to one volume
+
+Name a `volume` to get credentials for that volume only. They expire after an hour unless you set a lifetime, up to 7 days.
+
+```ts
+const cred = await client.volumes.s3Credentials({
+  volume: "models", prefix: "runs/42/", access: "read-write", ttlSeconds: 900,
+});
+```
+```python
+cred = client.volumes.s3_credentials(
+    volume="models", prefix="runs/42/", access="read-write", ttl_seconds=900)
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"volume": "models", "prefix": "runs/42/", "access": "read-write", "ttl_seconds": 900}'
+```
+
+They reach only keys under `prefix`. `access` is `read` unless you say `read-write`.
+
+To let them read a file they must never change, name it in `read_only_keys`. The key can be inside `prefix` or outside it. Set it through the API; the SDKs do not take it yet:
+
+```curl
+curl -X POST "$PT_API_URL/v1/volumes/s3-credentials" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"volume": "models", "prefix": "runs/42/", "access": "read-write", "read_only_keys": ["shared/config.json"]}'
+```
+
+These credentials have an access key id that starts with `PTV2`. Other credentials for one volume start with `PTV1`. Accept both if you check the id.
+
 ## Sync a bucket
 
 Sync a bucket by naming it at volume create. Platinum tests the keys, imports the objects, and can export changes back. Amazon S3 (`aws`), Cloudflare R2 (`r2`), Google Cloud Storage (`gcs`), Tigris (`tigris`) and any https S3 endpoint (`custom`) work.
@@ -179,12 +210,12 @@ A sync copies changes. It does not mirror deletes.
 
 | Limit | Value |
 | --- | --- |
-| One `PUT /files/content` to a block volume | 64 MiB |
-| One `PUT /files/content` to a shared volume without `Content-Length` | 64 MiB |
+| One `PUT /files/content` to a Disk | 64 MiB |
+| One `PUT /files/content` to a Drive without `Content-Length` | 64 MiB |
 | One file | The volume's size |
-| Files in one upload (block) | 10,000 |
-| Removes in one upload plan (block) | 10,000 |
-| Upload block size (block) | 1 MiB |
+| Files in one upload (Disk) | 10,000 |
+| Removes in one upload plan (Disk) | 10,000 |
+| Upload block size (Disk) | 1 MiB |
 | Uploads in progress per organization | 4 |
 | Objects in one bucket sync run | 10,000 |
 | Bytes in one bucket sync run | 10 GiB |
@@ -195,8 +226,8 @@ A sync copies changes. It does not mirror deletes.
 | --- | --- | --- |
 | `path_not_found` | 404, 409 | No file at that path. On an upload (409), a removed path does not exist; nothing changed. |
 | `head_moved` | 409 | Another write landed after the `base_id` you read. Nothing changed. Read the head and upload again. |
-| `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a block volume. |
+| `payload_too_large` | 413 | A single write was over 64 MiB. Use `files.upload` on a Disk. |
 | `file_too_large` | 413 | The file is larger than the volume. |
-| `sharedfs_unsupported` | 422 | `upload` and `copy` work on block volumes only. |
-| `block_unsupported` | 422 | `POST /files/symlink` and `PATCH /files` work on shared volumes only. |
+| `sharedfs_unsupported` | 422 | `upload` and `copy` work on Disks only. |
+| `block_unsupported` | 422 | `POST /files/symlink` and `PATCH /files` work on Drives only. |
 | `source_too_large` | 413 | The bucket sync would move more than one run allows. Use a narrower `prefix`. |

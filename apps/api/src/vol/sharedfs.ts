@@ -66,10 +66,10 @@ export function parseFsType(body: Record<string, unknown> | null | undefined): F
   if (v === undefined || v === null || v === '') return syncMode || retention ? 'block' : 'sharedfs';
   if (v === 'sharedfs' || v === 'block') {
     if (v === 'sharedfs' && syncMode) {
-      return { problem: 'sync_mode applies to block volumes only; a sharedfs volume is always shared live' };
+      return { problem: 'sync_mode applies to Disks only; a Drive is always shared live' };
     }
     if (v === 'sharedfs' && retention) {
-      return { problem: 'retention applies to block volumes only: a shared volume keeps its history on the default policy' };
+      return { problem: 'retention applies to Disks only: a Drive keeps its history on the default policy' };
     }
     return v;
   }
@@ -117,11 +117,11 @@ export async function sharedfsServed(ex: Tx): Promise<boolean> {
 
 /** What a mount spec may not ask of a shared volume. null = fine. */
 export function sharedfsSpecProblem(s: { mountPath: string; ref?: unknown; exclusive?: boolean; share?: string | null; deleteWithSandbox?: boolean }): string | null {
-  if (s.mountPath === '/') return 'a sharedfs volume cannot be a root disk; use a block volume';
-  if (s.exclusive) return 'exclusive applies to block volumes only';
-  if (s.deleteWithSandbox) return 'delete_with_sandbox applies to block volumes only';
-  if (s.ref) return 'a sharedfs volume has no commits to open at; mount it live';
-  if (s.share === 'private') return 'share "private" applies to block volumes only; a sharedfs volume is always shared';
+  if (s.mountPath === '/') return 'a Drive cannot be a root disk; use a Disk (type "block")';
+  if (s.exclusive) return 'exclusive applies to Disks only';
+  if (s.deleteWithSandbox) return 'delete_with_sandbox applies to Disks only';
+  if (s.ref) return 'a Drive has no commits to open at; mount it live';
+  if (s.share === 'private') return 'share "private" applies to Disks only; a Drive is always shared';
   return null;
 }
 
@@ -158,7 +158,7 @@ export function sharedfsWriterChecks(volumeId: string, readOnly: boolean, exclud
   if (readOnly) return { queries: [], check() {} };
   const cap = sharedfsWriterCap();
   const ex = exclude.length ? sql`AND id NOT IN (${sql.join(exclude.map((id) => sql`${id}`), sql`, `)})` : sql``;
-  const full = (n: number) => new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a shared volume takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
+  const full = (n: number) => new VolConflict(409, 'sharedfs_writers_full', `volume ${volumeId} already has ${n} live read/write mounts (the most a Drive takes at once is ${cap}); mount it read-only or retry after one ends`, { volume: volumeId, writers: n, cap });
   const count = sql`
     SELECT count(*)::int AS n FROM volume_mounts
      WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND read_only = false
@@ -261,7 +261,7 @@ export const GUEST_SHARE_CAP = 'vol1.nodefs';
  * such commands in a day from 3 sandboxes, each one a page).
  */
 export const GUEST_LACKS_SHARE = 'template_lacks_shared_volume_support';
-export const GUEST_LACKS_SHARE_MSG = "this sandbox's template is too old for shared volumes: its in-VM agent cannot mount one. Build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it";
+export const GUEST_LACKS_SHARE_MSG = "this sandbox's template is too old for Drives: its in-VM agent cannot mount one. Build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it";
 
 /** A failed share attach that says the guest cannot mount shares (the host's code, or an older host's raw guest answer). */
 export function isGuestLacksShare(code: unknown, error: unknown): boolean {

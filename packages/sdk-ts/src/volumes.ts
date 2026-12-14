@@ -31,11 +31,14 @@ import { resumableBody } from './download.js';
 /** GET /v1/volumes/{v} — the wire shape behind a {@link Volume}. */
 export type SyncMode = 'drive' | 'git';
 /**
- * `sharedfs`: one live file system every mount reads and writes at once, no
- * commits. `block`: a private copy per mount, shared by commits (history, tags,
- * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs` while a host serves shared volumes, `block` otherwise.
+ * `sharedfs` is a Drive: one live file system every mount reads and writes at once, no
+ * commits. `block` is a Disk: a private copy per mount, shared by commits (history, tags,
+ * fork, exclusive mounts). Fixed at create; a create without one makes `sharedfs` while a host serves Drives, `block` otherwise.
  */
 export type VolumeType = 'sharedfs' | 'block';
+
+/** What people call each type. The API's values stay `sharedfs` and `block`. */
+export const VOLUME_TYPE_NAMES: Readonly<Record<VolumeType, string>> = { sharedfs: 'Drive', block: 'Disk' };
 
 /** What `Volume.convert` makes the volume. The names come from the API's spec (generated types). */
 export type VolumeConvertTarget = NonNullable<components['schemas']['VolumeConvertRun']['to']>;
@@ -47,7 +50,7 @@ export const VOLUME_CONVERT_TARGETS = ['shared', 'block'] as const satisfies rea
 type _AllTargets = Exclude<VolumeConvertTarget, typeof VOLUME_CONVERT_TARGETS[number]> extends never ? true : never;
 const _allTargets: _AllTargets = true; void _allTargets;
 
-/** A volume's latest conversion between block and shared (`Volume.convert`, `Volume.conversion`). */
+/** A volume's latest conversion between a Disk and a Drive (`Volume.convert`, `Volume.conversion`). */
 export type VolumeConvertRun = {
   /** vcr_…; absent when state is `none`. */
   id?: string;
@@ -57,7 +60,7 @@ export type VolumeConvertRun = {
   state: 'none' | 'running' | 'done' | 'interrupted';
   /**
    * converted | already | blocked | busy | failed; null while running. busy: a sandbox held the mount; convert again
-   * once it is stopped. rolled_back (to shared only): the shared mounts could not be attached; the volume is block again.
+   * once it is stopped. rolled_back (to shared only): the Drive mounts could not be attached; the volume is a Disk again.
    */
   result?: 'converted' | 'already' | 'blocked' | 'busy' | 'failed' | 'rolled_back' | null;
   step?: string | null;
@@ -76,7 +79,7 @@ export type VolumeConvertRun = {
 export type VolumeConvertCheck = { dry_run: true; volume_id: string; to: VolumeConvertTarget; eligible: true; logical_bytes: number; file_count: number };
 
 /**
- * A block volume's own history retention, in place of the default policy (the
+ * A Disk's own history retention, in place of the default policy (the
  * newest 50 commits and every commit of the last 7 days, thinned to one per 10
  * minutes once older than an hour).
  * - `never_expire`: no commit ever expires or is thinned. The volume's
@@ -84,7 +87,7 @@ export type VolumeConvertCheck = { dry_run: true; volume_id: string; to: VolumeC
  *   default) and 4 x its size; `max_stored_bytes` (1 GiB up to that limit)
  *   only lowers it.
  * - `window`: the default rule with these numbers (`days` 1-3650, `keep_last` 1-100000).
- * A shared volume takes none (400), and a block volume with one is never moved to a shared volume.
+ * A Drive takes none (400), and a Disk with one is never converted to a Drive.
  */
 export type VolumeRetention =
   | { mode: 'never_expire'; max_stored_bytes?: number | null }
@@ -94,7 +97,7 @@ export interface VolumeData {
   id: string;
   name: string;
   kind: 'volume' | string;
-  /** Absent from older control planes, whose volumes are all block. */
+  /** Absent from older control planes, whose volumes are all Disks. */
   type?: VolumeType;
   temporary: boolean;
   head_commit_id: string;
@@ -104,7 +107,7 @@ export interface VolumeData {
   file_count: number;
   region: string | null;
   forked_from: { volume_id: string; commit_id: string } | null;
-  /** `drive`: syncs on its own and keeps both versions on a conflict (every new volume). `git`: a volume made before that changes only on commit and pull, until it is converted. */
+  /** How a Disk syncs; not its type. `'drive'`: on its own, keeping both versions on a conflict (every new volume). `'git'`: an older volume that changes only on commit and pull, until it is converted. */
   sync_mode: SyncMode;
   /**
    * What an acknowledged fsync survives: 'async' (a host loss loses at most
@@ -314,8 +317,8 @@ export interface VolumeCommit {
   author: { kind: 'sandbox' | 'api_key' | 'user' | 'system' | string; id: string | null; mount_id?: string | null };
   /** Who `author` wrote this commit for, as a REST write, upload, copy, move, removal, new folder or restore named it
    *  (`on_behalf_of`); null when none was named. Stored as the caller sent it, beside `author`, never in its place.
-   *  A merge commit carries its side commits' pair when all carry the same one, else null. Null on a shared volume's own
-   *  commits; a volume moved from block to shared keeps the pair on its earlier block commits. */
+   *  A merge commit carries its side commits' pair when all carry the same one, else null. Null on a Drive's own
+   *  commits; a volume converted from a Disk to a Drive keeps the pair on its earlier Disk commits. */
   on_behalf_of?: { kind: string; id: string; label: string } | null;
   /** Why, as the same request named it (`message`); null when none was named. */
   message?: string | null;
@@ -334,7 +337,7 @@ export interface VolumeCommit {
 }
 
 /**
- * One redaction of a block volume's versions (`Volume.redact`). It never holds file content: `removed_paths`
+ * One redaction of a Disk's versions (`Volume.redact`). It never holds file content: `removed_paths`
  * lists the paths each redacted version added or changed.
  */
 export interface VolumeRedaction {
@@ -400,9 +403,9 @@ export interface VolumeMount {
   unflushed: boolean;
   /** The share mode the attach asked for (`'private'` when it named none). */
   share?: VolumeShareMode;
-  /** What the mount runs: `'node'` for a sharedfs volume (shared), `'private'` for a block volume (its own disk). */
+  /** What the mount runs: `'node'` for a Drive (shared live), `'private'` for a Disk (its own copy). */
   share_effective?: VolumeShareMode;
-  /** Why a `'node'` request runs private (`'block_private'`: a block volume mount is always private); null otherwise. */
+  /** Why a `'node'` request runs private (`'block_private'`: a Disk mount is always private); null otherwise. */
   share_fallback_reason?: string | null;
   /**
    * The volume's head holds a commit this mount did not write and does not
@@ -448,9 +451,9 @@ export interface VolumeMount {
 export type VolumeDurability = 'commit' | 'node' | 'peer';
 
 /**
- * Accepted for compatibility and ignored: a block volume mount is always
+ * Accepted for compatibility and ignored: a Disk mount is always
  * private (its own disk) and counts toward `max_mounts_per_sandbox`, `'node'`
- * included; a sharedfs volume mount is always shared. See
+ * included; a Drive mount is always shared. See
  * `VolumeMount.share_effective`.
  */
 export type VolumeShareMode = 'node' | 'private';
@@ -502,11 +505,11 @@ export interface VolumeLimits {
   /** Organization budget for stored volume bytes, history included. null = unlimited. */
   max_stored_bytes?: number | null;
   commits_per_minute: number;
-  /** Private (block volume) mounts per sandbox, each a disk in the VM, share "node" included. Shared (sharedfs) volume mounts do not count. */
+  /** Disk mounts per sandbox, each a disk in the VM, share "node" included. Drive mounts do not count. */
   max_mounts_per_sandbox: number;
   /** Mounts per sandbox of any engine. Absent from an older API. */
   max_total_mounts_per_sandbox?: number;
-  /** Always false, kept for compatibility: a share "node" mount of a block volume runs private. */
+  /** Always false, kept for compatibility: a share "node" mount of a Disk runs private. */
   node_share?: boolean;
   /** The older name of `sub_path_max_bytes`. */
   subdir_max_bytes: number;
@@ -1247,11 +1250,11 @@ export class Volume {
   }
 
   /**
-   * Convert this volume between block and shared, live and in place: the same id, name, size and mount paths;
-   * running sandboxes are switched without a restart. `'shared'` takes a block volume in drive sync mode;
-   * `'block'` takes a shared volume. Returns the run (`state: 'running'`): read it
+   * Convert this volume between a Disk and a Drive, live and in place: the same id, name, size and mount paths;
+   * running sandboxes are switched without a restart. `'shared'` makes a Disk a Drive;
+   * `'block'` makes a Drive a Disk. Returns the run (`state: 'running'`): read it
    * with `conversion()`. `dryRun: true` runs the checks and starts nothing. Refusals throw with their code:
-   * 409 `already_shared`, `already_block`, `not_drive_mode` (detach all mounts and wait for the platform to convert this legacy volume to drive),
+   * 409 `already_shared`, `already_block`, `not_drive_mode` (an older Disk whose sync the platform has not updated yet: detach all mounts and wait),
    * `temporary_volume`, `own_retention` (set `retention: null` first), `root_disk`, `exclusive_mount`,
    * `guest_cannot_share`, `host_cannot_share`, `too_large`, `block_head_gone`, `convert_in_progress`;
    * 503 `sharedfs_unavailable`, `volume_not_ready`.
@@ -1775,19 +1778,19 @@ export class Volumes {
   /**
    * The volume called `name`, created if it does not exist.
    *
-   * A new volume is `sharedfs` unless `type` is `block`; with no `type` and no host serving shared volumes
-   * it is `block`. `type: 'sharedfs'` where no host serves them is a 503 `sharedfs_unavailable`.
+   * A new volume is a Drive (`sharedfs`) unless `type` is `block` (a Disk); with no `type` and no host serving Drives
+   * it is a Disk. `type: 'sharedfs'` where no host serves them is a 503 `sharedfs_unavailable`.
    *
    * An existing volume opens as it is: `type` is ignored, so a volume of the other type comes back without
    * an error (check `volume.type`).
    *
-   * `syncMode` is deprecated and ignored by the API (`'git'` still asks for a block volume when no `type` is given).
+   * `syncMode` is deprecated and ignored by the API (`'git'` still asks for a Disk when no `type` is given).
    *
-   * `retention` is the new volume's history retention (see `create`), for a `block` volume: with no `type`
-   * it makes the new volume `block`, and with `type: 'sharedfs'` it is a 400. An open never changes it. It
+   * `retention` is the new volume's history retention (see `create`), for a Disk: with no `type`
+   * it makes the new volume a Disk, and with `type: 'sharedfs'` it is a 400. An open never changes it. It
    * compares the mode, a window's `days` and `keep_last`, and `max_stored_bytes` only when you name it:
-   * another setting is a 409 `retention_mismatch` (change it with `setRetention`), and an existing shared
-   * volume is a 400.
+   * another setting is a 409 `retention_mismatch` (change it with `setRetention`), and an existing Drive
+   * is a 400.
    */
   async open(name: string, opts?: { type?: VolumeType; /** @deprecated Accepted and ignored by the API. */ syncMode?: SyncMode; retention?: VolumeRetention }): Promise<Volume> {
     // An id can only name an existing volume: a missing one is a 404, not a create.
@@ -1798,13 +1801,13 @@ export class Volumes {
   }
 
   /**
-   * Create a volume: `sharedfs` unless `type` says `block` or no host serves shared volumes.
+   * Create a volume: a Drive (`sharedfs`) unless `type` says `block` (a Disk) or no host serves Drives.
    * `syncMode` is deprecated and ignored (given without a `type`, it
-   * still asks for a block volume).
+   * still asks for a Disk).
    * Throws `VolumeExistsError` when the name is taken.
    * With `source`, the bucket is tested first (wrong keys create nothing), connected, and its
    * objects are imported in the background: watch `volume.source()`.
-   * With `retention`, the volume keeps its history by that rule (block only: it asks for a block volume).
+   * With `retention`, the volume keeps its history by that rule (Disks only: it asks for one).
    */
   async create(name: string, opts?: { type?: VolumeType; /** @deprecated Accepted and ignored by the API. */ syncMode?: SyncMode; source?: VolumeSourceInput; retention?: VolumeRetention }): Promise<Volume> {
     volumeSegment(name);
@@ -1825,7 +1828,7 @@ export class Volumes {
   }
 
   /**
-   * Change a block volume's history retention; null goes back to the default policy. It applies at the
+   * Change a Disk's history retention; null goes back to the default policy. It applies at the
    * next retention run (hourly): from `never_expire` to a window, that run expires the history outside it,
    * and its data is deleted 48 hours later.
    */

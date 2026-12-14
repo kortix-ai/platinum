@@ -1,6 +1,6 @@
 // `pt vol mount NAME DIR` / `pt vol unmount DIR`: a volume as a folder on
-// this machine, through ptfs (clients/ptfs). A shared volume mounts
-// read-write and live; a block volume, --at, or a read-only key mounts
+// this machine, through ptfs (clients/ptfs). A Drive mounts
+// read-write and live; a Disk, --at, or a read-only key mounts
 // read-only. This module owns finding (or installing) the ptfs binary and
 // running it in the background; ptfs owns everything about the mount.
 //
@@ -141,7 +141,7 @@ function tail(file: string, n = 12): string {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const mount = defineCommand({
-  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Shared volumes are read-write and live; block volumes, --at and read-only keys mount read-only.' },
+  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Drives are read-write and live; Disks, --at and read-only keys mount read-only.' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },

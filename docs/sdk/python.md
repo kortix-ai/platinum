@@ -262,6 +262,9 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3_credentials(volume=None, prefix=None, access=None, ttl_seconds=None, max_object_bytes=None, content_types=None)` | [S3 credentials](../volumes-files.md#use-any-s3-client) for your API key, or for one volume |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -276,6 +279,7 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `tag(name, commit=None)` / `untag(name)` / `tags()` | Named commits |
 | `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume` |
 | `subdir(path)` / `read_only()` / `optional()` | Mount specs for `volumes=` and `attach` |
+| `convert(to, dry_run=False)` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / `None` |
 
