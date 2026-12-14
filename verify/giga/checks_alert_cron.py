@@ -171,3 +171,72 @@ def alert_cron_reuses_slow_checks(ctx):
     for k in EVERY_RUN:
         if not (isinstance(lg2[k].get("at"), (int, float)) and lg2[k]["at"] > lg1[k].get("at", 0)):
             raise Fail(f"run 2 did not measure {k} again: {lg1[k]} -> {lg2[k]}")
+
+
+# A cron has no public RPC. Drive its deployed DB adapter on a dedicated lane,
+# in a rolled-back transaction, with every delivery path replaced by a sink.
+_GUEST_EVIDENCE_TS = r"""
+import postgres from 'postgres';
+import { run, readConfig } from './scripts/alert-cron';
+import { makeOrg, makeHost, makeTemplate, makeSandbox } from './src/test/factories';
+const pg = postgres(process.env.DATABASE_URL!, { max: 1 });
+const rollback = new Error('giga-guest-evidence-rollback');
+try {
+  await pg.begin(async (tx) => {
+    const sql = tx as any;
+    const orgId = await makeOrg(sql), hostId = await makeHost(sql), templateId = await makeTemplate(sql);
+    const sandboxId = await makeSandbox(sql, { orgId, hostId, templateId }, { state: 'running' });
+    await sql`UPDATE sandboxes SET started_at = now() - interval '1 hour',
+      metadata = ${sql.json({ agent: { ready: false, misses: 1000000, at: new Date().toISOString() }, private: 'do-not-export' })}
+      WHERE id = ${sandboxId}`;
+    const flag = 'flags.guest_unreachable_evidence';
+    const delivered: any[] = [];
+    const one = async (value: boolean) => {
+      await sql`INSERT INTO app_config (key, value) VALUES (${flag}, ${sql.json(value)})
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+      await sql`DELETE FROM region_state WHERE key = 'alert.last_delivered'`;
+      await run(sql, readConfig({}), { post: async () => {}, raise: async (a) => { delivered.push(...a); return true; } });
+      const a = delivered.find((a) => a.key === 'guest_unreachable'); delivered.length = 0;
+      if (!a) throw new Error('no guest alert');
+      return a;
+    };
+    const off = await one(false), on = await one(true);
+    if (off.evidence !== undefined || !on.evidence?.length || on.evidence.length > 3)
+      throw new Error('evidence off/on or bound failed');
+    if (!on.evidence.some((e: any) => e.sandboxId === sandboxId && e.hostId === hostId && e.misses === 1000000))
+      throw new Error('synthetic guest missing');
+    if (JSON.stringify(on.evidence).includes('do-not-export') || on.message !== off.message || on.count !== off.count)
+      throw new Error('privacy or paging changed');
+    console.log('GUEST_EVIDENCE_PASS');
+    throw rollback;
+  });
+} catch (e) { if (e !== rollback) throw e; }
+finally { await pg.end(); }
+"""
+
+
+@check("ops.guest_unreachable_evidence", "ops", kind="correctness", cost="heavy")
+def guest_unreachable_evidence(ctx):
+    """The deployed cron's opt-in evidence survives its real DB and delivery adapters; all fixture/state writes roll back."""
+    from urllib.parse import urlparse
+    if (urlparse(ctx.t.api).hostname or "").endswith("platinum.dev") or not ctx.t.meta.get("lane"):
+        raise Skip("synthetic cron fixtures only on a dedicated lane, never a platinum.dev control plane")
+    code, _, _ = ctx.req("GET", "/health")
+    if code != 200:
+        raise Fail(f"lane health -> {code}")
+    unit = shlex.quote(ctx.t.meta.get("cp_unit") or "platinum-lane-cp")
+    script = r"""
+set -eu
+UNIT=__UNIT__
+WD=$(systemctl show -p WorkingDirectory --value "$UNIT")
+BUN=$(systemctl show -p ExecStart --value "$UNIT" | sed -n 's/^{ path=\([^ ;]*\).*/\1/p')
+ENVS=$(systemctl show -p EnvironmentFiles --value "$UNIT" | sed 's/ (ignore_errors=[a-z]*)$//')
+EP=""; for f in $ENVS; do EP="$EP -p EnvironmentFile=$f"; done
+systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
+  /usr/bin/env -u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN "$BUN" -e __TS__ 2>&1 \
+  | grep -E '^GUEST_EVIDENCE_PASS$'
+""".replace("__UNIT__", unit).replace("__TS__", shlex.quote(_GUEST_EVIDENCE_TS))
+    code, out, _ = _cp_shell(ctx, script)
+    if code or out.strip() != "GUEST_EVIDENCE_PASS":
+        raise Fail(f"deployed cron evidence probe failed (exit {code}); inspect the lane journal")
+    ctx.metric("evidence_probe_pass", 1)

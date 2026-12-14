@@ -43,6 +43,16 @@ export interface Alert {
   severity: Severity;
   message: string;
   count: number;
+  /** Opt-in, bounded probe context; kept out of the grouping message. */
+  evidence?: GuestProbeEvidence[];
+}
+
+export interface GuestProbeEvidence {
+  sandboxId: string;
+  hostId: string | null;
+  misses: number;
+  sampleAt: string;
+  unreadySince: string | null;
 }
 
 export interface Config {
@@ -777,6 +787,7 @@ export interface GatherResult {
   runnerQueueDetail: string;
   /** 'org: L/C live runner VMs, N jobs waiting' for up to three orgs at their runner cap, else ''. */
   runnerCapDetail: string;
+  guestEvidence?: GuestProbeEvidence[];
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -2053,12 +2064,23 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // sample must be fresh (the host is still reporting; a silent host is
     // host_silent's), and the box must have been running for two minutes, so a
     // guest that is still booting is not counted.
-    ['guestUnreachable', sql`SELECT count(*)::int AS n FROM sandboxes s
-        WHERE s.deleted_at IS NULL AND s.state = 'running'
+    // Count and evidence share one predicate and one snapshot. Do not copy the
+    // metadata blob: it can contain guest text. Only probe facts leave the DB.
+    ['guestUnreachable', sql`WITH affected AS (
+        SELECT s.id AS "sandboxId", s.host_id AS "hostId",
+               (s.metadata->'agent'->>'misses')::int AS misses,
+               s.metadata->'agent'->>'at' AS "sampleAt",
+               s.metadata->'agent'->>'unreadySince' AS "unreadySince"
+          FROM sandboxes s
+         WHERE s.deleted_at IS NULL AND s.state = 'running'
           AND s.metadata->'agent'->>'ready' = 'false'
           AND COALESCE((s.metadata->'agent'->>'misses')::int, 0) >= ${cfg.guestUnreachableMisses}
           AND (s.metadata->'agent'->>'at')::timestamptz > now() - interval '3 minutes'
-          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes'`],
+          AND COALESCE(s.started_at, s.created_at) < now() - interval '2 minutes')
+        SELECT count(*)::int AS n,
+          CASE WHEN (SELECT value = 'true'::jsonb FROM app_config WHERE key = 'flags.guest_unreachable_evidence')
+            THEN (SELECT jsonb_agg(d) FROM (SELECT * FROM affected ORDER BY misses DESC, "sandboxId" LIMIT 3) d)
+          END AS evidence FROM affected`],
     ['chStuckExits', sql`SELECT COALESCE(sum(jsonb_array_length(h.metadata->'chStuckExits')), 0)::int AS n FROM hosts h
         WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
           AND h.last_heartbeat > now() - interval '5 minutes'`],
@@ -2214,6 +2236,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
   // must degrade to "no capacity alert", never to a false critical.
   const m: Metrics = { casSweepStaleSec: 0, stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, edgeRoutesFromDb: 0, edgeRoutesDead: 0, edgePreviewFailing: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, unreachableReadyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY, cutoverUncoveredRows: 0, cutoverStraddling: 0, segmentInvariantBreaches: 0, writerFenceHits: 0, fenceMissing: 0, billingSampleCeilingPct: 0, billingUnsettledSec: 0, billingUnsettledComputeSec: 0, billingUnsettledStorageSec: 0, spendGateStaleSec: 0, usageExportRetentionLagSec: 0, usageExportUnprunedAgeSec: 0, volUnflushedStale: 0, volMergeFailed: 0, volMergeBacklogAgeSec: 0, volSweepStaleSec: 0, volSweepStallSec: 0, volSweepVolumes: 0, volSweepPausedSec: 0, volCommitJsonLag: 0, volSweepAborted: 0, volMetaFlushLag: 0, volFastAckPendingStale: 0, volFastAckLost: 0, heavyStalledHosts: 0, casGcStuckHosts: 0, walSlotRetainedMb: 0, walSlotInactiveMin: 0, volLiveSaveStalled: 0, guestUnreachable: 0, chStuckExits: 0, capacityHostsToBuy: 0, capacityCriticalPools: 0, capacityPlanAgeSec: 0, runnerQueueStuck: 0, runnerSpawnFailed: 0, runnerVmsLeaked: 0, runnerWebhookSilentSec: 0, runnerControllerAgeSec: 0, runnerQueueP90Sec: 0, runnerOrgsAtCap: 0 };
   let diskDet = '';
+  let guestEvidence: GuestProbeEvidence[] | undefined;
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '', sweepPaused = '', sweepAborted = '', capDetail = '', runnerQueue = '', runnerCap = '';
   // Every check shares one run budget, settled in this same tick (see run()'s
@@ -2262,7 +2285,11 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
         const parsed = typeof n === 'string' ? Number(n) : Number(n);
         m.diskDaysToValve = Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
       }
-      else if (typeof n === 'number') m[key as keyof Metrics] = n;
+      else if (typeof n === 'number') {
+        m[key as keyof Metrics] = n;
+        if (key === 'guestUnreachable' && Array.isArray((r.value as any)?.[0]?.evidence))
+          guestEvidence = (r.value as any)[0].evidence;
+      }
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
       failed.push(key);
@@ -2270,7 +2297,7 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     }
   });
   foldDerived(m);
-  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, keys: all.map((c) => c[0]), checkMs, elapsedMs };
+  return { metrics: m, failed, total: all.length, skipped, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, volSweepPausedDetail: sweepPaused, volSweepAbortedDetail: sweepAborted, capacityDetail: capDetail, runnerQueueDetail: runnerQueue, runnerCapDetail: runnerCap, guestEvidence, keys: all.map((c) => c[0]), checkMs, elapsedMs };
 }
 
 // Where alert-cron keeps its own bookkeeping, and why it moved.
@@ -3226,6 +3253,7 @@ export async function raiseAlerts(alerts: Alert[], scope = alertRegion()): Promi
       count: a.count,
       severity: a.severity,
       source: 'alert-cron',
+      ...(a.evidence ? { evidence: a.evidence } : {}),
       ...(scope.region ? { region: scope.region } : {}),
     });
   }
@@ -3608,7 +3636,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     const lastGood = await loadLastGood(sql);
     const reuse = slowChecksToReuse(lastGood, (deps.now ?? (() => new Date()))().getTime());
     enterPhase('checks');
-    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
+    const { metrics, failed, total, skipped, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail, guestEvidence, checkMs, elapsedMs } = await gather(sql, cfg, CHECK_BUDGET_MS, new Set(reuse));
     const slowest = slowestChecks(checkMs);
     // Unconditional, and BEFORE any early return: the anchor has to be written
     // on the very first tick or no slope is ever computable, and it must keep
@@ -3645,6 +3673,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       const guestDisk = await trackGuestDiskFull(sql, cfg, nowMs);
       metrics.guestDiskFull = guestDisk.count;
       alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail, guestDisk.detail, volSweepPausedDetail, volSweepAbortedDetail, capacityDetail, runnerQueueDetail, runnerCapDetail);
+      const guestAlert = alerts.find((a) => a.key === 'guest_unreachable');
+      if (guestAlert && guestEvidence?.length) guestAlert.evidence = guestEvidence;
       alerts.push(...checksBlindAlert(failed, total, blindStreak, slowest, filled));
     }
   }

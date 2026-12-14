@@ -153,3 +153,16 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   a cached rootfs after the freshness HEAD (inode, size, mtime, ETag) is always
   on. Tests: internal/cas `TestEvictDirDefersDuringMaterializePublication`,
   `TestEvictDuringFreshnessHEAD`; giga `template.delete_during_materialize`.
+
+### 2026-12-14 — guest heartbeat alerts need probe-time evidence (KRTX-4390)
+
+The `guest_unreachable` event had a count and a SQL instruction, but no affected
+probe. The org-scoped Dev sandbox list did not include the fleet-wide affected
+guest, and the original Better Stack hash stopped while a newer hash continued
+(130 events in seven days). Search the message across all states, not one hash.
+`flags.guest_unreachable_evidence` (off by default) attaches at most three
+sandbox/host IDs, misses and timestamps, from the same SQL snapshot as the count.
+It exports no names, runtime reason or arbitrary metadata and changes no recovery
+or paging. Regression: `src/alert-cron-guest-unreachable.int.test.ts` (real
+Postgres); transport: `scripts/alert-cron.evidence.test.ts`; lane:
+`ops.guest_unreachable_evidence`. The original guest wedge is not yet diagnosed.
