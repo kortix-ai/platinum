@@ -45,7 +45,6 @@ import { billingConfigured, getStripe } from './stripe';
 import { upsertInvoice } from './billingInvoices';
 import { billingAudit } from './billingOrders';
 import { PT_REGION } from './cpRegion';
-import { publicRegionForDatacenter } from './regions';
 import { orgCustomFields } from './billingDocText';
 import {
   mergeUsage, monthKey, monthLabel, monthRange, nextMonth, previousMonth, statementLines, usageMicros,
@@ -65,9 +64,14 @@ const LEASE_MS = 10 * 60_000;
 
 const rowsOf = (r: any): any[] => (Array.isArray(r) ? r : (r?.rows ?? []));
 
-/** This control plane's region, as the reports name it. */
+/**
+ * The name this control plane's database reports under: PT_REGION, the same
+ * scope the region leader is elected in, so exactly one writer per database.
+ * NOT the public region: two datacenters with their own databases can map to
+ * one public region, and their reports would overwrite each other.
+ */
 export function usageRegionKey(): string {
-  return PT_REGION ? (publicRegionForDatacenter(PT_REGION) ?? PT_REGION) : 'home';
+  return PT_REGION || 'home';
 }
 
 /**
@@ -163,6 +167,8 @@ export interface StatementPreview {
   regions: { region: string; total_usd: number; reported_at: string | null; live?: boolean }[];
   global_usd: number;
   reported_usd: number;
+  /** Regions that reported SOME org this month but not this one yet. */
+  missing_regions: string[];
   complete: boolean;
   lines: StatementLine[];
   usage_cents: number;
@@ -211,6 +217,15 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
   const merged = mergeUsage(parts.map((p) => p.usage));
   const reported = usageMicros(merged);
   const global = await globalPeriodMicros(orgId, monthMs);
+  // Every region's pass reports EVERY due org, so a region seen reporting any
+  // org this month owes this one a report too. This catches a small region the
+  // total's tolerance would not: on a large org, 0.1% is dollars.
+  const seen = rowsOf(await dbGlobal.execute(sql`
+    SELECT DISTINCT region FROM billing_usage_region_reports
+     WHERE month = ${new Date(monthMs).toISOString()}::timestamptz
+  `)).map((r) => String(r.region));
+  const have = new Set(parts.map((p) => p.region));
+  const missing = seen.filter((r) => !have.has(r)).sort();
   const { lines, usage_cents } = statementLines(merged);
   return {
     org_id: orgId,
@@ -220,7 +235,8 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
     })),
     global_usd: global / 1e6,
     reported_usd: reported / 1e6,
-    complete: parts.length > 0 && reported >= global - tolerance(global),
+    missing_regions: missing,
+    complete: parts.length > 0 && missing.length === 0 && reported >= global - tolerance(global),
     lines,
     usage_cents,
   };

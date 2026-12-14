@@ -229,6 +229,28 @@ dbTest('the claim: of five callers racing for one (org, month), exactly one wins
   expect((await claim(org)).state).toBe('issuing');
 });
 
+dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {
+  // A big org whose total is met to within 0.1% while a small region has not
+  // reported it: the total alone would call it complete and drop that region.
+  const big = await newOrg('big', { accrued: EU_MICROS + US_MICROS + 100_000 });
+  const other = await newOrg('seen');
+  await pg`INSERT INTO billing_usage_region_reports (org_id, month, region, usage, total_micros, reported_at)
+           VALUES (${other}, ${new Date(NOV).toISOString()}::timestamptz, 'ap-south', ${pg.json({})}, 0, now())`;
+  state.local[big] = EU;
+  await reportRegionUsage(big, NOV);
+  await usReports(big);
+  const p = await previewStatement(big, NOV);
+  expect(p.missing_regions).toEqual(['ap-south']);
+  expect(p.complete).toBe(false);
+  expect((await issueStatement(big, NOV, AFTER_NOV)).status).toBe('incomplete');
+  await pg`INSERT INTO billing_usage_region_reports (org_id, month, region, usage, total_micros, reported_at)
+           VALUES (${big}, ${new Date(NOV).toISOString()}::timestamptz, 'ap-south',
+                   ${pg.json({ 'sandbox.egress/egress_bytes': { units: 1, micros: 100_000 } })}, 100000, now())`;
+  expect((await previewStatement(big, NOV)).complete).toBe(true);
+  // Leave no 'ap-south' behind for the tests after this one.
+  await pg`DELETE FROM billing_usage_region_reports WHERE region = 'ap-south'`;
+});
+
 dbTest('a Stripe failure mid-sequence resumes with the same lines and keys, and Stripe replays instead of duplicating', async () => {
   const org = await newOrg('resume');
   state.local[org] = EU;
