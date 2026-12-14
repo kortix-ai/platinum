@@ -18,6 +18,7 @@
 // LocalProvisioner runs the worker as a process on this machine and a
 // directory as its computer. Development and tests only.
 
+import { createServer } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
@@ -461,6 +462,22 @@ export class PlatinumProvisioner implements Provisioner {
 const WORKER_MAIN = resolve(import.meta.dir, '../../../../packages/pi-worker/src/main.ts');
 
 /**
+ * A port nothing listens on, below the range the kernel gives outgoing connections (32768 up on Linux): a
+ * worker handed a used one exits with EADDRINUSE, and its session fails as worker_not_ready 30 s later.
+ */
+async function freeLocalPort(): Promise<number> {
+  for (let i = 0; i < 50; i++) {
+    const port = 20000 + Math.floor(Math.random() * 12000);
+    const free = await new Promise<boolean>((resolve) => {
+      const probe = createServer().once('error', () => resolve(false));
+      probe.listen(port, '0.0.0.0', () => probe.close(() => resolve(true)));
+    });
+    if (free) return port;
+  }
+  throw new Error('no free local port for an agent worker');
+}
+
+/**
  * A worker process per session on this machine, under PT_AGENTS_LOCAL_DIR,
  * with a plain directory as its computer, so an agent's commands run
  * unsandboxed on this host: it needs PT_AGENTS_LOCAL=1 in the process
@@ -507,7 +524,7 @@ export class LocalProvisioner implements Provisioner {
   }
 
   private async spawnWorker(s: SessionRef, input: CreateWorkerInput): Promise<WorkerEndpoint> {
-    const port = 20000 + Math.floor(Math.random() * 20000);
+    const port = await freeLocalPort();
     mkdirSync(resolve(this.computerRoot(s.id), `.${resolve('/', input.sandbox.cwd)}`), { recursive: true });
     for (const m of input.mounts) {
       const at = resolve(this.computerRoot(s.id), `.${resolve('/', m.path)}`);
