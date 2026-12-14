@@ -17,10 +17,18 @@ packages/sdk-ts):
    one create of it naming no region, sent to the default host as the SDK did before, lands in create_region.
    This is the assertion the SDK's routing rests on. Without it (another template), a create_region GET
    /v1/regions does not list skips instead of failing: capacity, not the feature, can hide a region.
+
+sdk.create_region_every_host, raw HTTP: the SDK asks GET /v1/me of every host of its region map at once (the
+default host and each GET /v1/regions api_url regionalHost() accepts) and the first answer naming a create region
+decides, so every one of those hosts must answer the same create_region and browser_create_region for the same key.
+On a single-region API the map is the default host alone: one read, the same as before. A field one host leaves
+out (its template read took over 500 ms) decides nothing in the SDK, so only two values that differ fail.
 """
 from __future__ import annotations
 
+import re
 import time
+from urllib.parse import urlsplit
 
 from core import Fail, Skip, check
 
@@ -97,3 +105,111 @@ def create_region(ctx):
     if browser is not None and browser in unlisted:
         ctx.note(f"browser_create_region {browser} is not listed by GET /v1/regions now ({listed})")
     ctx.note(f"create_region {region} (listed {listed}); a region-less create of {ctx.t.template} landed there")
+
+
+# The shape of a region name the SDK accepts from GET /v1/me (packages/sdk-ts/src/regional.ts REGION_NAME).
+_REGION_NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+_FIELDS = ("create_region", "browser_create_region")
+
+
+def _loopback(host):
+    return host == "localhost" or host.endswith(".localhost") or host == "::1" or bool(re.match(r"^127(\.\d{1,3}){3}$", host))
+
+
+def _sdk_host(home, origin):
+    """The origin when the TypeScript SDK puts it in a client's region map (regional.ts regionalHost(), which
+    starts from origin.ts pinnableOrigin()), else None: https, or http only for a loopback host or an http
+    default host; no userinfo; the default host itself or a name under it on the scheme's own port, or any
+    loopback origin for a loopback default host."""
+    o = (origin or "").strip().rstrip("/")
+    try:
+        h, t = urlsplit(home), urlsplit(o)
+        port = t.port
+    except ValueError:
+        return None
+    hh, th = (h.hostname or "").lower(), (t.hostname or "").lower()
+    if not th or t.username or t.password or t.path or t.query:
+        return None
+    if t.scheme == "http":
+        if not _loopback(th) and h.scheme != "http":
+            return None
+    elif t.scheme != "https":
+        return None
+    if _loopback(th) and _loopback(hh):
+        return o
+    if port is not None and port != {"https": 443, "http": 80}[t.scheme]:
+        return None
+    return o if th == hh or th.endswith("." + hh) else None
+
+
+def _create_regions(ctx, origin):
+    """GET /v1/me on one host with the target's key: (its answer's create regions, ms)."""
+    if origin == ctx.t.api.rstrip("/"):
+        code, me, ms = ctx.req("GET", "/v1/me")
+    else:
+        code, me, ms = ctx.req("GET", "/v1/me", base_url=origin, headers={"Authorization": f"Bearer {ctx.t.key}"})
+    if code != 200 or not isinstance(me, dict) or not me.get("orgId"):
+        raise Fail(f"GET {origin}/v1/me -> HTTP {code}: {str(me)[:200]}")
+    for f in _FIELDS:
+        v = me.get(f)
+        if v is not None and not (isinstance(v, str) and _REGION_NAME.match(v)):
+            raise Fail(f"GET {origin}/v1/me names {f} {v!r}, which is not a region name: the SDK ignores it")
+    return me["orgId"], {f: me.get(f) for f in _FIELDS}, ms
+
+
+def _disagree(answers):
+    """{field: {origin: value}} for each field two hosts name differently."""
+    out = {}
+    for f in _FIELDS:
+        named = {o: a[f] for o, a in answers.items() if a[f] is not None}
+        if len(set(named.values())) > 1:
+            out[f] = named
+    return out
+
+
+@check("sdk.create_region_every_host", "meta", kind="correctness", cost="light")
+def create_region_every_host(ctx):
+    """Every host the TypeScript SDK asks GET /v1/me of before a region-less create (the default host and each
+    GET /v1/regions api_url it accepts) answers the same create_region and browser_create_region for one key."""
+    home = ctx.t.api.rstrip("/")
+    code, regions, _ = ctx.req("GET", "/v1/regions")
+    if code != 200 or not isinstance(regions, list):
+        raise Fail(f"GET /v1/regions -> HTTP {code}: {str(regions)[:200]}")
+    hosts, refused = [home], []
+    for r in regions:
+        url = r.get("api_url") if isinstance(r, dict) else None
+        if not isinstance(url, str) or url.strip().rstrip("/") == home:
+            continue
+        o = _sdk_host(home, url)
+        if o is None:
+            refused.append(url)
+        elif o not in hosts:
+            hosts.append(o)
+    answers, org = {}, None
+    for attempt in range(2):
+        for o in hosts:
+            got_org, answers[o], ms = _create_regions(ctx, o)
+            if org is not None and got_org != org:
+                raise Fail(f"{o} answered GET /v1/me for org {got_org}, {hosts[0]} for {org}: not the same caller")
+            org = got_org
+            ctx.time("create_region_read_" + (urlsplit(o).hostname or o).split(".")[0], ms)
+        if not _disagree(answers):
+            break
+        if attempt == 0:
+            time.sleep(2)   # a setting changed between two reads: read every host again once
+    bad = _disagree(answers)
+    if bad:
+        raise Fail(f"hosts of the region map answer GET /v1/me differently: {bad}; the SDK takes the first answer, "
+                   f"so a region-less create would go wherever the fastest host says")
+    ctx.metric("create_region_hosts", len(hosts))
+    for f in _FIELDS:
+        named = {a[f] for a in answers.values()} - {None}
+        if named:
+            ctx.metric(f, named.pop())
+    if refused:
+        ctx.note(f"GET /v1/regions names {refused}, which the SDK never sends a credential to (not under {home})")
+    if len(hosts) == 1:
+        ctx.note(f"one host in the SDK's region map ({home}): the lookup reads GET /v1/me there alone, as before; "
+                 f"it answered {answers[home]}")
+    else:
+        ctx.note(f"{len(hosts)} hosts answered the same create regions: {answers}")

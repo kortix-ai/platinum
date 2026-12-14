@@ -6,8 +6,8 @@
 // Every test talks through a recording fetch on the hosted API's own hosts
 // (routing is on only for the hosted default URL). Nothing leaves the process.
 //
-// The server here predates GET /v1/me's create_region: the client's one read of
-// it (regional.ts CREATE REGION LOOKUP) teaches nothing, so these tests are the
+// The server here predates GET /v1/me's create_region: the client's one round of
+// reads of it (regional.ts CREATE REGION LOOKUP) teaches nothing, so these tests are the
 // learning they always were. The reads are kept apart (`me`), out of `calls`.
 // With the field: regional-create-region.test.ts.
 
@@ -114,8 +114,9 @@ describe('browser creates that name no region', () => {
     expect(r.calls[1].body).toEqual({ name: 'b', region: 'us-east' });
     expect(r.calls[1].auth).toBe('Bearer pt_live_tok');
     expect([first.region, second.region, third.region]).toEqual(['us-east', 'us-east', 'us-east']);
-    // One read of GET /v1/me, before the first: it answered no browser_create_region.
-    expect(r.me.map((x) => x.origin)).toEqual([HOME]);
+    // One round of GET /v1/me, before the first, on every host of the region map:
+    // neither answered a browser_create_region.
+    expect(r.me.map((x) => x.origin)).toEqual([HOME, US]);
   });
 
   test('a client made per call uses what another client of the same token learned', async () => {

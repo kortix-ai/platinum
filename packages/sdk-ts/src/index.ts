@@ -65,8 +65,9 @@ export interface PlatinumOptions {
    *  answer's `region`); later ones go to that region's host with the region
    *  named, which is where the default host would have sent them. Before the
    *  first such create the client reads GET /v1/me once per token every 10
-   *  minutes (`create_region`, `browser_create_region`; it waits at most 2 s,
-   *  and not longer than the create's own timeout), so a first burst already
+   *  minutes (`create_region`, `browser_create_region`), from every host of
+   *  the region map at once, the first answer naming one deciding (it waits at
+   *  most 2 s, and not longer than the create's own timeout), so a first burst already
    *  goes there; without an answer it goes as described above
    *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
    *  the hosted API (`https://api.platinum.dev`), off for any other `apiUrl`.
@@ -2035,12 +2036,13 @@ export class Platinum {
     const kind = shape === null ? null : createRegionKind(shape);
     if (landing !== null) {
       // Nothing learned for this create yet (regional.ts CREATE REGION LOOKUP):
-      // GET /v1/me says where it lands, read once however many creates wait.
+      // GET /v1/me says where it lands, asked of every host of the region map at
+      // once (the first answer decides), once however many creates wait.
       // The wait is the read's own: the create's retries keep their whole budget.
       if (kind !== null && routes!.landedRegion(landing) === null && routes!.holdsRegionalHost()) {
         const waitFrom = retryRuntime.now();
         await routes!.readCreateRegions(this._caller,
-          () => this.call('GET', '/v1/me', undefined, { timeoutMs: CREATE_REGION_READ_MS }, 0),
+          (host, signal) => this.send(host, 'GET', '/v1/me', undefined, { timeoutMs: CREATE_REGION_READ_MS, signal }),
           this._landedTtl, deadline - waitFrom, opts?.signal);
         deadline += retryRuntime.now() - waitFrom;
         routes!.landedFromCreateRegion(this._caller, kind, landing);
