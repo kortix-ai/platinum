@@ -150,7 +150,9 @@ def _all(fn, n):
         t.join()
 
 
-@check("sandbox.create_beside_teardowns", "sandbox", kind="correctness", cost="heavy", serial=True)
+# Destructive: 22 sandboxes in one burst, judged on time, need a quiet lane and do not fit the heavy run's budget
+# (2026-12-14: with them in it, three later checks were skipped as "run budget" and the release gate failed).
+@check("sandbox.create_beside_teardowns", "sandbox", kind="correctness", cost="destructive")
 def create_beside_teardowns(ctx):
     """Sixteen sandboxes are deleted at once while six more are created: every delete is accepted, every new one
     answers running, runs a command and has its own address. With host access, a warm fork under netlocks=first that
