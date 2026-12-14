@@ -24,7 +24,6 @@ import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
   type CommitResult, type Volume,
   VOLUME_CONVERT_TARGETS,
-  VOLUME_TYPE_NAMES,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -116,10 +115,10 @@ type ToolResult = {
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
-/** How a mount of a Disk stays in step with other writers. Tool
+/** How a mount of a type block volume stays in step with other writers. Tool
  *  descriptions reuse it. */
 const VOLUME_SYNC_NOTE =
-  "A mount of a Disk syncs on its own, "
+  "A mount of a type block volume syncs on its own, "
   + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
   + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
   + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
@@ -1939,13 +1938,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is a Drive (sharedfs) unless type is block, a Disk: '
-      + 'a Drive is one live file system every mount reads and writes at once, with no commits; a Disk gives each mount '
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. A volume is sharedfs unless type is block: '
+      + 'a sharedfs volume is one live file system every mount reads and writes at once, with no commits; a block volume gives each mount '
       + 'its own copy, shared by commits, with history, tags and fork. ' + VOLUME_SYNC_NOTE,
     inputSchema: {
       name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
-      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): a Drive, one live file system, no commits. block: a Disk, a copy per mount, shared by commits.'),
-      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block. The value is ignored.'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs (default): one live file system, no commits. block: a copy per mount, shared by commits.'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block. New block volumes always sync as drives.'),
     },
     outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -1954,7 +1953,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const volumeType = sync_mode ? 'block' : type;
     try {
       const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
-      return { content: [text(`created ${VOLUME_TYPE_NAMES[v.type]} ${v.name} (${v.id}, type ${v.type})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
+      const how = v.type === 'block' ? `block, ${v.syncMode} mode` : v.type;
+      return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 
@@ -2094,8 +2094,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Write volume file',
     description:
       'Write a text file into a volume as one commit (no sandbox needed). Missing parent directories are '
-      + "created. Mounted sandboxes take it in on their own; a volume with sync_mode "
-      + '"git" needs a pull first. overwrite=false refuses an existing path; overwrite=true replaces a file, and never a directory '
+      + "created. Mounted sandboxes take it in on their own in a drive-mode volume, and after their next pull in a "
+      + 'git-mode one. overwrite=false refuses an existing path; overwrite=true replaces a file, and never a directory '
       + "(write to a path inside it instead).",
     inputSchema: {
       volume: volumeRef, path: volPath,
@@ -2185,8 +2185,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Restore volume version',
     description:
       "Make an earlier commit or tag the volume's head again. This is a NEW commit — the replaced head stays "
-      + 'in history, so a restore can itself be undone. Mounted sandboxes take it in on their own; a volume '
-      + 'with sync_mode "git" needs sandbox_volume_pull first.',
+      + 'in history, so a restore can itself be undone. Mounted sandboxes take it in on their own in a drive-mode '
+      + 'volume, and after sandbox_volume_pull in a git-mode one.',
     inputSchema: { volume: volumeRef, ref: refSchema },
     outputSchema: { volume: z.string(), head_commit_id: z.string(), restored: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -2217,10 +2217,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (canVolumeRegister('manage')) server.registerTool('volume_convert', {
     title: 'Convert a volume',
     description:
-      `Convert a volume, live and in place (to: shared makes it a Drive, block makes it a Disk): the same id, name, size `
+      `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
       + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
       + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
-      + 'dry_run=true only checks. Refused with a code: not_drive_mode (an older Disk whose sync the platform has not updated yet: detach all mounts and wait), '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to convert this legacy volume to drive), '
       + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
       + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
       + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
@@ -2270,8 +2270,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     description:
       "Commit a mounted volume's changes now and wait until they are durable. Mounts also commit on their "
       + 'own every few seconds and when the sandbox stops; call this when another sandbox must see the '
-      + 'writes right away. If someone else committed meanwhile, changes merge per file: with sync_mode "git" the '
-      + 'last writer wins and the result lists what was replaced; every other volume keeps both versions of a file '
+      + 'writes right away. If someone else committed meanwhile, changes merge per file: in a git-mode volume the '
+      + 'last writer wins and the result lists what was replaced; a drive-mode volume keeps both versions of a file '
       + 'two writers changed.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
@@ -2296,7 +2296,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Pull latest into a sandbox volume mount',
     description:
       "Commit the mount's pending changes, then switch it to the volume's latest head so the sandbox sees "
-      + 'what others committed (a mount also does this on its own every few seconds, unless its volume has sync_mode "git"). Fails with volume_busy (listing the processes) while any process holds a '
+      + 'what others committed (a drive-mode mount also does this on its own every few seconds). Fails with volume_busy (listing the processes) while any process holds a '
       + 'file open or has its working directory on the mount — stop them or cd out, then retry.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),

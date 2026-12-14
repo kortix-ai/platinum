@@ -37,9 +37,6 @@ export type SyncMode = 'drive' | 'git';
  */
 export type VolumeType = 'sharedfs' | 'block';
 
-/** What people call each type. The API's values stay `sharedfs` and `block`. */
-export const VOLUME_TYPE_NAMES: Readonly<Record<VolumeType, string>> = { sharedfs: 'Drive', block: 'Disk' };
-
 /** What `Volume.convert` makes the volume. The names come from the API's spec (generated types). */
 export type VolumeConvertTarget = NonNullable<components['schemas']['VolumeConvertRun']['to']>;
 /**

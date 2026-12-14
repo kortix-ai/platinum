@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, VOLUME_CONVERT_TARGETS, VOLUME_TYPE_NAMES, type Volume, type VolumeConvertRun, type VolumeConvertTarget, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
+import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, VOLUME_CONVERT_TARGETS, type Volume, type VolumeConvertRun, type VolumeConvertTarget, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
@@ -70,7 +70,7 @@ export function parseVolumeFlag(spec: string, defaultRoot?: string): { path: str
   let readOnly = false;
   let subdir = '';
   // `:share=node|private` and `:fallback=refuse|private`: accepted and
-  // passed on for compatibility (the API ignores both: a Disk mount
+  // passed on for compatibility (the API ignores both: a block volume mount
   // is always private). Only sent when given.
   let share: 'node' | 'private' | undefined;
   let fallback: 'refuse' | 'private' | undefined;
@@ -350,12 +350,12 @@ const source = defineCommand({
 });
 
 const create = defineCommand({
-  meta: { name: 'create', description: 'Create a volume (a Drive unless --type block), optionally starting from a bucket (--bucket).' },
+  meta: { name: 'create', description: 'Create a volume (shared unless --type block), optionally starting from a bucket (--bucket).' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name' },
-    type: { type: 'string', description: 'sharedfs (default): a Drive, one live file system every mount shares. block: a Disk, a private copy per mount, shared by commits' },
-    mode: { type: 'string', description: 'Deprecated alias for --type block. The value is ignored.' },
+    type: { type: 'string', description: 'sharedfs (default: one live file system every mount shares) or block (a private copy per mount, shared by commits)' },
+    mode: { type: 'string', description: 'Deprecated alias for --type block. New block volumes always sync as drives.' },
     ...SOURCE_ARGS,
   },
   run: handler(async (ctx, args) => {
@@ -370,7 +370,7 @@ const create = defineCommand({
     const v = await call(() => sdk(ctx).volumes.create(volumeArg(args.name), {
       ...(type ? { type } : {}), ...(src ? { source: src } : {}),
     }));
-    note(ctx, paint.green('✓') + ` created ${VOLUME_TYPE_NAMES[v.type]} ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
+    note(ctx, paint.green('✓') + ` created ${v.type} volume ${v.name} (${v.id})${src ? `; importing ${src.bucket}` : ''}`);
     render(v.data, ctx.output);
   }, { resourceIds: false }),
 });
@@ -931,11 +931,8 @@ const restore = defineCommand({
   }, { resourceIds: false }),
 });
 
-/** What a conversion target makes the volume. */
-const TARGET_NAMES: Record<VolumeConvertTarget, string> = { shared: VOLUME_TYPE_NAMES.sharedfs, block: VOLUME_TYPE_NAMES.block };
-
 const convert = defineCommand({
-  meta: { name: 'convert', description: `Convert a volume, live and in place (same name, id and mount paths): shared makes it a Drive, block makes it a Disk. Without a target: show the latest conversion.` },
+  meta: { name: 'convert', description: `Convert a volume, live and in place (same name, id and mount paths): ${VOLUME_CONVERT_TARGETS.join(' or ')}. Without a target: show the latest conversion.` },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },
@@ -950,11 +947,11 @@ const convert = defineCommand({
     if (!(VOLUME_CONVERT_TARGETS as readonly string[]).includes(to)) throw new CliError(`target must be ${VOLUME_CONVERT_TARGETS.join(' or ')}`, `got "${to}"`);
     if (args['dry-run']) {
       const r = await call(() => v.convert(to, { dryRun: true }));
-      note(ctx, paint.green('✓') + ` ${v.name} can be converted to a ${TARGET_NAMES[to]} (nothing started)`);
+      note(ctx, paint.green('✓') + ` ${v.name} can be converted to ${to} (nothing started)`);
       return emit(ctx, r);
     }
     let run = await call(() => v.convert(to));
-    note(ctx, paint.green('✓') + ` converting ${v.name} to a ${TARGET_NAMES[to]} (${run.id})`);
+    note(ctx, paint.green('✓') + ` converting ${v.name} to ${to} (${run.id})`);
     if (!args.wait) {
       note(ctx, paint.dim(`  follow it with \`pt vol convert ${v.name}\``));
       return emit(ctx, run);
@@ -971,9 +968,9 @@ const convert = defineCommand({
 
 function emitRun(ctx: Ctx, name: string, r: VolumeConvertRun) {
   const how = r.state === 'none' ? 'never converted'
-    : r.state === 'running' ? `converting to a ${TARGET_NAMES[r.to!]}`
+    : r.state === 'running' ? `converting to ${r.to}`
     : r.state === 'interrupted' ? `conversion interrupted; run \`pt vol convert ${name} ${r.to}\` again to resume`
-    : r.result === 'converted' || r.result === 'already' ? `${TARGET_NAMES[r.to!]}${r.live_mounts ? ` (${r.live_mounts} running sandbox${r.live_mounts === 1 ? '' : 'es'} switched, writes paused ${r.pause_ms ?? 0} ms)` : ''}`
+    : r.result === 'converted' || r.result === 'already' ? `${r.to}${r.live_mounts ? ` (${r.live_mounts} running sandbox${r.live_mounts === 1 ? '' : 'es'} switched, writes paused ${r.pause_ms ?? 0} ms)` : ''}`
     : `not converted: ${r.result}${r.step ? ` at ${r.step}` : ''}`;
   note(ctx, `${name}: ${how}${r.detail && r.result !== 'converted' ? paint.dim(`\n  ${r.detail}`) : ''}`);
   emit(ctx, r);
