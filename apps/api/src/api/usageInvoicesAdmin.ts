@@ -17,8 +17,10 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { auditRaw } from '../audit';
 import { billingConfigured } from '../stripe';
-import { issueStatement, previewStatement, reportRegionUsage } from '../usageInvoices';
-import { monthOf, parseMonth } from '../usageInvoiceLines';
+import {
+  STATEMENT_DELAY_MS, issueStatement, previewStatement, reportRegionUsage, usageInvoicesEnabled,
+} from '../usageInvoices';
+import { monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 const Body = z.object({
   org_id: z.string().min(1).max(200),
@@ -60,6 +62,14 @@ export const usageInvoicesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }
       return c.json({ dry_run: true, ...preview });
     }
     if (!billingConfigured()) return c.json({ error: 'billing is not configured', code: 'billing_unavailable' }, 503);
+    // The passes wait STATEMENT_DELAY_MS for the month's last settlements to
+    // commit and ship; a hand-raised statement freezes its lines just the same.
+    if (Date.now() < nextMonth(p.monthMs) + STATEMENT_DELAY_MS) {
+      return c.json({ error: `the month closed less than ${STATEMENT_DELAY_MS / 3600_000} h ago; its last settlements may still be landing`, code: 'too_early' }, 409);
+    }
+    if (!usageInvoicesEnabled(p.orgId)) {
+      return c.json({ error: 'usage statements are off for this org: grant limits.org_overrides[org].usageInvoices first', code: 'not_enabled' }, 409);
+    }
 
     // This region's share first, so an operator on the home region does not
     // wait an hour for the pass to record it.
@@ -68,7 +78,7 @@ export const usageInvoicesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }
     await auditRaw({
       orgId: p.orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
       actorType: 'admin_token', action: 'billing.admin_usage_statement', resourceType: 'usage_statement',
-      resourceId: `${p.orgId}:${new Date(p.monthMs).toISOString().slice(0, 7)}`,
+      resourceId: `${p.orgId}:${monthKey(p.monthMs)}`,
       metadata: { actor: actorOf(auth), outcome: r.status }, status: r.status === 'failed' ? 'error' : 'ok',
     }).catch(() => {});
     if (r.status === 'incomplete') {
@@ -87,8 +97,8 @@ export const usageInvoicesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }
     await auditRaw({
       orgId: p.orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
       actorType: 'admin_token', action: 'billing.admin_usage_report', resourceType: 'usage_statement',
-      resourceId: `${p.orgId}:${new Date(p.monthMs).toISOString().slice(0, 7)}`,
+      resourceId: `${p.orgId}:${monthKey(p.monthMs)}`,
       metadata: { actor: actorOf(auth), region: r.region, total_micros: r.total_micros },
     }).catch(() => {});
-    return c.json({ org_id: p.orgId, month: new Date(p.monthMs).toISOString().slice(0, 7), region: r.region, total_usd: r.total_micros / 1e6 });
+    return c.json({ org_id: p.orgId, month: monthKey(p.monthMs), region: r.region, total_usd: r.total_micros / 1e6 });
   });

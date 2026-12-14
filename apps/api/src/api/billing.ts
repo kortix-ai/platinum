@@ -48,7 +48,7 @@ import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
-import { monthKey, monthOf, parseMonth } from '../usageInvoiceLines';
+import { monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -702,15 +702,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Loaded on use, like ../billingEvents: the route suites stub ../billing and
     // friends partially, and a static import would fail them at load.
-    const { issuedStatement, previewStatement } = await import('../usageInvoices');
+    const { issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
     const [p, issued] = await Promise.all([
       previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
       issuedStatement(auth.orgId, monthMs),
     ]);
     return c.json({
       month: monthKey(monthMs),
-      // Every region's share is in, so these lines are the month's final word.
-      complete: p.complete,
+      // The month is closed, settled, and every region's share is in: these
+      // lines are its final word. Never true for a month still running.
+      complete: p.complete && Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS,
       usage_usd: p.usage_cents / 100,
       lines: p.lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
       // The Stripe statement raised for this month, once there is one.

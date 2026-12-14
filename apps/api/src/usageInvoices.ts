@@ -85,7 +85,34 @@ export function usageInvoicesEnabled(orgId: string): boolean {
   catch { override = undefined; }
   if (override === true) return true;
   if (override === false) return false;
-  return cfgBool(K.USAGE_INVOICES);
+  try { return cfgBool(K.USAGE_INVOICES); } catch { return false; }
+}
+
+/** How many closed months the passes look back over: a statement still waiting
+ *  (a region's leader was down), a claim to resume, or one to park as stuck is
+ *  not dropped the moment the calendar turns. */
+export const LOOKBACK_MONTHS = 3;
+
+/** The closed months a pass at `nowMs` works on, newest first: each one's
+ *  statement delay has passed. */
+export function passMonths(nowMs: number): number[] {
+  const out: number[] = [];
+  let m = previousMonth(nowMs);
+  for (let i = 0; i < LOOKBACK_MONTHS; i++) {
+    if (nowMs >= nextMonth(m) + STATEMENT_DELAY_MS) out.push(m);
+    m = previousMonth(m);
+  }
+  return out;
+}
+
+/** getOrgPeriodUsage's by_event, with every value a finite number. */
+function normalizeByEvent(byEvent: Record<string, any> | null | undefined): UsageAmounts {
+  const usage: UsageAmounts = {};
+  for (const [k, v] of Object.entries(byEvent ?? {})) {
+    const units = Number(v?.units), micros = Number(v?.micros);
+    usage[k] = { units: Number.isFinite(units) ? units : 0, micros: Number.isFinite(micros) ? micros : 0 };
+  }
+  return usage;
 }
 
 /**
@@ -99,7 +126,8 @@ export async function statementOrgs(monthMs: number, ex: Executor = db): Promise
     const map = cfgJson<Record<string, { usageInvoices?: unknown }>>(K.ORG_OVERRIDES) || {};
     granted = Object.entries(map).filter(([, v]) => v?.usageInvoices === true).map(([k]) => k);
   } catch { granted = []; }
-  const all = cfgBool(K.USAGE_INVOICES);
+  let all = false;
+  try { all = cfgBool(K.USAGE_INVOICES); } catch { all = false; }
   if (!all && !granted.length) return [];
   const rows = rowsOf(await ex.execute(sql`
     SELECT org_id FROM billing_usage_period_org
@@ -115,12 +143,7 @@ export async function statementOrgs(monthMs: number, ex: Executor = db): Promise
 
 /** Read this region's exact month for one org and record it globally. */
 export async function reportRegionUsage(orgId: string, monthMs: number, ex: Executor = db): Promise<{ region: string; total_micros: number; usage: UsageAmounts }> {
-  const read = await getOrgPeriodUsage(orgId, monthMs, ex);
-  const usage: UsageAmounts = {};
-  for (const [k, v] of Object.entries(read?.by_event ?? {}) as [string, any][]) {
-    const units = Number(v?.units), micros = Number(v?.micros);
-    usage[k] = { units: Number.isFinite(units) ? units : 0, micros: Number.isFinite(micros) ? micros : 0 };
-  }
+  const usage = normalizeByEvent((await getOrgPeriodUsage(orgId, monthMs, ex))?.by_event);
   const total = usageMicros(usage);
   const region = usageRegionKey();
   await dbGlobal.execute(sql`
@@ -133,30 +156,38 @@ export async function reportRegionUsage(orgId: string, monthMs: number, ex: Exec
   return { region, total_micros: total, usage };
 }
 
-/** The regional pass: report last month for every due org this region has not reported yet. */
-export async function regionalReportPass(nowMs = Date.now()): Promise<{ month: string; reported: number }> {
-  const month = previousMonth(nowMs);
-  if (nowMs < nextMonth(month) + STATEMENT_DELAY_MS) return { month: monthKey(month), reported: 0 };
-  const orgs = await statementOrgs(month);
-  if (!orgs.length) return { month: monthKey(month), reported: 0 };
-  // Read through dbGlobal: a replica that has not caught up would report twice,
-  // which is harmless but wasted IO on a database that has little to spare.
-  const done = new Set(rowsOf(await dbGlobal.execute(sql`
-    SELECT org_id FROM billing_usage_region_reports
-     WHERE month = ${new Date(month).toISOString()}::timestamptz AND region = ${usageRegionKey()}
-  `)).map((r) => String(r.org_id)));
+/**
+ * The regional pass. For each closed month in the lookback, (re)records this
+ * region's share for every due org whose statement is not claimed yet.
+ *
+ * REFRESHED, not written once: a settlement that lands after the first report
+ * (a deferred volume receipt, a late shipment) grows the global period total
+ * past the stored share, and a share written once would then hold the statement
+ * forever, or let it be raised short. Once a claim exists its lines are frozen
+ * and the share is no longer read, so the refreshing stops there. At most once
+ * per pass (hourly) per org.
+ */
+export async function regionalReportPass(nowMs = Date.now()): Promise<{ months: string[]; reported: number }> {
+  const months = passMonths(nowMs);
   let reported = 0;
-  for (const org of orgs) {
-    if (done.has(org)) continue;
-    try {
-      await reportRegionUsage(org, month);
-      reported++;
-    } catch (e: any) {
-      console.warn(`[usage-invoices] ${org} ${monthKey(month)}: region report failed: ${e?.message ?? e}`);
+  for (const month of months) {
+    const orgs = await statementOrgs(month);
+    if (!orgs.length) continue;
+    const claimed = new Set(rowsOf(await dbGlobal.execute(sql`
+      SELECT org_id FROM billing_usage_invoices WHERE month = ${new Date(month).toISOString()}::timestamptz
+    `)).map((r) => String(r.org_id)));
+    for (const org of orgs) {
+      if (claimed.has(org)) continue;
+      try {
+        await reportRegionUsage(org, month);
+        reported++;
+      } catch (e: any) {
+        console.warn(`[usage-invoices] ${org} ${monthKey(month)}: region report failed: ${e?.message ?? e}`);
+      }
     }
   }
-  if (reported) console.log(`[usage-invoices] region=${usageRegionKey()} reported ${reported} org(s) for ${monthKey(month)}`);
-  return { month: monthKey(month), reported };
+  if (reported) console.log(`[usage-invoices] region=${usageRegionKey()} reported ${reported} share(s)`);
+  return { months: months.map(monthKey), reported };
 }
 
 // ── the global half ───────────────────────────────────────────────────────
@@ -191,7 +222,17 @@ async function globalPeriodMicros(orgId: string, monthMs: number): Promise<numbe
  * substitutes a fresh read of THIS region for its stored report (the dry run),
  * so an operator can preview a month no pass has reported yet.
  */
-export async function previewStatement(orgId: string, monthMs: number, opts: { live?: boolean; ex?: Executor } = {}): Promise<StatementPreview> {
+/** Every region that reported any org for the month. One read per pass, not per org. */
+export async function regionsSeen(monthMs: number): Promise<string[]> {
+  return rowsOf(await dbGlobal.execute(sql`
+    SELECT DISTINCT region FROM billing_usage_region_reports
+     WHERE month = ${new Date(monthMs).toISOString()}::timestamptz
+  `)).map((r) => String(r.region));
+}
+
+export async function previewStatement(
+  orgId: string, monthMs: number, opts: { live?: boolean; ex?: Executor; seen?: string[] } = {},
+): Promise<StatementPreview> {
   const stored = rowsOf(await dbGlobal.execute(sql`
     SELECT region, usage, total_micros, reported_at FROM billing_usage_region_reports
      WHERE org_id = ${orgId} AND month = ${new Date(monthMs).toISOString()}::timestamptz
@@ -205,11 +246,7 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
     }));
   if (opts.live) {
     const here = usageRegionKey();
-    const read = await getOrgPeriodUsage(orgId, monthMs, opts.ex ?? db);
-    const usage: UsageAmounts = {};
-    for (const [k, v] of Object.entries(read?.by_event ?? {}) as [string, any][]) {
-      usage[k] = { units: Number(v?.units) || 0, micros: Number(v?.micros) || 0 };
-    }
+    const usage = normalizeByEvent((await getOrgPeriodUsage(orgId, monthMs, opts.ex ?? db))?.by_event);
     const i = parts.findIndex((p) => p.region === here);
     const live = { region: here, usage, reported_at: null, live: true };
     if (i >= 0) parts[i] = live; else parts.push(live);
@@ -220,10 +257,7 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
   // Every region's pass reports EVERY due org, so a region seen reporting any
   // org this month owes this one a report too. This catches a small region the
   // total's tolerance would not: on a large org, 0.1% is dollars.
-  const seen = rowsOf(await dbGlobal.execute(sql`
-    SELECT DISTINCT region FROM billing_usage_region_reports
-     WHERE month = ${new Date(monthMs).toISOString()}::timestamptz
-  `)).map((r) => String(r.region));
+  const seen = opts.seen ?? await regionsSeen(monthMs);
   const have = new Set(parts.map((p) => p.region));
   const missing = seen.filter((r) => !have.has(r)).sort();
   const { lines, usage_cents } = statementLines(merged);
@@ -244,7 +278,7 @@ export async function previewStatement(orgId: string, monthMs: number, opts: { l
 
 /** The statement already raised for (org, month), if any. */
 export async function issuedStatement(orgId: string, monthMs: number): Promise<{ invoice_id: string; number: string | null } | null> {
-  const r = rowsOf(await db.execute(sql`
+  const r = rowsOf(await dbGlobal.execute(sql`
     SELECT stripe_invoice_id, invoice_number FROM billing_usage_invoices
      WHERE org_id = ${orgId} AND month = ${new Date(monthMs).toISOString()}::timestamptz AND state = 'issued'
   `))[0];
@@ -302,6 +336,7 @@ async function setState(orgId: string, monthMs: number, state: string, extra: { 
            issued_at = CASE WHEN ${state} = 'issued' THEN now() ELSE issued_at END,
            updated_at = now()
      WHERE org_id = ${orgId} AND month = ${new Date(monthMs).toISOString()}::timestamptz
+       AND state = 'issuing'
   `);
 }
 
@@ -310,7 +345,7 @@ async function setState(orgId: string, monthMs: number, state: string, extra: { 
  * repeatedly: the claim row decides, and a resumed claim replays the same Stripe
  * calls under the same keys.
  */
-export async function issueStatement(orgId: string, monthMs: number, nowMs = Date.now()): Promise<IssueOutcome> {
+export async function issueStatement(orgId: string, monthMs: number, nowMs = Date.now(), seen?: string[]): Promise<IssueOutcome> {
   const month = new Date(monthMs).toISOString();
   const existing = rowsOf(await dbGlobal.execute(sql`
     SELECT state, lines, stripe_customer_id, stripe_invoice_id, created_at, updated_at
@@ -324,7 +359,15 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
       return { status: 'already', state: String(existing.state), invoice_id: existing.stripe_invoice_id ?? null };
     }
     if (nowMs - new Date(existing.created_at).getTime() > RESUME_WINDOW_MS) {
-      await setState(orgId, monthMs, 'stuck', { reason: 'claim older than the idempotency window' });
+      // Only a claim nobody is driving: a caller finishing its sequence right
+      // now must not have its issued invoice recorded as stuck.
+      const parked = rowsOf(await dbGlobal.execute(sql`
+        UPDATE billing_usage_invoices SET state = 'stuck', reason = 'claim older than the idempotency window', updated_at = now()
+         WHERE org_id = ${orgId} AND month = ${month}::timestamptz AND state = 'issuing'
+           AND updated_at < ${new Date(nowMs - LEASE_MS).toISOString()}::timestamptz
+        RETURNING org_id
+      `));
+      if (!parked.length) return { status: 'busy' };
       await billingAudit({
         orgId, action: 'billing.usage_statement_stuck', resourceType: 'usage_statement', resourceId: `${orgId}:${monthKey(monthMs)}`,
         metadata: { invoice_id: existing.stripe_invoice_id ?? null }, status: 'error',
@@ -343,7 +386,7 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     lines = (typeof lease.lines === 'string' ? JSON.parse(lease.lines) : lease.lines) ?? [];
     customer = String(lease.stripe_customer_id);
   } else {
-    const preview = await previewStatement(orgId, monthMs);
+    const preview = await previewStatement(orgId, monthMs, { seen });
     if (!preview.complete) {
       // Nothing at all to say is a settled answer, not a wait.
       if (preview.global_usd === 0 && preview.reported_usd === 0) return recordSkip(orgId, monthMs, 'no_usage');
@@ -353,7 +396,9 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     const cust = rowsOf(await dbGlobal.execute(sql`
       SELECT stripe_customer_id FROM billing_customers WHERE org_id = ${orgId} LIMIT 1
     `))[0]?.stripe_customer_id;
-    if (!cust) return recordSkip(orgId, monthMs, 'no_customer');
+    // Not recorded: the org may add a card tomorrow, and the next pass (within
+    // the lookback) raises its statement then.
+    if (!cust) return { status: 'skipped', reason: 'no_customer' };
     if (!(await claimStatement(orgId, monthMs, preview.lines, preview.usage_cents, String(cust)))) return { status: 'busy' };
     lines = preview.lines;
     customer = String(cust);
@@ -425,28 +470,35 @@ async function raise(orgId: string, monthMs: number, customer: string, lines: St
   }
 }
 
-/** The global pass: raise last month's statement for every due org. */
-export async function statementPass(nowMs = Date.now()): Promise<{ month: string; issued: number; waiting: number }> {
-  const month = previousMonth(nowMs);
-  const out = { month: monthKey(month), issued: 0, waiting: 0 };
-  if (nowMs < nextMonth(month) + STATEMENT_DELAY_MS || !billingConfigured()) return out;
-  const orgs = await statementOrgs(month);
-  if (!orgs.length) return out;
-  const settled = new Set(rowsOf(await dbGlobal.execute(sql`
-    SELECT org_id FROM billing_usage_invoices
-     WHERE month = ${new Date(month).toISOString()}::timestamptz AND state <> 'issuing'
-  `)).map((r) => String(r.org_id)));
-  for (const org of orgs) {
-    if (settled.has(org)) continue;
-    try {
-      const r = await issueStatement(org, month, nowMs);
-      if (r.status === 'issued') out.issued++;
-      else if (r.status === 'incomplete') out.waiting++;
-    } catch (e: any) {
-      console.warn(`[usage-invoices] ${org} ${monthKey(month)}: ${e?.message ?? e}`);
+/**
+ * The global pass: raise the statement of every due org, for each closed month
+ * in the lookback. A claim still 'issuing' is handed back to issueStatement,
+ * which resumes it or, past Stripe's key window, parks it as stuck and audits.
+ */
+export async function statementPass(nowMs = Date.now()): Promise<{ months: string[]; issued: number; waiting: number }> {
+  const months = passMonths(nowMs);
+  const out = { months: months.map(monthKey), issued: 0, waiting: 0 };
+  if (!billingConfigured()) return out;
+  for (const month of months) {
+    const orgs = await statementOrgs(month);
+    if (!orgs.length) continue;
+    const settled = new Set(rowsOf(await dbGlobal.execute(sql`
+      SELECT org_id FROM billing_usage_invoices
+       WHERE month = ${new Date(month).toISOString()}::timestamptz AND state <> 'issuing'
+    `)).map((r) => String(r.org_id)));
+    const seen = await regionsSeen(month);
+    for (const org of orgs) {
+      if (settled.has(org)) continue;
+      try {
+        const r = await issueStatement(org, month, nowMs, seen);
+        if (r.status === 'issued') out.issued++;
+        else if (r.status === 'incomplete') out.waiting++;
+      } catch (e: any) {
+        console.warn(`[usage-invoices] ${org} ${monthKey(month)}: ${e?.message ?? e}`);
+      }
     }
   }
-  if (out.issued || out.waiting) console.log(`[usage-invoices] ${out.month}: issued=${out.issued} waiting=${out.waiting}`);
+  if (out.issued || out.waiting) console.log(`[usage-invoices] ${out.months.join(',')}: issued=${out.issued} waiting=${out.waiting}`);
   return out;
 }
 

@@ -105,3 +105,15 @@ test('months: parse, step and name in UTC', () => {
   expect(monthLabel(nov)).toBe('November 2026');
   expect(monthRange(nov)).toBe('2026-11-01 to 2026-11-30 (UTC)');
 });
+
+test('a negative amount (an adjustment) is counted, never dropped', () => {
+  const { lines, usage_cents } = statementLines({
+    'sandbox.uptime/cpu': { units: 36_000, micros: 900_000 },
+    'some.adjustment/x': { units: 0, micros: -100_000 },
+  });
+  expect(lines.map((l) => [l.description, l.amount_cents])).toEqual([
+    ['Compute: 10 vCPU-hours', 90], [OTHER_LINE, -10], [BALANCE_LINE, -80],
+  ]);
+  expect(usage_cents).toBe(80);
+  expect(lines.reduce((s, l) => s + l.amount_cents, 0)).toBe(0);
+});

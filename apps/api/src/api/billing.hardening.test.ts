@@ -136,6 +136,7 @@ mock.module('../stripe', () => ({
 // billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
 // (which imports addCredits from the mocked ../credits below) isn't loaded here.
 mock.module('../usageInvoices', () => ({
+  STATEMENT_DELAY_MS: 6 * 3600_000,
   previewStatement: async (org: string, month: number, opts: any) => {
     state.stmtCalls.push([org, month, !!opts?.live]);
     return {
@@ -1242,7 +1243,9 @@ test('the usage statement: members are refused, and only real, recent, non-futur
   expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() - 13)}`)).status).toBe(400);
   for (const m of ['2026-13', 'nope', '2026-1']) expect((await get(`/usage-statement?month=${m}`)).status).toBe(400);
   expect(state.stmtCalls).toEqual([]);
-  // No month = this month.
-  expect((await get('/usage-statement')).status).toBe(200);
+  // No month = this month, and a month still running is never complete.
+  const cur = await get('/usage-statement');
+  expect(cur.status).toBe(200);
+  expect((await cur.json() as any).complete).toBe(false);
   expect(state.stmtCalls[0][1]).toBe(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
 });

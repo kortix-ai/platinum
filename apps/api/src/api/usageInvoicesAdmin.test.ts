@@ -8,12 +8,15 @@ import { test, expect, beforeEach, mock } from 'bun:test';
 import { Hono } from 'hono';
 
 const state = {
+  enabled: true,
   calls: [] as any[],
   issue: { status: 'issued', invoice_id: 'in_1', number: 'USG-1' } as any,
   audits: [] as any[],
 };
 
 mock.module('../usageInvoices', () => ({
+  STATEMENT_DELAY_MS: 6 * 3600_000,
+  usageInvoicesEnabled: () => state.enabled,
   previewStatement: async (org: string, month: number, opts: any) => {
     state.calls.push(['preview', org, month, opts]);
     return { org_id: org, month: 'x', regions: [], global_usd: 0, reported_usd: 0, complete: false, lines: [], usage_cents: 0 };
@@ -37,6 +40,7 @@ const thisMonth = () => new Date().toISOString().slice(0, 7);
 const nextMonthKey = () => { const d = new Date(); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)).toISOString().slice(0, 7); };
 
 beforeEach(() => {
+  state.enabled = true;
   auth = ADMIN;
   state.calls = [];
   state.audits = [];
@@ -91,4 +95,12 @@ test('the report lever records this region\'s share only', async () => {
   expect(r.status).toBe(200);
   expect(await r.json()).toEqual({ org_id: 'org_a', month: '2026-11', region: 'home', total_usd: 1.5 });
   expect(state.calls.map((c) => c[0])).toEqual(['report']);
+});
+
+test('a hand-raised statement respects the org\'s own opt-out', async () => {
+  state.enabled = false;
+  const r = await post('/billing/usage-invoices', { org_id: 'org_a', month: '2026-11' });
+  expect(r.status).toBe(409);
+  expect((await r.json() as any).code).toBe('not_enabled');
+  expect(state.calls).toEqual([]);
 });

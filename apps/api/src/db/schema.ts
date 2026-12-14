@@ -4619,6 +4619,8 @@ export const billingUsagePeriodUser = pgTable('billing_usage_period_user', {
 }));
 
 // ── Monthly usage statements (usageInvoices.ts) ───────────────────────────
+// Both tables are read AND written only through dbGlobal, so neither needs the
+// pt_global publication (docs/multi-region-db.md): no regional reader exists.
 // Each REGION's exact month of one org's usage, per usage key, as that region's
 // own reader (getOrgPeriodUsage) reports it. Global: the invoicer in the home
 // region sums every region's row into one statement. Rewritten in place when a

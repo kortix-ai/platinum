@@ -113,7 +113,9 @@ export function statementLines(usage: UsageAmounts): { lines: StatementLine[]; u
   const byLabel = new Map<string, Acc>();
   const other: Acc = { group: { label: OTHER_LINE }, units: 0, micros: 0, keys: [] };
   for (const [key, v] of Object.entries(usage).sort(([a], [b]) => a.localeCompare(b))) {
-    if (!(v.micros > 0) && !(v.units > 0)) continue;
+    // Nothing at all is skipped; a NEGATIVE amount (an adjustment) is counted,
+    // or the lines would overstate what the balance was charged.
+    if (!v.micros && !v.units) continue;
     const g = groupFor(key);
     const acc = g ? (byLabel.get(g.label) ?? byLabel.set(g.label, { group: g, units: 0, micros: 0, keys: [] }).get(g.label)!) : other;
     acc.units += v.units;
@@ -124,7 +126,7 @@ export function statementLines(usage: UsageAmounts): { lines: StatementLine[]; u
   const lines: StatementLine[] = [];
   for (const acc of byLabel.values()) {
     const cents = microsToCents(acc.micros);
-    // Under a cent it would print as $0.00 and read as noise: fold it.
+    // Under a cent (or below zero) it would print as noise: fold it.
     if (cents < 1) {
       other.micros += acc.micros;
       other.keys.push(...acc.keys);
@@ -136,7 +138,7 @@ export function statementLines(usage: UsageAmounts): { lines: StatementLine[]; u
   lines.sort((a, b) => b.amount_cents - a.amount_cents || a.description.localeCompare(b.description));
 
   const otherCents = microsToCents(other.micros);
-  if (otherCents >= 1) lines.push({ description: OTHER_LINE, amount_cents: otherCents, keys: other.keys });
+  if (otherCents !== 0) lines.push({ description: OTHER_LINE, amount_cents: otherCents, keys: other.keys });
 
   const usageCents = lines.reduce((s, l) => s + l.amount_cents, 0);
   if (usageCents > 0) lines.push({ description: BALANCE_LINE, amount_cents: -usageCents, keys: [] });

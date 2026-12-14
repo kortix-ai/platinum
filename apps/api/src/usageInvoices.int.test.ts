@@ -99,7 +99,7 @@ mock.module('./stripe', () => ({
 }));
 
 const {
-  claimStatement, issueStatement, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
+  claimStatement, issueStatement, passMonths, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
 } = await import('./usageInvoices');
 
 let pg: ReturnType<typeof postgres>;
@@ -307,7 +307,12 @@ dbTest('no usage, or no Stripe customer, is a settled skip with no Stripe call',
   await usReports(nocust);
   expect(await issueStatement(nocust, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'no_customer' });
   expect(stripe.calls).toHaveLength(0);
-  expect((await claim(nocust)).state).toBe('skipped');
+  // Not a verdict: no claim row, so the statement is raised once a card is added.
+  expect(await claim(nocust)).toBeUndefined();
+  expect((await claim(idle)).state).toBe('skipped');
+  await pg`INSERT INTO billing_customers (org_id, stripe_customer_id, email, created_at)
+           VALUES (${nocust}, ${'cus_late_' + RUN}, ${'billing@example.com'}, now())`;
+  expect((await issueStatement(nocust, NOV, AFTER_NOV)).status).toBe('issued');
 });
 
 dbTest('who gets a statement: a per-org grant, the global flag, and an org that opted out of it', async () => {
@@ -337,8 +342,15 @@ dbTest('the region pass reports each due org once; the global pass then raises i
   expect((await regionalReportPass(Date.UTC(2026, 11, 1, 3))).reported).toBe(0);
 
   const first = await regionalReportPass(AFTER_NOV);
-  expect(first).toEqual({ month: '2026-11', reported: 1 });
-  expect((await regionalReportPass(AFTER_NOV)).reported).toBe(0);
+  expect(first).toEqual({ months: ['2026-11', '2026-10', '2026-09'], reported: 1 });
+
+  // A settlement lands after the first report: the global total grows, the
+  // statement waits, and the next pass REFRESHES this region's share.
+  await pg`UPDATE billing_usage_period_org SET accrued_micros = accrued_micros + 2000000
+            WHERE org_id = ${org} AND period_start = ${new Date(NOV).toISOString()}::timestamptz`;
+  expect((await previewStatement(org, NOV)).complete).toBe(false);
+  state.local[org] = { ...EU, 'sandbox.egress/egress_bytes': { units: 5 * 2 ** 30, micros: 2_000_000 } };
+  expect((await regionalReportPass(AFTER_NOV)).reported).toBe(1);
 
   const preview = await previewStatement(org, NOV);
   expect(preview.complete).toBe(true);
@@ -346,6 +358,31 @@ dbTest('the region pass reports each due org once; the global pass then raises i
 
   const pass = await statementPass(AFTER_NOV);
   expect(pass.issued).toBe(1);
-  expect((await claim(org)).state).toBe('issued');
+  const row = await claim(org);
+  expect(row.state).toBe('issued');
+  expect(row.lines.map((l: any) => l.description)).toContain('Network egress: 5 GiB');
   expect((await statementPass(AFTER_NOV)).issued).toBe(0);
+  // Claimed: the share is frozen in the claim and no longer refreshed.
+  expect((await regionalReportPass(AFTER_NOV)).reported).toBe(0);
+});
+
+dbTest('the passes look back three closed months, each only once its statement delay has passed', async () => {
+  expect(passMonths(AFTER_NOV)).toEqual([NOV, Date.UTC(2026, 9, 1), Date.UTC(2026, 8, 1)]);
+  // Dec 1 03:00: November is closed but inside its delay; October and earlier are not.
+  expect(passMonths(Date.UTC(2026, 11, 1, 3))).toEqual([Date.UTC(2026, 9, 1), Date.UTC(2026, 8, 1)]);
+  // January still raises a November statement that was waiting.
+  expect(passMonths(Date.UTC(2027, 0, 10))).toContain(NOV);
+});
+
+dbTest('a claim being driven right now is never parked as stuck', async () => {
+  const org = await newOrg('lease');
+  state.local[org] = EU;
+  await reportRegionUsage(org, NOV);
+  await usReports(org);
+  stripe.failItemAt = 0;
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('failed');
+  // Old enough to be past the key window, but touched a moment ago: someone holds the lease.
+  await pg`UPDATE billing_usage_invoices SET created_at = now() - interval '24 hours' WHERE org_id = ${org}`;
+  expect((await issueStatement(org, NOV, Date.now())).status).toBe('busy');
+  expect((await claim(org)).state).toBe('issuing');
 });
