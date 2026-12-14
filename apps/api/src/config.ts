@@ -461,6 +461,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Browsers: the pooled browsers of each of one org's buckets kept off its preferred hosts, in place of
   // browsers.warm_pool_fallback_floor (browserWarmPoolFallbackFloorFor, browsers/preferHosts.ts).
   'browserWarmPoolFallbackFloor',
+  // Sandboxes: the hosts one org's plain creates of sandboxPreferHostsMinCpu vCPUs or more (2 at the least)
+  // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference.
+  'sandboxPreferHosts', 'sandboxPreferHostsMinCpu',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
   'browserRegion',
   // Browsers: one org's browser size, 2 or 4 vCPU (browserVcpuFor, browsers/image.ts browserSpec).
@@ -660,6 +663,17 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'browserPreferHosts') {
         const bad = preferHostsError(raw);
         if (bad) return `${at}.browserPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'sandboxPreferHosts') {
+        const bad = preferHostsError(raw);
+        if (bad) return `${at}.sandboxPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'sandboxPreferHostsMinCpu') {
+        // A whole number; one under SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR is stored but read as the floor
+        // (sandboxPreferHostsFor). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.sandboxPreferHostsMinCpu must be a whole number of vCPUs, got ${j(raw)}`;
         continue;
       }
       if (field === 'browserRegion') {
@@ -3343,6 +3357,30 @@ export function browserPreferHostsFor(orgId: string | null | undefined): string[
   } catch { return []; }
 }
 
+/** limits.org_overrides[org].sandboxPreferHostsMinCpu's floor, and its value when unset: a create of fewer vCPUs
+ *  (the 1 vCPU shape every create burst uses) never takes the org's preferred hosts, whatever is stored. */
+export const SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR = 2;
+/** The largest sandboxPreferHostsMinCpu the admin PATCH takes (a tier's maxCpu is at most 16). */
+export const SANDBOX_PREFER_HOSTS_MIN_CPU_MAX = 64;
+
+/**
+ * One org's sandbox host preference (sandboxPreferHosts.ts): its limits.org_overrides[org].sandboxPreferHosts
+ * list, and the fewest vCPUs a create needs to take it (sandboxPreferHostsMinCpu, never under
+ * SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR). Null when the org has none: unset, [], malformed, or a config read that
+ * fails. There is no global list: the preference is a per-org grant. Never throws.
+ */
+export function sandboxPreferHostsFor(orgId: string | null | undefined): { hosts: string[]; minCpu: number } | null {
+  if (!orgId) return null;
+  try {
+    const own = (cfgJson<Record<string, { sandboxPreferHosts?: unknown; sandboxPreferHostsMinCpu?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId];
+    const list = own?.sandboxPreferHosts;
+    if (list === undefined || preferHostsError(list) || !(list as string[]).length) return null;
+    const raw = own?.sandboxPreferHostsMinCpu;
+    const minCpu = typeof raw === 'number' && Number.isSafeInteger(raw) ? Math.max(SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR, raw) : SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR;
+    return { hosts: list as string[], minCpu };
+  } catch { return null; }
+}
+
 /** The shape of a region name in limits.org_overrides[org].browserRegion. */
 export const BROWSER_REGION_RE = /^[a-z][a-z0-9-]{1,31}$/;
 
@@ -5152,6 +5190,14 @@ export async function patchOrgOverride(
     if (v === undefined) continue;
     if (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0 || v > max) {
       throw new Error(`set.${field} must be a whole number above 0 and at most ${max} (unset it to use each host's own limit), got ${JSON.stringify(v)}`);
+    }
+  }
+  // sandboxPreferHostsFor reads a value under the floor as the floor, so an operator would see one number stored
+  // and get another: refused here, as browserWarmPoolSize is. The list is judged by validateOrgOverrides below.
+  if (set.sandboxPreferHostsMinCpu !== undefined) {
+    const v = set.sandboxPreferHostsMinCpu;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR || v > SANDBOX_PREFER_HOSTS_MIN_CPU_MAX) {
+      throw new Error(`set.sandboxPreferHostsMinCpu must be an integer from ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR} to ${SANDBOX_PREFER_HOSTS_MIN_CPU_MAX} (a 1 vCPU create never takes the preference; unset it for ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR}), got ${JSON.stringify(v)}`);
     }
   }
   // browserVcpuFor reads anything but 4 as 2: refused here, so a number stored is the size given.

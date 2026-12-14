@@ -149,6 +149,7 @@ import { regionalCreate } from '../regionalCreate';
 import { trackCreateCommit } from '../createCommit';
 import type { ServiceMetadata } from '../compat/core/dispatch';
 import { browserPreferHostIds } from '../browsers/preferHosts';
+import { sandboxPreferApplies, sandboxPreferHostIds } from '../sandboxPreferHosts';
 import { directoryMatters, volumeInOtherRegion } from '../vol/directory';
 import { resolveVolume } from '../vol/service';
 import { scopedSandboxIds, confinementRoots, confinedCopyParent, inScope } from '../sandboxScope';
@@ -6749,6 +6750,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ? await browserPreferHostIds(auth.orgId, { floor: serviceMeta.hostFloor === true, region: effectiveRegion })
         .catch((e) => { console.warn(`[browsers] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
       : null;
+    // SANDBOXES PREFER HOSTS (limits.org_overrides[org].sandboxPreferHosts, sandboxPreferHosts.ts): a plain create
+    // of the org's sandboxPreferHostsMinCpu vCPUs or more (2 at the least: a 1 vCPU create never) ranks its listed
+    // hosts first, as a browser's preference does. Only a ranking, never a fence. Not a browser's, a runner's or a
+    // Worker cell's, nor over a volume's own locality. Unset (the default): one config read, nothing changes.
+    const sandboxPrefer = !serviceMeta && !c.get('runnerCreate') && worker === null && !mountNeeds.preferHostIds?.length
+      && sandboxPreferApplies(auth.orgId, body.cpu)
+      ? await sandboxPreferHostIds(auth.orgId, body.cpu)
+        .catch((e) => { console.warn(`[sandboxes] prefer hosts: ${(e as Error).message}; placing without it`); return null; })
+      : null;
     // The unpinned placement request. ONE builder for the early reservation
     // below and the in-transaction schedule(), so the two can never ask for
     // different hosts.
@@ -6762,7 +6772,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       guestKernel: tpl.guestKernel,
       preferSnapshotName, minSecretPolicyV, runtime,
       ...mountNeeds,
-      ...(browserPrefer ? { preferHostIds: browserPrefer } : {}),
+      ...(browserPrefer ? { preferHostIds: browserPrefer } : sandboxPrefer ? { preferHostIds: sandboxPrefer } : {}),
       pool: reqPool, poolFallback: reqPoolFallback,
       deferCapacityReconcile: defer,
       burstSpread,
