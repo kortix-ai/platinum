@@ -279,12 +279,6 @@ export default function Home() {
               customizable and cheaper than anything we could rent, so we built it. It{' '}
               <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>runs Kortix in production today</strong>.
             </p>
-            <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
-              It&apos;s also how the price works. Platinum is{' '}
-              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong>. We run this
-              infrastructure for ourselves anyway, and productizing it is what lets us charge a third less than the
-              others do.
-            </p>
             <div className="mt-7 flex flex-wrap gap-2">
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
