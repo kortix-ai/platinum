@@ -65,7 +65,15 @@
    "command": "cd packages/sdk-ts && bun test test/regional-create-region.test.ts (bun 1.3.14, recording fetch on the hosted API's hosts)",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "with gh/main's packages/sdk-ts/src/index.ts: 15 of 24 fail; the 100-create burst sends all 100 to https://api.platinum.dev with no region and reads GET /v1/me 0 times; the fallback cases read it 0 times instead of once"
+   "without_change": "with gh/main's packages/sdk-ts/src/index.ts: 15 of 26 fail; the 100-create burst sends all 100 to https://api.platinum.dev with no region and reads GET /v1/me 0 times; the fallback cases read it 0 times instead of once"
+  },
+  {
+   "id": "packages/sdk-ts/test/regional-create-region.test.ts (the wait does not use up the create's retries)",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/regional-create-region.test.ts -t 'use up the create' (bun 1.3.14; timeoutMs 300, GET /v1/me never answers, the first create answers a retryable 503)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the deadline extension (the review's finding on 93159f605): the create fails with 503 capacity after GET /v1/me and one POST; the wait had spent the retry budget, so the retry never ran"
   },
   {
    "id": "packages/sdk-ts/test/regional-creates.test.ts + regional-routing.test.ts (an API without the field)",
@@ -84,21 +92,21 @@
   {
    "id": "apps/api/src/createRegion.int.test.ts",
    "kind": "integration",
-   "command": "cd apps/api && DATABASE_URL=<throwaway postgres:16 migrated with both lanes> bun test src/createRegion.int.test.ts (bun 1.4.2): create_region equals the region of a real region-less create through the sandboxes router; a us-east default template answers us-east only once the org is granted us-east",
+   "command": "cd apps/api && DATABASE_URL=<throwaway postgres:16 migrated with both lanes> bun test src/createRegion.int.test.ts (bun 1.4.2): create_region equals the region of a real region-less create through the sandboxes router; a us-east default template's real region-less create is refused 403 region_not_enabled for us-east before the grant, and create_region names us-east once granted",
    "result": "pass",
    "fails_without_change": false
   },
   {
    "id": "verify/giga/checks_sdk_create_region.py::sdk.create_region",
    "kind": "giga",
-   "command": "GIGA_TARGETS=<dev target, key file> python3 verify/giga/giga.py run --target dev --check sdk.create_region: PASS run 20261213T235916-5a9cc3 (Dev lists one region and its API has no field yet: the single-region branch)",
+   "command": "GIGA_TARGETS=<dev target, key file> python3 verify/giga/giga.py run --target dev --check sdk.create_region,sdk.learned_create_region: PASS both, run 20261214T002222-c2ba94 at cfcd8fd01 (Dev lists one region and its API has no field yet: the single-region branch); run 20261213T235916-5a9cc3 at 93159f605",
    "result": "pass",
    "fails_without_change": false
   },
   {
    "id": "packages/sdk-ts (whole suite) + typecheck",
    "kind": "unit",
-   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit (bun 1.3.14): 496 pass, 2 skip, 0 fail; tsc exit 0",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit (bun 1.3.14) at cfcd8fd01: 498 pass, 2 skip, 0 fail; tsc exit 0",
    "result": "pass",
    "fails_without_change": false
   },
@@ -117,6 +125,13 @@
    "result": "pass",
    "detail": "This commit's TS SDK against https://api-dev.platinum.dev (an API without the field): one GET /v1/me, then the 5-create burst went to the default host as written and every sandbox was served and deleted, which is the fallback path every API before this release takes; the giga check sdk.create_region passed there on its single-region branch",
    "source": "bun live-dev-flow.mjs output in the PR body (2026-12-14T00:05Z); giga run 20261213T235916-5a9cc3"
+  },
+  {
+   "kind": "giga",
+   "commit": "cfcd8fd01997c25c1513eff50429e620434d4ca3",
+   "result": "pass",
+   "detail": "After the independent review's fixes (the GET /v1/me wait no longer spends the create's retry budget; no read without a regional host in the map; giga checks hardened), sdk.create_region and sdk.learned_create_region passed against Dev with 2 sandboxes made and deleted",
+   "source": "giga run 20261214T002222-c2ba94 (target dev, https://api-dev.platinum.dev)"
   }
  ],
  "not_measured": [
