@@ -5,12 +5,15 @@
 ### Changed
 - The `GET /v1/me` read before a fresh client's first region-less create asks every host of the region map at once
   (`https://api.platinum.dev` and `https://us-east.api.platinum.dev` for the hosted API, else the hosts
-  `GET /v1/regions` names that the client accepts; no other host gets the token) and the first answer that names
-  `create_region` or `browser_create_region` decides; the other reads are aborted. Before, it asked only the default
-  host, and from a US-East client that cold read took 227-543 ms where `https://us-east.api.platinum.dev` answers the
-  same read in 74 ms (Prod, 2026-12-14), while every create of the burst waited for it. A failed or field-less answer
-  from one host decides nothing; when none answers in time the creates go exactly as before. Still one round of reads
-  per token however many creates wait, and off wherever learned creates are off.
+  `GET /v1/regions` names that the client accepts; no other host gets the token), and the first answer that names
+  `create_region` or `browser_create_region` releases the waiting creates. Before, it asked only the default host,
+  and from a US-East client that cold read took 227-543 ms where `https://us-east.api.platinum.dev` answers the same
+  read in 74 ms (Prod, 2026-12-14), while every create of the burst waited for it. The default host's read is never
+  aborted for a regional answer: when it names a region, its answer (what the SDK learned before) replaces what a
+  regional host said for the creates after it, since a regional control plane reads a replica that can lag. A failed
+  or field-less answer from one host decides nothing; a regional host the read cannot connect to is skipped by the
+  creates too; when none answers in time the creates go exactly as before. Still one round of reads per token however
+  many creates wait, and off wherever learned creates are off.
 
 ## 0.13.4
 

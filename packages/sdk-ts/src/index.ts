@@ -66,7 +66,8 @@ export interface PlatinumOptions {
    *  named, which is where the default host would have sent them. Before the
    *  first such create the client reads GET /v1/me once per token every 10
    *  minutes (`create_region`, `browser_create_region`), from every host of
-   *  the region map at once, the first answer naming one deciding (it waits at
+   *  the region map at once, the first answer naming one releasing the creates
+   *  and the default host's answer steering the creates after it (it waits at
    *  most 2 s, and not longer than the create's own timeout), so a first burst already
    *  goes there; without an answer it goes as described above
    *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
@@ -2037,7 +2038,7 @@ export class Platinum {
     if (landing !== null) {
       // Nothing learned for this create yet (regional.ts CREATE REGION LOOKUP):
       // GET /v1/me says where it lands, asked of every host of the region map at
-      // once (the first answer decides), once however many creates wait.
+      // once (the first answer releases the creates), once however many creates wait.
       // The wait is the read's own: the create's retries keep their whole budget.
       if (kind !== null && routes!.landedRegion(landing) === null && routes!.holdsRegionalHost()) {
         const waitFrom = retryRuntime.now();

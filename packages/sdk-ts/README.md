@@ -83,8 +83,9 @@ region's control plane. With the default URL, the client skips that hop:
   Before the first such create (a browser, or a sandbox naming no template or `pt-base`), the client reads
   `GET /v1/me` once per token, however many creates are waiting: its `create_region` and `browser_create_region`
   say where they land, so a first burst already goes to that region's host. It asks every host of the region map at
-  once (the default URL and each regional host, e.g. `https://us-east.api.platinum.dev`; no other host) and takes the
-  first answer that names one, so a caller far from the default URL does not wait for it. The creates wait for it at
+  once (the default URL and each regional host, e.g. `https://us-east.api.platinum.dev`; no other host), and the
+  first answer that names one releases the creates, so a caller far from the default URL does not wait for it; the
+  default URL's answer, when it comes, steers the creates after it. The creates wait for it at
   most 2 s (and at most their own timeout, which the wait does not use up); failed, late or older answers without
   the fields leave them as described above.
   What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
