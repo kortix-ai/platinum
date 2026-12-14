@@ -121,3 +121,7 @@ The fork carries files, not memory or processes. Each fork reserves the parent's
 - You want to fork any sandbox, or roll it back to a [snapshot](/docs/snapshots), without choosing a VM class first.
 
 Start with the [Quickstart](/docs/quickstart), then switch one Daytona workload with the two variables above.
+
+## Related reading
+
+- [Runloop alternatives](/blog/runloop-alternatives): compare memory-preserving pauses and follow a production heap-restore test.

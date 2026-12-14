@@ -66,3 +66,4 @@ Plan around Modal's [24-hour maximum sandbox lifetime](https://modal.com/docs/gu
 - [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): compare file visibility and follow a production handoff between sandboxes.
 - [What a stopped sandbox keeps](/blog/stop-keeps-memory): follow a running process through stop and start.
 - [Cloudflare Sandbox alternatives](/blog/cloudflare-sandbox-alternatives): compare idle lifecycle behavior for agent workloads.
+- [Runloop alternatives](/blog/runloop-alternatives): compare memory-preserving pauses and follow a production heap-restore test.
