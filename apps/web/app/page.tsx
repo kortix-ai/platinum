@@ -11,6 +11,7 @@ import RightPane from './_landing_classic/right-pane';
 import InstallCode from './_landing_classic/install-code';
 import FeatureWords from './_landing_classic/feature-words';
 import UseCases from './_landing_classic/use-cases';
+import Products from './_landing_classic/products';
 import Economics from './_landing_classic/economics';
 import WheelForwarder from './_landing_classic/wheel-forwarder';
 import ThemeToggle from './_landing_classic/theme-toggle';
@@ -163,17 +164,26 @@ export default async function Home() {
           </div>
 
           <h1 className="pt-hero-h1">
-            <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
+            <span style={{ color: 'var(--pt-100)' }}>The self-hosted sandbox cloud for AI agents.</span>
           </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Small, powerful computers for AI agents. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
+            Micro-VM sandboxes, volumes, browsers, CI runners and more. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
             stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode html={codeHtml} />
           </div>
+        </section>
+
+        {/* ── PRODUCTS (available, early access, planned; the README's Products section says the same) ── */}
+        <section id="products" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Products</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            One cloud for every agent workload.
+          </h2>
+          <Products />
         </section>
 
         {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}

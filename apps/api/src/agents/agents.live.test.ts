@@ -459,7 +459,7 @@ describe('Platinum Agents on a live Platinum', () => {
     expect(r2.workspace_volume_id).toBe(r.workspace_volume_id);
   }, 900_000);
 
-  live('a real model through the AI Gateway uses bash in its sandbox and answers', async () => {
+  live('a real model through Inference uses bash in its sandbox and answers', async () => {
     let model = env.PT_AGENTS_LIVE_MODEL;
     if (!model) {
       const models = await platform('GET', '/v1/inference/models');

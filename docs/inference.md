@@ -6,7 +6,7 @@ description: Call large language models through an OpenAI-compatible API, billed
 
 Inference serves large language models behind an OpenAI-compatible API. Use any OpenAI client: set the base URL to `$PT_API_URL/v1/inference` and pass a Platinum API key.
 
-See usage, models, a quickstart and a playground in the **AI Gateway** tab of the [dashboard](https://www.platinum.dev/dashboard#inference).
+See usage, models, a quickstart and a playground in the **Inference** tab of the [dashboard](https://www.platinum.dev/dashboard#inference).
 
 ## Quickstart
 
@@ -107,7 +107,7 @@ Each entry looks like this:
 
 Create a key with the `inference` scope. `inference:read` lists models and usage. `inference:write` sends completions. `inference` grants both.
 
-1. In the dashboard's **AI Gateway** tab, click **Create an AI Gateway key**.
+1. In the dashboard's **Inference** tab, click **Create an Inference key**.
 2. Copy the key. It is shown once.
 
 ```ts
@@ -258,7 +258,7 @@ curl "$PT_API_URL/v1/inference/usage?hours=24" -H "Authorization: Bearer $PT_TOK
 }
 ```
 
-The dashboard's **AI Gateway** tab shows the same usage for 24 hours, 7 days and 30 days.
+The dashboard's **Inference** tab shows the same usage for 24 hours, 7 days and 30 days.
 
 ### When a request fails
 

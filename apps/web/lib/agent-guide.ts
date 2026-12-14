@@ -27,9 +27,8 @@ export function guideProducts(f: GuideFeatures | null | undefined): Array<{ key:
     { key: 'browsers', on: !!f?.browsersEnabled, doc: '/docs/browsers', phrase: 'browsers that stay signed in between runs' },
     { key: 'volumes', on: !!f?.volumes, doc: '/docs/volumes', phrase: 'volumes that outlive sandboxes' },
     { key: 'templates', on: true, doc: '/docs/templates', phrase: 'templates from any Docker image' },
-    // The dashboard calls inference "AI Gateway" (owner call 12-07); the docs page and the API keep "inference".
     { key: 'inference', on: f?.namedInferenceEnabled !== false, doc: '/docs/inference',
-      phrase: 'an AI gateway with an OpenAI-compatible API' },
+      phrase: 'inference for open models over an OpenAI-compatible API' },
     { key: 'runners', on: !!f?.runnersEnabled, doc: '/docs/runners', phrase: 'GitHub Actions runners' },
   ];
   return all.filter((p) => p.on).map(({ key, phrase, doc }) => ({ key, phrase, doc }));

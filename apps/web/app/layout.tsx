@@ -18,7 +18,7 @@ export const metadata: Metadata = {
   // domain the docs use throughout.
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? SITE_ORIGIN),
   title: {
-    default: "Platinum: the sandbox cloud for AI agents",
+    default: "Platinum: the self-hosted sandbox cloud for AI agents",
     template: "%s — Platinum",
   },
   description:
@@ -41,7 +41,7 @@ export const metadata: Metadata = {
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
   },
   openGraph: {
-    title: "Platinum: the sandbox cloud for AI agents",
+    title: "Platinum: the self-hosted sandbox cloud for AI agents",
     description:
       "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     type: "website",
@@ -49,7 +49,7 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "Platinum: the sandbox cloud for AI agents",
+    title: "Platinum: the self-hosted sandbox cloud for AI agents",
     description: "Running in 0.6 s, stop/resume, snapshot & fork — a third cheaper than other sandbox clouds.",
     images: [OG_MASTER_IMAGE],
   },

@@ -4,30 +4,57 @@
 
 <h1>Platinum</h1>
 
-**The sandbox cloud for AI agents, on machines you run.**
+**The self-hosted sandbox cloud for AI agents.**
 
-Micro-VM sandboxes, browsers and CI runners, each in its own hardware-isolated VM.
+Micro-VM sandboxes, volumes, browsers, CI runners and more, each in its own hardware-isolated VM, on machines you run.
 
 [![npm](https://img.shields.io/npm/v/@platinum-dev/sdk?label=npm&color=black)](https://www.npmjs.com/package/@platinum-dev/sdk)
 [![PyPI](https://img.shields.io/pypi/v/platinum-sdk?label=pypi&color=black)](https://pypi.org/project/platinum-sdk/)
 [![License](https://img.shields.io/badge/license-ELv2-black)](LICENSE)
 
-[Docs](https://sandbox.platinum.dev) · [Self-hosting](#self-hosting) · [Security](SECURITY.md)
+[Docs](https://sandbox.platinum.dev) · [Products](#products) · [Self-hosting](#self-hosting) · [Security](SECURITY.md)
 
 </div>
 
 ## What is Platinum?
 
-Platinum is the compute layer for AI agents, on hardware you control. It runs agent code in sandboxes, gives agents real browsers, runs your CI jobs, and keeps their files in versioned volumes. Every one of these runs in its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, an MCP server, or the dashboard.
+Platinum is the compute layer for AI agents, on hardware you control. It runs agent code in sandboxes, keeps their files in versioned volumes, gives agents real browsers, runs your CI jobs and serves models over an OpenAI-compatible API. Every sandbox, browser and runner job runs in its own [Cloud Hypervisor](https://www.cloudhypervisor.org/) micro-VM on stock KVM, with its own kernel, so the isolation boundary is the hypervisor, not a kernel shared with other tenants. You drive it from the TypeScript or Python SDK, the `pt` CLI, the HTTP API, an MCP server, or the dashboard.
 
-### Products
+## Products
 
-| | |
+### Available
+
+| Product | What it does |
 |---|---|
 | **[Sandboxes](docs/sandboxes.md)** | A full Linux machine per sandbox. Run commands, read and write files, run long-lived processes, open a terminal. Snapshot, fork, or stop and resume later with memory kept. |
-| **[Browsers](docs/browsers.md)** | Chromium in its own micro-VM, driven over a CDP URL from Playwright, Puppeteer or any agent framework. Headless or headful, saved profiles that stay signed in, a live view you can watch and take over in the dashboard. |
-| **[Runners](docs/runners.md)** | GitHub Actions jobs on Platinum. Change one `runs-on:` line and each job gets its own fresh sandbox, deleted when the job ends, with sticky disks for build caches. |
 | **[Volumes](docs/volumes.md)** | Named file systems that outlive any sandbox. Every change is a commit you can tag, fork or go back to, many sandboxes can mount one volume at once, and each volume is also an S3 bucket. |
+| **[Browsers](docs/browsers.md)** | Chromium in its own micro-VM, driven over a CDP URL from Playwright, Puppeteer or any agent framework. Headless or headful, saved profiles that stay signed in, a live view you can watch and take over in the dashboard. |
+| **[CI Runners](docs/runners.md)** | GitHub Actions jobs on Platinum. Change one `runs-on:` line and each job gets its own fresh sandbox, deleted when the job ends, with sticky disks for build caches. |
+| **[Inference](docs/inference.md)** | Open models over an OpenAI-compatible API, billed per token. A self-hosted deployment points it at any OpenAI-compatible model server. |
+
+### Early access
+
+Shipped, behind a switch. An operator turns each one on for the whole deployment or for one organization ([how](#turning-products-on)).
+
+| Product | What it does |
+|---|---|
+| **[Managed PI](docs/internal/hosted-agents.md)** | Hosted [PI](https://pi.dev) coding agents. Define an agent once, start sessions over REST, stream their events, and keep every session's messages and files on volumes you own. |
+| **Apps** | Long-running services on a stable URL, deployed from an image or a build. |
+| **[Workers](docs/runtimes.md)** | Cloudflare Workers projects on your own hosts: each Worker is a folder that `cell` sandboxes boot from. |
+| **Schedules** | Cron schedules that start a stopped sandbox, run a command in it and stop it again. |
+| **SDK compatibility** | The E2B, Daytona, Browserbase, Steel, Kernel, Browser Use, Hyperbrowser and Anchor APIs on Platinum, so an unmodified SDK works by changing its base URL. |
+| **PTXP** | Your dev machine on Platinum: every terminal and coding agent on your own box, its ports on your `localhost`, one box or thirty. Private beta. |
+
+### Planned
+
+Not built yet. Planned items say what they will do, not when.
+
+| Product | What it will do |
+|---|---|
+| **Managed GPU** | GPU machines enrolled the way KVM hosts are, and GPU sandboxes scheduled on them next to everything else. |
+| **Inference on your GPUs** | Serve open models on your own GPU machines, behind the same Inference API. |
+| **Hybrid inference** | Split each model's traffic between your own GPUs and on-demand API providers. |
+| **Managed PI Cloud** | Managed PI for every organization: agents, sessions and their volumes as a hosted product, on by default. |
 
 ### Built in
 
@@ -35,7 +62,6 @@ Platinum is the compute layer for AI agents, on hardware you control. It runs ag
 - **Networking:** signed preview URLs for ports a sandbox exposes, and per-sandbox egress rules.
 - **Secrets:** stored encrypted. The host adds them to outbound HTTPS requests for hosts you allow, so the sandbox never sees the value.
 - **Webhooks:** signed HTTP events for sandbox, snapshot and template changes.
-- **Inference:** an OpenAI-compatible endpoint in front of a model server you point it at.
 - **Teams:** organizations, scoped API keys and an audit log.
 - **Simple to run:** Postgres is the queue. No message broker, no service mesh, no Kubernetes.
 
@@ -174,15 +200,21 @@ curl -s -X POST "https://api.example.com/v1/admin/hosts/bootstrap-tokens" \
 | Postgres | Bundled with the Compose stack. |
 | Object storage | Optional. Any S3-compatible store, or the bundled one. Needed for volumes, archives, backups, moving sandboxes between hosts and sharing templates. |
 
-### Turning on browsers, runners and inference
+### Turning products on
 
-Sandboxes, volumes, templates, secrets and webhooks work out of the box. The rest are switched on in the admin config:
+Sandboxes, volumes, templates, secrets and webhooks work out of the box. The rest are switched on in the admin config (`/internal/admin/config`). A per-organization override (`PATCH /internal/admin/org-overrides/<org_id>`) turns one organization on or off whatever the switch says.
 
-| Feature | Default | To use it |
-|---|---|---|
-| Browsers | Off | Set `flags.browsers_enabled`. The first switch-on builds the browser template (about 1-2 minutes). |
-| Runners | On | Configure the runner GitHub App (`runners.github_app_*`); until then the runner routes answer 503. |
-| Inference | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
+| Product | Switch | Default | To use it |
+|---|---|---|---|
+| Browsers | `flags.browsers_enabled` | Off | The first switch-on builds the browser template (about 1-2 minutes). |
+| CI Runners | `runners.enabled` | On | Configure the runner GitHub App (`runners.github_app_*`); until then the runner routes answer 503. |
+| Inference | `flags.inference_enabled` | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
+| Managed PI | `flags.agents_enabled` | Off | Per organization: `{"set": {"agents": true}}`. |
+| Apps | `flags.apps_enabled` | Off | Per organization: the `apps` override. |
+| Workers | `flags.cell_runtime_enabled` | Off | Per organization: the `cell` override. |
+| Schedules | `flags.sandbox_schedules` | Off | |
+| SDK compatibility | `flags.compat_<name>_enabled` | Off | One switch per API: `e2b`, `daytona`, `browserbase`, `steel`, `kernel`, `browser_use`, `hyperbrowser`, `anchor`. |
+| PTXP | `flags.ptxp_enabled` | Off | Per organization: the `ptxp` override. |
 
 ## How it works
 
@@ -250,7 +282,7 @@ Schema changes must be backward compatible and applied before the code that read
 | [Runners](docs/runners.md) | GitHub Actions on Platinum: labels, machine sizes, sticky disks. |
 | [Secrets](docs/secrets.md) | Encrypted secrets injected on the way out, never seen by the sandbox. |
 | [Webhooks](docs/webhooks.md) | Signed events and delivery retries. |
-| [Inference](docs/inference.md) | The OpenAI-compatible endpoint. |
+| [Inference](docs/inference.md) | Open models over an OpenAI-compatible API: models, keys, usage and self-hosted setup. |
 | [Architecture](https://sandbox.platinum.dev/architecture/) | Components, lifecycle, storage, networking and security. |
 | [Upgrades](https://sandbox.platinum.dev/deployment/upgrades) and [backups](https://sandbox.platinum.dev/deployment/backups) | Running it in production. |
 | [Limitations](docs/LIMITATIONS.md) | What is not supported yet, and measured numbers with their caveats. |
