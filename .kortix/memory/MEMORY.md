@@ -157,5 +157,5 @@ NIC. Raising any of them re-opens a storm that has already taken prod down.
   events had no breadcrumbs/extra/build output. Do not suppress that wrapper.
   `flags.git_clone_failure_reason` (default off) adds only a fixed reason tag to
   its existing page; no repo, ref, credential or raw output. Command-boundary
-  test: `TestGitFailureReasonAtCommandBoundary`; giga candidate replay:
+  test: `TestGitFailureReasonAtCommandBoundary`; giga isolated-handler replay:
   `template.git_failure_reason_candidate`. Neither proves the old incident fixed.

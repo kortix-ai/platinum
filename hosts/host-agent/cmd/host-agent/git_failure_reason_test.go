@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,20 @@ func TestGitFailureReasonAtCommandBoundary(t *testing.T) {
 	t.Cleanup(func() { cpURL, hostID, dataRoot = oldURL, oldHost, oldRoot })
 	dataRoot = t.TempDir()
 	t.Setenv("PT_BUILD_ROOTLESS", "0")
+	withBuildCacheDirs(t)
+	t.Setenv("HOME", t.TempDir())
+	previousSlice := useBuildSliceV.Swap(false)
+	t.Cleanup(func() { useBuildSliceV.Store(previousSlice) })
+	// The handler prunes after a build: never touch the machine's Podman store,
+	// through either the root or sudo path. Git and nice/ionice remain real.
+	bin, pruneLog := t.TempDir(), filepath.Join(t.TempDir(), "prunes")
+	for _, name := range []string{"podman", "sudo"} {
+		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + pruneLog + "'\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	repo := filepath.Join(t.TempDir(), "source")
 	if out, err := exec.Command("git", "init", repo).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
@@ -86,6 +101,19 @@ func TestGitFailureReasonAtCommandBoundary(t *testing.T) {
 				t.Fatal("raw build output must not leave the host")
 			}
 		})
+	}
+	prunes, err := os.ReadFile(pruneLog)
+	if err != nil {
+		t.Fatal("cleanup never reached its isolated subprocess: ", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(prunes)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("want 4 isolated prunes, got %d", len(lines))
+	}
+	for _, line := range lines {
+		if line != "image prune -f" && line != "podman image prune -f" {
+			t.Fatalf("unexpected isolated cleanup: %q", line)
+		}
 	}
 }
 
