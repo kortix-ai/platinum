@@ -12,7 +12,7 @@ import os
 
 from core import Fail, Skip, check
 from checks_browsers import browsers_on, failure_metric
-from checks_browsers_proxy_saver import ADS_MARK, AD_HOST, _page_fetches
+from checks_browsers_proxy_saver import ADS_MARK, AD_HOST, ORG_BROWSER_SWITCHES, _page_fetches
 
 AD_URL = f"https://{AD_HOST}/pagead/js/adsbygoogle.js"
 OTHER_URL = "https://www.cloudflare.com/cdn-cgi/trace"
@@ -42,7 +42,8 @@ def _seen(ctx, b):
 
 @check("browsers.block_ads", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_block_ads(ctx):
-    with browsers_on(ctx), failure_metric(ctx):
+    # Never beside a check that changes the org's saver switches: they decide what a page's fetch gets.
+    with ORG_BROWSER_SWITCHES, browsers_on(ctx), failure_metric(ctx):
         made = []
         try:
             on = _create(ctx, True)

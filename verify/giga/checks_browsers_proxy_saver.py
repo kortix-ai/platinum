@@ -13,10 +13,19 @@ start. A browser of an org without the saver carries none of the switches. The o
 back as they were.
 """
 import os
+import threading
 import time
 
 from core import Fail, Skip, check
 from checks_browsers import _Cdp, browsers_on, failure_metric, _chromium_pid_cmd
+
+# The org's saver switches (proxySaver, proxySaverAds) change what every browser of the run's org fetches: with the
+# saver on, a page's request to a third-party host fails in the guest. A check that judges a page's fetches
+# (browsers.block_ads) holds this for its whole run, and browsers.proxy_saver holds it while the org's switches are
+# changed, so the serial pool never runs the two side by side. Release gates on e82987d83 and a98e60abd
+# (2026-12-14) failed browsers.block_ads that way: its "other" URL read "blocked" while proxy_saver had the saver on;
+# alone on the same lane it passed in 3.5 s.
+ORG_BROWSER_SWITCHES = threading.Lock()
 
 SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
 # apps/api/src/browsers/proxy.ts SAVER_SWITCHES.
@@ -166,6 +175,7 @@ def browsers_proxy_saver(ctx):
             ctx.note("no operator credential: checked the org's current setting only")
             return
         old = None
+        ORG_BROWSER_SWITCHES.acquire()
         try:
             old = _patch(ctx, admin, org, {"set": {"proxySaver": True, "proxySaverAds": True}}).get("old") or {}
             end = time.monotonic() + SETTLE_S
@@ -178,10 +188,13 @@ def browsers_proxy_saver(ctx):
                 raise Skip("managed proxies are refused on this target")
             ctx.metric("proxy_saver", seen)
         finally:
-            if isinstance(old, dict):
-                keep = {k: old[k] for k in ("proxySaver", "proxySaverAds") if isinstance(old.get(k), bool)}
-                gone = [k for k in ("proxySaver", "proxySaverAds") if k not in keep]
-                if keep:
-                    _patch(ctx, admin, org, {"set": keep})
-                if gone:
-                    _patch(ctx, admin, org, {"unset": gone})
+            try:
+                if isinstance(old, dict):
+                    keep = {k: old[k] for k in ("proxySaver", "proxySaverAds") if isinstance(old.get(k), bool)}
+                    gone = [k for k in ("proxySaver", "proxySaverAds") if k not in keep]
+                    if keep:
+                        _patch(ctx, admin, org, {"set": keep})
+                    if gone:
+                        _patch(ctx, admin, org, {"unset": gone})
+            finally:
+                ORG_BROWSER_SWITCHES.release()
