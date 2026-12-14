@@ -138,6 +138,8 @@ type Server struct {
 
 	orgs  *orgStores // a chunk store per org, s.chunks the base one (orgstore.go)
 	drops dropRuns   // drops this metad is running (drop.go)
+	pay   payers     // which fork pays for a deleted volume (forkusage.go)
+	views viewCache  // chunks forks share with their sources (forkusage.go)
 
 	keys             *access.Keyring // nil: no credential checked (access.go)
 	requireCred      bool            // -allow has "cred": a hello must carry one

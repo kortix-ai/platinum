@@ -22,6 +22,8 @@ const EPERM = 1
 // Volume is the metad view of one volume: key builders + helpers. Stateless
 // apart from caches; any number of metads may serve the same volume.
 type Volume struct {
+	xinherit atomic.Int32 // xattrsInherited: 0 not read yet, 1 no, 2 yes
+
 	srv  *Server
 	name string
 	k    *keys
@@ -240,7 +242,7 @@ func (c *txc) reapInode(in *wire2.Inode) {
 	c.putHist(in)
 	c.vclear(kI, in.Ino)
 	c.vclear(kPA, in.Ino)
-	if c.xattrsUsed() {
+	if c.xattrsUsed() || c.xattrsInherited() {
 		c.xattrGone(in.Ino)
 		c.clearXattrs(in.Ino)
 	}

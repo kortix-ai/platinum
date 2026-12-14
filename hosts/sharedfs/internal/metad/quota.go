@@ -102,6 +102,7 @@ type quotaState struct {
 	exact    bool
 	storedAt time.Time
 	storedHd string // the volume head the scan started at
+	paid     int    // the chain layers the scan counted (forkusage.go; 1 for a volume that is no fork)
 	scanning bool
 	scanDone chan struct{}
 }
@@ -435,7 +436,8 @@ type Usage struct {
 	Files       int64  `json:"files"`
 	Bytes       int64  `json:"bytes"`
 	Stored      int64  `json:"stored"`
-	StoredExact bool   `json:"stored_exact"` // false: stored is the logical bytes (never scanned, a fork, too many chunks)
+	StoredExact bool   `json:"stored_exact"`   // false: stored is the logical bytes (never scanned, too many chunks)
+	Fork        bool   `json:"fork,omitempty"` // stored leaves out what it shares with the volume it was forked from
 	StoredAt    int64  `json:"stored_at,omitempty"`
 	Max         *int64 `json:"max,omitempty"` // absent: no quota; 0: no room
 	Head        string `json:"head,omitempty"`
@@ -478,16 +480,23 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 	if err != nil {
 		return nil, err
 	}
+	paid := 1
+	if v.isFork() {
+		out.Fork = true
+		if paid, err = v.paidLayers(); err != nil {
+			return nil, err
+		}
+	}
 	q := &v.q
 	q.smu.Lock()
-	due := !q.scanning && q.storedHd != out.Head && time.Since(q.storedAt) >= storedEvery
+	due := !q.scanning && (q.storedHd != out.Head || q.paid != paid) && time.Since(q.storedAt) >= storedEvery
 	if q.storedAt.IsZero() && !q.scanning {
 		due = true
 	}
 	if due {
 		q.scanning = true
 		q.scanDone = make(chan struct{})
-		go v.runStoredScan(out.Head)
+		go v.runStoredScan(out.Head, paid)
 	}
 	done := q.scanDone
 	scanning := q.scanning
@@ -506,13 +515,13 @@ func (s *Server) Usage(vol string, wait bool) (*Usage, error) {
 	return out, nil
 }
 
-func (v *Volume) runStoredScan(head string) {
-	stored, exact, err := v.storedScan()
+func (v *Volume) runStoredScan(head string, paid int) {
+	stored, exact, err := v.storedScan(paid)
 	q := &v.q
 	q.smu.Lock()
 	defer q.smu.Unlock()
 	if err == nil {
-		q.stored, q.exact, q.storedAt, q.storedHd = stored, exact, time.Now(), head
+		q.stored, q.exact, q.storedAt, q.storedHd, q.paid = stored, exact, time.Now(), head, paid
 	} else {
 		q.storedAt = time.Now() // retried after storedEvery
 	}
@@ -525,11 +534,11 @@ func (v *Volume) runStoredScan(head string) {
 // counts once), plus inline file bytes and the inodes' xattrs (names and
 // values: rows in the store like any other). Pages of live rows, each in
 // its own read: a scan across concurrent writes is an approximation of one
-// instant. A fork (whose rows fall through to its parent) and a volume past
-// storedMax distinct chunks answer exact=false.
-func (v *Volume) storedScan() (int64, bool, error) {
-	if len(v.chain) > 1 {
-		return 0, false, nil
+// instant. A volume past storedMax distinct chunks answers exact=false. A
+// fork counts the first paid layers of its chain (forkusage.go).
+func (v *Volume) storedScan(paid int) (int64, bool, error) {
+	if v.isFork() {
+		return v.storedFork(paid)
 	}
 	xb, err := v.storedXattrs()
 	if err != nil {

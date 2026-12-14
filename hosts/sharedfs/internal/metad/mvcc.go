@@ -545,13 +545,20 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "volume predates MVCC; cannot fork"}}, 0
 	}
 	if len(v.chain) >= maxForkDepth {
-		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "fork chain depth limit"}}, 0
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: fmt.Sprintf("a branch can be at most %d levels below the original volume", maxForkDepth-1)}}, 0
 	}
 	at, err := parseStamp(r.AtStamp)
 	if err != nil {
 		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: err.Error()}}, 0
 	}
-	res, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) { return v.forkTx(tx, child, at) })
+	if v.beforeFork(at) {
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: beforeForkDetail}}, 0
+	}
+	var res any
+	n, err := v.atPoint(at, func(pc *pointCount) (n int, err error) {
+		res, _, n, err = v.srv.kv.Update(func(tx Tx) (any, error) { return v.forkTx(tx, child, at, pc) })
+		return n, err
+	})
 	var ee *errnoErr
 	if err != nil && !errors.As(err, &ee) {
 		// a store error: the fork may or may not exist; EUNKNOWN tells the client to re-run (EEXIST = it did)
@@ -561,7 +568,8 @@ func (v *Volume) fork(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 }
 
 // forkTx writes, in tx, the fork of v named child as of at (nil: v's head).
-func (v *Volume) forkTx(tx Tx, child string, at []byte) (any, error) {
+// pc: the counters at at (countPoint).
+func (v *Volume) forkTx(tx Tx, child string, at []byte, pc *pointCount) (any, error) {
 	// a source being dropped takes no new fork (drop.go): read here, so a
 	// fork either commits before the drop's mark (and the drop sees its
 	// pin) or is refused
@@ -594,8 +602,10 @@ func (v *Volume) forkTx(tx Tx, child string, at []byte) (any, error) {
 		stamp = at
 	}
 	ialloc := leInt(must(tx.SnapGet(v.k.ialloc())))
-	files := leInt(must(tx.SnapGet(v.k.stat("files"))))
-	bytesN := leInt(must(tx.SnapGet(v.k.stat("bytes"))))
+	files, bytesN, err := countersAt(tx, v.k, at, head, pc)
+	if err != nil {
+		return nil, err
+	}
 	rec, _ := json.Marshal(volRec{Root: wire2.RootIno, Created: time.Now().UnixNano(), MVCC: true, HistBase: true,
 		Parent: v.name, ForkStamp: stampHex(stamp), BaseFiles: files, BaseBytes: bytesN, FamIno: true})
 	tx.Set(ck.vol(), rec)
@@ -621,7 +631,7 @@ func (v *Volume) forkTx(tx Tx, child string, at []byte) (any, error) {
 	// the child starts with the parent's tree as of stamp, global trash
 	// included: let a reclaimer look once (the keyspace scan finds it)
 	tx.Add(trashPendKey(v.srv.cfg.Prefix, child), 1)
-	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp)}}, nil
+	return &wire2.RespL{Resp: wire2.Resp{Stamp: stampHex(stamp), Statfs: &wire2.Statfs{Files: files, Bytes: bytesN}}}, nil
 }
 
 func (v *Volume) snapshot(name string) (*wire2.RespL, int) {
