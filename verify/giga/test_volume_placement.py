@@ -18,7 +18,7 @@ EU, US = "https://api.example", "https://api-us-east.example"
 class FakeApi:
     def __init__(self, regions=("eu-west", "us-east"), follows=True, own=None, forwards=True, template="pt-base-us"):
         self.regions, self.follows, self.own, self.forwards, self.template = list(regions), follows, own, forwards, template
-        self.vols, self.files = {}, {}
+        self.vols, self.files, self.patches = {}, {}, []
 
     def landing(self):
         on = self.own if self.own is not None else self.follows
@@ -48,6 +48,13 @@ class FakeApi:
             ov = {ORG: {**({"defaultTemplate": self.template} if self.template else {}), **({"volumesFollowPlacement": self.own} if self.own is not None else {})}}
             return 200, {"config": [{"key": "flags.volumes_follow_placement", "value": self.follows},
                                     {"key": "limits.org_overrides", "value": ov}]}, 0
+        if method == "PATCH" and p == f"/internal/admin/org-overrides/{ORG}":
+            self.patches.append(body)
+            if "volumesFollowPlacement" in (body.get("set") or {}):
+                self.own = body["set"]["volumesFollowPlacement"]
+            if "volumesFollowPlacement" in (body.get("unset") or []):
+                self.own = None
+            return 200, {"ok": True}, 0
         if p == "/v1/templates":
             return 200, [{"name": self.template, "region": "us-east"}], 0
         if method == "POST" and p == "/v1/volumes":
@@ -79,14 +86,14 @@ class FakeApi:
         return (200, self.files.get((vid, path)), {}) if c == 200 else (c, b, {})
 
 
-def run(api, admin=True):
+def run(api, admin=True, name="lane"):
     key = tempfile.NamedTemporaryFile("w", delete=False)
     key.write("k")
     key.close()
-    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, key="k", meta={"admin_key_file": key.name} if admin else {}), req=api.req,
+    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, name=name, key="k", meta={"admin_key_file": key.name} if admin else {}), req=api.req,
                           cleanup_phase=contextlib.nullcontext, metrics={}, notes=[],
                           metric=lambda k, v: ctx.metrics.__setitem__(k, v), note=lambda m: ctx.notes.append(m))
-    with patch.object(vp, "put", api.put), patch.object(vp, "get", api.get):
+    with patch.object(vp, "put", api.put), patch.object(vp, "get", api.get), patch.object(vp, "request_pause"):
         vp.region_less_follows_sandboxes(ctx)
     return ctx
 
@@ -101,9 +108,40 @@ class VolumePlacement(unittest.TestCase):
     def test_the_org_override_wins_over_the_flag(self):
         self.assertEqual(run(FakeApi(follows=False, own=True)).metrics["volume_placement_region"], "us-east")
 
-    def test_single_region_skips(self):
-        with self.assertRaisesRegex(Skip, "single-region"):
-            run(FakeApi(regions=("eu-west",)))
+    def test_single_region_turns_the_org_setting_on_proves_the_round_trip_and_unsets_it(self):
+        # The lane and Dev are single-region: the release gate must still run the feature's code, not skip.
+        api = FakeApi(regions=("eu-west",), follows=False, template=None)
+        ctx = run(api)
+        self.assertEqual(ctx.metrics["volume_placement_region"], "eu-west")
+        self.assertEqual(ctx.metrics["volumes_follow_placement"], "on (single-region)")
+        self.assertEqual(api.patches, [{"set": {"volumesFollowPlacement": True}}, {"unset": ["volumesFollowPlacement"]}])
+        self.assertIsNone(api.own)
+        self.assertEqual(api.vols, {})
+
+    def test_single_region_puts_back_an_org_setting_that_was_there(self):
+        api = FakeApi(regions=("eu-west",), follows=False, own=False, template=None)
+        run(api)
+        self.assertEqual(api.patches[-1], {"set": {"volumesFollowPlacement": False}})
+        self.assertIs(api.own, False)
+
+    def test_single_region_a_volume_made_elsewhere_fails_and_the_setting_still_goes_back(self):
+        api = FakeApi(regions=("eu-west",), follows=False, template=None)
+        api.landing = lambda: "us-east"
+        with self.assertRaisesRegex(Fail, "landed in 'us-east'"):
+            run(api)
+        self.assertIsNone(api.own)
+
+    def test_single_region_never_changes_an_org_on_production(self):
+        api = FakeApi(regions=("eu-west",), template=None)
+        with self.assertRaisesRegex(Skip, "production"):
+            run(api, name="prod")
+        self.assertEqual(api.patches, [])
+
+    def test_single_region_without_the_operator_key_skips(self):
+        api = FakeApi(regions=("eu-west",), template=None)
+        with self.assertRaisesRegex(Skip, "operator key"):
+            run(api, admin=False)
+        self.assertEqual(api.patches, [])
 
     def test_flag_off_skips(self):
         with self.assertRaisesRegex(Skip, "off"):
