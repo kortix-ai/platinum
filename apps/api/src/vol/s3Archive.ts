@@ -11,7 +11,16 @@ export class S3Err extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly headers: Record<string, string> = {}) { super(message); }
 }
 
+// The providers whose storage enforces COMPLIANCE retention, each with the one
+// origin it serves a region from. The binding file picks one; no request does.
+const PROVIDERS = {
+  aws: { region: /^[a-z]{2}(?:-[a-z]+)+-\d$/, origin: (region: string) => `https://s3.${region}.amazonaws.com` },
+  scaleway: { region: /^(?:fr-par|nl-ams|pl-waw)$/, origin: (region: string) => `https://s3.${region}.scw.cloud` },
+} as const;
+
 const binding = z.strictObject({
+  /** A binding written before there was a choice names none: it is AWS. */
+  provider: z.enum(['aws', 'scaleway']).default('aws'),
   orgId: z.string().min(1), volumeId: z.string().min(1), bucket: z.string().regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/),
   // Provision a dedicated bucket and bucket-only principal, never the
   // control plane's staging, GC or block store credentials.
@@ -20,6 +29,7 @@ const binding = z.strictObject({
   writerKeyId: z.string().min(1), adminKeyId: z.string().min(1),
   // The operator selects the provider key. Never forward client encryption overrides.
   kmsKeyArn: z.string().regex(/^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key\/[a-zA-Z0-9-]+$/).optional(),
+  kmsKeyId: z.uuid().optional(),
   testEndpoint: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+$/).optional(),
 });
 type Binding = z.infer<typeof binding>;
@@ -33,7 +43,10 @@ export async function archiveBinding(org: string, bucket: string, keyId: string 
   try {
     b = binding.parse(await Bun.file(file).json());
   } catch { throw unavailable(); } // never log validation inputs
-  if (b.kmsKeyArn && b.kmsKeyArn.split(':')[3] !== b.region) throw unavailable();
+  if (!PROVIDERS[b.provider].region.test(b.region)) throw unavailable();
+  // Each provider names a key its own way. Scaleway encrypts nothing unless
+  // asked, so a binding without a key would store plaintext: refuse it.
+  if (b.provider === 'aws' ? b.kmsKeyId || (b.kmsKeyArn && b.kmsKeyArn.split(':')[3] !== b.region) : b.kmsKeyArn || !b.kmsKeyId) throw unavailable();
   if (b.testEndpoint && (process.env.NODE_ENV !== 'test' || process.env.PT_PRODUCTION === '1')) throw denied();
   if (b.orgId !== org || bucket !== b.bucket || b.writerKeyId === b.adminKeyId ||
       (keyId !== b.writerKeyId && keyId !== b.adminKeyId)) throw denied();
@@ -118,9 +131,10 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
   // substitute a new provider signature for missing client integrity.
   if (admin && method === 'PUT' && sig.payload === 'UNSIGNED-PAYLOAD' && !headers.has('x-amz-checksum-sha256')) throw denied();
   if (pending >= 8) throw new S3Err(503, 'SlowDown', 'archive busy');
-  if (method === 'PUT' && key && !op && b.kmsKeyArn) {
+  const kmsKey = b.kmsKeyArn ?? b.kmsKeyId;
+  if (method === 'PUT' && key && !op && kmsKey) {
     headers.set('x-amz-server-side-encryption', 'aws:kms');
-    headers.set('x-amz-server-side-encryption-aws-kms-key-id', b.kmsKeyArn);
+    headers.set('x-amz-server-side-encryption-aws-kms-key-id', kmsKey);
   }
   let reservation = 0;
   pending++;
@@ -146,7 +160,7 @@ export async function archiveRequest(b: Binding, admin: boolean, key: string, re
     if (!admin && !read && Date.parse(headers.get('x-amz-object-lock-retain-until-date')!) - Date.now() < b.minRetentionSeconds * 1000) throw denied();
     const data = Buffer.concat(parts);
     headers.set('x-amz-content-sha256', createHash('sha256').update(data).digest('hex'));
-    const origin = b.testEndpoint ?? `https://s3.${b.region}.amazonaws.com`;
+    const origin = b.testEndpoint ?? PROVIDERS[b.provider].origin(b.region);
     const url = origin + '/' + b.bucket + (key ? '/' + pathOf(key) : '') + (query.size ? '?' + query : '');
     let res: Response;
     try {

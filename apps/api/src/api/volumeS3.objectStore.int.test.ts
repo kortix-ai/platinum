@@ -762,6 +762,14 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       expect((await store.send(new sdk.HeadObjectCommand(first))).ObjectLockMode).toBe('COMPLIANCE');
     }
     await expect(writerClient.send(new sdk.DeleteObjectCommand(first))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    // Nobody shortens the lock, not the storage owner either. It may only grow.
+    const retain = (ms: number) => new sdk.PutObjectRetentionCommand({ ...first, BypassGovernanceRetention: true,
+      Retention: { Mode: 'COMPLIANCE', RetainUntilDate: new Date(until.getTime() + ms) } });
+    for (const store of [archive, backend]) await expect(store.send(retain(-3600_000))).rejects.toThrow();
+    await expect(writerClient.send(retain(3600_000))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+    await archive.send(retain(3600_000));
+    expect((await backend.send(new sdk.GetObjectRetentionCommand(first))).Retention?.RetainUntilDate?.getTime()).toBeGreaterThan(until.getTime() + 3590_000);
+    expect(await (await backend.send(new sdk.GetObjectCommand(first))).Body!.transformToString()).toBe(Body);
     const gov = { Bucket, Key: 'governance' };
     const g = await archive.send(new sdk.PutObjectCommand({ ...gov, Body, ChecksumSHA256, ObjectLockMode: 'GOVERNANCE', ObjectLockRetainUntilDate: until }));
     const held = { ...gov, VersionId: g.VersionId };
@@ -792,6 +800,13 @@ if (process.env.PT_TEST_MINIO) dbTest('archive versions and independent Object L
       expect(received[0]!.get('authorization')).toContain('x-amz-server-side-encryption-aws-kms-key-id');
       await expect(writerClient.send(new sdk.PutObjectCommand({ ...ingest, ServerSideEncryption: 'AES256' }))).rejects.toThrow();
       expect(received).toHaveLength(1);
+      // The other provider names its key by id.
+      const kmsKeyId = '7b2d1f5e-6f0c-4c55-9f0e-0f6f3a5c9d11';
+      await fs.writeFile(file, JSON.stringify({ ...binding, provider: 'scaleway', region: 'nl-ams', kmsKeyId, testEndpoint: probe.url.origin }));
+      await expect(writerClient.send(new sdk.PutObjectCommand(ingest))).rejects.toMatchObject({ $metadata: { httpStatusCode: 403 } });
+      expect(received[1]!.get('x-amz-server-side-encryption')).toBe('aws:kms');
+      expect(received[1]!.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(kmsKeyId);
+      expect(received[1]!.get('authorization')).toContain('/nl-ams/s3/');
     } finally {
       probe.stop(true);
     }
