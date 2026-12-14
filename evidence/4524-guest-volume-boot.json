@@ -14,6 +14,16 @@
       "n_after": 1,
       "where": "local",
       "source": "Linux, hosts/invm-agent, go test -race -count=1 -run TestVolumeBootReadiness ./cmd/invm-agent with the handler unchanged and then with the boot check enabled"
+    },
+    {
+      "name": "Exec wrote into the bare workspace directory after a forced guest reset",
+      "unit": "writes",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "qemu-system-x86_64 -accel tcg -smp 1 -m 512M -nic none with Linux 6.8.0-88, a disposable initramfs and two 64 MiB virtio disks. A guest-only driver used the candidate wire handler to execute echo bad > /workspace/root-leak before vol_mount after a guest reset, then checked os.Stat on that path. pt_vol_boot_guard=0 versus 1."
     }
   ],
   "tests": [
@@ -47,6 +57,13 @@
       "result": "pass",
       "detail": "One sandbox on the existing local runner image read the preseeded marker on the first exec after a managed boot. This exercises the normal path with the installed agent.",
       "source": "Called checks_deep_volumes.required_workspace_first_exec directly with a local Ctx, fast pool, 2 vCPU, 8192 MiB, 45 GiB disk."
+    },
+    {
+      "kind": "bench",
+      "commit": "76a73200e32ce25c9d363e06629928f141f0f524",
+      "result": "pass",
+      "detail": "Two isolated Linux boots per setting, with different boot IDs across each forced reset. The enabled agent reported volume_not_mounted after reset and refused the write. After vol_mount, exec read the saved marker from ext4 in both runs.",
+      "source": "Temporary TestResetBootOnQEMU driver compiled with CGO_ENABLED=0 go test -c ./cmd/invm-agent. Framed requests over net.Pipe inside QEMU, real virtio-blk serial and mountinfo, ext4 workspace on vdb. The driver mounted via vol_mount, wrote and synced a marker, reset the guest, then checked the response and marker again."
     }
   ],
   "not_measured": [
