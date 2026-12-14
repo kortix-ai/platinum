@@ -129,11 +129,11 @@ class WebSiteChrome(unittest.TestCase):
         with self.assertRaisesRegex(Fail, r"no-such-product -> 200"):
             self.run_check(images={"/og/no-such-product": (200, "image/png", png())})
 
-    def test_the_landing_states_0_6_s_and_not_400_ms(self):
+    def test_the_landing_never_says_400_ms_and_may_omit_the_boot_time(self):
         with self.assertRaisesRegex(Fail, r"still says '400 ms'"):
             self.run_check(pages={"/": (200, HOME + "<p>running in 400 ms</p>")})
-        with self.assertRaisesRegex(Fail, r"does not state the 0.6 s"):
-            self.run_check(pages={"/": (200, "<p>fast</p>")})
+        # The home page rewrite of 2026-12-14 (#4571) states no boot time at all: that is the copy's choice.
+        self.run_check(pages={"/": (200, "<p>fast</p>")})
 
     def test_png_size_reads_ihdr_and_refuses_other_bytes(self):
         self.assertEqual(s.png_size(png(1200, 630)), (1200, 630))

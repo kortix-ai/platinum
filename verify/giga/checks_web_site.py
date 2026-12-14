@@ -7,7 +7,7 @@ What a visitor meets, read the way a browser or a link unfurler fetches it:
   Legal columns, with the changelog and privacy links);
 - the share images: /og and the five /og/<product> covers are 1200x630 PNGs, an unknown product is a 404,
   /changelog's og:image names /og, and the image every page above names is a 1200x630 PNG;
-- the landing states the measured boot time, "0.6 s", and no longer the "400 ms" claim.
+- the landing never makes the old "400 ms" boot claim (when it states one, it is the measured "0.6 s").
 Origins as in checks_web_cm: the target's web, or this checkout's web app served locally on a target with no public
 web (the lane). Read-only, anonymous, safe on prod.
 """
@@ -113,7 +113,7 @@ def _page(origin: str, path: str):
 @check("web.site_chrome", "web", kind="correctness", cost="light")
 def web_site_chrome(ctx):
     """/changelog answers with its entries and every in-site entry link lands; the public pages wear the shared
-    header and footer; /og and /og/<product> are 1200x630 PNGs named by og:image; the landing says 0.6 s."""
+    header and footer; /og and /og/<product> are 1200x630 PNGs named by og:image; the landing never says 400 ms."""
     origin = web.web_origin(ctx.t.api)
     if not origin:
         with web._local_origin(ctx.note) as local:
@@ -189,12 +189,13 @@ def assert_site(ctx, origin: str):
     if ncode != 404:
         raise Fail(f"GET /og/no-such-product -> {ncode}, wanted 404")
 
-    # The landing's boot claim: the measured 0.6 s (p50, production).
+    # The landing's boot claim, when it makes one, is the measured 0.6 s (p50, production), never the old "400 ms".
+    # Whether the landing states a boot time at all is the copy's choice: #4571 (2026-12-14) rewrote the home page
+    # without one, and the f002ccb93 release proof failed here on its absence alone.
     hcode, home = _page(origin, "/")
     if hcode != 200:
         raise Fail(f"GET {origin}/ -> {hcode}, wanted 200")
-    if "0.6 s" not in home:
-        raise Fail("the landing does not state the 0.6 s boot time")
+    ctx.metric("landing_states_boot_time", "0.6 s" in home)
     old = _OLD_BOOT.findall(home)
     if old:
         raise Fail(f"the landing still says {old[0]!r}: the claim is 0.6 s (p50, production)")
