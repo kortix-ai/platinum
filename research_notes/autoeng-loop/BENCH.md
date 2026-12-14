@@ -170,6 +170,10 @@ fresh public TLS reads and executed authenticated smoke. Global score stays null
 sources, correctness observations and release receipts. Timing improvements
 retain raw durations so their p95 can be recomputed; logical query-work
 improvements retain complete plans and counter samples instead.
+The raw `.tar.gz`/`.tar.xz` bundles (168 MB, 37% of every checkout) left the
+tree on 2026-12-14; their manifests keep the hashes, and
+`git show 55dd9937e:research_notes/autoeng-loop/improvement-evidence/<file>`
+restores one.
 Failed guards and invalid producer attempts remain alongside the accepted
 experiment. Machine-local paths inside captured receipts are historical
 metadata, not the sole evidence location. Journal evidence paths are relative

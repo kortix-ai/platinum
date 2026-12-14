@@ -3567,26 +3567,6 @@ app.get('/openapi.json', async (c) => {
   return c.json(generateOpenApi(app, hiddenApiPrefixes()), 200, { 'cache-control': 'public, max-age=60' });
 });
 
-// Cover image referenced from landing OG / twitter cards. Lives at the repo
-// root; serve it through the same dual-cwd trick as the docs handler so it
-// works whether bun is launched from apps/api or the repo root.
-// Both /pt-cover.png (canonical) + /aec-cover.png (legacy, kept while
-// any external link / cached OG card still references the old name) hit
-// the same handler so we don't have to chase every place the image is
-// embedded in third-party content.
-const serveCover = async (c: any) => {
-  for (const base of ['../../', './', '../']) {
-    const file = Bun.file(`${base}pt-cover.png`);
-    if (await file.exists()) return new Response(file, { headers: {
-      'content-type': 'image/png',
-      'cache-control': 'public, max-age=86400',
-    }});
-  }
-  return c.notFound();
-};
-app.get('/pt-cover.png',  serveCover);
-app.get('/aec-cover.png', serveCover);  // legacy alias — kept for cached OG cards
-
 // /docs/<slug>.md → raw markdown from the repo's docs/ dir. ONLY the guides
 // published in docs/meta.json are served — internal planning/ops notes
 // (FEATURES.md, POSITIONING.md, prod-*-runbook.md, …) live in the same dir but
