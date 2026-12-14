@@ -229,6 +229,31 @@ dbTest('the claim: of five callers racing for one (org, month), exactly one wins
   expect((await claim(org)).state).toBe('issuing');
 });
 
+dbTest('an org charged less than it metered gets no statement: the balance line would claim a charge that never happened', async () => {
+  // Development, 2026-11: one org metered $864.49 and its balance was charged
+  // $0.85. A statement would have said $864.49 was charged to the balance.
+  const org = await newOrg('unbilled', { accrued: 1_000_000 });
+  state.local[org] = EU;
+  await reportRegionUsage(org, NOV);
+  await usReports(org);
+  const p = await previewStatement(org, NOV);
+  expect(p.missing_regions).toEqual([]);
+  expect(p.excess_usd).toBeCloseTo((EU_MICROS + US_MICROS - 1_000_000) / 1e6, 6);
+  expect(p.complete).toBe(false);
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('incomplete');
+  expect(stripe.calls).toHaveLength(0);
+  expect(await claim(org)).toBeUndefined();
+
+  // Within tolerance (0.1%) it is the same month, and the statement is raised.
+  const ok = await newOrg('billed', { accrued: EU_MICROS + US_MICROS - 100_000 });
+  state.local[ok] = EU;
+  await reportRegionUsage(ok, NOV);
+  await usReports(ok);
+  const q = await previewStatement(ok, NOV);
+  expect(q.excess_usd).toBe(0);
+  expect(q.complete).toBe(true);
+});
+
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {
   // A big org whose total is met to within 0.1% while a small region has not
   // reported it: the total alone would call it complete and drop that region.
