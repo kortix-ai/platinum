@@ -15,10 +15,10 @@ import ScrollSpyTabs, { type Tab } from './scroll-spy-tabs';
 import { setProgress, setLenis } from './journey-store';
 
 const TABS: Tab[] = [
-  { id: 'readme',       label: 'README'       },
-  { id: 'products',     label: 'Products', wide: true },
+  { id: 'readme',       label: 'Overview', short: 'Top' },
+  { id: 'products',     label: 'Products'     },
   { id: 'usecases',     label: 'Use cases', short: 'Cases' },
-  { id: 'features',     label: 'Features'     },
+  { id: 'roadmap',      label: 'Roadmap', wide: true },
   { id: 'pricing',      label: 'Pricing'      },
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];

@@ -2,6 +2,7 @@
 // Server component; interactive bits live in /_landing_classic/* client components.
 
 import './_landing_classic/landing.css';
+import './_landing_classic/mx.css';
 import LandingCtaProbe from './_landing_classic/cta-probe';
 import JourneyMount from './_landing_classic/journey-mount';
 import JourneyNoiseBg from './_landing_classic/journey-noise-bg';
@@ -9,9 +10,11 @@ import JourneyQuote from './_landing_classic/journey-quote';
 import ScaleHud from './_landing_classic/scale-hud';
 import RightPane from './_landing_classic/right-pane';
 import InstallCode from './_landing_classic/install-code';
-import FeatureWords from './_landing_classic/feature-words';
 import UseCases from './_landing_classic/use-cases';
 import Products from './_landing_classic/products';
+import Platform from './_landing_classic/platform';
+import Workloads from './_landing_classic/workloads';
+import { WORKLOADS } from './_landing_classic/workloads-data';
 import Economics from './_landing_classic/economics';
 import WheelForwarder from './_landing_classic/wheel-forwarder';
 import ThemeToggle from './_landing_classic/theme-toggle';
@@ -33,6 +36,9 @@ export default async function Home() {
       (Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)]),
     ),
   ) as Record<Tab, string>;
+  const workloadHtml = Object.fromEntries(
+    await Promise.all(WORKLOADS.map(async (w) => [w.id, await highlight(w.code, w.lang)])),
+  ) as Record<string, string>;
 
   return (
     <div
@@ -157,77 +163,82 @@ export default async function Home() {
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
       <RightPane blog={hasPosts}>
-        {/* ── README ───────────────────────────────────────────────────── */}
-        <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band">
-            <span className="pt-label">README</span>
-          </div>
-
-          <h1 className="pt-hero-h1">
-            <span style={{ color: 'var(--pt-100)' }}>The self-hosted sandbox cloud for AI agents.</span>
-          </h1>
-
-          <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
-            Micro-VM sandboxes, volumes, browsers, CI runners and more. They are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong>,
-            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
+        {/* ── HERO (Modal-style: headline, line, two buttons, then the products as rows) ── */}
+        <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Self-hosted or hosted</div>
+          <h1 className="mx-h1" style={{ maxWidth: 820 }}>The self-hosted sandbox cloud for AI agents.</h1>
+          <p className="mx-sub mt-6" style={{ maxWidth: 620 }}>
+            Micro-VM sandboxes, volumes, browsers, CI runners and inference, on machines you own or on ours.
+            Sandboxes are <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>running in 0.6 s</strong> and
+            bill by the second.
           </p>
-
-          <div className="pt-frame" style={{ maxWidth: 760 }}>
-            <InstallCode html={codeHtml} />
+          <div className="mt-9 flex flex-wrap gap-3">
+            <a href="/dashboard#login" className="mx-btn mx-btn-primary">Get started <span aria-hidden>→</span></a>
+            <a href="/docs" className="mx-btn mx-btn-ghost">Read the docs</a>
+            <a href="https://github.com/kortix-ai/platinum" target="_blank" rel="noopener noreferrer" className="mx-btn mx-btn-ghost">Self-host it</a>
+          </div>
+          <div className="mx-rows mt-14" style={{ maxWidth: 900 }}>
+            {WORKLOADS.map((w) => (
+              <a key={w.id} href={w.href} className="mx-row">
+                <span className="mx-row-name">{w.name}</span>
+                <span className="mx-row-line">{w.title}</span>
+                <span className="mx-row-arrow" aria-hidden>→</span>
+              </a>
+            ))}
           </div>
         </section>
 
-        {/* ── PRODUCTS (available, early access, planned; the README's Products section says the same) ── */}
-        <section id="products" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Products</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            One cloud for every agent workload.
-          </h2>
-          <Products />
+        {/* ── PRODUCTS (one tab per available product; the README lists the same) ── */}
+        <section id="products" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">Products</div>
+          <h2 className="mx-h2" style={{ maxWidth: 760 }}>Everything an agent needs to do real work.</h2>
+          <p className="mx-sub mt-4 mb-10" style={{ maxWidth: 620 }}>
+            One platform, one API and one bill. Every product runs in its own hardware-isolated micro-VM.
+          </p>
+          <Workloads html={workloadHtml} />
         </section>
 
-        {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}
-        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Use cases</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            What runs on Platinum.
-          </h2>
+        {/* ── USE CASES (what people actually run on Platinum) ──────────── */}
+        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">Use cases</div>
+          <h2 className="mx-h2 mb-10">What runs on Platinum.</h2>
           <UseCases />
         </section>
 
-        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
-        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Features</span></div>
-          <FeatureWords />
+        {/* ── PLATFORM (numbered cards: what every product shares) ──────── */}
+        <section id="platform" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">Platform</div>
+          <h2 className="mx-h2 mb-10" style={{ maxWidth: 760 }}>A whole cloud, without a hyperscaler under it.</h2>
+          <Platform />
         </section>
 
-        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the 0.6 s claim lives in the hero/Boot card, Docker-as-template in
-            the install snippets. Components (docker-native.tsx, console-
-            preview.tsx) stay in the repo; restore from git history of this
-            file if revived. */}
+        {/* ── ROADMAP (early access + planned; the README's Products section says the same) ── */}
+        <section id="roadmap" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">Roadmap</div>
+          <h2 className="mx-h2 mb-10">What comes next.</h2>
+          <Products stages={['Early access', 'Planned']} />
+        </section>
+
+        {/* The Features word grid (feature-words.tsx) gave way to Platform (2026-12-14); RUNTIME and ACCESS stay
+            PARKED (user, 2026-07-22). The components stay in the repo; restore from git history of this file. */}
 
         {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
-        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Pricing</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Same sandboxes. <span className="pt-metal">Lower bill.</span>
-          </h2>
+        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">Pricing</div>
+          <h2 className="mx-h2 mb-10">Same sandboxes. Lower bill.</h2>
           <Economics />
         </section>
 
         {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
-        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">FAQ</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Common questions.
-          </h2>
+        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-4">FAQ</div>
+          <h2 className="mx-h2 mb-10">Common questions.</h2>
           <Faq />
         </section>
 
         {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
-        <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">About</span></div>
+        <section id="about" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="mx-eyebrow mb-6">About</div>
           {/* full-width team photo (transparent cut-out) — no backdrop, just a
               smooth vertical vignette so it dissolves into the page. team.webp is team.png at 1600px, greyscale,
               alpha kept (sharp: resize 1600, grayscale, webp q80): 65 KB instead of 566 KB, the heaviest file on
@@ -257,7 +268,7 @@ export default async function Home() {
             }}
           />
           <div className="mt-10">
-            <h2 className="text-[26px] sm:text-[32px] leading-[1.1] mb-5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            <h2 className="mx-h2 mb-5">
               Built by the Kortix team.
             </h2>
             <p className="text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
@@ -292,10 +303,12 @@ export default async function Home() {
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
         <section id="start" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Get started</span></div>
-          <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Start building.
-          </h2>
+          <div className="mx-eyebrow mb-4">Get started</div>
+          <h2 className="mx-h2 mb-4">Ship your first sandbox in a minute.</h2>
+          <p className="mx-sub mb-8" style={{ maxWidth: 620 }}>Install the CLI or an SDK, create a key, and start a sandbox.</p>
+          <div className="pt-frame mb-10" style={{ maxWidth: 760 }}>
+            <InstallCode html={codeHtml} />
+          </div>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[
               { k: 'Cloud', t: 'Open the dashboard', href: '/dashboard#login', cta: 'Dashboard' },

@@ -1,4 +1,4 @@
-// PRODUCTS — what Platinum ships, what is in early access and what is planned. The repository README's Products
+// ROADMAP — what Platinum ships, what is in early access and what is planned. The repository README's Products
 // section is the same list in prose, so change both together. Early access = shipped behind a config switch
 // (apps/api/src/config.ts); Planned = not built yet, and no dates.
 
@@ -40,10 +40,11 @@ export const PRODUCT_STAGES: { stage: string; line: string; items: Product[] }[]
   },
 ];
 
-export default function Products() {
+// `stages`: the landing's Roadmap shows only Early access and Planned; Available is the Products tabs above it.
+export default function Products({ stages }: { stages?: string[] }) {
   return (
     <div className="flex flex-col gap-10">
-      {PRODUCT_STAGES.map((s) => (
+      {PRODUCT_STAGES.filter((s) => !stages || stages.includes(s.stage)).map((s) => (
         <div key={s.stage}>
           <div className="flex items-baseline gap-3 mb-4">
             <span className="pt-label" style={{ color: 'var(--pt-100)' }}>{s.stage}</span>

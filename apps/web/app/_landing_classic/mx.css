@@ -1,0 +1,86 @@
+/* The Modal-style right pane (2026-12-14): Inter headlines with tight tracking, airy sections, one violet accent for
+ * live state. Scoped under .landing-root like landing.css; the selectors carry an extra class so they win over the
+ * mono list in landing.css's READABILITY PASS. Colours come from the --pt-* scale only, so both themes work. */
+
+.landing-root .mx-h1,
+.landing-root .mx-h2,
+.landing-root .mx-h3 {
+  font-family: var(--font-inter), Inter, system-ui, -apple-system, sans-serif;
+  color: var(--pt-100);
+  font-weight: 500;
+  letter-spacing: -0.035em;
+}
+.landing-root .mx-h1 { font-size: clamp(40px, 5.2vw, 68px); line-height: 1.02; }
+.landing-root .mx-h2 { font-size: clamp(30px, 3.4vw, 44px); line-height: 1.06; }
+.landing-root .mx-h3 { font-size: clamp(22px, 2.2vw, 28px); line-height: 1.15; letter-spacing: -0.025em; }
+.landing-root .mx-sub { color: var(--pt-400); font-size: 16px; line-height: 1.6; }
+.landing-root .mx-eyebrow { color: var(--pt-500); font-size: 12px; letter-spacing: 0.02em; }
+.landing-root .mx-eyebrow b { color: var(--pt-accent); font-weight: 500; }
+
+/* buttons: the primary is a filled pill-less block, the secondary a hairline */
+.landing-root .mx-btn {
+  display: inline-flex; align-items: center; gap: 8px; height: 42px; padding: 0 18px;
+  font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 14px; font-weight: 500;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.landing-root .mx-btn-primary { background: var(--pt-100); color: var(--pt-950); }
+.landing-root .mx-btn-primary:hover { background: var(--pt-50); }
+.landing-root .mx-btn-ghost { border: 1px solid var(--pt-700); color: var(--pt-200); }
+.landing-root .mx-btn-ghost:hover { border-color: var(--pt-400); color: var(--pt-100); }
+
+/* hero product rows */
+.landing-root .mx-rows { border-top: 1px solid var(--pt-800); }
+.landing-root .mx-row {
+  display: grid; grid-template-columns: minmax(120px, 180px) 1fr auto; gap: 16px; align-items: baseline;
+  padding: 16px 0; border-bottom: 1px solid var(--pt-800); color: var(--pt-400); font-size: 14px;
+  transition: color 0.16s ease;
+}
+.landing-root .mx-row-name { color: var(--pt-100); font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }
+.landing-root .mx-row-arrow { color: var(--pt-600); transition: color 0.16s ease; }
+.landing-root .mx-row:hover { color: var(--pt-200); }
+.landing-root .mx-row:hover .mx-row-arrow { color: var(--pt-accent); }
+@media (max-width: 639px) {
+  .landing-root .mx-row { grid-template-columns: 1fr auto; }
+  .landing-root .mx-row-line { grid-column: 1 / -1; grid-row: 2; }
+}
+
+/* product tabs */
+.landing-root .mx-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.landing-root .mx-tab {
+  height: 34px; padding: 0 14px; border: 1px solid var(--pt-800); color: var(--pt-400);
+  font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 13px; font-weight: 500;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease; cursor: pointer;
+}
+.landing-root .mx-tab:hover { color: var(--pt-100); border-color: var(--pt-600); }
+.landing-root .mx-tab[aria-selected='true'] { background: var(--pt-100); border-color: var(--pt-100); color: var(--pt-950); }
+
+/* code beside a mock card */
+.landing-root .mx-demo { display: grid; grid-template-columns: minmax(0, 1fr); border: 1px solid var(--pt-800); }
+@media (min-width: 1280px) { .landing-root .mx-demo { grid-template-columns: minmax(0, 1.6fr) minmax(220px, 1fr); } }
+.landing-root .mx-demo-code { margin: 0; min-height: 220px; background: var(--pt-900); }
+.landing-root .mx-card { padding: 18px 20px; border-top: 1px solid var(--pt-800); background: var(--pt-950); }
+@media (min-width: 1280px) { .landing-root .mx-card { border-top: 0; border-left: 1px solid var(--pt-800); } }
+.landing-root .mx-card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.landing-root .mx-card-label { color: var(--pt-500); font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; }
+.landing-root .mx-card-status { display: inline-flex; align-items: center; gap: 7px; color: var(--pt-200); font-size: 12px; }
+.landing-root .mx-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pt-accent); box-shadow: 0 0 8px var(--pt-accent); }
+.landing-root .mx-card-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid var(--pt-850); font-size: 13px; }
+.landing-root .mx-card-row dt { color: var(--pt-500); }
+.landing-root .mx-card-row dd { color: var(--pt-200); text-align: right; overflow-wrap: anywhere; }
+
+/* three facts */
+.landing-root .mx-features { display: grid; gap: 24px; }
+@media (min-width: 768px) { .landing-root .mx-features { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.landing-root .mx-feature-t { color: var(--pt-100); font-size: 15px; font-weight: 500; letter-spacing: -0.01em; }
+.landing-root .mx-feature-d { color: var(--pt-400); font-size: 14px; line-height: 1.6; margin-top: 6px; }
+
+.landing-root .mx-link { display: inline-flex; gap: 6px; color: var(--pt-200); font-size: 14px; font-weight: 500; transition: color 0.16s ease; }
+.landing-root .mx-link:hover, .landing-root a:hover .mx-link { color: var(--pt-accent); }
+
+/* numbered platform cards */
+.landing-root .mx-num-card { background: var(--pt-950); transition: background 0.16s ease; }
+.landing-root .mx-num-card:hover { background: var(--pt-900); }
+.landing-root .mx-num { color: var(--pt-600); font-size: 13px; }
+
+/* long lines wrap like the install block instead of clipping behind the card */
+.landing-root .mx-demo-code, .landing-root .mx-demo-code code { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
