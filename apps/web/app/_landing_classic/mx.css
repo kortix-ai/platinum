@@ -101,3 +101,6 @@
 /* a coming product's stage: early access in the accent, planned quiet */
 .landing-root .mx-stage { font-size: 11px; padding: 2px 7px; border: 1px solid var(--pt-700); color: var(--pt-400); white-space: nowrap; }
 .landing-root .mx-stage[data-stage='Early access'] { border-color: var(--pt-accent); color: var(--pt-accent); }
+
+/* product illustrations (product-art.tsx): full width of the column, height from the 720 × 340 canvas */
+.landing-root .mx-art { display: block; width: 100%; height: auto; max-width: 960px; }

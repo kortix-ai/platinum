@@ -35,9 +35,6 @@ export default async function Home() {
       (Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)]),
     ),
   ) as Record<Tab, string>;
-  const workloadHtml = Object.fromEntries(
-    await Promise.all(WORKLOADS.map(async (w) => [w.id, await highlight(w.code, w.lang)])),
-  ) as Record<string, string>;
 
   return (
     <div
@@ -163,19 +160,17 @@ export default async function Home() {
       <RightPane blog={hasPosts}>
         {/* ── HERO (Modal-style: headline, line, two buttons, then the products as rows) ── */}
         <section id="readme" className="px-6 sm:px-10 lg:px-14 pt-20 pb-16" style={{ scrollMarginTop: 60 }}>
-          <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Self-hosted or hosted</div>
+          <div className="mx-eyebrow mb-6"><b>●</b>&nbsp; Open source · Hosted or on your machines</div>
           <h1 className="mx-h1" style={{ maxWidth: 860 }}>
-            Building blocks for AI infrastructure.
+            The open cloud for AI agents.
             <span className="mx-h1-sub">In your cloud or ours.</span>
           </h1>
           <p className="mx-sub mt-6" style={{ maxWidth: 620 }}>
-            The self-hosted sandbox cloud for AI agents: micro-VM sandboxes, volumes, browsers, CI runners and
-            an AI gateway, on one API.
+            Sandboxes, volumes, browsers, CI runners and an AI gateway for your agents, on one API. Open source:
+            use our cloud today, or run the same platform on your own machines.
           </p>
           <div className="mt-9 flex flex-wrap gap-3">
             <CopyPromptButton />
-            <a href="/docs" className="mx-btn mx-btn-ghost">Read the docs</a>
-            <a href="https://github.com/kortix-ai/platinum" target="_blank" rel="noopener noreferrer" className="mx-btn mx-btn-ghost">Self-host it</a>
           </div>
           <div className="mx-rows mt-14" style={{ maxWidth: 900 }}>
             {WORKLOADS.map((w) => (
@@ -196,7 +191,7 @@ export default async function Home() {
             One platform, one API and one bill. Every product runs in its own hardware-isolated micro-VM.
           </p>
         </section>
-        {WORKLOADS.map((w) => <ProductSection key={w.id} w={w} html={workloadHtml[w.id]} />)}
+        {WORKLOADS.map((w) => <ProductSection key={w.id} w={w} />)}
         <section id="more" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="mx-eyebrow mb-4">More products</div>
           <h2 className="mx-h2" style={{ maxWidth: 760 }}>Coming next.</h2>
