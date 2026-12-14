@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "restore-exec-priority",
   "pr": 4571,
-  "commit": "94d3a78a6f93a65224fa6f80f0cac5eb8c3bb15b",
+  "commit": "828a6a247f79a274d3584e6c74ec557eefd85a45",
   "claim": "With flags.restore_exec_priority a fresh sandbox's commands outrank restores on a CPU-saturated host: a 109 ms command took 113 ms p50, not 214, on a busy Dev host.",
   "metrics": [
     {
@@ -78,7 +78,7 @@
     {
       "id": "hosts/host-agent/cmd/host-agent/exec_priority_test.go",
       "kind": "unit",
-      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -run 'ExecPriority|BoostedCPUWeight|RestoreCPUHeadroom|CloneHygiene|LiveResize|Resize|CaptureFreeze' -count=1 ./cmd/host-agent/",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -run 'ExecPriority|BoostedCPUWeight|RestoreCPUHeadroom|CloneHygiene|LiveResize|Resize|CaptureFreeze' -count=1 ./cmd/host-agent/ (11 exec priority tests, also -count=3)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "holdExecPriority a no-op and its defer removed from the /v1/vsock-rpc/ handler: 4 FAIL, BoostsWhileAnRPCRuns 'cpu.weight while an RPC runs = 100, want 1000', WindowEndPutsBackAHeldBoost 'cpu.weight = 200, want 2000', SweepExecPriorityPutsBackALeftBoost 'the sweep ended a held boost', Wiring 'the relay must hold exec priority before it dials the guest'."
@@ -94,7 +94,7 @@
     {
       "id": "verify/giga/checks_sandbox_exec_priority.py::sandbox.first_exec_priority",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_sandbox_exec_priority: 7 pass (the registered check run end to end against a fake control plane and host journal: with the agent's exec-priority line it passes, 3 restores; without it it fails; no restore or no host access skips; the override is put back each time). The live run is the lane's per-PR dynamic run of this head and the pre-prod gate.",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_exec_priority: 8 pass. The registered check runs end to end against a fake control plane and host journal: with the agent's line it passes (3 restores), without it it fails, a cold template falls back to browser restores, no restore or an unread journal skips, the override is put back each time. Live: the lane's per-PR dynamic run of this head and the pre-prod gate.",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "A host journal with the restore's TOTAL line and no exec-priority line (the setting off, or an agent without exec_priority.go): Fail 'sbx_T1: its host-agent logged no exec-priority line while its commands ran'; on main the check module does not exist."
@@ -103,9 +103,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "94d3a78a6f93a65224fa6f80f0cac5eb8c3bb15b",
+      "commit": "828a6a247f79a274d3584e6c74ec557eefd85a45",
       "result": "pass",
-      "detail": "On this commit: host-agent tests above pass under go1.26.10 with -race (3 runs of the new ones), go vet and gofmt clean; apps/api 71 tests pass and tsc --noEmit exits 0 (bun 1.4.2); all 172 verify/giga test modules pass.",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race, go vet and gofmt clean; apps/api 71 tests pass and tsc --noEmit exits 0 (bun 1.4.2); the 172 verify/giga test modules passed on 94d3a78a6 and the changed module (8 tests) on this commit.",
       "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit; the tests.yml giga module loop run locally"
     }
   ],
