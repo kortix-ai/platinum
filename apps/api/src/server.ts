@@ -60,7 +60,8 @@ import { oidcRoute } from './oidc/routes';
 import { sandboxesRoute } from './api/sandboxes';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
-import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
+import { isS3Host, startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
+import { volumeOperationRequest } from './volumeOperations';
 import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
@@ -4289,6 +4290,13 @@ const server = Bun.serve(scopeServe({
       // handshake (no Sec-WebSocket-Key, wrong version): the caller's, not ours.
       return ok ? (undefined as any) : new Response(JSON.stringify({ error: 'invalid websocket handshake', code: 'bad_request' }),
         { status: 400, headers: { 'content-type': 'application/json' } });
+    }
+    // A volume request that names a view or an action becomes the request for the
+    // route that serves it (volumeOperations.ts), here and not in a middleware, so
+    // every gate sees one route. Never on an S3 host, where every path is a bucket's.
+    if (!isS3Host(req.headers.get('host') ?? url.host)) {
+      const served = volumeOperationRequest(reqWithPeer);
+      if (served !== reqWithPeer) { bindServerRequest(served, req); reqWithPeer = served; }
     }
     return app.fetch(reqWithPeer, srv);
   }),

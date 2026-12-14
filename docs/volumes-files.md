@@ -66,9 +66,9 @@ On a Drive, put larger files through a mount ([on your machine](volumes-mount.md
 On a Drive, make a symbolic link, or change a file's mode or modification time without rewriting it. Disks answer `422 block_unsupported`.
 
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/files/symlink" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data/files?action=symlink" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"path": "/bin/latest", "target": "run.sh"}'
-curl -X PATCH "$PT_API_URL/v1/volumes/data/files" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data/files?action=attributes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"path": "/bin/run.sh", "mode": "755", "mtime_ms": 1700000000000}'
 ```
 
@@ -200,7 +200,7 @@ Sync a bucket by naming it at volume create. Platinum tests the keys, imports th
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"name": "datasets", "source": {"provider": "aws", "bucket": "my-bucket", "prefix": "train/",
        "region": "eu-west-1", "access_key_id": "…", "secret_access_key": "…"}}'
-curl -X POST "$PT_API_URL/v1/volumes/datasets/source/sync" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/datasets/source?action=sync" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"direction": "export"}'
 ```
 

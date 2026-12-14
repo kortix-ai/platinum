@@ -21,6 +21,7 @@ import {
   HEADER_PARAMS,
   WILDCARD_OPERATIONS,
 } from './registry';
+import { isLegacyVolumeOperation, volumeOperationSpecs } from './volumes';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -179,12 +180,6 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/sandboxes/{id}/secrets':        'List secrets bound to a sandbox',
   'PUT /v1/sandboxes/{id}/secrets':        'Bind or update secrets on a sandbox',
   'DELETE /v1/sandboxes/{id}/secrets/{alias}': 'Unbind a secret from a sandbox',
-  'GET /v1/sandboxes/{id}/volumes':        'List volumes mounted on a sandbox',
-  'GET /v1/sandboxes/{id}/volumes/{mount}': 'Get a mounted volume\'s status',
-  'POST /v1/sandboxes/{id}/volumes/{mount}': 'Attach a volume to a sandbox',
-  'DELETE /v1/sandboxes/{id}/volumes/{mount}': 'Detach a volume from a sandbox',
-  'POST /v1/sandboxes/{id}/volumes/{mount}/commit': 'Commit a mounted Disk\'s changes',
-  'POST /v1/sandboxes/{id}/volumes/{mount}/pull': 'Pull latest committed volume state into a mount',
   'POST /v1/sandboxes/{id}/runner/finish': 'Finish and tear down a CI runner sandbox',
   'POST /v1/sandboxes/{id}/move':          'Retired (returns 410 Gone)',
   'PUT /v1/sandboxes/{id}/files/atomic':   'Atomically write a file (write temp + rename)',
@@ -206,60 +201,23 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/templates/{id}/materialize':   'Materialize a template onto a host in a region',
   'POST /v1/templates/{id}/cancel':        'Cancel an in-progress template build',
 
-  // Volumes
-  'GET /v1/volumes':                       'List volumes',
-  'POST /v1/volumes':                      'Create a Drive or a Disk',
-  'GET /v1/volumes/limits':                'Get organization volume quotas and limits',
-  'POST /v1/volumes/s3-credentials':       'Mint S3-compatible credentials for volumes',
-  'POST /v1/volumes/sources/test':         'Test connectivity to an external S3/R2/GCS bucket',
-  'GET /v1/volumes/{v}':                   'Get volume details',
-  'PUT /v1/volumes/{v}':                   'Create or get a named volume (idempotent)',
-  'PATCH /v1/volumes/{v}':                 'Update volume name, sync mode, durability or retention',
-  'DELETE /v1/volumes/{v}':                'Delete a volume',
-  'POST /v1/volumes/{v}/commit':           'Commit a volume\'s current state',
-  'GET /v1/volumes/{v}/commits':           'List volume commit history',
-  'GET /v1/volumes/{v}/commits/{ref}':     'Get a single volume commit by ID or tag',
-  'GET /v1/volumes/{v}/conflicts':         'List sync or merge conflicts on a volume',
-  'GET /v1/volumes/{v}/diff':              'Diff two commits on a volume',
-  'POST /v1/volumes/{v}/fork':             'Fork a volume (copy-on-write)',
-  'POST /v1/volumes/{v}/restore':          'Restore a volume to an earlier commit',
-  'GET /v1/volumes/{v}/health':            'Check volume replication and storage health',
-  'POST /v1/volumes/{v}/heartbeat':        'Extend a temporary volume\'s lease',
-  'GET /v1/volumes/{v}/mounts':            'List active mounts for a volume',
-  'GET /v1/volumes/{v}/mounts/{mount}/wait': 'Wait for a volume mount to reach a state',
-  'GET /v1/volumes/{v}/wait':              'Wait for a volume to become ready',
-  'GET /v1/volumes/{v}/usage':             'Get volume storage usage',
-  'GET /v1/volumes/{v}/tags':              'List tags on a volume',
-  'PUT /v1/volumes/{v}/tags/{tag}':        'Create or move a tag on a volume commit',
-  'DELETE /v1/volumes/{v}/tags/{tag}':     'Delete a volume tag',
-  'POST /v1/volumes/{v}/redactions':       'Redact commits from a volume\'s history',
-  'GET /v1/volumes/{v}/redactions/{id}':   'Get status of a volume redaction job',
-  'GET /v1/volumes/{v}/s3-config':         'Get S3 CORS, lifecycle and upload settings for a volume',
-  'PUT /v1/volumes/{v}/s3-config':         'Replace S3 CORS, lifecycle and upload settings for a volume',
-  'PATCH /v1/volumes/{v}/s3-config':       'Update S3 CORS, lifecycle or upload settings for a volume',
-  'GET /v1/volumes/{v}/source':            'Get external bucket sync configuration',
-  'POST /v1/volumes/{v}/source':           'Connect an external S3/R2/GCS bucket to a volume',
-  'DELETE /v1/volumes/{v}/source':         'Disconnect the external bucket from a volume',
-  'POST /v1/volumes/{v}/source/test':      'Test the connected external bucket',
-  'POST /v1/volumes/{v}/source/sync':      'Start an import, export or verify sync run',
-  'POST /v1/volumes/{v}/source/cancel':    'Cancel an active bucket sync run',
-  'GET /v1/volumes/{v}/source/runs':       'List bucket sync runs for a volume',
-  'GET /v1/volumes/{v}/files':             'List files in a volume directory',
-  'PATCH /v1/volumes/{v}/files':           'Update file or directory permissions and mtime (Drives)',
-  'DELETE /v1/volumes/{v}/files':          'Delete a file or directory from a volume',
-  'GET /v1/volumes/{v}/files/content':     'Download a file from a volume',
-  'PUT /v1/volumes/{v}/files/content':     'Upload a file directly to a volume',
-  'GET /v1/volumes/{v}/files/stat':        'Stat a path in a volume',
-  'POST /v1/volumes/{v}/files/folder':     'Create a folder in a volume',
-  'POST /v1/volumes/{v}/files/copy':       'Copy a file or folder within a volume',
-  'POST /v1/volumes/{v}/files/move':       'Move or rename a file or folder within a volume',
-  'POST /v1/volumes/{v}/files/symlink':    'Create or replace a symlink in a Drive',
-  'GET /v1/volumes/{v}/files/usage':       'Get file count and byte size under a volume path',
-  'GET /v1/volumes/{v}/files/upload':      'List active chunked uploads on a volume',
-  'POST /v1/volumes/{v}/files/upload':     'Start a chunked file upload to a volume',
-  'PUT /v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}': 'Upload a content-addressed block for a chunked upload',
-  'POST /v1/volumes/{v}/files/upload/{uploadId}/commit': 'Commit a chunked upload into the volume',
-  'DELETE /v1/volumes/{v}/files/upload/{uploadId}': 'Abort an active chunked upload',
+  // Volumes (the public operations, volumeOperations.ts)
+  'GET /v1/volumes':                           'List volumes, or read the volume limits',
+  'POST /v1/volumes':                          'Create a Drive or a Disk',
+  'GET /v1/volumes/{v}':                       'Read a volume: details, usage, mounts, versions, bucket',
+  'PATCH /v1/volumes/{v}':                     'Update a volume: name, durability or retention',
+  'DELETE /v1/volumes/{v}':                    'Delete a volume',
+  'POST /v1/volumes/{v}':                      'Act on a volume: save, restore, fork, convert, tag',
+  'GET /v1/volumes/{v}/files':                 'List files, or read one entry or the size of a folder',
+  'POST /v1/volumes/{v}/files':                'Copy or move files, or create a folder or a link',
+  'DELETE /v1/volumes/{v}/files':              'Delete a file or folder',
+  'GET /v1/volumes/{v}/files/content':         'Download a file',
+  'PUT /v1/volumes/{v}/files/content':         'Upload a file',
+  'POST /v1/volumes/{v}/source':               'Connect, test, sync or disconnect a bucket',
+  'POST /v1/volumes/s3-credentials':           'Mint S3 credentials for volumes',
+  'GET /v1/sandboxes/{id}/volumes':            'List the volumes a sandbox mounts',
+  'POST /v1/sandboxes/{id}/volumes/{mount}':   'Attach a volume, or save or refresh its mount',
+  'DELETE /v1/sandboxes/{id}/volumes/{mount}': 'Detach a volume from a sandbox',
 
   // Browsers
   'GET /v1/browsers':                      'List browser sessions',
@@ -413,15 +371,18 @@ export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
 
 export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
+  const volumeOps = volumeOperationSpecs({ bodies: REQUEST_BODIES, responses: RESPONSES, query: QUERY_PARAMS });
   for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
     const key = `${method} ${path}`;
+    // Served, not advertised: a public volume operation stands for it (volumeOperations.ts).
+    if (isLegacyVolumeOperation(key)) continue;
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
-    const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
-    const reqBody = REQUEST_BODIES[key];
+    const parameters = [...pathParams, ...(volumeOps[key]?.query ?? QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
+    const reqBody = volumeOps[key]?.body ?? REQUEST_BODIES[key];
     // Responses: typed from the registry when present, else the generic 200.
-    const registered = RESPONSES[key];
+    const registered = volumeOps[key]?.responses ?? RESPONSES[key];
     const responses: Record<string, unknown> = {};
     if (registered) {
       for (const [status, schema] of Object.entries(registered)) {

@@ -18,6 +18,7 @@ import {
   RESPONSE_MEDIA_TYPES,
   HEADER_PARAMS,
 } from '../src/openapi/registry';
+import { isLegacyVolumeOperation } from '../src/openapi/volumes';
 
 const OUT = new URL('../openapi.codegen.json', import.meta.url).pathname;
 const check = process.argv.includes('--check');
@@ -64,6 +65,8 @@ for (const key of keys) {
 
   (paths[path] ??= {})[m] = {
     operationId: opId(method, path),
+    // Published SDKs call it and it keeps answering; a public volume operation stands for it.
+    ...(isLegacyVolumeOperation(key) ? { deprecated: true } : {}),
     ...(parameters.length ? { parameters } : {}),
     ...(body ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: body } } } } : {}),
     ...(secured ? { security: [{ bearerAuth: [] }] } : {}),

@@ -315,6 +315,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1SandboxesIdVolumesMount"];
         put?: never;
         post: operations["postV1SandboxesIdVolumesMount"];
@@ -364,6 +365,7 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1VolumesV"];
+        /** @deprecated */
         put: operations["putV1VolumesV"];
         post?: never;
         delete: operations["deleteV1VolumesV"];
@@ -385,6 +387,7 @@ export interface paths {
         delete: operations["deleteV1VolumesVFiles"];
         options?: never;
         head?: never;
+        /** @deprecated */
         patch: operations["patchV1VolumesVFiles"];
         trace?: never;
     };
@@ -398,6 +401,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /** @deprecated */
         delete: operations["deleteV1VolumesVFilesUploadUploadId"];
         options?: never;
         head?: never;
@@ -411,9 +415,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVSource"];
         put?: never;
         post: operations["postV1VolumesVSource"];
+        /** @deprecated */
         delete: operations["deleteV1VolumesVSource"];
         options?: never;
         head?: never;
@@ -428,8 +434,10 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        /** @deprecated */
         put: operations["putV1VolumesVTagsTag"];
         post?: never;
+        /** @deprecated */
         delete: operations["deleteV1VolumesVTagsTag"];
         options?: never;
         head?: never;
@@ -1163,6 +1171,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesLimits"];
         put?: never;
         post?: never;
@@ -1179,6 +1188,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVCommits"];
         put?: never;
         post?: never;
@@ -1195,6 +1205,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVCommitsRef"];
         put?: never;
         post?: never;
@@ -1211,8 +1222,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVConvert"];
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVConvert"];
         delete?: never;
         options?: never;
@@ -1227,6 +1240,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVDiff"];
         put?: never;
         post?: never;
@@ -1259,6 +1273,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVFilesStat"];
         put?: never;
         post?: never;
@@ -1275,8 +1290,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVFilesUpload"];
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesUpload"];
         delete?: never;
         options?: never;
@@ -1291,6 +1308,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVFilesUsage"];
         put?: never;
         post?: never;
@@ -1307,6 +1325,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVHealth"];
         put?: never;
         post?: never;
@@ -1323,6 +1342,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVMounts"];
         put?: never;
         post?: never;
@@ -1339,6 +1359,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVMountsMountWait"];
         put?: never;
         post?: never;
@@ -1355,6 +1376,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVRedactionsId"];
         put?: never;
         post?: never;
@@ -1371,12 +1393,15 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVS3config"];
+        /** @deprecated */
         put: operations["putV1VolumesVS3config"];
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
+        /** @deprecated */
         patch: operations["patchV1VolumesVS3config"];
         trace?: never;
     };
@@ -1387,6 +1412,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVSourceRuns"];
         put?: never;
         post?: never;
@@ -1403,6 +1429,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVTags"];
         put?: never;
         post?: never;
@@ -1419,6 +1446,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVUsage"];
         put?: never;
         post?: never;
@@ -1435,6 +1463,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @deprecated */
         get: operations["getV1VolumesVWait"];
         put?: never;
         post?: never;
@@ -2029,6 +2058,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1SandboxesIdVolumesMountCommit"];
         delete?: never;
         options?: never;
@@ -2045,6 +2075,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1SandboxesIdVolumesMountPull"];
         delete?: never;
         options?: never;
@@ -2237,6 +2268,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesSourcesTest"];
         delete?: never;
         options?: never;
@@ -2253,6 +2285,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVCommit"];
         delete?: never;
         options?: never;
@@ -2269,6 +2302,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesCopy"];
         delete?: never;
         options?: never;
@@ -2285,6 +2319,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesFolder"];
         delete?: never;
         options?: never;
@@ -2301,6 +2336,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesMove"];
         delete?: never;
         options?: never;
@@ -2317,6 +2353,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesSymlink"];
         delete?: never;
         options?: never;
@@ -2333,6 +2370,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFilesUploadUploadIdCommit"];
         delete?: never;
         options?: never;
@@ -2349,6 +2387,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVFork"];
         delete?: never;
         options?: never;
@@ -2365,6 +2404,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVHeartbeat"];
         delete?: never;
         options?: never;
@@ -2381,6 +2421,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVRedactions"];
         delete?: never;
         options?: never;
@@ -2397,6 +2438,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVRestore"];
         delete?: never;
         options?: never;
@@ -2413,6 +2455,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVSourceCancel"];
         delete?: never;
         options?: never;
@@ -2429,6 +2472,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVSourceSync"];
         delete?: never;
         options?: never;
@@ -2445,6 +2489,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @deprecated */
         post: operations["postV1VolumesVSourceTest"];
         delete?: never;
         options?: never;
@@ -2572,6 +2617,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
+        /** @deprecated */
         put: operations["putV1VolumesVFilesUploadUploadIdBlocksSha"];
         post?: never;
         delete?: never;

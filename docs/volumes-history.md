@@ -23,7 +23,7 @@ commits = vol.history(limit=20)["commits"]
 pt vol log data
 ```
 ```curl
-curl "$PT_API_URL/v1/volumes/data/commits?limit=20" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/data?view=commits&limit=20" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 A Disk commits each file API write and each mount commit. A Drive takes a version on its own once its writes settle. Call `vol.commit()` to take one now.
@@ -42,7 +42,7 @@ vol.tag("before-migration")
 pt vol tag data before-migration
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/volumes/data/tags/before-migration" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=tag&tag=before-migration" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{}'
 ```
 
@@ -62,7 +62,7 @@ vol.restore("before-migration")
 pt vol restore data before-migration
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=restore" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"to": "before-migration"}'
 ```
 
@@ -82,7 +82,7 @@ copy = vol.fork("data-experiment", at="before-migration")
 pt vol fork data data-experiment --at before-migration
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/fork" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=fork" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "data-experiment", "at": "before-migration"}'
 ```
 
@@ -141,9 +141,9 @@ curl -X PATCH "$PT_API_URL/v1/volumes/config" -H "Authorization: Bearer $PT_TOKE
 On a Disk, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
 
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"to": "before-migration", "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration"}'
-curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/data?view=commits&limit=1" -H "Authorization: Bearer $PT_TOKEN"
 # {"commits": [{"id": "vc_...", "kind": "restore", "author": {"kind": "api_key", ...},
 #   "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration", ...}]}
 ```
@@ -158,10 +158,10 @@ A redaction removes the content that one or more versions of a Disk added or cha
 
 ```curl
 # 1. See the plan. Nothing changes.
-curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=redact" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "dry_run": true}'
 # 2. Redact.
-curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=redact" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "confirm_data_loss": true}'
 # {"id": "vrd_...", "state": "done", "commits": ["vc_..."], "removed_paths": [{"commit_id": "vc_...", "paths": ["secret.env"]}],
 #  "plan": {"versions": [...], "holders": [...], "scrub": ["vc_..."], ...}, ...}
@@ -195,7 +195,7 @@ done = vol.redact(["vc_..."], reason="A credential was written by mistake", conf
 | `tag_not_found` | 404 | `untag` named a tag the volume does not have. |
 | `quota_exceeded` | 403 | The volume is at its tag limit (`limit: "tags"`), or the organization at its volume limit (`limit: "volumes"`). |
 | `block_unsupported` | 422 | A Disk restores whole. Leave out `path`. |
-| `version_redacted` | 410 | The version was redacted. Its files are deleted; only `GET /commits/{id}` reads its tombstone. |
+| `version_redacted` | 410 | The version was redacted. Its files are deleted; only `view=commit` reads its tombstone. |
 | `content_still_live` | 409 | A redaction found the content in a kept version as live data. `holders` names each version and path. |
 | `content_in_fork` | 409 | A fork in another volume holds the content a redaction removes. `forks` names them. |
 | `redaction_blocked` | 409 | Mounts, uploads, merges or unflushed saves hold versions a redaction changes. `blockers` lists them. |

@@ -91,6 +91,7 @@ import { S3ConfigError, parseS3Config, type S3Config } from '../vol/s3Config';
 import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential, validReadOnlyKeys } from '../vol/s3Credentials';
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
+import { selectorProblem } from '../volumeOperations';
 import { scopedVolumeIds } from '../volumeScope';
 import { internalVolume } from '../internalRequest';
 import { publicApiUrl } from '../publicUrl';
@@ -432,8 +433,21 @@ async function volumeGate(c: any, next: () => Promise<void>) {
   return next();
 }
 
+/**
+ * A view or an action that reaches its route was not served at ingress
+ * (volumeOperations.ts): it is none of the operation's, or lacks a value.
+ */
+const refuseUnknownSelector = async (c: any, next: () => Promise<void>) => {
+  const u = new URL(c.req.url);
+  const why = selectorProblem(c.req.method, u.pathname, u.search);
+  return why ? err(c, 400, 'bad_request', why) : next();
+};
+/** The route of an operation that is only its actions: the gate above has refused whatever gets here. */
+const namedByAction = (c: any) => err(c, 400, 'bad_request', 'action is required');
+
 export const volumesRoute = new Hono<Env>()
   .use('*', volumeGate)
+  .use('*', refuseUnknownSelector)
   // One pattern: Hono's `/:v/files/*` also matches `/:v/files`, and a second
   // `.use('/:v/files')` charged every list call twice.
   .use('/:v/files/*', fileRateGate)
@@ -851,6 +865,9 @@ export const volumesRoute = new Hono<Env>()
     void forgetVolumeObjects(vol.id).catch((e) => console.warn(`[volumes] S3 records of ${vol.id} not cleared: ${e?.message ?? e}`));
     return c.body(null, 204);
   }))
+
+  .post('/:v', namedByAction)
+  .post('/:v/files', namedByAction)
 
   // ── the volume as an S3 bucket (vol/s3Config.ts) ─────────────────────────
   // Its CORS rules, lifecycle rules, upload limits and public_read. PUT replaces the whole
@@ -2252,6 +2269,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
   .use('/:id/layout', sealedVolumeGate)
   .use('/:id/volumes', volumeGate)
   .use('/:id/volumes/*', volumeGate)
+  .use('/:id/volumes/*', refuseUnknownSelector)
   .use('/:id/volumes', runtimeVolumeGate)
   .use('/:id/volumes/*', runtimeVolumeGate)
 

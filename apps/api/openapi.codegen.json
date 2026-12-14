@@ -9192,6 +9192,7 @@
       },
       "get": {
         "operationId": "getV1SandboxesIdVolumesMount",
+        "deprecated": true,
         "parameters": [
           {
             "name": "id",
@@ -9776,6 +9777,7 @@
       },
       "put": {
         "operationId": "putV1VolumesV",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10065,6 +10067,7 @@
       },
       "patch": {
         "operationId": "patchV1VolumesVFiles",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10151,6 +10154,7 @@
     "/v1/volumes/{v}/files/upload/{uploadId}": {
       "delete": {
         "operationId": "deleteV1VolumesVFilesUploadUploadId",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10236,6 +10240,7 @@
     "/v1/volumes/{v}/source": {
       "delete": {
         "operationId": "deleteV1VolumesVSource",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10291,6 +10296,7 @@
       },
       "get": {
         "operationId": "getV1VolumesVSource",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10418,6 +10424,7 @@
     "/v1/volumes/{v}/tags/{tag}": {
       "delete": {
         "operationId": "deleteV1VolumesVTagsTag",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -10459,6 +10466,7 @@
       },
       "put": {
         "operationId": "putV1VolumesVTagsTag",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -14781,6 +14789,7 @@
     "/v1/volumes/limits": {
       "get": {
         "operationId": "getV1VolumesLimits",
+        "deprecated": true,
         "security": [
           {
             "bearerAuth": []
@@ -14916,6 +14925,7 @@
     "/v1/volumes/{v}/commits": {
       "get": {
         "operationId": "getV1VolumesVCommits",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -14993,6 +15003,7 @@
     "/v1/volumes/{v}/commits/{ref}": {
       "get": {
         "operationId": "getV1VolumesVCommitsRef",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15046,6 +15057,7 @@
     "/v1/volumes/{v}/convert": {
       "get": {
         "operationId": "getV1VolumesVConvert",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15079,6 +15091,7 @@
       },
       "post": {
         "operationId": "postV1VolumesVConvert",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15197,6 +15210,7 @@
     "/v1/volumes/{v}/diff": {
       "get": {
         "operationId": "getV1VolumesVDiff",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15569,6 +15583,7 @@
     "/v1/volumes/{v}/files/stat": {
       "get": {
         "operationId": "getV1VolumesVFilesStat",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15630,6 +15645,7 @@
     "/v1/volumes/{v}/files/upload": {
       "get": {
         "operationId": "getV1VolumesVFilesUpload",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15694,6 +15710,7 @@
       },
       "post": {
         "operationId": "postV1VolumesVFilesUpload",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15919,6 +15936,7 @@
     "/v1/volumes/{v}/files/usage": {
       "get": {
         "operationId": "getV1VolumesVFilesUsage",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -15980,6 +15998,7 @@
     "/v1/volumes/{v}/health": {
       "get": {
         "operationId": "getV1VolumesVHealth",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16143,6 +16162,7 @@
     "/v1/volumes/{v}/mounts": {
       "get": {
         "operationId": "getV1VolumesVMounts",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16189,6 +16209,7 @@
     "/v1/volumes/{v}/mounts/{mount}/wait": {
       "get": {
         "operationId": "getV1VolumesVMountsMountWait",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16300,6 +16321,7 @@
     "/v1/volumes/{v}/redactions/{id}": {
       "get": {
         "operationId": "getV1VolumesVRedactionsId",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16353,6 +16375,7 @@
     "/v1/volumes/{v}/s3-config": {
       "get": {
         "operationId": "getV1VolumesVS3config",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16413,6 +16436,7 @@
       },
       "patch": {
         "operationId": "patchV1VolumesVS3config",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16531,6 +16555,7 @@
       },
       "put": {
         "operationId": "putV1VolumesVS3config",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16630,6 +16655,7 @@
     "/v1/volumes/{v}/source/runs": {
       "get": {
         "operationId": "getV1VolumesVSourceRuns",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16676,6 +16702,7 @@
     "/v1/volumes/{v}/tags": {
       "get": {
         "operationId": "getV1VolumesVTags",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16722,6 +16749,7 @@
     "/v1/volumes/{v}/usage": {
       "get": {
         "operationId": "getV1VolumesVUsage",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -16788,6 +16816,7 @@
     "/v1/volumes/{v}/wait": {
       "get": {
         "operationId": "getV1VolumesVWait",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -19305,6 +19334,7 @@
     "/v1/sandboxes/{id}/volumes/{mount}/commit": {
       "post": {
         "operationId": "postV1SandboxesIdVolumesMountCommit",
+        "deprecated": true,
         "parameters": [
           {
             "name": "id",
@@ -19412,6 +19442,7 @@
     "/v1/sandboxes/{id}/volumes/{mount}/pull": {
       "post": {
         "operationId": "postV1SandboxesIdVolumesMountPull",
+        "deprecated": true,
         "parameters": [
           {
             "name": "id",
@@ -20403,6 +20434,7 @@
     "/v1/volumes/sources/test": {
       "post": {
         "operationId": "postV1VolumesSourcesTest",
+        "deprecated": true,
         "requestBody": {
           "content": {
             "application/json": {
@@ -20489,6 +20521,7 @@
     "/v1/volumes/{v}/commit": {
       "post": {
         "operationId": "postV1VolumesVCommit",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -20635,6 +20668,7 @@
     "/v1/volumes/{v}/files/copy": {
       "post": {
         "operationId": "postV1VolumesVFilesCopy",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -20718,6 +20752,7 @@
     "/v1/volumes/{v}/files/folder": {
       "post": {
         "operationId": "postV1VolumesVFilesFolder",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -20823,6 +20858,7 @@
     "/v1/volumes/{v}/files/move": {
       "post": {
         "operationId": "postV1VolumesVFilesMove",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -20911,6 +20947,7 @@
     "/v1/volumes/{v}/files/symlink": {
       "post": {
         "operationId": "postV1VolumesVFilesSymlink",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -20974,6 +21011,7 @@
     "/v1/volumes/{v}/files/upload/{uploadId}/commit": {
       "post": {
         "operationId": "postV1VolumesVFilesUploadUploadIdCommit",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21115,6 +21153,7 @@
     "/v1/volumes/{v}/fork": {
       "post": {
         "operationId": "postV1VolumesVFork",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21171,6 +21210,7 @@
     "/v1/volumes/{v}/heartbeat": {
       "post": {
         "operationId": "postV1VolumesVHeartbeat",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21206,6 +21246,7 @@
     "/v1/volumes/{v}/redactions": {
       "post": {
         "operationId": "postV1VolumesVRedactions",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21365,6 +21406,7 @@
     "/v1/volumes/{v}/restore": {
       "post": {
         "operationId": "postV1VolumesVRestore",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21439,6 +21481,7 @@
     "/v1/volumes/{v}/source/cancel": {
       "post": {
         "operationId": "postV1VolumesVSourceCancel",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21494,6 +21537,7 @@
     "/v1/volumes/{v}/source/sync": {
       "post": {
         "operationId": "postV1VolumesVSourceSync",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -21574,6 +21618,7 @@
     "/v1/volumes/{v}/source/test": {
       "post": {
         "operationId": "postV1VolumesVSourceTest",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",
@@ -22001,6 +22046,7 @@
     "/v1/volumes/{v}/files/upload/{uploadId}/blocks/{sha}": {
       "put": {
         "operationId": "putV1VolumesVFilesUploadUploadIdBlocksSha",
+        "deprecated": true,
         "parameters": [
           {
             "name": "v",

@@ -84,7 +84,7 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "builds", "type": "block"}'
-curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=open" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{}'
 ```
 
@@ -216,9 +216,9 @@ pt vol pull $SBX:/data
 # Inside the sandbox, name the mount path only: pt vol commit /data
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/commit" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID?action=commit" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID?action=pull" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
@@ -250,9 +250,9 @@ pt vol convert data shared --wait
 pt vol convert data            # the latest conversion
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/data/convert" \
+curl -X POST "$PT_API_URL/v1/volumes/data?action=convert" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"to": "shared"}'
-curl "$PT_API_URL/v1/volumes/data/convert" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/data?view=conversion" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 When `state` is `done`, `result` says how it ended:
@@ -334,7 +334,7 @@ A full volume behaves like a full disk inside the sandbox. The limits of the fil
 | `already_block` | 409 | Convert to a Disk: the volume is already a Disk. |
 | `too_large` | 409 | Convert to a Disk: the Drive holds more than the organization's largest Disk takes. |
 | `block_head_gone` | 409 | Convert to a Disk: the Disk version the volume was converted from is gone. |
-| `convert_in_progress` | 409 | A conversion of this volume is running, either way. Read it with `GET …/convert`. |
+| `convert_in_progress` | 409 | A conversion of this volume is running, either way. Read it with `view=conversion`. |
 | `volume_not_ready` | 503 | Move to a Drive: the volume is still being created. Retry. |
 
 The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExceededError`.
@@ -348,5 +348,6 @@ A volume bills for the data it stores, its history included, until you delete it
 - [Volume files and S3](volumes-files.md): read and write files without a sandbox, use any S3 client, sync a bucket
 - [Mount a volume on your machine](volumes-mount.md): a volume as a folder on Linux or macOS
 - [Volume history](volumes-history.md): browse versions, tag, restore and fork
+- [Volumes API](volumes-api.md): every volume operation, with the earlier paths
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
 - [CLI](cli.md): every `pt vol` command

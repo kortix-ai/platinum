@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-api-16",
+  "pr": 4548,
+  "commit": "150411e9c56927f790f37cc21aca863846816471",
+  "claim": "The public API reference lists 16 volume operations instead of 61, and every earlier volume route still answers as it did.",
+  "metrics": [
+    {
+      "name": "public_volume_operations",
+      "unit": "operations",
+      "before": 61,
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "method and path pairs under /v1/volumes and /v1/sandboxes/{id}/volumes in GET /openapi.json, the parent commit and this one; api.platinum.dev answered 61 on 2026-12-14"
+    },
+    {
+      "name": "views_and_actions_matching_their_earlier_route",
+      "unit": "choices",
+      "after": 46,
+      "n": 46,
+      "where": "local",
+      "source": "bun test src/volumeOperations.full.int.test.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_operations.py::volume.operations",
+      "kind": "giga",
+      "command": "python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the parent commit: 61 public volume operations, at most 16."
+    },
+    {
+      "id": "apps/api/src/volumeOperations.full.int.test.ts",
+      "kind": "integration",
+      "command": "bun test src/volumeOperations.full.int.test.ts (whole server, real API keys, local Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "It imports the operations table, which the parent commit does not have."
+    },
+    {
+      "id": "apps/api/src/volumeOperations.test.ts",
+      "kind": "unit",
+      "command": "bun test src/volumeOperations.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "It imports the operations table, which the parent commit does not have."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "150411e9c56927f790f37cc21aca863846816471",
+      "source": "python3 giga.py run --target local --check volume.operations (whole server on 127.0.0.1 with local Postgres and a real sharedfs metad, memory store)",
+      "result": "pass",
+      "detail": "On a Drive: save, tag, folder, move, symlink, attributes, restore and untag through actions; tags, commit, commits, stat and limits views equal their earlier routes. 16 operations in the served spec."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The check on the test lane or any deployed control plane",
+      "why": "The PR is a draft that waits for a decision, and nothing from it is deployed."
+    },
+    {
+      "what": "Disk file writes, copies, bucket syncs and live sandbox mounts through the new forms",
+      "why": "They need a host and object storage. Without them both forms give the same refusal."
+    }
+  ],
+  "rollback": "Revert the commit. No stored data, migration or flag is involved, and every earlier route is untouched."
+}
