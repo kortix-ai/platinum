@@ -1,6 +1,6 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.13.5
 
 ### Changed
 - The `GET /v1/me` read before a fresh client's first region-less create asks every host of the region map at once
