@@ -161,3 +161,4 @@ Never put a credential, a token or private account data in `User-Agent`. The ful
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) measures one snapshot with a fresh clone per rollout.
 - [Background agents](/blog/background-agents-infrastructure) runs agents in parallel, each in its own sandbox.
 - [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents) runs model-written code away from the host.
+- [Hosted MCP code sandbox](/blog/hosted-mcp-server-code-sandbox): follow an HTTP tool call and choose local or hosted transport.

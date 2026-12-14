@@ -63,3 +63,4 @@ Vendor startup claims are not comparable measurements. Cloudflare says cold star
 - [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): compare file visibility and follow a production handoff between sandboxes.
 - [What a stopped sandbox keeps](/blog/stop-keeps-memory): follow a running process through stop and start.
 - [Cloudflare Sandbox alternatives](/blog/cloudflare-sandbox-alternatives): compare idle lifecycle behavior for agent workloads.
+- [Hosted MCP code sandbox](/blog/hosted-mcp-server-code-sandbox): compare local stdio with a hosted HTTP endpoint and follow a production code call.
