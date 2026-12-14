@@ -1,0 +1,63 @@
+"""Offline controls for the live lane check; not a claim of a live VMM crash run."""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import checks_ch_exit as c
+from core import Fail, Skip, REGISTRY
+
+
+class CHExitCheck(unittest.TestCase):
+    def ctx(self, evidence="pid=123 exit status 0", severity="error"):
+        ctx = Mock()
+        ctx.t = SimpleNamespace(api="http://lane.invalid", meta={"lane": True}, allow=("destructive",))
+        ctx.run_id = "owned"
+        ctx.create.return_value = ("sbx_owned", 1)
+        def req(method, path, body=None, **kw):
+            if method == "PUT":
+                return 200, {"old": False}, 1
+            if method == "POST":
+                return 502, {}, 1  # poweroff kills the exec transport
+            return 200, [{"kind": "ch_died", "severity": severity, "context": {"chExit": evidence}}], 1
+        ctx.req.side_effect = req
+        return ctx
+
+    def run_check(self, ctx):
+        with patch.object(c, "_admin_key", return_value="synthetic-test-key"), patch.object(c.time, "sleep"), \
+                patch.object(c.g, "state_of", return_value="failed-start"):
+            c.ch_exit_evidence(ctx)
+
+    def test_registered_serial_destructive(self):
+        spec = REGISTRY["hosts.ch_exit_evidence"]
+        self.assertEqual((spec.kind, spec.cost, spec.serial), ("correctness", "destructive", True))
+
+    def test_reads_only_its_created_guest_and_restores_flag(self):
+        ctx = self.ctx()
+        self.run_check(ctx)
+        ctx.create.assert_called_once_with(name="pdev-krtx-3466-owned")
+        ctx.metric.assert_any_call("retained_exit_status_fields", 1)
+        self.assertEqual(ctx.req.call_args.args[:3], ("PUT", "/internal/admin/config/flags.ch_exit_evidence", {"value": False}))
+        self.assertTrue(any("/sandboxes/sbx_owned/events" in x.args[1] for x in ctx.req.call_args_list))
+
+    def test_missing_oversized_or_non_status_evidence_fails_and_restores(self):
+        for evidence in (None, "x" * 257, "unrelated"):
+            with self.subTest(evidence=evidence):
+                ctx = self.ctx(evidence)
+                with self.assertRaises(Fail):
+                    self.run_check(ctx)
+                self.assertEqual(ctx.req.call_args.args[2], {"value": False})
+
+    def test_a_muted_page_fails(self):
+        with self.assertRaises(Fail):
+            self.run_check(self.ctx(severity="warn"))
+
+    def test_never_mutates_prod_or_a_shared_dev_target(self):
+        for api, meta in (("https://api.platinum.dev", {"lane": True}), ("https://api-dev.platinum.dev", {})):
+            ctx = self.ctx(); ctx.t.api, ctx.t.meta = api, meta
+            with self.assertRaises(Skip):
+                self.run_check(ctx)
+            ctx.req.assert_not_called(); ctx.create.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

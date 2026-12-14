@@ -48,6 +48,13 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "Omitting result.chExit produced 3 failures for clean exit 0, failed exit 7 and SIGTERM; the fixed producer passes, including recovered/unknown."
+    },
+    {
+      "id": "verify/giga/checks_ch_exit.py::hosts.ch_exit_evidence",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_ch_exit.py -v (offline runner controls only; live dedicated-lane check not run in this session)",
+      "result": "pass",
+      "fails_without_change": false
     }
   ],
   "eval": [
@@ -68,8 +75,8 @@
   ],
   "not_measured": [
     {
-      "what": "dynamic test of a real hypervisor crash on the load lane",
-      "why": "Tenant API has no safe VMM crash control or host-authenticated completion credential. Adding either would widen authority for a diagnostic. Real subprocess and real internal-route tests cover the two sides locally."
+      "what": "dynamic test live execution: hosts.ch_exit_evidence",
+      "why": "Registered destructive serial lane check creates and powers off only its own guest, reads its durable event and restores the flag. This session has no dedicated lane or admin credential; only its offline controls and the real local route ran."
     },
     {
       "what": "pre-prod gate and deployed changed-behavior eval",
@@ -81,7 +88,7 @@
     },
     {
       "what": "latency and throughput effect",
-      "why": "No latency or throughput optimization claimed. The completion gains one bounded optional string only when enabled."
+      "why": "No latency or throughput claim. The completion gains 1 bounded optional string only when enabled."
     }
   ],
   "rollback": "Set flags.ch_exit_evidence=false through the admin config API; revert this PR through main if needed. No migration or lifecycle change.",
