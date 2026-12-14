@@ -1,0 +1,44 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-disk-labels",
+  "pr": 4540,
+  "commit": "ca4666b82aac0fe2c91d92dec45f8a6b75fa2fc9",
+  "claim": "volume_list names a sharedfs volume Drive and a block volume Disk even when both use drive sync.",
+  "metrics": [
+    {
+      "name": "mcp_volume_labels",
+      "unit": "labels",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py mcp (local Ctx calling checks_mcp_volume_labels.volume_labels with the in-memory MCP client over a loopback adapter on port 3194 and two REST fixtures, sharedfs and block with sync_mode drive)"
+    }
+  ],
+  "tests": [
+    {
+      "kind": "giga",
+      "id": "verify/giga/checks_mcp_volume_labels.py::mcp.volume_labels",
+      "command": "PYTHONPATH=verify/giga python3 ../run.py mcp (local Ctx calling checks_mcp_volume_labels.volume_labels with the in-memory MCP client over a loopback adapter on port 3194 and two REST fixtures, sharedfs and block with sync_mode drive)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Both rows on a00ac2b95 displayed the legacy sync mode drive instead of a product label."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ca4666b82aac0fe2c91d92dec45f8a6b75fa2fc9",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py mcp (local Ctx calling checks_mcp_volume_labels.volume_labels with the in-memory MCP client over a loopback adapter on port 3194 and two REST fixtures, sharedfs and block with sync_mode drive)",
+      "result": "pass",
+      "detail": "volume_list names a sharedfs volume Drive and a block volume Disk even when both use drive sync."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Deployed behavior",
+      "why": "The check ran locally against a development build with synthetic data before merge."
+    }
+  ],
+  "rollback": "Revert the naming change on main. No stored data changes."
+}
