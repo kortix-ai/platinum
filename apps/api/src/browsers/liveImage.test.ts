@@ -539,7 +539,8 @@ describe('the image\'s random state (guest/live-profile.cjs reseed), on a /proc 
 
   test('every flag in a process the restore keeps is set to 0, read as the processes are now, and a renderer\'s too; another program and pages that are no flag stay', () => {
     const root = fleet();
-    expect(lp.flagPages(root)).toEqual([{ pid: 100, kind: 'browser', pages: [0x10000] }, { pid: 101, kind: 'kept', pages: [0x20000, 0x21000] }]);
+    // In pid order: /proc's listing order is the filesystem's.
+    expect(lp.flagPages(root).sort((x: { pid: number }, y: { pid: number }) => x.pid - y.pid)).toEqual([{ pid: 100, kind: 'browser', pages: [0x10000] }, { pid: 101, kind: 'kept', pages: [0x20000, 0x21000] }]);
     // A utility process started at any time before, its flag set up late: found all the same.
     proc(root, 104, { args: ['--type=utility', '--utility-sub-type=storage.mojom.StorageService'], smaps: vm(0x30000, 1), words: { 0x30000: 1 } });
     expect(lp.reseedForkFlags(root)).toEqual({ ok: true, why: [], zeroed: 4, procs: 3, killed: 1 });
