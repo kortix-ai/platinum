@@ -17,8 +17,8 @@
 // WHICH CREATES. A create of the org's own (no browser, no runner VM, no Worker cell, no cross-org actor, no volume
 // locality of its own) of sandboxPreferHostsMinCpu vCPUs or more: an API, SDK or compat create, and the org's own
 // sandbox warm-pool fills of such a size (so claims find them there). The threshold is 2 at the least (config.ts
-// SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR), whatever is stored, so a 1 vCPU create never takes the preference: a burst of
-// small creates on one host is what the burst-spread pick exists to avoid. A claim from the org's sandbox warm pool
+// SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR), whatever is stored, so by size alone a 1 vCPU create never takes the
+// preference: a burst of small creates on one host is what the burst-spread pick exists to avoid. A claim from the org's sandbox warm pool
 // is not a placement and is unchanged. Unset or [] (the default): nothing changes, and the create path reads only
 // the org's config entry.
 //
@@ -27,7 +27,11 @@
 // noteCreateArrival, the adaptive burst detector: arrived and its spawn transaction not ended). A benchmark's or a
 // job's one-at-a-time creates are lone; a create that arrives while another of its org is in flight is in a burst
 // and is decided exactly as without the setting (its minimum alone, then today's ranking and the burst-spread pick),
-// so a 100-create burst never piles onto the preferred host: only its first create, which arrives alone, goes there.
+// so a burst sent at once does not pile onto the preferred host: its first create, which arrives alone, goes there
+// (one per control-plane process it reaches). The window ends with the spawn transaction, not the answer, so a
+// client that keeps a few creates going but rarely overlaps that window has most of its creates read as lone. The
+// org's own creates of every kind count as arrivals (browser creates and both warm pools' fills): they can only make
+// a create read as in a burst. With the setting, the org's sandbox warm-pool fills that are lone go there too.
 // Why: on the same pair of hosts a 1 vCPU SQLite workload ran a third the time on the 9950X3D (median 909 vs 3,186
 // ms) and a 1 vCPU rootfs small-file loop 4.6x the ops (1,122 vs 245 ops/s).
 //

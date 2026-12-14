@@ -2,7 +2,8 @@
 sandboxPreferHostsMinCpu and sandboxPreferHostsLone; unset everywhere by default).
 
 A plain create of the org's minimum vCPUs or more ranks the org's listed hosts first among the hosts placement would
-take anyway; a smaller create, and every 1 vCPU create whatever is stored, is placed as before. Nothing is fenced.
+take anyway; a smaller create, and every 1 vCPU create whatever minimum is stored, is placed as before (unless the org
+also has sandboxPreferHostsLone and the create is lone, below). Nothing is fenced.
 
 The check turns the preference on for its own org with the operator key (meta.admin_key_file): PATCH
 /internal/admin/org-overrides/<org> {"set": {"sandboxPreferHosts": [<host>], "sandboxPreferHostsMinCpu": <large>}},
@@ -21,7 +22,7 @@ placement.sandbox_prefer_hosts_lone: with sandboxPreferHostsLone as well, a LONE
 flight in the control plane) of any size takes the preference, while a create in a burst is placed as without it. The
 check makes LONE creates one after another, each waited to running (so each is alone), of the small size, under the
 minimum, and sends BURST creates of the same size at once. Every lone create must land on the preferred host; the burst
-creates must not all have followed the preference in both rounds (only a burst's first create arrives alone). The
+creates must not all have followed the preference in both rounds (a burst's first create arrives alone). The
 small size here carries 1 GiB more than the template's minimum, so no create matches a warm snapshot's shape (whose
 locality ranks above the preference).
 """
