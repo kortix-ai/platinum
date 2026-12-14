@@ -39,6 +39,13 @@
       "detail": "Linux Go 1.26.10 with the switch enabled in the test. The three shortest writer intervals were 400.9, 401.2 and 401.1 ms. Each run had at least three freezes.",
       "source": "cd hosts/host-agent && GOMAXPROCS=2 go test ./internal/vold -count=3 -run '^TestDriveFlushStorm' -v",
       "result": "pass"
+    },
+    {
+      "kind": "bench",
+      "commit": "6cd0e580db7fbe9f4a646e466427c242feeeab27",
+      "source": "cd hosts/host-agent && GOMAXPROCS=2 go test -c -race -o ../vold.race ./internal/vold && cd .. && TMPDIR=$(mktemp -d /dev/shm/kws-pace.XXXXXXXX) ./vold.race -test.v -test.run '^Test(DriveFlushStormLeavesTimeForWriters|FlushPaceHoldsAgainstAFlaglessWake|FlushPaceSkippedUnderBackpressure|ExplicitCommitIsNotFlushPaced|FlushCommitsArePacedByFreezeTime)$' -test.count=3",
+      "detail": "All 15 race-instrumented test cases passed on Linux using temporary memory-backed files. Shortest Drive writer windows were 400.9, 401.6 and 401.4 ms. This also exercised the backpressure bypass, explicit commits and a wake without a flush flag.",
+      "result": "pass"
     }
   ],
   "not_measured": [
