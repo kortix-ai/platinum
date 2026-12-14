@@ -46,7 +46,9 @@ class FirstCdpCheck(unittest.TestCase):
 
     def test_gap_verdict(self):
         # Prod us-node1 without the headroom (2026-12-14): first opens 780-1030 ms, second 18-20 ms.
-        self.assertIn("at the median", c.gap_verdict([975, 944, 1030], [20, 19, 18]))
+        self.assertIn("at the median", c.gap_verdict([1975, 1944, 2030], [20, 19, 18]))
+        # The 2dfd6ae97 release gate's lane opens (headroom on, its throttle line passed): within the liveness bound.
+        self.assertIsNone(c.gap_verdict([1098, 976, 941], [115, 116, 103]))
         self.assertIsNone(c.gap_verdict([250, 300, 280], [40, 35, 50]))
         self.assertIsNone(c.gap_verdict([c.GAP_MAX_MS + 20, 900, 100], [20, 20, 20]))
 

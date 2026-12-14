@@ -14,7 +14,8 @@ restore). Each gets two CDP WebSockets: the first opened the moment the create a
 answered Browser.getVersion. Each browser's host-agent line must show the headroom put on and taken off at its
 prefault's end, with at most THROTTLED_MAX throttled CFS periods in that window (what tells the setting on from off:
 a target whose browsers' scope cap the guest never reaches, as Dev's 4 vCPU ones, opens about as fast either way), and
-the median of first open minus second open must be at most GAP_MAX_MS (GIGA_FIRST_CDP_GAP_MAX_MS overrides it). Timed:
+the median of first open minus second open must be at most GAP_MAX_MS, a liveness bound (GIGA_FIRST_CDP_GAP_MAX_MS
+overrides it). Timed:
 cdp_first_open and cdp_second_open. No operator credential: Skip (the setting is per org and off by default). No host
 access: the opens are measured and timed, then Skip, as nothing else tells the setting on from off.
 """
@@ -34,7 +35,12 @@ SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (co
 # Prod us-node1 without the headroom (2026-12-14): 760-1010 ms from a client beside its control plane (first open
 # 780-1030 ms, second 18-20 ms). Dev's 4 vCPU browsers (Xeon E3/E5 v3 hosts, no wake-up lists), whose 4-CPU scope cap is
 # a 2-CPU cap plus 2 of headroom: 280-610 ms; the same restores held to a 2-CPU cap: 420-1220 ms.
-GAP_MAX_MS = int(os.environ.get("GIGA_FIRST_CDP_GAP_MAX_MS") or 700)
+# A liveness bound, not what tells the setting on from off (the host-agent line's throttled periods do). On the load
+# lane, with the headroom on, the median gap was 492-860 ms over the 10 release gates of 2026-12-14 (the lane's
+# hosts run a Cloud Hypervisor without memory-hot record/replay, so a fresh browser's first connection pays its page
+# faults whatever the CPU), and 700 failed the 2dfd6ae97 gate at 860 ms while its throttle line passed. 1500 still
+# fails a first connection held for seconds.
+GAP_MAX_MS = int(os.environ.get("GIGA_FIRST_CDP_GAP_MAX_MS") or 1500)
 THROTTLED_MAX = 2
 LINE = re.compile(r"restore-cpu-headroom \+(\d+) cpus window=(\d+)ms end=(\S+) restored=(\S+) .*throttled_periods=(\d+) throttled_ms=(\d+)")
 
