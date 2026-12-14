@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-probe-evidence",
+  "pr": 4557,
+  "commit": "38656c5256fa6f7a255c622e01603920ddba577e",
+  "claim": "Opted-in guest_unreachable alerts preserve up to 3 probe records without exporting guest text or changing paging.",
+  "metrics": [
+    {
+      "name": "probe records attached to one synthetic alert",
+      "unit": "records",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "Bun 1.4.2: bun test src/alert-cron-guest-unreachable.int.test.ts on migrated Postgres 16; before missing evidence, after length 3"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/alert-cron-guest-unreachable.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/alert-cron-guest-unreachable.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 pass, 1 fail: on.evidence undefined, expected 3 probe records."
+    },
+    {
+      "id": "verify/giga/checks_alert_cron.py::ops.guest_unreachable_evidence",
+      "kind": "giga",
+      "command": "Exact registered transaction payload run with Bun 1.4.2 against local migrated Postgres; lane shell transport adapted locally",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "38656c5256fa6f7a255c622e01603920ddba577e",
+      "result": "pass",
+      "detail": "241 alert unit tests, 60 real-DB integration tests, 34 config tests, 141 CI guards, 14 dynamic detector tests passed; API typecheck exit 0.",
+      "source": "apps/api/scripts/test-files.sh, bun test infra/ci, unittest test_alert_cron.py, NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "38656c5256fa6f7a255c622e01603920ddba577e",
+      "result": "pass",
+      "detail": "Baseline only: owned 1 CPU/512 MB Dev sandbox created, exec output pdev-krtx-4390-ok (exit 0), read-back agent_ready=true, DELETE accepted. This branch is not deployed.",
+      "source": "pdev api POST /v1/sandboxes, POST owned-sandbox/exec, GET owned-sandbox, DELETE owned-sandbox on api-dev.platinum.dev"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "deployed dedicated-lane dynamic test and pre-prod gate",
+      "why": "No authorized lane shell transport in this sandbox. Exact rollback transaction payload and Python assertions passed locally; no deployed-lane result claimed."
+    },
+    {
+      "what": "guest-wedge root cause and 24-hour zero recurrence",
+      "why": "This is the requested evidence-recording slice. Current Dev events do not identify their guest. No recovery change is made and no recurrence reduction is claimed."
+    },
+    {
+      "what": "changed evidence transport on live Dev",
+      "why": "The branch is not deployed before merge and the feature is off by default. Synthetic local DB and transport tests exercise the changed behavior."
+    }
+  ],
+  "rollback": "Set flags.guest_unreachable_evidence false or revert the PR; no migration or resource changes.",
+  "links": [
+    "apps/api/src/alert-cron-guest-unreachable.int.test.ts",
+    "verify/giga/checks_alert_cron.py"
+  ]
+}
