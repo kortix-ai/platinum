@@ -5732,6 +5732,9 @@ func handle(ctx context.Context, c hostCommand) {
 			!isVolumeSubjectGone(c.Op, result) && !isVolumeCallerRefusal(c.Op, result) && !isOptionalVolumeAttach(c.Op, c.Payload) {
 			if page, suppressed := admitFrozenCaptureRefusalPage(c.Op, errMsg); page {
 				kv := map[string]string{"op": c.Op, "commandId": c.ID}
+				if reason := gitCloneFailureReason(c.Op, c.Payload, errMsg, result); reason != "" {
+					kv["gitFailureReason"] = reason
+				}
 				if suppressed > 0 {
 					// The page that reopens a window has to carry what happened during
 					// it, or the gap reads as "it stopped" instead of "it never did".
