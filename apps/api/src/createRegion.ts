@@ -18,7 +18,13 @@
 //     .defaultTemplate, resolveOrgDefaultTemplate), else the environment's
 //     (defaultTemplateName), through the create's own template lookup; the
 //     template's region, else this control plane's own (landingRegionFor). The
-//     default image built here when neither exists lands here too.
+//     default image built here when neither exists lands here too. One case
+//     differs: a create naming `pt-base` where PT_DEFAULT_TEMPLATE names another
+//     template that is missing also tries a template called `pt-base`; this
+//     answers for the create naming none (this control plane's region), which a
+//     client of this host treats as "change nothing". A default template still
+//     building is answered with its region; the create is refused (409) there
+//     as it is here.
 //   browser_create_region (POST /v1/browsers naming no region): the org's
 //     default browser region (limits.org_overrides[org].browserRegion) when the
 //     org may use it. Without one a browser lands by its template, which this

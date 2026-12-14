@@ -181,18 +181,35 @@ describe('falls back to what it did before', () => {
 
   test('a read that does not answer in time: the create goes on to the default host; the late answer teaches the next', async () => {
     let answer: (r: Response) => void = () => {};
-    const r = recorder(prod(() => new Promise<Response>((res) => { answer = res; })));
+    let asked: () => void = () => {};
+    const reached = new Promise<void>((res) => { asked = res; });
+    const base = prod(() => new Promise<Response>((res) => { answer = res; asked(); }));
+    // The default host's answer names no region: only the late GET /v1/me answer can teach where creates land.
+    const r = recorder((c) => c.method === 'POST' && c.origin === HOME
+      ? json(201, { id: `sbx_${++seq}`, state: 'running', host_id: 'h1' }) : base(c));
     // CREATE_REGION_READ_MS passes at once.
     regionalRuntime.after = () => ({ wait: Promise.resolve(), cancel: () => {} });
     const c = hosted(r.fetch);
     await c.sandboxes.create({ name: 'first' });
     expect(r.creates().map((x) => x.origin)).toEqual([HOME]);
+    await reached;                                     // the read reached the server, unanswered
     answer(json(200, { create_region: 'us-east' }));
     await new Promise((res) => setTimeout(res, 5));
-    // The first create's own answer also said us-east; either way the next one goes there, with no second read.
     await c.sandboxes.create({});
-    expect(r.creates().map((x) => x.origin)).toEqual([HOME, US]);
+    expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual([`${HOME} -`, `${US} us-east`]);
     expect(r.me().length).toBe(1);
+  });
+
+  test('the wait for the read does not use up the create\'s retries: a short timeout, a read that hangs, a retryable 503', async () => {
+    let posts = 0;
+    const base = prod(() => new Promise<Response>(() => {}));
+    const r = recorder((c) => c.method === 'POST' && ++posts === 1
+      ? new Response(JSON.stringify({ code: 'capacity', error: 'no room', retryable: true }), { status: 503, headers: { 'retry-after': '0' } })
+      : base(c));
+    const c = hosted(r.fetch, { timeoutMs: 300 });
+    const s = await c.sandboxes.create({});
+    expect(s.id).toBeDefined();
+    expect(r.creates().map((x) => `${x.origin} ${x.body.region ?? '-'}`)).toEqual([`${HOME} -`, `${HOME} -`]);
   });
 
   test('a create never waits past its own deadline for the read', async () => {
@@ -264,6 +281,14 @@ describe('when it reads, and when it does not', () => {
     await Promise.all([c.sandboxes.create({}), c.browsers.create(), c.sandboxes.create({})]);
     expect(r.me()).toEqual([]);
     expect(r.creates().every((x) => x.body.region === undefined && x.origin !== US)).toBe(true);
+  });
+
+  test('another apiUrl with regionalRouting: true, before its region map has a regional host: no read (nothing it said could steer)', async () => {
+    const r = recorder(prod());
+    const c = hosted(r.fetch, { apiUrl: 'https://api-dev.platinum.dev', regionalRouting: true });
+    await Promise.all([c.sandboxes.create({}), c.sandboxes.create({})]);
+    expect(r.me()).toEqual([]);
+    expect(r.creates().map((x) => x.origin)).toEqual(['https://api-dev.platinum.dev', 'https://api-dev.platinum.dev']);
   });
 
   test('a client pinned to a regional host (a handle\'s) never reads', async () => {

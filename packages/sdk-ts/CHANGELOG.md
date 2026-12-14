@@ -12,8 +12,9 @@
   token, however many creates are waiting, and follows its `create_region` / `browser_create_region` the way learned
   creates follow a create's answer. Before, every create of a burst left before any answer and went through
   `https://api.platinum.dev`: on Prod, 100 concurrent creates of an organization whose sandboxes land in us-east
-  waited 2,721 ms at p50 for a control-plane create of 1,241 ms. The creates wait for the read at most 2 s, never past
-  their own timeout; a failed or late read, or an API without the fields, leaves them as before. Off with learned
+  waited 2,721 ms at p50 for a control-plane create of 1,241 ms. The read is made once per token every 10 minutes (1
+  minute for a session token). The creates wait for it at most 2 s and at most their own timeout, and the wait does not
+  use up their retries; a failed or late read, or an API without the fields, leaves them as before. Off with learned
   creates (`PLATINUM_REGIONAL_CREATES=0`, `regionalRouting: false`). Needs the API release that adds the fields.
 - `files.write()` of a body over one request (64 MiB, or the `max_bytes` an API's 413 states) sends each part with
   `stream=true`. An API that has it writes the part into the sandbox while it uploads, instead of after the whole

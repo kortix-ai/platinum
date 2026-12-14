@@ -124,10 +124,15 @@
 // region map, never from the answer) with the region named, a region served by
 // the default host changing nothing. A region the map does not know teaches
 // nothing (the create goes as before; its answer teaches, as it always did).
-//   - A create waits for the read at most CREATE_REGION_READ_MS, and never past
-//     its own deadline or its caller's abort. A read that fails, is late, or
-//     answers without the field teaches nothing: the create goes as before. A
-//     late answer still teaches the creates after it.
+//   - A create waits for the read at most CREATE_REGION_READ_MS, at most its
+//     own timeout, and not past its caller's abort; the time waited is added to
+//     its deadline, so its retries and its regional resend keep their whole
+//     budget. A read that fails, is late, or answers without the field teaches
+//     nothing: the create goes as before. A late answer still teaches the
+//     creates after it.
+//   - No read while the region map holds no host but the default one (another
+//     apiUrl with `regionalRouting: true` before GET /v1/regions was read):
+//     nothing it said could steer a create.
 //   - One read per caller per LANDED_TTL_MS (whatever it answered), then one
 //     again: a create that is still in a fresh landing never waits for it.
 //   - A learned create refused for its region (learnedCreateFallback `forget`)
@@ -598,6 +603,13 @@ export class RegionalRoutes {
   private setRegion(region: string, host: string): void {
     const o = regionalHost(this.home, host);
     if (o) this.regions.set(region, o);
+  }
+
+  /** Whether the map holds a host other than the default one: only then can
+   *  GET /v1/me's create regions steer a create (CREATE REGION LOOKUP). */
+  holdsRegionalHost(): boolean {
+    for (const h of this.regions.values()) if (h !== this.home) return true;
+    return false;
   }
 
   /** Whether `host` is one of the map's regional hosts (seed or GET /v1/regions). */

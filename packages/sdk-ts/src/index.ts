@@ -64,9 +64,10 @@ export interface PlatinumOptions {
    *  default host until one such create has shown where they land (its
    *  answer's `region`); later ones go to that region's host with the region
    *  named, which is where the default host would have sent them. Before the
-   *  first such create the client reads GET /v1/me once (`create_region`,
-   *  `browser_create_region`, at most 2 s), so a first burst already goes
-   *  there; without an answer it goes as described above
+   *  first such create the client reads GET /v1/me once per token every 10
+   *  minutes (`create_region`, `browser_create_region`; it waits at most 2 s,
+   *  and not longer than the create's own timeout), so a first burst already
+   *  goes there; without an answer it goes as described above
    *  (PLATINUM_REGIONAL_CREATES=0 turns this part off alone). Default: on for
    *  the hosted API (`https://api.platinum.dev`), off for any other `apiUrl`.
    *  `false` (or the environment variable PLATINUM_REGIONAL_ROUTING=0) keeps
@@ -2021,7 +2022,7 @@ export class Platinum {
     const once = single || !resendable(opts?.rawBody);
     if (once) retries = 0;
     // The waits between attempts stay inside the request's own timeout.
-    const deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
+    let deadline = retryRuntime.now() + (opts?.timeoutMs ?? (this.timeoutMs || 60_000));
     const routes = this._routes;
     let origin = routes ? await this.originFor(routes, method, path, body) : this.apiUrl;
     // A create that names no region (regional.ts LEARNED CREATES): `landing` is
@@ -2034,12 +2035,14 @@ export class Platinum {
     const kind = shape === null ? null : createRegionKind(shape);
     if (landing !== null) {
       // Nothing learned for this create yet (regional.ts CREATE REGION LOOKUP):
-      // GET /v1/me says where it lands, read once however many creates wait,
-      // within this call's deadline.
-      if (kind !== null && routes!.landedRegion(landing) === null) {
+      // GET /v1/me says where it lands, read once however many creates wait.
+      // The wait is the read's own: the create's retries keep their whole budget.
+      if (kind !== null && routes!.landedRegion(landing) === null && routes!.holdsRegionalHost()) {
+        const waitFrom = retryRuntime.now();
         await routes!.readCreateRegions(this._caller,
           () => this.call('GET', '/v1/me', undefined, { timeoutMs: CREATE_REGION_READ_MS }, 0),
-          this._landedTtl, deadline - retryRuntime.now(), opts?.signal);
+          this._landedTtl, deadline - waitFrom, opts?.signal);
+        deadline += retryRuntime.now() - waitFrom;
         routes!.landedFromCreateRegion(this._caller, kind, landing);
       }
       // A learned region the map holds no host for yet waits for GET /v1/regions

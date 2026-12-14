@@ -81,7 +81,16 @@ dbTest('create_region is the region a real region-less create answers with', asy
 });
 
 dbTest('a default template in another region: that region once the org may use it, nothing before', async () => {
-  // Without the grant a region-less create of B is refused (region_not_enabled): no region to steer to.
+  // Without the grant a real region-less create of B is refused for exactly the region create_region names
+  // once granted: the create path lands it in us-east, the template's region.
+  actor = B;
+  const res = await app.request('/v1/sandboxes', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ cpu: 1, ram_mb: 512, disk_gb: 2 }),
+  });
+  expect(res.status, await res.clone().text()).toBe(403);
+  expect(await res.json()).toMatchObject({ code: 'region_not_enabled', region: 'us-east' });
+  // ... so no region to steer to.
   expect(await createRegionsFor(auth(B), { cpRegion: 'eu-west' })).toEqual({});
   await patchOrgOverride(B, { set: { regions: ['us-east'] } }, 'create-region-test');
   expect(await createRegionsFor(auth(B), { cpRegion: 'eu-west' })).toEqual({ create_region: 'us-east' });

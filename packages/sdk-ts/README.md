@@ -83,9 +83,10 @@ region's control plane. With the default URL, the client skips that hop:
   Before the first such create (a browser, or a sandbox naming no template or `pt-base`), the client reads
   `GET /v1/me` once per token, however many creates are waiting: its `create_region` and `browser_create_region`
   say where they land, so a first burst already goes to that region's host. The creates wait for it at most 2 s
-  (never past their own timeout); a failed, late or older answer without the fields leaves them as described above.
+  (and at most their own timeout, which the wait does not use up); a failed, late or older answer without the
+  fields leaves them as described above.
   What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
-  change), then one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
+  change); then `GET /v1/me` is read again, and without an answer one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
   GPUs, a parent or an `Idempotency-Key` always go as written. A learned create the regional host refuses for its
   region (`region_not_enabled`, unknown region, template not there) or cannot be connected to is sent, as written, to
   the default URL once; so is one refused before anything was made (a 503 `capacity`, `spawn_busy`,
