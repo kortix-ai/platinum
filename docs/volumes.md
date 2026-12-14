@@ -52,7 +52,7 @@ A volume is a **Drive** or a **Disk**. You get a Drive unless you ask for a Disk
 | What a mount sees | One live file system. Every mount sees each write. | Its own copy. Changes move between mounts as commits. |
 | Many writers | Yes | Yes. Commits merge file by file. |
 | Locks across sandboxes | `flock`, POSIX `fcntl` and OFD locks | No. Locks hold inside one sandbox. |
-| History, tags, restore, fork | Yes | Yes |
+| [History, tags, restore](volumes-history.md), [branches](volumes-branches.md) | Yes | Yes |
 | Create it from | dashboard, SDK, CLI, MCP, API | SDK, CLI, MCP or API, with `type: "block"` |
 
 Pick a **Drive** when sandboxes work on the same files at the same time. Pick a **Disk** when each sandbox works on its own copy and publishes changes when it is ready.
@@ -228,7 +228,7 @@ The `sync_mode` field is deprecated. The API still accepts every value and ignor
 
 ## Convert between a Disk and a Drive
 
-A Disk can become a Drive in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the Drive without a restart. Its history stays: earlier commits still read, restore and fork.
+A Disk can become a Drive in place. It keeps its id, name, size and mount paths, and running sandboxes switch to the Drive without a restart. Its history stays: you can still read and restore earlier commits. To [branch](volumes-branches.md) from one, restore it first.
 
 The target names the result: `shared` makes a Drive, `block` makes a Disk. The move runs in the background. Check first with a dry run, then start it and read its state:
 
@@ -307,7 +307,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Mounts per sandbox, any type | 64 |
 | Live read/write mounts of one Drive | Fixed per volume |
 
-A full volume behaves like a full disk inside the sandbox. The limits of the files API and the S3 API are on [Volume files and S3](volumes-files.md#limits).
+A full volume behaves like a full disk inside the sandbox. The other limits are on [Volume files](volumes-files.md#limits), [S3 API](volumes-s3.md#limits), [Bring your own bucket](volumes-buckets.md#limits) and [Branches](volumes-branches.md#limits).
 
 ### Errors
 
@@ -341,12 +341,15 @@ The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExcee
 
 ## Billing
 
-A volume bills for the data it stores, its history included, until you delete it. See [Billing](billing.md) for the rate and how Platinum measures it.
+A volume bills for the data it stores, its history included, until you delete it. Data a [branch](volumes-branches.md#billing) shares with its original is billed once. See [Billing](billing.md) for the rate and how Platinum measures it.
 
 ## See also
 
-- [Volume files and S3](volumes-files.md): read and write files without a sandbox, use any S3 client, sync a bucket
+- [Volume files](volumes-files.md): read and write files without a sandbox
+- [Branches](volumes-branches.md): start a new volume from another one's files
+- [S3 API](volumes-s3.md): use a volume as a bucket, with any S3 client
+- [Bring your own bucket](volumes-buckets.md): copy a bucket into a volume and back
 - [Mount a volume on your machine](volumes-mount.md): a volume as a folder on Linux or macOS
-- [Volume history](volumes-history.md): browse versions, tag, restore and fork
+- [Volume history](volumes-history.md): browse versions, tag and restore
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
 - [CLI](cli.md): every `pt vol` command

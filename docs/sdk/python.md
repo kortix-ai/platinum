@@ -262,7 +262,8 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
 | `limits()` | The volume limits and usage of your organization |
-| `s3_credentials(volume=None, prefix=None, access=None, ttl_seconds=None, max_object_bytes=None, content_types=None)` | [S3 credentials](../volumes-files.md#use-any-s3-client) for your API key, or for one volume |
+| `s3_credentials(volume=None, prefix=None, access=None, ttl_seconds=None, max_object_bytes=None, content_types=None)` | [S3 credentials](../volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `s3_config(name_or_id)` / `set_s3_config(name_or_id, config)` | The volume's [S3 settings](../volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
 
 `type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
@@ -277,7 +278,7 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `history(limit=None, before=None)` | `{commits, next_cursor}`, newest first |
 | `get_commit(ref)` / `diff(from_=None, to=None, path=None)` | One commit / the changed files |
 | `tag(name, commit=None)` / `untag(name)` / `tags()` | Named commits |
-| `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume` |
+| `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume`, as a [branch](../volumes-branches.md) |
 | `subdir(path)` / `read_only()` / `optional()` | Mount specs for `volumes=` and `attach` |
 | `convert(to, dry_run=False)` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |

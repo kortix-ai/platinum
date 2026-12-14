@@ -190,7 +190,12 @@ pt vol log data                              # history, newest first
 | `pt vol diff <name> [from] [to] [--path p]` | Shows the files changed between two commits |
 | `pt vol tag <name> [tag] [ref] [-d]` | Tags a commit. Without a tag, it lists the tags |
 | `pt vol restore <name> <ref>` | Makes a commit or tag the head again, as a new commit |
-| `pt vol fork <name> <new> [--at ref]` | Creates a volume from a commit |
+| `pt vol fork <name> <new> [--at ref]` | Creates a [branch](volumes-branches.md): a new volume from the latest files, or from a commit or tag |
+| `pt vol s3 credentials [name] [--prefix p] [--write] [--ttl s]` | Prints [S3 credentials](volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `pt vol s3 config <name> [--set file] [--clear]` | Shows, replaces or removes a volume's [S3 settings](volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
+| `pt vol source connect <name> --bucket b [--provider p] [--prefix p]` | Connects [your own bucket](volumes-buckets.md) and imports it |
+| `pt vol source show\|test\|runs\|disconnect <name>` | Shows, tests or disconnects the bucket, or lists its syncs |
+| `pt vol source sync <name> [--export]` | Imports changes from the bucket, or exports changes to it |
 | `pt vol attach <sandbox> NAME:/mount[:ro][:subdir=/path]` | Mounts a volume on a running sandbox |
 | `pt vol detach <sandbox>:/mount [--no-commit]` | Unmounts a volume. It commits first unless you pass `--no-commit` |
 | `pt vol commit\|pull\|status <sandbox>:/mount` | Commits a mount, pulls the latest head into it, or shows its state |
