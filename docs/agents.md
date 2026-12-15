@@ -108,7 +108,7 @@ The server registers tools in groups. The model never sees a tool outside the gr
 https://api.platinum.dev/mcp?permissions=read
 ```
 
-The value replaces the default. To add `solve`, use `?permissions=read,exec,write,solve`.
+The value replaces the default. To add `solve` or `manage`, list it with the defaults, for example `?permissions=read,exec,write,manage`.
 
 | Group | Hosted default | Tools |
 | --- | --- | --- |
@@ -116,13 +116,31 @@ The value replaces the default. To add `solve`, use `?permissions=read,exec,writ
 | `exec` | yes | `run_command`, `run_code`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect`. They act on a browser that already exists |
 | `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull`, `browser_upload` |
 | `solve` | no | `browser_captcha_solve`, `browser_captcha_solve_billed`. See [CAPTCHAs](browsers-captcha.md) |
-| `manage` | local server only | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish`, `browser_create`, `browser_delete`, `browser_live_url`, `browser_load_profile` |
+| `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish`, `browser_create`, `browser_delete`, `browser_live_url`, `browser_load_profile` |
 
-The hosted server does not offer `manage`. To let an agent create and delete sandboxes, browsers or volumes, [run the server locally](#run-the-server-locally).
+Grant `manage` to let an agent create and delete sandboxes, browsers, volumes and runners. `sandbox_expose` on the hosted server makes only private URLs that carry a token.
+
+### Choose the toolsets
+
+A toolset is one product area. `?toolsets=` registers only the tools of the areas you name, within the granted groups. Fewer tools leave more of the model's context for your task.
+
+```text
+https://api.platinum.dev/mcp?toolsets=sandbox,volumes
+```
+
+| Toolset | Tools |
+| --- | --- |
+| `sandbox` | `run_command`, `run_code`, the `fs_*` tools, the `sandbox_*` tools and `template_list` |
+| `volumes` | The `volume_*` tools, `sandbox_volume_commit` and `sandbox_volume_pull` |
+| `browser` | The `browser_*` tools |
+| `runners` | The `runner_*` tools |
+| `secrets` | The `secret_*` tools and `sandbox_secrets_list` |
+
+Without `?toolsets=`, the server registers every toolset. `?toolsets=all` does the same. The two parameters combine, so `?permissions=read,exec,write,manage&toolsets=sandbox` gives the sandbox tools with `manage`.
 
 ## Run the server locally
 
-The `pt` CLI runs the same server on stdio on your computer. Use it to grant `manage`, or to pin the agent to one sandbox. It reads your API key from the CLI's credentials file, so no key goes into the agent's config.
+The `pt` CLI runs the same server on stdio on your computer. Use it to pin the agent to one sandbox, or to allow public URLs. It reads your API key from the CLI's credentials file, so no key goes into the agent's config.
 
 Install the CLI and log in. See [CLI](cli.md).
 
@@ -177,11 +195,11 @@ Change the grant with flags on the `pt mcp start` line in the agent's config.
 
 The default sandbox stops after 15 idle minutes, and the next command starts it again. It deletes itself 30 days after it last stopped.
 
-`run_code` runs `python`, `node`, `bash` or `sh`, and the interpreter must exist in the template. To use another template, grant `manage` on the [local server](#run-the-server-locally) so the agent can call `sandbox_create`. See [Templates](templates.md).
+`run_code` runs `python`, `node`, `bash` or `sh`, and the interpreter must exist in the template. To use another template, grant `manage` so the agent can call `sandbox_create`. See [Templates](templates.md).
 
 ## Run CI work on a runner VM
 
-A runner is a CI VM that an agent builds and tests on. Creating one needs `manage`, so use the [local server](#run-the-server-locally) with `manage` and `exec`.
+A runner is a CI VM that an agent builds and tests on. Grant `manage` and `exec` so the agent can create and use one.
 
 | Tool | Group | What it does |
 | --- | --- | --- |
