@@ -90,6 +90,7 @@ import { usageInvoicesAdminRoute } from './api/usageInvoicesAdmin';
 import { startUsageStatementLoops } from './usageInvoices';
 import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
+import { adminImagePrebuildRoute } from './api/adminImagePrebuild';
 import { secretsRoute } from './api/secrets';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
@@ -3533,6 +3534,8 @@ app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
+// POST /internal/admin/orgs/:orgId/images/prebuild: an org's inline image template, built ahead of its first create (adminImagePrebuild.ts).
+app.route('/internal/admin', adminImagePrebuildRoute);
 app.route('/internal/admin', adminInferenceRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
 app.route('/internal/admin/card-links', cardLinksAdminRoute);
