@@ -6876,9 +6876,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // so a burst's reserve queue says which half it is: the org admission or the host reservation.
       const reserveT0 = performance.now();
       const settledAt = (name: string) => () => timing.note(name, performance.now() - reserveT0);
-      // flags.create_gate_batch (gateBatch.ts): each half that finds another of
-      // its kind in flight goes out with the ones queued behind it, in one round
-      // trip. Decided once here, for both halves.
+      // flags.create_gate_batch (gateBatch.ts): each half that queues behind two
+      // of its kind in flight (per org, per host) goes out with the others queued
+      // meanwhile, in one round trip. Decided once here, for both halves.
       const gateBatch = createGateBatchEnabled(auth.orgId);
       const [admission, reservation] = await Promise.allSettled([
         (async () => {

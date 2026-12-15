@@ -13,36 +13,71 @@
 // once ([create-timing], pool 16, ~9.5 ms to the database): reserve p50 365 /
 // p95 499 ms (admit~ 156, resv~ 365), then slot_begin p50 248 ms.
 //
-// WHAT. A gate that finds another of its kind already in flight waits for it and
-// then goes out with every other one that queued meanwhile, as ONE transaction:
-// the same statements, in order, behind one BEGIN and before one COMMIT, in one
-// round trip on one connection. A create that arrives alone goes out at once,
-// with the very statement it sent before: batching never delays a lone create,
-// it only collects the ones that would have queued anyway. Each create's result
-// is what its own statement answers inside the batch, and the statements run
-// exactly as if one had followed the other on the server: an admission counts
-// the admissions batched ahead of it (its transaction's own writes), and a
-// reservation sees the allocations ahead of it.
+// WHAT. Gates of one key (an org's admissions, one host's reservations) fly at
+// most GATE_BATCHES_IN_FLIGHT at a time. A gate that arrives while fewer are in
+// flight goes out at once, alone, with the very statement it sent before. One
+// that arrives while that many are in flight waits for one of them to answer,
+// then goes out with every other one queued meanwhile as ONE transaction: the
+// same statements, in order, behind one BEGIN and before one COMMIT, in one
+// round trip on one connection. Each create's result is what its own statement
+// answers inside the batch, and the statements run exactly as if one had
+// followed the other on the server: an admission counts the admissions batched
+// ahead of it (the transaction's own writes), and a reservation sees the
+// allocations ahead of it.
 //
-// A batch that fails, as a whole, is retried statement by statement, each as it
-// would have run alone (its own error semantics: an admission fails open, a
-// reservation throws): nothing in it committed, or (a COMMIT whose answer was
-// lost) what committed is what each retry finds, as for a lone statement today.
+// A BATCH THAT FAILS. Only a proven rollback (provenRolledBack: the server
+// refused a statement, so nothing committed, or the batch never got a
+// connection) is retried statement by statement, each as it would have run
+// alone. Any other failure may have followed a COMMIT that ran (a connection
+// lost after it was sent): each gate then answers as a lone statement whose
+// answer was lost does today (an admission fails open holding its id, a
+// reservation throws), and nothing is run twice.
 
-/** The most gates one batch carries. One transaction holds its locks (the org's
- *  admission lock, the reserved hosts' rows) for the server time of all of them:
- *  ~0.2 ms an admission and ~1 ms a reservation on a local Postgres 16. */
-export const GATE_BATCH_MAX = 32;
+import { isDroppedConnectionError, isTransientDbConnectionError } from './dbErrors';
+
+/** The most admissions one batch carries: 32 statements plus BEGIN and COMMIT. The org's
+ *  admission lock is held for the server time of all of them, ~0.2 ms each locally. */
+export const ADMIT_BATCH_MAX = 32;
+
+/** The most reservations one batch carries: 16 picks and 16 applies plus BEGIN and COMMIT,
+ *  34 statements, well under postgres.js's 100 in flight on a connection (max_pipeline), so a
+ *  batch that lands behind other pipelined reads is not split across a round trip while it
+ *  holds its host row. The pick is ~18 KB of SQL: on a connection that has not prepared it,
+ *  every copy in the batch is parsed, so the batch stays small. */
+export const RESERVE_BATCH_MAX = 16;
 
 /** Batches of one key in flight at once. Two, so a batch's round trip overlaps
  *  the next one's instead of the queue waiting for each answer in turn; the
- *  second waits on the server for the first's locks, not on the network. */
+ *  second waits on the server for the first's lock, not on the network. */
 export const GATE_BATCHES_IN_FLIGHT = 2;
+
+/** A batch still unanswered after this stops holding one of its key's in-flight slots
+ *  (it still settles its own gates when it answers), so one stuck connection cannot hold
+ *  up every later gate of an org or a host. Far above a healthy batch (one round trip). */
+export const GATE_BATCH_STALL_MS = 3_000;
 
 type Pending<I, O> = { item: I; resolve: (o: O) => void; reject: (e: unknown) => void };
 
 /** A batch's results when every item succeeded. */
 export const fulfilled = <O>(xs: O[]): Array<PromiseSettledResult<O>> => xs.map((value) => ({ status: 'fulfilled', value }));
+
+/** Every item of a batch rejected with one error. */
+export const rejected = (n: number, reason: unknown): Array<PromiseSettledResult<never>> => Array.from({ length: n }, () => ({ status: 'rejected', reason }));
+
+/**
+ * A batch transaction's failure that proves nothing in it committed, so its statements
+ * may run again one by one: the server refused a statement (a SQLSTATE; the COMMIT behind
+ * it then rolls back), the COMMIT answered something other than COMMIT, or the batch never
+ * reached a connection (the pool's acquire deadline, 53300). Never a dropped connection or
+ * session (CONNECTION_CLOSED, 57P01, ECONNRESET...): the COMMIT may have run before it.
+ */
+export function provenRolledBack(e: unknown): boolean {
+  if (isDroppedConnectionError(e) || isTransientDbConnectionError(e)) return false;
+  const x = e as { code?: unknown; name?: unknown; message?: unknown } | null | undefined;
+  if (x?.message === 'the transaction did not commit') return true;
+  return typeof x?.code === 'string' && /^[0-9A-Z]{5}$/.test(x.code)
+    && (x.name === 'PostgresError' || x.code === '53300');
+}
 
 /**
  * Items submitted under one key go out in batches: at most `inFlight` batches of
@@ -56,11 +91,14 @@ export class KeyedBatcher<I, O> {
   private batches = 0;
   private items = 0;
   private largest = 0;
+  private failures = 0;
+  private stalls = 0;
 
   constructor(
     private readonly run: (key: string, items: I[]) => Promise<Array<PromiseSettledResult<O>>>,
-    private readonly max = GATE_BATCH_MAX,
+    private readonly max: number,
     private readonly inFlight = GATE_BATCHES_IN_FLIGHT,
+    private readonly stallMs = GATE_BATCH_STALL_MS,
   ) {}
 
   submit(key: string, item: I): Promise<O> {
@@ -72,9 +110,13 @@ export class KeyedBatcher<I, O> {
     });
   }
 
-  /** Batches sent, items they carried, and the largest batch, since the process started (for /metrics and tests). */
-  counters(): { batches: number; items: number; largest: number } {
-    return { batches: this.batches, items: this.items, largest: this.largest };
+  /** `run` calls this when a batch transaction failed (whatever it then answers). */
+  noteFailure(): void { this.failures += 1; }
+
+  /** Since the process started (for /metrics and tests): batches sent, gates they carried,
+   *  the largest batch, batch transactions that failed, and batches that outlived stallMs. */
+  counters(): { batches: number; items: number; largest: number; failures: number; stalls: number } {
+    return { batches: this.batches, items: this.items, largest: this.largest, failures: this.failures, stalls: this.stalls };
   }
 
   private pump(key: string): void {
@@ -91,6 +133,16 @@ export class KeyedBatcher<I, O> {
   }
 
   private async fly(key: string, batch: Array<Pending<I, O>>): Promise<void> {
+    let holding = true;
+    const free = () => {
+      if (!holding) return;
+      holding = false;
+      const n = (this.flying.get(key) ?? 1) - 1;
+      if (n > 0) this.flying.set(key, n); else this.flying.delete(key);
+      this.pump(key);
+    };
+    const stall = setTimeout(() => { if (holding) { this.stalls += 1; free(); } }, this.stallMs);
+    stall.unref?.();
     try {
       const out = await this.run(key, batch.map((b) => b.item));
       if (out.length !== batch.length) throw new Error(`gate batch answered ${out.length} results for ${batch.length} items`);
@@ -101,9 +153,16 @@ export class KeyedBatcher<I, O> {
     } catch (e) {
       for (const b of batch) b.reject(e);
     } finally {
-      const n = (this.flying.get(key) ?? 1) - 1;
-      if (n > 0) this.flying.set(key, n); else this.flying.delete(key);
-      this.pump(key);
+      clearTimeout(stall);
+      free();
     }
   }
+}
+
+let lastFailLogAt = 0;
+/** One line per gate batch failure, at most one every 10 s (the counters count them all). */
+export function logBatchFailure(gate: string, size: number, e: any, rerun: boolean): void {
+  if (Date.now() - lastFailLogAt < 10_000) return;
+  lastFailLogAt = Date.now();
+  console.error(`[gate-batch] ${gate} batch of ${size} failed (${rerun ? 'rolled back, each gate runs alone' : 'may have committed, each gate answers as a lost one'}): ${e?.code ?? ''} ${e?.message ?? e}`);
 }

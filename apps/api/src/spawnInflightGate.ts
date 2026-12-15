@@ -56,7 +56,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { pipelinedTransaction } from './db/pipeline';
-import { fulfilled, KeyedBatcher } from './gateBatch';
+import { ADMIT_BATCH_MAX, fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack } from './gateBatch';
 import { sandboxSpawnAdmissions } from './db/schema';
 
 /**
@@ -97,9 +97,10 @@ let lastFailLogAt = 0;
  * admission id is still returned, so a statement that committed but lost its
  * answer is consumed or given back like any other.
  *
- * With `batch` (flags.create_gate_batch, gateBatch.ts) an admission that finds
- * another of its org's in flight goes out with the others that queued meanwhile,
- * in one transaction (admitBatcher). A lone admission is unchanged.
+ * With `batch` (flags.create_gate_batch, gateBatch.ts) an admission that arrives
+ * while two of its org's are in flight goes out with the others that queued
+ * meanwhile, in one transaction (admitBatcher). Any other is its own statement,
+ * unchanged.
  */
 export async function admitInflight(orgId: string, cap: number, pool?: PoolAsk, opts: { batch?: boolean } = {}): Promise<InflightAdmission> {
   const item: AdmitItem = { id: `spa_${ulid()}`, orgId, cap, pool };
@@ -151,27 +152,34 @@ function failOpen(item: AdmitItem, e: any): InflightAdmission {
 }
 
 /**
- * One org's admissions that queued behind another of its batches, as one
+ * One org's admissions that queued behind its batches in flight, as one
  * transaction: the same statements in order, so each counts the ones ahead of
  * it (the transaction's own writes) under the org's advisory lock, taken once
- * and held to the one COMMIT. A lone admission keeps its own statement. A batch
- * that fails rolled back whole (or its COMMIT's answer was lost): each admission
- * then runs again on its own with the same id. One that did commit refuses that
- * INSERT and fails open holding its id, which the create consumes or gives back
- * like any other.
+ * and held to the one COMMIT. A lone admission keeps its own statement.
+ *
+ * A batch that failed: when the rollback is proven (gateBatch.ts
+ * provenRolledBack) each admission runs again on its own, with its own id.
+ * Otherwise the COMMIT may have run, and running them again would count the
+ * batch's own rows against the cap and refuse creates that were admitted,
+ * leaving those rows to expire: each admission fails open holding its id, as a
+ * lone one whose answer was lost does, and the create consumes it or gives it
+ * back.
  */
 const admitBatcher = new KeyedBatcher<AdmitItem, InflightAdmission>(async (_org, items) => {
   if (items.length === 1) return fulfilled([await admitOne(items[0]!)]);
   let rows: AdmitRow[][];
   try {
     rows = await pipelinedTransaction(db, (t) => t.send(items.map(admitStatement), { commit: true })) as AdmitRow[][];
-  } catch {
-    return fulfilled(await Promise.all(items.map(admitOne)));
+  } catch (e) {
+    admitBatcher.noteFailure();
+    const rerun = provenRolledBack(e);
+    logBatchFailure('admission', items.length, e, rerun);
+    return fulfilled(rerun ? await Promise.all(items.map(admitOne)) : items.map((item) => failOpen(item, e)));
   }
   return fulfilled(items.map((item, i) => {
     try { return admissionOf(item, rows[i]?.[0]); } catch (e) { return failOpen(item, e); }
   }));
-});
+}, ADMIT_BATCH_MAX);
 
 /** For /metrics and tests: the admission batches sent so far. */
 export const admitBatchCounters = () => admitBatcher.counters();

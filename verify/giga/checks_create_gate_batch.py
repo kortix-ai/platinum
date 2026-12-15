@@ -2,15 +2,15 @@
 
 Before its spawn transaction a create admits against its org's in-flight cap and pool (one statement under the
 org's advisory lock) and reserves its host (a burst create: a transaction of its own). With the flag, the admissions
-of one org's creates that arrive while another is in flight, and the burst creates' host reservations, go out
-together as one transaction each: the same statements in order, one round trip. What could break is the gates
-themselves: a batch that admits past the cap, reserves past a host's room, answers one create with another's result,
-or leaves an admission or a reservation behind.
+of one org's creates and the burst creates' reservations of one host that queue behind two in flight go out
+together as one transaction each: the same statements in order, one round trip. The cap, pool and host-room
+exactness and the failed-batch paths are proven by apps/api/src/api/sandboxes.gateBatch.int.test.ts against a real
+database; this check is the live smoke test: a burst through the deployed API still runs whole.
 
 With the operator key (meta.admin_key_file) the check turns flags.create_gate_batch on, waits 45 s for every
 control-plane node's config refresh, sends 18 creates at once in the smallest shape, waits for each to run and runs
 one exec in each, then puts the flag back, pass or fail. It fails when a create fails or does not run, when two
-creates answer one id, or when an exec does not answer. It records how many creates the batches carried
+creates answer one id, or when an exec does not answer. It records how many gates the batches carried
 (platinum_create_gate_batched_total over platinum_create_gate_batches_total, from /metrics of the node that answers
 it). On production it never changes the flag: it runs as-is. Without the operator key, or on an API that has no such
 flag yet, it runs AS-IS: the same burst, flag untouched, which must still run whole. Every sandbox is deleted.

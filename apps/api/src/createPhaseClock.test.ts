@@ -66,6 +66,8 @@ test('the create handler marks its phases in order and logs before it waits', ()
     "timing.mark('pm_tplcaps');",
     "timing.mark('p_mounts');",
     "timing.mark('pre');",
+    // the wait for a spawn slot, then the wait for a pool connection (BEGIN)
+    "timing.mark('slot_wait');",
     "timing.mark('slot_begin');",
     "timing.mark('lock');",
     "timing.mark('schedule');",

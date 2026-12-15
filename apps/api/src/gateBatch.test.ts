@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { fulfilled, KeyedBatcher } from './gateBatch';
+import { fulfilled, KeyedBatcher, provenRolledBack } from './gateBatch';
 
 /** A run whose batches answer only when the test releases them. */
 function gated<O>(answer: (key: string, items: number[]) => Array<PromiseSettledResult<O>>) {
@@ -32,7 +32,7 @@ describe('KeyedBatcher', () => {
     expect(g.calls.map((c) => c.items)).toEqual([[0], [1], [2, 3, 4, 5, 6]]);
     g.calls[1]!.release(); g.calls[2]!.release();
     expect(await Promise.all(ps)).toEqual([0, 10, 20, 30, 40, 50, 60]);
-    expect(b.counters()).toEqual({ batches: 3, items: 7, largest: 5 });
+    expect(b.counters()).toEqual({ batches: 3, items: 7, largest: 5, failures: 0, stalls: 0 });
   });
 
   test('a batch carries at most max items; the rest wait for the next', async () => {
@@ -74,5 +74,38 @@ describe('KeyedBatcher', () => {
     const [first, x, y] = await all;
     expect(first).toEqual({ status: 'fulfilled', value: 1 });
     for (const r of [x, y]) expect(r.status === 'rejected' && String(r.reason)).toContain('answered 1 results for 2 items');
+  });
+
+  test('a batch unanswered past stallMs frees its slot, so the queue behind it moves; it still settles its own items', async () => {
+    const g = gated((_k, items) => fulfilled(items));
+    const b = new KeyedBatcher(g.run, 32, 1, 20);
+    const stuck = b.submit('host', 1);
+    const next = b.submit('host', 2);
+    expect(g.calls.map((c) => c.items)).toEqual([[1]]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(g.calls.map((c) => c.items)).toEqual([[1], [2]]);
+    expect(b.counters().stalls).toBe(1);
+    g.calls[1]!.release();
+    expect(await next).toBe(2);
+    g.calls[0]!.release();
+    expect(await stuck).toBe(1);
+  });
+});
+
+describe('provenRolledBack', () => {
+  const pgErr = (code: string) => Object.assign(new Error('x'), { name: 'PostgresError', code });
+  test('a statement the server refused, a COMMIT that did not commit, or a batch that never got a connection: rolled back', () => {
+    expect(provenRolledBack(pgErr('40P01'))).toBe(true);
+    expect(provenRolledBack(pgErr('23505'))).toBe(true);
+    expect(provenRolledBack(new Error('the transaction did not commit'))).toBe(true);
+    expect(provenRolledBack(Object.assign(new Error('the database pool answered nothing for 5000 ms; retry'), { code: '53300' }))).toBe(true);
+  });
+  test('a connection or session lost after the batch was sent: the COMMIT may have run', () => {
+    for (const code of ['CONNECTION_CLOSED', 'CONNECTION_ENDED', 'CONNECTION_DESTROYED', 'ECONNRESET']) {
+      expect(provenRolledBack(Object.assign(new Error(`write ${code}`), { code }))).toBe(false);
+    }
+    expect(provenRolledBack(pgErr('57P01'))).toBe(false);
+    expect(provenRolledBack(new Error('Socket is closed'))).toBe(false);
+    expect(provenRolledBack(new Error('something else'))).toBe(false);
   });
 });

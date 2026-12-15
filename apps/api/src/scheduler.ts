@@ -4,7 +4,7 @@
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
-import { fulfilled, KeyedBatcher } from './gateBatch';
+import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected, RESERVE_BATCH_MAX } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
@@ -1490,9 +1490,9 @@ type ScheduleRequest = {
     // host's depth. Absent or null = allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
     // flags.create_gate_batch (gateBatch.ts): the burst-spread pick's reservation,
-    // outside a transaction, goes out with the others queued behind one in flight
-    // as one transaction (reservationBatcher). Which host is picked, the
-    // reservation's statements and its answer are unchanged.
+    // outside a transaction, that queues behind two of its host's in flight goes
+    // out with the others queued meanwhile as one transaction (reservationBatcher).
+    // Which host is picked, the reservation's statements and its answer are unchanged.
     gateBatch?: boolean;
     // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
     // create need not read the row again in its transaction. Only reserveHost's
@@ -1676,8 +1676,8 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
 
 /**
  * The burst-spread pick's reservations outside a transaction (ScheduleRequest.gateBatch,
- * flags.create_gate_batch, gateBatch.ts). One that finds another in flight goes out with
- * the others queued meanwhile as ONE transaction: each reservation's two statements in
+ * flags.create_gate_batch, gateBatch.ts). One that queues behind two of its host's in
+ * flight goes out with the others queued meanwhile as ONE transaction: each reservation's two statements in
  * turn (its pick sets pt.reserve_pick, its own apply reads it), one COMMIT, one round
  * trip, instead of a transaction and a pooled connection each. A pick sees the
  * allocations applied ahead of it in the batch (the transaction's own writes), so every
@@ -1691,22 +1691,27 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  * A host that fills up refuses the reservations of the batch past its room: as for any
  * reservation, each answers no row and its create moves on to its next candidate.
  *
- * A lone reservation is runReservation's, unchanged. A batch that fails is rolled back
- * whole and each reservation then runs alone, with its own outcome (a COMMIT whose
- * answer was lost may have kept the batch's allocations: the reconciler's per-cycle
- * recompute reclaims them, as for a lone reservation's lost answer).
+ * A lone reservation is runReservation's, unchanged. A batch that failed is run again
+ * reservation by reservation only when its rollback is proven (gateBatch.ts
+ * provenRolledBack). Otherwise its COMMIT may have run: running them again would reserve
+ * twice, so each reservation rejects with the error, as a lone one whose answer was lost
+ * does (what the batch may have kept is reclaimed by the reconciler's per-cycle
+ * recompute, as that lone reservation's is).
  */
 const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async (_host, items) => {
   if (items.length === 1) return Promise.allSettled([runReservation(items[0]!)]);
   let rows: any[][];
   try {
     rows = await pipelinedTransaction(db, (t) => t.send(items.flatMap((r) => r.statements), { commit: true })) as any[][];
-  } catch {
-    return Promise.allSettled(items.map((r) => runReservation(r)));
+  } catch (e) {
+    reservationBatcher.noteFailure();
+    const rerun = provenRolledBack(e);
+    logBatchFailure('reservation', items.length, e, rerun);
+    return rerun ? Promise.allSettled(items.map((r) => runReservation(r))) : rejected(items.length, e);
   }
   // Each reservation answers its apply: the second of its two statements.
   return fulfilled(items.map((_, i) => rows[2 * i + 1]?.[0]));
-});
+}, RESERVE_BATCH_MAX);
 
 /** For /metrics and tests: the reservation batches sent so far. */
 export const reservationBatchCounters = () => reservationBatcher.counters();
@@ -1929,8 +1934,8 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
-      const reservation = allocationFor(req, a, pool, undefined, false, pick.id, !inTx);
       try {
+        const reservation = allocationFor(req, a, pool, undefined, false, pick.id, !inTx);
         r = req.gateBatch && !inTx && dbOrTx === db
           ? await reservationBatcher.submit(pick.id, reservation)
           : await runReservation(reservation, inTx ? dbOrTx : undefined);

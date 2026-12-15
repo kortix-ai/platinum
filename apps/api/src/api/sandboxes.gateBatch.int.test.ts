@@ -21,6 +21,7 @@ import { __resetBucketsForTest } from '../rateLimit';
 import { flushAudit } from '../audit';
 import { admitBatchCounters } from '../spawnInflightGate';
 import { reservationBatchCounters } from '../scheduler';
+import * as pipeline from '../db/pipeline';
 import { sandboxesRoute } from './sandboxes';
 
 const pg = intPg();
@@ -195,3 +196,95 @@ dbTest('setting on: hosts with room for 10 take exactly 10 of 16 creates sent at
     expect(h.most).toBe(5);
   } finally { signal.mockRestore(); }
 }, T);
+
+// A FAILED BATCH. The batch transaction is made to fail the two ways that matter:
+// the server refusing a statement (nothing committed: each gate runs again on its
+// own), and the connection lost after the COMMIT ran (it committed: running the
+// gates again would count or reserve them twice). `kind` says which batch to fail:
+// the first multi-gate one whose rows are admissions, or reservations.
+function failBatch(kind: 'admission' | 'reservation', how: 'refused' | 'lost') {
+  const real = pipeline.pipelinedTransaction;
+  let armed = true;
+  const isKind = (rows: any) => Array.isArray(rows) && rows.length > 2 && rows[0]?.[0] !== undefined
+    && (kind === 'admission' ? 'admitted' in rows[0][0] : 'pick' in rows[0][0]);
+  return spyOn(pipeline, 'pipelinedTransaction').mockImplementation((async (db: any, run: any, opts: any) => {
+    if (armed && how === 'refused') {
+      // Run it inside a transaction that is rolled back, to learn what it is, then refuse it as the server would.
+      let rows: any;
+      try {
+        await real(db, async (tx: any) => {
+          const send = tx.send;
+          tx.send = async (qs: any, o: any) => { rows = await send(qs, { ...o, commit: false }); throw new Error('rollback probe'); };
+          return run(tx);
+        }, opts);
+      } catch { /* rolled back */ }
+      if (isKind(rows)) {
+        armed = false;
+        throw Object.assign(new Error('deadlock detected'), { name: 'PostgresError', code: '40P01' });
+      }
+      return real(db, run, opts);
+    }
+    const out = await real(db, run, opts);
+    if (armed && how === 'lost' && isKind(out)) {
+      armed = false;
+      throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
+    }
+    return out;
+  }) as any);
+}
+
+dbTest('setting on: an admission batch the server refused runs again gate by gate, and the cap still holds exactly', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'refused');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: an admission batch whose COMMIT answer was lost is not run again: its creates fail open and leave no admission', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'lost');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    // Run again, the batch's gates would have counted its own committed rows and been refused
+    // (429), and those rows would have counted against the org until they expired. Failed open,
+    // they go on to the spawn transaction's own count, and each create consumes or releases its id.
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBeGreaterThanOrEqual(7);
+    expect(codes.every((c) => c === 201 || c === 429), JSON.stringify(codes)).toBe(true);
+    const l = await ledger();
+    expect(l.admissions).toBe(0);
+    expect(l.allocatedCpu).toBe(l.sandboxCpu);
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: a reservation batch whose COMMIT answer was lost is not run again: its creates fail, each reserved once', async () => {
+  await setting(true);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('reservation', 'lost');
+  try {
+    const r0 = reservationBatchCounters();
+    const rs = await burstBehindLocks(16);
+    const codes = rs.map((r) => r.status);
+    expect(reservationBatchCounters().failures - r0.failures).toBe(1);
+    const failed = codes.filter((c) => c >= 500).length;
+    expect(failed, JSON.stringify(codes)).toBeGreaterThan(0);
+    expect(codes.filter((c) => c === 201).length + failed, JSON.stringify(codes)).toBe(16);
+    // The lost batch did commit: its allocations stay (the reconciler's recompute reclaims
+    // them), once each. Run again, they would have been reserved a second time.
+    const l = await ledger();
+    expect(l.allocatedCpu - l.sandboxCpu).toBe(failed);
+    expect(l.admissions).toBe(0);
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
