@@ -95,6 +95,10 @@ def image_create_follows_org(ctx):
         raise Skip(f"GET /v1/me names no listed create_region ({expected!r}): where the org's creates land is not observable")
     if expected == home:
         raise Skip(f"the org's create region {expected!r} is the default host's own: an image create would not move")
+    if image_region is None:
+        # Left out when the API's 500 ms read budget ran out: read it once more before calling it missing.
+        time.sleep(1)
+        image_region = _me(ctx)[2]
     if image_region != expected:
         raise Fail(f"GET /v1/me image_create_region is {image_region!r}, not {expected!r} where the API puts the org's "
                    "image creates: the TypeScript SDK sends its region-less image creates where that field says")

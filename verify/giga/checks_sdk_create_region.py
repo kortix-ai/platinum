@@ -112,7 +112,7 @@ def create_region(ctx):
 
 # The shape of a region name the SDK accepts from GET /v1/me (packages/sdk-ts/src/regional.ts REGION_NAME).
 _REGION_NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
-_FIELDS = ("create_region", "browser_create_region")
+_FIELDS = ("create_region", "browser_create_region", "image_create_region")
 # The hosted API's seed (packages/sdk-ts/src/regional.ts KNOWN_REGIONAL_HOSTS): in the SDK's map whether or not
 # GET /v1/regions lists the region (it leaves out a region without a placeable host that second).
 _SEED = {"https://api.platinum.dev": ("https://us-east.api.platinum.dev",)}

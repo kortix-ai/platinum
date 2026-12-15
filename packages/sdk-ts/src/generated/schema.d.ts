@@ -4617,7 +4617,7 @@ export interface components {
             create_region?: string;
             /** @description The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use. */
             browser_create_region?: string;
-            /** @description The region a sandbox create from an `image` that names no region and no template lands in for this caller, while the organization's image creates follow its placement (the region of its own default template). Left out otherwise: such a create then lands where it is received. */
+            /** @description The region a sandbox create from an `image` lands in for this caller while the organization's image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it. */
             image_create_region?: string;
         };
         Health: {

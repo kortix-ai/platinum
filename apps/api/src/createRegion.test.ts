@@ -143,6 +143,18 @@ describe('image_create_region: an image create naming no region, only while the 
     expect(await imageCreateRegionOf(scoped, caller, deps(US).deps)).toBeNull();
   });
 
+  test('left out on a deployment with no region of its own: it never moves a create', async () => {
+    flagged();
+    expect((await createRegionsFor(org, deps(US, '').deps, caller)).image_create_region).toBeUndefined();
+  });
+
+  test('both decisions share one template read per name', async () => {
+    flagged();
+    const d = deps(US);
+    await createRegionsFor(org, d.deps, caller);
+    expect(d.asked.filter((k) => k === 'us-default')).toHaveLength(1);
+  });
+
   test('left out with no default template of the org\'s own, or one in a region the org may not use', async () => {
     __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { regions: ['us-east'], imageCreatesFollowPlacement: true } });
     expect((await createRegionsFor(org, deps(US).deps, caller)).image_create_region).toBeUndefined();

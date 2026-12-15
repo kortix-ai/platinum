@@ -1893,7 +1893,7 @@ export const COMPONENTS: Record<string, JSON> = {
       orgRole: { type: 'string', enum: ['owner', 'admin', 'member'] },
       create_region: { type: 'string', description: 'The region a sandbox create that names no region and no template lands in for this caller (the organization\'s default template\'s region, else the region of the API host that answered). Left out when not known, or when such a create would be refused.' },
       browser_create_region: { type: 'string', description: 'The region a browser create that names no region lands in for this caller: the organization\'s default browser region. Left out when the organization has none it may use.' },
-      image_create_region: { type: 'string', description: 'The region a sandbox create from an `image` that names no region and no template lands in for this caller, while the organization\'s image creates follow its placement (the region of its own default template). Left out otherwise: such a create then lands where it is received.' },
+      image_create_region: { type: 'string', description: 'The region a sandbox create from an `image` lands in for this caller while the organization\'s image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it.' },
     },
     required: ['orgId', 'role'],
   },

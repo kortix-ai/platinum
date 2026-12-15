@@ -49,7 +49,8 @@
 //
 // COST: config reads from the in-memory cache, and at most two template reads
 // through the create's own 5 s lookup cache (templateLookup.ts), the same reads
-// a create of that org makes. Never throws.
+// a create of that org makes; the image decision shares them (one lookup per
+// name per answer). Never throws.
 import type { AuthCtx } from './auth';
 import { isCrossOrgActor } from './api/_helpers';
 import { browserRegionFor, orgDefaultTemplate, orgMayUseRegion } from './config';
@@ -92,6 +93,8 @@ const NEUTRAL_IMAGE_CREATE = Object.freeze({ image: Object.freeze({}) });
  *  (imageCreateRegion.ts), or null: then it lands on the control plane that takes it. */
 export async function imageCreateRegionOf(auth: AuthCtx, caller: PlacementCaller, given: Partial<CreateRegionDeps> = {}): Promise<string | null> {
   const deps = { ...DEFAULTS, ...given };
+  // A deployment with no region of its own never moves a create (regionalCreate serves every one here).
+  if (!deps.cpRegion) return null;
   // A sandbox-scoped key's creates stay in this region (imageCreateRegion.ts boundHere).
   if (scopedSandboxIds(auth.scopes).length > 0) return null;
   const region = await (deps.imageRegion ?? imageCreateRegion)(caller, NEUTRAL_IMAGE_CREATE, (key) => deps.lookup(key, auth));
@@ -124,7 +127,14 @@ export function browserCreateRegion(auth: AuthCtx): string | null {
  *  holds the answer longer than `deps.readMs`. `caller` is the request as
  *  placement sees it (imageCreateCallerOf); without it no image_create_region. */
 export async function createRegionsFor(auth: AuthCtx, given: Partial<CreateRegionDeps> = {}, caller?: PlacementCaller): Promise<CreateRegions> {
-  const deps = { ...DEFAULTS, ...given };
+  const base = { ...DEFAULTS, ...given };
+  // One template read per name for both decisions: they ask for the same default template.
+  const memo = new Map<string, ReturnType<CreateRegionDeps['lookup']>>();
+  const deps: CreateRegionDeps = { ...base, lookup: (key, a) => {
+    let p = memo.get(key);
+    if (!p) { p = base.lookup(key, a); memo.set(key, p); }
+    return p;
+  } };
   if (!auth?.orgId || (auth.role !== 'org' && auth.role !== 'admin') || isCrossOrgActor(auth)) return {};
   const out: CreateRegions = {};
   try {
