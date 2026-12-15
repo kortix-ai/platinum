@@ -5172,12 +5172,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
   // A caller is blocked on these: their statements stay warm whatever else is busy.
   .use('*', async (c, next) => (isLifecycleRequest(c.req.method, c.req.path) ? pinWarm(next) : next()))
 
-  // CREATE STORMS (createStorm.ts): the org's create requests in flight here, this one included, from arrival to
-  // answer whatever path the create takes. The create's burst vCPUs read it (config.ts sandboxBurstStormed).
+  // CREATE STORMS (createStorm.ts): the org's creates under way here, this one included: its requests in flight
+  // (arrival to answer, whatever path the create takes) or its arrivals in the last 2 s, the larger. The create's
+  // burst vCPUs read it (config.ts sandboxBurstStormed).
   .use('/', async (c, next) => {
     if (c.req.method !== 'POST') return next();
     const req = noteCreateRequest(c.get('auth')?.orgId);
-    c.set('createsInFlight', req.inFlight);
+    c.set('createsInFlight', req.storm);
     try { await next(); } finally { req.end(); }
   })
 
@@ -7691,7 +7692,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Only a host whose agent advertises metadata.cpuBurstV (host-agent cpu_burst.go) is sent one: an older
       // agent would drop cpuMax and run its N vCPUs in one vCPU's quota. Register drops the key, so an agent
       // rolled back below it loses it (hosts.ts).
-      // A create storm (sandboxBurstStormed: this org's create requests in flight here, from memory) gets no burst
+      // A create storm (sandboxBurstStormed: this org's creates under way here, from memory) gets no burst
       // vCPUs: neither the burst capture nor a cold boot's cpuMax. Below it, as granted.
       const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);
       const orgBurstN = burstStormed ? 0 : sandboxBurstVcpusFor(auth.orgId);

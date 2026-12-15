@@ -176,15 +176,23 @@ test('a cold boot asks for the grant only below it, for a microVM without GPUs',
 });
 
 test('a create storm: the org\'s create requests in flight here, from arrival to answer, never read from the database', async () => {
-  const { noteCreateRequest, __createRequestsInFlightForTest } = await import('./createStorm');
-  const a = noteCreateRequest('org_s'), b = noteCreateRequest('org_s'), other = noteCreateRequest('org_t');
-  expect([a.inFlight, b.inFlight, other.inFlight]).toEqual([1, 2, 1]);
+  const { noteCreateRequest, __createRequestsInFlightForTest, __createStormOrgsForTest } = await import('./createStorm');
+  const t0 = 1_000_000;
+  const a = noteCreateRequest('org_s', t0), b = noteCreateRequest('org_s', t0 + 10), other = noteCreateRequest('org_t', t0);
+  expect([a.inFlight, b.inFlight, other.inFlight, b.storm]).toEqual([1, 2, 1, 2]);
   a.end(); a.end();
   expect(__createRequestsInFlightForTest('org_s')).toBe(1);
-  expect(noteCreateRequest('org_s').inFlight).toBe(2);
-  expect(noteCreateRequest(null).inFlight).toBe(0);
-  // A loop of one create at a time is never a storm.
-  b.end(); other.end();
+  // Answered requests still count by arrival inside the window: creates that do not wait are a storm too.
+  b.end();
+  const c3 = noteCreateRequest('org_s', t0 + 20);
+  expect([c3.inFlight, c3.recent, c3.storm]).toEqual([1, 3, 3]);
+  c3.end();
+  // Past the window, one create at a time is never a storm.
+  const late = noteCreateRequest('org_s', t0 + 10_000);
+  expect([late.inFlight, late.recent, late.storm]).toEqual([1, 1, 1]);
+  late.end(); other.end();
+  expect(noteCreateRequest(null).storm).toBe(0);
+  expect(__createStormOrgsForTest()).toBeLessThanOrEqual(2);
   expect(REGISTRY[K.SANDBOX_BURST_STORM_CREATES]?.default).toBe(8);
   expect(sandboxBurstStormed(7)).toBe(false);
   expect(sandboxBurstStormed(8)).toBe(true);

@@ -11,6 +11,7 @@ import { K, setConfig } from '../config';
 import { flushAudit } from '../audit';
 import { refreshStatefulTemplates } from '../seedBaker';
 import { sandboxesRoute } from './sandboxes';
+import { __resetCreateStormForTest, __setStormWindowMsForTest } from '../createStorm';
 
 const pg = intPg();
 let org = '', host = '', tpl = '';
@@ -51,6 +52,8 @@ beforeAll(async () => {
            VALUES (${tpl}, ${NAME}, 'v1', '/x/vmlinux', ${`/x/${tpl}/rootfs.ext4`}, 1, 2048, 10, 'ready', ${org}, ${`templates/${tpl}/manifest.json`}, 'stateful', ${pg.json({ cmd: 'true' })}, now())`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.BILLING_ENFORCED, true, 'burst-test');
+  // The other cases create one after another, quickly: never a storm for them (the storm case sets its own).
+  await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');
   await setConfig(K.STATEFUL_TEMPLATES, true, 'burst-test');
   // The seed baker's resolution of the plain capture (1 vCPU, as the template).
   await refreshStatefulTemplates();
@@ -145,15 +148,18 @@ dbTest('a granted org\'s cold boot asks for its burst vCPUs; the row and the all
 });
 
 // A create storm (createStorm.ts, config.ts sandboxBurstStormed): with limits.sandbox_burst_storm_creates 3, six
-// creates of the org sent at once get the burst only for the first two to arrive (1 and 2 in flight), on the restore
-// path and on the cold one; a create on its own afterwards gets it again. No create of the storm is refused.
+// creates of the org sent at once get the burst only for the first two to arrive, on the restore path and on the
+// cold one, and so do six sent one after another within the window (none waits, so none is in flight at the next);
+// a create on its own after the window gets it again. No create of a storm is refused.
 dbTest('a create storm gets no burst vCPUs past the storm size; a lone create after it does', async () => {
   const plain = `stateful-${tpl}`, burst = `stateful-${tpl}-vcpu4`;
   await grant(4);
   await inventory([plain, burst]);
   await setConfig(K.SANDBOX_BURST_STORM_CREATES, 3, 'burst-test');
+  __setStormWindowMsForTest(400);
   try {
     for (const [label, ramMb, op] of [['restore', 2048, 'sandbox.restore_clone'], ['cold', 4096, 'sandbox.create']] as const) {
+      __resetCreateStormForTest(); // the earlier creates are not part of this storm
       const rs = await Promise.all(Array.from({ length: 6 }, () => create(1, ramMb)));
       const bodies = await Promise.all(rs.map((r) => r.json() as Promise<any>));
       rs.forEach((r, i) => expect(r.status, `${label} ${i}: ${JSON.stringify(bodies[i])}`).toBe(201));
@@ -164,13 +170,25 @@ dbTest('a create storm gets no burst vCPUs past the storm size; a lone create af
       if (op === 'sandbox.restore_clone') {
         expect(cmds.filter((c: any) => c.payload?.templateName === burst).length).toBe(2);
       }
+      // Six that do not overlap in flight, one after another inside the window: a storm by its arrivals.
+      __resetCreateStormForTest();
+      __setStormWindowMsForTest(60_000);
+      let seqBursts = 0;
+      for (let i = 0; i < 6; i++) {
+        const r = await create(1, ramMb); const b = await r.json() as any;
+        expect(r.status).toBe(201);
+        if ((await command(b.id)).payload?.cpuMax === 4) seqBursts++;
+      }
+      expect([label, 'sequential', seqBursts]).toEqual([label, 'sequential', 2]);
+      __setStormWindowMsForTest(400);
+      await Bun.sleep(500);
       const lone = await create(1, ramMb); const lb = await lone.json() as any;
       expect(lone.status).toBe(201);
       expect([label, (await command(lb.id)).payload?.cpuMax]).toEqual([label, 4]);
+      await Bun.sleep(500);
     }
   } finally {
-    const row = saved.find((r) => r.key === K.SANDBOX_BURST_STORM_CREATES);
-    if (row) await setConfig(K.SANDBOX_BURST_STORM_CREATES, row.value, 'burst-restore');
-    else await pg`DELETE FROM app_config WHERE key = ${K.SANDBOX_BURST_STORM_CREATES}`;
+    __setStormWindowMsForTest(null);
+    await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');
   }
 });
