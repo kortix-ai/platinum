@@ -173,10 +173,11 @@ def assert_blog(ctx, origin: str):
     if not shown:
         raise Fail(f"/blog links none of the feed's {len(items)} posts: people see no post")
     ctx.metric("blog_posts_shown", len(shown))
+    for title, link in items:
+        if urllib.parse.urlsplit(link).path not in named:
+            raise Fail(f"/blog's structured data does not name {urllib.parse.urlsplit(link).path} ({title!r})")
     for title, link in items[:MAX_POSTS]:
         path = urllib.parse.urlsplit(link).path
-        if path not in named:
-            raise Fail(f"/blog's structured data does not name {path} ({title!r})")
         pcode, page = brand._follow(_on(origin, link))[1:4:2]
         if pcode != 200:
             raise Fail(f"GET {path} -> {pcode}, wanted 200 (the feed lists it)")
