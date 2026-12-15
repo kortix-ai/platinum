@@ -102,7 +102,16 @@ def _burst(ctx, n):
     wrong = [(sid, out[:80]) for sid, out in ran if "ok" not in out]
     if wrong:
         raise Fail(f"{len(wrong)} of {n} execs did not answer: {wrong[:2]}")
-    split = Counter(b.get("host_id") or "?" for _, b, _ in made)
+    hosts = []
+    for _, b, _ in made:
+        h = b.get("host_id")
+        if not h:
+            c, got, _ = ctx.req("GET", f"/v1/sandboxes/{b['id']}", timeout=20)
+            h = ((got or {}).get("hostId") or (got or {}).get("host_id")) if isinstance(got, dict) else None
+        if not h:
+            raise Fail(f"{b['id']}: neither the create's answer nor GET /v1/sandboxes/<id> names its host")
+        hosts.append(h)
+    split = Counter(hosts)
     ctx.metric("burst_hosts_used", len(split))
     ctx.metric("burst_max_on_one_host", max(split.values()))
     if max(split.values()) <= 4:
