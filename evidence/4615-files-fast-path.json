@@ -1,0 +1,136 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "files-fast-path",
+ "pr": 4615,
+ "commit": "95ae3d1fc3638b394229bcd79e7b20387ab733d4",
+ "claim": "With filesFastPath on, a sandbox files request waits for 1 database round trip cold instead of 4 and 0 warm instead of 1; off by default.",
+ "metrics": [
+  {
+   "name": "database round trips a files write, read or delete waits for before its RPC, every per-request cache cold",
+   "unit": "round trips",
+   "before": 4,
+   "after": 1,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test (Postgres 16, migrated as api-int) bun test src/api/filesRoundTrips.int.test.ts (test/roundTrips.ts clock, 40 ms per statement; region router, org gates and the real files routes, stand-in host agent): off d=1 region+suspension+tombstone, d=2 the gates' row, d=3 the fresh row, d=4 host address; on all at d=1"
+  },
+  {
+   "name": "database round trips of a files request right after another one (warm)",
+   "unit": "round trips",
+   "before": 1,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "same command, tests 'off: warm, each request still reads its row' and 'filesFastPath on: warm, a write, read and delete back to back wait for no read at all'"
+  },
+  {
+   "name": "40 KiB write+read+delete after idle (suspension, tombstone, row and host address caches expired), Postgres 9.3 ms away",
+   "unit": "ms p50",
+   "before": 71.8,
+   "after": 15.1,
+   "n_before": 60,
+   "n_after": 60,
+   "where": "local",
+   "source": "python3 ~/dev/sbx-bench/measure/delayproxy.py 55433 55432 4.65 & ; cd apps/api && cp $SCRATCH/files_fast_measure.test.ts src/api/zz-files-measure.test.ts && API_SRC=$PWD/src DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun test src/api/zz-files-measure.test.ts (the real routes in process, stand-in host agent, ranged read as the SDKs send it): rounds off/on/off/on p50 71.8/15.1/70.1/14.8, p95 80.3/17.6/77.0/16.0"
+  },
+  {
+   "name": "40 KiB write+read+delete back to back, same run",
+   "unit": "ms p50",
+   "before": 36.3,
+   "after": 2.5,
+   "n_before": 60,
+   "n_after": 60,
+   "where": "local",
+   "source": "same run, warm rounds off/on/off/on p50 36.3/2.5/36.2/2.5, p95 46.8/3.3/47.1/2.9"
+  },
+  {
+   "name": "1 MiB write+read+delete after idle, same run",
+   "unit": "ms p50",
+   "before": 49.2,
+   "after": 13.1,
+   "n_before": 60,
+   "n_after": 60,
+   "where": "local",
+   "source": "same run, idle rounds off/on/off/on p50 49.2/13.1/48.0/13.9; warm p50 47.3/12.3/47.1/11.5"
+  },
+  {
+   "name": "40 KiB write+read+delete from a us-east sandbox calling its own files API (client side), warm / after 6 s idle",
+   "unit": "ms p50",
+   "before": 97.5,
+   "n_before": 30,
+   "where": "prod",
+   "source": "node probe.mjs https://us-east.api.platinum.dev $SBX (a bench-lab sandbox on the OVH US host) /root/.ptkey 30 0 warm (and 30 6000 gap6), 2026-12-15 16:04-16:09Z: rt_40k p50 97.5 / 116.8, p95 116.1 / 127.7; rt_1m p50 145.2 / 211.7; read-only, sandbox deleted after"
+  },
+  {
+   "name": "40 KiB delete in the control plane, warm (us-cp [req] journal)",
+   "unit": "ms p50",
+   "before": 19,
+   "n_before": 30,
+   "where": "prod",
+   "source": "ptxp local exec ssh us-cp journalctl -u 'platinum-control-plane@*' --since 16:04:20 --until 16:04:45 | grep the probe sandbox: delete_40k p50 19 ms (DB to us-east-2 9.3 ms, us-cp to the OVH host ping 7.06 ms avg), exec 'true' with its row cached p50 17 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/filesRoundTrips.int.test.ts (9 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun test src/api/filesRoundTrips.int.test.ts: 9 pass, 3 runs in a row (bun 1.4.2, Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "fast path forced off: 'on: cold' fails with the fresh row read in the trace, 'region already known' Expected 1 Received 3, 'warm' Expected 0 Received 1; guard awaiting the prefetch's own promise: the stop-while-out test answers 206, wanted 409; forgetProxyRoute without the epoch stamp: proxyRouteCached Expected false Received true"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.filesFastPath.int.test.ts (7 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun test src/api/sandboxes.filesFastPath.int.test.ts: 7 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "fast path forced off: the timing test sees desc=db, wanted prefetch; route desc set before the ownership checks: another org's 404 carries route-miss; no fresh recheck: a cached stopped row refuses without desc=recheck"
+  },
+  {
+   "id": "apps/api/src/filesFastPathFlag.test.ts (5 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/filesFastPathFlag.test.ts: 5 pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_files_fast_path.py::files.fast_path_round_trip",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key setting filesFastPath for org B. Not run on this box, which holds no lane operator key. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "95ae3d1fc3638b394229bcd79e7b20387ab733d4",
+   "result": "pass",
+   "detail": "180 related API test files one process each (sandboxes*, invmAgent*, crossRegion*, *files*, runtimeGate*, *sealed*, execRound*, fileUpload*): 1613 pass, 7 fail, of which 6 pass when re-run alone and 1 (browsers/guest/files.e2e) fails identically on main's sources; bun x tsc --noEmit -p apps/api exit 0; two independent adversarial review rounds, the second PASS",
+   "source": "the commands in tests[], on the PTXP box (bun 1.4.2)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the Dev after-numbers, flag off vs on for the bench org",
+   "why": "Dev runs main, so this code and the setting reach it only after merge; measured then with probe2.mjs from a Dev sandbox, n of at least 30 per size, and posted on this PR"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Unset filesFastPath for the org (or set flags.files_fast_path false): the next files request reads its row fresh. Or revert this PR. No migration, no host roll.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4615",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/invmAgent.ts",
+  "apps/api/src/filesTiming.ts",
+  "apps/api/src/api/filesRoundTrips.int.test.ts",
+  "apps/api/src/api/sandboxes.filesFastPath.int.test.ts",
+  "verify/giga/checks_files_fast_path.py"
+ ]
+}
