@@ -777,12 +777,35 @@ describe('a candidate whose bytes the store lost', () => {
     expect(out.complete).toBe(true);
     expect(out.held).toContain('the object store, not one object');
     expect(out.unreadable).toBe(UNREADABLE_MAX + 1);
+    expect(out.quarantined).toBe(0);                              // the lost ones list first: nothing moved past them
     expect(out.kept).toBeGreaterThan(0);                          // the rest stays where it is
     expect(out.trashDeleted).toBe(0);
     expect(out.trashRestored).toBe(0);
     for (const k of lost) expect(got.store.has(k)).toBe(true);
     for (const k of keys(base)) expect(got.store.has(k) || (!k.startsWith('o/trash/') && got.store.has(trashOf(k)))).toBe(true);
     expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
+    expect(out.heldVolumes).toBeUndefined();                      // the walk was whole: every volume is billed
+  });
+
+  test('a store hold first does not hide a live volume a later walk holds: heldVolumes names it', async () => {
+    const base = world(9, 40, 20);
+    const lost = new Set(candidatesOf(base).slice(0, UNREADABLE_MAX + 1));
+    const v = base.vols[1]!;
+    expect(v.deleted).toBe(false);
+    const gone = v.roots[1]!.key;
+    const got = clone(base);
+    const io = losing(got, lost, async (k) => lost.has(k));
+    // The root reads until the store has held, and is gone in every walk after.
+    let failed = 0;
+    const copy = io.copy.bind(io);
+    io.copy = async (src: string, dst: string) => { try { return await copy(src, dst); } catch (e) { failed++; throw e; } };
+    const readRoot = io.readRoot.bind(io);
+    io.readRoot = async (r) => (r.imageKey === gone && failed > UNREADABLE_MAX ? null : readRoot(r));
+    const out = await sweepSharded(io, { ...opts, shards: 16, shardsPerPass: 1, kindParallel: 1, spillBudget: 1 });
+    expect(out.complete).toBe(true);
+    expect(out.walks).toBeGreaterThan(1);
+    expect(out.held).toContain('the object store, not one object'); // the reason held first
+    expect(out.heldVolumes).toEqual([v.id]);                         // what gc.ts leaves unbilled
   });
 });
 
@@ -864,6 +887,7 @@ describe('a candidate whose copy fails only for now', () => {
     expect(out.complete).toBe(true);
     expect(out.held).toContain('the object store, not one object');
     expect(out.copyDeferred).toBe(COPY_DEFER_MAX + 1);
+    expect(out.quarantined).toBe(0);
     expect(out.kept).toBeGreaterThan(0);
     expect(out.trashDeleted).toBe(0);
     expect(out.trashRestored).toBe(0);

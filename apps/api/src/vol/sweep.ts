@@ -377,9 +377,15 @@ export type SweepOutcome = SweepCounters & {
    * and deletes nothing until the volume is repaired. Also set when more
    * candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not be copied to
    * trash: the org was still walked and billed, and nothing more was moved or
-   * deleted after that point.
+   * deleted after that point (copies already in flight finish).
    */
   held?: string;
+  /**
+   * Every live volume a walk held, whatever `held` names first (a store hold
+   * set in an earlier walk's pass comes first): none of them is billed from
+   * this call.
+   */
+  heldVolumes?: string[];
   /**
    * A dry run only: what it would have quarantined, the objects that are
    * unreferenced, past the trash window and older than the oldest intent,
@@ -1523,9 +1529,14 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
    * this call quarantines or empties the trash. Or why it deletes nothing
    * more, once more candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not
    * be copied to trash (the store, not one object): set during a pass, after
-   * which no candidate is moved and no trash is emptied.
+   * which no further candidate is moved and no trash is emptied (work already
+   * in flight finishes; across kinds running side by side, best effort).
    */
   let held: string | null = null;
+  /** Every live volume a walk of this call held (hold): not billed from it, whatever `held` names first. */
+  const heldVolumes = new Set<string>();
+  /** Whether a walk held (not only the store): the census of a partial walk is not recorded. */
+  let walkHeld = false;
 
   // On the caller's clock: `now` plus the time this call has taken.
   const callStart = Date.now();
@@ -1782,6 +1793,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         let holding = false;
         const hold = (why: string, r: SweepRoot, seg?: string) => {
           held ??= why;
+          walkHeld = true;
+          heldVolumes.add(v.id);
           holding = true;
           if (seg) {
             const key = `${v.id}|${seg}`;
@@ -2277,6 +2290,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             if (opts.dryRun || opts.keep || held) return;
             const handle = async (o: SweepListed) => {
               // Held since this kind's own pass (another kind's copies failing): nothing more is deleted.
+              // Best effort across kinds running side by side: what one deleted before the hold stands.
               if (held) return;
               const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
               // What this pass moved to the trash sits there a full window
@@ -2359,7 +2373,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial && !held ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(held ? { held } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial && !walkHeld ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(held ? { held } : {}), ...(heldVolumes.size ? { heldVolumes: [...heldVolumes] } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**
