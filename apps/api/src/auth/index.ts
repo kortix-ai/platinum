@@ -55,7 +55,7 @@ import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInvit
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
-  oauthResource,
+  oauthResourceAudiences,
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
@@ -1282,10 +1282,10 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      // The two audiences a token may name. Seeded into bauth_oauth_resource
+      // The audiences a token may name (oauth.ts: oauthResourceAudiences). Seeded into bauth_oauth_resource
       // at boot (insert-only). Every client may request either, as before:
       // per-client resource links are not kept, so enforcement stays off.
-      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      resources: oauthResourceAudiences(),
       enforcePerClientResources: false,
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,

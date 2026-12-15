@@ -143,6 +143,10 @@ export const MCP_SERVER_CARD = {
         {
           name: 'Authorization',
           value: 'Bearer {credential}',
+          // Optional header (OAuth needs none); its variable stays required so
+          // a client never sends it empty over its OAuth token.
+          isRequired: false,
+          description: 'Optional. A scoped Platinum API key; without it the client signs in with OAuth.',
           variables: {
             credential: {
               description: 'An OAuth resource access token or scoped Platinum API key.',

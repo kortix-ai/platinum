@@ -230,6 +230,7 @@ import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
+import { imageCreateRegionFor } from '../imageCreateRegion';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
@@ -5355,7 +5356,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const refused = sshKeysRefusal(raw.ssh_keys, 'ssh_keys');
       if (refused) return err(c, 400, 'bad_request', refused);
     }
-    const regional = await regionalCreate(c, raw.region ?? undefined, !!raw.image);
+    // An image create that names no region goes where the org's other region-less creates go (its default
+    // template's region) when flags.image_creates_follow_placement is on for it (imageCreateRegion.ts); else,
+    // as before, to this control plane's region. Decided before any image build, from the body as sent.
+    const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
+    const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
 
     timing.mark('p_request');

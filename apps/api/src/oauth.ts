@@ -67,9 +67,66 @@ export function oauthIssuer(): string {
     ?? (isProd ? HOSTED_API_URL : 'http://localhost:3000')).replace(/\/+$/, '');
 }
 
+/**
+ * An RFC 9728 protected-resource document. The API's lives at the root
+ * well-known path with `resource` = the API origin; the MCP endpoint's at the
+ * path-inserted one (/.well-known/oauth-protected-resource/mcp) with
+ * `resource` = "<api>/mcp", the URL a client derived it from (RFC 9728 §3.3).
+ */
+export function protectedResourceMetadata(resource: string, authorizationServer: string) {
+  return {
+    resource,
+    authorization_servers: [authorizationServer],
+    bearer_methods_supported: ['header'],
+    // One list with the authorization server's: a hand-copied duplicate once
+    // advertised scopes it refused, or omitted ones it granted.
+    scopes_supported: [...OAUTH_RESOURCE_SCOPES],
+    resource_name: 'Platinum API',
+    resource_documentation: 'https://www.platinum.dev/auth.md',
+    'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
+    'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
+  };
+}
+
 export function oauthResource(): string {
   return publicApiUrl(oauthIssuer()).replace(/\/+$/, '');
 }
+
+/**
+ * Every spelling of this API an access token may name as its audience, which
+ * is also every `resource` (RFC 8707) the authorization server accepts.
+ *
+ * The bare origin, the same origin with a trailing slash, and the MCP endpoint.
+ * The slash form is the one MCP clients send for the root document: MCP SDK
+ * clients and pydantic-based ones read its `resource` ("https://api.platinum.dev")
+ * into a URL and send `url.href`, which is "https://api.platinum.dev/". The provider
+ * matches resources exactly, so without this spelling every SDK-based client
+ * (Claude, Cursor, VS Code, Codex, connector platforms) got `invalid_target` on
+ * its first authorize redirect and never reached the sign-in page: prod held
+ * 193 registered clients and not one consent from a real MCP client.
+ */
+export function oauthResourceAudiences(resource = oauthResource()): string[] {
+  return [resource, `${resource}/`, `${resource}/mcp`];
+}
+
+/**
+ * The scopes the hosted MCP endpoint asks a client to request, sent as the
+ * `scope` of its 401 challenge (MCP authorization, scope selection: a client
+ * uses the challenge's scope before the metadata's `scopes_supported`).
+ *
+ * Without it a client requests `scopes_supported`, which lists no
+ * `offline_access`, so it gets no refresh token and its connection dies when
+ * the 15-minute access token expires. The resource scopes are what the
+ * endpoint's default tool groups (read, exec, write) call; a narrower grant at
+ * consent still works and a tool outside it answers `insufficient_scope`.
+ */
+export const MCP_OAUTH_SCOPES = [
+  'openid', 'offline_access',
+  'sandboxes:read', 'sandboxes:write',
+  'templates:read',
+  'volumes:read', 'volumes:write',
+  'browsers:read', 'browsers:write',
+] as const;
 
 export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
   const authBase = `${issuer}/api/auth`;
