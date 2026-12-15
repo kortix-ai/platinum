@@ -54,7 +54,7 @@ export function followsPlacement(caller: PlacementCaller, enabled: (orgId: strin
   try { return enabled(caller.orgId); } catch { return false; }
 }
 
-type Deps = {
+export type PlacementDeps = {
   enabled: (orgId: string) => boolean;
   orgDefaultTemplate: (orgId: string) => string | null;
   resolve: <T extends DefaultTemplateRow>(orgId: string, name: string | null, lookup: (key: string) => Promise<T | null | undefined>) => Promise<T | null>;
@@ -62,7 +62,8 @@ type Deps = {
   orgMayUseRegion: (orgId: string, region: string) => boolean;
 };
 
-const DEPS: Deps = { enabled: volumesFollowPlacementEnabled, orgDefaultTemplate, resolve: resolveOrgDefaultTemplate, normalize: normalizeToPublicRegion, orgMayUseRegion };
+/** The live inputs; an image create's region (imageCreateRegion.ts) reads the same ones under its own flag. */
+export const PLACEMENT_DEPS: PlacementDeps = { enabled: volumesFollowPlacementEnabled, orgDefaultTemplate, resolve: resolveOrgDefaultTemplate, normalize: normalizeToPublicRegion, orgMayUseRegion };
 
 /**
  * The public region of the org's default template, or null (this control plane's region, as before). The
@@ -72,7 +73,7 @@ const DEPS: Deps = { enabled: volumesFollowPlacementEnabled, orgDefaultTemplate,
 export async function orgDefaultVolumeRegion<T extends DefaultTemplateRow & { region?: string | null }>(
   caller: PlacementCaller,
   lookup: (key: string) => Promise<T | null | undefined>,
-  deps: Deps = DEPS,
+  deps: PlacementDeps = PLACEMENT_DEPS,
 ): Promise<string | null> {
   if (!followsPlacement(caller, deps.enabled)) return null;
   const orgId = caller.orgId!;
