@@ -110,6 +110,9 @@ func pinStopImage(sourceID, childID string) (cloneImage, stopSnapMeta, error) {
 		snapDir: dir, rootfs: pinnedRootfs,
 		bakedMac: meta.Mac, bakedIP: meta.IP,
 		bindBaked: false, thawFS: meta.FsFrozen,
+		// A burst VM's image (cpu_burst.go) has its threads: its clone is capped
+		// at them and weighted as the source's charge, as the resume would be.
+		cpuMax: meta.CpuMax,
 	}, meta, nil
 }
 

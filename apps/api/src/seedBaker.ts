@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, templateCompactEnabled, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstOrgs, templateCompactEnabled, templateDensifyEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
@@ -109,6 +109,11 @@ type SnapshotConfig = {
   // "test -f /run/ready". Polled via /exec.
   readyCmd?: string;
   readyCmdTimeoutSec?: number;  // default 180
+  // A burst capture (burstSnapshotConfigs): the vCPUs its builder boots with, and so every restore of it
+  // has, above `cpu`. `cpu` stays what a create asks and is charged, and what the restore gate matches
+  // (sandboxes.ts); the restore names these vCPUs to the host (cpuMax), which caps the VM at them and
+  // weighs it as `cpu` (host-agent cpu_burst.go). Unset for every other config: captured at `cpu`.
+  vcpus?: number;
 };
 
 // DEPRECATION DEBT: the two hardcoded kortix entries below predate stateful
@@ -259,7 +264,7 @@ function effectiveSnapshotConfigs(): SnapshotConfig[] {
   // scheduler picks. Without this only the host the admin capture ran on had
   // the snapshot — measured live as 3/6 spawns silently falling back to
   // cold-boot (14-18s instead of ~2s).
-  return [...SNAPSHOT_CONFIGS, ...dynamicResolved.values(), ...statefulResolved.values()];
+  return [...SNAPSHOT_CONFIGS, ...dynamicResolved.values(), ...statefulResolved.values(), ...burstResolved.values()];
 }
 
 // ── Stateful-capture templates (experimental, opt-in) ─────────────────────
@@ -269,6 +274,54 @@ function effectiveSnapshotConfigs(): SnapshotConfig[] {
 // path treat it like any other snapshot template. Separate map from the
 // production pools so a bug here can't disturb the kortix warm pool.
 const statefulResolved = new Map<string, SnapshotConfig>(); // template ID → cfg (NOT name — see SnapshotConfig.templateId)
+// Burst captures (burstSnapshotConfigs), by snapshot name: baked on every host like the stateful ones.
+const burstResolved = new Map<string, SnapshotConfig>();
+
+// ── Burst captures (limits.org_overrides[org].sandboxBurstVcpus) ──────────
+// An org with burst vCPUs N gets its sandbox restored from a capture of the same template taken at N vCPUs,
+// so its guest has N vCPUs while its row, placement, pool and bill keep the cpu it asked for. A capture's
+// vCPU count is fixed in its image (the guest kernel was booted with them), so the burst is a second image
+// of the template, `stateful-<id>-vcpu<N>`, beside the plain one: nothing is hot-plugged on the create path,
+// and every other org's restores of the template are untouched.
+//
+// Which templates: each stateful template the org owns, and its default template (orgDefaultTemplate, a
+// global one included). A create from any other template restores its plain capture. Bounded: at most one
+// extra capture per such template and N, and only while some org holds the grant; once none does, the
+// capture leaves the keep-list (desiredSnapshotNames) and the host's evictor reclaims it.
+
+/** The snapshot name of `snapshotName`'s capture at `vcpus` vCPUs. */
+export function burstSnapshotName(snapshotName: string, vcpus: number): string {
+  return `${snapshotName}-vcpu${vcpus}`;
+}
+
+/** The burst captures `orgs` (config.ts sandboxBurstOrgs) need of the stateful templates `rows`, by name:
+ *  one per template and N, for a template above whose size N is. Pure. */
+export function burstSnapshotConfigs(
+  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number }>,
+  orgs: Array<{ orgId: string; vcpus: number; defaultTemplate: string | null }>,
+  cfgOf: (row: any) => SnapshotConfig,
+): Map<string, SnapshotConfig> {
+  const out = new Map<string, SnapshotConfig>();
+  for (const o of orgs) {
+    for (const t of rows) {
+      const owned = t.orgId === o.orgId;
+      // Its default template by name: a global one, or its own (another org's same-named template never).
+      const byDefault = o.defaultTemplate != null && t.name === o.defaultTemplate && (t.orgId == null || owned);
+      if (!(owned || byDefault) || !(o.vcpus > t.defaultCpu)) continue;
+      const base = cfgOf(t);
+      const name = burstSnapshotName(base.snapshotName, o.vcpus);
+      if (!out.has(name)) out.set(name, { ...base, snapshotName: name, vcpus: o.vcpus });
+    }
+  }
+  return out;
+}
+
+/** The burst capture a create of `cpu` vCPUs by `orgId`'s burst N restores in place of `snapshotName`, or
+ *  null when it does not burst (N not above cpu, or no grant). Only a stateful capture has one. */
+export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: number): string | null {
+  if (!snapshotName.startsWith('stateful-') || !(vcpus > cpu)) return null;
+  return burstSnapshotName(snapshotName, vcpus);
+}
 // Consecutive aborted stateful captures per snapshot — 3 strikes marks the
 // template failed so a doomed capture condition can't churn builders forever.
 const captureAborts = new Map<string, number>();
@@ -332,7 +385,8 @@ async function statefulWarmEligible() {
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
-  const wanted = new Set(rows.map(t => `stateful-${t.id}`));
+  const burst = burstSnapshotConfigs(rows as any[], sandboxBurstOrgs(), statefulCfgFor);
+  const wanted = new Set([...rows.map(t => `stateful-${t.id}`), ...burst.keys()]);
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
   for (const key of snapshotsBuiltPerHost.keys()) {
@@ -341,6 +395,8 @@ export async function refreshStatefulTemplates(): Promise<void> {
   }
   statefulResolved.clear();
   for (const t of rows) statefulResolved.set(t.id, statefulCfgFor(t as any));
+  burstResolved.clear();
+  for (const [name, cfg] of burst) burstResolved.set(name, cfg);
 }
 
 // invalidateStatefulSnapshot — a capture='stateful' template was REBUILT, so
@@ -355,22 +411,36 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   if (!tpl || tpl.capture !== 'stateful') return;
   const snapshotName = `stateful-${tplId}`;
   const readyHosts = await db.execute(sql`
-    SELECT id FROM ${hosts}
+    SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts}
      WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
        AND ${regionScope(sql`region`)}`);
   for (const h of readyHosts as any[]) {
-    snapshotsBuiltPerHost.delete(`${h.id}|${snapshotName}`);
-    lastBuildFailure.delete(`${h.id}|${snapshotName}`);
-    buildFailCount.delete(`${h.id}|${snapshotName}`);
-    await enqueueHostCommand({
-      hostId: h.id, sandboxId: null,
-      op: 'template.drop_snapshot',
-      payload: { name: snapshotName },
-    });
+    // Its burst captures (burstSnapshotName) hold the same stale image: every one the host reports, and
+    // every one this process wants (a bake that finished after the host's last report).
+    const names = new Set([snapshotName, ...staleBurstNames(snapshotName, h.snaps)]);
+    for (const n of burstResolved.keys()) if (n.startsWith(`${snapshotName}-vcpu`)) names.add(n);
+    for (const name of names) {
+      snapshotsBuiltPerHost.delete(`${h.id}|${name}`);
+      lastBuildFailure.delete(`${h.id}|${name}`);
+      buildFailCount.delete(`${h.id}|${name}`);
+      await enqueueHostCommand({
+        hostId: h.id, sandboxId: null,
+        op: 'template.drop_snapshot',
+        payload: { name },
+      });
+    }
   }
   console.log(`[stateful] ${tplId} rebuilt — dropped stale snapshot '${snapshotName}' on ${(readyHosts as any[]).length} host(s), re-capturing`);
   void captureStatefulTemplate(tplId).catch((e: any) =>
     console.warn(`[stateful] re-capture after rebuild ${tplId}: ${e?.message ?? e}`));
+}
+
+/** The burst captures of `snapshotName` a host's snapshotTemplates report names. */
+export function staleBurstNames(snapshotName: string, snaps: unknown): string[] {
+  if (!Array.isArray(snaps)) return [];
+  const prefix = `${snapshotName}-vcpu`;
+  return snaps.map((s: any) => (typeof s === 'string' ? s : s?.name))
+    .filter((n: unknown): n is string => typeof n === 'string' && n.startsWith(prefix) && /^[0-9]+$/.test(n.slice(prefix.length)));
 }
 
 // Trigger a warm-capture for a capture='stateful' template (boot → condition →
@@ -431,10 +501,12 @@ export async function desiredSnapshotNames(): Promise<string[]> {
   const names = new Set<string>();
   for (const c of SNAPSHOT_CONFIGS) names.add(c.snapshotName);
   for (const c of dynamicResolved.values()) names.add(c.snapshotName);
-  const rows = await db.select({ id: templates.id })
+  const rows = await db.select({ id: templates.id, name: templates.name, orgId: templates.orgId, defaultCpu: templates.defaultCpu })
     .from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
   for (const r of rows) names.add(`stateful-${r.id}`);
+  // The burst captures the grants want now (burstSnapshotConfigs); one no grant wants is evicted.
+  for (const n of burstSnapshotConfigs(rows, sandboxBurstOrgs(), (t) => ({ snapshotName: `stateful-${t.id}` }) as SnapshotConfig).keys()) names.add(n);
   return [...names];
 }
 
@@ -971,14 +1043,17 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // must run the guest kernel the template was built with (guestKernel.ts); a
   // host on another kernel refuses here instead of relaunching a VM that never
   // reaches vsock-ready.
+  // A burst capture's builder (SnapshotConfig.vcpus) boots, is placed and is charged at its vCPUs: it is a
+  // full VM of that size while it lives, and its capture is what every restore of it has.
+  const builderCpu = cfg.vcpus ?? cfg.cpu;
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, {
-        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
+        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
         // A named host is still fenced by pool: maintainOnce already skips the
         // rest, and an admin capture naming a dedicated host is refused here.
         pools: bakePoolsFor(tpl.orgId),
       })
-    : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
+    : await schedule({ cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
   // The templates this one was derived from, for its guest SRSO mode: a template derived from a browser
@@ -1006,7 +1081,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       templateId: tpl.id,
       hostId: placement.hostId,
       state: "provisioning",
-      cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+      cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
       vsockCid: placement.vsockCid,
       metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
     });
@@ -1016,7 +1091,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       op: "sandbox.create",
       payload: {
         sandboxId: builderId,
-        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,

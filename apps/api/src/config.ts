@@ -469,6 +469,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // try first (sandboxPreferHostsFor, sandboxPreferHosts.ts). Unset or [] = no preference. With
   // sandboxPreferHostsLone, a lone create of any size too (no other create of the org in flight here).
   'sandboxPreferHosts', 'sandboxPreferHostsMinCpu', 'sandboxPreferHostsLone',
+  // Sandboxes: burst vCPUs for one org (sandboxBurstVcpusFor): a create of fewer vCPUs that restores a
+  // stateful capture gets one taken at this many, charged and weighted as its own size. Unset = off.
+  'sandboxBurstVcpus',
   // Billing: one org's monthly usage statement, on or off whatever flags.usage_invoices says (usageInvoicesEnabled, usageInvoices.ts).
   'usageInvoices',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
@@ -677,6 +680,12 @@ export function validateOrgOverrides(v: unknown): string | null {
       if (field === 'sandboxPreferHosts') {
         const bad = preferHostsError(raw);
         if (bad) return `${at}.sandboxPreferHosts ${bad}`;
+        continue;
+      }
+      if (field === 'sandboxBurstVcpus') {
+        // A whole number; one outside [SANDBOX_BURST_VCPUS_MIN, SANDBOX_BURST_VCPUS_MAX] is stored but read
+        // as off (sandboxBurstVcpusFor). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.sandboxBurstVcpus must be a whole number of vCPUs, got ${j(raw)}`;
         continue;
       }
       if (field === 'sandboxPreferHostsMinCpu') {
@@ -4192,6 +4201,46 @@ export function restoreExecPriorityPayload(orgId: string | null | undefined): { 
   return restoreExecPriorityEnabled(orgId) ? { execPriority: true } : {};
 }
 
+/** limits.org_overrides[org].sandboxBurstVcpus's range. 8 is also the host-agent's own ceiling
+ *  (cpu_burst.go burstMaxVcpus): a cap a host would cut is never asked for. */
+export const SANDBOX_BURST_VCPUS_MIN = 2;
+export const SANDBOX_BURST_VCPUS_MAX = 8;
+
+/**
+ * One org's burst vCPUs: limits.org_overrides[org].sandboxBurstVcpus, or 0 (off: unset, out of range, or a
+ * config read that fails). There is no global switch: it is a per-org grant. With N, a create of fewer than N
+ * vCPUs that restores a stateful capture restores one taken at N vCPUs (seedBaker.ts burstSnapshotName) when
+ * its host has it: the guest has N vCPUs, while the sandbox row, placement, the org's pool and billing count
+ * the cpu it asked for, and the host weighs its VM as that cpu and caps it at N (host-agent cpu_burst.go).
+ * Never throws.
+ */
+export function sandboxBurstVcpusFor(orgId: string | null | undefined): number {
+  if (!orgId) return 0;
+  try {
+    return burstVcpusOf((cfgJson<Record<string, { sandboxBurstVcpus?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.sandboxBurstVcpus);
+  } catch { return 0; }
+}
+
+/** A stored sandboxBurstVcpus as a grant: the number when in range, else 0 (off). */
+function burstVcpusOf(v: unknown): number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= SANDBOX_BURST_VCPUS_MIN && v <= SANDBOX_BURST_VCPUS_MAX ? v : 0;
+}
+
+/**
+ * Every org with burst vCPUs, with its default template's name (orgDefaultTemplate; null when unset): what
+ * the seed baker captures a burst image of (seedBaker.ts burstSnapshotConfigs). Never throws.
+ */
+export function sandboxBurstOrgs(): Array<{ orgId: string; vcpus: number; defaultTemplate: string | null }> {
+  let all: Record<string, { sandboxBurstVcpus?: unknown } | null> = {};
+  try { all = cfgJson<Record<string, { sandboxBurstVcpus?: unknown } | null>>(K.ORG_OVERRIDES) || {}; } catch { return []; }
+  const out: Array<{ orgId: string; vcpus: number; defaultTemplate: string | null }> = [];
+  for (const [orgId, entry] of Object.entries(all)) {
+    const vcpus = burstVcpusOf(entry?.sandboxBurstVcpus);
+    if (vcpus > 0) out.push({ orgId, vcpus, defaultTemplate: orgDefaultTemplate(orgId) });
+  }
+  return out;
+}
+
 /**
  * Should a capture of this org's template be densified on the host? The org's
  * own templateDensify (true/false), else flags.template_densify (default off).
@@ -5269,6 +5318,14 @@ export async function patchOrgOverride(
     const v = set.sandboxPreferHostsMinCpu;
     if (typeof v !== 'number' || !Number.isInteger(v) || v < SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR || v > SANDBOX_PREFER_HOSTS_MIN_CPU_MAX) {
       throw new Error(`set.sandboxPreferHostsMinCpu must be an integer from ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR} to ${SANDBOX_PREFER_HOSTS_MIN_CPU_MAX} (by size alone a 1 vCPU create never takes the preference; unset it for ${SANDBOX_PREFER_HOSTS_MIN_CPU_FLOOR}), got ${JSON.stringify(v)}`);
+    }
+  }
+  // sandboxBurstVcpusFor reads a value outside the range as off, so an operator would see a number stored and
+  // get no burst: refused here. Unset it to turn the burst off.
+  if (set.sandboxBurstVcpus !== undefined) {
+    const v = set.sandboxBurstVcpus;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < SANDBOX_BURST_VCPUS_MIN || v > SANDBOX_BURST_VCPUS_MAX) {
+      throw new Error(`set.sandboxBurstVcpus must be an integer from ${SANDBOX_BURST_VCPUS_MIN} to ${SANDBOX_BURST_VCPUS_MAX} (unset it to turn burst vCPUs off), got ${JSON.stringify(v)}`);
     }
   }
   // browserVcpuFor reads anything but 4 as 2: refused here, so a number stored is the size given.

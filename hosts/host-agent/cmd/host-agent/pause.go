@@ -665,6 +665,10 @@ type stopSnapMeta struct {
 	// without these fields fall back to no-per-VM-cgroup launch.
 	Cpu   int `json:"cpu,omitempty"`
 	RamMb int `json:"ram_mb,omitempty"`
+	// CpuMax: a burst VM's vCPU threads above Cpu, its charge (cpu_burst.go), so
+	// a memory resume or clone is weighted and capped as the VM it was. Absent
+	// for every other VM, and in a meta written before it: capped at Cpu.
+	CpuMax int `json:"cpu_max,omitempty"`
 	// Cid: the box's assigned vsock CID, persisted so a DISK-ONLY resume can
 	// cold-boot at the SAME cid — a stable, ≤7-digit tap name that fits the
 	// 15-char IFNAMSIZ. Older meta without it falls back to a bounded random cid.
@@ -1463,7 +1467,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 		return abandonStop(fmt.Errorf("strip snapshot fs devices: %w", err), "the snapshot config could not be rewritten")
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, Cid: v.vsockCid, FsFrozen: fsFrozen}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, CpuMax: stopMetaCPUMax(sandboxID, v.cpu), Cid: v.vsockCid, FsFrozen: fsFrozen}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		// Keep the guest runnable; returning while CH stays paused would strand
@@ -2371,6 +2375,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		"--seccomp", "true",
 	}
 	chLog := openLogShared(jailDir, "ch.log")
+	// A burst VM resumes weighted and capped as it was stopped (cpu_burst.go),
+	// never above the vCPUs its image has; every other resume clears it.
+	setVMCPUMax(sandboxID, meta.Cpu, burstThreads(meta.Cpu, meta.CpuMax, snapshotDirBootVcpus(snapDir)))
 	pre := prelaunchCH(sandboxID, meta.Cpu, meta.RamMb, args, chLog)
 	if pre != nil {
 		defer pre.abort() // every exit before the release; a no-op after it

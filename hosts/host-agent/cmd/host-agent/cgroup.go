@@ -9,6 +9,7 @@ package main
 // Now each CH spawn becomes a transient .scope under pt-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
+//   CPUQuota  = cpu * 100%                      hard cap (a burst VM's: its threads, cpu_burst.go)
 //   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
 //   IOWeight  = 100                              disk fair share
@@ -277,7 +278,9 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	// 4-vCPU kortix sandbox under burst, starving 16 peers on the same
 	// 12-core host (real CPU pinned at 100% while CPU-sold sat at 25%).
 	// Cap at exactly the requested vCPUs so the noisy neighbor blast radius
-	// is bounded by what the customer paid for.
+	// is bounded by what the customer paid for. The one exception is an org
+	// granted burst vCPUs (cpu_burst.go): capped at its threads, while its
+	// weight stays its charge's, which is what bounds it on a busy host.
 	cpuQuotaPct := cpu * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
@@ -296,7 +299,8 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	cmd := exec.Command("systemd-run", append(append(vmScopeArgs(unitName, cpu, ramMb), "--"), argv...)...)
+	// A burst VM (cpu_burst.go) is capped at its threads and weighted as its charge.
+	cmd := exec.Command("systemd-run", append(append(vmScopeArgsCap(unitName, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb), "--"), argv...)...)
 	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
@@ -315,11 +319,18 @@ func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 // exec.Command can't express); the long form also avoids the "Unknown assignment:
 // =CPUWeight=400" error the -p=KEY=VAL form threw.
 func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
+}
+
+// vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
+// than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
+// (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
+func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
 	}
-	cpuQuotaPct := cpu * 100
+	cpuQuotaPct := max(cpu, cpuMax) * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
 	}

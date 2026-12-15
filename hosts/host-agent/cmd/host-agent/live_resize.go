@@ -611,6 +611,16 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	if err != nil {
 		return nil, fmt.Errorf("resize_live: %w", err)
 	}
+	// A burst VM (cpu_burst.go) runs more vCPU threads than it is charged for:
+	// its threads are not its size, and a resize would plan from them, set its
+	// weight to them and bill one thing while the guest runs another. Refused,
+	// so the control plane resizes it by a stop and a cold start at the new size.
+	vmsMu.Lock()
+	charge := v.cpu
+	vmsMu.Unlock()
+	if charge > 0 && charge < before.BootVcpus {
+		return nil, fmt.Errorf("%sthis VM runs %d vCPU threads charged as %d (burst vCPUs)", liveResizeUnsupported, before.BootVcpus, charge)
+	}
 	plan, err := planLiveResize(before, cpu, ramMb)
 	if err != nil {
 		return nil, err
@@ -830,6 +840,11 @@ func liveRangeFor(sandboxID string) *liveResizeRange {
 	}
 	r := liveResizeRangeOf(c)
 	vmsMu.Lock()
+	// A burst VM (cpu_burst.go) offers no live CPU range: resizeSandboxLive
+	// refuses it, so its range is its charge.
+	if v.cpu > 0 && v.cpu < c.BootVcpus {
+		r.MaxCPU = v.cpu
+	}
 	if vms[sandboxID] == v && v.liveRange == nil {
 		v.liveRange = r
 	}

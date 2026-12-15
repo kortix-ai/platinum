@@ -64,7 +64,7 @@ func restorePrelaunchEnabled() bool { return os.Getenv("PT_RESTORE_PRELAUNCH") =
 // PID 1 connection (chscope_native.go), or behind systemd-run (scopedCmd). A var
 // so tests drive both without systemd.
 var prelaunchVia = struct {
-	admit  func(ctx context.Context, unit string, pid, cpu, ramMb int) error
+	admit  func(ctx context.Context, unit string, pid, cpu, cpuMax, ramMb int) error
 	scoped func(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd
 }{nativeCreateScope, scopedCmd}
 

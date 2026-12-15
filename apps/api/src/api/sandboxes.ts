@@ -59,7 +59,7 @@ import {
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
-import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
@@ -115,7 +115,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -7529,6 +7529,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       let cfg: ReturnType<typeof snapshotConfigForTemplate>;
       let useRestore = false;
+      // The burst capture this create restores in place of cfg's (BURST vCPUs below), or null.
+      let burst: { snapshotName: string; vcpus: number } | null = null;
       const createVisTimeoutS = tpl.manifestS3Key
         ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
         : undefined;
@@ -7665,6 +7667,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       cfg = (idScoped && poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
+      // BURST vCPUs (limits.org_overrides[org].sandboxBurstVcpus, config.ts sandboxBurstVcpusFor): a create
+      // of fewer vCPUs that restores a stateful capture restores the same template's capture taken at N
+      // vCPUs (seedBaker.ts burstSnapshotName) when the placed host has it, and names N to the host
+      // (cpuMax): the guest has N vCPUs, the host weighs it as body.cpu and caps it at N (host-agent
+      // cpu_burst.go). The row, placement, the org's pool and billing keep body.cpu. A host without that
+      // capture yet restores the plain one, as before. Off (no grant): nothing below is asked or read.
+      const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, sandboxBurstVcpusFor(auth.orgId)) : null;
+      let hostHasBurst = false;
+      burst = null;
       if (cfg) {
         if (cfgBool(K.COLLAPSE_SPAWN_TX) && !plainIdentity) {
           // The placed host's row — including metadata.snapshotTemplates — was
@@ -7673,17 +7684,25 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // evaluate the identical predicate against the row in hand.
           const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
           hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg!.snapshotName);
+          hostHasBurst = !!burstWant && Array.isArray(snaps) && snaps.some((s: any) => s?.name === burstWant);
         } else {
+          // The burst capture's presence rides the same read (no extra round trip).
           const presence = await tx.execute(sqlExpr`
             SELECT EXISTS (
               SELECT 1 FROM jsonb_array_elements(
                          COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
                        ) s
                WHERE s->>'name' = ${cfg.snapshotName}
-            ) AS present
+            ) AS present${burstWant ? sqlExpr`, EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+               WHERE s->>'name' = ${burstWant}
+            ) AS burst_present` : sqlExpr``}
             FROM ${hosts} WHERE id = ${placement.hostId}
           `) as any[];
           hostHasSnapshot = !!presence[0]?.present;
+          hostHasBurst = !!burstWant && !!presence[0]?.burst_present;
         }
       }
       // restore_clone is faster but gated OFF by default (flags.ondemand_restore):
@@ -7697,6 +7716,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
       useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
+      if (useRestore && burstWant && hostHasBurst) {
+        burst = { snapshotName: burstWant, vcpus: sandboxBurstVcpusFor(auth.orgId) };
+      }
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -7859,7 +7881,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
+          ? { sandboxId: sbxId, templateName: burst?.snapshotName ?? cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               // An org with restoreFastNet: the host skips the shell MAC stamp for
@@ -7874,6 +7896,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // raises its scope's cpu.weight while an RPC to it runs (host-agent
               // exec_priority.go). Sent only when on.
               ...restoreExecPriorityPayload(auth.orgId),
+              // An org with burst vCPUs restoring its burst capture (above): the vCPUs that capture has.
+              // The host caps the VM's scope at them and weighs it as cpu. Sent only then.
+              ...(burst ? { cpuMax: burst.vcpus } : {}),
               // The cold-only fields of the create below, so a restore the host
               // reports broken falls back to a cold boot of this same sandbox
               // with exactly this payload (restoreColdFallback.ts). The shared

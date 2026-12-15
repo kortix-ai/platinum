@@ -372,8 +372,13 @@ esac
 		return nil
 	}
 	liveResizePoll, liveResizeSettle = time.Millisecond, 200*time.Millisecond
+	// The entry is charged what the VM runs (a VM that is not a burst VM, cpu_burst.go).
+	cpu := 2
+	if c, err := parseCHCompute([]byte(before)); err == nil && c.BootVcpus > 0 {
+		cpu = c.BootVcpus
+	}
 	vmsMu.Lock()
-	vms[id] = &vmEntry{apiSock: filepath.Join(r.dir, "api.sock"), cpu: 2, ramMb: 2048}
+	vms[id] = &vmEntry{apiSock: filepath.Join(r.dir, "api.sock"), cpu: cpu, ramMb: 2048}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		liveResizeGuest, liveResizeCHPid, liveResizeProcRoot, liveResizeSetProps, liveResizePoll, liveResizeSettle = oldGuest, oldPid, oldProc, oldSet, oldPoll, oldSettle

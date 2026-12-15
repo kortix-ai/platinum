@@ -1,0 +1,108 @@
+// Burst vCPUs on the real create route against a real Postgres (config.ts sandboxBurstVcpusFor, seedBaker.ts
+// burstSnapshotName): a granted org's create of fewer vCPUs restores the template's capture taken at N vCPUs
+// and names N to the host (restore_clone cpuMax), only when the placed host reports that capture. Without the
+// grant, or on a host that has only the plain capture, the restore is exactly what it was. Every create is
+// charged the cpu it asked for: the row and the host's allocation.
+import { beforeAll, afterAll, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { makeOrg, cleanupOrg } from '../test/factories';
+import { K, setConfig } from '../config';
+import { flushAudit } from '../audit';
+import { refreshStatefulTemplates } from '../seedBaker';
+import { sandboxesRoute } from './sandboxes';
+
+const pg = intPg();
+let org = '', host = '', tpl = '';
+const NAME = `burst-node-${process.pid}`;
+const keys = [K.ORG_OVERRIDES, K.BILLING_ENFORCED, K.STATEFUL_TEMPLATES, K.COLLAPSE_SPAWN_TX];
+let saved: any[] = [];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_burst', scopes: undefined }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+
+const create = () => app.request('/v1/sandboxes', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ template: NAME, cpu: 1, ram_mb: 2048, disk_gb: 10, wait: false }),
+});
+const command = async (sbx: string) => (await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${sbx}`)[0];
+async function grant(vcpus: number | null) {
+  const base = saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {};
+  await setConfig(K.ORG_OVERRIDES, { ...base, [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000,
+    ...(vcpus ? { sandboxBurstVcpus: vcpus } : {}) } }, 'burst-test');
+}
+async function inventory(names: string[]) {
+  await pg`UPDATE hosts SET metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3,
+    snapshotTemplates: names.map((name) => ({ name })) })} WHERE id = ${host}`;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${org}, ${1_000_000_000_000}, now())`;
+  host = `host_bvcpu_${process.pid}`;
+  tpl = `tpl_bvcpu_${process.pid}`;
+  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+           VALUES (${host}, 'fr-par', 'tz', '203.0.113.96', 'ready', 100000, 100000000, 10000000, now(), now())`;
+  await pg`UPDATE hosts SET proxy_reachable = true WHERE id = ${host}`;
+  await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, org_id, manifest_s3_key, capture, capture_condition, created_at)
+           VALUES (${tpl}, ${NAME}, 'v1', '/x/vmlinux', ${`/x/${tpl}/rootfs.ext4`}, 1, 2048, 10, 'ready', ${org}, ${`templates/${tpl}/manifest.json`}, 'stateful', ${pg.json({ cmd: 'true' })}, now())`;
+  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
+  await setConfig(K.BILLING_ENFORCED, true, 'burst-test');
+  await setConfig(K.STATEFUL_TEMPLATES, true, 'burst-test');
+  // The seed baker's resolution of the plain capture (1 vCPU, as the template).
+  await refreshStatefulTemplates();
+});
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await flushAudit();
+  await pg.begin(async (t: any) => {
+    await t`SET LOCAL session_replication_role = replica`;
+    for (const tbl of ['host_commands', 'sandbox_billing_watermark', 'sandbox_idempotency_keys']) {
+      await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+    }
+    await t`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+    await t`DELETE FROM sandboxes WHERE org_id = ${org}`;
+    await t`DELETE FROM templates WHERE id = ${tpl}`;
+    await t`DELETE FROM hosts WHERE id = ${host}`;
+    await t`DELETE FROM credit_accounts WHERE org_id = ${org}`;
+  });
+  await cleanupOrg(pg, org);
+  for (const key of keys) {
+    const row = saved.find((r) => r.key === key);
+    if (row) await setConfig(key, row.value, 'burst-restore');
+    else await pg`DELETE FROM app_config WHERE key = ${key}`;
+  }
+  await pg.end();
+});
+
+// Both reads of the host's captures: its own SELECT, and the placed host's row in hand (create.collapse_spawn_tx).
+for (const collapse of [false, true]) dbTest(`a granted org restores the burst capture its host has, with its vCPUs named; every create is charged the cpu it asked (collapse_spawn_tx ${collapse})`, async () => {
+  await setConfig(K.COLLAPSE_SPAWN_TX, collapse, 'burst-test');
+  const plain = `stateful-${tpl}`, burst = `stateful-${tpl}-vcpu4`;
+  const seen: Record<string, { op: string; templateName: unknown; cpuMax: unknown; cpu: unknown }> = {};
+  for (const [label, vcpus, names] of [
+    ['granted, host has the burst capture', 4, [plain, burst]],
+    ['granted, host has only the plain capture', 4, [plain]],
+    ['granted 2, host has only a capture at 4', 2, [plain, burst]],
+    ['not granted', null, [plain, burst]],
+  ] as const) {
+    await grant(vcpus);
+    await inventory([...names]);
+    const before = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    const r = await create(); const body = await r.json() as any;
+    expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
+    const cmd = await command(body.id);
+    const [row] = await pg`SELECT cpu, ram_mb FROM sandboxes WHERE id = ${body.id}`;
+    const after = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    expect([label, row.cpu, row.ram_mb, after - before]).toEqual([label, 1, 2048, 1]);
+    seen[label] = { op: cmd.op, templateName: cmd.payload?.templateName, cpuMax: cmd.payload?.cpuMax, cpu: cmd.payload?.cpu };
+  }
+  expect(seen).toEqual({
+    'granted, host has the burst capture': { op: 'sandbox.restore_clone', templateName: burst, cpuMax: 4, cpu: 1 },
+    'granted, host has only the plain capture': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
+    'granted 2, host has only a capture at 4': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
+    'not granted': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
+  });
+});

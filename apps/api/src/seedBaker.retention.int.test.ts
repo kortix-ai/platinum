@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { desiredSnapshotNames, refreshStatefulTemplates, snapshotConfigForTemplate } from './seedBaker';
+import { __setConfigValueForTest, K } from './config';
 import { __setCurrentBrowserTemplatesForTest } from './browsers/currentTemplates';
 
 let pg: ReturnType<typeof intPg>;
@@ -135,4 +136,25 @@ dbTest('an org\'s own template named live-browser-... is an ordinary template: a
     created_at = now() - interval '30 days' WHERE id = ${id}`;
   sandboxes.push(await makeSandbox(pg, { orgId, templateId: id }, { state: 'stopped' }));
   await wanted(id, true);
+});
+
+// Burst vCPUs (config.ts sandboxBurstVcpus): the burst capture of an org's stateful template is on the
+// keep-list while the org holds the grant, so a host's evictor never takes it; once the grant goes, it leaves
+// the list and is reclaimed. The plain capture is kept either way.
+dbTest('a granted org\'s burst capture is kept while the grant lasts, and only then', async () => {
+  const id = await template(0);
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { sandboxBurstVcpus: 4 } });
+    await refreshStatefulTemplates();
+    let names = await desiredSnapshotNames();
+    expect([names.includes(`stateful-${id}`), names.includes(`stateful-${id}-vcpu4`)]).toEqual([true, true]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [orgId]: { sandboxBurstVcpus: 2 } });
+    names = await desiredSnapshotNames();
+    expect([names.includes(`stateful-${id}-vcpu4`), names.includes(`stateful-${id}-vcpu2`)]).toEqual([false, true]);
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+    names = await desiredSnapshotNames();
+    expect([names.includes(`stateful-${id}`), names.some((n) => n.startsWith(`stateful-${id}-vcpu`))]).toEqual([true, false]);
+  } finally {
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  }
 });

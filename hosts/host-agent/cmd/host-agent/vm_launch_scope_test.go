@@ -50,8 +50,11 @@ func TestVMScopeArgsIsSingleSourceForLaunchAndSelfTest(t *testing.T) {
 	src := readSrc(t, "cgroup.go")
 	// launchCH and verifyLaunchScopeAccepted must BOTH build their systemd-run args
 	// from vmScopeArgs — otherwise the self-test could pass while real launches die.
-	if !strings.Contains(src, "vmScopeArgs(unitName, cpu, ramMb)") {
-		t.Fatal("launchCH must build its systemd-run args from vmScopeArgs (single source)")
+	// The launch passes a burst VM's threads (cpu_burst.go); vmScopeArgs is the same
+	// builder at the VM's charge, so the property names the self-test checks are the launch's.
+	if !strings.Contains(src, "vmScopeArgsCap(unitName, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb)") ||
+		!strings.Contains(src, "return vmScopeArgsCap(unitName, cpu, cpu, ramMb)") {
+		t.Fatal("launchCH must build its systemd-run args from vmScopeArgsCap, which vmScopeArgs is at the VM's charge (single source)")
 	}
 	if !strings.Contains(src, "append(vmScopeArgs(unit, 1, 512)") {
 		t.Fatal("verifyLaunchScopeAccepted must validate the SAME vmScopeArgs the launch uses")

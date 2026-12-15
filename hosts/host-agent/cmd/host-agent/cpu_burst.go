@@ -1,0 +1,211 @@
+package main
+
+// BURST vCPUs: a VM that runs more vCPUs (its threads) than its size (its
+// charge, the cpu the control plane placed and bills). The control plane's
+// limits.org_overrides[org].sandboxBurstVcpus restores an org's sandbox from a
+// capture taken at that many vCPUs and names them on the restore (cpuMax), while
+// placement, pools and billing count the cpu its row says. Its scope is
+//
+//	CPUWeight = cpu x 100       its charge: under contention it gets exactly the
+//	                            share of a VM of its size, never more
+//	CPUQuota  = cpuMax x 100%   its threads: with idle cores it may use up to that many
+//
+// The weight covers the whole VM. CFS splits a group's weight across the CPUs
+// its threads run on, so four busy vCPUs of a 1 vCPU burst VM each compete with
+// a quarter of one vCPU's weight, and the VM as a whole with one vCPU's
+// (cgroup.go records why the quota exists: an uncapped VM took idle cores its
+// peers then had to win back; the weight is what bounds it under contention).
+//
+// Where the threads come from: a capture holds its vCPU count (CH restores the
+// guest it saved), so the burst is a property of the IMAGE, and the cap is
+// never above the vCPUs the image restores with (snapshotBootVcpus). Paths:
+//
+//   - restore_clone: the payload's cpuMax, at most the capture's vCPUs.
+//   - stop with memory: stop-meta.json keeps cpu_max; the resume and a memory
+//     clone of the stopped sandbox restore it, at most the image's vCPUs.
+//   - every cold boot (create, disk-only stop, a user snapshot) boots at its
+//     charge: no burst.
+//   - an agent restart: the record below gives an adopted VM its charge back.
+//     Without it CH's own count (its threads) would become its charge, and its
+//     next memory stop would weigh it at its threads.
+//
+// The record lives in burstRecordDir: root's, 0700, outside every jail (a jail
+// belongs to the CH user, and a record there could raise its own charge). It is
+// written before the launch; a burst whose record cannot be written does not
+// happen (the VM is capped at its charge), as restore_cpu_headroom.go does.
+//
+// An agent without this file ignores cpuMax and caps the VM at its charge: a
+// burst capture restored on it is its threads sharing its charge's cores.
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// burstMaxVcpus is the most threads a burst VM may have, whatever a command
+// asks for: the control plane's SANDBOX_BURST_VCPUS_MAX.
+const burstMaxVcpus = 8
+
+// vmCPUMax: sandboxID -> the VM's threads, held only while above its charge.
+var vmCPUMax sync.Map
+
+// burstRecordDir holds one record per burst VM, named by sandbox: "<cpu> <cpuMax>".
+func burstRecordDir() string { return filepath.Join(dataRoot, "cpu-burst") }
+
+func burstRecordPath(sandboxID string) string {
+	return filepath.Join(burstRecordDir(), filepath.Base(sandboxID))
+}
+
+// burstThreads is the cap a launch of a VM charged cpu may have when asked for
+// cpuMax threads and its image restores with imageVcpus (0: not known, which
+// allows no burst): cpu when it does not burst.
+func burstThreads(cpu, cpuMax, imageVcpus int) int {
+	n := min(min(cpuMax, imageVcpus), burstMaxVcpus)
+	if cpu <= 0 || n <= cpu {
+		return cpu
+	}
+	return n
+}
+
+// setVMCPUMax records a VM's threads (cpuMax) beside its charge (cpu) before its
+// launch, and returns the cap its scope gets. cpuMax at or below cpu (or no
+// charge) means the VM does not burst: any earlier record is cleared. A record
+// that cannot be written leaves the VM capped at its charge.
+func setVMCPUMax(sandboxID string, cpu, cpuMax int) int {
+	cpuMax = min(cpuMax, burstMaxVcpus)
+	if cpu <= 0 || cpuMax <= cpu {
+		clearVMCPUMax(sandboxID)
+		return cpu
+	}
+	if err := writeBurstRecord(sandboxID, cpu, cpuMax); err != nil {
+		log.Printf("[host-agent] %s cpu-burst not applied (record: %v): capped at its %d vCPU", sandboxID, err, cpu)
+		clearVMCPUMax(sandboxID)
+		return cpu
+	}
+	vmCPUMax.Store(sandboxID, cpuMax)
+	return cpuMax
+}
+
+// clearVMCPUMax forgets a VM's burst: its record and the in-memory cap.
+func clearVMCPUMax(sandboxID string) {
+	vmCPUMax.Delete(sandboxID)
+	if sandboxID == "" {
+		return
+	}
+	if err := os.Remove(burstRecordPath(sandboxID)); err != nil && !os.IsNotExist(err) {
+		log.Printf("[host-agent] %s cpu-burst: remove record: %v", sandboxID, err)
+	}
+}
+
+func writeBurstRecord(sandboxID string, cpu, cpuMax int) error {
+	if sandboxID == "" || filepath.Base(sandboxID) != sandboxID || strings.HasPrefix(sandboxID, ".") {
+		return fmt.Errorf("bad sandbox id %q", sandboxID)
+	}
+	d := burstRecordDir()
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		return err
+	}
+	st, err := os.Lstat(d)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("%s is not a directory", d)
+	}
+	if st.Mode().Perm() != 0o700 {
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
+	}
+	tmp := burstRecordPath(sandboxID) + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %d\n", cpu, cpuMax)), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, burstRecordPath(sandboxID))
+}
+
+// readBurstRecord is a VM's record: its charge and threads; ok false when it
+// has none or it does not parse.
+func readBurstRecord(sandboxID string) (cpu, cpuMax int, ok bool) {
+	b, err := os.ReadFile(burstRecordPath(sandboxID))
+	if err != nil {
+		return 0, 0, false
+	}
+	f := strings.Fields(string(b))
+	if len(f) != 2 {
+		return 0, 0, false
+	}
+	c, e1 := strconv.Atoi(f[0])
+	m, e2 := strconv.Atoi(f[1])
+	if e1 != nil || e2 != nil || c < 1 || m <= c || m > burstMaxVcpus {
+		return 0, 0, false
+	}
+	return c, m, true
+}
+
+// vmCPUMaxFor is the VM's cap in vCPUs: its threads while it bursts, else its
+// charge.
+func vmCPUMaxFor(sandboxID string, cpu int) int {
+	if v, ok := vmCPUMax.Load(sandboxID); ok {
+		if n, _ := v.(int); n > cpu {
+			return n
+		}
+	}
+	return cpu
+}
+
+// stopMetaCPUMax is what a stop records for its resume: the VM's threads while
+// it bursts, else 0 (the field is left out).
+func stopMetaCPUMax(sandboxID string, cpu int) int {
+	if n := vmCPUMaxFor(sandboxID, cpu); n > cpu {
+		return n
+	}
+	return 0
+}
+
+// adoptedCPU is the charge a restarted agent records for a VM it adopts with
+// vcpus vCPUs (CH's own count, its threads). A VM with a record charged below
+// its threads keeps that charge and its burst (at most its threads). Anything
+// else is recorded at vcpus, as before; a record that no longer describes the
+// VM is dropped.
+func adoptedCPU(sandboxID string, vcpus int) int {
+	cpu, cpuMax, ok := readBurstRecord(sandboxID)
+	if !ok || cpu >= vcpus {
+		if ok {
+			clearVMCPUMax(sandboxID)
+		}
+		return vcpus
+	}
+	vmCPUMax.Store(sandboxID, min(cpuMax, vcpus))
+	log.Printf("[host-agent] %s adopted as a burst VM: %d vCPU threads charged as %d", sandboxID, vcpus, cpu)
+	return cpu
+}
+
+// snapshotBootVcpus is the vCPU count a CH snapshot config restores with, or 0
+// when it does not say.
+func snapshotBootVcpus(cfg []byte) int {
+	var c struct {
+		Cpus struct {
+			BootVcpus int `json:"boot_vcpus"`
+		} `json:"cpus"`
+	}
+	if json.Unmarshal(cfg, &c) != nil {
+		return 0
+	}
+	return c.Cpus.BootVcpus
+}
+
+// snapshotDirBootVcpus is snapshotBootVcpus of snapDir's config.json (0 unread).
+func snapshotDirBootVcpus(snapDir string) int {
+	b, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil {
+		return 0
+	}
+	return snapshotBootVcpus(b)
+}

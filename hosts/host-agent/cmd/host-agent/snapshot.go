@@ -566,6 +566,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
+	clearVMCPUMax(sandboxID) // a snapshot restore runs at its own vCPUs (cpu_burst.go)
 	cmd, err := restoreVMLaunch.startCH(sandboxID, snapCpu, snapRamMb, args, openLogShared(jailDir, "ch.log"))
 	if err != nil {
 		if tapName != "" {
@@ -1182,15 +1183,21 @@ type cloneImage struct {
 	// plane's flags.restore_exec_priority); false, the default, leaves the
 	// weight as launched.
 	execPriority bool
+	// cpuMax: a burst VM's vCPU threads above its charge (cpu_burst.go): the
+	// restore_clone payload's (the control plane's sandboxBurstVcpus), or a
+	// stopped burst VM's own (stop-meta cpu_max) for a memory clone of it. Never
+	// above the vCPUs the image restores with. 0 for every other clone: capped at
+	// its charge, as before.
+	cpuMax int
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom, execPriority: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority, cpuMax: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1212,6 +1219,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
+		cpuMax: cpuMax,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1234,6 +1242,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
 	if err != nil {
 		return "", fmt.Errorf("read snap config: %w", err)
+	}
+	// A burst VM (cpu_burst.go) is capped at its threads: what it was asked for,
+	// never more than this image restores with. Recorded before any launch (the
+	// prelaunch below admits its scope early); every other restore clears it.
+	if n := setVMCPUMax(sandboxID, cpu, burstThreads(cpu, img.cpuMax, snapshotBootVcpus(cfgBytes))); n > cpu {
+		log.Printf("[host-agent] %s restore_clone: burst VM, %d vCPU threads charged as %d (image %d vCPU)", sandboxID, n, cpu, snapshotBootVcpus(cfgBytes))
 	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
