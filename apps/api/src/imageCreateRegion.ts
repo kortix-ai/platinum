@@ -89,7 +89,8 @@ export async function imageCreateRegion<T extends { id: string; orgId: string | 
 export function boundHere(c: Context): 'sandbox_scoped_key' | 'idempotency_key' | null {
   const auth = c.get('auth') as AuthCtx | undefined;
   if (scopedSandboxIds(auth?.scopes).length > 0) return 'sandbox_scoped_key';
-  if (c.req.header('idempotency-key') !== undefined) return 'idempotency_key';
+  // As the create route reads it: a blank key is no key.
+  if (c.req.header('idempotency-key')?.trim()) return 'idempotency_key';
   return null;
 }
 

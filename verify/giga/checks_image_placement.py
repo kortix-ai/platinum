@@ -38,11 +38,12 @@ def _admin(ctx):
 
 
 def _regions(ctx):
+    """(the default host's own region, {region: api_url}) from GET /v1/regions; the serving control plane lists its own first."""
     code, rows, _ = ctx.req("GET", "/v1/regions")
     rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("region"), str)] if code == 200 and isinstance(rows, list) else []
     if not rows:
         raise Fail(f"GET /v1/regions -> {code}: lists no region: {str(rows)[:200]}")
-    return {r["region"]: (r.get("api_url") or "").rstrip("/") for r in rows}
+    return rows[0]["region"], {r["region"]: (r.get("api_url") or "").rstrip("/") for r in rows}
 
 
 def _me(ctx):
@@ -72,7 +73,7 @@ def _follows(ctx, admin, org):
 def image_create_follows_org(ctx):
     """With image creates following placement, a region-less create from an image is made in the org's create region
     (GET /v1/me create_region), not in the region of the API host that served it, and its first exec answers."""
-    regions = _regions(ctx)
+    home, regions = _regions(ctx)
     own = ctx.t.api.rstrip("/")
     if not any(url and url != own for url in regions.values()):
         raise Skip(f"single-region API ({sorted(regions)}): an image create lands in the only region with the flag on or off")
@@ -87,7 +88,7 @@ def image_create_follows_org(ctx):
         raise Skip("the org has no defaultTemplate of its own: image creates follow only that (the environment default is not followed)")
     if expected not in regions:
         raise Skip(f"GET /v1/me names no listed create_region ({expected!r}): where the org's creates land is not observable")
-    if regions.get(expected) == own:
+    if expected == home:
         raise Skip(f"the org's create region {expected!r} is the default host's own: an image create would not move")
     ctx.reserve()
     body = {"image": {"base_image": IMAGE}, "metadata": {"giga_run": ctx.run_id}, "wait": True}
