@@ -65,6 +65,7 @@ const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTim
 | `fetch` | global fetch | Transport override (mocked tests) |
 | `regionalRouting` / `PLATINUM_REGIONAL_ROUTING` | on for `https://api.platinum.dev`, off for any other URL | Send calls about a sandbox or browser to its region's API host; `false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off |
 | `PLATINUM_REGIONAL_CREATES` | on wherever regional routing is | `0` keeps creates that name no region on the default URL (see below) |
+| `PLATINUM_HTTP_POOL` | on in Node.js 20.16+ / 22.3+ without a `fetch` option | One connection pool per process whose new connections share one DNS lookup per host (kept 30 s), and a call made as another call's answer arrives reuses that answer's connection. Only while Node's fetch uses undici's default dispatcher (a proxy, interceptors or any dispatcher you install are left alone); `0` turns it off |
 
 ### Regional routing
 
@@ -89,8 +90,11 @@ region's control plane. With the default URL, the client skips that hop:
   most 2 s (and at most their own timeout, which the wait does not use up); failed, late or older answers without
   the fields leave them as described above.
   What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
-  change); then `GET /v1/me` is read again, and without an answer one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
-  GPUs, a parent or an `Idempotency-Key` always go as written. A learned create the regional host refuses for its
+  change); then `GET /v1/me` is read again, and without an answer one create asks the default URL again. A sandbox
+  create from an `image` object (and no template) follows `image_create_region`, which the API names only while it
+  moves such creates to the organization's default-template region, and otherwise learns from an image create's
+  answer as above. Sandbox creates with volumes, a pool, a runner, GPUs, a parent or an `Idempotency-Key` always go as
+  written. A learned create the regional host refuses for its
   region (`region_not_enabled`, unknown region, template not there) or cannot be connected to is sent, as written, to
   the default URL once; so is one refused before anything was made (a 503 `capacity`, `spawn_busy`,
   `creation_disabled`, `overloaded`… or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands, with no

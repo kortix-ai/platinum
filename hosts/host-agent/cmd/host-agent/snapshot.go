@@ -883,6 +883,12 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 		return nil, fmt.Errorf("snapshot: %w: %s", serr, out)
 	}
 	snapMs := time.Since(start).Milliseconds()
+	// A template never carries direct I/O on its root disk: each restore from
+	// it decides (root_disk_direct.go). A failure leaves direct=on in it, which
+	// every restore by this agent rewrites anyway.
+	if err := bufferRootDiskInSnapshot(filepath.Join(snapDir, "config.json")); err != nil {
+		log.Printf("[host-agent] snapshot-template %s: config root disk mode: %v", templateName, err)
+	}
 
 	// The memory image's all-zero page runs become holes (template_zero_holes.go),
 	// before meta.json makes the image visible and before the warm below reads it.
@@ -1196,15 +1202,21 @@ type cloneImage struct {
 	// above the vCPUs the image restores with. 0 for every other clone: capped at
 	// its charge, as before.
 	cpuMax int
+	// holesNative: CH registers only the snapshot's data with its
+	// userfaultfd and the kernel serves the holes (holes_native.go). Set from
+	// the restore_clone payload (the control plane's
+	// flags.restore_holes_native); false, the default, registers all of guest
+	// RAM, as before.
+	holesNative bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom, execPriority, cpuMax: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1226,7 +1238,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
-		cpuMax: cpuMax,
+		cpuMax: cpuMax, holesNative: holesNative,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1435,7 +1447,10 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	// A template's wake-up list for CH to replay, or a request to record it
 	// (template_hot.go), after any warm of the image above. Never fails the restore.
-	templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
+	hot := templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
+	// Holes served by the kernel when the control plane asks (holes_native.go),
+	// never for the restore that records the template's list. Never fails the restore.
+	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record")
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
@@ -1773,6 +1788,9 @@ func rotateCHLog(jailDir string) *os.File {
 // (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
 // this host's PT_VM_* flags with the sandbox's own disk numbers when its org
 // has them (vm_disklimits.go).
+// The root disk file's direct field follows flags.root_disk_direct
+// (applyRootDiskDirectToSnapConfig), checked against the file at newDiskPath:
+// every caller has cloned it by then, and a missing file keeps the config's.
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, lim vmRateLimits) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1814,6 +1832,9 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] clone/restore config: rate limits %s", lim)
 	}
+	// The root disk file's I/O mode, buffered or direct=on, as the flag says
+	// now, not as the template or source was captured (root_disk_direct.go).
+	applyRootDiskDirectToSnapConfig(c)
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.

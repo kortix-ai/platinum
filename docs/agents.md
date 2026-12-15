@@ -2,59 +2,85 @@
 icon: Plug
 title: AI agents
 sidebarTitle: "MCP server & skill"
-description: Connect a tool-calling agent to Platinum with the MCP server, the agent skill, llms.txt or OpenAPI.
+description: Connect an AI agent to Platinum with the hosted MCP server, the agent skill, llms.txt or OpenAPI.
 ---
 
-The Platinum MCP server gives a tool-calling agent sandbox tools: run code, read and write files, use volumes and expose ports. This page also covers the agent skill, llms.txt and the OpenAPI spec. To drive Platinum from your own code, use the [TypeScript SDK](sdk/typescript.md) or the [Python SDK](sdk/python.md).
+The Platinum MCP server at `https://api.platinum.dev/mcp` gives an AI agent sandbox tools. The agent runs code, reads and writes files, drives a browser and uses volumes. This page also covers the agent skill, llms.txt and the OpenAPI spec.
 
-## Run the MCP server
+## Connect your agent
 
-The MCP server runs on stdio inside the `pt` CLI. It reads your API key from the CLI's credentials file, so no key goes into the agent's config.
+Add `https://api.platinum.dev/mcp` to your agent, then sign in to Platinum in the browser window it opens. The agent gets a token for your organization. It never sees your password or an API key.
 
-Install the CLI and log in. See [CLI](cli.md).
+### Claude Code
 
-```bash
-npm install -g @platinum-dev/cli
-pt login
-```
-
-### Add it to your agent
-
-Add the server to an agent with one command.
+Add `--scope user` to use the server in every project.
 
 ```bash
-pt mcp init claude     # or: cursor | windsurf
+claude mcp add --transport http platinum https://api.platinum.dev/mcp
 ```
 
-The command adds a `platinum` entry and leaves the rest of the file as it was. Restart the agent, then ask it to list the Platinum tools.
+Run `/mcp` in Claude Code, choose `platinum`, and sign in.
 
-| Agent | File it writes |
-| --- | --- |
-| `claude` | `.mcp.json` in the current folder. `--global` registers it for your user through the `claude` CLI |
-| `cursor` | `~/.cursor/mcp.json`. `--project` writes `./.cursor/mcp.json` |
-| `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
+### Claude
 
-### Add it to another client
+1. Open the connectors page in Claude, `claude.ai/customize/connectors`.
+2. Select **+ Add**, then **Add custom connector**.
+3. Enter `https://api.platinum.dev/mcp` and select **Continue**.
+4. Keep **OAuth** as the sign-in method and select **Add**.
+5. Select **Connect** and sign in.
 
-For any other MCP client, run `pt mcp config` and paste the output into the client's config.
+On a Team or Enterprise plan, an owner adds the connector in **Organization settings > Connectors**. Members then select **Connect**.
+
+### Cursor
+
+Add the server to `~/.cursor/mcp.json`. Cursor asks you to sign in when it first connects.
 
 ```json
 {
   "mcpServers": {
-    "platinum": {
-      "type": "stdio",
-      "command": "pt",
-      "args": ["mcp", "start", "--permissions", "read,exec,write"]
-    }
+    "platinum": { "url": "https://api.platinum.dev/mcp" }
   }
 }
 ```
 
-A client that cannot read the credentials file needs `pt mcp config --with-token`. That puts your key in the config as plain text.
+### VS Code
 
-### Connect over HTTP
+Add the server to `.vscode/mcp.json`. VS Code asks you to sign in when it first connects.
 
-Connect a client that cannot start a local process to the hosted server at `https://api.platinum.dev/mcp`. Send an [API key](api-keys.md) in the `Authorization` header.
+```json
+{
+  "servers": {
+    "platinum": { "type": "http", "url": "https://api.platinum.dev/mcp" }
+  }
+}
+```
+
+### Codex
+
+```bash
+codex mcp add platinum --url https://api.platinum.dev/mcp
+codex mcp login platinum
+```
+
+### Another client
+
+Give the client the URL `https://api.platinum.dev/mcp`. The server uses Streamable HTTP. A client that supports MCP authorization finds the sign-in page by itself.
+
+## Check what the hosted server allows
+
+| Behavior | Hosted server |
+| --- | --- |
+| Tools | The `read`, `exec` and `write` groups. See [Choose the tools](#choose-the-tools) |
+| Access | The scopes you approve at sign-in. A call outside them returns `403 insufficient_scope` as a tool error |
+| Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
+| Sign-in | OAuth 2.1 with PKCE. The connection renews itself for up to 30 days. Signing out of Platinum in that browser ends it sooner. Reconnect from the client to sign in again |
+| Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
+
+The consent page lists every scope before you approve it. Sign-in never grants secrets, inference, caches or agents. The secret tools return `403` after sign-in. Use an API key for those.
+
+## Use an API key instead
+
+Use an [API key](api-keys.md) for a client that cannot open a browser, such as a CI job or a script. The client's config holds the key in plain text, so mint one with only the scopes the agent needs. Send the key in the `Authorization` header.
 
 ```bash
 claude mcp add --transport http platinum https://api.platinum.dev/mcp --header "Authorization: Bearer $PT_TOKEN"
@@ -74,25 +100,66 @@ For another client, put the URL and the header in its config.
 }
 ```
 
-| Behavior | Hosted server |
-| --- | --- |
-| Tools | The same tools as `pt mcp start` with the default `read,exec,write` grant |
-| Access | The key's scopes. A call outside them returns `403 insufficient_scope` as a tool error |
-| Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
-| Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
-
-The client's config holds the key, so mint one with only the scopes the agent needs.
-
 ## Choose the tools
 
-The server registers tools in four groups. A tool outside the granted groups is not registered, so the model never sees it. The default grant is `read,exec,write`, which gives 25 tools.
+The server registers tools in groups. The model never sees a tool outside the granted groups. The default grant is `read,exec,write`, which gives 47 tools. Choose the groups with `?permissions=` on the URL.
 
-| Group | Granted by default | Tools |
+```text
+https://api.platinum.dev/mcp?permissions=read
+```
+
+The value replaces the default. To add `solve`, use `?permissions=read,exec,write,solve`.
+
+| Group | Hosted default | Tools |
 | --- | --- | --- |
-| `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list` |
-| `exec` | yes | `run_command`, `run_code`, `runner_run` |
-| `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull` |
-| `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish` |
+| `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list`, `browser_list`, `browser_get`, `browser_credential_list` |
+| `exec` | yes | `run_command`, `run_code`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect`. They act on a browser that already exists |
+| `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull`, `browser_upload` |
+| `solve` | no | `browser_captcha_solve`, `browser_captcha_solve_billed`. See [CAPTCHAs](browsers-captcha.md) |
+| `manage` | local server only | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish`, `browser_create`, `browser_delete`, `browser_live_url`, `browser_load_profile` |
+
+The hosted server does not offer `manage`. To let an agent create and delete sandboxes, browsers or volumes, [run the server locally](#run-the-server-locally).
+
+## Run the server locally
+
+The `pt` CLI runs the same server on stdio on your computer. Use it to grant `manage`, or to pin the agent to one sandbox. It reads your API key from the CLI's credentials file, so no key goes into the agent's config.
+
+Install the CLI and log in. See [CLI](cli.md).
+
+```bash
+npm install -g @platinum-dev/cli
+pt login
+```
+
+Add the local server to an agent with one command.
+
+```bash
+pt mcp init claude     # or: cursor | windsurf
+```
+
+The command adds a `platinum` entry and leaves the rest of the file as it was. Restart the agent, then ask it to list the Platinum tools.
+
+| Agent | File it writes |
+| --- | --- |
+| `claude` | `.mcp.json` in the current folder. `--global` registers it for your user through the `claude` CLI |
+| `cursor` | `~/.cursor/mcp.json`. `--project` writes `./.cursor/mcp.json` |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
+
+For any other MCP client, run `pt mcp config` and paste the output into the client's config.
+
+```json
+{
+  "mcpServers": {
+    "platinum": {
+      "type": "stdio",
+      "command": "pt",
+      "args": ["mcp", "start", "--permissions", "read,exec,write"]
+    }
+  }
+}
+```
+
+A client that cannot read the credentials file needs the key in its config. `pt mcp config --with-token` writes it there as plain text.
 
 Change the grant with flags on the `pt mcp start` line in the agent's config.
 
@@ -104,17 +171,17 @@ Change the grant with flags on the `pt mcp start` line in the agent's config.
 | `--confine-sandbox <id>` | `PT_MCP_CONFINE_SANDBOX` | Refuses any other sandbox id. It also drops `sandbox_create`, `sandbox_delete`, `secret_delete`, every volume tool and every runner tool |
 | `--allow-public-expose` | `PT_MCP_ALLOW_PUBLIC_EXPOSE` | Lets `sandbox_expose` make a public URL. Without it, URLs carry a token |
 
-### Use the default sandbox
+## Use the default sandbox
 
 `sandbox_id` is optional on the exec and file tools. Without it, `run_command` and `run_code` reuse a default sandbox, or create a small one. A read never creates a sandbox. Every result names the sandbox it ran on.
 
 The default sandbox stops after 15 idle minutes, and the next command starts it again. It deletes itself 30 days after it last stopped.
 
-`run_code` runs `python`, `node`, `bash` or `sh`, and the interpreter must exist in the template. To use another template, grant `manage` so the agent can call `template_list` and `sandbox_create`. See [Templates](templates.md).
+`run_code` runs `python`, `node`, `bash` or `sh`, and the interpreter must exist in the template. To use another template, grant `manage` on the [local server](#run-the-server-locally) so the agent can call `sandbox_create`. See [Templates](templates.md).
 
-### Run CI work on a runner VM
+## Run CI work on a runner VM
 
-A runner is a CI VM that an agent builds and tests on. Grant `manage` and `exec` so the agent can use one.
+A runner is a CI VM that an agent builds and tests on. Creating one needs `manage`, so use the [local server](#run-the-server-locally) with `manage` and `exec`.
 
 | Tool | Group | What it does |
 | --- | --- | --- |
@@ -156,6 +223,7 @@ Never put a credential, a token or private account data in `User-Agent`. The ful
 
 ## See also
 
+- The [TypeScript SDK](sdk/typescript.md) and the [Python SDK](sdk/python.md) drive Platinum from your own code.
 - [Webhooks](webhooks.md) send sandbox events to your agent.
 - [Snapshots](snapshots.md) cover fork: a snapshot and a clone in one call.
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) measures one snapshot with a fresh clone per rollout.

@@ -295,6 +295,22 @@ async function takeAttempt(
  * SIGN_IN_PATH, so the two doors share one allowance per address and per IP.
  * Returns the Retry-After seconds of a refusal, or null to go ahead.
  */
+/**
+ * The social sign-in gate for the OAuth login screen's "Continue with Google"
+ * (POST /oauth/social, server.ts). Like /oauth/login it calls Better Auth
+ * in-process, so verifyEmailSendGate never sees it, yet every call writes a
+ * 10-minute state row to the verification table. Same per-IP bucket as
+ * SOCIAL_SIGN_IN_PATH (there is no address). Returns the Retry-After seconds
+ * of a refusal, or null to go ahead.
+ */
+export async function socialSignInAttemptGate(headers: Headers, now: number = Date.now()): Promise<number | null> {
+  const gate = GATED.get(SOCIAL_SIGN_IN_PATH)!;
+  const refused = await takeAttempt(gate, null, headers, now);
+  if (!refused) return null;
+  noteRateDenial(refused.reason);
+  return spreadRetryAfterSeconds(refused.retryAfterS);
+}
+
 export async function signInAttemptGate(email: string, headers: Headers, now: number = Date.now()): Promise<number | null> {
   const gate = GATED.get(SIGN_IN_PATH)!;
   const refused = await takeAttempt(gate, email.trim().toLowerCase() || null, headers, now);

@@ -46,3 +46,15 @@ test('an unauthenticated GET still gets the 401 that points at the OAuth metadat
   expect(r.headers.get('www-authenticate') ?? '').toContain('resource_metadata=');
   authed = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
 });
+
+test('the 401 challenge names the scopes to request, offline_access included', async () => {
+  authed = null;
+  const r = await handleMcpHttp(req('POST', false));
+  expect(r.status).toBe(401);
+  const challenge = r.headers.get('www-authenticate') ?? '';
+  const scope = /scope="([^"]*)"/.exec(challenge)?.[1]?.split(' ') ?? [];
+  expect(scope).toContain('offline_access');
+  expect(scope).toContain('sandboxes:write');
+  expect(challenge).toContain('resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource/mcp"');
+  authed = { orgId: 'org_mcp', userId: 'u', role: 'owner' };
+});

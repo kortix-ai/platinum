@@ -5,7 +5,7 @@
 import { test, expect, describe, beforeEach } from 'bun:test';
 
 process.env.PT_SHED_DELAY_MS = '0';   // the brake's timing is proven in sheddingBrake.lanes.test.ts
-const { signInAttemptGate, verifyEmailSendGate, ATTEMPT_RATES, SIGN_IN_PATH } = await import('./verifyEmailGate');
+const { signInAttemptGate, socialSignInAttemptGate, verifyEmailSendGate, ATTEMPT_RATES, SIGN_IN_PATH, SOCIAL_SIGN_IN_PATH } = await import('./verifyEmailGate');
 
 beforeEach(() => { process.env.PT_SHED_DELAY_MS = '0'; });
 
@@ -80,4 +80,19 @@ test('the handler gates before Better Auth, in the session lane, under the auth 
   expect(mount).toBeLessThan(start);
   const consent = src.slice(src.indexOf("app.post('/oauth/consent'"));
   expect(consent.slice(0, 600)).toContain("withAuthSlot('session', () => betterAuth.handler(");
+});
+
+describe('the OAuth login screen\'s social door', () => {
+  test('is held per IP on the social sign-in bucket, shared with /api/auth/sign-in/social', async () => {
+    const ip = '192.0.2.77';
+    for (let i = 0; i < ATTEMPT_RATES.signIn.ip.burst; i++) {
+      expect(await socialSignInAttemptGate(peer(ip), T0)).toBeNull();
+    }
+    expect(await socialSignInAttemptGate(peer(ip), T0)).toBeGreaterThan(0);
+    // The API path draws on the same bucket.
+    const api = new Request(`https://api.platinum.dev${SOCIAL_SIGN_IN_PATH}`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-pt-peer-ip': ip }, body: '{"provider":"google"}',
+    });
+    expect((await verifyEmailSendGate(api, 'POST', new URL(api.url), false, T0))?.status).toBe(429);
+  });
 });

@@ -17,6 +17,8 @@ import (
 //   - NIC + guest disk rate_limiter_config → this host's PT_VM_* limits
 //     (vm_ratelimit.go): set when on, lifted when off, untouched on a device
 //     that has none while off.
+//   - the root disk file's direct field → flags.root_disk_direct
+//     (root_disk_direct.go): set before the first heartbeat is left as is.
 //
 // Why drop the fs device: snapshots taken by older agents can carry a
 // vhost-user-fs device, and CH v52's `--restore` BLOCKS its api-socket HTTP
@@ -55,6 +57,8 @@ func rewriteSnapConfigForRestore(cfgPath string, lim vmRateLimits) error {
 	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] restore config %s: rate limits %s", cfgPath, lim)
 	}
+	// The root disk file's I/O mode as the flag says now (root_disk_direct.go).
+	applyRootDiskDirectToSnapConfig(c)
 	out, err := json.Marshal(c)
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)

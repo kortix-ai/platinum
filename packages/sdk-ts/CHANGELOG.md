@@ -1,6 +1,39 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.13.7
+
+### Changed
+- A sandbox create from an `image` object that names no region and no template (and nothing else that places it:
+  no volume, pool, runtime, Idempotency-Key…) is now a learned create of its own, and it reads `image_create_region`
+  from the `GET /v1/me` read the client already makes for template creates (one per token every 10 minutes; the first
+  image create waits for it, as a template create does). The API names that field only while it moves such creates
+  to the region of the organization's default template (`flags.image_creates_follow_placement`, per organization);
+  the client then sends the create itself straight to that region's API host, naming the region, instead of through
+  `https://api.platinum.dev` (its exec and delete already followed the sandbox's `api_url`). On Prod from a US-East
+  client, create plus first exec took 539 ms with the image sandbox in eu-west, 476 ms when the API forwarded it to
+  us-east, and 258 ms when sent straight to us-east (5 rounds each, 2026-12-15). Without the field (the flag off, or
+  an API before it) the first image create goes to the default host as before; when its answer shows it landed in
+  another region, later ones go there directly. A region learned this way steers for 10 minutes (1 minute for a
+  session token), so turning the flag off reaches a client within that time. Off with `PLATINUM_REGIONAL_CREATES=0`,
+  `PLATINUM_REGIONAL_ROUTING=0`, `regionalRouting: false`, another `apiUrl`, or a create that names its region.
+
+## 0.13.6
+
+### Changed
+- In Node.js 20.16+ / 22.3+, every call of the process goes through one connection pool whose new connections share
+  one DNS lookup per host name (kept 30 s), and each call waits one event-loop turn first, so a call made as another
+  call's answer arrives goes out on the connection that answer freed. Before, Node's fetch resolved the host name once
+  per new connection, through getaddrinfo on libuv's 4-thread pool: a fresh process creating 100 sandboxes at once
+  made 102-104 lookups of the same name. On Prod from a US-East client whose resolver keeps no cache, the creates
+  reached the API 127-200 ms (p50) after they were released; with this change it is 82-86 ms, with 2 lookups
+  (3 runs each, 2026-12-15). A sandbox's first exec after its create also opened a second connection: undici frees a
+  connection one event-loop turn after its answer. Through `https://api.platinum.dev`, whose CDN path to the API is
+  cold on about half of new connections (390-455 ms to the first byte, against 99-127 ms on a kept one), that first
+  exec took 163-415 ms. With this change it is 145-153 ms, on the create's connection.
+  - Only where Node's fetch uses undici's default dispatcher: an `Agent` with no options, or undici 8's wrapper of
+    one. A proxy, an Agent with options or its own factory, one composed with interceptors, and a dispatcher
+    installed later are left alone, as are Bun, Deno and a client given `fetch`.
+  - `PLATINUM_HTTP_POOL=0` turns it off.
 
 ### Fixed
 - `browsers.create({ mode: 'auto' })` sends `mode`. Before, the option was typed but never put in the request body,

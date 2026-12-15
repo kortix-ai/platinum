@@ -2137,6 +2137,7 @@ class Identity(BaseModel):
     orgRole: OrgRole | None = None
     create_region: str | None = Field(None, description="The region a sandbox create that names no region and no template lands in for this caller (the organization's default template's region, else the region of the API host that answered). Left out when not known, or when such a create would be refused.")
     browser_create_region: str | None = Field(None, description="The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use.")
+    image_create_region: str | None = Field(None, description="The region a sandbox create from an `image` lands in for this caller while the organization's image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it.")
 
 
 class Health(BaseModel):
