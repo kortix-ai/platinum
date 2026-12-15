@@ -60,13 +60,13 @@ exit_code: 0
 Linux 6.8.0-88-generic 1 vCPU
 ```
 
-The 47 tools are the count returned in this run, not the documentation's stated default. Use the returned sandbox identifier to inspect its state in the dashboard. The [default lifecycle](/docs/agents#use-the-default-sandbox) stops it after 15 idle minutes and starts it on the next command. Stopped disk still bills; delete the sandbox when finished instead of waiting for cleanup.
+Use the returned sandbox identifier to inspect its state in the dashboard. The [default lifecycle](/docs/agents#use-the-default-sandbox) stops it after 15 idle minutes and starts it on the next command. Stopped disk still bills; delete the sandbox when finished instead of waiting for cleanup.
 
 ## Keep the key outside executed code
 
 Mint an expiring key with only the [API scopes](/docs/api-keys) the workflow needs. A `sandbox:<id>` key reaches that sandbox and its direct children, and permits creating children. For that narrower workflow, supply an explicit `sandbox_id` rather than relying on the demo's default-sandbox behavior.
 
-The [HTTP endpoint](/docs/agents#connect-over-http) reports `403 insufficient_scope` as a tool error when a call exceeds its key's scopes. Tool visibility is not authorization. Review execution calls before granting them: isolation does not stop authorized code from changing files inside its sandbox.
+The [HTTP endpoint](/docs/agents#use-an-api-key-instead) reports `403 insufficient_scope` as a tool error when a call exceeds its key's scopes. Tool visibility is not authorization. Review execution calls before granting them: isolation does not stop authorized code from changing files inside its sandbox.
 
 ## Pick the connection that fits
 

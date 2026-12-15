@@ -5,7 +5,7 @@ sidebarTitle: "MCP server & skill"
 description: Connect an AI agent to Platinum with the hosted MCP server, the agent skill, llms.txt or OpenAPI.
 ---
 
-The Platinum MCP server gives an AI agent sandbox tools. With it, an agent runs code, reads and writes files, drives a browser and uses volumes. The server is at one URL, `https://api.platinum.dev/mcp`. This page also covers the agent skill, llms.txt and the OpenAPI spec. To drive Platinum from your own code, use the [TypeScript SDK](sdk/typescript.md) or the [Python SDK](sdk/python.md).
+The Platinum MCP server at `https://api.platinum.dev/mcp` gives an AI agent sandbox tools. The agent runs code, reads and writes files, drives a browser and uses volumes. This page also covers the agent skill, llms.txt and the OpenAPI spec.
 
 ## Connect your agent
 
@@ -13,18 +13,23 @@ Add `https://api.platinum.dev/mcp` to your agent, then sign in to Platinum in th
 
 ### Claude Code
 
+Add `--scope user` to use the server in every project.
+
 ```bash
 claude mcp add --transport http platinum https://api.platinum.dev/mcp
 ```
 
-Run `/mcp` in Claude Code, choose `platinum`, and sign in. Add `--scope user` to use the server in every project.
+Run `/mcp` in Claude Code, choose `platinum`, and sign in.
 
 ### Claude
 
-1. Open **Settings > Connectors** in Claude.
-2. Select **Add custom connector**.
-3. Enter `https://api.platinum.dev/mcp` as the URL.
-4. Select **Connect** and sign in.
+1. Open the connectors page in Claude, `claude.ai/customize/connectors`.
+2. Select **+ Add**, then **Add custom connector**.
+3. Enter `https://api.platinum.dev/mcp` and select **Continue**.
+4. Keep **OAuth** as the sign-in method and select **Add**.
+5. Select **Connect** and sign in.
+
+On a Team or Enterprise plan, an owner adds the connector in **Organization settings > Connectors**. Members then select **Connect**.
 
 ### Cursor
 
@@ -61,21 +66,21 @@ codex mcp login platinum
 
 Give the client the URL `https://api.platinum.dev/mcp`. The server uses Streamable HTTP. A client that supports MCP authorization finds the sign-in page by itself.
 
-## What the agent can do
+## Check what the hosted server allows
 
 | Behavior | Hosted server |
 | --- | --- |
-| Tools | 47 tools in the `read`, `exec` and `write` groups. See [Choose the tools](#choose-the-tools) |
+| Tools | The `read`, `exec` and `write` groups. See [Choose the tools](#choose-the-tools) |
 | Access | The scopes you approve at sign-in. A call outside them returns `403 insufficient_scope` as a tool error |
 | Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
 | Sign-in | OAuth 2.1 with PKCE. The connection renews itself for up to 30 days. Signing out of Platinum in that browser ends it sooner. Reconnect from the client to sign in again |
 | Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
 
-The consent page lists every scope before you approve it. Org secrets and inference are never grantable through sign-in. Use an API key for those.
+The consent page lists every scope before you approve it. Sign-in never grants secrets, inference, caches or agents. The secret tools return `403` after sign-in. Use an API key for those.
 
 ## Use an API key instead
 
-Use an [API key](api-keys.md) for a client that cannot open a browser, such as a CI job or a script. Send the key in the `Authorization` header.
+Use an [API key](api-keys.md) for a client that cannot open a browser, such as a CI job or a script. The client's config holds the key in plain text, so mint one with only the scopes the agent needs. Send the key in the `Authorization` header.
 
 ```bash
 claude mcp add --transport http platinum https://api.platinum.dev/mcp --header "Authorization: Bearer $PT_TOKEN"
@@ -95,8 +100,6 @@ For another client, put the URL and the header in its config.
 }
 ```
 
-The config file holds the key in plain text. Mint a key with only the scopes the agent needs.
-
 ## Choose the tools
 
 The server registers tools in groups. The model never sees a tool outside the granted groups. The default grant is `read,exec,write`, which gives 47 tools. Choose the groups with `?permissions=` on the URL.
@@ -105,10 +108,12 @@ The server registers tools in groups. The model never sees a tool outside the gr
 https://api.platinum.dev/mcp?permissions=read
 ```
 
+The value replaces the default. To add `solve`, use `?permissions=read,exec,write,solve`.
+
 | Group | Hosted default | Tools |
 | --- | --- | --- |
 | `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list`, `browser_list`, `browser_get`, `browser_credential_list` |
-| `exec` | yes | `run_command`, `run_code`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect` |
+| `exec` | yes | `run_command`, `run_code`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect`. They act on a browser that already exists |
 | `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull`, `browser_upload` |
 | `solve` | no | `browser_captcha_solve`, `browser_captcha_solve_billed`. See [CAPTCHAs](browsers-captcha.md) |
 | `manage` | local server only | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish`, `browser_create`, `browser_delete`, `browser_live_url`, `browser_load_profile` |
@@ -154,7 +159,7 @@ For any other MCP client, run `pt mcp config` and paste the output into the clie
 }
 ```
 
-A client that cannot read the credentials file needs `pt mcp config --with-token`. That puts your key in the config as plain text.
+A client that cannot read the credentials file needs the key in its config. `pt mcp config --with-token` writes it there as plain text.
 
 Change the grant with flags on the `pt mcp start` line in the agent's config.
 
@@ -218,6 +223,7 @@ Never put a credential, a token or private account data in `User-Agent`. The ful
 
 ## See also
 
+- The [TypeScript SDK](sdk/typescript.md) and the [Python SDK](sdk/python.md) drive Platinum from your own code.
 - [Webhooks](webhooks.md) send sandbox events to your agent.
 - [Snapshots](snapshots.md) cover fork: a snapshot and a clone in one call.
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) measures one snapshot with a fresh clone per rollout.
