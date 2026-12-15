@@ -1855,6 +1855,7 @@ import { SandboxProcesses } from './process.js';
 import { resendable, retriesOption, retryDelayMs, retryRuntime, shouldRetry, withRetryHints } from './retry.js';
 import { CREATE_REGION_READ_MS, RegionalRoutes, callerTag, createRegion, createRegionKind, createShape, isBareResource, landedTtlFor, learnedCreateFallback, regionalFallback, regionalRoutesFor, routedId } from './regional.js';
 import { Volumes, SandboxVolumes, serializeVolumeMounts, type VolumeMountInput } from './volumes.js';
+import { httpTransport, type HttpTransport } from './transport.js';
 export {
   RUNNER_SIZES, RUNNER_IMAGES, RUNNER_DEFAULT_TTL_SECONDS, TTL_MIN_SECONDS, TTL_MAX_SECONDS,
   CACHE_TAG_PATTERN, MAX_CACHES_PER_RUNNER, CACHE_SIZE_GB_MAX, RUNNER_FINISH_OUTCOMES,
@@ -1917,6 +1918,9 @@ export class Platinum {
   readonly apiUrl: string;
   readonly token: string;
   private readonly _fetch: typeof fetch;
+  /** @internal Node.js: the process's connection pool with shared DNS answers
+   *  (transport.ts); null with a `fetch` option, elsewhere, or when off. */
+  private _transport: HttpTransport | null;
   readonly timeoutMs: number;
   readonly retries: number;
 
@@ -1948,6 +1952,7 @@ export class Platinum {
     }
     this.token = token;
     this._fetch = opts.fetch ?? fetch;
+    this._transport = opts.fetch ? null : httpTransport();
     this.timeoutMs = opts.timeoutMs ?? 60_000;
     this.retries = retriesOption(opts.retries);
     const routingEnv = typeof process !== 'undefined' ? process.env?.PLATINUM_REGIONAL_ROUTING : undefined;
@@ -1996,6 +2001,7 @@ export class Platinum {
       // The pinned client shares this one's routes: a call it cannot get
       // served there goes to the default host once (regional.ts).
       pinned = new Platinum({ apiUrl: o, token: this.token, fetch: this._fetch, timeoutMs: this.timeoutMs, retries: this.retries }, this._routes);
+      pinned._transport = this._transport;
       this._origins.set(o, pinned);
     }
     return pinned;
@@ -2155,14 +2161,20 @@ export class Platinum {
     }
     const url = origin + path + q;
     // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
-    // Browsers ignore the extension.
+    // Browsers ignore the extension. `dispatcher` is the process's pool
+    // (transport.ts), an extension only Node's fetch reads.
+    const transport = this._transport;
     const requestInit = (signal?: AbortSignal) => ({
       method,
       headers,
       body: payload,
       ...(opts?.rawBody instanceof ReadableStream ? { duplex: 'half' as const } : {}),
       ...(signal ? { signal } : {}),
+      ...(transport ? { dispatcher: transport.dispatcher } : {}),
     });
+    // One event-loop turn first: a connection an answer just freed is back in
+    // the pool then, so a call made as that answer arrives goes out on it.
+    if (transport) await transport.turn();
 
     // Raw-response WITH a caller-owned signal: the caller owns the deadline, and
     // its timer must span reading the body — which happens AFTER we hand the

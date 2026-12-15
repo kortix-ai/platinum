@@ -1,6 +1,20 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.13.6
+
+### Changed
+- In Node.js, every call of the process goes through one connection pool whose new connections share one DNS lookup
+  per host name (kept 30 s) and one TLS context, and each call waits one event-loop turn first, so a call made as
+  another call's answer arrives goes out on the connection that answer freed. Before, Node's fetch resolved the host
+  name once per new connection through getaddrinfo on libuv's 4-thread pool: a fresh process creating 100 sandboxes
+  at once made 100 lookups of the same name, and on Prod from a US-East client whose resolver keeps no cache the
+  creates left 198-285 ms (p50) after they were released, instead of 81 ms (2026-12-15). And a sandbox's first exec
+  after its create opened a second connection (undici frees a connection one event-loop turn after its answer):
+  through `https://api.platinum.dev`, whose CDN is cold to the origin on about half of new connections (390-455 ms to
+  the first byte, against 99-127 ms on a kept one), that first exec took 415 ms, and 141 ms with this change. Only
+  where Node's fetch uses undici's default dispatcher (an `Agent` with no options, or undici 8's wrapper of one); a
+  proxy or any configured dispatcher is left alone, as are Bun, Deno and a client given `fetch`.
+  `PLATINUM_HTTP_POOL=0` turns it off.
 
 ### Fixed
 - `browsers.create({ mode: 'auto' })` sends `mode`. Before, the option was typed but never put in the request body,

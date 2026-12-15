@@ -1,0 +1,313 @@
+// HTTP transport in Node.js (src/transport.ts): one connection pool per
+// process whose new connections share one DNS answer per host name, and one
+// event-loop turn before each call so a connection an answer just freed serves
+// the next call. The unit tests below run anywhere; the last block builds the
+// SDK and runs it under Node.js against a local HTTP server, and skips where no
+// Node.js >= 22.3 is on PATH.
+
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Platinum } from '../src/index';
+import { __resetHttpTransport, httpTransportFor, isDefaultAgent, LOOKUP_TTL_MS, MAX_LOOKUP_HOSTS, poolLikeGlobal, sharedLookup, type LookupAddress, type ResolveAll, type TransportHost } from '../src/transport';
+import { __resetRegionalRoutes } from '../src/regional';
+
+const A4: LookupAddress = { address: '23.227.187.215', family: 4 };
+const A6: LookupAddress = { address: '2606:4700::1', family: 6 };
+
+/** A resolver whose lookups stay pending until answered by hand. */
+function pendingResolver() {
+  const calls: Array<{ host: string; options: Record<string, unknown>; done: (err: any, a?: LookupAddress[]) => void }> = [];
+  const resolve: ResolveAll = (host, options, done) => { calls.push({ host, options, done }); };
+  return { calls, resolve };
+}
+
+const lookupOnce = (lookup: ReturnType<typeof sharedLookup>, host: string, options: unknown) =>
+  new Promise<{ err: any; address?: unknown; family?: number }>((res) => {
+    lookup(host, options, (err, address, family) => res({ err, address, family }));
+  });
+
+describe('sharedLookup', () => {
+  test('one getaddrinfo for every connection asking while it runs; each gets its own shape', async () => {
+    const r = pendingResolver();
+    const lookup = sharedLookup(r.resolve);
+    const asked = Array.from({ length: 100 }, (_, i) => lookupOnce(lookup, 'us-east.api.platinum.dev', i % 2 ? { all: true } : {}));
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]!.options).toEqual({ all: true });
+    r.calls[0]!.done(null, [A4, A6]);
+    const got = await Promise.all(asked);
+    expect(got[0]).toEqual({ err: null, address: '23.227.187.215', family: 4 });
+    expect(got[1]).toEqual({ err: null, address: [A4, A6], family: undefined });
+    expect(got.every((g, i) => g.err === null && (i % 2 ? Array.isArray(g.address) : g.address === A4.address))).toBe(true);
+  });
+
+  test('kept for LOOKUP_TTL_MS, then looked up again; answered asynchronously, as dns.lookup is', async () => {
+    let t = 1_000;
+    const r = pendingResolver();
+    const lookup = sharedLookup(r.resolve, () => t);
+    const first = lookupOnce(lookup, 'h', {});
+    r.calls[0]!.done(null, [A4]);
+    await first;
+    let sync = true;
+    const hit = new Promise((res) => lookup('h', {}, (...a) => res([sync, ...a])));
+    sync = false;
+    expect(await hit).toEqual([false, null, A4.address, 4]);
+    expect(r.calls).toHaveLength(1);
+    t += LOOKUP_TTL_MS - 1;
+    await lookupOnce(lookup, 'h', {});
+    expect(r.calls).toHaveLength(1);
+    t += 1;
+    const again = lookupOnce(lookup, 'h', {});
+    expect(r.calls).toHaveLength(2);
+    r.calls[1]!.done(null, [A6]);
+    expect(await again).toEqual({ err: null, address: A6.address, family: 6 });
+  });
+
+  test('a failed or empty answer reaches every waiter and is not kept', async () => {
+    const r = pendingResolver();
+    const lookup = sharedLookup(r.resolve);
+    const both = [lookupOnce(lookup, 'h', {}), lookupOnce(lookup, 'h', { all: true })];
+    r.calls[0]!.done(Object.assign(new Error('getaddrinfo EAI_AGAIN h'), { code: 'EAI_AGAIN' }));
+    for (const g of await Promise.all(both)) expect(g.err?.code).toBe('EAI_AGAIN');
+    const next = lookupOnce(lookup, 'h', {});
+    expect(r.calls).toHaveLength(2);
+    r.calls[1]!.done(null, []);
+    expect((await next).err?.code).toBe('ENOTFOUND');
+    void lookupOnce(lookup, 'h', {});
+    expect(r.calls).toHaveLength(3);
+  });
+
+  test('a resolver that throws fails the lookup instead of the caller', async () => {
+    const lookup = sharedLookup(() => { throw Object.assign(new Error('bad hints'), { code: 'ERR_INVALID_ARG_VALUE' }); });
+    expect((await lookupOnce(lookup, 'h', { hints: -1 })).err?.code).toBe('ERR_INVALID_ARG_VALUE');
+  });
+
+  test('family, hints and order are part of the key; a number is a family; the callback may come second', async () => {
+    const r = pendingResolver();
+    const lookup = sharedLookup(r.resolve);
+    void lookupOnce(lookup, 'h', { family: 4 });
+    void lookupOnce(lookup, 'h', 4);
+    void lookupOnce(lookup, 'h', { family: 6 });
+    void lookupOnce(lookup, 'h', { family: 4, hints: 1024 });
+    void lookupOnce(lookup, 'h', { family: 4, order: 'ipv4first' });
+    void new Promise((res) => lookup('h', res as any));
+    expect(r.calls.map((c) => c.options)).toEqual([
+      { family: 4, all: true }, { family: 6, all: true }, { family: 4, hints: 1024, all: true },
+      { family: 4, order: 'ipv4first', all: true }, { all: true },
+    ]);
+  });
+
+  test('a caller cannot change the kept answer', async () => {
+    const r = pendingResolver();
+    const lookup = sharedLookup(r.resolve);
+    const first = lookupOnce(lookup, 'h', { all: true });
+    r.calls[0]!.done(null, [{ ...A4 }]);
+    ((await first).address as LookupAddress[])[0]!.address = '10.0.0.1';
+    expect((await lookupOnce(lookup, 'h', {})).address).toBe(A4.address);
+  });
+
+  test(`at most ${MAX_LOOKUP_HOSTS} host names are kept, oldest dropped first`, async () => {
+    const lookup = sharedLookup((host, _o, done) => queueMicrotask(() => done(null, [A4])));
+    let resolved = 0;
+    const counting = sharedLookup((host, o, done) => { resolved++; queueMicrotask(() => done(null, [A4])); });
+    for (let i = 0; i <= MAX_LOOKUP_HOSTS; i++) await lookupOnce(counting, `h${i}`, {});
+    expect(resolved).toBe(MAX_LOOKUP_HOSTS + 1);
+    await lookupOnce(counting, `h${MAX_LOOKUP_HOSTS}`, {});
+    expect(resolved).toBe(MAX_LOOKUP_HOSTS + 1);
+    await lookupOnce(counting, 'h0', {});
+    expect(resolved).toBe(MAX_LOOKUP_HOSTS + 2);
+    void lookup;
+  });
+});
+
+const kOptions = Symbol('options');
+class Agent { [kOptions]: Record<string, unknown>; made: Record<string, any>; constructor(o: Record<string, any> = {}) { this.made = o; const { connect, ...rest } = o; this[kOptions] = { ...rest, connect, tls: undefined, interceptors: undefined }; } }
+class ProxyAgent extends Agent {}
+/** undici 8 hands Node's fetch its own Agent wrapped for the older dispatcher API. */
+class Dispatcher1Wrapper { inner: unknown; constructor(d: unknown) { this.inner = d; } }
+
+describe('isDefaultAgent', () => {
+  test('an Agent built with no options (Node 22 and Node 24 shapes) is the default', () => {
+    expect(isDefaultAgent(new Agent())).toBe(true);
+    const node24 = new Agent(); node24[kOptions] = { maxOrigins: Infinity, connect: undefined, tls: undefined };
+    expect(isDefaultAgent(node24)).toBe(true);
+  });
+  test('an Agent with options, a proxy agent, or an unknown shape is the process own choice', () => {
+    expect(isDefaultAgent(new Agent({ connect: { ca: 'x' } }))).toBe(false);
+    const limited = new Agent(); limited[kOptions] = { ...limited[kOptions], maxOrigins: 10 };
+    expect(isDefaultAgent(limited)).toBe(false);
+    expect(isDefaultAgent(new ProxyAgent())).toBe(false);
+    expect(isDefaultAgent({ constructor: Agent })).toBe(false);
+    expect(isDefaultAgent(undefined)).toBe(false);
+    expect(isDefaultAgent(null)).toBe(false);
+  });
+});
+
+function host(over: Partial<TransportHost> = {}): TransportHost {
+  const g = new Agent();
+  return {
+    env: undefined, node: true,
+    globalDispatchers: () => [g, undefined],
+    dnsLookup: () => (h, o, done) => done(null, [A4]),
+    setImmediate: (fn) => setTimeout(fn, 0),
+    ...over,
+  };
+}
+
+describe('httpTransportFor', () => {
+  test('Node.js with the default dispatcher: a pool of the same class whose connections share lookups', () => {
+    const t = httpTransportFor(host());
+    expect(t).not.toBeNull();
+    expect(t!.dispatcher).toBeInstanceOf(Agent);
+    expect(typeof (t!.dispatcher as Agent).made.connect.lookup).toBe('function');
+    expect(Object.keys((t!.dispatcher as Agent).made)).toEqual(['connect']);
+    expect(Object.keys((t!.dispatcher as Agent).made.connect)).toEqual(['lookup']);
+  });
+  test('undici 8 loaded: a new wrapper around a new Agent of its class, only when its own Agent is the default', () => {
+    const agent = new Agent();
+    const t = httpTransportFor(host({ globalDispatchers: () => [new Dispatcher1Wrapper(agent), agent] }));
+    expect(t!.dispatcher).toBeInstanceOf(Dispatcher1Wrapper);
+    const inner = (t!.dispatcher as Dispatcher1Wrapper).inner as Agent;
+    expect(inner).toBeInstanceOf(Agent);
+    expect(inner).not.toBe(agent);
+    expect(Object.keys(inner.made.connect)).toEqual(['lookup']);
+    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), new Agent({ connect: { ca: 'x' } }), {})).toBeNull();
+    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), undefined, {})).toBeNull();
+    expect(poolLikeGlobal({ dispatch() {} }, agent, {})).toBeNull();
+  });
+  test('the pool\'s connections share one TLS context when the runtime makes one', () => {
+    const ctx = { context: true };
+    let made = 0;
+    const t = httpTransportFor(host({ secureContext: () => { made++; return ctx; } }));
+    const connect = (t!.dispatcher as Agent).made.connect;
+    expect(Object.keys(connect).sort()).toEqual(['lookup', 'secureContext']);
+    expect(connect.secureContext).toBe(ctx);
+    expect(made).toBe(1);
+    expect(Object.keys((httpTransportFor(host({ secureContext: () => undefined }))!.dispatcher as Agent).made.connect)).toEqual(['lookup']);
+  });
+  test('turn() waits for setImmediate', async () => {
+    const queued: Array<() => void> = [];
+    const t = httpTransportFor(host({ setImmediate: (fn) => queued.push(fn) }))!;
+    let done = false;
+    const p = t.turn().then(() => { done = true; });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    expect(queued).toHaveLength(1);
+    queued[0]!();
+    await p;
+    expect(done).toBe(true);
+  });
+  test('off: PLATINUM_HTTP_POOL=0, not Node.js, another dispatcher, no dns, no setImmediate, an Agent that throws', () => {
+    for (const env of ['0', 'false', 'OFF', ' no ']) expect(httpTransportFor(host({ env }))).toBeNull();
+    expect(httpTransportFor(host({ env: '1' }))).not.toBeNull();
+    expect(httpTransportFor(host({ node: false }))).toBeNull();
+    expect(httpTransportFor(host({ globalDispatchers: () => [new ProxyAgent(), undefined] }))).toBeNull();
+    expect(httpTransportFor(host({ globalDispatchers: () => [new Agent({ connect: { rejectUnauthorized: false } }), undefined] }))).toBeNull();
+    expect(httpTransportFor(host({ globalDispatchers: () => [undefined, undefined] }))).toBeNull();
+    expect(httpTransportFor(host({ globalDispatchers: () => { throw new Error('frozen'); } }))).toBeNull();
+    expect(httpTransportFor(host({ dnsLookup: () => undefined }))).toBeNull();
+    expect(httpTransportFor(host({ setImmediate: undefined }))).toBeNull();
+    class Throws extends Agent { constructor(o?: Record<string, any>) { super(); if (o) throw new Error('no'); } }
+    Object.defineProperty(Throws, 'name', { value: 'Agent' });
+    expect(httpTransportFor(host({ globalDispatchers: () => [new Throws(), undefined] }))).toBeNull();
+  });
+  test('Bun (where these tests run) leaves calls to its own fetch', () => {
+    __resetHttpTransport();
+    expect(new Platinum({ token: 'pt_live_x', apiUrl: 'http://localhost:1' })['_transport']).toBeNull();
+  });
+});
+
+describe('Platinum with the transport', () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = realFetch; __resetHttpTransport(); __resetRegionalRoutes(); });
+
+  function rig() {
+    const order: string[] = [];
+    const dispatcher = { pool: true };
+    __resetHttpTransport({ dispatcher, turn: async () => { order.push('turn'); } });
+    const seen: Array<{ url: string; dispatcher: unknown }> = [];
+    globalThis.fetch = (async (url: any, init?: any) => {
+      order.push('fetch');
+      seen.push({ url: String(url), dispatcher: init?.dispatcher });
+      const u = new URL(String(url));
+      if (u.pathname === '/v1/sandboxes/sbx_1/exec') return new Response(JSON.stringify({ result: { stdout: 'v22\n', stderr: '', exit_code: 0 } }), { status: 200 });
+      return new Response(JSON.stringify({ id: 'sbx_1', state: 'running', region: 'us-east', api_url: 'https://us-east.api.platinum.dev' }), { status: 200 });
+    }) as typeof fetch;
+    return { order, seen, dispatcher };
+  }
+
+  test('every call, on the client and on a handle pinned to its region, goes through the pool after one turn', async () => {
+    const { order, seen, dispatcher } = rig();
+    const c = new Platinum({ token: 'pt_live_x', regionalRouting: false });
+    const sbx = await c.sandboxes.connect('sbx_1');
+    await sbx.exec('node -v');
+    expect(seen.map((s) => s.url)).toEqual(['https://api.platinum.dev/v1/sandboxes/sbx_1', 'https://us-east.api.platinum.dev/v1/sandboxes/sbx_1/exec']);
+    expect(seen.every((s) => s.dispatcher === dispatcher)).toBe(true);
+    expect(order).toEqual(['turn', 'fetch', 'turn', 'fetch']);
+  });
+
+  test('a client given its own fetch keeps it as it was: no dispatcher, no turn', async () => {
+    const { order } = rig();
+    const own: Array<unknown> = [];
+    const c = new Platinum({ token: 'pt_live_x', regionalRouting: false, fetch: (async (_u: any, init?: any) => { own.push(init?.dispatcher); return new Response('{"id":"sbx_1","state":"running"}', { status: 200 }); }) as typeof fetch });
+    await c.sandboxes.get('sbx_1');
+    expect(own).toEqual([undefined]);
+    expect(order).toEqual([]);
+  });
+});
+
+// Node.js, for real: the SDK built from src, a fresh client, a local HTTP API
+// on http://localhost that holds each call 30 ms. 100 concurrent calls, then 4
+// back-to-back calls on a second client of another origin.
+const node = Bun.which('node');
+const nodeOk = (() => {
+  if (!node) return false;
+  const v = Bun.spawnSync([node, '-p', 'typeof process.getBuiltinModule']).stdout.toString().trim();
+  return v === 'function';
+})();
+
+describe.skipIf(!nodeOk)('under Node.js (local HTTP API)', () => {
+  test('100 concurrent calls look localhost up once; a call made as the last answer arrives reuses its connection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pt-transport-'));
+    try {
+      const built = await Bun.build({ entrypoints: [join(import.meta.dir, '../src/index.ts')], target: 'node', format: 'esm', outdir: dir });
+      expect(built.success).toBe(true);
+      writeFileSync(join(dir, 'run.mjs'), `
+import http from 'node:http';
+import dns from 'node:dns';
+let lookups = 0;
+const orig = dns.lookup;
+dns.lookup = function (...a) { lookups++; return orig.apply(this, a); };
+let conns = 0;
+const srv = http.createServer((req, res) => { setTimeout(() => { res.setHeader('keep-alive', 'timeout=120'); res.end('{"ok":true}'); }, 30); });
+srv.keepAliveTimeout = 120000;
+srv.on('connection', () => { conns++; });
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+const port = srv.address().port;
+const { Platinum } = await import('./index.js');
+const c = new Platinum({ apiUrl: 'http://localhost:' + port, token: 'pt_live_test', retries: 0 });
+await Promise.all(Array.from({ length: 100 }, () => c.request('GET', '/v1/ping')));
+const burst = { lookups, conns };
+const c2 = new Platinum({ apiUrl: 'http://127.0.0.1:' + port, token: 'pt_live_test', retries: 0 });
+const before = conns;
+for (let i = 0; i < 4; i++) await c2.request(i % 2 ? 'GET' : 'POST', '/v1/ping', i % 2 ? undefined : {});
+console.log(JSON.stringify({ lookups: burst.lookups, conns: burst.conns, backToBack: conns - before }));
+srv.close(); process.exit(0);
+`);
+      const p = Bun.spawnSync([node!, join(dir, 'run.mjs')], { env: { ...process.env, PLATINUM_HTTP_POOL: '' } });
+      expect(p.exitCode).toBe(0);
+      const out = JSON.parse(p.stdout.toString().trim().split('\n').pop()!);
+      // Before: one lookup per connection (100) and a second connection for back-to-back calls.
+      expect(out.conns).toBe(100);
+      expect(out.lookups).toBeLessThanOrEqual(2);
+      expect(out.backToBack).toBe(1);
+      const off = Bun.spawnSync([node!, join(dir, 'run.mjs')], { env: { ...process.env, PLATINUM_HTTP_POOL: '0' } });
+      const was = JSON.parse(off.stdout.toString().trim().split('\n').pop()!);
+      expect(was.lookups).toBeGreaterThanOrEqual(100);
+      expect(was.backToBack).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});

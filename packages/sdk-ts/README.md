@@ -65,6 +65,7 @@ const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTim
 | `fetch` | global fetch | Transport override (mocked tests) |
 | `regionalRouting` / `PLATINUM_REGIONAL_ROUTING` | on for `https://api.platinum.dev`, off for any other URL | Send calls about a sandbox or browser to its region's API host; `false` or `PLATINUM_REGIONAL_ROUTING=0` turns it off |
 | `PLATINUM_REGIONAL_CREATES` | on wherever regional routing is | `0` keeps creates that name no region on the default URL (see below) |
+| `PLATINUM_HTTP_POOL` | on in Node.js without a `fetch` option | One connection pool per process whose new connections share one DNS lookup per host and one TLS context, and a call made as another call's answer arrives reuses that answer's connection. Only where Node's fetch uses undici's default dispatcher; `0` turns it off |
 
 ### Regional routing
 
