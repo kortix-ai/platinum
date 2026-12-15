@@ -81,7 +81,7 @@ import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
 import { DRAIN_IDLE_TIMEOUT_S, releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, FileUploadLengthMismatch, spoolFileUpload, type FileUploadSpool } from '../fileUploadSpool';
-import { spoolWhileWriting, wantsStreamedPut } from '../filePutStream';
+import { spoolWhileWriting, statSaysMissing, wantsNewFileStream, wantsStreamedPut } from '../filePutStream';
 
 /** 503 + Retry-After when the in-memory body budget cannot admit this request in time. */
 function bodyBudgetRefused(c: any, e: BodyBudgetExhausted) {
@@ -116,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, filesFastPathEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -4880,17 +4880,33 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
   try {
     let ack: WriteFileAck | undefined;
     let streamed = false;
+    const orgId = c.get('auth')?.orgId;
     if (wantsStreamedPut(c.req.query('stream'), atomic, declaredLen)) {
       // A scratch file the caller removes on failure (filePutStream.ts): the
       // guest writes from the spool as it grows, alongside the upload.
       const out = await spoolWhileWriting({
-        body: c.req.raw.body, size: declaredLen, signal, orgId: c.get('auth')?.orgId,
+        body: c.req.raw.body, size: declaredLen, signal, orgId,
+        onSpooled: () => filesMark(c, 'spool'),
         write: (source, sig) => writeFileStream(sbx.id, path, source, declaredLen, mode, 120000, sig, {}, writeOpts),
         rewrite: writeWhole,
       });
       spool = out.spool;
       ack = out.ack;
-      streamed = !out.rewritten;
+      streamed = out.streamed;
+    } else if (wantsNewFileStream(c.req.query('stream'), atomic, declaredLen, filesPutStreamNewEnabled(orgId))) {
+      // flags.files_put_stream_new (filePutStream.ts): once the body is admitted
+      // and arriving, the guest stats the path; a path with no file at it is
+      // written as the body arrives, anything else in the plain order.
+      const out = await spoolWhileWriting({
+        body: c.req.raw.body, size: declaredLen, signal, orgId,
+        streamIf: async () => statSaysMissing(await statFile(sbx.id, path)),
+        onSpooled: () => filesMark(c, 'spool'),
+        write: (source, sig) => writeFileStream(sbx.id, path, source, declaredLen, mode, 120000, sig, {}, writeOpts),
+        rewrite: writeWhole,
+      });
+      spool = out.spool;
+      ack = out.ack;
+      streamed = out.streamed;
     } else {
       // Receive the whole body into a bounded disk spool first. Only a complete,
       // length-checked spool reaches write_file: the guest truncates its

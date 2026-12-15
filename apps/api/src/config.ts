@@ -291,7 +291,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'filesFastPath']);
+// filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'filesFastPath', 'filesPutStreamNew']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -401,6 +402,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'createGateBatch',
   // One org's /files requests skip the per-request sandbox row read: flags.files_fast_path, filesFastPathEnabled().
   'filesFastPath',
+  // One org's plain PUT /files of a file that does not exist yet streams into the guest: flags.files_put_stream_new, filesPutStreamNewEnabled().
+  'filesPutStreamNew',
   // One org's API keys read in one statement when their cache entry expires: flags.api_key_auth_one_read, apiKeyAuthOneReadEnabled().
   'apiKeyAuthOneRead',
   // A host's running report of one org's create/restore/start commits in one round trip: hosts.complete_pipelined, completePipelinedEnabled().
@@ -1601,6 +1604,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
   'flags.create_gate_batch': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the pre-transaction gates of creates that arrive together share round trips (gateBatch.ts). A create\'s org admission (spawnInflightGate.ts) and a burst create\'s host reservation (scheduler.ts reserveSpread) fly at most 2 at a time per org (admissions) or per host (reservations); one that arrives while 2 are in flight waits for one to answer and goes out with every one queued meanwhile as ONE transaction: the same statements in order, one BEGIN, one COMMIT, one pooled connection, at most 32 admissions or 16 reservations. A create that arrives while fewer are in flight sends exactly what it sent before. Each statement sees the ones ahead of it in its batch, so the in-flight cap, the org pool and host room are enforced as one at a time. A failed batch runs its gates again one by one only when its rollback is proven; otherwise each answers as a lone gate whose answer was lost. Prod us-east 2026-12-15 06:10Z, 100 creates at once: reserve p50 365 / p95 499 ms, then slot_begin p50 248 ms, with 100 admissions queued on one advisory lock and 100 reservation transactions on 16 connections; locally (scripts/cp-burst.sh, 9.5 ms to the database) the control-plane time to commit p50 282 -> 168 ms. Per org: limits.org_overrides[org].createGateBatch (true/false) wins over this. OFF (default) = one statement and one transaction per create, as before.' },
   'flags.files_fast_path': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the sandbox files routes (GET/PUT/DELETE /v1/sandboxes/:id/files, /files/atomic, stat, list, find, grep, replace, watch, mkdir) read the sandbox row from the 1 s row cache /exec already uses (loadSbxCached: org-scoped, dropped by every lifecycle write in this process), not from the database on every request; and for a request that needs a read, the row and the host address are read as the request arrives, beside the org suspension and tombstone checks, instead of one after another behind them. Prod us-east 2026-12-15 (9.3 ms to the database): every files request paid one row read, and a write or delete after a few idle seconds paid up to three in a row (suspension, row, host address); a 40 KiB write+read+delete measured 97-117 ms from a sandbox client. Per org: limits.org_overrides[org].filesFastPath (true/false) wins over this. OFF (default) = one row read per files request, as before.' },
+  'flags.files_put_stream_new': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a plain PUT /v1/sandboxes/:id/files of a file that does not exist yet, with a declared length of at least PT_FILE_PUT_STREAM_NEW_MIN_BYTES (4 MiB), is written into the guest while the body arrives, as a stream=true part is, instead of after the whole body is spooled: once the body is admitted and its first byte spooled, the guest stats the path, and only ENOENT streams; an existing path, any other stat answer, an undeclared length or the atomic route keep the plain order. What it gives up, as stream=true does: a body that fails after the write started (client gone, receive timeout, short body) leaves the partial file at the path, where a plain PUT leaves nothing (the caller gets the error); a file another writer creates at the path within the stat round trip is truncated by this write; a dangling symlink stats as ENOENT and is followed, as by a plain write. A successful write is byte for byte the plain one. Prod us-east 2026-12-15, 22.4 MB from a client in us-east: plain 436-603 ms to a sandbox on a host 7 ms from the control plane and 283-324 ms on one 0.3 ms away, the same bytes streamed 272-314 and 219-234 ms. Per org: limits.org_overrides[org].filesPutStreamNew (true/false) wins over this. OFF (default) = every plain PUT spools the whole body before the guest sees a byte, as before.' },
   'flags.spawn_burst_queue': { type: 'boolean', default: false, category: 'flags', description: 'A create waiting for a spawn slot (spawnAdmission.ts) gets burst room: 256 waiters and a 2 s grace instead of 64 and 750 ms, so a 100-create burst on one control plane is admitted whole instead of shedding its tail with 503 spawn_busy. Per org: limits.org_overrides[org].spawnBurstQueue (true/false) wins over this. OFF = 64 / 750 ms, as before.' },
   'flags.exec_long_stream': { type: 'boolean', default: false, category: 'flags', description: 'Long commands over one POST /v1/sandboxes/:id/exec. OFF (default) = a timeout_ms over ~85 s is lowered to ~85 s (timeout_ms_clamped), because the edge cuts a request that has sent no bytes at ~90 s. ON = such a call answers 200 at once, sends a space every 15 s while the command runs, then the same JSON body, and the command gets its timeout_ms up to 290 s (x-pt-exec-streamed: 1). Calls at or under ~85 s are unchanged either way. Per-org: limits.org_overrides[orgId].execLongStream = true enables one org while this is off, false disables one org while it is on.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
@@ -2303,6 +2307,7 @@ export const K = {
   SPAWN_BURST_QUEUE: 'flags.spawn_burst_queue',
   CREATE_GATE_BATCH: 'flags.create_gate_batch',
   FILES_FAST_PATH: 'flags.files_fast_path',
+  FILES_PUT_STREAM_NEW: 'flags.files_put_stream_new',
   EXEC_LONG_STREAM: 'flags.exec_long_stream',
   SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
@@ -4562,6 +4567,21 @@ export function filesFastPathEnabled(orgId: string | null | undefined): boolean 
   if (override === true) return true;
   if (override === false) return false;
   try { return cfgBool(K.FILES_FAST_PATH); } catch { return false; }
+}
+
+/**
+ * Is this org's plain PUT /files of a new file written into the guest while it uploads
+ * (flags.files_put_stream_new)? The org's own `filesPutStreamNew` override (true/false), else the flag
+ * (default off). Never throws.
+ */
+export function filesPutStreamNewEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { filesPutStreamNew?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.filesPutStreamNew; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.FILES_PUT_STREAM_NEW); } catch { return false; }
 }
 
 /**
