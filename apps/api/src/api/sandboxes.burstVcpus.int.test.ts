@@ -15,7 +15,7 @@ import { sandboxesRoute } from './sandboxes';
 const pg = intPg();
 let org = '', host = '', tpl = '';
 const NAME = `burst-node-${process.pid}`;
-const keys = [K.ORG_OVERRIDES, K.BILLING_ENFORCED, K.STATEFUL_TEMPLATES, K.COLLAPSE_SPAWN_TX];
+const keys = [K.ORG_OVERRIDES, K.BILLING_ENFORCED, K.STATEFUL_TEMPLATES, K.COLLAPSE_SPAWN_TX, K.SANDBOX_BURST_STORM_CREATES];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_burst', scopes: undefined }); await next(); });
@@ -30,6 +30,7 @@ const command = async (sbx: string) => (await pg`SELECT op, payload FROM host_co
 async function grant(vcpus: number | null) {
   const base = saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {};
   await setConfig(K.ORG_OVERRIDES, { ...base, [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000,
+    spawnRatePerS: 1000, spawnBurst: 1000, spawnIpRatePerS: 1000, spawnIpBurst: 1000,
     ...(vcpus ? { sandboxBurstVcpus: vcpus } : {}) } }, 'burst-test');
 }
 async function inventory(names: string[], cpuBurstV: number | null = 1) {
@@ -141,4 +142,35 @@ dbTest('a granted org\'s cold boot asks for its burst vCPUs; the row and the all
     'not granted, cold': { op: 'sandbox.create', cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined },
     'granted, plain restore': { op: 'sandbox.restore_clone', cpu: 1, cpuMax: undefined, fallbackCpuMax: 4 },
   });
+});
+
+// A create storm (createStorm.ts, config.ts sandboxBurstStormed): with limits.sandbox_burst_storm_creates 3, six
+// creates of the org sent at once get the burst only for the first two to arrive (1 and 2 in flight), on the restore
+// path and on the cold one; a create on its own afterwards gets it again. No create of the storm is refused.
+dbTest('a create storm gets no burst vCPUs past the storm size; a lone create after it does', async () => {
+  const plain = `stateful-${tpl}`, burst = `stateful-${tpl}-vcpu4`;
+  await grant(4);
+  await inventory([plain, burst]);
+  await setConfig(K.SANDBOX_BURST_STORM_CREATES, 3, 'burst-test');
+  try {
+    for (const [label, ramMb, op] of [['restore', 2048, 'sandbox.restore_clone'], ['cold', 4096, 'sandbox.create']] as const) {
+      const rs = await Promise.all(Array.from({ length: 6 }, () => create(1, ramMb)));
+      const bodies = await Promise.all(rs.map((r) => r.json() as Promise<any>));
+      rs.forEach((r, i) => expect(r.status, `${label} ${i}: ${JSON.stringify(bodies[i])}`).toBe(201));
+      const cmds = await Promise.all(bodies.map((b) => command(b.id)));
+      expect(cmds.every((c: any) => c.op === op), label).toBe(true);
+      const bursting = cmds.filter((c: any) => c.payload?.cpuMax === 4).length;
+      expect([label, bursting]).toEqual([label, 2]);
+      if (op === 'sandbox.restore_clone') {
+        expect(cmds.filter((c: any) => c.payload?.templateName === burst).length).toBe(2);
+      }
+      const lone = await create(1, ramMb); const lb = await lone.json() as any;
+      expect(lone.status).toBe(201);
+      expect([label, (await command(lb.id)).payload?.cpuMax]).toEqual([label, 4]);
+    }
+  } finally {
+    const row = saved.find((r) => r.key === K.SANDBOX_BURST_STORM_CREATES);
+    if (row) await setConfig(K.SANDBOX_BURST_STORM_CREATES, row.value, 'burst-restore');
+    else await pg`DELETE FROM app_config WHERE key = ${K.SANDBOX_BURST_STORM_CREATES}`;
+  }
 });

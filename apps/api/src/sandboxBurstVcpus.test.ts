@@ -9,12 +9,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   __setConfigValueForTest, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
-  SANDBOX_BURST_VCPUS_MAX, SANDBOX_BURST_VCPUS_MIN, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstVcpusFor,
+  SANDBOX_BURST_VCPUS_MAX, SANDBOX_BURST_VCPUS_MIN, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstStormed, sandboxBurstVcpusFor,
 } from './config';
 import { burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, hostCanBurst, staleBurstNames, statefulCfgFor } from './seedBaker';
 
 afterEach(() => {
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  __setConfigValueForTest(K.SANDBOX_BURST_STORM_CREATES, undefined);
 });
 
 test('off for every org until granted; only a whole number in range is a grant', () => {
@@ -125,7 +126,7 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
   const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,', at));
   expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
-  expect(src).toContain("coldBurstN = sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
+  expect(src).toContain("coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
   // A resize's restart and a failed cold boot's retry boot the grant too.
   const rb = src.slice(src.indexOf("op: 'sandbox.resize_boot'"));
   expect(rb.slice(0, 600)).toContain('...sandboxBurstColdPayload(sbx.orgId, newCpu, sbx.gpus, (sbx as any).runtime),');
@@ -172,4 +173,26 @@ test('a cold boot asks for the grant only below it, for a microVM without GPUs',
   expect(sandboxBurstColdPayload('org_on', 1, 0, 'cell')).toEqual({});
   expect(sandboxBurstColdPayload('org_off', 1, 0)).toEqual({});
   expect(sandboxBurstColdPayload(null, 1, 0)).toEqual({});
+});
+
+test('a create storm: the org\'s create requests in flight here, from arrival to answer, never read from the database', async () => {
+  const { noteCreateRequest, __createRequestsInFlightForTest } = await import('./createStorm');
+  const a = noteCreateRequest('org_s'), b = noteCreateRequest('org_s'), other = noteCreateRequest('org_t');
+  expect([a.inFlight, b.inFlight, other.inFlight]).toEqual([1, 2, 1]);
+  a.end(); a.end();
+  expect(__createRequestsInFlightForTest('org_s')).toBe(1);
+  expect(noteCreateRequest('org_s').inFlight).toBe(2);
+  expect(noteCreateRequest(null).inFlight).toBe(0);
+  // A loop of one create at a time is never a storm.
+  b.end(); other.end();
+  expect(REGISTRY[K.SANDBOX_BURST_STORM_CREATES]?.default).toBe(8);
+  expect(sandboxBurstStormed(7)).toBe(false);
+  expect(sandboxBurstStormed(8)).toBe(true);
+  __setConfigValueForTest(K.SANDBOX_BURST_STORM_CREATES, 3);
+  expect([sandboxBurstStormed(2), sandboxBurstStormed(3)]).toEqual([false, true]);
+  const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+  expect(src).toContain("const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);");
+  expect(src).toContain('const orgBurstN = burstStormed ? 0 : sandboxBurstVcpusFor(auth.orgId);');
+  expect(src).toContain('coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(');
+  expect(src).toContain('try { await next(); } finally { req.end(); }');
 });

@@ -60,6 +60,7 @@ import {
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostCanBurst } from '../seedBaker';
+import { noteCreateRequest } from '../createStorm';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
@@ -115,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -4944,7 +4945,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx; createsInFlight?: number };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -5170,6 +5171,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // A caller is blocked on these: their statements stay warm whatever else is busy.
   .use('*', async (c, next) => (isLifecycleRequest(c.req.method, c.req.path) ? pinWarm(next) : next()))
+
+  // CREATE STORMS (createStorm.ts): the org's create requests in flight here, this one included, from arrival to
+  // answer whatever path the create takes. The create's burst vCPUs read it (config.ts sandboxBurstStormed).
+  .use('/', async (c, next) => {
+    if (c.req.method !== 'POST') return next();
+    const req = noteCreateRequest(c.get('auth')?.orgId);
+    c.set('createsInFlight', req.inFlight);
+    try { await next(); } finally { req.end(); }
+  })
 
   // Capability gate. Refuses an operation the sandbox's RUNTIME never claimed —
   // /exec on a cell, which is not a shell, would otherwise run an arbitrary
@@ -7681,14 +7691,17 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Only a host whose agent advertises metadata.cpuBurstV (host-agent cpu_burst.go) is sent one: an older
       // agent would drop cpuMax and run its N vCPUs in one vCPU's quota. Register drops the key, so an agent
       // rolled back below it loses it (hosts.ts).
-      const orgBurstN = sandboxBurstVcpusFor(auth.orgId);
+      // A create storm (sandboxBurstStormed: this org's create requests in flight here, from memory) gets no burst
+      // vCPUs: neither the burst capture nor a cold boot's cpuMax. Below it, as granted.
+      const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);
+      const orgBurstN = burstStormed ? 0 : sandboxBurstVcpusFor(auth.orgId);
       const burstN = cfg ? orgBurstN : 0;
       const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
       // The same grant on a cold boot (no capture matches the asked size, or a restore falls back): the host
       // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
       // coldBurstFloor). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
       // vCPUs, so no host capability gate is needed here.
-      coldBurstN = sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;
+      coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;
       let hostHasBurst = false;
       burst = null;
       if (cfg) {
