@@ -39,7 +39,7 @@ export const HOST_COMMAND_ACK_MAX = 64;
 
 /**
  * How many commands one poll claims for a host: the host's own ask (`hostAsk`, the agent's ?max=4) unless
- * hosts.poll_claim_max (`knob`) is set above 0; then the knob, at most HOST_COMMAND_ACK_MAX.
+ * hosts.poll_claim_max (`knob`) is 1 or more; then the knob, at most HOST_COMMAND_ACK_MAX.
  *
  * WHY. The agent polls one batch at a time and asks again only once the answer is in, so a host takes its queue 4
  * commands per poll round trip (claim + answer + the agent's next ask). Prod us-east 2026-12-15 06:10Z, 100 creates
@@ -52,7 +52,8 @@ export const HOST_COMMAND_ACK_MAX = 64;
  * their own caps inside the claim (ARCHIVE_CLAIM_INFLIGHT_PER_HOST, the host's build slots).
  */
 export function pollClaimLimit(hostAsk: number, knob: number): number {
-  if (!(Number.isFinite(knob) && knob > 0)) return hostAsk;
+  // Below 1 is off, never LIMIT 0: a claim of nothing would stop every host's delivery.
+  if (!(Number.isFinite(knob) && knob >= 1)) return hostAsk;
   return Math.min(Math.floor(knob), HOST_COMMAND_ACK_MAX);
 }
 

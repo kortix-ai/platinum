@@ -141,7 +141,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ## 8. Host agent — VM runtime, networking, isolation
 
-- **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
+- **Command loop**: long-poll `commands/poll?max=4` (the control plane claims up to `hosts.poll_claim_max` instead, when set) → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
 - **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (`shared=on` is what snapshot/restore needs; the memory is not marked mergeable, so there is no KSM dedup), network interface, guest transport, `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).

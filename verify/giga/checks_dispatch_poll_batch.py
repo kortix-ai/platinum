@@ -7,23 +7,26 @@ waited p50 204 ms / p90 290 ms from its commit to the poll that handed it out. T
 that many commands, at most 64 (the most ids one ack takes). What could break is delivery: a batch the host never
 acks is handed out again 3 s later, and a command the host runs twice or never fails its create.
 
-With the operator key (meta.admin_key_file) the check sets hosts.poll_claim_max to 32, waits 45 s for every
-control-plane node's config refresh, sends 12 creates at once in the smallest shape, waits for each to run and runs
+With the operator key (meta.admin_key_file) the check sets hosts.poll_claim_max to 16, waits 45 s for every
+control-plane node's config refresh, sends 18 creates at once in the smallest shape, waits for each to run and runs
 one exec in each, then puts the knob back, pass or fail. It fails when a create fails or does not run, when two
 creates answer one id, or when an exec does not answer. On production it never changes the knob: it runs as-is.
 Without the operator key, or on an API that has no such key yet, it runs AS-IS: the same burst, knob untouched,
-which must still run whole. Every sandbox is deleted.
+which must still run whole. Every sandbox is deleted. A host takes more than 4 in one poll only when more than 4 of
+its creates are due at once: the check records the most creates one host got (burst_max_on_one_host) and notes
+when no host got more than 4, so a pass there did not exercise a larger batch.
 """
 from __future__ import annotations
 
 import os
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from core import Fail, check, request_pause
 
 KEY = "hosts.poll_claim_max"
-VALUE = 32
-BURST = 12           # under the per-IP spawn burst of 20
+VALUE = 16
+BURST = 18           # under the per-IP spawn burst of 20
 SETTLE_S = 45        # app_config refreshes every 20 s on every control-plane node
 
 
@@ -99,6 +102,11 @@ def _burst(ctx, n):
     wrong = [(sid, out[:80]) for sid, out in ran if "ok" not in out]
     if wrong:
         raise Fail(f"{len(wrong)} of {n} execs did not answer: {wrong[:2]}")
+    split = Counter(b.get("host_id") or "?" for _, b, _ in made)
+    ctx.metric("burst_hosts_used", len(split))
+    ctx.metric("burst_max_on_one_host", max(split.values()))
+    if max(split.values()) <= 4:
+        ctx.note(f"no host got more than 4 of the {n} creates ({dict(split)}): a larger batch was not exercised")
     ms = sorted(m for _, _, m in made)
     ctx.metric("burst_creates", n)
     ctx.metric("create_ms_p50", round(ms[len(ms) // 2]))
@@ -119,9 +127,9 @@ def _as_is(ctx, why):
                 ctx.delete(sid)
 
 
-@check("dispatch.poll_claim_max_burst", "lifecycle", kind="correctness", cost="heavy", serial=True)
+@check("dispatch.poll_claim_max_burst", "lifecycle", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def poll_claim_max_burst(ctx):
-    """With hosts.poll_claim_max 32, 12 creates sent at once all run, each answers one exec, and the knob goes back."""
+    """With hosts.poll_claim_max 16, 18 creates sent at once all run, each answers one exec, and the knob goes back."""
     admin = _admin(ctx)
     if not admin:
         return _as_is(ctx, "no operator key (meta.admin_key_file): the knob cannot be read or set")

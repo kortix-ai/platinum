@@ -4,11 +4,11 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { HOST_COMMAND_ACK_MAX, pollClaimLimit } from './hostCommandClaim';
-import { REGISTRY, K } from './config';
+import { REGISTRY, K, __setConfigValueForTest } from './config';
 
 describe('pollClaimLimit', () => {
   test('unset, 0, negative or unreadable: the host\'s ask, as before', () => {
-    for (const knob of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) expect(pollClaimLimit(4, knob)).toBe(4);
+    for (const knob of [0, -1, 0.5, 0.99, Number.NaN, Number.POSITIVE_INFINITY]) expect(pollClaimLimit(4, knob)).toBe(4);
     expect(pollClaimLimit(8, 0)).toBe(8);
   });
 
@@ -32,6 +32,16 @@ describe('pollClaimLimit', () => {
     expect(def.default).toBe(0);
     expect(def.min).toBe(0);
     expect(def.max).toBe(HOST_COMMAND_ACK_MAX);
+    // An integer: 0.5 would pass min/max and floor to LIMIT 0 in a reader that did not guard it.
+    expect(def.validate(16)).toBeNull();
+    expect(def.validate(0)).toBeNull();
+    expect(def.validate(0.5)).toContain('integer');
+    expect(def.validate(12.7)).toContain('integer');
+  });
+
+  test('the admin write path refuses a fraction', () => {
+    expect(() => __setConfigValueForTest(K.POLL_CLAIM_MAX, 0.5)).toThrow('integer');
+    __setConfigValueForTest(K.POLL_CLAIM_MAX, undefined);
   });
 
   test('the poll route claims pollClaimLimit\'s count and the ack route takes HOST_COMMAND_ACK_MAX ids', () => {

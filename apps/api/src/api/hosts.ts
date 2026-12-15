@@ -90,7 +90,7 @@ function pollClaimDeadlineMs(): number {
 }
 /** hosts.poll_claim_max (hostCommandClaim.ts pollClaimLimit), 0 when unset or unreadable: the host's own ?max, as before. */
 function pollClaimMaxKnob(): number {
-  try { const v = cfgNumber(K.POLL_CLAIM_MAX); return Number.isFinite(v) && v > 0 ? v : 0; } catch { return 0; }
+  try { const v = cfgNumber(K.POLL_CLAIM_MAX); return Number.isFinite(v) && v >= 1 ? v : 0; } catch { return 0; }
 }
 let lateClaims = 0, lateClaimLogAt = 0;
 /** Hosts whose last first claim was late, and when: their next poll claims without a deadline. */

@@ -4428,8 +4428,9 @@ async function reconcileProvisioningRows(): Promise<void> {
 const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 
 // Max sandbox.delete rows the auto_delete_days sweep may have outstanding per
-// host. 4x the host's ?max=4 poll batch — see enforceAutoDelete for why an
-// unbounded sweep tombstones rows whose deletes then rot in the queue.
+// host. 4x the host's ?max=4 poll batch (hosts.poll_claim_max, when set, only
+// drains it in fewer polls) — see enforceAutoDelete for why an unbounded sweep
+// tombstones rows whose deletes then rot in the queue.
 const AUTO_DELETE_PER_HOST = 16;
 
 /** How long after the reap a phantom stays eligible for automatic restore. */
@@ -4983,7 +4984,8 @@ export async function enforceAutoArchive(): Promise<void> {
 // holding one in-flight command each.
 //
 // That queue does not merely drain slowly, it rots. The host claims 4 per poll
-// (?max=4, hosts.ts), while the stuck-command reaper measures the visibility
+// (?max=4, hosts.ts; hosts.poll_claim_max can raise that, which only drains
+// faster), while the stuck-command reaper measures the visibility
 // window from COALESCE(picked_at, created_at) — created_at for a row still
 // pending. So a sandbox.delete that waits longer than its 120 s visibility is
 // reaped BEFORE the host ever sees it, and with maxAttempts 2 the tail of a
