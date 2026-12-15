@@ -68,7 +68,7 @@ Give the client the URL `https://api.platinum.dev/mcp`. The server uses Streamab
 | Tools | 47 tools in the `read`, `exec` and `write` groups. See [Choose the tools](#choose-the-tools) |
 | Access | The scopes you approve at sign-in. A call outside them returns `403 insufficient_scope` as a tool error |
 | Default sandbox | `run_code` and `run_command` without a `sandbox_id` reuse or create a small [default sandbox](#use-the-default-sandbox) |
-| Sign-in | OAuth 2.1 with PKCE. The connection renews itself for up to 30 days. Then the client asks you to sign in again |
+| Sign-in | OAuth 2.1 with PKCE. The connection renews itself for up to 30 days. Signing out of Platinum in that browser ends it sooner. Reconnect from the client to sign in again |
 | Transport | Streamable HTTP, one `POST` per message, no session kept between calls |
 
 The consent page lists every scope before you approve it. Org secrets and inference are never grantable through sign-in. Use an API key for those.
