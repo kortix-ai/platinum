@@ -21,7 +21,8 @@ class FakeApi:
         self.template = template
         # "server": GET /v1/me names image_create_region as apps/api/src/createRegion.ts does; else that value (None: left out).
         self.image_region = image_region
-        self.created, self.bodies = [], []
+        self.created, self.bodies, self.patches = [], [], []
+        self.fail_create = False
 
     def landing(self):
         on = self.own if self.own is not None else self.follows
@@ -41,6 +42,15 @@ class FakeApi:
                         **({"imageCreatesFollowPlacement": self.own} if self.own is not None else {})}}
             return 200, {"config": [{"key": "flags.image_creates_follow_placement", "value": self.follows},
                                     {"key": "limits.org_overrides", "value": ov}]}, 0
+        if method == "PATCH" and p == f"/internal/admin/org-overrides/{ORG}":
+            self.patches.append(body)
+            if "set" in body:
+                self.own = body["set"]["imageCreatesFollowPlacement"]
+            else:
+                self.own = None
+            return 200, {"ok": True}, 0
+        if method == "POST" and p == "/v1/sandboxes" and self.fail_create:
+            return 500, {"error": "boom"}, 0
         if method == "POST" and p == "/v1/sandboxes":
             self.bodies.append(body)
             if self.pending:
@@ -52,17 +62,17 @@ class FakeApi:
         raise AssertionError(f"unexpected {method} {path}")
 
 
-def run(api, admin=True):
+def run(api, admin=True, name="lane"):
     key = tempfile.NamedTemporaryFile("w", delete=False)
     key.write("k")
     key.close()
     adopted = []
-    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, name="lane", key="k", meta={"admin_key_file": key.name} if admin else {}),
+    ctx = SimpleNamespace(t=SimpleNamespace(api=EU, name=name, key="k", meta={"admin_key_file": key.name} if admin else {}),
                           req=api.req, run_id="r1", metrics={}, notes=[], adopted=adopted,
                           reserve=lambda n=1: None, adopt=adopted.append, wait_state=lambda *a, **k: "running",
                           exec=lambda sid, cmd, **k: (OS_RELEASE, 0, 12.5),
                           metric=lambda k, v: ctx.metrics.__setitem__(k, v), note=lambda m: ctx.notes.append(m))
-    with patch.object(ip.time, "sleep"):
+    with patch.object(ip.time, "sleep"), patch.object(ip, "request_pause"):
         ip.image_create_follows_org(ctx)
     return ctx
 
@@ -104,9 +114,41 @@ class ImagePlacement(unittest.TestCase):
         with self.assertRaisesRegex(Fail, "while image creates do not follow"):
             run(FakeApi(follows=False, image_region="us-east"))
 
-    def test_single_region_skips(self):
-        with self.assertRaisesRegex(Skip, "single-region"):
-            run(FakeApi(regions=("eu-west",)))
+    def test_single_region_lane_turns_the_flag_on_creates_in_the_only_region_and_puts_it_back(self):
+        # The lane is single-region; a skipped feature check fails the gate's Features (2026-12-15, #4600/#4606).
+        api = FakeApi(regions=("eu-west",), follows=False, create_region="eu-west")
+        ctx = run(api)
+        self.assertEqual(api.created, ["sbx_1"])
+        self.assertEqual(ctx.metrics["image_create_region"], "eu-west")
+        self.assertEqual(api.patches, [{"set": {"imageCreatesFollowPlacement": True}}, {"unset": ["imageCreatesFollowPlacement"]}])
+        self.assertIsNone(api.own)
+
+    def test_single_region_puts_back_an_org_setting_that_was_false(self):
+        api = FakeApi(regions=("eu-west",), follows=False, own=False, create_region="eu-west")
+        run(api)
+        self.assertEqual(api.patches[-1], {"set": {"imageCreatesFollowPlacement": False}})
+        self.assertIs(api.own, False)
+
+    def test_single_region_puts_the_setting_back_when_the_create_fails(self):
+        api = FakeApi(regions=("eu-west",), follows=False, create_region="eu-west")
+        api.fail_create = True
+        with self.assertRaisesRegex(Fail, "naming no region -> 500"):
+            run(api)
+        self.assertIsNone(api.own)
+
+    def test_single_region_production_skips_and_changes_nothing(self):
+        api = FakeApi(regions=("eu-west",), follows=False, create_region="eu-west")
+        with self.assertRaisesRegex(Skip, "single-region production"):
+            run(api, name="prod-eu")
+        self.assertEqual(api.patches, [])
+
+    def test_single_region_without_operator_key_skips(self):
+        with self.assertRaisesRegex(Skip, "no operator key"):
+            run(FakeApi(regions=("eu-west",)), admin=False)
+
+    def test_registered_with_a_cost_the_gate_runs(self):
+        from core import REGISTRY
+        self.assertIn(REGISTRY["sandbox.placement.image_create_follows_org"].cost, ("light", "heavy", "destructive"))
 
     def test_flag_off_skips(self):
         with self.assertRaisesRegex(Skip, "off"):
