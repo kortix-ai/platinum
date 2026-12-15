@@ -171,7 +171,7 @@ Platinum is built to be driven by agents. Point yours at one of these:
 
 | | |
 |---|---|
-| **MCP server** | Hosted at `https://api.platinum.dev/mcp`: `claude mcp add --transport http platinum https://api.platinum.dev/mcp`, then sign in with OAuth. Gives the agent sandbox tools: run code, read and write files, drive a browser, use volumes. The local server (`pt mcp init claude`) adds the `manage` tools. See [docs/agents.md](docs/agents.md). |
+| **MCP server** | Hosted at `https://api.platinum.dev/mcp`: `claude mcp add --transport http platinum https://api.platinum.dev/mcp`, then sign in with OAuth. Gives the agent sandbox tools: run code, read and write files, drive a browser, use volumes. `?permissions=read,exec,write,manage` adds create and delete, and `?toolsets=` picks product areas. See [docs/agents.md](docs/agents.md). |
 | **Agent skill** | [`skills/platinum/SKILL.md`](skills/platinum/SKILL.md), also served at `https://www.platinum.dev/.well-known/agent-skills/platinum/SKILL.md`. Drop it into your agent's skills folder. |
 | **llms.txt** | [`/llms.txt`](https://www.platinum.dev/llms.txt) indexes every docs page; [`/llms-full.txt`](https://www.platinum.dev/llms-full.txt) is all of them in one file. |
 | **OpenAPI** | [`/openapi.json`](https://api.platinum.dev/openapi.json) describes every endpoint. |

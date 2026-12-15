@@ -7,6 +7,8 @@
 
 import { discoveryApiUrl, publicApiUrl, publicApiUrlForHost } from './publicUrl';
 import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute, type Permission } from '../../../packages/mcp/src/server.ts';
+import { ALL_TOOLSETS, registersAnyTool, type Toolset } from '../../../packages/mcp/src/toolsets.ts';
+import { browsersEnabled, mcpHostedLeanDefaultEnabled } from './config';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
@@ -41,10 +43,12 @@ const hostedBrowserPool = new BrowserPool({ nearRoute: (url) => loopbackCdpRoute
 
 /**
  * The tool groups a request may name with `?permissions=` (comma-separated). Without it the endpoint
- * registers the server's default groups (read, exec, write). `solve` (browser_captcha_solve) is
- * opt-in here as on stdio. `manage` is not offered on this endpoint.
+ * registers the server's default groups (read, exec, write). `solve` (browser_captcha_solve) and
+ * `manage` (create and delete sandboxes, browsers, volumes and runners; expose ports) are opt-in, as
+ * on stdio. The stdio-only switches stay there: a hosted request cannot pin or confine a sandbox,
+ * and sandbox_expose makes only private, tokenized URLs (no allowPublicExpose).
  */
-export const HOSTED_PERMISSIONS: readonly Permission[] = ['read', 'exec', 'write', 'solve'];
+export const HOSTED_PERMISSIONS: readonly Permission[] = ['read', 'exec', 'write', 'manage', 'solve'];
 
 /** The groups `?permissions=` asks for: undefined for the default, or why the value is refused. */
 export function hostedPermissions(url: URL): { permissions?: Permission[]; error?: string } {
@@ -57,6 +61,31 @@ export function hostedPermissions(url: URL): { permissions?: Permission[]; error
       + `name one or more of ${HOSTED_PERMISSIONS.join(', ')}, comma-separated` };
   }
   return { permissions: [...new Set(parts)] as Permission[] };
+}
+
+/** The toolsets a request without ?toolsets= gets when the lean default is on (config.ts:
+ *  flags.mcp_hosted_lean_default): secret tools load on request, and browser tools are in it only for
+ *  an org that has browsers (the 22 browser tools were 45% of the list, and browsers are off for most). */
+export const LEAN_TOOLSETS: readonly Toolset[] = ['sandbox', 'volumes', 'runners'];
+export function leanToolsets(browsers: boolean): Toolset[] {
+  return browsers ? [...LEAN_TOOLSETS, 'browser'] : [...LEAN_TOOLSETS];
+}
+
+/**
+ * The product areas `?toolsets=` asks for (comma-separated, or `all`): undefined for every toolset,
+ * or why the value is refused. Without the parameter, `defaults` (undefined: every toolset).
+ */
+export function hostedToolsets(url: URL, defaults?: Toolset[]): { toolsets?: Toolset[]; error?: string } {
+  const raw = url.searchParams.get('toolsets');
+  if (raw === null) return defaults ? { toolsets: [...defaults] } : {};
+  const parts = raw.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (parts.length === 1 && parts[0] === 'all') return {};
+  const bad = parts.filter((p) => !(ALL_TOOLSETS as readonly string[]).includes(p));
+  if (!parts.length || bad.length) {
+    return { error: `toolsets=${JSON.stringify(raw.slice(0, 100))} is not valid on this endpoint: `
+      + `name one or more of ${ALL_TOOLSETS.join(', ')}, comma-separated, or all` };
+  }
+  return { toolsets: [...new Set(parts)] as Toolset[] };
 }
 
 // The MCP endpoint's own protected-resource document (RFC 9728 path-inserted
@@ -121,6 +150,19 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const requestUrl = new URL(request.url);
   const groups = hostedPermissions(requestUrl);
   if (groups.error) return Response.json({ error: groups.error, code: 'invalid_permissions' }, { status: 400 });
+  const lean = mcpHostedLeanDefaultEnabled(auth.orgId)
+    ? leanToolsets(browsersEnabled(auth.orgId ?? '', auth.role === 'admin'))
+    : undefined;
+  const areas = hostedToolsets(requestUrl, lean);
+  if (areas.error) return Response.json({ error: areas.error, code: 'invalid_toolsets' }, { status: 400 });
+  // A combination with no tool (e.g. ?permissions=write&toolsets=runners) would build a server that
+  // answers tools/list with Method not found; say why instead.
+  if (!registersAnyTool(groups.permissions, areas.toolsets)) {
+    return Response.json({
+      error: 'these permissions and toolsets register no tool: add a group or a toolset',
+      code: 'no_tools',
+    }, { status: 400 });
+  }
 
   // The tools call this control plane back at its own public URL. Unset, a
   // production control plane (TLS ends in front of it, so the request reads
@@ -131,7 +173,7 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
     ? publicApiUrlForHost(requestUrl.host)
     : publicApiUrl(requestUrl.origin);
   const client = new Platinum({ apiUrl, token, fetch: mcpFetch() });
-  const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions });
+  const server = buildServer(client, { browserPool: hostedBrowserPool, permissions: groups.permissions, toolsets: areas.toolsets });
   const transport = newMcpTransport();
 
   await server.connect(transport);

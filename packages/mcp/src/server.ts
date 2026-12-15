@@ -35,6 +35,8 @@ import { registerBrowserTools } from './browserTools.js';
 import { registerRunnerTools } from './runnerTools.js';
 import { BrowserPool, defaultBrowserPool } from './browserPool.js';
 export { BrowserPool };
+import { ALL_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
+export { ALL_TOOLSETS, toolsetOf, type Toolset };
 export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
@@ -92,6 +94,10 @@ export interface BuildServerOpts {
    *  process, shared by every server built in it; entries are keyed by the
    *  client's API URL + key, so callers never share a connection. */
   browserPool?: BrowserPool;
+  /** Which product areas' tools to register (toolsets.ts). Default: all of
+   *  them. Orthogonal to `permissions`: a tool needs its group granted AND its
+   *  area chosen. */
+  toolsets?: Toolset[];
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -312,6 +318,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   });
   const perms = new Set<Permission>(opts.permissions ?? DEFAULT_PERMISSIONS);
   const enabled = (p: Permission) => perms.has(p);
+  // Toolsets filter at the one place every tool passes through, this server's
+  // registerTool (browserTools.ts registers through it too), so no tool can be
+  // added outside an area. A tool outside the chosen areas is never registered;
+  // nothing reads registerTool's handle, so a skipped one returns an inert stub.
+  if (opts.toolsets) {
+    const areas = new Set<Toolset>(opts.toolsets);
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    const skipped = { enabled: false, enable() {}, disable() {}, remove() {}, update() {} };
+    server.registerTool = ((name: string, ...rest: unknown[]) =>
+      areas.has(toolsetOf(name)) ? register(name, ...rest) : skipped) as typeof server.registerTool;
+  }
   // Hard confinement (--confine-sandbox) implies the soft pin at the same id.
   const confined = opts.confinedSandboxId;
   const pinned = confined ?? opts.pinnedSandboxId;

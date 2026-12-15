@@ -2,7 +2,7 @@
 
 The check speaks JSON-RPC to the target's own MCP endpoint (POST /mcp). A request with the default
 groups (read, exec, write) must list browser_captcha_detect and not browser_captcha_solve; one with
-/mcp?permissions=read,exec,write,solve lists both; manage is refused there with a 400. A browser made
+/mcp?permissions=read,exec,write,solve lists both; an unknown group is refused with a 400. A browser made
 over REST serves, from inside its own guest on localhost, a page with Cloudflare's real Turnstile widget
 and Cloudflare's always-interactive test sitekey (it works on any hostname, never judges the visitor,
 and needs one click). The agent detects the widget unsolved, solves it with one click, and detects it
@@ -20,7 +20,9 @@ from checks_mcp_browsers import ACCEPT, LEAK, _ok, _text
 from core import Fail, check, clock
 
 PORT = 18124
-SOLVE_PATH = "/mcp?permissions=read,exec,write,solve"
+# Every toolset, so an org with the lean default (flags.mcp_hosted_lean_default) still lists the browser tools.
+PLAIN_PATH = "/mcp?toolsets=all"
+SOLVE_PATH = "/mcp?permissions=read,exec,write,solve&toolsets=all"
 # The token Cloudflare's test sitekeys hand back: it must never reach the agent.
 DUMMY_TOKEN = "XXXX.DUMMY.TOKEN.XXXX"
 
@@ -43,7 +45,7 @@ http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/htm
 class _Mcp:
     """JSON-RPC over the target's stateless MCP endpoint at `path`: one POST per message."""
 
-    def __init__(self, ctx, path="/mcp"):
+    def __init__(self, ctx, path=PLAIN_PATH):
         self.ctx, self.path, self.n = ctx, path, 0
 
     def rpc(self, method, params, timeout=300):
@@ -87,10 +89,11 @@ def _groups(ctx):
         raise Fail("the default groups list browser_captcha_solve: solving must be opt-in")
     if not {"browser_captcha_detect", "browser_captcha_solve"} <= _Mcp(ctx, SOLVE_PATH).tools():
         raise Fail(f"{SOLVE_PATH} does not list both CAPTCHA tools")
-    code, b, _ = ctx.req("POST", "/mcp?permissions=read,manage", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+    # manage is offered on request; an unknown group is still refused.
+    code, b, _ = ctx.req("POST", "/mcp?permissions=read,root", {"jsonrpc": "2.0", "id": 1, "method": "ping"},
                          retry_503=False, headers=ACCEPT)
     if code != 400 or not isinstance(b, dict) or b.get("code") != "invalid_permissions":
-        raise Fail(f"/mcp?permissions=read,manage -> {code}: {str(b)[:200]}")
+        raise Fail(f"/mcp?permissions=read,root -> {code}: {str(b)[:200]}")
 
 
 def _detect_turnstile(m, bid, within_s=30):
