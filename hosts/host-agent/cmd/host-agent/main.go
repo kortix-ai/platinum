@@ -5685,9 +5685,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// scope is weighted as cpu and capped at these. Absent = 0 = a VM of
 			// its charge, as before.
 			CpuMax int `json:"cpuMax,omitempty"`
+			// The org's holes served natively (CP restoreHolesNativeEnabled): the
+			// restore's CH registers only the snapshot's data with its
+			// userfaultfd, and the kernel serves the holes (holes_native.go).
+			// Absent = false = the whole of guest RAM registered, as before.
+			HolesNative bool `json:"holesNative,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

@@ -51,6 +51,10 @@ set -euo pipefail
 # asks for, so a template restore can record its list; 0011 is the demand-fault
 # block-read draft #2407, not on main): 0001-0008 + 0010 + 0012 build sha256
 # 2df2a7370e33b1d4f29d8a0b3c1af2896885a3ebaf027aa32092ac5a81272248.
+# patches/0013 (2026-12-15, serve a restore's snapshot holes natively when the
+# host asks; rebuilding 0001-0012 with these pins gave 2df2a737… again):
+# 0001-0008 + 0010 + 0012 + 0013 build sha256
+# 93f18628b419aa8537ec3d7b908451381a7b541ad65edb9a0b6d91364690a1b0.
 CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
 # A full 40-hex commit. A branch or tag name is refused (it can move).
 CH_REF="${CH_REF:-ae713bdeffdef73d32fc586b842767b8a10260bf}"

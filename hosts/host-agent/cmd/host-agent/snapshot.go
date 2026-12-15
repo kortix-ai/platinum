@@ -1189,15 +1189,21 @@ type cloneImage struct {
 	// above the vCPUs the image restores with. 0 for every other clone: capped at
 	// its charge, as before.
 	cpuMax int
+	// holesNative: CH registers only the snapshot's data with its
+	// userfaultfd and the kernel serves the holes (holes_native.go). Set from
+	// the restore_clone payload (the control plane's
+	// flags.restore_holes_native); false, the default, registers all of guest
+	// RAM, as before.
+	holesNative bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom, execPriority, cpuMax: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1219,7 +1225,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
-		cpuMax: cpuMax,
+		cpuMax: cpuMax, holesNative: holesNative,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1428,7 +1434,10 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	}
 	// A template's wake-up list for CH to replay, or a request to record it
 	// (template_hot.go), after any warm of the image above. Never fails the restore.
-	templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
+	hot := templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
+	// Holes served by the kernel when the control plane asks (holes_native.go),
+	// never for the restore that records the template's list. Never fails the restore.
+	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record")
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
