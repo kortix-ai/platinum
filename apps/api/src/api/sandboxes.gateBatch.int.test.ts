@@ -154,7 +154,8 @@ dbTest('setting on: 24 creates at once go out in fewer admission and reservation
     // reservation queues only once its rank read is back, and a read can wait
     // on a pooled connection behind a blocked admission, so fewer of them meet
     // in the queue; still fewer transactions than reservations.
-    expect(adm, JSON.stringify(adm)).toEqual({ batches: 3, items: 24 });
+    expect(adm.items).toBe(24);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
     expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
     expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
     // The spread still spreads: neither host took the whole burst.
@@ -172,8 +173,10 @@ dbTest('setting on: the in-flight cap admits exactly the cap of 20 creates sent 
     const codes = rs.map((r) => r.status);
     expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
     expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
-    // The 18 queued admissions went out as one transaction: the cap held inside it.
-    expect(delta(a0, admitBatchCounters())).toEqual({ batches: 3, items: 20 });
+    // The queued admissions went out together: the cap held inside the batch.
+    const adm = delta(a0, admitBatchCounters());
+    expect(adm.items).toBe(20);
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThanOrEqual(6);
     expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
   } finally { signal.mockRestore(); }
 }, T);
@@ -202,13 +205,13 @@ dbTest('setting on: hosts with room for 10 take exactly 10 of 16 creates sent at
 // own), and the connection lost after the COMMIT ran (it committed: running the
 // gates again would count or reserve them twice). `kind` says which batch to fail:
 // the first multi-gate one whose rows are admissions, or reservations.
-function failBatch(kind: 'admission' | 'reservation', how: 'refused' | 'lost') {
+function failBatch(kind: 'admission' | 'reservation', how: 'refused' | 'lost' | 'dropped') {
   const real = pipeline.pipelinedTransaction;
   let armed = true;
   const isKind = (rows: any) => Array.isArray(rows) && rows.length > 2 && rows[0]?.[0] !== undefined
     && (kind === 'admission' ? 'admitted' in rows[0][0] : 'pick' in rows[0][0]);
   return spyOn(pipeline, 'pipelinedTransaction').mockImplementation((async (db: any, run: any, opts: any) => {
-    if (armed && how === 'refused') {
+    if (armed && (how === 'refused' || how === 'dropped')) {
       // Run it inside a transaction that is rolled back, to learn what it is, then refuse it as the server would.
       let rows: any;
       try {
@@ -220,6 +223,7 @@ function failBatch(kind: 'admission' | 'reservation', how: 'refused' | 'lost') {
       } catch { /* rolled back */ }
       if (isKind(rows)) {
         armed = false;
+        if (how === 'dropped') throw Object.assign(new Error('write CONNECTION_CLOSED'), { code: 'CONNECTION_CLOSED' });
         throw Object.assign(new Error('deadlock detected'), { name: 'PostgresError', code: '40P01' });
       }
       return real(db, run, opts);
@@ -248,7 +252,7 @@ dbTest('setting on: an admission batch the server refused runs again gate by gat
   } finally { fail.mockRestore(); signal.mockRestore(); }
 }, T);
 
-dbTest('setting on: an admission batch whose COMMIT answer was lost is not run again: its creates fail open and leave no admission', async () => {
+dbTest('setting on: an admission batch whose COMMIT answer was lost is settled under the org lock: the cap still holds exactly, no admission left', async () => {
   await setting(true, 7);
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   const fail = failBatch('admission', 'lost');
@@ -257,14 +261,28 @@ dbTest('setting on: an admission batch whose COMMIT answer was lost is not run a
     const rs = await burstBehindLocks(20);
     const codes = rs.map((r) => r.status);
     expect(admitBatchCounters().failures - a0.failures).toBe(1);
-    // Run again, the batch's gates would have counted its own committed rows and been refused
-    // (429), and those rows would have counted against the org until they expired. Failed open,
-    // they go on to the spawn transaction's own count, and each create consumes or releases its id.
-    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBeGreaterThanOrEqual(7);
-    expect(codes.every((c) => c === 201 || c === 429), JSON.stringify(codes)).toBe(true);
-    const l = await ledger();
-    expect(l.admissions).toBe(0);
-    expect(l.allocatedCpu).toBe(l.sandboxCpu);
+    // Run again blindly, the batch's gates would have counted its own committed rows and been
+    // refused (429), those rows counting against the org until they expired; failed open, all of
+    // them would have skipped the cap. Settled under the org lock, the batch's admitted ids stand
+    // and the rest run again on their own.
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { fail.mockRestore(); signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: an admission batch whose connection dropped before it ran is settled the same way: none committed, each runs again', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  const fail = failBatch('admission', 'dropped');
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await burstBehindLocks(20);
+    const codes = rs.map((r) => r.status);
+    expect(admitBatchCounters().failures - a0.failures).toBe(1);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
   } finally { fail.mockRestore(); signal.mockRestore(); }
 }, T);
 

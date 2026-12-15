@@ -3205,6 +3205,10 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
     `platinum_create_gate_batch_failures_total{gate="reserve"} ${gateBatches.reserve.failures}`,
+    `# HELP platinum_create_gate_batch_stalls_total Batches still unanswered after 3 s, which then stopped holding their org's or host's in-flight slot, by gate.`,
+    `# TYPE platinum_create_gate_batch_stalls_total counter`,
+    `platinum_create_gate_batch_stalls_total{gate="admit"} ${gateBatches.admit.stalls}`,
+    `platinum_create_gate_batch_stalls_total{gate="reserve"} ${gateBatches.reserve.stalls}`,
     // The refusal brake. `unbraked` climbing means the delayed set hit its bound
     // and refusals are being answered at full speed again — the condition under
     // which the shed was measured to amplify into an OOM.

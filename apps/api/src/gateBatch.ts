@@ -56,6 +56,10 @@ export const GATE_BATCHES_IN_FLIGHT = 2;
  *  up every later gate of an org or a host. Far above a healthy batch (one round trip). */
 export const GATE_BATCH_STALL_MS = 3_000;
 
+/** Batches of one key unanswered at once, stalled ones included: while a stall lasts no
+ *  more than this many connections wait on one org's lock or one host's row. */
+export const GATE_BATCHES_UNANSWERED_MAX = 4;
+
 type Pending<I, O> = { item: I; resolve: (o: O) => void; reject: (e: unknown) => void };
 
 /** A batch's results when every item succeeded. */
@@ -73,21 +77,27 @@ export const rejected = (n: number, reason: unknown): Array<PromiseSettledResult
  */
 export function provenRolledBack(e: unknown): boolean {
   if (isDroppedConnectionError(e) || isTransientDbConnectionError(e)) return false;
-  const x = e as { code?: unknown; name?: unknown; message?: unknown } | null | undefined;
+  const x = e as { code?: unknown; name?: unknown; message?: unknown; severity?: unknown } | null | undefined;
   if (x?.message === 'the transaction did not commit') return true;
-  return typeof x?.code === 'string' && /^[0-9A-Z]{5}$/.test(x.code)
-    && (x.name === 'PostgresError' || x.code === '53300');
+  if (typeof x?.code !== 'string' || !/^[0-9A-Z]{5}$/.test(x.code)) return false;
+  // A connection, session, system or internal error says nothing about a COMMIT that ran
+  // before it (the patched driver reports those as CONNECTION_CLOSED today; this does not
+  // rely on it), nor does a FATAL or PANIC one.
+  if (/^(08|57P|58|XX)/.test(x.code) || x.severity === 'FATAL' || x.severity === 'PANIC') return false;
+  return x.name === 'PostgresError' || x.code === '53300';
 }
 
 /**
  * Items submitted under one key go out in batches: at most `inFlight` batches of
- * a key at once, each of at most `max` items, in submission order. `run` settles
+ * a key at once (a batch unanswered after `stallMs` stops counting, but no more than
+ * `unansweredMax` are ever unanswered), each of at most `max` items, in submission order. `run` settles
  * one result per item, in order, and each item's promise settles with its own;
  * if `run` throws, every item of that batch rejects with the error.
  */
 export class KeyedBatcher<I, O> {
   private readonly queues = new Map<string, Array<Pending<I, O>>>();
   private readonly flying = new Map<string, number>();
+  private readonly unanswered = new Map<string, number>();
   private batches = 0;
   private items = 0;
   private largest = 0;
@@ -99,6 +109,7 @@ export class KeyedBatcher<I, O> {
     private readonly max: number,
     private readonly inFlight = GATE_BATCHES_IN_FLIGHT,
     private readonly stallMs = GATE_BATCH_STALL_MS,
+    private readonly unansweredMax = GATE_BATCHES_UNANSWERED_MAX,
   ) {}
 
   submit(key: string, item: I): Promise<O> {
@@ -121,10 +132,11 @@ export class KeyedBatcher<I, O> {
 
   private pump(key: string): void {
     const q = this.queues.get(key);
-    while (q && q.length && (this.flying.get(key) ?? 0) < this.inFlight) {
+    while (q && q.length && (this.flying.get(key) ?? 0) < this.inFlight && (this.unanswered.get(key) ?? 0) < this.unansweredMax) {
       const batch = q.splice(0, this.max);
       if (!q.length) this.queues.delete(key);
       this.flying.set(key, (this.flying.get(key) ?? 0) + 1);
+      this.unanswered.set(key, (this.unanswered.get(key) ?? 0) + 1);
       this.batches += 1;
       this.items += batch.length;
       if (batch.length > this.largest) this.largest = batch.length;
@@ -154,7 +166,9 @@ export class KeyedBatcher<I, O> {
       for (const b of batch) b.reject(e);
     } finally {
       clearTimeout(stall);
-      free();
+      const u = (this.unanswered.get(key) ?? 1) - 1;
+      if (u > 0) this.unanswered.set(key, u); else this.unanswered.delete(key);
+      if (holding) free(); else this.pump(key);
     }
   }
 }

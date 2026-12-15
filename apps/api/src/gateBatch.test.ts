@@ -90,6 +90,23 @@ describe('KeyedBatcher', () => {
     g.calls[0]!.release();
     expect(await stuck).toBe(1);
   });
+
+  test('stalled batches stop holding slots, but no more than unansweredMax of a key are ever unanswered', async () => {
+    const g = gated((_k, items) => fulfilled(items));
+    const b = new KeyedBatcher(g.run, 1, 1, 10, 3);
+    const ps = Array.from({ length: 6 }, (_, i) => b.submit('org', i));
+    await new Promise((r) => setTimeout(r, 60));
+    // Each stall freed the slot for the next, until 3 were unanswered at once.
+    expect(g.calls.map((c) => c.items)).toEqual([[0], [1], [2]]);
+    g.calls[0]!.release();
+    await tick();
+    expect(g.calls.length).toBe(4);
+    for (const c of g.calls) c.release();
+    await new Promise((r) => setTimeout(r, 60));
+    for (const c of g.calls.slice(4)) c.release();
+    expect(await Promise.all(ps)).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(b.counters().stalls).toBeGreaterThanOrEqual(2);
+  });
 });
 
 describe('provenRolledBack', () => {
@@ -105,6 +122,8 @@ describe('provenRolledBack', () => {
       expect(provenRolledBack(Object.assign(new Error(`write ${code}`), { code }))).toBe(false);
     }
     expect(provenRolledBack(pgErr('57P01'))).toBe(false);
+    expect(provenRolledBack(pgErr('08006'))).toBe(false);
+    expect(provenRolledBack(Object.assign(pgErr('40001'), { severity: 'FATAL' }))).toBe(false);
     expect(provenRolledBack(new Error('Socket is closed'))).toBe(false);
     expect(provenRolledBack(new Error('something else'))).toBe(false);
   });

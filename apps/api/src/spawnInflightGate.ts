@@ -52,7 +52,7 @@
 //     (ADMISSION_TTL_S) and is deleted by the org's next admission, and by the
 //     reconciler's hourly sweep for orgs that never create again.
 
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from './db/client';
 import { pipelinedTransaction } from './db/pipeline';
@@ -159,13 +159,11 @@ function failOpen(item: AdmitItem, e: any): InflightAdmission {
  *
  * A batch that failed: when the rollback is proven (gateBatch.ts
  * provenRolledBack) each admission runs again on its own, with its own id.
- * Otherwise the COMMIT may have run, and running them again would count the
- * batch's own rows against the cap and refuse creates that were admitted,
- * leaving those rows to expire: each admission fails open holding its id, as a
- * lone one whose answer was lost does, and the create consumes it or gives it
- * back.
+ * Otherwise the COMMIT may have run, and running them again blindly would
+ * count the batch's own rows against the cap and refuse creates that were
+ * admitted. settleLostBatch finds out under the org's lock which committed.
  */
-const admitBatcher = new KeyedBatcher<AdmitItem, InflightAdmission>(async (_org, items) => {
+const admitBatcher = new KeyedBatcher<AdmitItem, InflightAdmission>(async (org, items) => {
   if (items.length === 1) return fulfilled([await admitOne(items[0]!)]);
   let rows: AdmitRow[][];
   try {
@@ -174,12 +172,43 @@ const admitBatcher = new KeyedBatcher<AdmitItem, InflightAdmission>(async (_org,
     admitBatcher.noteFailure();
     const rerun = provenRolledBack(e);
     logBatchFailure('admission', items.length, e, rerun);
-    return fulfilled(rerun ? await Promise.all(items.map(admitOne)) : items.map((item) => failOpen(item, e)));
+    return fulfilled(rerun ? await Promise.all(items.map(admitOne)) : await settleLostBatch(org, items, e));
   }
   return fulfilled(items.map((item, i) => {
     try { return admissionOf(item, rows[i]?.[0]); } catch (e) { return failOpen(item, e); }
   }));
 }, ADMIT_BATCH_MAX);
+
+/**
+ * An admission batch whose COMMIT may have run (its answer was lost). Under the
+ * org's admission lock, which waits for the batch's own backend to commit or
+ * roll back if it still holds it, read which of the batch's ids are there:
+ *  - some are: the batch committed. Those creates were admitted; the others were
+ *    refused in it, and each of those runs again on its own for its refusal;
+ *  - none are: nothing was admitted (it rolled back, or refused every one), so
+ *    each runs again on its own, with its own id. Should the batch still commit
+ *    after this read, a re-run's INSERT of the same id then fails and that
+ *    admission fails open holding its id, as a lone lost answer does.
+ * If this read fails too, each fails open holding its id, as a lone admission
+ * whose statement failed does today.
+ */
+async function settleLostBatch(org: string, items: AdmitItem[], e: unknown): Promise<InflightAdmission[]> {
+  let found: Set<string>;
+  try {
+    const [, present] = await pipelinedTransaction(db, (t) => t.send([
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`sbx-admit:${org}`}))`,
+      t.select({ id: sandboxSpawnAdmissions.id }).from(sandboxSpawnAdmissions)
+        .where(inArray(sandboxSpawnAdmissions.id, items.map((i) => i.id))),
+    ], { commit: true })) as [unknown, Array<{ id: string }>];
+    found = new Set(present.map((r) => r.id));
+  } catch {
+    return items.map((item) => failOpen(item, e));
+  }
+  if (!found.size) return Promise.all(items.map(admitOne));
+  return Promise.all(items.map((item) => found.has(item.id)
+    ? Promise.resolve<InflightAdmission>({ admitted: true, id: item.id, inflight: -1, gated: true })
+    : admitOne(item)));
+}
 
 /** For /metrics and tests: the admission batches sent so far. */
 export const admitBatchCounters = () => admitBatcher.counters();
