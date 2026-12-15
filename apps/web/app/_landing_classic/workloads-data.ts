@@ -39,12 +39,12 @@ export const WORKLOADS: Workload[] = [
   {
     id: 'browsers',
     name: 'Browsers',
-    title: 'Browsers built not to get blocked.',
-    sub: 'Chromium in its own micro-VM with one consistent desktop fingerprint, residential exits and signed requests, so your agents get through sites that turn bots away. Drive it from Playwright, Puppeteer or any agent framework.',
+    title: 'Browsers for AI agents.',
+    sub: 'Cloud Chromium your agents drive from Playwright, Puppeteer or any CDP client. Each browser runs in its own micro-VM, stays signed in between runs, and has stealth and CAPTCHA solving built in.',
     features: [
-      { t: 'One consistent fingerprint', d: 'User agent and client hints agree and never say HeadlessChrome. Country, timezone, locale and platform match in every page, frame and worker.' },
-      { t: 'Residential exits', d: 'Send traffic through the managed residential proxy from the country you pick, or through your own proxy.' },
-      { t: 'Past the checkbox', d: 'The browser clicks Cloudflare Turnstile by itself, and Web Bot Auth signs requests for sites that verify agents.' },
+      { t: 'Any framework', d: 'Connect over CDP from Playwright, Puppeteer or the agent framework you already use.' },
+      { t: 'Stays signed in', d: 'Save a profile once, and its cookies and logins carry over to the next session.' },
+      { t: 'Watch and take over', d: 'A live view shows what the agent is doing, and you can take the controls at any time.' },
     ],
     href: '/docs/browsers',
   },

@@ -127,10 +127,10 @@ function VolumesArt() {
   );
 }
 
-/** Browsers: a real browser an agent drives, presenting one consistent desktop, through a residential exit, past Turnstile. */
+/** Browsers: a real browser an agent drives over CDP, signed in from a saved profile, with a live view you can take over. */
 function BrowsersArt() {
   return (
-    <Frame label="A browser an agent drives, presenting one consistent desktop fingerprint through a residential exit, passing Cloudflare Turnstile">
+    <Frame label="A browser an agent drives over CDP, signed in from a saved profile, with a live view you can take over">
       <Box x={40} y={30} w={470} h={280} live />
       <line x1={40} y1={62} x2={510} y2={62} stroke={C.hair} />
       {[0, 1, 2].map((i) => <circle key={i} cx={60 + i * 14} cy={46} r={4} fill="none" stroke={C.line} />)}
@@ -151,12 +151,12 @@ function BrowsersArt() {
       <T x={492} y={227} anchor="middle" size={10} color={C.deep} weight={600}>agent</T>
 
       <Box x={540} y={30} w={140} h={170} />
-      <T x={556} y={54} size={11} color={C.mute}>What sites see</T>
+      <T x={556} y={54} size={11} color={C.mute}>Session</T>
       {[
-        ['Chrome', 'not headless'],
-        ['Windows', 'DE · de-DE'],
-        ['Exit', 'residential'],
-        ['Requests', 'signed'],
+        ['CDP', 'connected'],
+        ['Profile', 'signed in'],
+        ['Stealth', 'on'],
+        ['Recording', 'on'],
       ].map(([k, v], i) => (
         <g key={k}>
           <path d={`M556 ${76 + i * 30} l3 3 l6 -7`} fill="none" stroke={C.accent} strokeWidth={1.5} />
@@ -166,11 +166,11 @@ function BrowsersArt() {
       ))}
 
       <Box x={540} y={220} w={140} h={90} live />
-      <T x={556} y={244} size={11} color={C.mute}>Cloudflare Turnstile</T>
-      <rect x={556} y={258} width={16} height={16} fill={C.accent} />
-      <path d="M559 266 l3 3 l7 -7" fill="none" stroke={C.deep} strokeWidth={1.6} />
-      <T x={580} y={271} size={12} weight={500}>passed</T>
-      <T x={556} y={296} size={10} color={C.mute}>clicked by the browser</T>
+      <T x={556} y={244} size={11} color={C.mute}>Live view</T>
+      <circle cx={562} cy={266} r={4} fill={C.accent} />
+      <T x={574} y={270} size={12} weight={500}>watching</T>
+      <rect x={556} y={282} width={80} height={18} fill="none" stroke={C.line} />
+      <T x={596} y={295} anchor="middle" size={10}>Take over</T>
     </Frame>
   );
 }
