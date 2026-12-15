@@ -38,16 +38,19 @@ import (
 // yet, and the wake-up list a later restore records (template_hot.go) is named
 // by the punched image. Bounded by zeroHolesBudget; a pass cut short or a file
 // system without hole punching leaves the image as it is, or partly punched,
-// and either reads back the same. Never fails the capture.
+// and either reads back the same. No fsync: a punch that a crash loses leaves
+// the zeros on disk, which read back the same too. Never fails the capture.
 
 const (
 	// zeroHolesMinRunPages is the shortest all-zero run punched: 64 KiB. On
 	// node22-us it keeps 86% of the zero pages and makes ~376 extents of 4.
 	zeroHolesMinRunPages = 16
-	// zeroHolesBudget bounds the pass: a 430 MiB image is read in well under a
-	// second from the page cache the snapshot just filled; a 12 GiB one takes
-	// seconds.
-	zeroHolesBudget = 60 * time.Second
+	// zeroHolesBudget bounds the pass, which runs inside the template.snapshot
+	// command the control plane waits 180 s for (seedBaker.ts), and an 8 GiB
+	// capture already takes 70-90 s of that. A 1 GiB node22 image (324 MiB of
+	// data, freshly written, so its pages dirty) took 0.11 s on a Dev host's
+	// XFS (2026-12-15): ~0.3 s per GiB of data.
+	zeroHolesBudget = 20 * time.Second
 	zeroHolesPage   = 4096
 )
 
@@ -63,7 +66,7 @@ func punchTemplateZeroHoles(templateName, snapDir string) {
 	start := time.Now()
 	res, err := punchZeroPageRuns(filepath.Join(snapDir, "memory-ranges"), zeroHolesMinRunPages, start.Add(zeroHolesBudget))
 	if err != nil {
-		log.Printf("[host-agent] template-zero-holes %s: %v; the image keeps its zero pages (punched=%d so far)", templateName, err, res.PunchedPages)
+		log.Printf("[host-agent] template-zero-holes %s: %v; the rest of the image keeps its zero pages (punched=%d before it)", templateName, err, res.PunchedPages)
 		return
 	}
 	log.Printf("[perf] template-zero-holes %s punched=%d of data=%d pages (%s) runs=%d min_run=%d took=%dms%s",

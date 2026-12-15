@@ -18,7 +18,8 @@ const zhPage = zeroHolesPage
 
 // zeroHolesImage writes a memory-image-shaped sparse file: pages are written
 // (data, zero or random) or left as a hole, as layout says: 'D' random data,
-// '0' a written all-zero page, '.' a hole. Returns its path and its bytes.
+// 'L' zeros but its last byte, '0' a written all-zero page, '.' a hole.
+// Returns its path and its bytes.
 func zeroHolesImage(t *testing.T, layout string) (string, []byte) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "memory-ranges")
@@ -36,6 +37,8 @@ func zeroHolesImage(t *testing.T, layout string) (string, []byte) {
 				t.Fatal(err)
 			}
 			pg[0] |= 1 // never all zeros by chance
+		case 'L':
+			pg[zhPage-1] = 1 // non-zero in its last byte only
 		case '0':
 		case '.':
 			continue
@@ -116,6 +119,35 @@ func TestPunchZeroPageRunsFreesZeroRunsAndKeepsEveryByte(t *testing.T) {
 	}
 	if res.DataPages != 39 || res.PunchedPages != 26 || res.Runs != 3 || res.Partial {
 		t.Fatalf("result %+v, want 39 data pages, 26 punched in 3 runs, whole pass", res)
+	}
+}
+
+// The threshold is inclusive (a run of exactly minRun pages is punched, one
+// page fewer is not), and a page is data when any byte of it is, its last one
+// included.
+func TestPunchZeroPageRunsThresholdAndLastByte(t *testing.T) {
+	// 0 data, 1-16 a 16-page run (punched), 17 data, 18-32 a 15-page run
+	// (kept), 33 non-zero only in its last byte, 34-49 a 16-page run
+	// (punched), 50 data.
+	layout := "D" + strings.Repeat("0", 16) + "D" + strings.Repeat("0", 15) + "L" + strings.Repeat("0", 16) + "D"
+	p, want := zeroHolesImage(t, layout)
+	if m := pageMap(t, p); m != strings.Repeat("d", len(layout)) {
+		t.Skipf("this file system does not keep written zeros as data (map %s)", m)
+	}
+	res, err := punchZeroPageRuns(p, zeroHolesMinRunPages, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMap := "d" + strings.Repeat(".", 16) + "d" + strings.Repeat("d", 15) + "d" + strings.Repeat(".", 16) + "d"
+	if m := pageMap(t, p); m != wantMap {
+		t.Fatalf("page map after the punch:\n got %s\nwant %s", m, wantMap)
+	}
+	got, _ := os.ReadFile(p)
+	if !bytes.Equal(got, want) {
+		t.Fatal("the image reads back differently after the punch")
+	}
+	if res.PunchedPages != 32 || res.Runs != 2 {
+		t.Fatalf("result %+v, want 32 pages punched in 2 runs", res)
 	}
 }
 

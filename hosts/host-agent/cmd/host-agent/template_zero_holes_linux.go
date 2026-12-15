@@ -13,11 +13,12 @@ import (
 // punchZeroPageRuns turns runs of all-zero pages inside path's data extents
 // into holes and reports the data pages it read, the pages it punched and the
 // runs. A run is punched when it is minRun pages or longer, or when it touches
-// either end of its extent (it then shrinks the extent instead of splitting it,
-// so the image never gains an extent for a short run). A page holding any
-// non-zero byte is never touched, so the file reads back identically. At
-// deadline it stops with what it has done (Partial); an error leaves the runs
-// punched so far, each of which reads back as the zeros it held.
+// either end of its extent (on a 4 KiB-block file system, the hosts' XFS, it
+// then shrinks the extent instead of splitting it, so the image gains no extent
+// for a short run). A page holding any non-zero byte is never touched, so the
+// file reads back identically. At deadline it stops with what it has done
+// (Partial); an error leaves the runs punched so far, each of which reads back
+// as the zeros it held.
 func punchZeroPageRuns(path string, minRun int64, deadline time.Time) (zeroHolesResult, error) {
 	var res zeroHolesResult
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
@@ -72,7 +73,7 @@ func punchZeroPageRuns(path string, minRun int64, deadline time.Time) (zeroHoles
 		for pos := s; pos < e; {
 			if time.Now().After(deadline) {
 				res.Partial = true
-				return res, f.Sync()
+				return res, nil
 			}
 			n := int64(len(buf))
 			if e-pos < n {
@@ -105,5 +106,5 @@ func punchZeroPageRuns(path string, minRun int64, deadline time.Time) (zeroHoles
 		}
 		off = next
 	}
-	return res, f.Sync()
+	return res, nil
 }
