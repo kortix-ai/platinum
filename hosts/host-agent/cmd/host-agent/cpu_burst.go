@@ -52,6 +52,11 @@ import (
 // asks for: the control plane's SANDBOX_BURST_VCPUS_MAX.
 const burstMaxVcpus = 8
 
+// cpuBurstWireVersion is advertised at register as metadata.cpuBurstV: this
+// agent honours restore_clone's cpuMax (the control plane sends burst captures
+// only to a host that says so).
+const cpuBurstWireVersion = 1
+
 // vmCPUMax: sandboxID -> the VM's threads, held only while above its charge.
 var vmCPUMax sync.Map
 
@@ -185,6 +190,27 @@ func adoptedCPU(sandboxID string, vcpus int) int {
 	vmCPUMax.Store(sandboxID, min(cpuMax, vcpus))
 	log.Printf("[host-agent] %s adopted as a burst VM: %d vCPU threads charged as %d", sandboxID, vcpus, cpu)
 	return cpu
+}
+
+// burstCaptureNames are the burst captures of the template capture `name` under
+// root: `<name>-vcpu<N>` (the control plane's seedBaker.ts burstSnapshotName).
+func burstCaptureNames(root, name string) []string {
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	prefix := name + "-vcpu"
+	var out []string
+	for _, e := range ents {
+		n, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || n == "" || !e.IsDir() {
+			continue
+		}
+		if _, err := strconv.Atoi(n); err == nil && strings.Trim(n, "0123456789") == "" {
+			out = append(out, e.Name())
+		}
+	}
+	return out
 }
 
 // snapshotBootVcpus is the vCPU count a CH snapshot config restores with, or 0

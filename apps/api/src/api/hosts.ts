@@ -1852,9 +1852,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
+    // cpuBurstV (host-agent cpu_burst.go) is a capability that has to be able to fall: an agent rolled back
+    // below it registers without it, and a merged key never falls. Dropped here, so only the registering
+    // agent's own body sets it (seedBaker.ts hostCanBurst).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;

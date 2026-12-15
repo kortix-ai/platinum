@@ -1700,6 +1700,11 @@ func register() (string, error) {
 			// growRootDisk). Without it the control plane does not ask: an
 			// older agent refuses the op for a root disk outright.
 			"rootDiskGrowV": rootDiskGrowWireVersion,
+			// Burst VMs (cpu_burst.go): the control plane bakes a burst capture
+			// on, and restores one with cpuMax to, only a host that says so. The
+			// control plane drops the key at every register, so an agent rolled
+			// back below it stops being sent burst captures.
+			"cpuBurstV": cpuBurstWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -5453,6 +5458,15 @@ func handle(ctx context.Context, c hostCommand) {
 			} else {
 				log.Printf("[host-agent] dropped snapshot-template %s (stale after rebuild)", p.Name)
 				result = map[string]any{"dropped": p.Name}
+				// Its burst captures (cpu_burst.go) hold the same image: a rebuild,
+				// a template delete, a purge or an org erasure drops them with it.
+				for _, b := range burstCaptureNames(filepath.Join(dataRoot, "snapshot-templates"), p.Name) {
+					if err := os.RemoveAll(filepath.Join(dataRoot, "snapshot-templates", b)); err != nil {
+						errMsg = err.Error()
+					} else {
+						log.Printf("[host-agent] dropped snapshot-template %s with %s", b, p.Name)
+					}
+				}
 			}
 		}
 

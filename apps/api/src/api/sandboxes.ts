@@ -59,7 +59,7 @@ import {
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
-import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostCanBurst } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
@@ -6996,7 +6996,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
           metadata: sqlExpr`jsonb_build_object(
             'netPolicyV', ${hosts.metadata}->'netPolicyV',
-            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates'
+            'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates',
+            -- Whether the agent runs burst VMs (seedBaker.ts hostCanBurst): one small value.
+            'cpuBurstV', ${hosts.metadata}->'cpuBurstV'
           )`,
           secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,
         })
@@ -7673,7 +7675,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // (cpuMax): the guest has N vCPUs, the host weighs it as body.cpu and caps it at N (host-agent
       // cpu_burst.go). The row, placement, the org's pool and billing keep body.cpu. A host without that
       // capture yet restores the plain one, as before. Off (no grant): nothing below is asked or read.
-      const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, sandboxBurstVcpusFor(auth.orgId)) : null;
+      // Only a host whose agent advertises metadata.cpuBurstV (host-agent cpu_burst.go) is sent one: an older
+      // agent would drop cpuMax and run its N vCPUs in one vCPU's quota. Register drops the key, so an agent
+      // rolled back below it loses it (hosts.ts).
+      const burstN = cfg ? sandboxBurstVcpusFor(auth.orgId) : 0;
+      const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
       let hostHasBurst = false;
       burst = null;
       if (cfg) {
@@ -7684,7 +7690,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // evaluate the identical predicate against the row in hand.
           const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
           hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg!.snapshotName);
-          hostHasBurst = !!burstWant && Array.isArray(snaps) && snaps.some((s: any) => s?.name === burstWant);
+          hostHasBurst = !!burstWant && hostCanBurst(hostRow?.metadata) && Array.isArray(snaps) && snaps.some((s: any) => s?.name === burstWant);
         } else {
           // The burst capture's presence rides the same read (no extra round trip).
           const presence = await tx.execute(sqlExpr`
@@ -7698,7 +7704,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                          COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
                        ) s
                WHERE s->>'name' = ${burstWant}
-            ) AS burst_present` : sqlExpr``}
+            ) AND CASE WHEN jsonb_typeof(metadata->'cpuBurstV') = 'number' THEN (metadata->>'cpuBurstV')::numeric >= 1 ELSE false END
+              AS burst_present` : sqlExpr``}
             FROM ${hosts} WHERE id = ${placement.hostId}
           `) as any[];
           hostHasSnapshot = !!presence[0]?.present;
@@ -7717,7 +7724,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // any mount forces the cold path, which boots with them attached.
       useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       if (useRestore && burstWant && hostHasBurst) {
-        burst = { snapshotName: burstWant, vcpus: sandboxBurstVcpusFor(auth.orgId) };
+        burst = { snapshotName: burstWant, vcpus: burstN };
       }
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that

@@ -113,6 +113,20 @@ class BurstVcpusCheck(unittest.TestCase):
         self.assertIn("want 1", str(err))
         self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstVcpus"]})
 
+    def test_a_grant_whose_answer_is_lost_is_still_put_back(self):
+        ctx = FakeCtx(self.admin, lambda n: 1)
+        real = ctx.req
+
+        def lossy(method, path, body=None, **kw):
+            if method == "PATCH" and body == {"set": {"sandboxBurstVcpus": 2}}:
+                ctx.patches.append(body)
+                raise TimeoutError("the answer was lost")
+            return real(method, path, body, **kw)
+        ctx.req = lossy
+        with self.assertRaises(TimeoutError):
+            REGISTRY["sandbox.burst_vcpus"].fn(ctx)
+        self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstVcpus"]})
+
     def test_no_operator_key_skips(self):
         ctx = FakeCtx(None, lambda n: 1)
         with self.assertRaises(c.Skip):

@@ -11,7 +11,7 @@ import {
   __setConfigValueForTest, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
   SANDBOX_BURST_VCPUS_MAX, SANDBOX_BURST_VCPUS_MIN, sandboxBurstOrgs, sandboxBurstVcpusFor,
 } from './config';
-import { burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, staleBurstNames, statefulCfgFor } from './seedBaker';
+import { burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, hostCanBurst, staleBurstNames, statefulCfgFor } from './seedBaker';
 
 afterEach(() => {
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
@@ -125,4 +125,17 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   // Only a restore the host has the burst capture for, decided after useRestore.
   const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
   expect(gate.slice(0, 400)).toContain('if (useRestore && burstWant && hostHasBurst) {');
+});
+
+test('only a host whose agent advertises cpuBurstV bakes or is sent a burst capture; register drops the key', () => {
+  expect(hostCanBurst({ cpuBurstV: 1 })).toBe(true);
+  for (const m of [{}, null, undefined, { cpuBurstV: 0 }, { cpuBurstV: '1' }]) expect(hostCanBurst(m)).toBe(false);
+  const baker = readFileSync(join(import.meta.dir, 'seedBaker.ts'), 'utf8');
+  expect(baker).toContain('.filter((h) => !cfg.vcpus || burstHosts.has(h))');
+  // A failing burst capture is given up, never the template.
+  const abort = baker.slice(baker.indexOf('const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;'));
+  expect(abort.indexOf('if (cfg.vcpus) {')).toBeLessThan(abort.indexOf("set({ capture: 'none'"));
+  const hosts = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate'), hosts.indexOf('const registrationMetadataUpdate') + 400);
+  expect(reg.match(/- 'cpuBurstV'/g)?.length).toBe(2);
 });

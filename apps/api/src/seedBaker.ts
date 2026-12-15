@@ -316,6 +316,26 @@ export function burstSnapshotConfigs(
   return out;
 }
 
+/** A host whose agent runs burst VMs (host-agent cpu_burst.go advertises metadata.cpuBurstV): only such a
+ *  host bakes a burst capture or is sent one. An older agent drops cpuMax and would run the capture's vCPUs in
+ *  the quota of the cpu it was asked for. Register drops the key (api/hosts.ts), so a rollback loses it. */
+export function hostCanBurst(metadata: unknown): boolean {
+  const v = (metadata as { cpuBurstV?: unknown } | null | undefined)?.cpuBurstV;
+  return typeof v === 'number' && v >= 1;
+}
+
+/** Burst captures given up after BURST_GIVE_UP_STRIKES unmet captures, by name: when. A burst capture runs the
+ *  template's own capture condition at more vCPUs; one that keeps failing is left out (its creates restore the
+ *  plain capture) for BURST_GIVE_UP_MS instead of costing an N-vCPU builder on every host every few minutes. */
+const burstGivenUp = new Map<string, number>();
+const BURST_GIVE_UP_STRIKES = 3;
+const BURST_GIVE_UP_MS = 6 * 3600_000;
+/** The burst captures `all` holds that have not been given up. */
+function burstNotGivenUp(all: Map<string, SnapshotConfig>, now = Date.now()): Map<string, SnapshotConfig> {
+  for (const [name, at] of burstGivenUp) if (now - at > BURST_GIVE_UP_MS) burstGivenUp.delete(name);
+  return new Map([...all].filter(([name]) => !burstGivenUp.has(name)));
+}
+
 /** The burst capture a create of `cpu` vCPUs by `orgId`'s burst N restores in place of `snapshotName`, or
  *  null when it does not burst (N not above cpu, or no grant). Only a stateful capture has one. */
 export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: number): string | null {
@@ -385,7 +405,7 @@ async function statefulWarmEligible() {
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
-  const burst = burstSnapshotConfigs(rows as any[], sandboxBurstOrgs(), statefulCfgFor);
+  const burst = burstNotGivenUp(burstSnapshotConfigs(rows as any[], sandboxBurstOrgs(), statefulCfgFor));
   const wanted = new Set([...rows.map(t => `stateful-${t.id}`), ...burst.keys()]);
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
@@ -1255,6 +1275,17 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     // re-booting the doomed builder. A real rebuild re-sets capture='stateful'.
     const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;
     captureAborts.set(cfg.snapshotName, aborts);
+    if (cfg.vcpus) {
+      // A burst capture (burstSnapshotConfigs) that keeps failing is given up, never the template: its plain
+      // capture serves the org's creates as before.
+      if (aborts >= BURST_GIVE_UP_STRIKES) {
+        burstGivenUp.set(cfg.snapshotName, Date.now());
+        burstResolved.delete(cfg.snapshotName);
+        captureAborts.delete(cfg.snapshotName);
+        console.warn(`[seed-baker] burst capture ${cfg.snapshotName} given up for ${BURST_GIVE_UP_MS / 3600_000} h after ${aborts} unmet captures (${what}); its creates restore the plain capture`);
+      }
+      return false;
+    }
     if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
       const tplId = cfg.snapshotName.slice('stateful-'.length);
       await dbGlobal.update(templates)
@@ -1366,7 +1397,7 @@ async function maintainOnce(): Promise<void> {
   // every producer of work, not just to customer placement.
   const readyHosts = await db.execute(sql`
     SELECT id, pool, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps,
-           metadata->'templatePageCacheV' AS page_cache_v
+           metadata->'templatePageCacheV' AS page_cache_v, metadata->'cpuBurstV' AS cpu_burst_v
       FROM ${hosts}
      WHERE state = 'ready'
        AND COALESCE(metadata->>'cordoned', '') <> 'true'
@@ -1377,6 +1408,7 @@ async function maintainOnce(): Promise<void> {
   if (!hostIds.length) return;
   const hostSnaps = new Map<string, Set<string>>();
   const poolOfHost = (readyHosts as any[]).map((r) => ({ id: r.id as string, pool: (r.pool ?? null) as string | null }));
+  const burstHosts = new Set((readyHosts as any[]).filter((r) => hostCanBurst({ cpuBurstV: r.cpu_burst_v })).map((r) => r.id as string));
   const hostInv = new Map<string, HostSnapshots>();
   for (const r of readyHosts as any[]) {
     const inv = hostSnapshotsFrom(r.snaps, r.page_cache_v);
@@ -1400,8 +1432,9 @@ async function maintainOnce(): Promise<void> {
       // An owner the credit gate refuses gets no builder: deferred, not failed.
       const owner = cfg.ownerOrgId ? await bakeOwner(cfg.ownerOrgId) : null;
       if (owner && bakeHeld(cfg, owner)) return;
-      // Only the hosts in a pool this template's owner can be placed in.
-      const cfgHostIds = await bakeHostIdsFor(cfg, poolOfHost);
+      // Only the hosts in a pool this template's owner can be placed in; a burst capture only on a host whose
+      // agent runs burst VMs (hostCanBurst).
+      const cfgHostIds = (await bakeHostIdsFor(cfg, poolOfHost)).filter((h) => !cfg.vcpus || burstHosts.has(h));
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host
@@ -1476,7 +1509,9 @@ async function maintainOnce(): Promise<void> {
   const bakedOn = (c: SnapshotConfig) => hostIds.filter((h) =>
     snapshotsBuiltPerHost.get(`${h}|${c.snapshotName}`) || hostSnaps.get(h)?.has(c.snapshotName)).length;
   const baked = new Map(cfgs.map((c) => [c, bakedOn(c)]));
-  cfgs.sort((a, b) => baked.get(a)! - baked.get(b)!);
+  // A burst capture (burstSnapshotConfigs) after every plain one: a plain capture is what makes a template
+  // warm for everyone, a burst one only adds vCPUs to a granted org's creates.
+  cfgs.sort((a, b) => (a.vcpus ? 1 : 0) - (b.vcpus ? 1 : 0) || baked.get(a)! - baked.get(b)!);
   let nextCfg = 0;
   await Promise.all(
     Array.from({ length: Math.min(3, cfgs.length) }, async () => {

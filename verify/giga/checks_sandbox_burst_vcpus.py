@@ -25,7 +25,8 @@ FIELD = "sandboxBurstVcpus"
 BURST = 2
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
 BAKE_WAIT_S = 900  # the plain capture, then the burst one, each on the placed host
-POLL_S = 30  # between creates while a capture is baked: a few creates per phase, well inside the sandbox budget
+POLL_S = 30  # between creates while a capture is baked: a few creates per phase
+MAX_CREATES = (12, 12, 6)  # per phase (plain capture, burst capture, plain again): inside the 40-sandbox budget
 LOOP = "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done"
 _sleep = time.sleep  # a seam for the offline run (test_sandbox_burst_vcpus.py)
 
@@ -62,9 +63,10 @@ def _loops_ms(ctx, sid, n):
     return int(out.strip().splitlines()[-1])
 
 
-def _restored(ctx, name, want_nproc, deadline):
-    """(sandbox id, ms waited) of the first create of `name` that restores with want_nproc vCPUs, creating and
-    deleting until deadline (a create on a host without the capture yet restores the plain one, or boots cold)."""
+def _restored(ctx, name, want_nproc, deadline, max_creates):
+    """(sandbox id, ms waited, creates) of the first create of `name` that restores with want_nproc vCPUs,
+    creating and deleting until deadline or max_creates (a create on a host without the capture yet restores
+    the plain one, or boots cold)."""
     t0, tries = clock(), 0
     while True:
         tries += 1
@@ -72,10 +74,17 @@ def _restored(ctx, name, want_nproc, deadline):
         if sb.get("via") == "restore" and _nproc(ctx, sid) == want_nproc:
             return sid, (clock() - t0) * 1000, tries
         ctx.delete(sid)
-        if clock() > deadline:
+        if clock() > deadline or tries >= max_creates:
             raise Fail(f"no create of {name} restored with nproc={want_nproc} in {round(clock() - t0)} s "
                        f"({tries} creates): the {'burst' if want_nproc > 1 else 'plain'} capture was never used")
         _sleep(POLL_S)
+
+
+def _put_back(ctx, admin, org, old):
+    """The org's sandboxBurstVcpus as it was before the check (old: the PATCH's `old` entry; None when its
+    answer was lost, so unset, the value every org has unless granted)."""
+    prev = (old or {}).get(FIELD)
+    _patch(ctx, admin, org, {"set": {FIELD: prev}} if isinstance(prev, int) else {"unset": [FIELD]})
 
 
 @check("sandbox.burst_vcpus", "sandbox", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
@@ -85,7 +94,7 @@ def sandbox_burst_vcpus(ctx):
     admin = _operator_key(ctx)
     if not admin:
         raise Skip("needs the operator key (meta.admin_key_file): sandboxBurstVcpus is per org and off by default")
-    if ctx.created + 8 > ctx.t.budget_sandboxes:
+    if ctx.created + sum(MAX_CREATES) > ctx.t.budget_sandboxes:
         raise Skip("sandbox budget")
     code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
     org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
@@ -99,16 +108,17 @@ def sandbox_burst_vcpus(ctx):
     tid = (b or {}).get("id") if isinstance(b, dict) else None
     if code not in (200, 202) or not tid:
         raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
-    old = None
+    granted, old = False, None
     try:
         if wait_template(ctx, tid, 900) != "ready":
             raise Fail("the stateful template's build did not end ready")
         # The plain capture first: a 1 vCPU restore before the grant.
-        sid, _, _ = _restored(ctx, name, 1, clock() + BAKE_WAIT_S)
+        sid, _, _ = _restored(ctx, name, 1, clock() + BAKE_WAIT_S, MAX_CREATES[0])
         ctx.delete(sid)
-        old = (_patch(ctx, admin, org, {"set": {FIELD: BURST}}).get("old") or {})
+        granted = True  # before the PATCH: a grant whose answer is lost is still put back
+        old = _patch(ctx, admin, org, {"set": {FIELD: BURST}}).get("old") or {}
         _sleep(SETTLE_S)
-        sid, waited, tries = _restored(ctx, name, BURST, clock() + BAKE_WAIT_S)
+        sid, waited, tries = _restored(ctx, name, BURST, clock() + BAKE_WAIT_S, MAX_CREATES[1])
         ctx.metric("burst_vcpus_bake_wait_ms", round(waited))
         ctx.metric("burst_vcpus_creates_before_burst", tries - 1)
         code, sb, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
@@ -119,12 +129,12 @@ def sandbox_burst_vcpus(ctx):
         ctx.metric("burst_vcpus_parallel_ratio", round(two / max(one, 1), 2))
         ctx.delete(sid)
         # The grant put back: the next restore is the plain capture again.
-        _patch(ctx, admin, org, {"set": {FIELD: old[FIELD]}} if isinstance(old.get(FIELD), int) else {"unset": [FIELD]})
-        old = None
+        _put_back(ctx, admin, org, old)
+        granted = False
         _sleep(SETTLE_S)
-        sid, _, _ = _restored(ctx, name, 1, clock() + 300)
+        sid, _, _ = _restored(ctx, name, 1, clock() + 300, MAX_CREATES[2])
         ctx.delete(sid)
     finally:
-        if old is not None:
-            _patch(ctx, admin, org, {"set": {FIELD: old[FIELD]}} if isinstance(old.get(FIELD), int) else {"unset": [FIELD]})
+        if granted:
+            _put_back(ctx, admin, org, old)
         drop_template(ctx, tid)

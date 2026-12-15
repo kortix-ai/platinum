@@ -32,9 +32,9 @@ async function grant(vcpus: number | null) {
   await setConfig(K.ORG_OVERRIDES, { ...base, [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000,
     ...(vcpus ? { sandboxBurstVcpus: vcpus } : {}) } }, 'burst-test');
 }
-async function inventory(names: string[]) {
+async function inventory(names: string[], cpuBurstV: number | null = 1) {
   await pg`UPDATE hosts SET metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3,
-    snapshotTemplates: names.map((name) => ({ name })) })} WHERE id = ${host}`;
+    ...(cpuBurstV != null ? { cpuBurstV } : {}), snapshotTemplates: names.map((name) => ({ name })) })} WHERE id = ${host}`;
 }
 
 beforeAll(async () => {
@@ -82,14 +82,16 @@ for (const collapse of [false, true]) dbTest(`a granted org restores the burst c
   await setConfig(K.COLLAPSE_SPAWN_TX, collapse, 'burst-test');
   const plain = `stateful-${tpl}`, burst = `stateful-${tpl}-vcpu4`;
   const seen: Record<string, { op: string; templateName: unknown; cpuMax: unknown; cpu: unknown }> = {};
-  for (const [label, vcpus, names] of [
-    ['granted, host has the burst capture', 4, [plain, burst]],
-    ['granted, host has only the plain capture', 4, [plain]],
-    ['granted 2, host has only a capture at 4', 2, [plain, burst]],
-    ['not granted', null, [plain, burst]],
+  for (const [label, vcpus, names, cap] of [
+    ['granted, host has the burst capture', 4, [plain, burst], 1],
+    ['granted, host has only the plain capture', 4, [plain], 1],
+    ['granted 2, host has only a capture at 4', 2, [plain, burst], 1],
+    // An agent that does not advertise burst VMs would drop cpuMax: never sent one.
+    ['granted, host agent without cpuBurstV', 4, [plain, burst], null],
+    ['not granted', null, [plain, burst], 1],
   ] as const) {
     await grant(vcpus);
-    await inventory([...names]);
+    await inventory([...names], cap);
     const before = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
     const r = await create(); const body = await r.json() as any;
     expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
@@ -103,6 +105,7 @@ for (const collapse of [false, true]) dbTest(`a granted org restores the burst c
     'granted, host has the burst capture': { op: 'sandbox.restore_clone', templateName: burst, cpuMax: 4, cpu: 1 },
     'granted, host has only the plain capture': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
     'granted 2, host has only a capture at 4': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
+    'granted, host agent without cpuBurstV': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
     'not granted': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
   });
 });
