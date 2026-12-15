@@ -70,7 +70,7 @@ func TestSnapshotTemplateTakesItsPrepFromThePayload(t *testing.T) {
 	if j := strings.Index(c[1:], "\n\tcase "); j > 0 {
 		c = c[:j+1]
 	}
-	if !strings.Contains(c, "var p templateSnapshotReq") || !strings.Contains(c, "snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache, p.Densify, p.Compact)") {
+	if !strings.Contains(c, "var p templateSnapshotReq") || !strings.Contains(c, "snapshotTemplate(p.SandboxID, p.TemplateName, p.KeepPageCache, p.Densify, p.Compact, p.ZeroHoles)") {
 		t.Fatal("template.snapshot no longer decodes templateSnapshotReq and passes KeepPageCache to snapshotTemplate")
 	}
 }

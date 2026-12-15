@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstOrgs, templateCompactEnabled, templateDensifyEnabled } from "./config";
+import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstOrgs, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
 
@@ -824,12 +824,15 @@ export function templateSnapshotBuilderEnv(cfg: { template: string; ownerOrgId?:
  * so every other capture's payload is byte-for-byte what it was. `compact`
  * (holes kept, never dense: host-agent compact-wanted) is sent only when
  * densify is not and templateCompactEnabled is on; densify wins, and an agent
- * older than compact ignores the field.
+ * older than compact ignores the field. `zeroHoles` (the memory image's
+ * all-zero page runs become holes: host-agent template_zero_holes.go) is sent
+ * only when templateZeroHolesEnabled is on, beside any of the others; an agent
+ * older than it ignores the field.
  */
 export function templateSnapshotPayload(
   cfg: { template: string; snapshotName: string; ownerOrgId?: string | null },
   builderId: string,
-): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true; compact?: true } {
+): { sandboxId: string; templateName: string; keepPageCache?: true; densify?: true; compact?: true; zeroHoles?: true } {
   const densify = templateDensifyEnabled(cfg.ownerOrgId) || (keepsPageCache(cfg) && browserTemplateDensifyEnabled());
   return {
     sandboxId: builderId,
@@ -837,6 +840,7 @@ export function templateSnapshotPayload(
     ...(keepsPageCache(cfg) ? { keepPageCache: true as const } : {}),
     ...(densify ? { densify: true as const } : {}),
     ...(!densify && templateCompactEnabled(cfg.ownerOrgId) ? { compact: true as const } : {}),
+    ...(templateZeroHolesEnabled(cfg.ownerOrgId) ? { zeroHoles: true as const } : {}),
   };
 }
 

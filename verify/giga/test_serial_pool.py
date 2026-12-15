@@ -55,7 +55,8 @@ LAUNCH_OVERRIDES = {"browsers.bfcache": "browserBackForwardCache", "browsers.lea
 # The platform chain's switches: POST /v1/sandboxes/:id/fork {"memory": true}, and the agents' stub model.
 PLATFORM_KEYS = frozenset({"flags.memory_clone", "agents.test_model_enabled"})
 # Read for a plain sandbox's stop, an inline image's template and the org's own template captures: never for a browser.
-PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify", "guestSrsoMicrocode"})
+PLATFORM_OVERRIDES = frozenset({"stopKeepsForkMemory", "inlineStateful", "templateCompact", "templateDensify",
+                                "templateZeroHoles", "guestSrsoMicrocode"})
 # The org's per-sandbox caps and placement: every create of the org reads them, whatever chain it is in.
 ORG_CAPS = re.compile(r"\bmaxCpu\b|\bmaxRamMb\b|\bramOvercommit\b|\bmaxTotal")
 # The serial tail of gate b0f9aff20 (2026-12-07 06:27, 1123 s one at a time) in its order, and where each goes now.

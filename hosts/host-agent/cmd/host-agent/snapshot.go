@@ -786,8 +786,9 @@ func templateCaptureQuiesce(sandboxID, templateName string, freeze func() (stopQ
 // the source sandbox is deleted). Source VM is killed afterwards. keepPageCache
 // leaves the guest's page cache in the image (prepTemplateGuest); densify
 // densifies the capture's rootfs after the snapshot, compact compacts it only
-// (densify.go).
-func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, compact bool) (_ any, err error) {
+// (densify.go); zeroHoles punches the memory image's all-zero page runs to
+// holes (template_zero_holes.go).
+func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, compact, zeroHoles bool) (_ any, err error) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -887,6 +888,12 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// every restore by this agent rewrites anyway.
 	if err := bufferRootDiskInSnapshot(filepath.Join(snapDir, "config.json")); err != nil {
 		log.Printf("[host-agent] snapshot-template %s: config root disk mode: %v", templateName, err)
+	}
+
+	// The memory image's all-zero page runs become holes (template_zero_holes.go),
+	// before meta.json makes the image visible and before the warm below reads it.
+	if zeroHoles {
+		punchTemplateZeroHoles(templateName, snapDir)
 	}
 
 	// Copy live rootfs into the template (reflink, ~0ms on XFS).
@@ -1939,6 +1946,11 @@ type templateSnapshotReq struct {
 	// Set by the control plane, without densify, for flags.template_compact or
 	// an org with templateCompact; absent = no. An older agent ignores it.
 	Compact bool `json:"compact"`
+	// ZeroHoles: punch the memory image's all-zero page runs to holes
+	// (template_zero_holes.go). Set by the control plane for
+	// flags.template_zero_holes or an org with templateZeroHoles; absent = no.
+	// An older agent ignores it.
+	ZeroHoles bool `json:"zeroHoles"`
 }
 
 // prepTemplateGuest readies a template builder's guest for its snapshot.
