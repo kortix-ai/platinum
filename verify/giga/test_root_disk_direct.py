@@ -50,6 +50,7 @@ class Probes(unittest.TestCase):
         self.assertEqual(r["sum_on"], w["sum_on"])
         self.assertEqual(gone["sum_off"], "")
         self.assertIn("lbs", r)
+        self.assertIn(r["dropped"], (0, 1))  # 1 as root, as in a guest
 
 
 class Sources(unittest.TestCase):
@@ -83,8 +84,8 @@ class FakeGuest:
 class FakeCtx:
     """The parts of core.Ctx the check uses: a control plane holding the flag and one guest per create."""
 
-    def __init__(self, admin_file, agent, old=None):
-        self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
+    def __init__(self, admin_file, agent, old=None, target=("dev", "https://api-dev.platinum.dev")):
+        self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "name": target[0], "api": target[1]})()
         self.agent, self.flag, self.old = agent, bool(old), old
         self.puts, self.metrics, self.notes, self.guests, self.sandboxes, self.deleted = [], {}, [], {}, [], []
         self.reverted = 0
@@ -98,7 +99,15 @@ class FakeCtx:
             self.reverted += 1
             self.flag = False
             return 200, {"ok": True, "reverted_to_default": True}, 5
+        if method == "POST" and path.endswith("/stop?wait_for_state=stopped") and body == {"memory": "discard"}:
+            self.discarded = path.split("/")[3]
+            return 200, {"state": "stopped"}, 5
+        if method == "GET" and path.startswith("/v1/sandboxes/"):
+            return 200, {"state": "stopped", "memory_saved": not getattr(self, "discarded", None)}, 5
         return 404, {}, 5
+
+    def wait_state(self, sid, states, timeout=300, step=0.25):
+        return "stopped"
 
     def create(self, shape=None, **kw):
         sid = f"sbx_T{len(self.guests) + 1}"
@@ -113,7 +122,7 @@ class FakeCtx:
             guest.files[tag] = f"{len(guest.files) + 1:064x}"
             seq = "seq_us=200000\nsmall_us=50000\n" if guest.direct else "seq_us=300000\nsmall_us=50000\n"
             return seq + guest.geom() + f"sum_{tag}={guest.files[tag]}\n", "", 50.0
-        return guest.geom() + f"sum_{tag}={guest.files.get(tag, '')}\n", "", 20.0
+        return guest.geom() + f"dropped=1\nsum_{tag}={guest.files.get(tag, '')}\n", "", 20.0
 
     def metric(self, name, value):
         self.metrics[name] = value
@@ -163,6 +172,8 @@ class CheckRun(unittest.TestCase):
         self.assertEqual(ctx.metrics["on_seq_write_sync_MBps"], round(64 * 1048576 / 200000, 1))
         self.assertEqual(ctx.metrics["off_seq_write_sync_MBps"], round(64 * 1048576 / 300000, 1))
         self.assertEqual(ctx.metrics["off_small_write_sync_ops"], 400.0)
+        self.assertEqual(ctx.metrics["on_again_memory_saved"], "False")
+        self.assertEqual(ctx.discarded, "sbx_T1")
         self.assertEqual(ctx.sandboxes, [])
 
     def test_the_old_value_is_put_back(self):
@@ -181,6 +192,26 @@ class CheckRun(unittest.TestCase):
         self.assertIsInstance(err, s.Fail)
         self.assertIn("read back as", str(err))
         self.assertEqual((ctx.reverted, ctx.sandboxes), (1, []))
+
+    def test_a_guest_that_cannot_drop_its_page_cache_fails(self):
+        ctx = FakeCtx(self.admin, "keeps")
+        orig = ctx.exec
+        ctx.exec = lambda sid, cmd, timeout_ms=60000: (lambda o: (o[0].replace("dropped=1", "dropped=0"),) + o[1:])(
+            orig(sid, cmd, timeout_ms))
+        with self.assertRaises(s.Fail) as e:
+            REGISTRY["storage.root_disk_direct"].fn(ctx)
+        self.assertIn("could not drop", str(e.exception))
+        self.assertEqual((ctx.reverted, ctx.sandboxes), (1, []))
+
+    def test_production_skips_untouched(self):
+        for target in (("prod-us", "https://us-east.api.platinum.dev"), ("x", "https://api.platinum.dev")):
+            ctx = FakeCtx(self.admin, "keeps", target=target)
+            with self.assertRaises(s.Skip):
+                REGISTRY["storage.root_disk_direct"].fn(ctx)
+            self.assertEqual((ctx.puts, ctx.guests), ([], {}))
+
+    def test_the_read_probe_reads_from_the_disk(self):
+        self.assertTrue(s.read_probe("on").startswith("sync; if echo 3 > /proc/sys/vm/drop_caches"))
 
     def test_without_the_operator_key_it_skips_untouched(self):
         ctx = FakeCtx(os.path.join(tempfile.mkdtemp(), "none"), "keeps")

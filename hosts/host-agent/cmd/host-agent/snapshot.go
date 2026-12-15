@@ -882,6 +882,12 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 		return nil, fmt.Errorf("snapshot: %w: %s", serr, out)
 	}
 	snapMs := time.Since(start).Milliseconds()
+	// A template never carries direct I/O on its root disk: each restore from
+	// it decides (root_disk_direct.go). A failure leaves direct=on in it, which
+	// every restore by this agent rewrites anyway.
+	if err := bufferRootDiskInSnapshot(filepath.Join(snapDir, "config.json")); err != nil {
+		log.Printf("[host-agent] snapshot-template %s: config root disk mode: %v", templateName, err)
+	}
 
 	// Copy live rootfs into the template (reflink, ~0ms on XFS).
 	srcRootfs := filepath.Join(v.jailDir, "rootfs.ext4")

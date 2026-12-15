@@ -7,16 +7,19 @@ returning; with the flag on, host-agent root_disk_direct.go opens the file direc
 next boot, restore or resume, so the writes reach the device while the guest is still writing. A guest flush is an
 fsync of the file in both modes. What a user can see is that nothing else changes: the disk shows 512-byte sectors
 and a write-back cache, the rootfs bench's writes (a sequential file and small files, each flushed with sync)
-succeed, and everything flushed in one mode reads back intact after a stop and start in the other.
+succeed, and what was flushed in one mode reads back from the disk intact once it is reopened in the other. It
+checks clean stops and starts, not a power loss.
 
-storage.root_disk_direct (heavy, serial, the operator key): the flag on (SETTLE_S for the config and the next
-heartbeat), a 1 vCPU / 512 MB sandbox writes the bench's pattern and flushes it; the flag off, the sandbox is
-stopped and started (its resume reopens the disk buffered), the first files must read back with the same digest,
-and it writes and flushes a second set; the flag on again, stopped and started (reopened direct), both sets must
-read back. The disk's logical block size must stay 512 and its cache write back throughout. Metrics: the
-sequential write + sync throughput and the small-file write + sync rate in each mode. The flag's old value is put
-back (true again, else its stored row removed). The flag is global: for the check's few minutes every sandbox
-that boots, restores or resumes on the target takes the flag's value.
+storage.root_disk_direct (heavy, serial, the operator key, never on production): the flag on (SETTLE_S for the
+config and the next heartbeat), a 1 vCPU / 512 MB sandbox writes the bench's pattern of random bytes and flushes
+it; the flag off, the sandbox is stopped and started (a resume reopens the disk buffered), the guest's page cache
+is dropped and the first files must read back from the disk with the same digest, then it writes and flushes a
+second set; the flag on again, the sandbox is stopped without its memory and started (a cold boot: the guest
+kernel probes the reopened direct disk afresh), and both sets must read back. The disk's logical block size must
+stay 512 and its cache write back throughout. Metrics: the sequential write + sync throughput and the small-file
+write + sync rate in each mode. The flag's old value is put back (true again, else its stored row removed). The
+flag is global: for the check's few minutes every sandbox that boots, restores or resumes on the target takes the
+flag's value.
 """
 import os
 import re
@@ -49,9 +52,12 @@ def write_probe(tag):
 
 
 def read_probe(tag):
-    """The disk's logical block size and cache mode, and the digest of DIR/tag's files (empty when any is missing)."""
+    """The disk's logical block size and cache mode, and the digest of DIR/tag's files read from the disk (the
+    guest's page cache dropped first; empty when any file is missing)."""
     d = f"{DIR}/{tag}"
     return (
+        # Read from the disk, not from what the guest kept in its page cache across a resume.
+        "sync; if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then echo dropped=1; else echo dropped=0; fi; "
         "r=$(awk '$2 == \"/\" {d = $1} END {print d}' /proc/mounts); r=${r#/dev/}; "
         "echo \"lbs=$(cat /sys/block/$r/queue/logical_block_size 2>/dev/null)\"; "
         "echo \"wc=$(cat /sys/block/$r/queue/write_cache 2>/dev/null)\"; "
@@ -64,11 +70,11 @@ def parse(out):
     """{'lbs', 'wc', 'seq_us', 'small_us', 'sum_<tag>'...} from a probe's output; numbers as int."""
     got = {}
     for line in str(out).splitlines():
-        m = re.fullmatch(r"(lbs|wc|seq_us|small_us|sum_\w+)=(.*)", line.strip())
+        m = re.fullmatch(r"(lbs|wc|seq_us|small_us|dropped|sum_\w+)=(.*)", line.strip())
         if not m:
             continue
         k, v = m.group(1), m.group(2).strip()
-        got[k] = int(v) if k in ("lbs", "seq_us", "small_us") and v.isdigit() else v
+        got[k] = int(v) if k in ("lbs", "seq_us", "small_us", "dropped") and v.isdigit() else v
     return got
 
 
@@ -100,6 +106,22 @@ def _put_back(ctx, key, old):
         raise Fail(f"DELETE /internal/admin/config/{FLAG} -> {code}: {str(b)[:160]}")
 
 
+def _is_prod(ctx):
+    host = str(ctx.t.api).split("://")[-1].split("/")[0]
+    return ctx.t.name.startswith("prod") or host == "api.platinum.dev" or host.endswith(".api.platinum.dev")
+
+
+def _stop_without_memory(ctx, sid):
+    """Stop the sandbox and drop its memory, so the next start cold-boots. Whether the stop kept memory anyway is a
+    metric; the check goes on either way (its data check still reads from the disk)."""
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {"memory": "discard"}, timeout=240)
+    if code not in (200, 202):
+        raise Fail(f"stop with memory=discard -> {code}: {str(b)[:200]}")
+    ctx.wait_state(sid, {"stopped"}, timeout=240)
+    _, st, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
+    ctx.metric("on_again_memory_saved", str((st or {}).get("memory_saved") if isinstance(st, dict) else None))
+
+
 def _admin(ctx):
     p = os.path.expanduser(ctx.t.meta.get("admin_key_file") or "")
     if not p or not os.path.exists(p):
@@ -128,6 +150,8 @@ def _verify(ctx, sid, sums, mode):
         why = geometry(d, mode)
         if why:
             raise Fail(why)
+        if d.get("dropped") != 1:
+            raise Fail(f"{mode}: could not drop the guest's page cache, so the files would not be read from the disk")
         if d.get(f"sum_{tag}") != want:
             raise Fail(f"{mode}: files flushed before the stop read back as {d.get(f'sum_{tag}')!r}, not {want}")
 
@@ -136,7 +160,10 @@ def _verify(ctx, sid, sums, mode):
 def root_disk_direct(ctx):
     """flags.root_disk_direct: a root disk opened direct (on) and buffered (off) keeps 512-byte sectors and a
     write-back cache, the rootfs bench's flushed writes succeed in both modes, and everything flushed in one mode
-    reads back intact after a stop and start that reopens the disk in the other. The flag's old value is put back."""
+    reads back from the disk intact after a resume (to buffered) and a cold boot (to direct) that reopen it in the
+    other. Never on production. The flag's old value is put back."""
+    if _is_prod(ctx):
+        raise Skip(f"production: the check never changes {FLAG} there")
     key = _admin(ctx)
     if not key:
         raise Skip(f"needs the operator key (meta.admin_key_file): {FLAG} is global and off by default")
@@ -154,7 +181,7 @@ def root_disk_direct(ctx):
         sums["off"] = _write(ctx, sid, "off", "off")
         _flag(ctx, key, True)
         request_pause(ctx, SETTLE_S)
-        g.stop(ctx, sid)
+        _stop_without_memory(ctx, sid)
         g.start(ctx, sid)
         _verify(ctx, sid, sums, "on again")
     finally:

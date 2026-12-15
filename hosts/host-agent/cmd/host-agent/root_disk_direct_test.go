@@ -138,6 +138,7 @@ func TestRootDiskDirectSnapConfigRewrites(t *testing.T) {
 		{"on, 4 KiB alignment: a direct capture restores buffered", rootDiskDirectOn, 4096, true, false},
 		{"before the first heartbeat: a direct capture is left as is", rootDiskDirectUnknown, 512, true, true},
 		{"before the first heartbeat: a buffered capture is left as is", rootDiskDirectUnknown, 512, false, false},
+		{"before the first heartbeat, 4 KiB alignment: a direct capture restores buffered", rootDiskDirectUnknown, 4096, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withRootDiskDirect(t, tc.state, tc.align)
@@ -216,13 +217,64 @@ func TestRootDiskDirectLeavesOtherRoots(t *testing.T) {
 // field to noteRootDiskDirect.
 func TestRootDiskDirectWiring(t *testing.T) {
 	main := srcOf(t, "main.go")
-	if !strings.Contains(main, "diskArgs := []string{rootDiskSpec(overlayPath, blkQueues)}") {
-		t.Error("startVM must build the root disk file's spec with rootDiskSpec(overlayPath, blkQueues)")
+	if !strings.Contains(main, "diskArgs = []string{volDiskSpec(rootDev, blkQueues)}\n\t} else {") ||
+		!strings.Contains(main, "diskArgs = []string{rootDiskSpec(overlayPath, blkQueues)}") {
+		t.Error("startVM must build a root volume's spec with volDiskSpec and only the root disk file's with rootDiskSpec(overlayPath, blkQueues)")
 	}
-	if !strings.Contains(main, "diskArgs = []string{volDiskSpec(rootDev, blkQueues)}") {
-		t.Error("a root volume must keep volDiskSpec")
+	if !strings.Contains(funcBody(t, srcOf(t, "pause.go"), "func pauseAndSave("), `bufferRootDiskInSnapshot(filepath.Join(snapDir, "config.json"))`) {
+		t.Error("a stop snapshot must store its root disk buffered (bufferRootDiskInSnapshot)")
+	}
+	if !strings.Contains(srcOf(t, "snapshot.go"), `bufferRootDiskInSnapshot(filepath.Join(snapDir, "config.json"))`) {
+		t.Error("a template capture must store its root disk buffered (bufferRootDiskInSnapshot)")
 	}
 	if !strings.Contains(main, "noteRootDiskDirect(resp.RootDiskDirect)") || !strings.Contains(main, "`json:\"rootDiskDirect\"`") {
 		t.Error("the heartbeat must hand rootDiskDirect to noteRootDiskDirect")
+	}
+}
+
+// A capture stores its root disk buffered, with the file's mode kept; a
+// volume first, or a config already buffered, is left byte for byte.
+func TestBufferRootDiskInSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.json")
+	root := filepath.Join(dir, "rootfs.ext4")
+
+	if err := os.WriteFile(cfg, snapConfigWith(t, root, true), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfg, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := bufferRootDiskInSnapshot(cfg); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := disksOf(t, b)
+	if d[0]["direct"] != false || d[1]["direct"] != true {
+		t.Errorf("after the capture: root direct %v (want false), volume direct %v (want true)", d[0]["direct"], d[1]["direct"])
+	}
+	if fi, _ := os.Stat(cfg); fi.Mode().Perm() != 0o640 {
+		t.Errorf("config mode %v, want 0640", fi.Mode().Perm())
+	}
+
+	for _, c := range [][]byte{
+		snapConfigWith(t, root, false),
+		[]byte(`{"disks":[{"path":"` + filepath.Join(dir, "vol", "root.g1") + `","direct":true}]}`),
+	} {
+		if err := os.WriteFile(cfg, c, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := bufferRootDiskInSnapshot(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(cfg); string(b) != string(c) {
+			t.Errorf("rewrote a config it had no reason to touch:\n%s\nwas\n%s", b, c)
+		}
+	}
+	if err := bufferRootDiskInSnapshot(filepath.Join(dir, "missing.json")); err == nil {
+		t.Error("a missing config must be an error")
 	}
 }
