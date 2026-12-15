@@ -9,14 +9,14 @@
 //     answers once its command is queued, tens of ms, while its sandbox is still booting, so a storm of those
 //     would hardly overlap in requests. A storm of 100 arrives within ~0.5 s (Prod us-east c100, 2026-12-14).
 //
-// A loop that creates one sandbox and waits for it before the next stays at 1 in flight and a few arrivals per
-// window. Memory only, never the database: an org's entry is dropped once nothing of it is in flight or in the
+// A loop that creates one sandbox and waits for it before the next stays at 1 in flight; it counts as a storm only
+// past K arrivals in the window (8 in 2 s by default: creates under 250 ms apart). Memory only, never the database: an org's entry is dropped once nothing of it is in flight or in the
 // window. Per process: a storm split over several control-plane processes is counted in each of them.
 
 export const STORM_WINDOW_MS_DEFAULT = 2_000;
 let stormWindowMs = STORM_WINDOW_MS_DEFAULT;
-/** Arrival times kept per org: a count past it is a storm whatever its exact size. */
-const KEEP = 256;
+/** Arrival times kept per org: limits.sandbox_burst_storm_creates' maximum (config.ts), so every allowed K can be reached. */
+const KEEP = 1000;
 const ORGS_MAX = 10_000;
 
 type OrgCreates = { inFlight: number; arrivals: number[] };
