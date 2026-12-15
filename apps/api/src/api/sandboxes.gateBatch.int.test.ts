@@ -1,0 +1,165 @@
+// flags.create_gate_batch through POST /v1/sandboxes (gateBatch.ts).
+//
+// Real Postgres, the real create route, the prod create path on (the early
+// host reservation, the collapsed spawn transaction, the skipped spawn lock, so
+// every create admits through sandbox_spawn_admit_pool) and the burst-spread
+// pick, as a burst create takes on prod. The fleet is two hosts in a pool of
+// this file's own, granted to its org.
+//
+// What must hold with the setting on: creates sent at once go out with their
+// admissions and reservations batched (fewer transactions than creates), and
+// every limit those gates enforce is exactly what it is one create at a time:
+// the org's in-flight cap admits exactly the cap, the hosts' capacity reserves
+// exactly what fits, and no admission or allocation is left behind.
+import { beforeAll, afterAll, afterEach, expect, spyOn } from 'bun:test';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { makeOrg, makeTemplate, makeHost, cleanupOrg } from '../test/factories';
+import { K, setConfig } from '../config';
+import * as wake from '../commandWake';
+import { __resetBucketsForTest } from '../rateLimit';
+import { flushAudit } from '../audit';
+import { admitBatchCounters } from '../spawnInflightGate';
+import { reservationBatchCounters } from '../scheduler';
+import { sandboxesRoute } from './sandboxes';
+
+const pg = intPg();
+const POOL = `gatebatch-${process.pid}`;
+let org = '', tpl = '', seq = 0;
+const fleet: string[] = [];
+const templateName = `gate-batch-${process.pid}`;
+const keys = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED, K.CREATE_GATE_BATCH];
+let saved: any[] = [];
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, scopes: undefined, apiKeyId: 'key-gate-batch' }); await next(); });
+app.route('/v1/sandboxes', sandboxesRoute);
+app.onError((e, c) => c.json({ error: String(e) }, 500));
+const create = () => app.request('/v1/sandboxes', {
+  method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ template: templateName, name: `gate-batch-${process.pid}-${++seq}`, cpu: 1, ram_mb: 512, disk_gb: 2,
+    wait: false, pool: POOL, pool_fallback: 'none' }),
+});
+/** The org's settings: the spread pick on (a burst create's path), the batch per `batch`, and its in-flight cap. */
+const setting = (batch: boolean | null, inflight = 1000) => setConfig(K.ORG_OVERRIDES, {
+  ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}),
+  [org]: { tier: 'enterprise', inflight, pools: [POOL], schedBurstSpread: true, spawnIpBurst: 200, spawnBurst: 300,
+    ...(batch === null ? {} : { createGateBatch: batch }) },
+}, 'gate-batch-test');
+
+async function reset() {
+  await pg`DELETE FROM host_commands WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
+  await pg`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ANY(${fleet})`;
+  await pg`UPDATE hosts SET cpu_total = 1000, cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ANY(${fleet})`;
+}
+
+/** Every committed sandbox's resources, against what the hosts' counters say is allocated. */
+async function ledger() {
+  const [s] = await pg`SELECT count(*)::int AS n, COALESCE(sum(cpu), 0)::int AS cpu FROM sandboxes WHERE org_id = ${org} AND deleted_at IS NULL`;
+  const [h] = await pg`SELECT COALESCE(sum(cpu_allocated), 0)::int AS cpu FROM hosts WHERE id = ANY(${fleet})`;
+  const [a] = await pg`SELECT count(*)::int AS n FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
+  return { sandboxes: s.n, sandboxCpu: s.cpu, allocatedCpu: h.cpu, admissions: a.n };
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  org = await makeOrg(pg);
+  tpl = await makeTemplate(pg, { state: 'ready', hostId: null });
+  await pg`UPDATE templates SET org_id = ${org}, name = ${templateName}, manifest_s3_key = ${`templates/${tpl}/manifest.json`} WHERE id = ${tpl}`;
+  for (let i = 0; i < 2; i++) {
+    const id = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+    fleet.push(id);
+    await pg`UPDATE hosts SET pool = ${POOL}, cpu_total = 1000, ram_total_mb = 1048576, disk_total_gb = 100000,
+      proxy_reachable = true, last_heartbeat = now(),
+      metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 0 })} WHERE id = ${id}`;
+  }
+  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
+  for (const key of [K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED]) {
+    await setConfig(key, key !== K.BILLING_ENFORCED, 'gate-batch-test');
+  }
+  await setConfig(K.CREATE_GATE_BATCH, false, 'gate-batch-test');
+});
+afterEach(async () => { __resetBucketsForTest(); if (DB_READY) await reset(); });
+afterAll(async () => {
+  if (!DB_READY) return pg.end();
+  await flushAudit();
+  await reset();
+  await pg`DELETE FROM sandbox_idempotency_keys WHERE org_id = ${org}`;
+  await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  await pg`DELETE FROM hosts WHERE id = ANY(${fleet})`;
+  await cleanupOrg(pg, org);
+  for (const key of keys) {
+    const row = saved.find((r) => r.key === key);
+    if (row) await setConfig(key, row.value, 'gate-batch-restore');
+    else await pg`DELETE FROM app_config WHERE key = ${key}`;
+  }
+  await pg.end();
+});
+
+const T = 90_000;
+const delta = (a: { batches: number; items: number }, b: { batches: number; items: number }) => ({ batches: b.batches - a.batches, items: b.items - a.items });
+
+dbTest('setting off: 16 creates at once, every gate its own statement, nothing batched', async () => {
+  await setting(null);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const [a0, r0] = [admitBatchCounters(), reservationBatchCounters()];
+    const rs = await Promise.all(Array.from({ length: 16 }, () => create()));
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    expect(delta(a0, admitBatchCounters())).toEqual({ batches: 0, items: 0 });
+    expect(delta(r0, reservationBatchCounters())).toEqual({ batches: 0, items: 0 });
+    expect(await ledger()).toEqual({ sandboxes: 16, sandboxCpu: 16, allocatedCpu: 16, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: 24 creates at once go out in fewer admission and reservation transactions than creates, all placed, nothing left over', async () => {
+  await setting(true);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const [a0, r0] = [admitBatchCounters(), reservationBatchCounters()];
+    const rs = await Promise.all(Array.from({ length: 24 }, () => create()));
+    for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
+    const adm = delta(a0, admitBatchCounters()), resv = delta(r0, reservationBatchCounters());
+    // Every admission and every spread reservation went through a batcher...
+    expect(adm.items).toBe(24);
+    expect(resv.items).toBeGreaterThanOrEqual(23);
+    // ...and those that arrived behind one in flight went out together.
+    expect(adm.batches, JSON.stringify(adm)).toBeLessThan(24);
+    expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
+    expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
+    // The spread still spreads: neither host took the whole burst.
+    const rows = await pg`SELECT host_id, count(*)::int AS n FROM sandboxes WHERE org_id = ${org} GROUP BY host_id`;
+    expect(rows.length).toBe(2);
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: the in-flight cap admits exactly the cap of 20 creates sent at once, and the refused leave no reservation', async () => {
+  await setting(true, 7);
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const a0 = admitBatchCounters();
+    const rs = await Promise.all(Array.from({ length: 20 }, () => create()));
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
+    expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
+    expect(delta(a0, admitBatchCounters()).batches).toBeLessThan(20);
+    expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
+  } finally { signal.mockRestore(); }
+}, T);
+
+dbTest('setting on: hosts with room for 10 take exactly 10 of 16 creates sent at once', async () => {
+  await setting(true);
+  // 5 vCPU per host at the default 1x CPU ratio: 10 one-vCPU creates fit in all.
+  await pg`UPDATE hosts SET cpu_total = 5 WHERE id = ANY(${fleet})`;
+  const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
+  try {
+    const rs = await Promise.all(Array.from({ length: 16 }, () => create()));
+    const codes = rs.map((r) => r.status);
+    expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(10);
+    expect(await ledger()).toEqual({ sandboxes: 10, sandboxCpu: 10, allocatedCpu: 10, admissions: 0 });
+    const [h] = await pg`SELECT max(cpu_allocated)::int AS most FROM hosts WHERE id = ANY(${fleet})`;
+    expect(h.most).toBe(5);
+  } finally { signal.mockRestore(); }
+}, T);

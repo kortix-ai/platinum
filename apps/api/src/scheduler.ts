@@ -4,6 +4,7 @@
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
+import { fulfilled, KeyedBatcher } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
@@ -1488,6 +1489,11 @@ type ScheduleRequest = {
     // two-phase pick that counts this process's uncommitted placements in each
     // host's depth. Absent or null = allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
+    // flags.create_gate_batch (gateBatch.ts): the burst-spread pick's reservation,
+    // outside a transaction, goes out with the others queued behind one in flight
+    // as one transaction (reservationBatcher). Which host is picked, the
+    // reservation's statements and its answer are unchanged.
+    gateBatch?: boolean;
     // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
     // create need not read the row again in its transaction. Only reserveHost's
     // answer changes; which host is picked and what is reserved do not.
@@ -1667,6 +1673,43 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
   const [row] = await (tx as any).execute(r.apply) as any[];
   return row;
 }
+
+/**
+ * The burst-spread pick's reservations outside a transaction (ScheduleRequest.gateBatch,
+ * flags.create_gate_batch, gateBatch.ts). One that finds another in flight goes out with
+ * the others queued meanwhile as ONE transaction: each reservation's two statements in
+ * turn (its pick sets pt.reserve_pick, its own apply reads it), one COMMIT, one round
+ * trip, instead of a transaction and a pooled connection each. A pick sees the
+ * allocations applied ahead of it in the batch (the transaction's own writes), so every
+ * capacity re-check is the one a reservation run after them would make, and a host row
+ * locked by an earlier reservation of the batch is re-entered, not waited on.
+ *
+ * ONE HOST PER BATCH: reservations batch by the host their pick names, so a batch takes
+ * exactly the one row lock a lone reservation of that host takes, and nothing that
+ * locks several host rows (another batch, the reconciler's capacity recompute) can wait
+ * on it in a cycle. Two hosts' batches go out side by side, as two reservations did.
+ * A host that fills up refuses the reservations of the batch past its room: as for any
+ * reservation, each answers no row and its create moves on to its next candidate.
+ *
+ * A lone reservation is runReservation's, unchanged. A batch that fails is rolled back
+ * whole and each reservation then runs alone, with its own outcome (a COMMIT whose
+ * answer was lost may have kept the batch's allocations: the reconciler's per-cycle
+ * recompute reclaims them, as for a lone reservation's lost answer).
+ */
+const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async (_host, items) => {
+  if (items.length === 1) return Promise.allSettled([runReservation(items[0]!)]);
+  let rows: any[][];
+  try {
+    rows = await pipelinedTransaction(db, (t) => t.send(items.flatMap((r) => r.statements), { commit: true })) as any[][];
+  } catch {
+    return Promise.allSettled(items.map((r) => runReservation(r)));
+  }
+  // Each reservation answers its apply: the second of its two statements.
+  return fulfilled(items.map((_, i) => rows[2 * i + 1]?.[0]));
+});
+
+/** For /metrics and tests: the reservation batches sent so far. */
+export const reservationBatchCounters = () => reservationBatcher.counters();
 
 /** Shared placement normalization and SQL, including every ranking and recheck. */
 export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false, asyncCommit = false): Array<{ pool: string; reservation: Reservation }> {
@@ -1886,7 +1929,12 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
       const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
-      try { r = await runReservation(allocationFor(req, a, pool, undefined, false, pick.id, !inTx), inTx ? dbOrTx : undefined); }
+      const reservation = allocationFor(req, a, pool, undefined, false, pick.id, !inTx);
+      try {
+        r = req.gateBatch && !inTx && dbOrTx === db
+          ? await reservationBatcher.submit(pick.id, reservation)
+          : await runReservation(reservation, inTx ? dbOrTx : undefined);
+      }
       catch (e) { forgetSpawn(spread, note); throw e; }
       if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.

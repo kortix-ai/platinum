@@ -116,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -6876,6 +6876,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // so a burst's reserve queue says which half it is: the org admission or the host reservation.
       const reserveT0 = performance.now();
       const settledAt = (name: string) => () => timing.note(name, performance.now() - reserveT0);
+      // flags.create_gate_batch (gateBatch.ts): each half that finds another of
+      // its kind in flight goes out with the ones queued behind it, in one round
+      // trip. Decided once here, for both halves.
+      const gateBatch = createGateBatchEnabled(auth.orgId);
       const [admission, reservation] = await Promise.allSettled([
         (async () => {
           if (!skipSpawnLock) return null;
@@ -6884,11 +6888,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           return admitInflight(auth.orgId, orgLimits(auth.orgId).inflight, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             maxTotalCpu: pool.maxTotalCpu, maxTotalRamMb: pool.maxTotalRamMb, maxTotalDiskGb: pool.maxTotalDiskGb,
-          });
+          }, { batch: gateBatch });
         })().finally(settledAt('admit')),
         // An org with spawnFewerRoundTrips gets the reserved host's facts back
         // from the reservation itself (reservedFactsAttempt, in the transaction).
-        (reserveEarly ? reserveHost(fewerRoundTrips ? { ...unpinnedPlacement(undefined, null), returnHostFacts: true } : unpinnedPlacement(undefined, null))
+        (reserveEarly ? reserveHost({ ...unpinnedPlacement(undefined, null), ...(fewerRoundTrips ? { returnHostFacts: true } : {}), ...(gateBatch ? { gateBatch } : {}) })
           : Promise.resolve(undefined)).finally(settledAt('resv')),
       ]);
       if (reservation.status === 'fulfilled') early = reservation.value;
@@ -6966,7 +6970,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       return r;
     };
     const spawnBurst = orgSpawnBurstQueue(auth.orgId);
-    try { await withSpawnSlot(() => withRetry(async () => {
+    // slot_wait: the wait for a spawn slot (spawnAdmission.ts), so slot_begin
+    // is left with the wait for a pool connection that BEGIN can go out on.
+    try { await withSpawnSlot(() => { timing.mark('slot_wait'); return withRetry(async () => {
       // A classified admission SQL failure can fall back only after its entire
       // transaction has rolled back, never on a command/row/ambiguous COMMIT error.
       if (!terminalGates && terminalPool && !gates) {
@@ -8035,7 +8041,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         terminalGates = false; early = undefined; inflightGated = false; return true;
       }
       return isVsockCidCollision(e) || (!spawnBodyDone && !spawnCommitDispatched && isTransientDbConnectionError(e));
-    } }), { burst: spawnBurst }); } catch (e: any) {
+    } }); }, { burst: spawnBurst }); } catch (e: any) {
       if (!terminalGates || e?.code !== 'PTA03') throw e;
       early = undefined;
       outcome = { kind: 'no_capacity', pinnedHostId: null };

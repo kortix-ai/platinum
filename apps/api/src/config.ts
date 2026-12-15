@@ -290,7 +290,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // deleteSettleAfterAnswer: one org's DELETE /v1/sandboxes/:id answers before its billing settlement finishes (deleteSettleAfterAnswerEnabled).
 // completePipelinedClone: the same for one org's clone or create from a snapshot (completePipelinedCloneEnabled).
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -392,6 +392,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'camoWave4',
   // One org's create/clone/fork skip database round trips: flags.spawn_fewer_round_trips, spawnFewerRoundTripsEnabled().
   'spawnFewerRoundTrips',
+  // One org's creates that arrive together admit and reserve in one round trip: flags.create_gate_batch, createGateBatchEnabled().
+  'createGateBatch',
   // One org's API keys read in one statement when their cache entry expires: flags.api_key_auth_one_read, apiKeyAuthOneReadEnabled().
   'apiKeyAuthOneRead',
   // A host's running report of one org's create/restore/start commits in one round trip: hosts.complete_pipelined, completePipelinedEnabled().
@@ -1575,6 +1577,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // It has run on dev's hosts since 2026-08-30 (celld 0.6.2 since 2026-10-19,
   // infra/celld/README.md). Turn it on deliberately, per environment.
   'flags.signups_paused': { type: 'boolean', default: false, category: 'flags', description: 'Emergency brake for self-serve signups. ON = every new account is refused (an invited address and PT_ADMIN_EMAILS still get in) and GET /v1/auth/config reports signupsOpen:false, so the dashboard hides Sign up. Existing users sign in as before. Live within the config refresh (~20 s); the env allowlist needs a release to change.' },
+  'flags.create_gate_batch': { type: 'boolean', default: false, category: 'flags', description: 'PERF: the pre-transaction gates of creates that arrive together go out in one round trip (gateBatch.ts). A create\'s org admission (spawnInflightGate.ts) that finds another of its org\'s in flight, and a burst create\'s host reservation (scheduler.ts reserveSpread) that finds another in flight, wait for it and go out with every one queued meanwhile as ONE transaction: the same statements in order, one BEGIN, one COMMIT, one pooled connection, at most 32 a batch, 2 batches in flight. A create that arrives alone sends exactly what it sent before. Prod us-east 2026-12-15 06:10Z, 100 creates at once: reserve p50 365 / p95 499 ms, then slot_begin p50 248 ms, with 100 admissions queued on one advisory lock and 100 reservation transactions on 16 connections. Per org: limits.org_overrides[org].createGateBatch (true/false) wins over this. OFF (default) = one statement and one transaction per create, as before.' },
   'flags.spawn_burst_queue': { type: 'boolean', default: false, category: 'flags', description: 'A create waiting for a spawn slot (spawnAdmission.ts) gets burst room: 256 waiters and a 2 s grace instead of 64 and 750 ms, so a 100-create burst on one control plane is admitted whole instead of shedding its tail with 503 spawn_busy. Per org: limits.org_overrides[org].spawnBurstQueue (true/false) wins over this. OFF = 64 / 750 ms, as before.' },
   'flags.exec_long_stream': { type: 'boolean', default: false, category: 'flags', description: 'Long commands over one POST /v1/sandboxes/:id/exec. OFF (default) = a timeout_ms over ~85 s is lowered to ~85 s (timeout_ms_clamped), because the edge cuts a request that has sent no bytes at ~90 s. ON = such a call answers 200 at once, sends a space every 15 s while the command runs, then the same JSON body, and the command gets its timeout_ms up to 290 s (x-pt-exec-streamed: 1). Calls at or under ~85 s are unchanged either way. Per-org: limits.org_overrides[orgId].execLongStream = true enables one org while this is off, false disables one org while it is on.' },
   'flags.cell_runtime_enabled': { type: 'boolean', default: false, category: 'flags', description: 'The `cell` runtime (celld durable objects). OFF = creating a sandbox with runtime:cell is refused (501 runtime_not_enabled) even where the registry marks it available and hosts advertise the isolate runner. Turn on per environment only after the runtime has been validated on a real host. One org: limits.org_overrides[org].cell (true or false) wins over this flag.' },
@@ -2271,6 +2274,7 @@ export const K = {
   VOL_FORK_GROW:    'flags.vol_fork_grow',
   CELL_RUNTIME:     'flags.cell_runtime_enabled',
   SPAWN_BURST_QUEUE: 'flags.spawn_burst_queue',
+  CREATE_GATE_BATCH: 'flags.create_gate_batch',
   EXEC_LONG_STREAM: 'flags.exec_long_stream',
   SIGNUPS_PAUSED:   'flags.signups_paused',
   PROMOTIONS:       'flags.promotions',
@@ -4378,6 +4382,20 @@ export function apiKeyAuthOneReadEnabled(orgId: string | null | undefined): bool
  * (hosts.complete_pipelined, api/hosts.ts completeRunningInOneTrip)? The org's own `completePipelined`
  * override (true/false), else the flag (default off). Never throws.
  */
+/**
+ * Do this org's creates batch their pre-transaction gates (flags.create_gate_batch, gateBatch.ts)? The
+ * org's own `createGateBatch` override (true/false), else the flag (default off). Never throws.
+ */
+export function createGateBatchEnabled(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  let override: unknown;
+  try { override = (cfgJson<Record<string, { createGateBatch?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.createGateBatch; }
+  catch { override = undefined; }
+  if (override === true) return true;
+  if (override === false) return false;
+  try { return cfgBool(K.CREATE_GATE_BATCH); } catch { return false; }
+}
+
 export function completePipelinedEnabled(orgId: string | null | undefined): boolean {
   if (!orgId) return false;
   let override: unknown;
