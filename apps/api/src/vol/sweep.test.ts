@@ -429,15 +429,57 @@ describe('fail closed, resume', () => {
     expect(keys(got)).toEqual(keys(base));
   });
 
-  test('a missing map of a live volume aborts before any shard deletes', async () => {
+  test('a missing map of a live volume holds every delete, and the org is still walked and billed', async () => {
     const base = world(5, 6, 10);
     const seg = base.vols[0]!.roots[1]!.segments[0]!;
+    const segBlocks = base.maps.get(seg)!;
     base.maps.delete(seg);
     const got = clone(base);
-    const run = sweepSharded(fakeIO(got, { p: null }), { now: NOW, trashMs: TRASH_MS, shards: 256, shardsPerPass: 16 });
-    await expect(run).rejects.toBeInstanceOf(SweepAbort);
-    // The reason names the volume and the root that reference it, ahead of the sha.
-    await expect(run).rejects.toThrow(`volume ${base.vols[0]!.id} root ${base.vols[0]!.roots[1]!.key}: maps/${seg} is referenced but missing`);
+    const dir = await mkdtemp(join(tmpdir(), 'held-reach-'));
+    const withReach = () => {
+      const io = fakeIO(got, { p: null });
+      io.loadReach = async (v, dst) => { const f = join(dir, v.id); if (!(await Bun.file(f).exists())) return false; await Bun.write(dst, Bun.file(f)); return true; };
+      io.saveReach = async (v, src) => { await Bun.write(join(dir, v.id), Bun.file(src)); };
+      return io;
+    };
+    const opts = { now: NOW, trashMs: TRASH_MS, shards: 256, shardsPerPass: 16 };
+    try {
+      const out = await sweepSharded(withReach(), opts);
+      expect(out.complete).toBe(true);
+      // The reason names the volume and the root that reference it, ahead of the sha.
+      expect(out.held).toBe(`volume ${base.vols[0]!.id} root ${base.vols[0]!.roots[1]!.key}: maps/${seg} is referenced but missing`);
+      expect(out.brokenRoots).toEqual([{ volumeId: base.vols[0]!.id, commitId: base.vols[0]!.roots[1]!.key, segment: seg, held: true }]);
+      expect(keys(got)).toEqual(keys(base));
+      expect(out.quarantined).toBe(0);
+      expect(out.kept).toBeGreaterThan(0);
+      // Billed as a whole-org run bills, for every volume (the caller leaves the broken one's out).
+      expect(out.bill).not.toBeNull();
+      for (const v of base.vols.filter((x) => !x.deleted).slice(1)) expect(out.bill!.get(v.id)).toBeGreaterThan(0);
+      expect(out.census).toBeUndefined();
+      // The broken volume's walk is never recorded: the next run walks it, and holds, again.
+      const again = await sweepSharded(withReach(), { ...opts, now: NOW + H });
+      expect(again.held).toBe(out.held);
+      expect(keys(got)).toEqual(keys(base));
+      // Repaired, the next run deletes again.
+      got.maps.set(seg, segBlocks);
+      const fixed = await sweepSharded(withReach(), { ...opts, now: NOW + 2 * H });
+      expect(fixed.held).toBeUndefined();
+      expect(fixed.quarantined).toBeGreaterThan(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a live volume whose commit root is gone holds every delete; a deleted volume\'s is skipped', async () => {
+    const base = world(5, 6, 10);
+    const got = clone(base);
+    const io = fakeIO(got, { p: null });
+    const gone = base.vols[0]!.roots[0]!.key;
+    const readRoot = io.readRoot.bind(io);
+    io.readRoot = async (r) => (r.imageKey === gone ? null : readRoot(r));
+    const out = await sweepSharded(io, { now: NOW, trashMs: TRASH_MS, shards: 16, shardsPerPass: 4 });
+    expect(out.complete).toBe(true);
+    expect(out.held).toBe(`volume ${base.vols[0]!.id}: commit root missing: ${gone}`);
     expect(keys(got)).toEqual(keys(base));
   });
 
@@ -480,10 +522,11 @@ describe('fail closed, resume', () => {
       for (const b of only) expect(got.store.has(okey('blocks', b))).toBe(false);
     });
 
-    test('the head naming it still aborts the org, nothing deleted', async () => {
+    test('the head naming it holds the org\'s deletes, nothing deleted', async () => {
       const { base, got, io, v, seg } = setup([2]);
-      const run = sweepSharded(io, opts);
-      await expect(run).rejects.toThrow(`volume ${v.id} root c2: maps/${seg} is referenced but missing`);
+      const out = await sweepSharded(io, opts);
+      expect(out.held).toBe(`volume ${v.id} root c2: maps/${seg} is referenced but missing`);
+      expect(out.brokenRoots).toEqual([{ volumeId: v.id, commitId: 'c2', segment: seg, held: true }]);
       expect(keys(got)).toEqual(keys(base));
     });
 
@@ -492,15 +535,18 @@ describe('fail closed, resume', () => {
         const { base, got, io, v } = setup([1, 2]);
         const roots = io.roots.bind(io);
         io.roots = async (x: SweepVolume) => { const rs = await roots(x); return x.id === v.id ? [rs[0]!, ...order.map((i) => rs[i]!)] : rs; };
-        await expect(sweepSharded(io, opts)).rejects.toThrow('is referenced but missing');
+        const out = await sweepSharded(io, opts);
+        expect(out.held).toContain('is referenced but missing');
+        expect(out.brokenRoots!.every((b) => b.held)).toBe(true);
         expect(keys(got)).toEqual(keys(base));
       }
     });
 
-    test('a volume whose head is not known aborts as before', async () => {
+    test('a volume whose head is not known holds the org\'s deletes', async () => {
       const { base, got, io, v } = setup([1]);
       v.headCommitId = undefined;
-      await expect(sweepSharded(io, opts)).rejects.toThrow('is referenced but missing');
+      const out = await sweepSharded(io, opts);
+      expect(out.held).toContain('is referenced but missing');
       expect(keys(got)).toEqual(keys(base));
     });
   });

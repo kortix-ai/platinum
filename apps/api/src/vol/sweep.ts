@@ -368,13 +368,27 @@ export type SweepOutcome = SweepCounters & {
    */
   brokenRoots?: BrokenRoot[];
   /**
+   * Set when a live volume's walk could not be completed: a map segment no
+   * read can find named by a root that may not fence it (its head, a young or
+   * pending commit, a volume whose head is not known), or a commit root that
+   * is gone. The org was still walked and billed, and nothing was deleted
+   * (as with `keep`). Names the first volume and root. The roots involved are
+   * left out of their volume's reach record, so every run walks them again
+   * and deletes nothing until the volume is repaired.
+   */
+  held?: string;
+  /**
    * A dry run only: what it would have quarantined, the objects that are
    * unreferenced, past the trash window and older than the oldest intent,
    * by kind (a real run quarantines them, less the ones a writer claims).
    */
   dryRunCandidates?: DryRunCandidates;
 };
-export type BrokenRoot = { volumeId: string; commitId: string; segment: string };
+export type BrokenRoot = {
+  volumeId: string; commitId: string; segment: string;
+  /** Not fenceable (see `held`): this run deleted nothing. */
+  held?: boolean;
+};
 export type DryRunCandidates = { objects: number; bytes: number; kinds: Partial<Record<ObjKind, { objects: number; bytes: number }>> };
 
 const DEFAULT_SHARDS = 256;
@@ -1500,6 +1514,12 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const label = opts.label ?? 'org';
   /** Segments this call's walks fenced (walkRoots), by volume and segment. */
   const broken = new Map<string, BrokenRoot>();
+  /**
+   * Why this call deletes nothing, once a live volume's walk could not be
+   * completed (SweepOutcome.held). Set during a walk, so before any pass of
+   * this call quarantines or empties the trash.
+   */
+  let held: string | null = null;
 
   // On the caller's clock: `now` plus the time this call has taken.
   const callStart = Date.now();
@@ -1747,6 +1767,22 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         /** Segments named by roots that may not fence. */
         const strictSegs = new Set<string>();
         const missingWhy = (r: SweepRoot, seg: string) => `volume ${v.id} root ${r.commitId ?? r.imageKey}: maps/${seg} is referenced but missing`;
+        /**
+         * A live volume's walk that cannot be completed: the call goes on
+         * walking and billing, deletes nothing (held), and none of this
+         * volume's roots enter its reach record, so the next run walks them
+         * again and holds again until the volume is repaired.
+         */
+        let holding = false;
+        const hold = (why: string, r: SweepRoot, seg?: string) => {
+          held ??= why;
+          holding = true;
+          if (seg) {
+            const key = `${v.id}|${seg}`;
+            const b = broken.get(key);
+            if (b) b.held = true; else broken.set(key, { volumeId: v.id, commitId: r.commitId ?? r.imageKey, segment: seg, held: true });
+          }
+        };
         const mayFence = (r: SweepRoot) => !v.deleted && !!v.headCommitId && !!r.commitId && r.commitId !== v.headCommitId
           && !r.indexPending && r.createdAtMs !== undefined && r.createdAtMs < walkStart - FENCE_MIN_AGE_MS;
         const walk = async (r: SweepRoot) => {
@@ -1754,7 +1790,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           alive();
           rootReads++;
           const root = await io.readRoot(r);
-          if (!root) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
+          if (!root) {
+            if (v.deleted) throw new SweepAbort(`commit root missing: ${r.imageKey}`);
+            hold(`volume ${v.id}: commit root missing: ${r.imageKey}`, r);
+            return;
+          }
           const fence = mayFence(r);
           const segs: string[] = [];
           const named: string[] = [...root.pages];
@@ -1764,7 +1804,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             if (!fence && !v.deleted) {
               strictSegs.add(seg);
               // Fenced by a root that read it first: not for this one.
-              if (fencedSegs.has(seg)) throw new SweepAbort(missingWhy(r, seg));
+              if (fencedSegs.has(seg)) hold(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`, r, seg);
             }
             if (seenMaps.has(seg)) continue;
             seenMaps.add(seg);
@@ -1783,7 +1823,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
                 // Named first: an alert shortens the reason, and without the
                 // volume and root finding them meant reading every image.json.
                 if (v.deleted) { missing.n++; return; }
-                if (!fence || strictSegs.has(seg)) throw new SweepAbort(missingWhy(r, seg));
+                if (!fence || strictSegs.has(seg)) { hold(missingWhy(r, seg), r, seg); return; }
                 fencedSegs.set(seg, r);
                 fencedRoots.add(rootId(r));
                 const key = `${v.id}|${seg}`;
@@ -1803,7 +1843,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
         } finally { meter.add(-seenMaps.size * SEEN_ENTRY_BYTES); }
         // A strict root that named a fenced segment after it was fenced is
         // caught in walk; one that named it before, here.
-        for (const [seg, r] of fencedSegs) if (strictSegs.has(seg)) throw new SweepAbort(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`);
+        for (const [seg, r] of fencedSegs) if (strictSegs.has(seg)) hold(`${missingWhy(r, seg)}, and a root that cannot fence it (the head, a sub_path image, a young or pending commit) names it too`, r, seg);
+        if (holding) for (const r of roots) fencedRoots.add(rootId(r));
         return fencedRoots;
       };
       /**
@@ -2215,14 +2256,14 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
                 wouldQuarantine.bytes += o.size;
                 continue;
               }
-              if (opts.keep) { counters.kept = (counters.kept ?? 0) + 1; continue; }
+              if (opts.keep || held) { counters.kept = (counters.kept ?? 0) + 1; continue; }
               if (quarantineLeft <= 0) { capped++; continue; }
               quarantineLeft--;
               page.push({ key: o.key, kind, sha, mtimeMs: o.mtimeMs });
               if (page.length >= 1000) { await drain(page, quarantine); page = []; }
             }
             await drain(page, quarantine);
-            if (opts.dryRun || opts.keep) return;
+            if (opts.dryRun || opts.keep || held) return;
             const handle = async (o: SweepListed) => {
               const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
               // What this pass moved to the trash sits there a full window
@@ -2305,7 +2346,7 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   // A last snapshot that did not land leaves an earlier one, as consistent:
   // the next call redoes the shards it lacks.
   if (unsaved) console.warn(`[vol-gc] sweep progress not saved: ${(unsaved as any)?.message ?? unsaved}`);
-  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
+  return { ...counters, bill: done.size === nShards ? bill : null, ...(heads && done.size === nShards ? { heads } : {}), ...(done.size === nShards && !censusPartial && !held ? { census: finishCensus() } : {}), complete: done.size === nShards, resumed, now, peakLive, peakMapCache: cache.peak, peakReachBytes, mapReads, recipeReads, rootReads, reachHits, recipeListed, wholeBlocks, cblkRecords, resolveMs, walks, peakSpillBytes, blockSpillBytes, ...(broken.size ? { brokenRoots: [...broken.values()] } : {}), ...(held ? { held } : {}), ...(opts.dryRun ? { dryRunCandidates: wouldQuarantine } : {}), ...(opts.quarantineMax !== undefined ? { capped } : {}) };
 }
 
 /**

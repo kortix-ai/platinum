@@ -1330,8 +1330,9 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * commits, file-API writes and upload plans alike. The budgets count exactly
  * that, plus what open writes and uploads have reserved. Between sweeps the
  * growth is the bill's own cap (raw uploads, before dedup and compression),
- * so a limit can only be stricter than the bill, never looser; the next sweep
- * brings both to the same measured number.
+ * so a limit is stricter than the bill; the next sweep brings both to the
+ * same measured number. One exception: a volume left unmeasured past
+ * STORED_UNMEASURED_MS counts at most its size cap of growth (staleCapped).
  *
  * `growthSinceSweep` is the uploaded-since-sweep sum for the volumes `where`
  * selects. It reads volume_commit_uploads, the same per-commit number (UPLOADED)
@@ -1339,10 +1340,34 @@ const UPLOADED = sql`COALESCE((c.stats->>'uploadedBytes')::bigint, (c.stats->>'u
  * per volume; read from volume_commits it was one wide heap page per commit
  * (prod 2026-11-01: ~11.6k pages for one org, 7-30 s, 503 at the 30 s timeout).
  */
-const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(g.u), 0)::bigint FROM volumes v
+const growthSinceSweep = (where: SQL) => sql`(SELECT COALESCE(sum(${staleCapped(sql`g.u`)}), 0)::bigint FROM volumes v
   CROSS JOIN LATERAL (SELECT COALESCE(sum(cu.uploaded_bytes), 0) AS u FROM volume_commit_uploads cu
                        WHERE cu.volume_id = v.id AND cu.created_at > COALESCE(v.swept_at, '-infinity'::timestamptz)) g
   WHERE ${where})`;
+
+/**
+ * A volume the block sweep has not measured for this long (its swept_at, or
+ * its creation when never swept) is unmeasured, not growing: the sweep records
+ * every volume of an org it measures each day, so this is a sweep that stopped
+ * for its org (prod 2026-12-01..15: Kortix's sweep aborted every run on one
+ * broken volume, and a ~82 GiB volume's raw uploads since counted 400 GiB, its
+ * whole budget, refusing writes). The same 36 h the stale-sweep page uses.
+ */
+export const STORED_UNMEASURED_MS = 36 * 3_600_000;
+/**
+ * A volume's growth since its sweep, `u`, as the budgets count it (v is its
+ * volumes row): all of it while the volume is measured; past
+ * STORED_UNMEASURED_MS, at most its size cap. The raw uploads of days of
+ * rewrites stand for nothing the store holds once dedup and the trash are
+ * done with them, and without a measurement the estimate would otherwise only
+ * grow, until it refuses every write. The bill is not this figure: it bills
+ * the next sweep's measured rise (recordSweep), so capping the estimate can
+ * only let a write pass, never change what is charged. The stale sweep pages
+ * (alert-cron vol_org_unmeasured), so this is the time to repair it, not a
+ * new steady state.
+ */
+const staleCapped = (u: SQL) => sql`CASE WHEN COALESCE(v.swept_at, v.created_at) < now() - make_interval(secs => ${STORED_UNMEASURED_MS / 1000})
+    THEN least(${u}, COALESCE(v.max_bytes, v.size_gb::bigint * 1073741824)) ELSE ${u} END`;
 /** The volumes the org budget counts: live v1 volumes that are not a root disk (volume_org_usage's rows). */
 const orgCounted = (orgId: string) => sql`v.org_id = ${orgId} AND v.driver = 'vold' AND v.deleted_at IS NULL AND v.mount_path IS DISTINCT FROM '/'`;
 

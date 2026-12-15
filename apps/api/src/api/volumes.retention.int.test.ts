@@ -341,3 +341,40 @@ dbTest('a 200 GiB never_expire volume at its 400 GiB max_stored_bytes: the 403 n
     expect(await refusal(assertStoredBudget(await record(id), GIB))).toBeNull();
   });
 }, 60_000);
+
+dbTest('a volume the sweep has not measured for 36 h counts at most its size of growth since, and is held to its budget again once measured', async () => {
+  const { assertStoredBudget, storedBytesEstimate } = await import('../vol/service');
+  const r = await send('POST', '', { name: name('unmeasured') });
+  const body = await r.json() as any;
+  expect(r.status, JSON.stringify(body)).toBe(201);
+  const id = body.id as string;
+  const size = body.limits?.size_bytes ?? (await (await send('GET', `/${id}`)).json() as any).limits.size_bytes;
+  const budget = (await (await send('GET', `/${id}`)).json() as any).limits.stored_bytes as number;
+  // Measured at 10 GiB, then days of rewrites: raw uploads far past the budget.
+  const raw = budget * 3;
+  // On the volume's own first commit (the uploads row is kept by a trigger on volume_commits).
+  const [c] = await pg`SELECT id FROM volume_commits WHERE volume_id = ${id} ORDER BY created_at LIMIT 1`;
+  await pg`DELETE FROM volume_commit_uploads WHERE volume_id = ${id}`;
+  await pg`INSERT INTO volume_commit_uploads (commit_id, volume_id, created_at, uploaded_bytes)
+           VALUES (${c!.id}, ${id}, now() - interval '1 hour', ${raw})`;
+  try {
+    await withoutOrgBudget(async () => {
+      // Measured an hour ago: every uploaded byte counts, and the write is refused as before.
+      await pg`UPDATE volumes SET unique_bytes = ${10 * GIB}, swept_at = now() - interval '2 hours' WHERE id = ${id}`;
+      expect(await storedBytesEstimate(await record(id))).toBe(10 * GIB + raw);
+      expect(await refusal(assertStoredBudget(await record(id), 1))).toMatchObject({ status: 403, code: 'quota_exceeded', extra: { limit: 'stored_bytes', scope: 'volume' } });
+      // Unmeasured for two days (its org's sweep stopped): at most its size of growth, and the write passes.
+      await pg`UPDATE volumes SET swept_at = now() - interval '48 hours' WHERE id = ${id}`;
+      expect(await storedBytesEstimate(await record(id))).toBe(10 * GIB + size);
+      expect(await refusal(assertStoredBudget(await record(id), GIB))).toBeNull();
+      // GET shows the same figure the budget judges.
+      const g = await (await send('GET', `/${id}`)).json() as any;
+      expect(g.usage.stored_bytes).toBe(10 * GIB + size);
+      // Never swept and created two days ago: the same.
+      await pg`UPDATE volumes SET unique_bytes = 0, swept_at = NULL, created_at = now() - interval '48 hours' WHERE id = ${id}`;
+      expect(await storedBytesEstimate(await record(id))).toBe(size);
+    });
+  } finally {
+    await pg`DELETE FROM volume_commit_uploads WHERE volume_id = ${id}`;
+  }
+}, 60_000);

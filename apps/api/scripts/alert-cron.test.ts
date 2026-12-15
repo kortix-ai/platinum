@@ -486,7 +486,7 @@ const CHECK_KEYS = [
   'usageExportUnprunedAgeSec',
   'stuckStopping',
   // Volumes v1: committed data not where it should be.
-  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted',
+  'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted', 'volOrgsUnmeasured',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
   'heavyStalledHosts',
   'casGcStuckHosts',
