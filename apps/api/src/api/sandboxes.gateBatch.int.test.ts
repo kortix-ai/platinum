@@ -101,6 +101,29 @@ afterAll(async () => {
 const T = 90_000;
 const delta = (a: { batches: number; items: number }, b: { batches: number; items: number }) => ({ batches: b.batches - a.batches, items: b.items - a.items });
 
+/**
+ * `n` creates sent at once while another connection holds the org's admission
+ * lock and both hosts' rows: the first batches of each gate block on the server,
+ * every later gate queues behind them in its batcher, and all go out once the
+ * locks are let go. Batching is then certain, not a matter of how fast this
+ * machine runs the requests.
+ */
+async function burstBehindLocks(n: number): Promise<Response[]> {
+  const held = await pg.reserve();
+  try {
+    await held`BEGIN`;
+    await held`SELECT pg_advisory_xact_lock(hashtext(${`sbx-admit:${org}`}))`;
+    await held`SELECT id FROM hosts WHERE id = ANY(${fleet}) ORDER BY id FOR NO KEY UPDATE`;
+    const sent = Promise.all(Array.from({ length: n }, () => create()));
+    await Bun.sleep(1_000);
+    await held`COMMIT`;
+    return await sent;
+  } finally {
+    await held`ROLLBACK`.catch(() => {});
+    held.release();
+  }
+}
+
 dbTest('setting off: 16 creates at once, every gate its own statement, nothing batched', async () => {
   await setting(null);
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
@@ -119,14 +142,18 @@ dbTest('setting on: 24 creates at once go out in fewer admission and reservation
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   try {
     const [a0, r0] = [admitBatchCounters(), reservationBatchCounters()];
-    const rs = await Promise.all(Array.from({ length: 24 }, () => create()));
+    const rs = await burstBehindLocks(24);
     for (const r of rs) expect(r.status, await r.clone().text()).toBe(201);
     const adm = delta(a0, admitBatchCounters()), resv = delta(r0, reservationBatchCounters());
     // Every admission and every spread reservation went through a batcher...
     expect(adm.items).toBe(24);
-    expect(resv.items).toBeGreaterThanOrEqual(23);
-    // ...and those that arrived behind one in flight went out together.
-    expect(adm.batches, JSON.stringify(adm)).toBeLessThan(24);
+    expect(resv.items).toBe(24);
+    // ...and those queued behind the two in flight per key went out together:
+    // the org's 24 admissions in 3 transactions (2 blocked, then the rest). A
+    // reservation queues only once its rank read is back, and a read can wait
+    // on a pooled connection behind a blocked admission, so fewer of them meet
+    // in the queue; still fewer transactions than reservations.
+    expect(adm, JSON.stringify(adm)).toEqual({ batches: 3, items: 24 });
     expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
     expect(await ledger()).toEqual({ sandboxes: 24, sandboxCpu: 24, allocatedCpu: 24, admissions: 0 });
     // The spread still spreads: neither host took the whole burst.
@@ -140,11 +167,12 @@ dbTest('setting on: the in-flight cap admits exactly the cap of 20 creates sent 
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   try {
     const a0 = admitBatchCounters();
-    const rs = await Promise.all(Array.from({ length: 20 }, () => create()));
+    const rs = await burstBehindLocks(20);
     const codes = rs.map((r) => r.status);
     expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(7);
     expect(codes.filter((c) => c === 429).length, JSON.stringify(codes)).toBe(13);
-    expect(delta(a0, admitBatchCounters()).batches).toBeLessThan(20);
+    // The 18 queued admissions went out as one transaction: the cap held inside it.
+    expect(delta(a0, admitBatchCounters())).toEqual({ batches: 3, items: 20 });
     expect(await ledger()).toEqual({ sandboxes: 7, sandboxCpu: 7, allocatedCpu: 7, admissions: 0 });
   } finally { signal.mockRestore(); }
 }, T);
@@ -155,9 +183,13 @@ dbTest('setting on: hosts with room for 10 take exactly 10 of 16 creates sent at
   await pg`UPDATE hosts SET cpu_total = 5 WHERE id = ANY(${fleet})`;
   const signal = spyOn(wake, 'wakeHost').mockImplementation(() => {});
   try {
-    const rs = await Promise.all(Array.from({ length: 16 }, () => create()));
+    const r0 = reservationBatchCounters();
+    const rs = await burstBehindLocks(16);
     const codes = rs.map((r) => r.status);
     expect(codes.filter((c) => c === 201).length, JSON.stringify(codes)).toBe(10);
+    // Each host's queued reservations went out together and its room was re-checked inside the batch.
+    const resv = delta(r0, reservationBatchCounters());
+    expect(resv.batches, JSON.stringify(resv)).toBeLessThan(resv.items);
     expect(await ledger()).toEqual({ sandboxes: 10, sandboxCpu: 10, allocatedCpu: 10, admissions: 0 });
     const [h] = await pg`SELECT max(cpu_allocated)::int AS most FROM hosts WHERE id = ANY(${fleet})`;
     expect(h.most).toBe(5);
