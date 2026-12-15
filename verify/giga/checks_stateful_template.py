@@ -394,6 +394,97 @@ def _stateful_compact(ctx, size_mb, densify):
             undo()
 
 
+# A capture whose memory image has its all-zero page runs punched to holes (flags.template_zero_holes per org:
+# templateZeroHoles; host-agent template_zero_holes.go). The builder's entrypoint leaves, in guest RAM (/dev/shm),
+# 32 MiB of random bytes with their sha256 and 32 MiB of zeros, then the warm marker. A clone must read all of it
+# back: the zeros come from the punched holes, the random bytes and their sum from the data the punch kept.
+ZH_MIB = 32
+ZH_ENTRYPOINT = (f"sleep {WARM_AFTER_S}; head -c {ZH_MIB << 20} /dev/urandom > /dev/shm/zh-blob; "
+                 "sha256sum /dev/shm/zh-blob | cut -c1-64 > /dev/shm/zh-sum; "
+                 f"head -c {ZH_MIB << 20} /dev/zero > /dev/shm/zh-zero; " + ENTRYPOINT.split('; ', 1)[1])
+ZH_PROBE = (f"echo sum=$(sha256sum /dev/shm/zh-blob | cut -c1-64) want=$(cat /dev/shm/zh-sum) "
+            f"zero=$(cmp -n {ZH_MIB << 20} /dev/shm/zh-zero /dev/zero >/dev/null 2>&1 && echo ok || echo bad) "
+            "size=$(stat -c %s /dev/shm/zh-zero)")
+ZH_LINE = re.compile(r"template-zero-holes (\S+) punched=(\d+) of data=(\d+) pages")
+
+
+# serial: it sets an org override, as template.stateful_compact_only_rootfs does.
+@check("template.stateful_zero_holes", "template", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
+def stateful_zero_holes(ctx):
+    """A 512 MiB stateful template, its org with templateZeroHoles (flags.template_zero_holes' per-org form): the
+    host that captured it logs that it punched the memory image's zero page runs (template-zero-holes <snap>
+    punched=N of data=M pages, N > 0), the image then allocates no more than its M - N data pages, and a sandbox
+    restored from it reads back what its builder left in RAM: 32 MiB of random bytes matching their sha256, 32 MiB of
+    zeros, the warm marker and its live process. Needs the operator credential and host access. Reports
+    zero_holes_punched_pages, zero_holes_data_pages and zero_holes_image_mib."""
+    from checks_browsers_dense_template import _on
+    admin = _admin_key(ctx)
+    if not admin:
+        raise Skip("needs the operator credential (meta.admin_key_file) to set the run's org's templateZeroHoles")
+    if not g.target_hosts(ctx):
+        raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): the memory image is read on its host")
+    if ctx.created + 4 > ctx.t.budget_sandboxes:
+        raise Skip("sandbox budget")
+    since = int(time.time()) - 300  # the host's journal from before the build; its clock may differ a little
+    undo = _org_overrides_on(ctx, admin, ("templateZeroHoles",))
+    name = f"giga-zh-{ctx.run_id.lower()}"[:64]
+    tid = None
+    try:
+        code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
+            "name": name, "base_image": BASE_IMAGE, "entrypoint": ZH_ENTRYPOINT, "size_mb": 1024, "default_ram_mb": 512,
+            "capture": "stateful", "capture_condition": {"cmd": "test -s /dev/shm/giga-warm", "timeoutSec": 300},
+        }, timeout=120)
+        tid = (b or {}).get("id") if isinstance(b, dict) else None
+        if code not in (200, 202) or not tid:
+            raise Fail(f"from-spec -> {code}: {str(b)[:200]}")
+        st = wait_template(ctx, tid, 900)
+        if st != "ready":
+            raise Fail(f"from-spec build ended {st}")
+        sid = _warm_create(ctx, name)  # it restored, so its host holds the capture
+        hk = g.sandbox_host(ctx, sid)
+        got = _marker(ctx, sid, clock(), 30)
+        if not got:
+            raise Fail(f"{sid} came up via restore but its warm marker is not readable: the capture lost guest RAM")
+        _, alive, _ = got
+        if not alive.startswith("alive ") or "sleep" not in alive:
+            raise Fail(f"{sid}: the entrypoint's process from the capture is not running ({alive!r})")
+        out, rc, _ = ctx.exec(sid, ZH_PROBE, timeout_ms=30000, check_rc=False)
+        kv = dict(x.split("=", 1) for x in out.split() if "=" in x)
+        if kv.get("size") != str(ZH_MIB << 20) or kv.get("zero") != "ok":
+            raise Fail(f"{sid}: the {ZH_MIB} MiB of zeros the builder left in RAM do not read back as zeros: {out[:200]!r}")
+        if not kv.get("sum") or kv.get("sum") != kv.get("want"):
+            raise Fail(f"{sid}: the random bytes the builder left in RAM changed: {out[:200]!r}")
+        snap = f"stateful-{tid}"
+        lines = _on(hk, f"journalctl -u platinum-host-agent --since @{since} --no-pager -o cat | "
+                        f"grep -F {shlex.quote('template-zero-holes ' + snap)} || true").splitlines()
+        hit = [m for m in map(ZH_LINE.search, lines) if m and m.group(1) == snap]
+        if not hit:
+            raise Fail(f"{hk[0]} logged no zero-hole punch for {snap} (templateZeroHoles did not reach the capture, "
+                       f"or the punch failed): {lines[-1][:240] if lines else 'no template-zero-holes line'}")
+        punched, data = int(hit[-1].group(2)), int(hit[-1].group(3))
+        if punched <= 0:
+            raise Fail(f"{snap}: punched {punched} of {data} data pages; a capture with {ZH_MIB} MiB of zeros in RAM "
+                       "has runs to punch")
+        alloc = _on(hk, f"stat -c %b /var/platinum/data/snapshot-templates/{snap}/memory-ranges 2>/dev/null || echo missing")
+        if not alloc.isdigit():
+            raise Fail(f"{snap} has no memory image on {hk[0]}, the host its restore ran on")
+        image = int(alloc) * 512
+        if image > (data - punched) * 4096 + (1 << 20):
+            raise Fail(f"{snap}: memory-ranges allocates {image >> 20} MiB, over the {((data - punched) * 4096) >> 20} "
+                       "MiB of data the punch kept: the zero runs were not freed")
+        ctx.note(f"{snap}: punched {punched} of {data} data pages; the image allocates {image >> 20} MiB")
+        ctx.metric("zero_holes_punched_pages", punched)
+        ctx.metric("zero_holes_data_pages", data)
+        ctx.metric("zero_holes_image_mib", image >> 20)
+        ctx.delete(sid)
+    finally:
+        try:
+            if tid:
+                drop_template(ctx, tid)
+        finally:
+            undo()
+
+
 # The org override behind a warm fork's memory-keeping stop (flags.sandbox_fork_stop_keeps_memory per org;
 # apps/api/src/sandboxStopAdmission.ts). A browser follows flags.fork_stop_keeps_memory instead: this check
 # makes no browser.
