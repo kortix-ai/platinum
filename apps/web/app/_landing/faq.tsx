@@ -50,8 +50,11 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
   },
   {
     q: 'Can I run Platinum on-prem?',
-    a: 'Yes. Platinum is available as a licensed on-prem deployment: the full platform on your hardware, set up and supported by us. It is not self-serve; talk to us and we will scope it together.',
-    links: [{ href: '/contact', label: 'Ask about on-prem →' }],
+    a: 'Yes. The source is public under the Elastic License 2.0. The same API, SDKs and console run on KVM machines you control: one for an evaluation, a fleet for production. For an install that we set up and support, talk to us.',
+    links: [
+      { href: '/docs/self-hosting', label: 'Self-hosting docs →' },
+      { href: '/contact', label: 'Ask about a supported install →' },
+    ],
   },
 ];
 
