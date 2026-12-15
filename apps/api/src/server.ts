@@ -2104,8 +2104,6 @@ app.use('/v1/*', async (c: any, next: any) => {
   // below, instead of after them (one sequential DB round trip fewer per
   // /v1/sandboxes/:id/* request on a multi-region control plane).
   if (auth) prefetchSandboxRegion(c.req.raw);
-  // flags.files_fast_path: a files request's row and host address reads start now too.
-  if (auth) prefetchFilesRow(c);
   // Per-org mutation ceiling. The only layer here that constrains an
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
@@ -2179,6 +2177,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   // on prod 2026-11-01, 1-7 ms on Dev, whose DB is local). They go out together
   // now; the verdicts are read in the same order (403 suspended, then 410).
   // A refusal above the tombstone check leaves its answer unread, never unhandled.
+  //
+  // flags.files_fast_path: a files request's row and host address reads start
+  // here too, beside these two. After the write limiter above, which holds no
+  // database connection: a refused write never reads.
+  if (auth) prefetchFilesRow(c);
   let tombstoneEarly: Promise<boolean> | null = null;
   if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
     const p = new URL(c.req.url).pathname;

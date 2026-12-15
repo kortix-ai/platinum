@@ -54,7 +54,7 @@ process.env.PT_VSOCK_PROXY_PORT = String(server.port);
 process.env.PT_VSOCK_PROXY_CA = join(dir, 'ca.pem');
 const { sandboxesRoute, prefetchFilesRow, invalidateSbx } = await import('./sandboxes');
 const { sandboxRegionRouter, prefetchSandboxRegion, __resetProxyDecisionCacheForTests } = await import('../crossRegionProxy');
-const { __resetPublicPathForTest } = await import('../invmAgent');
+const { __resetPublicPathForTest, vsockProxyHostFor, forgetProxyRoute, proxyRouteCached } = await import('../invmAgent');
 const { getOrgSuspension, _resetOrgSuspensionCache } = await import('../orgSuspension');
 const { isOrgTombstoned, _resetOrgTombstoneCache } = await import('../orgTombstone');
 const { __setConfigValueForTest } = await import('../config');
@@ -101,14 +101,14 @@ function cold() {
   invalidateSbx(sbx);
 }
 
-async function measure(op: keyof typeof ops) {
+async function measure(op: keyof typeof ops, latencyMs = 40) {
   const before = rpcs;
   const { result: res, rt, stmts } = await roundTrips(async () => {
     const r = await ops[op]();
     // A read streams its body after its headers: drain it inside the trace.
     const body = new Uint8Array(await r.arrayBuffer());
     return { status: r.status, body };
-  }, 40);
+  }, latencyMs);
   // A read names a window (offset, limit), as the SDKs' readRange does: 206.
   expect(res.status, `${op}: ${new TextDecoder().decode(res.body).slice(0, 200)}`).toBe(op === 'read' ? 206 : 200);
   if (op === 'read') expect(Buffer.compare(Buffer.from(res.body), Buffer.from(payload))).toBe(0);
@@ -158,12 +158,13 @@ dbTest('off (the default): cold, a write, a read and a delete each wait for four
   }
 });
 
+// Warm: four requests inside the row cache's second, so the replies are held 10 ms, not 40.
 dbTest('off: warm, each request still reads its row', async () => {
   fastFor(undefined);
   cold();
-  await measure('write');
+  await measure('write', 10);
   for (const op of ['read', 'delete', 'write'] as const) {
-    const { rt, trace } = await measure(op);
+    const { rt, trace } = await measure(op, 10);
     expect(trace).toContain('select "id", "state", "internal_ip", "deleted_at"');
     expect(rt, `${op}\n${trace}`).toBe(1);
   }
@@ -197,11 +198,49 @@ dbTest('filesFastPath on: with the region already known, the gates still join th
 dbTest('filesFastPath on: warm, a write, read and delete back to back wait for no read at all', async () => {
   fastFor(true);
   cold();
-  await measure('write');
+  await measure('write', 10);
   for (const op of ['read', 'delete', 'write'] as const) {
-    const { rt, trace } = await measure(op);
+    const { rt, trace } = await measure(op, 10);
     expect(rt, `${op}\n${trace}`).toBe(0);
   }
+});
+
+dbTest('filesFastPath on: a stop written here while the request\'s row read is out is seen: 409, no host call', async () => {
+  fastFor(true);
+  cold();
+  const before = rpcs;
+  try {
+    const traced = roundTrips(async () => {
+      const r = await ops.read();
+      return { status: r.status, body: await r.json().catch(() => ({})) as any };
+    }, 40);
+    // Outside the trace (so not held): the stop commits while the arriving read
+    // is out. That read ran first, and its row says running.
+    await Bun.sleep(10);
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+    invalidateSbx(sbx);
+    const { result } = await traced;
+    expect(result.status, JSON.stringify(result.body)).toBe(409);
+    expect(result.body.code).toBe('sandbox_not_running');
+    expect(rpcs).toBe(before);
+  } finally {
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${sbx}`;
+    invalidateSbx(sbx);
+  }
+});
+
+dbTest('a host address read out when the host moved the sandbox answers its caller but stores nothing', async () => {
+  cold();
+  await roundTrips(async () => {
+    const pending = vsockProxyHostFor(sbx);
+    await Bun.sleep(10);
+    forgetProxyRoute(sbx);
+    expect(await pending).toBe('127.0.0.1');
+  }, 40);
+  expect(proxyRouteCached(sbx)).toBe(false);
+  // The next lookup reads, and stores.
+  expect(await vsockProxyHostFor(sbx)).toBe('127.0.0.1');
+  expect(proxyRouteCached(sbx)).toBe(true);
 });
 
 dbTest('filesFastPath false for the org wins over the flag', async () => {

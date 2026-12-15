@@ -115,7 +115,7 @@ dbTest('flag on: the same scope as the fresh read, for every kind of caller', as
     ['org B, org A\'s box', orgB(), SA, 404, 'sandbox_not_found'],
     ['session super-admin browsing B, A\'s box', sessionAdminB(), SA, 404, 'sandbox_not_found'],
     ['host credential of org B, A\'s box', hostKeyB(), SA, 404, 'sandbox_not_found'],
-    ['bare ADMIN_TOKEN, A\'s box (no org: the fresh read)', bareAdmin(), SA, 400],
+    ['bare ADMIN_TOKEN, A\'s box (the cross-org bucket)', bareAdmin(), SA, 400],
     ['org A, an id that does not exist', orgA(), 'sbx_does_not_exist', 404, 'sandbox_not_found'],
   ];
   // Twice: the second pass is answered from whatever the first one cached.
@@ -135,10 +135,9 @@ dbTest('flag on: a lifecycle write in this process is seen at once, any other wi
   flag({ [A]: true });
   try {
     expect((await call(orgA(), SA)).status).toBe(400);
-    // A stop this process did not write: the cached row may answer for up to its second, as for /exec.
+    // A stop this process did not write: the cached running row answers for up to its second, as for /exec.
     await setRow(SA, 'stopped');
-    const soon = await call(orgA(), SA);
-    expect([400, 409]).toContain(soon.status);
+    expect((await call(orgA(), SA)).status).toBe(400);
     // A lifecycle write here drops the row (invalidateSbx): the next request reads it.
     invalidateSbx(SA);
     expect(await call(orgA(), SA)).toMatchObject({ status: 409, code: 'sandbox_not_running' });
@@ -150,6 +149,32 @@ dbTest('flag on: a lifecycle write in this process is seen at once, any other wi
     await Bun.sleep(1_100);
     expect(await call(orgA(), SA)).toMatchObject({ status: 404, code: 'sandbox_not_found' });
   } finally { await setRow(SA, 'running'); invalidateSbx(SA); }
+});
+
+dbTest('flag on: a refusal is never answered from the cache; a sandbox started or created elsewhere is served', async () => {
+  flag({ [A]: true });
+  try {
+    await setRow(SA, 'stopped');
+    invalidateSbx(SA);
+    const stopped = await call(orgA(), SA, 'files', true);
+    expect(stopped).toMatchObject({ status: 409, code: 'sandbox_not_running' });
+    expect(stopped.timing).toContain('desc=recheck');
+    // Another control plane process starts it: nothing here drops the cached 'stopped' row.
+    await setRow(SA, 'running');
+    expect((await call(orgA(), SA)).status).toBe(400);
+    // The same for a row cached as missing: the next request reads it again.
+    const ghost = `${SA}_x`;
+    expect(await call(orgA(), ghost)).toMatchObject({ status: 404, code: 'sandbox_not_found' });
+  } finally { await setRow(SA, 'running'); invalidateSbx(SA); }
+});
+
+dbTest('flag on: a refusal of another org\'s sandbox says nothing about its host address', async () => {
+  flag({ [A]: true, [B]: true });
+  // Org A's own request caches the host address of its sandbox.
+  expect((await call(orgA(), SA, 'files', true)).timing).toMatch(/desc=route-(hit|miss)$/);
+  const probe = await call(orgB(), SA, 'files', true);
+  expect(probe).toMatchObject({ status: 404, code: 'sandbox_not_found' });
+  expect(probe.timing).not.toContain('route-');
 });
 
 dbTest('flag on: the request arriving reads the row once; the next one in the second is a cache hit', async () => {

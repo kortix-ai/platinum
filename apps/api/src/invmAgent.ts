@@ -312,8 +312,16 @@ export function prefetchProxyRoute(sandboxId: string): void {
   vsockProxyURLFor(sandboxId).catch(() => {});
 }
 
+// forgetProxyRoute's stamp per sandbox (a global counter), so a read that was
+// already out when the host moved the sandbox answers its own callers but never
+// stores the address from before the move. Cleared whole past 10k entries: a
+// read out across that clear stores as every read did before the stamp.
+let _proxyEpoch = 0;
+const _proxyForgotten = new Map<string, number>();
+
 async function readProxyRoute(sandboxId: string): Promise<string> {
   const now = Date.now();
+  const epoch = _proxyEpoch;
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
@@ -328,7 +336,7 @@ async function readProxyRoute(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<ReadinessProxyRow>;
-  return cacheProxyRow(sandboxId, rows[0], now);
+  return cacheProxyRow(sandboxId, rows[0], now, (_proxyForgotten.get(sandboxId) ?? 0) <= epoch);
 }
 
 export type ReadinessProxyRow = {
@@ -350,8 +358,10 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
 export function forgetProxyRoute(sandboxId: string): void {
   _proxyCache.delete(sandboxId);
   // A read already out may answer with the address from before the move: the
-  // next caller sends its own.
+  // next caller sends its own, and that read stores nothing (readProxyRoute).
   _proxyInflight.delete(sandboxId);
+  if (_proxyForgotten.size >= 10_000) _proxyForgotten.clear();
+  _proxyForgotten.set(sandboxId, ++_proxyEpoch);
 }
 
 /** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
@@ -359,7 +369,7 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
-function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -400,7 +410,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  if (store) _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -2506,7 +2516,7 @@ const publicPathHosts = new Set<string>();
 const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
 
 /** Test-only. */
-export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); }
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); _proxyForgotten.clear(); }
 /** Is RPC to this host (by public_ip) currently on the public fallback path? */
 export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
 

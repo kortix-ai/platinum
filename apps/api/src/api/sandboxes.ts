@@ -4296,13 +4296,14 @@ function sbxRowHeld(auth: AuthCtx, id: string): boolean {
 }
 
 /**
- * flags.files_fast_path, as the request arrives (server.ts, beside
- * prefetchSandboxRegion): start the files guard's row read and the host
- * address read now, so a request that needs them waits for one round trip
- * beside the org suspension and tombstone checks, not up to three in a row
- * after them. Both are the reads the request makes anyway (loadRunning,
- * vsockProxyURLFor): org-scoped, cached for their usual TTLs, and nothing is
- * answered from them here. A refused request has paid one read for nothing.
+ * flags.files_fast_path, as the request arrives (server.ts org gates, after the
+ * in-memory write limiter, before the suspension and tombstone checks): start
+ * the files guard's row read and the host address read now, so a request that
+ * needs them waits for one round trip beside those checks, not up to four in
+ * a row after them. Both are reads the request makes anyway (the gates'
+ * loadSbxCached, vsockProxyURLFor), cached for their usual TTLs; the row is
+ * read in the caller's org scope, and nothing is answered from either here. A
+ * request refused after this has paid those reads for nothing.
  */
 export function prefetchFilesRow(c: any): void {
   const auth = c.get('auth') as AuthCtx | undefined;
@@ -4323,11 +4324,14 @@ export function prefetchFilesRow(c: any): void {
 // Keep the activity bump and immediate state/deletion checks, not the exec cache.
 //
 // EXCEPT for an org with flags.files_fast_path on, and on the files routes only
-// (FILES_ROUTE_RE): there the row comes from the exec row cache
+// (FILES_ROUTE_RE): there a running row comes from the exec row cache
 // (loadSbxCached, CACHE_TTL_MS = 1 s, org-scoped, dropped by every lifecycle
-// write this process makes). A stop or delete made by ANOTHER control plane
-// process can then go unseen for up to that second, exactly as for /exec: the
-// guest call fails at the host instead of answering 409/404 here. The SSH key
+// write this process makes, its in-flight reads too). A stop or delete made by
+// ANOTHER control plane process can then go unseen for up to that second,
+// exactly as for /exec: the guest call fails at the host instead of answering
+// 409/404 here. A refusal is never answered from the cache: a cached row that
+// would refuse (gone, deleted, not running, no address) is read again fresh,
+// so a sandbox another process just created or started is served. The SSH key
 // route keeps the per-request read.
 //
 // `meter: 'file_read'` (GET /files/stat, list, find, grep, watch) also charges
@@ -4341,14 +4345,19 @@ async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxR
   if (filesFastPathEnabled(auth?.orgId) && FILES_ROUTE_RE.exec(c.req.path)?.[1] === id) {
     const got = c.get('filesRow') as FilesRowPrefetch | undefined;
     const pre = got?.id === id ? got : undefined;
-    const hit = pre ? pre.hit : sbxRowHeld(auth, id);
-    sbx = await (pre ? pre.row : sbxRowFor(auth, id));
-    filesMark(c, 'row', hit ? 'hit' : pre ? 'prefetch' : 'miss');
+    let source = pre ? (pre.hit ? 'hit' : 'prefetch') : sbxRowHeld(auth, id) ? 'hit' : 'miss';
+    // Through the cache, not the prefetch's own promise: a lifecycle write
+    // here since the request arrived dropped both, and this reads afresh.
+    sbx = await sbxRowFor(auth, id);
+    if (!sbx || sbx.deletedAt || sbx.state !== 'running' || !sbx.internalIp) {
+      sbx = await sandboxRunningRowById(auth, id);
+      source = 'recheck';
+    }
+    filesMark(c, 'row', source);
   } else {
     sbx = await sandboxRunningRowById(auth, id);
     filesMark(c, 'row', 'db');
   }
-  filesOpDesc(c, proxyRouteCached(id) ? 'route-hit' : 'route-miss');
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running' && resumeRequested(c)) {
     const refused = await resumeForCall(c, sbx.id);
@@ -4362,6 +4371,9 @@ async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxR
     await brakeShed('ratelimit');
     return sbxRpcRefusal(c, 'file read');
   }
+  // Only once the caller is proven to own a live sandbox: the address cache is
+  // shared by every caller, so a refusal must not say whether it held one.
+  filesOpDesc(c, proxyRouteCached(sbx.id) ? 'route-hit' : 'route-miss');
   bumpActivity(sbx.id);
   return sbx;
 }
