@@ -374,7 +374,10 @@ export type SweepOutcome = SweepCounters & {
    * is gone. The org was still walked and billed, and nothing was deleted
    * (as with `keep`). Names the first volume and root. The roots involved are
    * left out of their volume's reach record, so every run walks them again
-   * and deletes nothing until the volume is repaired.
+   * and deletes nothing until the volume is repaired. Also set when more
+   * candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not be copied to
+   * trash: the org was still walked and billed, and nothing more was moved or
+   * deleted after that point.
    */
   held?: string;
   /**
@@ -1484,9 +1487,9 @@ async function resolvePacks(
 }
 
 const zero = (): SweepCounters => ({ live: 0, listed: 0, quarantined: 0, skippedRelive: 0, trashDeleted: 0, trashRestored: 0, deletedMissing: 0 });
-/** Lost-bytes candidates one run leaves in place before it treats them as a store failure and aborts. */
+/** Lost-bytes candidates one run leaves in place before it treats them as a store failure and holds its deletes. */
 export const UNREADABLE_MAX = 25;
-/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure. */
+/** Candidate copies that failed only for now, left for the next pass, before one run treats it as a store failure and holds. */
 export const COPY_DEFER_MAX = 25;
 
 /** One org's sweep, shard by shard. Throws on abort; what finished before it is kept in progress. */
@@ -1516,8 +1519,11 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
   const broken = new Map<string, BrokenRoot>();
   /**
    * Why this call deletes nothing, once a live volume's walk could not be
-   * completed (SweepOutcome.held). Set during a walk, so before any pass of
-   * this call quarantines or empties the trash.
+   * completed (SweepOutcome.held): set during a walk, so before any pass of
+   * this call quarantines or empties the trash. Or why it deletes nothing
+   * more, once more candidates than UNREADABLE_MAX or COPY_DEFER_MAX could not
+   * be copied to trash (the store, not one object): set during a pass, after
+   * which no candidate is moved and no trash is emptied.
    */
   let held: string | null = null;
 
@@ -2194,6 +2200,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
           const gonepacks: string[] = [];
           const justQuarantined = new Set<string>();
           const quarantine = async (c: { key: string; kind: ObjKind; sha: string; mtimeMs: number }) => {
+            // Held during this page (the store failing): the rest of it stays where it is.
+            if (held) { counters.kept = (counters.kept ?? 0) + 1; return; }
             const tk = io.trashKey(c.kind, c.sha);
             try {
               await io.copy(c.key, tk);
@@ -2201,20 +2209,23 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
               // A candidate is unreferenced, and nothing is deleted without its copy in trash, so an object
               // whose bytes the store lost is left where it is and counted: one such object used to abort the
               // org's whole pass, every night, its bill unrefreshed and nothing reclaimed. Any other copy
-              // failure still aborts, and so do more than UNREADABLE_MAX of these (that is the store, not one object).
+              // failure still aborts. More than UNREADABLE_MAX of these is the store, not one object: the run
+              // holds (deletes nothing more, as with `keep`) and still walks and bills the org. It aborted
+              // instead, and one lost key range did that every night (prod 2026-12-07..15: Kortix Dev, 29 of
+              // 36 maps under one prefix answered HEAD but no GET, so no volume of the org was measured).
               if (!io.unreadable || !(await io.unreadable(c.key).catch(() => false))) {
                 // A copy that failed only for now leaves the candidate in place for the next pass, the same
                 // way: it is unreferenced, and nothing is deleted without its copy. More than COPY_DEFER_MAX
-                // in one run is the store, not one object, and aborts.
+                // in one run is the store, not one object, and holds the same way.
                 if (!io.transient?.(e)) throw e;
                 counters.copyDeferred = (counters.copyDeferred ?? 0) + 1;
                 console.warn(`[vol-gc] sweep ${label}: ${c.key} not moved to trash this pass (copy failed for now: ${(e as Error)?.message ?? e}); left for the next`);
-                if (counters.copyDeferred > COPY_DEFER_MAX) throw new Error(`${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`);
+                if (counters.copyDeferred > COPY_DEFER_MAX) held ??= `${counters.copyDeferred} candidate copies failed for now in one run: the object store, not one object`;
                 return;
               }
               counters.unreadable = (counters.unreadable ?? 0) + 1;
               console.warn(`[vol-gc] sweep ${label}: ${c.key} is listed but its bytes do not come back (copy: ${(e as Error)?.message ?? e}); left in place`);
-              if (counters.unreadable > UNREADABLE_MAX) throw new Error(`${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`);
+              if (counters.unreadable > UNREADABLE_MAX) held ??= `${counters.unreadable} candidates listed but unreadable in one run: the object store, not one object`;
               return;
             }
             const st = await io.stat(c.key);
@@ -2265,6 +2276,8 @@ export async function sweepSharded(io: SweepIO, opts: SweepOpts): Promise<SweepO
             await drain(page, quarantine);
             if (opts.dryRun || opts.keep || held) return;
             const handle = async (o: SweepListed) => {
+              // Held since this kind's own pass (another kind's copies failing): nothing more is deleted.
+              if (held) return;
               const sha = o.key.slice(o.key.lastIndexOf('/') + 1);
               // What this pass moved to the trash sits there a full window
               // whatever the clocks say.

@@ -764,14 +764,25 @@ describe('a candidate whose bytes the store lost', () => {
     }
   });
 
-  test(`more than UNREADABLE_MAX (${UNREADABLE_MAX}) in one run is the store failing, and aborts`, async () => {
+  // 2026-12-07..15 9SXKPT: 29 of 36 maps under one key prefix answered HEAD but no GET. Past the cap the
+  // org's whole sweep aborted, every night, so none of its volumes was measured.
+  test(`more than UNREADABLE_MAX (${UNREADABLE_MAX}) in one run is the store failing: the run holds its deletes and still bills`, async () => {
     const base = world(9, 40, 20);
     const lost = new Set(candidatesOf(base).slice(0, UNREADABLE_MAX + 1));
     expect(lost.size).toBe(UNREADABLE_MAX + 1);
+    const ref = wholeOrg(clone(base));
     const got = clone(base);
-    await expect(sweepSharded(losing(got, lost, async (k) => lost.has(k)), { ...opts, shards: 1, shardsPerPass: 1 }))
-      .rejects.toThrow('the object store, not one object');
+    // One kind at a time: kinds side by side may empty their trash before another kind's copies fail.
+    const out = await sweepSharded(losing(got, lost, async (k) => lost.has(k)), { ...opts, shards: 1, shardsPerPass: 1, kindParallel: 1 });
+    expect(out.complete).toBe(true);
+    expect(out.held).toContain('the object store, not one object');
+    expect(out.unreadable).toBe(UNREADABLE_MAX + 1);
+    expect(out.kept).toBeGreaterThan(0);                          // the rest stays where it is
+    expect(out.trashDeleted).toBe(0);
+    expect(out.trashRestored).toBe(0);
     for (const k of lost) expect(got.store.has(k)).toBe(true);
+    for (const k of keys(base)) expect(got.store.has(k) || (!k.startsWith('o/trash/') && got.store.has(trashOf(k)))).toBe(true);
+    expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
   });
 });
 
@@ -842,13 +853,28 @@ describe('a candidate whose copy fails only for now', () => {
     }
   });
 
-  test(`more than COPY_DEFER_MAX (${COPY_DEFER_MAX}) in one run is the store failing, and aborts`, async () => {
+  test(`more than COPY_DEFER_MAX (${COPY_DEFER_MAX}) in one run is the store failing: the run holds its deletes and still bills`, async () => {
     const base = world(9, 40, 20);
     const slow = new Set(candidatesOf(base).slice(0, COPY_DEFER_MAX + 1));
     expect(slow.size).toBe(COPY_DEFER_MAX + 1);
+    const ref = wholeOrg(clone(base));
     const got = clone(base);
-    await expect(sweepSharded(timingOut(got, slow, isTimeout), { ...opts, shards: 1, shardsPerPass: 1 }))
-      .rejects.toThrow('the object store, not one object');
+    const one = { ...opts, shards: 1, shardsPerPass: 1, kindParallel: 1 };
+    const out = await sweepSharded(timingOut(got, slow, isTimeout), one);
+    expect(out.complete).toBe(true);
+    expect(out.held).toContain('the object store, not one object');
+    expect(out.copyDeferred).toBe(COPY_DEFER_MAX + 1);
+    expect(out.kept).toBeGreaterThan(0);
+    expect(out.trashDeleted).toBe(0);
+    expect(out.trashRestored).toBe(0);
     for (const k of slow) expect(got.store.has(k)).toBe(true);
+    for (const k of keys(base)) expect(got.store.has(k) || (!k.startsWith('o/trash/') && got.store.has(trashOf(k)))).toBe(true);
+    expect(new Map([...out.bill!].filter(([, b]) => b > 0))).toEqual(ref.bill);
+    // Once the store answers, the next run moves them and empties the trash again.
+    const next = await sweepSharded(timingOut(got, new Set(), isTimeout), { ...one, now: NOW + 1 });
+    expect(next.complete).toBe(true);
+    expect(next.held).toBeUndefined();
+    for (const k of slow) { expect(got.store.has(k)).toBe(false); expect(got.store.has(trashOf(k))).toBe(true); }
+    expect(next.trashDeleted).toBeGreaterThan(0);
   });
 });
