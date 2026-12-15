@@ -478,6 +478,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Sandboxes: burst vCPUs for one org (sandboxBurstVcpusFor): a create of fewer vCPUs that restores a
   // stateful capture gets one taken at this many, charged and weighted as its own size. Unset = off.
   'sandboxBurstVcpus',
+  // Browsers: burst vCPUs for one org's browsers (browserBurstVcpusFor): a browser restored from its platform
+  // template's capture gets one taken at this many, charged, placed and weighted as its own size. Unset = off.
+  'browserBurstVcpus',
   // Billing: one org's monthly usage statement, on or off whatever flags.usage_invoices says (usageInvoicesEnabled, usageInvoices.ts).
   'usageInvoices',
   // Browsers: the region one org's creates land in when they name none (browserRegionFor, api/browsers.ts).
@@ -692,6 +695,12 @@ export function validateOrgOverrides(v: unknown): string | null {
         // A whole number; one outside [SANDBOX_BURST_VCPUS_MIN, SANDBOX_BURST_VCPUS_MAX] is stored but read
         // as off (sandboxBurstVcpusFor). The admin PATCH refuses it outright.
         if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.sandboxBurstVcpus must be a whole number of vCPUs, got ${j(raw)}`;
+        continue;
+      }
+      if (field === 'browserBurstVcpus') {
+        // A whole number; one outside [BROWSER_BURST_VCPUS_MIN, SANDBOX_BURST_VCPUS_MAX] is stored but read
+        // as off (browserBurstVcpusFor). The admin PATCH refuses it outright.
+        if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) return `${at}.browserBurstVcpus must be a whole number of vCPUs, got ${j(raw)}`;
         continue;
       }
       if (field === 'sandboxPreferHostsMinCpu') {
@@ -1478,7 +1487,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.restore_cpu_headroom': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a restore from a stateful capture (restore_clone: every browser create, every warm fork) lets the VM\'s cgroup scope use flags.restore_cpu_headroom_cpus more CPUs than its vCPUs until its memory prefault is done (host-agent restore_cpu_headroom.go), then puts the scope\'s own cap back. The scope\'s cap (vCPUs x 100%) covers the whole hypervisor, and an ondemand restore runs its prefault sweep and fault handler in it beside the vCPUs: on Prod us-node1 (EPYC 7452, 2026-12-14) a 2 vCPU browser\'s scope was throttled in 13 of its first 14 CFS periods, the vCPUs ran ~40% of the 1.28 s prefault, and that is the Chromium start a create\'s first CDP connection waits for (first WebSocket open 780-1030 ms, the second 18-20 ms). The guest sees the same vCPUs. Takes effect on hosts whose agent has restore_cpu_headroom.go; an older agent ignores the field. Per org: limits.org_overrides[org].restoreCpuHeadroom (true/false) wins over this. OFF = every scope keeps its cap through the restore, as before.' },
   'flags.restore_exec_priority': { type: 'boolean', default: false, category: 'flags', description: 'PERF: for the first 10 s after a create restored from a stateful capture (restore_clone: a create from a stateful template, every browser create) is done, each RPC the control plane relays to it (exec, stat, write_file: host-agent vsockrpc.go) raises the VM\'s cgroup scope cpu.weight tenfold (100 per vCPU -> 1000) while it runs, and puts it back when it answers (host-agent exec_priority.go). In a burst the host runs out of CPU: on Prod us-east (c100, 2026-12-14 19:04Z) us-node1 and the OVH host were 95-99% busy for 1.2 s, and a sandbox\'s first command took 400-900 ms where it takes ~100 ms on an idle host, its vCPU runnable but waiting behind the other VMs\' restores and memory prefaults (schedstat run-queue wait 247 ms of 515 ms at the mean on us-node1). With this, what a user waits for runs before background work; the work is the same. The guest sees nothing. Takes effect on hosts whose agent has exec_priority.go; an older agent ignores the field. Per org: limits.org_overrides[org].restoreExecPriority (true/false) wins over this. OFF = every scope keeps its weight, as before.' },
   'flags.restore_holes_native': { type: 'boolean', default: false, category: 'flags', description: 'PERF: a restore from a stateful capture (restore_clone: every browser create, every warm fork) has Cloud Hypervisor register only the data of the snapshot\'s memory image with its userfaultfd (CH patch 0013, host-agent holes_native.go), so the kernel serves every hole (a page the guest never touched before the snapshot: zero) as an ordinary shmem fault, a 2 MiB huge page at a time where the host allows them (PT_GUEST_RAM_THP), instead of the fault handler thread copying zeros into it 4 KiB at a time. A restored guest takes its fresh memory from those holes: on Prod us-node1 (EPYC 7452, 2026-12-15, bpftrace) each browser restore took 4.1-4.6k such handler round trips while Chromium started, plus a 4 KiB nested page fault for each of ~20k pages in that region. Takes effect on hosts whose CH carries 0013 and whose agent has holes_native.go; an older agent ignores the field and an older CH ignores the agent\'s marker. Per org: limits.org_overrides[org].restoreHolesNative (true/false) wins over this. OFF = all of guest RAM is registered and every hole goes through the handler, as before.' },
-  'limits.sandbox_burst_storm_creates': { type: 'number', default: 8, min: 2, max: 1000, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of creates, got ${j(v)}`), category: 'limits', description: 'Burst vCPUs (limits.org_overrides[org].sandboxBurstVcpus) are not given to a create that arrives while this many or more creates of its org, itself included, are under way on its control-plane process (a create storm, createStorm.ts: its create requests in flight, or its creates that arrived in the last 2 s, the larger): it restores the plain capture and its cold boot asks for no burst vCPUs. A loop that creates one sandbox and waits for it before the next is a storm only past this many arrivals in 2 s (creates under 250 ms apart at the default). A burst VM restores more guest vCPUs per create, which costs the storm\'s own time to first exec when 100 arrive at once (Prod bench-lab c100, 2026-12-15: tti score 59.8-72.2 with the burst against 74.7-76.6 without). Single-sandbox workloads create 1 to 5 at a time and keep the burst. Every org without the grant is unaffected.' },
+  'limits.sandbox_burst_storm_creates': { type: 'number', default: 8, min: 2, max: 1000, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of creates, got ${j(v)}`), category: 'limits', description: 'Burst vCPUs (limits.org_overrides[org].sandboxBurstVcpus, and browserBurstVcpus for its browsers) are not given to a create that arrives while this many or more creates of its org, itself included, are under way on its control-plane process (a create storm, createStorm.ts: its create requests in flight, or its creates that arrived in the last 2 s, the larger): it restores the plain capture and its cold boot asks for no burst vCPUs. A loop that creates one sandbox and waits for it before the next is a storm only past this many arrivals in 2 s (creates under 250 ms apart at the default). A burst VM restores more guest vCPUs per create, which costs the storm\'s own time to first exec when 100 arrive at once (Prod bench-lab c100, 2026-12-15: tti score 59.8-72.2 with the burst against 74.7-76.6 without). Single-sandbox workloads create 1 to 5 at a time and keep the burst. Every org without the grant is unaffected.' },
   'flags.restore_cpu_headroom_cpus': { type: 'number', default: 2, min: 1, max: 4, validate: (v) => (Number.isInteger(v) ? null : `must be a whole number of CPUs, got ${j(v)}`), category: 'flags', description: 'The CPUs flags.restore_cpu_headroom adds to a restoring VM\'s scope cap until its prefault is done (host-agent caps it at 4). The prefault sweep and the fault handler used ~1.2 CPUs together in a 2 vCPU browser restore on Prod us-node1 (2026-12-14), so 2 leaves the vCPUs their whole share.' },
   'flags.template_densify': { type: 'boolean', default: false, category: 'flags', description: 'After a template capture, the host rewrites its rootfs as a dense file (host-agent densify.go), so a burst of restores reflinks it in ms instead of queueing on the extent map (Dev: slowest clone 1,290 ms to 14 ms, 19 at once). Costs up to the rootfs size in disk per capture. Per org: limits.org_overrides[org].templateDensify (true/false) wins over this for that org\'s templates; platform templates follow this flag. OFF = captures stay sparse, as before.' },
   'flags.template_compact': { type: 'boolean', default: false, category: 'flags', description: 'PERF: after a template capture, the host rewrites its rootfs compact (host-agent densify.go compact-wanted): every hole kept, each data run in one allocation, so a burst of restores reflinks it in ms instead of queueing on the extent map. Loop XFS 2026-12-12: 1,734 extents to 37, one reflink 172 ms to 2.6 ms. Unlike flags.template_densify it never fills the holes: about no disk beyond the data it rewrites. A capture asked to densify (templateDensify) is densified as before. Per org: limits.org_overrides[org].templateCompact (true/false) wins over this for that org\'s templates; platform templates follow this flag. Captures made before it was on stay as they are until their next capture. OFF = no compact-only captures, as before.' },
@@ -4331,8 +4340,54 @@ export function sandboxBurstStormed(inFlight: number): boolean {
  * fallback, a resize's restart and a failed cold boot's retry. An agent without it boots cpu vCPUs. Never throws.
  */
 export function sandboxBurstColdPayload(orgId: string | null | undefined, cpu: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm'): { cpuMax?: number } {
-  const n = sandboxBurstVcpusFor(orgId);
+  return burstColdPayloadOf(sandboxBurstVcpusFor(orgId), cpu, gpus, runtime);
+}
+
+/** A cold boot's burst ask for a grant of `n` vCPUs, sandbox or browser (sandboxBurstColdPayload's rule): `cpuMax`
+ *  n when it is above cpu, for a microVM without GPUs; nothing otherwise. */
+export function burstColdPayloadOf(n: number, cpu: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm'): { cpuMax?: number } {
   return n > cpu && (runtime ?? 'microvm') === 'microvm' && !((gpus ?? 0) > 0) ? { cpuMax: n } : {};
+}
+
+/** limits.org_overrides[org].browserBurstVcpus's least value: above a browser's own 2 vCPUs (browsers/image.ts
+ *  DEFAULT_BROWSER_VCPU). Its most is SANDBOX_BURST_VCPUS_MAX, the host-agent's ceiling. */
+export const BROWSER_BURST_VCPUS_MIN = 3;
+
+/**
+ * One org's browser burst vCPUs: limits.org_overrides[org].browserBurstVcpus, or 0 (off: unset, out of range,
+ * or a config read that fails). A per-org grant, separate from sandboxBurstVcpus: with N, a browser that
+ * restores its platform template's capture (headless or headful, at the org's browser size) restores the same
+ * template's capture taken at N vCPUs (seedBaker.ts browserBurstSnapshotConfigs) when its host has it. The
+ * guest has N vCPUs; the browser's sandbox row, placement, warm pool, the org's pool and billing keep the
+ * browser's size (2 vCPU), and the host weighs its VM as that size and caps it at N (host-agent cpu_burst.go).
+ * Never throws.
+ */
+export function browserBurstVcpusFor(orgId: string | null | undefined): number {
+  if (!orgId) return 0;
+  try {
+    return browserBurstVcpusOf((cfgJson<Record<string, { browserBurstVcpus?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.browserBurstVcpus);
+  } catch { return 0; }
+}
+
+/** A stored browserBurstVcpus as a grant: the number when in range, else 0 (off). */
+function browserBurstVcpusOf(v: unknown): number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= BROWSER_BURST_VCPUS_MIN && v <= SANDBOX_BURST_VCPUS_MAX ? v : 0;
+}
+
+/**
+ * Every org with browser burst vCPUs, with its browser size (browserVcpuFor): what the seed baker captures a
+ * burst image of, the org's size's platform browser templates (seedBaker.ts browserBurstSnapshotConfigs).
+ * Never throws.
+ */
+export function browserBurstOrgs(): Array<{ orgId: string; vcpus: number; browserVcpu: 2 | 4 }> {
+  let all: Record<string, { browserBurstVcpus?: unknown } | null> = {};
+  try { all = cfgJson<Record<string, { browserBurstVcpus?: unknown } | null>>(K.ORG_OVERRIDES) || {}; } catch { return []; }
+  const out: Array<{ orgId: string; vcpus: number; browserVcpu: 2 | 4 }> = [];
+  for (const [orgId, entry] of Object.entries(all)) {
+    const vcpus = browserBurstVcpusOf(entry?.browserBurstVcpus);
+    if (vcpus > 0) out.push({ orgId, vcpus, browserVcpu: browserVcpuFor(orgId) });
+  }
+  return out;
 }
 
 /**
@@ -5467,6 +5522,13 @@ export async function patchOrgOverride(
     const v = set.sandboxBurstVcpus;
     if (typeof v !== 'number' || !Number.isInteger(v) || v < SANDBOX_BURST_VCPUS_MIN || v > SANDBOX_BURST_VCPUS_MAX) {
       throw new Error(`set.sandboxBurstVcpus must be an integer from ${SANDBOX_BURST_VCPUS_MIN} to ${SANDBOX_BURST_VCPUS_MAX} (unset it to turn burst vCPUs off), got ${JSON.stringify(v)}`);
+    }
+  }
+  // browserBurstVcpusFor reads a value outside the range as off: refused here, as sandboxBurstVcpus is.
+  if (set.browserBurstVcpus !== undefined) {
+    const v = set.browserBurstVcpus;
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < BROWSER_BURST_VCPUS_MIN || v > SANDBOX_BURST_VCPUS_MAX) {
+      throw new Error(`set.browserBurstVcpus must be an integer from ${BROWSER_BURST_VCPUS_MIN} to ${SANDBOX_BURST_VCPUS_MAX} (a browser has 2 vCPUs; unset it to turn browser burst vCPUs off), got ${JSON.stringify(v)}`);
     }
   }
   // browserVcpuFor reads anything but 4 as 2: refused here, so a number stored is the size given.

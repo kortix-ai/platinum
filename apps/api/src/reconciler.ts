@@ -48,7 +48,7 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
-import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
+import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
 import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
@@ -67,7 +67,7 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs, sandboxBurstColdPayload } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
@@ -6042,8 +6042,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           op: 'sandbox.create',
           payload: {
             sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-            // The retry is the create's cold boot again: the org's burst vCPUs (config.ts).
-            ...sandboxBurstColdPayload(row.org_id, row.cpu, row.gpus, row.runtime),
+            // The retry is the create's cold boot again: the org's burst vCPUs for its template (seedBaker.ts).
+            ...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
             kernelPath: (tplRow as any).kernelPath, rootfsPath: (tplRow as any).rootfsPath,
             envVars: row.env_vars ?? {},

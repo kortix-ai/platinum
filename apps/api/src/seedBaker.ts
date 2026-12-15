@@ -15,9 +15,9 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstOrgs, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
+import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
-import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec } from "./browsers/image";
+import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec, type BrowserVcpu } from "./browsers/image";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -316,6 +316,70 @@ export function burstSnapshotConfigs(
   return out;
 }
 
+// ── Browser burst captures (limits.org_overrides[org].browserBurstVcpus) ────
+// The same mechanism for an org's browsers, under its own grant: a browser is a restore of a platform browser
+// template's capture (global, 2 vCPU, 2 GiB), so the burst is that template's capture taken at N vCPUs, baked
+// like the plain one (keepPageCache, the proxy prestart and densify follow the template's name: keepsPageCache),
+// so a burst restore keeps every restored-browser path the plain one has (service.ts restorable, answer-early).
+// Which templates: the current recipes' (CURRENT_BROWSER_TEMPLATES), headless and headful, at the org's browser
+// size (config.ts browserVcpuFor); a previous recipe, a live image or another size restores its plain capture.
+// A platform browser template never takes sandboxBurstVcpus (burstVcpusForTemplate): another org's browser grant
+// bakes the capture, and an org with only the sandbox grant must not restore it.
+
+/** The burst captures `orgs` (config.ts browserBurstOrgs) need of the current platform browser templates among the
+ *  stateful templates `rows`, by name: one per template and N, for a template above whose size N is. Pure. */
+export function browserBurstSnapshotConfigs(
+  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number }>,
+  orgs: Array<{ orgId: string; vcpus: number; browserVcpu: BrowserVcpu }>,
+  cfgOf: (row: any) => SnapshotConfig,
+): Map<string, SnapshotConfig> {
+  const out = new Map<string, SnapshotConfig>();
+  for (const o of orgs) {
+    const names = new Set((Object.keys(BROWSER_KINDS) as Array<keyof typeof BROWSER_KINDS>).map((k) => browserSpec(k, o.browserVcpu).template));
+    for (const t of rows) {
+      if (t.orgId || !names.has(t.name) || !(o.vcpus > t.defaultCpu)) continue;
+      const base = cfgOf(t);
+      const name = burstSnapshotName(base.snapshotName, o.vcpus);
+      if (!out.has(name)) out.set(name, { ...base, snapshotName: name, vcpus: o.vcpus });
+    }
+  }
+  return out;
+}
+
+/** Every burst capture the grants want of `rows`: the sandbox grants' (burstSnapshotConfigs) and the browser
+ *  grants' (browserBurstSnapshotConfigs); one capture per name, whichever grant wants it. */
+export function allBurstSnapshotConfigs(
+  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number }>,
+  cfgOf: (row: any) => SnapshotConfig,
+): Map<string, SnapshotConfig> {
+  return new Map([...burstSnapshotConfigs(rows, sandboxBurstOrgs(), cfgOf), ...browserBurstSnapshotConfigs(rows, browserBurstOrgs(), cfgOf)]);
+}
+
+/** A platform browser template: global, named with a browser prefix (SRSO_BROWSER_PREFIXES: the kinds', the sizes'
+ *  and the live images'). An org's template named like one is not. */
+export function isPlatformBrowserTemplate(t: { name?: string | null; orgId?: string | null }): boolean {
+  const name = t.name;
+  return !t.orgId && typeof name === 'string' && SRSO_BROWSER_PREFIXES.some((p) => name.startsWith(p));
+}
+
+/** The burst vCPUs a create of `tpl` by `orgId` is granted: a platform browser template's from browserBurstVcpus,
+ *  every other template's from sandboxBurstVcpus (config.ts); 0 = none. Never throws. */
+export function burstVcpusForTemplate(orgId: string | null | undefined, tpl: { name?: string | null; orgId?: string | null } | null | undefined): number {
+  return tpl && isPlatformBrowserTemplate(tpl) ? browserBurstVcpusFor(orgId) : sandboxBurstVcpusFor(orgId);
+}
+
+/** What a cold boot of `tpl` by `orgId` at `cpu` vCPUs asks the host for: a platform browser template's
+ *  browserBurstVcpus, every other template's sandboxBurstVcpus (config.ts sandboxBurstColdPayload), as `cpuMax`
+ *  when above cpu, for a microVM without GPUs (config.ts burstColdPayloadOf). Never throws. */
+export function burstColdPayloadFor(
+  orgId: string | null | undefined, tpl: { name?: string | null; orgId?: string | null } | null | undefined,
+  cpu: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm',
+): { cpuMax?: number } {
+  return tpl && isPlatformBrowserTemplate(tpl)
+    ? burstColdPayloadOf(browserBurstVcpusFor(orgId), cpu, gpus, runtime)
+    : sandboxBurstColdPayload(orgId, cpu, gpus, runtime);
+}
+
 /** A host whose agent runs burst VMs (host-agent cpu_burst.go advertises metadata.cpuBurstV): only such a
  *  host bakes a burst capture or is sent one. An older agent drops cpuMax and would run the capture's vCPUs in
  *  the quota of the cpu it was asked for. Register drops the key (api/hosts.ts), so a rollback loses it. */
@@ -405,7 +469,7 @@ async function statefulWarmEligible() {
 export async function refreshStatefulTemplates(): Promise<void> {
   const rows = await db.select().from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
-  const burst = burstNotGivenUp(burstSnapshotConfigs(rows as any[], sandboxBurstOrgs(), statefulCfgFor));
+  const burst = burstNotGivenUp(allBurstSnapshotConfigs(rows as any[], statefulCfgFor));
   const wanted = new Set([...rows.map(t => `stateful-${t.id}`), ...burst.keys()]);
   // An idle snapshot can be evicted while this process stays up. If its
   // template becomes active again, rediscover/rebuild from host inventory.
@@ -527,8 +591,9 @@ export async function desiredSnapshotNames(): Promise<string[]> {
     .from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
   for (const r of rows) names.add(`stateful-${r.id}`);
-  // The burst captures the grants want now (burstSnapshotConfigs); one no grant wants is evicted.
-  for (const n of burstSnapshotConfigs(rows, sandboxBurstOrgs(), (t) => ({ snapshotName: `stateful-${t.id}` }) as SnapshotConfig).keys()) names.add(n);
+  // The burst captures the grants want now, the sandbox grants' and the browser grants' (allBurstSnapshotConfigs);
+  // one no grant wants is evicted.
+  for (const n of allBurstSnapshotConfigs(rows, (t) => ({ snapshotName: `stateful-${t.id}` }) as SnapshotConfig).keys()) names.add(n);
   return [...names];
 }
 

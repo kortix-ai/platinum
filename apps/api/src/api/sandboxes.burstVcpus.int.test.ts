@@ -14,8 +14,11 @@ import { sandboxesRoute } from './sandboxes';
 import { __resetCreateStormForTest, __setStormWindowMsForTest } from '../createStorm';
 
 const pg = intPg();
-let org = '', host = '', tpl = '';
+let org = '', host = '', tpl = '', btpl = '';
 const NAME = `burst-node-${process.pid}`;
+// A platform browser template (global, a browser prefix: seedBaker.ts isPlatformBrowserTemplate) at a browser's
+// 2 vCPU, 2 GiB. The sized prefix, so no browsers/service.ts lookup by prefix (previousTemplate) ever serves it.
+const BROWSER_NAME = `vcpu4-browser-bvcpu-${process.pid}`;
 const keys = [K.ORG_OVERRIDES, K.BILLING_ENFORCED, K.STATEFUL_TEMPLATES, K.COLLAPSE_SPAWN_TX, K.SANDBOX_BURST_STORM_CREATES];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
@@ -23,16 +26,17 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKe
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 
-const create = (cpu = 1, ramMb = 2048) => app.request('/v1/sandboxes', {
+const create = (cpu = 1, ramMb = 2048, template = NAME) => app.request('/v1/sandboxes', {
   method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ template: NAME, cpu, ram_mb: ramMb, disk_gb: 10, wait: false }),
+  body: JSON.stringify({ template, cpu, ram_mb: ramMb, disk_gb: 10, wait: false }),
 });
+const createBrowser = (ramMb = 2048) => create(2, ramMb, BROWSER_NAME);
 const command = async (sbx: string) => (await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${sbx}`)[0];
-async function grant(vcpus: number | null) {
+async function grant(vcpus: number | null, browserVcpus: number | null = null) {
   const base = saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {};
   await setConfig(K.ORG_OVERRIDES, { ...base, [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000,
     spawnRatePerS: 1000, spawnBurst: 1000, spawnIpRatePerS: 1000, spawnIpBurst: 1000,
-    ...(vcpus ? { sandboxBurstVcpus: vcpus } : {}) } }, 'burst-test');
+    ...(vcpus ? { sandboxBurstVcpus: vcpus } : {}), ...(browserVcpus ? { browserBurstVcpus: browserVcpus } : {}) } }, 'burst-test');
 }
 async function inventory(names: string[], cpuBurstV: number | null = 1) {
   await pg`UPDATE hosts SET metadata = ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3,
@@ -50,7 +54,10 @@ beforeAll(async () => {
   await pg`UPDATE hosts SET proxy_reachable = true WHERE id = ${host}`;
   await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, org_id, manifest_s3_key, capture, capture_condition, created_at)
            VALUES (${tpl}, ${NAME}, 'v1', '/x/vmlinux', ${`/x/${tpl}/rootfs.ext4`}, 1, 2048, 10, 'ready', ${org}, ${`templates/${tpl}/manifest.json`}, 'stateful', ${pg.json({ cmd: 'true' })}, now())`;
-  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
+  btpl = `tpl_bvcpub_${process.pid}`;
+  await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, org_id, manifest_s3_key, capture, capture_condition, created_at)
+           VALUES (${btpl}, ${BROWSER_NAME}, 'v1', '/x/vmlinux', ${`/x/${btpl}/rootfs.ext4`}, 2, 2048, 10, 'ready', NULL, ${`templates/${btpl}/manifest.json`}, 'stateful', ${pg.json({ cmd: 'true' })}, now())`;
+  saved =await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.BILLING_ENFORCED, true, 'burst-test');
   // The other cases create one after another, quickly: never a storm for them (the storm case sets its own).
   await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');
@@ -68,7 +75,7 @@ afterAll(async () => {
     }
     await t`DELETE FROM sandbox_spawn_admissions WHERE org_id = ${org}`;
     await t`DELETE FROM sandboxes WHERE org_id = ${org}`;
-    await t`DELETE FROM templates WHERE id = ${tpl}`;
+    await t`DELETE FROM templates WHERE id IN (${tpl}, ${btpl})`;
     await t`DELETE FROM hosts WHERE id = ${host}`;
     await t`DELETE FROM credit_accounts WHERE org_id = ${org}`;
   });
@@ -187,6 +194,103 @@ dbTest('a create storm gets no burst vCPUs past the storm size; a lone create af
       expect([label, (await command(lb.id)).payload?.cpuMax]).toEqual([label, 4]);
       await Bun.sleep(500);
     }
+  } finally {
+    __setStormWindowMsForTest(null);
+    await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');
+  }
+});
+
+// BROWSER burst vCPUs (config.ts browserBurstVcpusFor, seedBaker.ts burstVcpusForTemplate): a create of a platform
+// browser template (what browsers/service.ts sends through this route) restores the template's capture taken at N
+// under the org's browser grant, charged and placed at the browser's 2 vCPUs. The sandbox grant never bursts a
+// browser, even on a host that has the burst capture (baked for another org's browser grant), and the browser grant
+// never bursts a sandbox.
+for (const collapse of [false, true]) dbTest(`a browser restores its template's burst capture under the browser grant only, charged as 2 vCPUs (collapse_spawn_tx ${collapse})`, async () => {
+  await setConfig(K.COLLAPSE_SPAWN_TX, collapse, 'burst-test');
+  const plain = `stateful-${btpl}`, burst = `stateful-${btpl}-vcpu4`;
+  const seen: Record<string, { op: string; templateName: unknown; cpuMax: unknown; cpu: unknown }> = {};
+  for (const [label, sbxGrant, brGrant, names, cap] of [
+    ['browser grant, host has the burst capture', null, 4, [plain, burst], 1],
+    ['browser grant, host has only the plain capture', null, 4, [plain], 1],
+    ['browser grant, host agent without cpuBurstV', null, 4, [plain, burst], null],
+    ['sandbox grant only, host has the burst capture', 4, null, [plain, burst], 1],
+    ['both grants, host has the burst capture', 8, 4, [plain, burst], 1],
+    ['not granted', null, null, [plain, burst], 1],
+  ] as const) {
+    await grant(sbxGrant, brGrant);
+    await inventory([...names], cap);
+    const before = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    const r = await createBrowser(); const body = await r.json() as any;
+    expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
+    const cmd = await command(body.id);
+    const [row] = await pg`SELECT cpu, ram_mb FROM sandboxes WHERE id = ${body.id}`;
+    const after = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    expect([label, row.cpu, row.ram_mb, after - before]).toEqual([label, 2, 2048, 2]);
+    seen[label] = { op: cmd.op, templateName: cmd.payload?.templateName, cpuMax: cmd.payload?.cpuMax, cpu: cmd.payload?.cpu };
+  }
+  expect(seen).toEqual({
+    'browser grant, host has the burst capture': { op: 'sandbox.restore_clone', templateName: burst, cpuMax: 4, cpu: 2 },
+    'browser grant, host has only the plain capture': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 2 },
+    'browser grant, host agent without cpuBurstV': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 2 },
+    'sandbox grant only, host has the burst capture': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 2 },
+    'both grants, host has the burst capture': { op: 'sandbox.restore_clone', templateName: burst, cpuMax: 4, cpu: 2 },
+    'not granted': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 2 },
+  });
+  // The browser grant never bursts the org's own sandbox template.
+  await grant(null, 4);
+  await inventory([`stateful-${tpl}`, `stateful-${tpl}-vcpu4`, plain, burst]);
+  const r = await create(); const body = await r.json() as any;
+  expect(r.status).toBe(201);
+  const cmd = await command(body.id);
+  expect([cmd.op, cmd.payload?.templateName, cmd.payload?.cpuMax]).toEqual(['sandbox.restore_clone', `stateful-${tpl}`, undefined]);
+});
+
+// A browser's cold boot (no capture at the asked size) asks for the browser grant's vCPUs, never the sandbox
+// grant's; a browser restore's cold fallback carries them too.
+dbTest('a browser\'s cold boot asks for the browser grant\'s vCPUs only', async () => {
+  const plain = `stateful-${btpl}`;
+  await inventory([plain]);
+  const seen: Record<string, unknown> = {};
+  for (const [label, sbxGrant, brGrant, ramMb] of [
+    ['browser grant, cold (no capture at 4096 MB)', null, 4, 4096],
+    ['sandbox grant only, cold', 4, null, 4096],
+    ['browser grant, plain restore', null, 4, 2048],
+    ['sandbox grant only, plain restore', 4, null, 2048],
+  ] as const) {
+    await grant(sbxGrant, brGrant);
+    const r = await createBrowser(ramMb); const body = await r.json() as any;
+    expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
+    const cmd = await command(body.id);
+    seen[label] = { op: cmd.op, cpu: cmd.payload?.cpu, cpuMax: cmd.payload?.cpuMax, fallbackCpuMax: cmd.payload?.coldFallback?.cpuMax };
+  }
+  expect(seen).toEqual({
+    'browser grant, cold (no capture at 4096 MB)': { op: 'sandbox.create', cpu: 2, cpuMax: 4, fallbackCpuMax: undefined },
+    'sandbox grant only, cold': { op: 'sandbox.create', cpu: 2, cpuMax: undefined, fallbackCpuMax: undefined },
+    'browser grant, plain restore': { op: 'sandbox.restore_clone', cpu: 2, cpuMax: undefined, fallbackCpuMax: 4 },
+    'sandbox grant only, plain restore': { op: 'sandbox.restore_clone', cpu: 2, cpuMax: undefined, fallbackCpuMax: undefined },
+  });
+});
+
+// The storm gate holds for browsers: a burst of browser creates past limits.sandbox_burst_storm_creates gets no
+// burst vCPUs, exactly as sandbox creates do (browser creates come through this route and its storm count).
+dbTest('a storm of browser creates gets no burst vCPUs past the storm size; a lone one after it does', async () => {
+  const plain = `stateful-${btpl}`, burst = `stateful-${btpl}-vcpu4`;
+  await grant(null, 4);
+  await inventory([plain, burst]);
+  await setConfig(K.SANDBOX_BURST_STORM_CREATES, 3, 'burst-test');
+  __setStormWindowMsForTest(400);
+  __resetCreateStormForTest();
+  try {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => createBrowser()));
+    const bodies = await Promise.all(rs.map((r) => r.json() as Promise<any>));
+    rs.forEach((r, i) => expect(r.status, `${i}: ${JSON.stringify(bodies[i])}`).toBe(201));
+    const cmds = await Promise.all(bodies.map((b) => command(b.id)));
+    expect(cmds.every((c: any) => c.op === 'sandbox.restore_clone')).toBe(true);
+    expect([cmds.filter((c: any) => c.payload?.cpuMax === 4).length, cmds.filter((c: any) => c.payload?.templateName === burst).length]).toEqual([2, 2]);
+    await Bun.sleep(500);
+    const lone = await createBrowser(); const lb = await lone.json() as any;
+    expect(lone.status).toBe(201);
+    expect((await command(lb.id)).payload?.cpuMax).toBe(4);
   } finally {
     __setStormWindowMsForTest(null);
     await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');

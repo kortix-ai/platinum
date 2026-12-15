@@ -105,7 +105,12 @@ test('a template rebuild drops every burst capture of it a host reports, and not
 test('the keep-list and the bake loop carry the burst captures; the builder boots at their vCPUs', () => {
   const src = readFileSync(join(import.meta.dir, 'seedBaker.ts'), 'utf8');
   const desired = src.slice(src.indexOf('export async function desiredSnapshotNames('));
-  expect(desired.slice(0, 1500)).toContain('burstSnapshotConfigs(rows, sandboxBurstOrgs()');
+  expect(desired.slice(0, 1500)).toContain('allBurstSnapshotConfigs(rows,');
+  const all = src.slice(src.indexOf('export function allBurstSnapshotConfigs('), src.indexOf('export function allBurstSnapshotConfigs(') + 500);
+  expect(all).toContain('burstSnapshotConfigs(rows, sandboxBurstOrgs(), cfgOf)');
+  expect(all).toContain('browserBurstSnapshotConfigs(rows, browserBurstOrgs(), cfgOf)');
+  const refresh = src.slice(src.indexOf('export async function refreshStatefulTemplates('));
+  expect(refresh.slice(0, 600)).toContain('burstNotGivenUp(allBurstSnapshotConfigs(rows as any[], statefulCfgFor))');
   expect(src).toContain('...statefulResolved.values(), ...burstResolved.values()]');
   const build = src.slice(src.indexOf('async function buildSnapshotTemplate('));
   expect(build).toContain('const builderCpu = cfg.vcpus ?? cfg.cpu;');
@@ -126,12 +131,12 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
   const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,', at));
   expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
-  expect(src).toContain("coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
+  expect(src).toContain("coldBurstN = burstStormed ? 0 : burstColdPayloadFor(auth.orgId, tpl, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
   // A resize's restart and a failed cold boot's retry boot the grant too.
   const rb = src.slice(src.indexOf("op: 'sandbox.resize_boot'"));
-  expect(rb.slice(0, 600)).toContain('...sandboxBurstColdPayload(sbx.orgId, newCpu, sbx.gpus, (sbx as any).runtime),');
+  expect(rb.slice(0, 600)).toContain('...burstColdPayloadFor(sbx.orgId, tpl, newCpu, sbx.gpus, (sbx as any).runtime),');
   const rec = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
-  expect(rec).toContain('...sandboxBurstColdPayload(row.org_id, row.cpu, row.gpus, row.runtime),');
+  expect(rec).toContain('...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),');
   // Only a restore the host has the burst capture for, decided after useRestore.
   const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
   expect(gate.slice(0, 400)).toContain('if (useRestore && burstWant && hostHasBurst) {');
@@ -200,7 +205,7 @@ test('a create storm: the org\'s create requests in flight here, from arrival to
   expect([sandboxBurstStormed(2), sandboxBurstStormed(3)]).toEqual([false, true]);
   const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
   expect(src).toContain("const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);");
-  expect(src).toContain('const orgBurstN = burstStormed ? 0 : sandboxBurstVcpusFor(auth.orgId);');
-  expect(src).toContain('coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(');
+  expect(src).toContain('const orgBurstN = burstStormed ? 0 : burstVcpusForTemplate(auth.orgId, tpl);');
+  expect(src).toContain('coldBurstN = burstStormed ? 0 : burstColdPayloadFor(');
   expect(src).toContain('try { await next(); } finally { req.end(); }');
 });

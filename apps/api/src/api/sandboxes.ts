@@ -59,7 +59,7 @@ import {
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
-import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostCanBurst } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostCanBurst, burstVcpusForTemplate, burstColdPayloadFor } from '../seedBaker';
 import { noteCreateRequest } from '../createStorm';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -116,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -7705,15 +7705,19 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // rolled back below it loses it (hosts.ts).
       // A create storm (sandboxBurstStormed: this org's creates under way here, from memory) gets no burst
       // vCPUs: neither the burst capture nor a cold boot's cpuMax. Below it, as granted.
+      // A browser (a platform browser template: browsers/service.ts creates through this route, so its creates
+      // count in the storm too) takes the org's browserBurstVcpus, never sandboxBurstVcpus: a browser
+      // template's burst capture exists on a host once any org has the browser grant, and only an org with
+      // that grant restores it (seedBaker.ts burstVcpusForTemplate, browserBurstSnapshotConfigs).
       const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);
-      const orgBurstN = burstStormed ? 0 : sandboxBurstVcpusFor(auth.orgId);
+      const orgBurstN = burstStormed ? 0 : burstVcpusForTemplate(auth.orgId, tpl);
       const burstN = cfg ? orgBurstN : 0;
       const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
       // The same grant on a cold boot (no capture matches the asked size, or a restore falls back): the host
       // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
       // coldBurstFloor). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
       // vCPUs, so no host capability gate is needed here.
-      coldBurstN = burstStormed ? 0 : sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;
+      coldBurstN = burstStormed ? 0 : burstColdPayloadFor(auth.orgId, tpl, body.cpu, body.gpus, runtime).cpuMax ?? 0;
       let hostHasBurst = false;
       burst = null;
       if (cfg) {
@@ -12357,8 +12361,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         payload: {
           sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
           vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath,
-          // A resize's restart is a cold boot: the org's burst vCPUs, as its create had (config.ts).
-          ...sandboxBurstColdPayload(sbx.orgId, newCpu, sbx.gpus, (sbx as any).runtime),
+          // A resize's restart is a cold boot: the org's burst vCPUs for its template, as its create had (seedBaker.ts).
+          ...burstColdPayloadFor(sbx.orgId, tpl, newCpu, sbx.gpus, (sbx as any).runtime),
         },
       });
     } catch (e: any) {

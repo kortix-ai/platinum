@@ -182,3 +182,16 @@ dbTest('sandboxBurstVcpus is taken from 2 to 8 vCPUs only, and unset turns it of
   await patchOrgOverride(OTHER, { unset: ['sandboxBurstVcpus'] }, 'test');
   expect([current()[OTHER].sandboxBurstVcpus, current()[ORG].futureField]).toEqual([undefined, 'must-survive']);
 });
+
+// Browser burst vCPUs (config.ts browserBurstVcpusFor) read anything outside 3..8 as off (2 is a browser's own size):
+// the PATCH refuses it, so a number stored is the burst given, and unsetting it is the way off.
+dbTest('browserBurstVcpus is taken from 3 to 8 vCPUs only, and unset turns it off', async () => {
+  for (const bad of [0, 2, 9, 3.5, '4']) {
+    await expect(patchOrgOverride(OTHER, { set: { browserBurstVcpus: bad } }, 'test')).rejects.toThrow('browserBurstVcpus must be an integer from 3 to 8');
+  }
+  expect(current()[OTHER].browserBurstVcpus).toBeUndefined();
+  await patchOrgOverride(OTHER, { set: { browserBurstVcpus: 4 } }, 'test');
+  expect(current()[OTHER].browserBurstVcpus).toBe(4);
+  await patchOrgOverride(OTHER, { unset: ['browserBurstVcpus'] }, 'test');
+  expect([current()[OTHER].browserBurstVcpus, current()[ORG].futureField]).toEqual([undefined, 'must-survive']);
+});
