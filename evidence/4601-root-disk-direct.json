@@ -1,0 +1,152 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "root-disk-direct",
+  "pr": 4601,
+  "commit": "a5ba4ed1e680fd32503d598621d5dbbbbf0e8221",
+  "claim": "With flags.root_disk_direct a sandbox root disk is opened with direct I/O: the rootfs bench's 256 MiB write + sync measured 232 -> 289 MB/s on a Dev XFS over a real disk, fsync durability unchanged.",
+  "metrics": [
+    {
+      "name": "Prod OVH us-east host (Ryzen 9950X3D, 2x Micron 7450 RAID0): bench seq write, buffered",
+      "unit": "MB/s median",
+      "before": 829,
+      "n": 3,
+      "where": "prod",
+      "source": "read-only bench-lab sandbox (node22-us, 1 vCPU), 2026-12-15 ~12:50Z: the bench's exact commands n=3, then head, sync and /proc/diskstats flush time split apart (scratch tail/rootdisk/bench_guest.sh, breakdown.sh, flushcost.sh); runs 675/829/905; head 94-108 ms, sync 206-208 ms, host flush 143-152 ms"
+    },
+    {
+      "name": "Prod us-node1 (EPYC 7452, 2x KC3000 RAID0): bench seq write, buffered",
+      "unit": "MB/s median",
+      "before": 848,
+      "n": 3,
+      "where": "prod",
+      "source": "read-only bench-lab sandbox (node22-us, 1 vCPU), 2026-12-15 ~12:50Z: the bench's exact commands n=3, then head, sync and /proc/diskstats flush time split apart (scratch tail/rootdisk/bench_guest.sh, breakdown.sh, flushcost.sh); runs 705/848/887; head 233-241 ms (page-cache fill), sync 58-61 ms, host flush 32-33 ms"
+    },
+    {
+      "name": "Prod us-node1: bench small files, buffered (4.2 ms/op: 3 spawns at 0.53 ms, a sync of 3 flushes)",
+      "unit": "ops/s median",
+      "before": 260,
+      "n": 3,
+      "where": "prod",
+      "source": "read-only bench-lab sandbox (node22-us, 1 vCPU), 2026-12-15 ~12:50Z: the bench's exact commands n=3, then head, sync and /proc/diskstats flush time split apart (scratch tail/rootdisk/bench_guest.sh, breakdown.sh, flushcost.sh); OVH host 1,138-1,156 ops/s with 0.2 ms spawns"
+    },
+    {
+      "name": "Dev: bench seq write, direct off -> on, data-root XFS on a direct-I/O loop over SATA RAID1",
+      "unit": "MB/s median",
+      "before": 232,
+      "n": 5,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 289
+    },
+    {
+      "name": "Dev: bench small files, the same disks",
+      "unit": "ops/s median",
+      "before": 49,
+      "n": 5,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 44
+    },
+    {
+      "name": "Dev: bench seq write, direct off -> on, the same XFS on a RAM-backed direct-I/O loop",
+      "unit": "MB/s median",
+      "before": 479,
+      "n": 4,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 615
+    },
+    {
+      "name": "Dev: bench small files, the RAM-backed disks",
+      "unit": "ops/s median",
+      "before": 128,
+      "n": 4,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 141
+    },
+    {
+      "name": "Dev: bench seq write, direct off -> on, a clone on Dev's own data root (XFS on a buffered loop file)",
+      "unit": "MB/s median",
+      "before": 168,
+      "n": 4,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 166
+    },
+    {
+      "name": "Dev: bench small files, Dev's own data root",
+      "unit": "ops/s median",
+      "before": 32,
+      "n": 4,
+      "where": "dev",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)",
+      "after": 35
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/root_disk_direct_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'TestRootDisk|TestBufferRootDisk|TestDiskSpecIsMultiQueue|TestRestoreRewritesApplyTheHostFlags' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Call sites removed (startVM spec, both restore rewrites, both captures, heartbeat note): 4 of 8 TestRootDiskDirectSnapConfigRewrites subtests fail ('clone restore (patchSnapshotConfig): root disk direct = false, want true'); TestRootDiskDirectWiring fails ('a stop snapshot must store its root disk buffered')."
+    },
+    {
+      "id": "apps/api/src/api/hosts.root-disk-direct.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bash scripts/test-files.sh on a migrated Postgres 16 (bun 1.4.2): 1 pass, 6 expects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the rootDiskDirect line removed from api/hosts.ts: (fail) off by default, then exactly the stored value: Expected false, Received undefined."
+    },
+    {
+      "id": "verify/giga/checks_root_disk_direct.py::storage.root_disk_direct",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_root_disk_direct (13 tests: the probes run on this machine, the check end to end against a fake control plane and guest)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a fake agent that shows the guest 4 KiB sectors once direct the check fails 'logical block size is 4096, not 512'; against one that loses files flushed before a mode switch it fails 'read back as'; both put the flag back."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "a5ba4ed1e680fd32503d598621d5dbbbbf0e8221",
+      "result": "pass",
+      "detail": "On this commit: root disk Go tests pass (go1.26.10); CI cmd-rest go test ok (190 s); go vet, gofmt clean; apps/api tsc exit 0, config tests 40 pass (bun 1.4.2); heartbeat int test 1 pass on Postgres 16; bun 1.3.14 infra/ci 141 pass; all 175 verify/giga test modules pass (the new one 13 tests).",
+      "source": "commands in tests[]; apps/api bun x tsc --noEmit; bun test src/config.validate.test.ts src/config.secretRedaction.test.ts; bun 1.3.14 test infra/ci; the tests.yml giga module loop"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "a5ba4ed1e680fd32503d598621d5dbbbbf0e8221",
+      "result": "pass",
+      "detail": "The root disk spec this commit builds with the flag on (direct=on, all else as before) against the same spec without it on a Dev host, the bench's exact commands, every write and sync exit 0: seq write 232 -> 289 MB/s on XFS over a real block device, 479 -> 615 on RAM, 168 -> 166 on Dev's buffered-loop data root. The agent's statx probe reports 512/512 there; xfs_io dioattr 0x200/512 on Dev and both us-east hosts.",
+      "source": "Dev host 51.159.110.159 (2x SATA SSD RAID1), 2026-12-15 12:50-13:40Z: per arm a fresh reflink clone of the bench template rootfs (+64 MB journal) hot-plugged into a running guest with ch-remote add-disk image_type=raw,num_queues=2,queue_size=256,direct=off|on and the guest's disk limiter, mounted ext4, then the rootfs bench's exact seq-write and small-files commands (head -c + sync); arms alternated (scratch tail/rootdisk/ab_run*.sh)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the flag itself on Dev (on vs off, fresh sandboxes from the bench template)",
+      "why": "Dev runs main until this merges (deploy-hosts rolls Dev from main); measured after merge and posted on the PR"
+    },
+    {
+      "what": "the effect on the Prod rootfs score",
+      "why": "needs this agent on the Prod hosts and the flag on, Production changes for the owner. us-node1's seq write is bound by the guest's page-cache fill and its small files by spawns and flushes on a volatile-cache drive, which this does not change"
+    },
+    {
+      "what": "dynamic check storage.root_disk_direct live",
+      "why": "runs on the lane's per-PR dynamic run of this head and in the pre-prod gate; not run by hand"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    }
+  ],
+  "rollback": "flags.root_disk_direct false (the default): every root disk is buffered again from its next boot, restore or resume, including ones captured while it was on; or revert (no migration). Turn the flag off and let it reach the hosts before reverting: an agent keeps the last value it was told.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/root_disk_direct.go",
+    "verify/giga/checks_root_disk_direct.py"
+  ]
+}
