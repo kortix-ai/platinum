@@ -30,7 +30,10 @@ package main
 //   - a live resize keeps the burst: N is the VM's burst FLOOR, kept in the
 //     record whatever its charge. Resized to c it runs max(c, N) vCPUs,
 //     weighted as c (live_resize.go), so it never drops below the N it booted
-//     with, also after a resize to N or past it and back.
+//     with, also after a resize to N or past it and back. A revoked grant
+//     changes new creates and later cold boots the control plane makes; a
+//     running or stopped sandbox keeps its floor (its record, its stop meta)
+//     until it is deleted.
 //   - an agent restart: the record below gives an adopted VM its charge back.
 //     Without it CH's own count (its threads) would become its charge, and its
 //     next memory stop would weigh it at its threads.
