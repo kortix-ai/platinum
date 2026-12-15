@@ -23,8 +23,13 @@ package main
 //   - restore_clone: the payload's cpuMax, at most the capture's vCPUs.
 //   - stop with memory: stop-meta.json keeps cpu_max; the resume and a memory
 //     clone of the stopped sandbox restore it, at most the image's vCPUs.
-//   - every cold boot (create, disk-only stop, a user snapshot) boots at its
-//     charge: no burst.
+//   - a cold boot of a create that asks for it (sandbox.create cpuMax, the
+//     same grant): it boots with that many vCPUs, at most burstMaxVcpus and the
+//     host's own CPUs (coldBurstThreads). Every other cold boot (a disk-only
+//     stop, a user snapshot, a resize's restart) boots at its charge.
+//   - a live resize keeps the burst: a VM charged c with threads N resized to
+//     c' runs max(c', N) vCPUs, weighted as c' (live_resize.go). It never
+//     drops below the vCPUs it booted with while it bursts.
 //   - an agent restart: the record below gives an adopted VM its charge back.
 //     Without it CH's own count (its threads) would become its charge, and its
 //     next memory stop would weigh it at its threads.
@@ -43,6 +48,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +65,41 @@ const cpuBurstWireVersion = 1
 
 // vmCPUMax: sandboxID -> the VM's threads, held only while above its charge.
 var vmCPUMax sync.Map
+
+// burstAsk: sandboxID -> the vCPUs its create asked a cold boot for
+// (sandbox.create cpuMax), held only while that create runs.
+var burstAsk sync.Map
+
+// noteBurstAsk records (cpuMax > 0) or forgets a create's burst ask.
+func noteBurstAsk(sandboxID string, cpuMax int) {
+	if cpuMax > 0 {
+		burstAsk.Store(sandboxID, cpuMax)
+	} else {
+		burstAsk.Delete(sandboxID)
+	}
+}
+
+// burstAskFor is the burst a running create asked for (0: none).
+func burstAskFor(sandboxID string) int {
+	if v, ok := burstAsk.Load(sandboxID); ok {
+		n, _ := v.(int)
+		return n
+	}
+	return 0
+}
+
+// burstHostCPUs is this host's CPU count, a cold boot's ceiling (a test seam).
+var burstHostCPUs = runtime.NumCPU
+
+// coldBurstThreads is the vCPUs a cold boot charged cpu boots with when its
+// create asked for cpuMax: at most burstMaxVcpus and the host's own CPUs, and
+// cpu for a boot with GPUs or one that does not burst.
+func coldBurstThreads(cpu, cpuMax, gpus, hostCPUs int) int {
+	if gpus > 0 {
+		return cpu
+	}
+	return burstThreads(cpu, cpuMax, hostCPUs)
+}
 
 // burstRecordDir holds one record per burst VM, named by sandbox: "<cpu> <cpuMax>".
 func burstRecordDir() string { return filepath.Join(dataRoot, "cpu-burst") }

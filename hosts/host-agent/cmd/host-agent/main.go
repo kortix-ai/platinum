@@ -2982,6 +2982,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// for warm-pool builders, whose snapshot every clone inherits.
 			// Absent means this host's PT_LIVE_RESIZE decides.
 			LiveResize *bool `json:"liveResize,omitempty"`
+			// Burst vCPUs (CP sandboxBurstVcpus, cpu_burst.go): the guest boots with
+			// this many vCPUs, weighted as cpu and capped at them. Absent = 0 = cpu
+			// vCPUs, as before.
+			CpuMax int `json:"cpuMax,omitempty"`
 			// Scratch disk (scratch_disk.go): made or kept before the boot,
 			// attached by startVMAt, mounted at /scratch once the guest answers.
 			Scratch *scratchSpec `json:"scratch,omitempty"`
@@ -3006,6 +3010,10 @@ func handle(ctx context.Context, c hostCommand) {
 			volCarryTake = volCarryReports(p.SandboxID)
 		}
 		noteLiveResizeOptOut(p.SandboxID, p.LiveResize != nil && !*p.LiveResize)
+		// Burst vCPUs for this create's cold boot (cpu_burst.go): read by startVMAt,
+		// forgotten when the create ends, so no other boot of the sandbox takes it.
+		noteBurstAsk(p.SandboxID, p.CpuMax)
+		defer noteBurstAsk(p.SandboxID, 0)
 		// The create's start trace (createtrace.go), from when the handler got
 		// the command; it rides back on this create's completion.
 		traceCreateBegin(p.SandboxID, t0)
@@ -5894,9 +5902,13 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		}
 	}
 	vmsMu.Unlock()
-	// A cold boot has exactly cpu vCPUs: no burst (cpu_burst.go), whatever an
-	// earlier restore of this sandbox had.
-	clearVMCPUMax(sandboxID)
+	// A cold boot has cpu vCPUs, or the burst its create asked for
+	// (cpu_burst.go): bootCPU vCPUs, weighted as cpu and capped at them. Any
+	// earlier restore's burst is replaced.
+	bootCPU := setVMCPUMax(sandboxID, cpu, coldBurstThreads(cpu, burstAskFor(sandboxID), gpus, burstHostCPUs()))
+	if bootCPU > cpu {
+		log.Printf("[host-agent] %s cold boot: burst VM, %d vCPU threads charged as %d", sandboxID, bootCPU, cpu)
+	}
 
 	// Pre-flight: kernel + rootfs must exist on THIS host. Templates are
 	// host-local in v1; the scheduler doesn't know which hosts have which
@@ -6319,7 +6331,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
 	// Live-resize headroom for this cold boot, or nil (live_resize.go).
-	liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)
+	liveBoot := liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)
 	if liveBoot != nil {
 		log.Printf("[host-agent] %s boot with live-resize headroom: max %d vCPU, %d..%d MB (%d MB plugged at boot)",
 			sandboxID, liveBoot.MaxCPU, liveBoot.BootRamMb, liveBoot.maxRamMb(), liveBoot.PluggedMb)
@@ -6371,7 +6383,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		// chCPUsArg/chMemoryArg add max= and a virtio-mem region when this boot
 		// gets live-resize headroom (live_resize.go, PT_LIVE_RESIZE); otherwise
 		// they are byte-for-byte the historical flags.
-		"--cpus", chCPUsArg(cpu, liveBoot),
+		"--cpus", chCPUsArg(bootCPU, liveBoot),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", chMemoryArg(ramMb, liveBoot),
@@ -6456,7 +6468,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
-		liveRange: liveResizeRangeOfBoot(cpu, ramMb, liveBoot),
+		liveRange: liveResizeRangeOfBoot(bootCPU, ramMb, liveBoot),
 	}
 	vmsMu.Unlock()
 	wakePeerReconcileIfMember(sandboxID)

@@ -22,9 +22,9 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, apiKe
 app.route('/v1/sandboxes', sandboxesRoute);
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 
-const create = () => app.request('/v1/sandboxes', {
+const create = (cpu = 1, ramMb = 2048) => app.request('/v1/sandboxes', {
   method: 'POST', headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ template: NAME, cpu: 1, ram_mb: 2048, disk_gb: 10, wait: false }),
+  body: JSON.stringify({ template: NAME, cpu, ram_mb: ramMb, disk_gb: 10, wait: false }),
 });
 const command = async (sbx: string) => (await pg`SELECT op, payload FROM host_commands WHERE sandbox_id = ${sbx}`)[0];
 async function grant(vcpus: number | null) {
@@ -107,5 +107,38 @@ for (const collapse of [false, true]) dbTest(`a granted org restores the burst c
     'granted 2, host has only a capture at 4': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
     'granted, host agent without cpuBurstV': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
     'not granted': { op: 'sandbox.restore_clone', templateName: plain, cpuMax: undefined, cpu: 1 },
+  });
+});
+
+// The same grant on a cold boot: a size no capture matches boots cold, and its create asks the host for the
+// grant's vCPUs (cpuMax); a restore's cold fallback carries them too. The row and the host's allocation stay
+// at the asked cpu.
+dbTest('a granted org\'s cold boot asks for its burst vCPUs; the row and the allocation keep the asked cpu', async () => {
+  const plain = `stateful-${tpl}`;
+  await inventory([plain]);
+  const seen: Record<string, unknown> = {};
+  for (const [label, vcpus, cpu, ramMb] of [
+    ['granted, cold (no capture at 4096 MB)', 4, 1, 4096],
+    ['granted, cold at 2 vCPUs', 4, 2, 4096],
+    ['granted, cold at the grant', 4, 4, 4096],
+    ['not granted, cold', null, 1, 4096],
+    ['granted, plain restore', 4, 1, 2048],
+  ] as const) {
+    await grant(vcpus);
+    const before = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    const r = await create(cpu, ramMb); const body = await r.json() as any;
+    expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
+    const cmd = await command(body.id);
+    const [row] = await pg`SELECT cpu FROM sandboxes WHERE id = ${body.id}`;
+    const after = (await pg`SELECT cpu_allocated::int AS cpu FROM hosts WHERE id = ${host}`)[0].cpu as number;
+    expect([label, row.cpu, after - before]).toEqual([label, cpu, cpu]);
+    seen[label] = { op: cmd.op, cpu: cmd.payload?.cpu, cpuMax: cmd.payload?.cpuMax, fallbackCpuMax: cmd.payload?.coldFallback?.cpuMax };
+  }
+  expect(seen).toEqual({
+    'granted, cold (no capture at 4096 MB)': { op: 'sandbox.create', cpu: 1, cpuMax: 4, fallbackCpuMax: undefined },
+    'granted, cold at 2 vCPUs': { op: 'sandbox.create', cpu: 2, cpuMax: 4, fallbackCpuMax: undefined },
+    'granted, cold at the grant': { op: 'sandbox.create', cpu: 4, cpuMax: undefined, fallbackCpuMax: undefined },
+    'not granted, cold': { op: 'sandbox.create', cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined },
+    'granted, plain restore': { op: 'sandbox.restore_clone', cpu: 1, cpuMax: undefined, fallbackCpuMax: 4 },
   });
 });

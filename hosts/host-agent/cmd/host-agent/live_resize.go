@@ -576,7 +576,13 @@ func vmScopeCgroupPath(procRoot string, pid int) string {
 // liveScopeProps are the cgroup limits for a VM of this size, by the same rule
 // as vmScopeArgs at launch. withMemory=false leaves the memory caps alone.
 func liveScopeProps(cpu, ramMb int, withMemory bool) []string {
-	weight, quota := max(cpu*100, 100), max(cpu*100, 100)
+	return liveScopePropsCap(cpu, cpu, ramMb, withMemory)
+}
+
+// liveScopePropsCap is liveScopeProps for a VM weighted as cpu and capped at
+// threads vCPUs (a burst VM, cpu_burst.go).
+func liveScopePropsCap(cpu, threads, ramMb int, withMemory bool) []string {
+	weight, quota := max(cpu*100, 100), max(max(cpu, threads)*100, 100)
 	props := []string{fmt.Sprintf("CPUWeight=%d", weight), fmt.Sprintf("CPUQuota=%d%%", quota)}
 	if withMemory && ramMb > 0 {
 		slack := 256
@@ -611,17 +617,20 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	if err != nil {
 		return nil, fmt.Errorf("resize_live: %w", err)
 	}
-	// A burst VM (cpu_burst.go) runs more vCPU threads than it is charged for:
-	// its threads are not its size, and a resize would plan from them, set its
-	// weight to them and bill one thing while the guest runs another. Refused,
-	// so the control plane resizes it by a stop and a cold start at the new size.
+	// A burst VM (cpu_burst.go) runs more vCPUs (its threads) than its charge.
+	// Resized to cpu it keeps them: it runs max(cpu, threads) vCPUs, weighted as
+	// cpu, so a smaller charge never takes a vCPU from the guest and a larger
+	// one past its threads hot-plugs the rest. What lands is reported as the
+	// charge (burstLanded), never as its threads: the row bills the charge.
 	vmsMu.Lock()
 	charge := v.cpu
 	vmsMu.Unlock()
+	burst := 0
 	if charge > 0 && charge < before.BootVcpus {
-		return nil, fmt.Errorf("%sthis VM runs %d vCPU threads charged as %d (burst vCPUs)", liveResizeUnsupported, before.BootVcpus, charge)
+		burst = before.BootVcpus
 	}
-	plan, err := planLiveResize(before, cpu, ramMb)
+	threads := max(cpu, burst)
+	plan, err := planLiveResize(before, threads, ramMb)
 	if err != nil {
 		return nil, err
 	}
@@ -649,7 +658,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 			plan.Memory = false
 		}
 	}
-	if !plan.CPU && !plan.Memory {
+	if !plan.CPU && !plan.Memory && burst == 0 {
 		res := liveResizeResult(before, before, g, before.BootVcpus, before.requestedRamMb(), cpu, ramMb, t0)
 		if inUseMb > 0 {
 			res["inUseMb"] = inUseMb
@@ -665,31 +674,37 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	// So does an exec priority window (exec_priority.go): the weight is the resize's from now on.
 	endExecPriority(sandboxID, "resize")
 	if unit != "" {
-		if err := liveResizeSetProps(unit, liveScopeProps(max(cpu, before.BootVcpus), max(ramMb, before.requestedRamMb()), true)); err != nil {
+		if err := liveResizeSetProps(unit, liveScopePropsCap(max(cpu, charge, 1), max(threads, before.BootVcpus), max(ramMb, before.requestedRamMb()), true)); err != nil {
 			return nil, fmt.Errorf("resize_live: raise cgroup limits: %w", err)
 		}
 	}
 	args := []string{"resize"}
 	if plan.CPU {
-		args = append(args, "--cpus", strconv.Itoa(cpu))
+		args = append(args, "--cpus", strconv.Itoa(threads))
 	}
 	if plan.Memory {
 		args = append(args, "--memory", fmt.Sprintf("%dM", memTarget))
 	}
-	if out, err := chRemoteCtx(sock, liveResizeCHDeadline, args...); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if strings.Contains(msg, "PendingRemovedVcpu") {
-			return nil, errors.New(liveResizeBusy + "a vCPU removed earlier is still being ejected by the guest")
+	if len(args) > 1 {
+		if out, err := chRemoteCtx(sock, liveResizeCHDeadline, args...); err != nil {
+			msg := strings.TrimSpace(string(out))
+			if strings.Contains(msg, "PendingRemovedVcpu") {
+				return nil, errors.New(liveResizeBusy + "a vCPU removed earlier is still being ejected by the guest")
+			}
+			return nil, fmt.Errorf("resize_live: ch-remote %s: %v: %s", strings.Join(args, " "), err, msg)
 		}
-		return nil, fmt.Errorf("resize_live: ch-remote %s: %v: %s", strings.Join(args, " "), err, msg)
 	}
 	// The hypervisor's config already says the new size (a reboot or a stop
-	// snapshot takes it), so the entry follows it now, not after the guest.
+	// snapshot takes it), so the entry follows it now, not after the guest. A
+	// burst VM keeps its threads above its new charge (none once cpu reaches them).
 	vmsMu.Lock()
 	if vms[sandboxID] == v {
 		v.cpu, v.ramMb = cpu, ramMb
 	}
 	vmsMu.Unlock()
+	if burst > 0 {
+		setVMCPUMax(sandboxID, cpu, threads)
+	}
 
 	after := before
 	// Memory moves 128 MiB at a time. A shrink that stops moving has met
@@ -708,7 +723,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 		if after.ActualMb != lastMb {
 			lastMb, lastMove = after.ActualMb, time.Now()
 		}
-		if g.CPUsOnline == cpu && (!plan.Memory || after.ActualMb == memTarget) {
+		if g.CPUsOnline == threads && (!plan.Memory || after.ActualMb == memTarget) {
 			break
 		}
 		// A block the guest could not empty (a page pinned for I/O at that
@@ -722,7 +737,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget+2))
 			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget))
 		}
-		if g.CPUsOnline == cpu && time.Since(lastMove) > liveResizeStall {
+		if g.CPUsOnline == threads && time.Since(lastMove) > liveResizeStall {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -748,12 +763,12 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 			vmsMu.Unlock()
 		}
 	}
-	if unit != "" && cpu < before.BootVcpus {
-		if err := liveResizeSetProps(unit, liveScopeProps(cpu, 0, false)); err != nil {
-			log.Printf("[host-agent] %s resize_live: lower CPU quota: %v", sandboxID, err)
+	if unit != "" && (threads < before.BootVcpus || cpu < max(charge, threads)) {
+		if err := liveResizeSetProps(unit, liveScopePropsCap(cpu, threads, 0, false)); err != nil {
+			log.Printf("[host-agent] %s resize_live: lower CPU weight and quota: %v", sandboxID, err)
 		}
 	}
-	res := liveResizeResult(before, after, g, g.CPUsOnline, after.ActualMb, cpu, ramMb, t0)
+	res := liveResizeResult(before, after, g, burstLanded(g.CPUsOnline, cpu, threads, burst), after.ActualMb, cpu, ramMb, t0)
 	if inUseMb > 0 && memTarget > ramMb {
 		res["inUseMb"] = inUseMb
 	}
@@ -780,6 +795,17 @@ func liveResizeResult(before, after chCompute, g *liveGuestCompute, gotCPU, gotR
 		"partial": gotCPU != cpu || gotRamMb != ramMb,
 		"ms":      time.Since(t0).Milliseconds(),
 	}
+}
+
+// burstLanded is the charge a live resize landed: the guest's online vCPUs for
+// a VM that does not burst; for a burst VM the asked charge once its threads
+// are online, else the vCPUs that are (a grow past its threads that stopped
+// short). Never its threads as such: the row bills the charge.
+func burstLanded(online, cpu, threads, burst int) int {
+	if burst == 0 || online < threads {
+		return online
+	}
+	return cpu
 }
 
 // liveResizeRange is what one boot can be resized to live. The control plane
@@ -840,11 +866,6 @@ func liveRangeFor(sandboxID string) *liveResizeRange {
 	}
 	r := liveResizeRangeOf(c)
 	vmsMu.Lock()
-	// A burst VM (cpu_burst.go) offers no live CPU range: resizeSandboxLive
-	// refuses it, so its range is its charge.
-	if v.cpu > 0 && v.cpu < c.BootVcpus {
-		r.MaxCPU = v.cpu
-	}
 	if vms[sandboxID] == v && v.liveRange == nil {
 		v.liveRange = r
 	}

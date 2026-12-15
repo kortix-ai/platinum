@@ -171,10 +171,10 @@ func TestStartVMBuildsItsFlagsThroughTheLiveResizeBuilders(t *testing.T) {
 	}
 	src := string(b)
 	for _, want := range []string{
-		`"--cpus", chCPUsArg(cpu, liveBoot)`,
+		`"--cpus", chCPUsArg(bootCPU, liveBoot)`,
 		`"--memory", chMemoryArg(ramMb, liveBoot)`,
 		`guestKernelCmdline(netCmdline, rateLimits)+liveResizeCmdline(liveBoot)`,
-		`liveBoot := liveResizeBootFor(sandboxID, gpus, cpu, ramMb, rootVol)`,
+		`liveBoot := liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)`,
 		`case "sandbox.resize_live":`,
 		`"liveResizeV":    liveResizeWireVersion`,
 	} {
@@ -372,7 +372,8 @@ esac
 		return nil
 	}
 	liveResizePoll, liveResizeSettle = time.Millisecond, 200*time.Millisecond
-	// The entry is charged what the VM runs (a VM that is not a burst VM, cpu_burst.go).
+	// The entry is charged what the VM runs (a VM that is not a burst VM, cpu_burst.go;
+	// burstRig makes one).
 	cpu := 2
 	if c, err := parseCHCompute([]byte(before)); err == nil && c.BootVcpus > 0 {
 		cpu = c.BootVcpus

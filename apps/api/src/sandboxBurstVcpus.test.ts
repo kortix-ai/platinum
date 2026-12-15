@@ -111,7 +111,7 @@ test('the keep-list and the bake loop carry the burst captures; the builder boot
   expect(build.slice(0, 9000)).not.toMatch(/\bcpu: cfg\.cpu\b/);
 });
 
-test('the create sends the burst capture and its vCPUs on the restore_clone payload, never on a cold boot', () => {
+test('the create sends the burst capture and its vCPUs on the restore_clone payload, and the grant on a cold boot', () => {
   const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
   const at = src.indexOf("op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create'");
   expect(at).toBeGreaterThan(0);
@@ -120,8 +120,12 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(restorePayload).toContain('...(burst ? { cpuMax: burst.vcpus } : {}),');
   // The row and the restore keep the asked cpu: billing and placement are untouched.
   expect(restorePayload).toContain('cpu: body.cpu, ramMb: body.ram_mb');
+  // A cold boot (the create's own, and a restore's cold fallback) asks for the grant's vCPUs.
   const cold = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('[COLD_FALLBACK_KEY]', at) + 4000);
-  expect(cold).not.toContain('cpuMax');
+  expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
+  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,', at));
+  expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
+  expect(src).toContain("coldBurstN = orgBurstN > body.cpu && runtime === 'microvm' && !(body.gpus > 0) ? orgBurstN : 0;");
   // Only a restore the host has the burst capture for, decided after useRestore.
   const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
   expect(gate.slice(0, 400)).toContain('if (useRestore && burstWant && hostHasBurst) {');

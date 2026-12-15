@@ -7534,6 +7534,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       let useRestore = false;
       // The burst capture this create restores in place of cfg's (BURST vCPUs below), or null.
       let burst: { snapshotName: string; vcpus: number } | null = null;
+      // The burst vCPUs a cold boot of this create asks for (BURST vCPUs below), or 0.
+      let coldBurstN = 0;
       const createVisTimeoutS = tpl.manifestS3Key
         ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
         : undefined;
@@ -7679,8 +7681,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Only a host whose agent advertises metadata.cpuBurstV (host-agent cpu_burst.go) is sent one: an older
       // agent would drop cpuMax and run its N vCPUs in one vCPU's quota. Register drops the key, so an agent
       // rolled back below it loses it (hosts.ts).
-      const burstN = cfg ? sandboxBurstVcpusFor(auth.orgId) : 0;
+      const orgBurstN = sandboxBurstVcpusFor(auth.orgId);
+      const burstN = cfg ? orgBurstN : 0;
       const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
+      // The same grant on a cold boot (no capture matches the asked size, or a restore falls back): the host
+      // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
+      // coldBurstThreads). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
+      // vCPUs, so no host capability gate is needed here.
+      coldBurstN = orgBurstN > body.cpu && runtime === 'microvm' && !(body.gpus > 0) ? orgBurstN : 0;
       let hostHasBurst = false;
       burst = null;
       if (cfg) {
@@ -7912,6 +7920,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // with exactly this payload (restoreColdFallback.ts). The shared
               // fields are not repeated; the host-agent ignores this key.
               [COLD_FALLBACK_KEY]: {
+                // Burst vCPUs for the fallback's cold boot (coldBurstN above).
+                ...(coldBurstN ? { cpuMax: coldBurstN } : {}),
                 diskGb: body.disk_gb, gpus: body.gpus,
                 vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
                 templateId: tpl.id,
@@ -7920,6 +7930,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                 totalSizeBytes: tpl.totalSizeBytes ?? undefined,
               } }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              // Burst vCPUs for this cold boot (coldBurstN above): absent unless the org has the grant.
+              ...(coldBurstN ? { cpuMax: coldBurstN } : {}),
               // Which backend to run, and whose prefix its storage belongs to.
               // The host mints this sandbox's gateway credential from the ORG —
               // never from anything the guest can influence — which is the same

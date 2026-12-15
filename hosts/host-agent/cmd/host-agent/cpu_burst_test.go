@@ -221,8 +221,20 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	}
 	main := readSource(t, "main.go")
 	sv := funcBody(t, main, "func startVMAt(")
-	if c := strings.Index(sv, "clearVMCPUMax(sandboxID)"); c < 0 {
-		t.Fatal("a cold boot runs at its charge: startVMAt must clear any burst")
+	set = strings.Index(sv, "bootCPU := setVMCPUMax(sandboxID, cpu, coldBurstThreads(cpu, burstAskFor(sandboxID), gpus, burstHostCPUs()))")
+	if set < 0 || set > strings.Index(sv, "prelaunchCH(") || set > strings.Index(sv, "startCH(") {
+		t.Fatal("a cold boot decides its burst (or clears an earlier one) before its prelaunch and launch")
+	}
+	for _, want := range []string{`"--cpus", chCPUsArg(bootCPU, liveBoot)`, "liveResizeBootFor(sandboxID, gpus, bootCPU, ramMb, rootVol)",
+		"liveRange: liveResizeRangeOfBoot(bootCPU, ramMb, liveBoot)", "cpu: cpu, ramMb: ramMb, epoch: epoch"} {
+		if !strings.Contains(sv, want) {
+			t.Fatalf("startVMAt must boot bootCPU vCPUs and record the charge: missing %q", want)
+		}
+	}
+	cr := main[strings.Index(main, `case "sandbox.create":`):]
+	cr = cr[:strings.Index(cr, "\tcase \"")]
+	if !strings.Contains(cr, "noteBurstAsk(p.SandboxID, p.CpuMax)") || !strings.Contains(cr, "defer noteBurstAsk(p.SandboxID, 0)") {
+		t.Fatal("sandbox.create must hand its cpuMax to its own cold boot, and only to it")
 	}
 	if !strings.Contains(main, "cpu:   adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus)") {
 		t.Fatal("an adopted VM must be recorded at its charge")
@@ -247,20 +259,115 @@ func TestMemoryCloneOfABurstVMKeepsItsThreads(t *testing.T) {
 	}
 }
 
-// A burst VM is not resized live: its threads are not its size.
-func TestResizeLiveRefusesABurstVM(t *testing.T) {
-	id := "sbx_lr_burst"
-	r := newLiveResizeRig(t, id, chInfoJSON("Running", 4, 4, 2048, 0, 0, 2048), "")
-	r.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}}
+// burstRig is a live resize rig for a burst VM: charged `charge`, its guest
+// booted with `boot` vCPUs (headroom to `maxV`), its record on disk.
+func burstRig(t *testing.T, id string, charge, boot, maxV int, after string) *liveResizeRig {
+	t.Helper()
+	withBurstRoot(t)
+	r := newLiveResizeRig(t, id, chInfoJSON("Running", boot, maxV, 2048, 0, 0, 2048), after)
 	vmsMu.Lock()
-	vms[id].cpu = 1
+	vms[id].cpu = charge
 	vmsMu.Unlock()
-	_, err := resizeSandboxLive(id, 2, 2048)
-	if err == nil || !strings.HasPrefix(err.Error(), liveResizeUnsupported) {
-		t.Fatalf("resize of a 4-thread VM charged 1: %v, want %q", err, liveResizeUnsupported)
+	setVMCPUMax(id, charge, boot)
+	return r
+}
+
+func propsOf(r *liveResizeRig, i int) string {
+	if i >= len(r.props) {
+		return ""
 	}
-	if c := r.calls(t); len(c) != 0 || len(r.props) != 0 {
-		t.Fatalf("a refused resize touched the VM: calls %q props %q", c, r.props)
+	return strings.Join(r.props[i][1:], " ")
+}
+
+// A burst VM resized below its threads keeps every vCPU: only its weight (its
+// charge) moves, and what lands is the asked charge, never its threads.
+func TestResizeLiveOfABurstVMKeepsItsVcpus(t *testing.T) {
+	id := "sbx_lr_burst_keep"
+	r := burstRig(t, id, 1, 4, 16, "")
+	r.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}}
+	res, err := resizeSandboxLive(id, 2, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := r.calls(t); len(c) != 0 {
+		t.Fatalf("a charge within the threads hot-plugged: %q", c)
+	}
+	if got := propsOf(r, 0); !strings.HasPrefix(got, "CPUWeight=200 CPUQuota=400%") {
+		t.Fatalf("raised scope %q, want weight 200 (the new charge) and quota 400%% (the threads)", got)
+	}
+	if res["cpu"] != 2 || res["partial"] != false {
+		t.Fatalf("result %v: the landed size is the charge", res)
+	}
+	vmsMu.Lock()
+	charge := vms[id].cpu
+	vmsMu.Unlock()
+	if charge != 2 || vmCPUMaxFor(id, 2) != 4 {
+		t.Fatalf("entry charge %d threads %d, want 2 and 4", charge, vmCPUMaxFor(id, 2))
+	}
+	// And back down to 1: still 4 vCPUs, weight 100.
+	res, err = resizeSandboxLive(id, 1, 2048)
+	if err != nil || res["cpu"] != 1 {
+		t.Fatalf("shrink: %v %v", res, err)
+	}
+	if c := r.calls(t); len(c) != 0 {
+		t.Fatalf("a shrink of the charge ejected vCPUs: %q", c)
+	}
+	if got := propsOf(r, len(r.props)-1); got != "CPUWeight=100 CPUQuota=400%" {
+		t.Fatalf("after the shrink the scope is %q, want weight 100 quota 400%%", got)
+	}
+}
+
+// Past its threads a burst VM grows like any VM, and stops bursting there.
+func TestResizeLiveOfABurstVMPastItsThreads(t *testing.T) {
+	id := "sbx_lr_burst_grow"
+	r := burstRig(t, id, 1, 4, 16, chInfoJSON("Running", 8, 16, 2048, 0, 0, 2048))
+	r.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}, {CPUsOnline: 8, CPUsPresent: 8, Onlined: []int{4, 5, 6, 7}}}
+	res, err := resizeSandboxLive(id, 8, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := r.calls(t); len(c) != 1 || c[0] != "resize --cpus 8" {
+		t.Fatalf("ch-remote calls %q, want one grow to 8", c)
+	}
+	if res["cpu"] != 8 || res["partial"] != false {
+		t.Fatalf("result %v", res)
+	}
+	if vmCPUMaxFor(id, 8) != 8 || stopMetaCPUMax(id, 8) != 0 {
+		t.Fatal("at a charge of its threads the VM no longer bursts")
+	}
+}
+
+// A grow past the threads that stops short lands what is online, which the
+// control plane clamps between the old and the asked size.
+func TestBurstLanded(t *testing.T) {
+	for _, tc := range []struct{ online, cpu, threads, burst, want int }{
+		{4, 2, 4, 4, 2}, // within the threads: the charge
+		{4, 1, 4, 4, 1},
+		{6, 8, 8, 4, 6}, // grow past the threads, 6 of 8 online
+		{8, 8, 8, 4, 8},
+		{3, 2, 2, 0, 3}, // not a burst VM: what is online, as before
+	} {
+		if got := burstLanded(tc.online, tc.cpu, tc.threads, tc.burst); got != tc.want {
+			t.Errorf("burstLanded(%d, %d, %d, %d) = %d, want %d", tc.online, tc.cpu, tc.threads, tc.burst, got, tc.want)
+		}
+	}
+}
+
+// A create's cold boot takes the burst it asked for: at most 8 and the host's
+// CPUs, never with GPUs, never above the charge's own size.
+func TestColdBurstThreads(t *testing.T) {
+	for _, tc := range []struct{ cpu, ask, gpus, host, want int }{
+		{1, 4, 0, 16, 4},
+		{1, 4, 0, 2, 2},
+		{1, 64, 0, 128, burstMaxVcpus},
+		{1, 4, 1, 16, 1},
+		{4, 4, 0, 16, 4},
+		{8, 4, 0, 16, 8},
+		{1, 0, 0, 16, 1},
+	} {
+		if got := coldBurstThreads(tc.cpu, tc.ask, tc.gpus, tc.host); got != tc.want {
+			t.Errorf("coldBurstThreads(%d, %d, %d, %d) = %d, want %d", tc.cpu, tc.ask, tc.gpus, tc.host, got, tc.want)
+		}
 	}
 }
 
