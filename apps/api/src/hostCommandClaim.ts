@@ -32,6 +32,30 @@ export const ARCHIVE_CLAIM_INFLIGHT_PER_HOST = 4;
 // 2026-10-24: a 2-slot host was handed 8 builds at once; the extras waited up to
 // 90 min for a slot on the host, invisible and on the visibility clock.
 
+/** The most command ids one POST /internal/hosts/:id/commands/ack takes (api/hosts.ts). The host acks a poll's whole
+ *  batch in one request (host-agent main.go pollLoop), and an ack the route refuses leaves the batch unacked, so it is
+ *  handed out again 3 s later: no poll may hand a host more than this. */
+export const HOST_COMMAND_ACK_MAX = 64;
+
+/**
+ * How many commands one poll claims for a host: the host's own ask (`hostAsk`, the agent's ?max=4) unless
+ * hosts.poll_claim_max (`knob`) is set above 0; then the knob, at most HOST_COMMAND_ACK_MAX.
+ *
+ * WHY. The agent polls one batch at a time and asks again only once the answer is in, so a host takes its queue 4
+ * commands per poll round trip (claim + answer + the agent's next ask). Prod us-east 2026-12-15 06:10Z, 100 creates
+ * at once on 2 hosts: 45 and 56 restores reached their hosts in 12 and 14 polls spread over 0.73-0.83 s, claims 17-138
+ * ms; a create waited from its commit to the poll that handed it out p50 204 ms, p90 290 ms, while the creates
+ * themselves committed over 0.55-0.66 s. A larger batch hands a host what is due in one claim instead of one per 4.
+ *
+ * It does not change WHAT a host holds, only how many round trips it takes: an agent that got commands asks again at
+ * once (no sleep), so a backlog of N was already delivered within N/4 back-to-back polls. Archives and builds keep
+ * their own caps inside the claim (ARCHIVE_CLAIM_INFLIGHT_PER_HOST, the host's build slots).
+ */
+export function pollClaimLimit(hostAsk: number, knob: number): number {
+  if (!(Number.isFinite(knob) && knob > 0)) return hostAsk;
+  return Math.min(Math.floor(knob), HOST_COMMAND_ACK_MAX);
+}
+
 /** Hand `hostId` up to `max` of its runnable commands, oldest first, and mark
  *  them in_progress. The ONLY thing that gives a command to a host; the poll
  *  route decides only when it runs. */
