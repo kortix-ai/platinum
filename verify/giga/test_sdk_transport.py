@@ -1,5 +1,6 @@
 """Local tests for sdk.kept_connection_after_create against a fake HTTP/1.1 API: an API that keeps the connection after
-a held create passes, one that closes it (or says Connection: close) fails, and capacity refusals skip. They do not
+a held create passes, one that closes it (or says Connection: close) fails, capacity refusals skip, a 429 on the exec
+is sent again on the same connection, and a create whose wait ran out (202) is polled before the exec. They do not
 replace the live check."""
 import json
 import threading
@@ -14,6 +15,7 @@ from core import Fail, Skip
 
 def serve(mode):
     seen = []
+    limited = [mode == "ratelimit"]
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -42,7 +44,12 @@ def serve(mode):
             if self.path.startswith("/v1/sandboxes?"):
                 if mode == "busy":
                     return self._send(503, {"error": "no capacity", "code": "capacity"}, extra={"Retry-After": "0"})
+                if mode == "slow":
+                    return self._send(202, {"id": "sbx_1", "state": "creating", "wait_timed_out": True})
                 return self._send(201, {"id": "sbx_1", "state": "running"}, close=mode == "close")
+            if limited[0]:
+                limited[0] = False
+                return self._send(429, {"error": "rate limited", "code": "rate_limited"}, extra={"Retry-After": "0"})
             return self._send(200, {"result": {"stdout": "ok\n", "stderr": "", "exit_code": 0}})
 
         def do_DELETE(self):
@@ -68,6 +75,10 @@ class Ctx:
 
     def adopt(self, sid):
         self.adopted.append(sid)
+
+    def wait_state(self, sid, states, timeout=300):
+        self.waited = (sid, sorted(states))
+        return "running"
 
     def metric(self, k, v):
         self.metrics[k] = v
@@ -97,6 +108,18 @@ class KeptConnection(unittest.TestCase):
     def test_connection_close_after_the_create_fails(self):
         with self.assertRaises(Fail):
             self.run_mode("close")
+
+    def test_a_429_on_the_exec_is_sent_again_on_the_same_connection(self):
+        ctx, seen = self.run_mode("ratelimit")
+        self.assertEqual([s[:2] for s in seen], [("POST", "/v1/sandboxes"), ("POST", "/v1/sandboxes/sbx_1/exec"),
+                                                 ("POST", "/v1/sandboxes/sbx_1/exec"), ("DELETE", "/v1/sandboxes/sbx_1")])
+        self.assertEqual(len({s[2] for s in seen}), 1)
+
+    def test_a_create_whose_wait_ran_out_is_polled_then_execs_on_the_kept_connection(self):
+        ctx, seen = self.run_mode("slow")
+        self.assertEqual(ctx.waited, ("sbx_1", ["running"]))
+        self.assertEqual(len({s[2] for s in seen}), 1)
+        self.assertTrue(ctx.metrics["same_connection"])
 
     def test_capacity_refusals_skip(self):
         with self.assertRaises(Skip):

@@ -12,7 +12,13 @@ sdk.kept_connection_after_create, raw HTTP on ONE HTTP/1.1 connection to the tar
 it: POST /v1/sandboxes?wait_for_state=running, then at once POST /v1/sandboxes/<id>/exec and DELETE
 /v1/sandboxes/<id>. Every answer must come on that same connection (the same local address, no reconnect), and none
 may say Connection: close. A create refused for capacity (429/503) is sent again on a new connection, at most
-CREATE_TRIES times, before the check skips: capacity is not what it tests.
+CREATE_TRIES times, before the check skips: capacity is not what it tests. A 429 on the exec or the delete is sent
+again on the same connection after its Retry-After (the rate limit is not what it tests either). A create whose wait
+ran out (202, or wait_timed_out) is polled to running on other connections, then the exec goes on the kept one.
+
+It is raw HTTP, as the other sdk.* checks are (the release gate stages verify/giga, not packages/sdk-ts). Behind a
+CDN (cf-ray: Dev and Prod) the kept connection is the client's to the CDN, which is what the SDK's pool holds there;
+on the lane it is the API's own.
 """
 from __future__ import annotations
 
@@ -22,9 +28,10 @@ import ssl
 import time
 import urllib.parse
 
-from core import Fail, Skip, check, tag_create
+from core import Fail, Skip, check, note_born, tag_create
 
 CREATE_TRIES = 3
+RATE_LIMIT_TRIES = 3
 WAIT_MS = 60_000
 
 
@@ -34,6 +41,20 @@ def _connect(api):
     if u.scheme == "https":
         return http.client.HTTPSConnection(u.hostname, port, timeout=WAIT_MS / 1000 + 60, context=ssl.create_default_context())
     return http.client.HTTPConnection(u.hostname, port, timeout=WAIT_MS / 1000 + 60)
+
+
+def _retry_after(h):
+    wait = h.get("retry-after", "")
+    return min(10.0, float(wait)) if wait.replace(".", "", 1).isdigit() else 2.0
+
+
+def _call_kept(conn, method, path, key, body=None):
+    """_call on the kept connection, sent again on it after a 429's Retry-After (at most RATE_LIMIT_TRIES times)."""
+    for attempt in range(RATE_LIMIT_TRIES):
+        out = _call(conn, method, path, key, body)
+        if out[0] != 429 or attempt == RATE_LIMIT_TRIES - 1:
+            return out
+        time.sleep(_retry_after(out[2]))
 
 
 def _call(conn, method, path, key, body=None):
@@ -73,22 +94,23 @@ def kept_connection_after_create(ctx):
         conn.close()
         if code not in (429, 503):
             raise Fail(f"POST {path} -> HTTP {code}: {str(b)[:200]}")
-        wait = h.get("retry-after", "")
-        time.sleep(min(10.0, float(wait)) if wait.replace(".", "", 1).isdigit() else 2.0)
+        time.sleep(_retry_after(h))
     if created is None:
         raise Skip(f"POST /v1/sandboxes refused {CREATE_TRIES} times for capacity (429/503): nothing to exec on")
     sid = created["id"]
     ctx.adopt(sid)
+    note_born(ctx, "POST", "/v1/sandboxes", code, created)
     try:
-        if created.get("state") != "running":
-            raise Fail(f"create of {sid} answered state {created.get('state')!r} (HTTP {code}) with wait_for_state=running")
+        if code == 202 or created.get("wait_timed_out") or created.get("state") != "running":
+            ctx.note(f"create {sid}: HTTP {code} state {created.get('state')!r} (wait ran out); polled to running")
+            ctx.wait_state(sid, {"running"}, timeout=180)
         if h.get("connection", "").lower() == "close":
             raise Fail(f"the create's answer says Connection: close: the SDK's first exec cannot reuse its connection")
         if "cf-ray" in h:
             ctx.note("behind a CDN: the kept connection is the client's connection to the CDN")
         try:
-            code, out, h2, exec_ms, local2 = _call(conn, "POST", f"/v1/sandboxes/{sid}/exec", ctx.t.key,
-                                                   {"cmd": ["echo", "ok"], "timeout_ms": 30_000})
+            code, out, h2, exec_ms, local2 = _call_kept(conn, "POST", f"/v1/sandboxes/{sid}/exec", ctx.t.key,
+                                                        {"cmd": ["echo", "ok"], "timeout_ms": 30_000})
         except (http.client.HTTPException, ConnectionError) as e:
             raise Fail(f"the create's connection was closed under the exec sent as the create answered "
                        f"({type(e).__name__}: {e})")
@@ -100,10 +122,12 @@ def kept_connection_after_create(ctx):
             raise Fail(f"exec on the kept connection -> HTTP {code}: {str(out)[:200]}")
         if h2.get("connection", "").lower() == "close":
             raise Fail("the exec's answer says Connection: close")
-        code, _, _, delete_ms, local3 = _call(conn, "DELETE", f"/v1/sandboxes/{sid}", ctx.t.key)
+        code, _, _, delete_ms, local3 = _call_kept(conn, "DELETE", f"/v1/sandboxes/{sid}", ctx.t.key)
         if local3 != local:
             raise Fail(f"the delete sent after the exec was not served on the same connection (local {local} then {local3})")
-        if code not in (200, 202, 204, 404):
+        if code == 429:
+            ctx.note(f"DELETE /v1/sandboxes/{sid} rate limited {RATE_LIMIT_TRIES} times; the run's cleanup deletes it")
+        elif code not in (200, 202, 204, 404):
             raise Fail(f"DELETE /v1/sandboxes/{sid} on the kept connection -> HTTP {code}")
         ctx.metric("create_ms", create_ms)
         ctx.metric("exec_on_kept_connection_ms", exec_ms)

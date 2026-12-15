@@ -5,7 +5,7 @@
 // SDK and runs it under Node.js against a local HTTP server, and skips where no
 // Node.js >= 22.3 is on PATH.
 
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -122,25 +122,47 @@ describe('sharedLookup', () => {
 });
 
 const kOptions = Symbol('options');
-class Agent { [kOptions]: Record<string, unknown>; made: Record<string, any>; constructor(o: Record<string, any> = {}) { this.made = o; const { connect, ...rest } = o; this[kOptions] = { ...rest, connect, tls: undefined, interceptors: undefined }; } }
+const kFactory = Symbol('factory');
+function defaultFactory() { return {}; }
+/** The shape of undici's Agent: options and factory under symbols, dispatch on the prototype. */
+class Agent {
+  [kOptions]: Record<string, unknown>; [kFactory]: unknown; made: Record<string, any>;
+  constructor(o: Record<string, any> = {}) {
+    this.made = o;
+    const { connect, factory = defaultFactory, ...rest } = o;
+    this[kFactory] = factory;
+    this[kOptions] = { ...rest, connect, tls: undefined, interceptors: undefined };
+  }
+  dispatch() { return true; }
+}
 class ProxyAgent extends Agent {}
 /** undici 8 hands Node's fetch its own Agent wrapped for the older dispatcher API. */
-class Dispatcher1Wrapper { inner: unknown; constructor(d: unknown) { this.inner = d; } }
+class Dispatcher1Wrapper { inner: unknown; constructor(d: unknown) { this.inner = d; } dispatch() { return true; } }
+const proxies = new WeakSet<object>();
+/** What compose() returns: a Proxy of the Agent whose dispatch runs interceptors first. */
+const composed = (a: Agent) => { const p = new Proxy(a, { get: (t, k, r) => (k === 'dispatch' ? () => false : Reflect.get(t, k, r)) }); proxies.add(p); return p; };
+const isProxy = (v: unknown) => typeof v === 'object' && v !== null && proxies.has(v);
 
 describe('isDefaultAgent', () => {
   test('an Agent built with no options (Node 22 and Node 24 shapes) is the default', () => {
-    expect(isDefaultAgent(new Agent())).toBe(true);
+    expect(isDefaultAgent(new Agent(), isProxy)).toBe(true);
     const node24 = new Agent(); node24[kOptions] = { maxOrigins: Infinity, connect: undefined, tls: undefined };
-    expect(isDefaultAgent(node24)).toBe(true);
+    expect(isDefaultAgent(node24, isProxy)).toBe(true);
   });
-  test('an Agent with options, a proxy agent, or an unknown shape is the process own choice', () => {
-    expect(isDefaultAgent(new Agent({ connect: { ca: 'x' } }))).toBe(false);
+  test('an Agent with options, its own factory, interceptors (compose), a replaced dispatch, a proxy agent, or an unknown shape is the process own choice', () => {
+    expect(isDefaultAgent(new Agent({ connect: { ca: 'x' } }), isProxy)).toBe(false);
     const limited = new Agent(); limited[kOptions] = { ...limited[kOptions], maxOrigins: 10 };
-    expect(isDefaultAgent(limited)).toBe(false);
-    expect(isDefaultAgent(new ProxyAgent())).toBe(false);
-    expect(isDefaultAgent({ constructor: Agent })).toBe(false);
-    expect(isDefaultAgent(undefined)).toBe(false);
-    expect(isDefaultAgent(null)).toBe(false);
+    expect(isDefaultAgent(limited, isProxy)).toBe(false);
+    expect(isDefaultAgent(new Agent({ factory: function oneConnection() { return {}; } }), isProxy)).toBe(false);
+    expect(isDefaultAgent(composed(new Agent()), isProxy)).toBe(false);
+    const patched = new Agent(); (patched as any).dispatch = () => true;
+    expect(isDefaultAgent(patched, isProxy)).toBe(false);
+    const noFactory = new Agent(); delete (noFactory as any)[kFactory];
+    expect(isDefaultAgent(noFactory, isProxy)).toBe(false);
+    expect(isDefaultAgent(new ProxyAgent(), isProxy)).toBe(false);
+    expect(isDefaultAgent({ constructor: Agent }, isProxy)).toBe(false);
+    expect(isDefaultAgent(undefined, isProxy)).toBe(false);
+    expect(isDefaultAgent(null, isProxy)).toBe(false);
   });
 });
 
@@ -150,6 +172,7 @@ function host(over: Partial<TransportHost> = {}): TransportHost {
     env: undefined, node: true,
     globalDispatchers: () => [g, undefined],
     dnsLookup: () => (h, o, done) => done(null, [A4]),
+    isProxy,
     setImmediate: (fn) => setTimeout(fn, 0),
     ...over,
   };
@@ -172,19 +195,11 @@ describe('httpTransportFor', () => {
     expect(inner).toBeInstanceOf(Agent);
     expect(inner).not.toBe(agent);
     expect(Object.keys(inner.made.connect)).toEqual(['lookup']);
-    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), new Agent({ connect: { ca: 'x' } }), {})).toBeNull();
-    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), undefined, {})).toBeNull();
-    expect(poolLikeGlobal({ dispatch() {} }, agent, {})).toBeNull();
-  });
-  test('the pool\'s connections share one TLS context when the runtime makes one', () => {
-    const ctx = { context: true };
-    let made = 0;
-    const t = httpTransportFor(host({ secureContext: () => { made++; return ctx; } }));
-    const connect = (t!.dispatcher as Agent).made.connect;
-    expect(Object.keys(connect).sort()).toEqual(['lookup', 'secureContext']);
-    expect(connect.secureContext).toBe(ctx);
-    expect(made).toBe(1);
-    expect(Object.keys((httpTransportFor(host({ secureContext: () => undefined }))!.dispatcher as Agent).made.connect)).toEqual(['lookup']);
+    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), new Agent({ connect: { ca: 'x' } }), {}, isProxy)).toBeNull();
+    const c = composed(new Agent());
+    expect(poolLikeGlobal(new Dispatcher1Wrapper(c), c, {}, isProxy)).toBeNull();
+    expect(poolLikeGlobal(new Dispatcher1Wrapper(agent), undefined, {}, isProxy)).toBeNull();
+    expect(poolLikeGlobal({ dispatch() {} }, agent, {}, isProxy)).toBeNull();
   });
   test('current() is false once either global dispatcher is replaced', () => {
     const agent = new Agent();
@@ -220,6 +235,7 @@ describe('httpTransportFor', () => {
     expect(httpTransportFor(host({ globalDispatchers: () => { throw new Error('frozen'); } }))).toBeNull();
     expect(httpTransportFor(host({ dnsLookup: () => undefined }))).toBeNull();
     expect(httpTransportFor(host({ setImmediate: undefined }))).toBeNull();
+    expect(httpTransportFor(host({ isProxy: undefined }))).toBeNull();
     class Throws extends Agent { constructor(o?: Record<string, any>) { super(); if (o) throw new Error('no'); } }
     Object.defineProperty(Throws, 'name', { value: 'Agent' });
     expect(httpTransportFor(host({ globalDispatchers: () => [new Throws(), undefined] }))).toBeNull();
@@ -291,12 +307,18 @@ const nodeOk = (() => {
 })();
 
 describe.skipIf(!nodeOk)('under Node.js (local HTTP API)', () => {
-  test('100 concurrent calls look localhost up once; a call made as the last answer arrives reuses its connection', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pt-transport-'));
-    try {
-      const built = await Bun.build({ entrypoints: [join(import.meta.dir, '../src/index.ts')], target: 'node', format: 'esm', outdir: dir });
-      expect(built.success).toBe(true);
-      writeFileSync(join(dir, 'run.mjs'), `
+  let dir = '';
+  /** Runs the built SDK in a fresh Node.js process: `scenario` is the script's body (it may set up the process before
+   *  the first client), with `c(url)` making a client, `port`, `lookups`, `conns` and `S1` (the global dispatcher's
+   *  symbol) in scope. Returns the JSON the body logs last. */
+  function run(scenario: string, env: Record<string, string> = {}) {
+    if (!dir) {
+      dir = mkdtempSync(join(tmpdir(), 'pt-transport-'));
+      const built = Bun.spawnSync([process.execPath, 'build', join(import.meta.dir, '../src/index.ts'), '--target', 'node', '--format', 'esm', '--outdir', dir]);
+      expect(built.exitCode).toBe(0);
+    }
+    const file = join(dir, `run-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(file, `
 import http from 'node:http';
 import dns from 'node:dns';
 let lookups = 0;
@@ -308,29 +330,85 @@ srv.keepAliveTimeout = 120000;
 srv.on('connection', () => { conns++; });
 await new Promise((r) => srv.listen(0, '127.0.0.1', r));
 const port = srv.address().port;
+const S1 = Symbol.for('undici.globalDispatcher.1');
 const { Platinum } = await import('./index.js');
-const c = new Platinum({ apiUrl: 'http://localhost:' + port, token: 'pt_live_test', retries: 0 });
-await Promise.all(Array.from({ length: 100 }, () => c.request('GET', '/v1/ping')));
-const burst = { lookups, conns };
-const c2 = new Platinum({ apiUrl: 'http://127.0.0.1:' + port, token: 'pt_live_test', retries: 0 });
-const before = conns;
-for (let i = 0; i < 4; i++) await c2.request(i % 2 ? 'GET' : 'POST', '/v1/ping', i % 2 ? undefined : {});
-console.log(JSON.stringify({ lookups: burst.lookups, conns: burst.conns, backToBack: conns - before }));
-srv.close(); process.exit(0);
+const c = (url) => new Platinum({ apiUrl: url, token: 'pt_live_test', retries: 0 });
+const guard = setTimeout(() => { console.log(JSON.stringify({ hung: true })); process.exit(3); }, 15000);
+${scenario}
+clearTimeout(guard); srv.close(); process.exit(0);
 `);
-      const p = Bun.spawnSync([node!, join(dir, 'run.mjs')], { env: { ...process.env, PLATINUM_HTTP_POOL: '' } });
-      expect(p.exitCode).toBe(0);
-      const out = JSON.parse(p.stdout.toString().trim().split('\n').pop()!);
-      // Before: one lookup per connection (100) and a second connection for back-to-back calls.
-      expect(out.conns).toBe(100);
-      expect(out.lookups).toBeLessThanOrEqual(2);
-      expect(out.backToBack).toBe(1);
-      const off = Bun.spawnSync([node!, join(dir, 'run.mjs')], { env: { ...process.env, PLATINUM_HTTP_POOL: '0' } });
-      const was = JSON.parse(off.stdout.toString().trim().split('\n').pop()!);
-      expect(was.lookups).toBeGreaterThanOrEqual(100);
-      expect(was.backToBack).toBe(2);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    const p = Bun.spawnSync([node!, file], { env: { ...process.env, PLATINUM_HTTP_POOL: '', ...env } });
+    expect(p.stderr.toString()).not.toContain('Error');
+    return JSON.parse(p.stdout.toString().trim().split('\n').pop()!);
+  }
+  afterAll(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+
+  const burstThenBackToBack = `
+const a = c('http://localhost:' + port);
+await Promise.all(Array.from({ length: 100 }, () => a.request('GET', '/v1/ping')));
+const burst = { lookups, conns };
+const b = c('http://127.0.0.1:' + port);
+const before = conns;
+for (let i = 0; i < 4; i++) await b.request(i % 2 ? 'GET' : 'POST', '/v1/ping', i % 2 ? undefined : {});
+console.log(JSON.stringify({ lookups: burst.lookups, conns: burst.conns, backToBack: conns - before }));`;
+
+  test('100 concurrent calls look localhost up once; a call made as the last answer arrives reuses its connection', () => {
+    const out = run(burstThenBackToBack);
+    expect(out.conns).toBe(100);
+    expect(out.lookups).toBeLessThanOrEqual(2);
+    expect(out.backToBack).toBe(1);
+    // Off (as before this change): one lookup per connection and a second connection for back-to-back calls.
+    const was = run(burstThenBackToBack, { PLATINUM_HTTP_POOL: '0' });
+    expect(was.lookups).toBeGreaterThanOrEqual(100);
+    expect(was.backToBack).toBe(2);
   }, 60_000);
+
+  // A process that chose its own dispatcher keeps every SDK call on it: one composed with an interceptor, an Agent
+  // with its own factory, and one installed after the first client.
+  const counting = `
+void globalThis.Response;
+const base = globalThis[S1];
+let seen = 0;
+const counted = base.compose((dispatch) => (opts, handler) => { seen++; return dispatch(opts, handler); });`;
+  test('an interceptor composed onto the global dispatcher sees every call', () => {
+    const out = run(`${counting}
+globalThis[S1] = counted;
+const a = c('http://localhost:' + port);
+for (let i = 0; i < 3; i++) await a.request('GET', '/v1/ping');
+await Promise.all(Array.from({ length: 10 }, () => a.request('GET', '/v1/ping')));
+console.log(JSON.stringify({ seen, lookups }));`);
+    expect(out.seen).toBe(13);
+    expect(out.lookups).toBeGreaterThanOrEqual(10);
+  }, 30_000);
+  test('an Agent with its own factory makes every connection', () => {
+    const out = run(`
+void globalThis.Response;
+const base = globalThis[S1];
+const fsym = Object.getOwnPropertySymbols(base).find((s) => s.description === 'factory');
+let made = 0;
+globalThis[S1] = new base.constructor({ factory: function own(origin, opts) { made++; return base[fsym](origin, opts); } });
+const a = c('http://localhost:' + port);
+await Promise.all(Array.from({ length: 5 }, () => a.request('GET', '/v1/ping')));
+console.log(JSON.stringify({ made }));`);
+    expect(out.made).toBe(1);
+  }, 30_000);
+  test('a dispatcher installed after the first client takes every call after it', () => {
+    const out = run(`${counting}
+const a = c('http://localhost:' + port);
+await a.request('GET', '/v1/ping');
+globalThis[S1] = counted;
+for (let i = 0; i < 3; i++) await a.request('GET', '/v1/ping');
+console.log(JSON.stringify({ seen }));`);
+    expect(out.seen).toBe(3);
+  }, 30_000);
+  test('fake timers (a global setImmediate that never fires) do not hold calls', () => {
+    const out = run(`
+globalThis.setImmediate = () => 0;
+const a = c('http://localhost:' + port);
+await a.request('GET', '/v1/ping');
+await a.request('GET', '/v1/ping');
+console.log(JSON.stringify({ ok: true, conns }));`);
+    // (undici's own connection reuse waits on the global setImmediate, so a second connection is fine here.)
+    expect(out.ok).toBe(true);
+  }, 30_000);
 });

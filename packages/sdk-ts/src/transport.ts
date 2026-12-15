@@ -26,18 +26,17 @@
 //   instance of the global dispatcher's own class, so the HTTP stack is the
 //   one Node's fetch already uses) whose connections look a host name up
 //   through sharedLookup(): one getaddrinfo for all the connections opened
-//   while it runs, its answer kept LOOKUP_TTL_MS. They also share one TLS
-//   context (tls.createSecureContext() with no options: what tls.connect
-//   builds for each connection when given none). Building it per connection
-//   was ~0.2-0.4 ms of the main thread each: 100 connections to a local
-//   HTTPS server completed at p50 139-146 ms with a shared one, 164-186 ms
-//   without (US-East runner, 2026-12-15).
-// - Before each call the client waits one event-loop turn (setImmediate), so a
-//   connection an answer has just freed is back in the pool and serves it.
+//   while it runs, its answer kept LOOKUP_TTL_MS (not the record's own TTL:
+//   getaddrinfo does not say it; with several addresses, new connections in
+//   that time take the first one, as kept connections already stick to one).
+// - Before each call the client waits one event-loop turn (node:timers
+//   setImmediate, which fake timers in tests do not replace), so a connection
+//   an answer has just freed is back in the pool and serves it.
 //
 // SAFETY
-// - Node.js only (not Bun or Deno, whose fetch has its own pool), and only
-//   when the client was given no `fetch` option.
+// - Node.js 20.16+ / 22.3+ only (process.getBuiltinModule; not Bun or Deno,
+//   whose fetch has its own pool), and only when the client was given no
+//   `fetch` option.
 // - Only when the dispatcher Node's fetch uses (the global one) is undici's
 //   default: an `Agent` built with no options, as Node's fetch makes for
 //   itself and an `undici` import up to 7.x makes when it is loaded first; or,
@@ -45,9 +44,10 @@
 //   around its own default `Agent` (kept at 'undici.globalDispatcher.2'). The
 //   pool is the same: a new instance of the same class (in the wrapper's case
 //   a new wrapper around a new Agent), with only `connect.lookup` given. A
-//   proxy agent, an Agent with options (TLS, connect, interceptors) or any
-//   other dispatcher means the process chose its transport: calls go through
-//   it as before.
+//   proxy agent, an Agent with options (TLS, connect, interceptors) or its own
+//   `factory`, one composed with interceptors (`compose()`, a Proxy), one whose
+//   `dispatch` is replaced, or any other dispatcher means the process chose its
+//   transport: calls go through it as before.
 // - Only while the global dispatcher stays the one the pool was copied from:
 //   a process that installs its own later (setGlobalDispatcher: a proxy, a
 //   MockAgent in tests) gets every call after that through it, as before.
@@ -128,17 +128,34 @@ export function sharedLookup(resolve: ResolveAll, now: () => number = Date.now, 
   };
 }
 
+/** A dispatcher used as it was built: not a Proxy (what `compose()` returns),
+ *  and its `dispatch` the one its class defines. */
+function plain(d: object, isProxy: (v: unknown) => boolean): boolean {
+  if (isProxy(d)) return false;
+  const proto = Object.getPrototypeOf(d) as { dispatch?: unknown } | null;
+  const own = (d as { dispatch?: unknown }).dispatch;
+  return typeof own === 'function' && own === proto?.dispatch;
+}
+
+const symbolValue = (d: object, description: string): unknown => {
+  const sym = Object.getOwnPropertySymbols(d).find((s) => s.description === description);
+  return sym === undefined ? undefined : (d as Record<symbol, unknown>)[sym];
+};
+
 /** True for the dispatcher Node's fetch makes for itself: an undici `Agent`
- *  built with no options. Its options live under a symbol described
- *  'options'; every value is unset (Node 24 adds `maxOrigins: Infinity`, its
- *  default). Anything else, or a shape this does not know, is false. */
-export function isDefaultAgent(d: unknown): boolean {
+ *  built with no options, used as built (plain()). Its options live under a
+ *  symbol described 'options', every value unset (Node 24 adds
+ *  `maxOrigins: Infinity`, its default); its factory, under 'factory', is
+ *  undici's `defaultFactory`. Anything else, or a shape this does not know, is
+ *  false. */
+export function isDefaultAgent(d: unknown, isProxy: (v: unknown) => boolean): boolean {
   if (!d || typeof d !== 'object') return false;
   const ctor = (d as { constructor?: unknown }).constructor;
   if (typeof ctor !== 'function' || ctor.name !== 'Agent') return false;
-  const sym = Object.getOwnPropertySymbols(d).find((s) => s.description === 'options');
-  if (!sym) return false;
-  const o = (d as Record<symbol, unknown>)[sym];
+  if (!plain(d, isProxy)) return false;
+  const factory = symbolValue(d, 'factory');
+  if (typeof factory !== 'function' || factory.name !== 'defaultFactory') return false;
+  const o = symbolValue(d, 'options');
   if (!o || typeof o !== 'object') return false;
   return Object.entries(o).every(([k, v]) => v === undefined || (k === 'maxOrigins' && v === Infinity));
 }
@@ -152,10 +169,12 @@ const ctorOf = (d: unknown): Ctor | undefined => {
 /** A dispatcher like the global one (`g1`, Node's fetch's; `g2`, undici 8's
  *  own) whose connections are made with `connect`, or null when the global
  *  one is not undici's default (isDefaultAgent). */
-export function poolLikeGlobal(g1: unknown, g2: unknown, connect: object): object | null {
-  if (isDefaultAgent(g1)) return new (ctorOf(g1)!)({ connect });
+export function poolLikeGlobal(g1: unknown, g2: unknown, connect: object, isProxy: (v: unknown) => boolean): object | null {
+  if (isDefaultAgent(g1, isProxy)) return new (ctorOf(g1)!)({ connect });
   const Wrapper = ctorOf(g1);
-  if (Wrapper?.name === 'Dispatcher1Wrapper' && isDefaultAgent(g2)) return new Wrapper(new (ctorOf(g2)!)({ connect }));
+  if (Wrapper?.name === 'Dispatcher1Wrapper' && plain(g1 as object, isProxy) && isDefaultAgent(g2, isProxy)) {
+    return new Wrapper(new (ctorOf(g2)!)({ connect }));
+  }
   return null;
 }
 
@@ -177,23 +196,24 @@ export interface TransportHost {
   globalDispatchers(): [unknown, unknown];
   /** dns.lookup, or undefined where the runtime offers none. */
   dnsLookup(): ResolveAll | undefined;
-  /** tls.createSecureContext(), or undefined where the runtime offers none (each connection then builds its own). */
-  secureContext?(): object | undefined;
+  /** util.types.isProxy. */
+  isProxy?: (v: unknown) => boolean;
+  /** node:timers setImmediate. */
   setImmediate?: (fn: () => void) => unknown;
 }
 
 /** The transport for a process like `host`, or null to leave calls to fetch's own. */
 export function httpTransportFor(host: TransportHost): HttpTransport | null {
   if (/^(0|false|off|no)$/i.test((host.env ?? '').trim())) return null;
-  if (!host.node || typeof host.setImmediate !== 'function') return null;
+  if (!host.node || typeof host.setImmediate !== 'function' || typeof host.isProxy !== 'function') return null;
+  const isProxy = host.isProxy;
   const resolve = host.dnsLookup();
   if (!resolve) return null;
   let dispatcher: object | null;
   let g1: unknown, g2: unknown;
   try {
     [g1, g2] = host.globalDispatchers();
-    const secureContext = host.secureContext?.();
-    dispatcher = poolLikeGlobal(g1, g2, { lookup: sharedLookup(resolve), ...(secureContext ? { secureContext } : {}) });
+    dispatcher = poolLikeGlobal(g1, g2, { lookup: sharedLookup(resolve) }, isProxy);
   } catch {
     return null;
   }
@@ -228,17 +248,16 @@ function processHost(): TransportHost {
       if (slot[GLOBAL_DISPATCHER] === undefined) void globalThis.Response;
       return [slot[GLOBAL_DISPATCHER], slot[GLOBAL_DISPATCHER_V2]];
     },
-    secureContext: () => {
-      const tls = builtin('node:tls') as { createSecureContext?: () => object } | undefined;
-      return typeof tls?.createSecureContext === 'function' ? tls.createSecureContext() : undefined;
-    },
     dnsLookup: () => {
       const dns = builtin('node:dns') as { lookup?: unknown } | undefined;
       if (!dns || typeof dns.lookup !== 'function') return undefined;
       // Read dns.lookup at each call, as net does.
       return (hostname, options, done) => (dns.lookup as (h: string, o: object, cb: unknown) => void)(hostname, options, done);
     },
-    setImmediate: typeof setImmediate === 'function' ? setImmediate : undefined,
+    // The module's own functions: fake timers (Jest, Vitest, Sinon) replace the
+    // globals, and a turn that waits on a faked setImmediate never ends.
+    isProxy: (builtin('node:util') as { types?: { isProxy?: (v: unknown) => boolean } } | undefined)?.types?.isProxy,
+    setImmediate: (builtin('node:timers') as { setImmediate?: (fn: () => void) => unknown } | undefined)?.setImmediate,
   };
 }
 
