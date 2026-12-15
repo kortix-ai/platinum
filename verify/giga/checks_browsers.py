@@ -565,8 +565,18 @@ def browsers_survive(ctx):
 def _survive(ctx):
     bid, sid, _ = _create_watched(ctx)
     try:
-        before = _one_pid(ctx, sid, "chromium")
-        ctx.exec(sid, f"kill -9 {before}")
+        # The PID read and the kill race a Chromium that restarts on its own (a restored live image restarts it,
+        # #4566): kill then says "No such process". Read the PID again and kill that one; anything else fails.
+        # 2026-12-15: the e6f178ef5 gate failed here on "kill: No such process" (2 of 231 runs).
+        for _ in range(5):
+            before = _one_pid(ctx, sid, "chromium")
+            out, rc, _ = ctx.exec(sid, f"kill -9 {before} 2>&1", check_rc=False)
+            if rc == 0:
+                break
+            if "No such process" not in out:
+                raise Fail(f"kill -9 {before} exit {rc}: {out[:160]!r}")
+        else:
+            raise Fail("Chromium's PID changed under every one of 5 kill attempts")
         t0 = clock()
         seen = set()
         while True:
