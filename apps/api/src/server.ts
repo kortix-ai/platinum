@@ -49,9 +49,9 @@ import {
 } from '@better-auth/oauth-provider';
 import {
   OAUTH_EXCLUDED_SCOPE_RESOURCES,
-  OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   oauthConsentRequest,
+  protectedResourceMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
@@ -1697,23 +1697,10 @@ app.post('/oauth/consent', async (c) => {
 // no resource_metadata. Each document's `resource` must be the URL its client
 // derived, so the /mcp one names `<api>/mcp`; both audiences are accepted
 // (oauth.ts: oauthResourceAudiences).
-const protectedResourceMetadata = (resource: string) => ({
-  resource,
-  authorization_servers: [discoveryApiUrl()],
-  bearer_methods_supported: ['header'],
-  // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
-  // in lockstep with it, silently, or this document would advertise a scope the
-  // authorization server refuses (or omit one it grants). One list now.
-  scopes_supported: [...OAUTH_RESOURCE_SCOPES],
-  resource_name: 'Platinum API',
-  resource_documentation: 'https://www.platinum.dev/auth.md',
-  'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
-  'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
-});
 app.get('/.well-known/oauth-protected-resource', (c) => c.json(
-  protectedResourceMetadata(discoveryApiUrl()), 200, { 'cache-control': 'public, max-age=3600' }));
+  protectedResourceMetadata(discoveryApiUrl(), discoveryApiUrl()), 200, { 'cache-control': 'public, max-age=3600' }));
 app.get('/.well-known/oauth-protected-resource/mcp', (c) => c.json(
-  protectedResourceMetadata(`${discoveryApiUrl()}/mcp`), 200, { 'cache-control': 'public, max-age=3600' }));
+  protectedResourceMetadata(`${discoveryApiUrl()}/mcp`, discoveryApiUrl()), 200, { 'cache-control': 'public, max-age=3600' }));
 
 // Current experimental MCP Server Card plus the earlier scanner-compatible
 // serverInfo/transport/capabilities keys. The v1 schema is intentionally open;
@@ -1728,14 +1715,17 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
     type: 'streamable-http',
     url: `${discoveryApiUrl()}/mcp`,
     supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
+    // The header is optional: without it the client signs in with OAuth from
+    // the endpoint's 401 challenge. Its variable stays required, so a client
+    // that sends the header never sends it empty over its OAuth token.
     headers: [{
       name: 'Authorization',
       value: 'Bearer {api_key}',
-      // Optional: without a key, the client signs in with OAuth from the
-      // endpoint's 401 challenge. A key is for headless clients (CI, scripts).
+      isRequired: false,
+      description: 'Optional. A scoped Platinum API key for clients that cannot sign in with OAuth.',
       variables: { api_key: {
-        description: 'Optional. A scoped Platinum API key for clients that cannot sign in with OAuth.',
-        format: 'string', isRequired: false, isSecret: true,
+        description: 'A scoped Platinum API key created in the dashboard.',
+        format: 'string', isRequired: true, isSecret: true,
       } },
     }],
   }],

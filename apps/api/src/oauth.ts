@@ -67,6 +67,27 @@ export function oauthIssuer(): string {
     ?? (isProd ? HOSTED_API_URL : 'http://localhost:3000')).replace(/\/+$/, '');
 }
 
+/**
+ * An RFC 9728 protected-resource document. The API's lives at the root
+ * well-known path with `resource` = the API origin; the MCP endpoint's at the
+ * path-inserted one (/.well-known/oauth-protected-resource/mcp) with
+ * `resource` = "<api>/mcp", the URL a client derived it from (RFC 9728 §3.3).
+ */
+export function protectedResourceMetadata(resource: string, authorizationServer: string) {
+  return {
+    resource,
+    authorization_servers: [authorizationServer],
+    bearer_methods_supported: ['header'],
+    // One list with the authorization server's: a hand-copied duplicate once
+    // advertised scopes it refused, or omitted ones it granted.
+    scopes_supported: [...OAUTH_RESOURCE_SCOPES],
+    resource_name: 'Platinum API',
+    resource_documentation: 'https://www.platinum.dev/auth.md',
+    'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
+    'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
+  };
+}
+
 export function oauthResource(): string {
   return publicApiUrl(oauthIssuer()).replace(/\/+$/, '');
 }
@@ -76,9 +97,9 @@ export function oauthResource(): string {
  * is also every `resource` (RFC 8707) the authorization server accepts.
  *
  * The bare origin, the same origin with a trailing slash, and the MCP endpoint.
- * The slash form is the one MCP clients actually send: the MCP SDK reads the
- * protected-resource document's `resource` ("https://api.platinum.dev") into a
- * URL and sends `url.href`, which is "https://api.platinum.dev/". The provider
+ * The slash form is the one MCP clients send for the root document: MCP SDK
+ * clients and pydantic-based ones read its `resource` ("https://api.platinum.dev")
+ * into a URL and send `url.href`, which is "https://api.platinum.dev/". The provider
  * matches resources exactly, so without this spelling every SDK-based client
  * (Claude, Cursor, VS Code, Codex, connector platforms) got `invalid_target` on
  * its first authorize redirect and never reached the sign-in page: prod held

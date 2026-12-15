@@ -59,7 +59,11 @@ export function hostedPermissions(url: URL): { permissions?: Permission[]; error
   return { permissions: [...new Set(parts)] as Permission[] };
 }
 
-const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
+// The MCP endpoint's own protected-resource document (RFC 9728 path-inserted
+// form). Its `resource` is "<api>/mcp", a spelling a client sends back
+// unchanged; the API's root document names the bare origin, which clients
+// re-serialise with a trailing slash (oauth.ts: oauthResourceAudiences).
+const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource/mcp`;
 
 /**
  * The 401 challenge an MCP client starts OAuth from. `scope` names what the

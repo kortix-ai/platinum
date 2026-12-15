@@ -7,6 +7,7 @@ import {
   oauthAgentAuthMetadata,
   oauthResourceAudiences,
   platinumScopesFromOAuth,
+  protectedResourceMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
@@ -90,6 +91,17 @@ describe('MCP clients can complete OAuth', () => {
     const aud = oauthResourceAudiences('https://api.platinum.dev');
     expect(aud).toContain(new URL('https://api.platinum.dev').href);
     expect(aud).toEqual(['https://api.platinum.dev', 'https://api.platinum.dev/', 'https://api.platinum.dev/mcp']);
+  });
+
+  test('the /mcp protected-resource document names a resource a client sends back unchanged', () => {
+    const api = 'https://api.platinum.dev';
+    const mcp = protectedResourceMetadata(`${api}/mcp`, api);
+    expect(mcp.resource).toBe('https://api.platinum.dev/mcp');
+    // What a client sends after parsing it, and the authorization server accepts.
+    expect(new URL(mcp.resource).href).toBe(mcp.resource);
+    expect(oauthResourceAudiences(api)).toContain(new URL(mcp.resource).href);
+    expect(mcp.authorization_servers).toEqual([api]);
+    expect(protectedResourceMetadata(api, api).resource).toBe(api);
   });
 
   test('the /mcp challenge scopes ask for a refresh token and only grantable scopes', () => {
