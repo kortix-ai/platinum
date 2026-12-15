@@ -2207,6 +2207,9 @@ func heartbeatLoop(ctx context.Context) {
 			ReapTemplates             []string `json:"reapTemplates"`
 			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
 			ChExitEvidence            bool     `json:"chExitEvidence"`
+			// flags.root_disk_direct (root_disk_direct.go). Absent from a CP
+			// that predates it: root disks keep the mode they have.
+			RootDiskDirect *bool `json:"rootDiskDirect"`
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
@@ -2309,6 +2312,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
+		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
@@ -6292,10 +6296,9 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if blkQueues > 8 {
 		blkQueues = 8 // past ~8 the per-queue host threads cost more than they win
 	}
-	diskSpec := func(path string) string {
-		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
-	}
-	diskArgs := []string{diskSpec(overlayPath)}
+	// direct=on when flags.root_disk_direct is on and the file allows it
+	// (root_disk_direct.go); otherwise the historical buffered spec.
+	diskArgs := []string{rootDiskSpec(overlayPath, blkQueues)}
 	if rootVol {
 		diskArgs = []string{volDiskSpec(rootDev, blkQueues)}
 	}

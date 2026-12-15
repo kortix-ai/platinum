@@ -1766,6 +1766,9 @@ func rotateCHLog(jailDir string) *os.File {
 // (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
 // this host's PT_VM_* flags with the sandbox's own disk numbers when its org
 // has them (vm_disklimits.go).
+// The root disk file's direct field follows flags.root_disk_direct
+// (applyRootDiskDirectToSnapConfig), checked against the file at newDiskPath:
+// every caller has cloned it by then, and a missing file keeps the config's.
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, lim vmRateLimits) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil {
@@ -1807,6 +1810,9 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	if applyVMRateLimitsToSnapConfig(c, lim) {
 		log.Printf("[host-agent] clone/restore config: rate limits %s", lim)
 	}
+	// The root disk file's I/O mode, buffered or direct=on, as the flag says
+	// now, not as the template or source was captured (root_disk_direct.go).
+	applyRootDiskDirectToSnapConfig(c)
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.
