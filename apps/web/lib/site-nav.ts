@@ -77,6 +77,8 @@ export function footerColumns(blog: boolean): FooterColumn[] {
           ? [
               { id: 'compare-cloudflare', label: 'Cloudflare Sandbox alternatives', href: '/blog/cloudflare-sandbox-alternatives' },
               { id: 'compare-runloop', label: 'Runloop alternatives', href: '/blog/runloop-alternatives' },
+              { id: 'compare-fly', label: 'Fly Machines alternatives', href: '/blog/fly-machines-alternatives' },
+              { id: 'compare-railway', label: 'Railway Sandbox alternatives', href: '/blog/railway-sandboxes-alternatives' },
             ]
           : []),
       ],
