@@ -1,0 +1,142 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sdk-node-connection-pool",
+ "pr": 4599,
+ "commit": "8dcc056468cc12b119e2419d9d8ad86bc1d96fde",
+ "claim": "In Node.js the TS SDK's c100 create burst makes 2 DNS lookups, not 102-104, and its creates reach the API at 82-96 ms p50, not 111-213 ms.",
+ "metrics": [
+  {
+   "name": "getaddrinfo lookups made by one c100 create-then-exec burst from a fresh Node process",
+   "unit": "count",
+   "before": 103,
+   "after": 2,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "prod",
+   "window": "2026-12-15T13:03Z-13:26Z",
+   "source": "netprobe.mjs preload (dns.lookup wrapper) in a third-party benchmark's c100 time-to-interactive burst on a US-East runner sandbox against https://api.platinum.dev, Kortix benchmark org: published 0.13.5 bundled into the same adapter (before) vs this branch (after); before runs saw 102, 103, 103, 104, 102; after runs 2 each"
+  },
+  {
+   "name": "c100 create connect phase p50: request created to headers sent (DNS, TCP, TLS, client queueing)",
+   "unit": "ms",
+   "before": 148,
+   "after": 86,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "prod",
+   "window": "2026-12-15T13:03Z-13:26Z",
+   "source": "undici diagnostics channels (undici:request:create, undici:client:sendHeaders) recorded by netprobe.mjs in the same interleaved c100 runs; per-run p50 over 100 creates: before 148, 200, 127, 213, 111; after 86, 86, 82, 96, 92 (the last two on the final head 8dcc05646); value = median of the runs"
+  },
+  {
+   "name": "c100 client time to interactive p50 (create through first exec), same runs",
+   "unit": "ms",
+   "before": 2411,
+   "after": 2451,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "prod",
+   "window": "2026-12-15T13:03Z-13:26Z",
+   "source": "the benchmark's per-sandbox createMs+cmdMs split (PT_TTI_SPLIT) in the same runs; per-run p50 before 2477, 3271, 2300, 2364, 2411; after 2451, 2472, 2443, 2276, 2519; flat within noise because the control plane's create queue (p50 about 1.6 s) absorbs the earlier arrival"
+  },
+  {
+   "name": "oci-tti first iteration's first exec (a process's first call after its first create)",
+   "unit": "ms",
+   "before": 183,
+   "after": 148,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "prod",
+   "window": "2026-12-15T13:10Z-13:27Z",
+   "source": "oci-tti benchmark (5 sequential image creates, each create then a marker exec) on the same runner; first-iteration markerMs before 183, 165, 163, 185; after 145, 148, 153, 147; median of runs; an earlier before run at 12:46Z took 415 ms (its second connection met a cold CDN path)"
+  },
+  {
+   "name": "GET /v1/me time to first byte through https://api.platinum.dev on a new client connection vs a kept one",
+   "unit": "ms",
+   "before": 390.7,
+   "after": 109.8,
+   "n_before": 8,
+   "n_after": 7,
+   "where_before": "prod",
+   "where_after": "prod",
+   "window": "2026-12-15T12:48Z",
+   "source": "node cfcold.mjs api.platinum.dev 8 on the US-East runner: https.request with a fresh Agent per call (before column, p50 of 8; 4 of 8 took 390-455 ms) vs one keep-alive connection (after column, p50 of the 7 reused calls); why a first exec should reuse its create's connection"
+  },
+  {
+   "name": "local: lookups for 100 concurrent calls and connections for 4 back-to-back calls, built SDK under Node.js",
+   "unit": "count",
+   "before": 101,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "node localburst.mjs SDK_DIST 100 (SDK_DIST = the published package's or this branch's dist/index.js) on Node 22.23.4 and 24.22.3 against a local HTTP API: published 0.13.5 gave lookups 101 and 2 back-to-back connections; this branch 2 lookups and 1 connection on both Node versions"
+  }
+ ],
+ "tests": [
+  {
+   "id": "packages/sdk-ts/test/transport.test.ts",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/transport.test.ts (bun 1.3.14, Node 22.23.4 on PATH): 23 pass, among them Node.js subprocess runs of the built SDK against a local HTTP API",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src/index.ts: 3 fail; the Node burst test saw 101 lookups (Expected: <= 2); with the branch's pre-review transport.ts (298b9c996) the own-factory and fake-timer tests fail (the factory was never called; the call hung until the 15 s guard)"
+  },
+  {
+   "id": "verify/giga/test_sdk_transport.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_sdk_transport: 5 OK (kept connection passes, Connection: close fails, capacity skips, 429 re-sent on the same connection, 202 polled)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sdk_transport.py::sdk.kept_connection_after_create",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=scratch targets file (key files) python3 verify/giga/giga.py run --target dev|prod --check sdk.kept_connection_after_create: PASS on Dev (run 20261215T132339-1c8e2e) and Prod with a Kortix benchmark org (run 20261215T132341-cec345, 1 sandbox, deleted by the check)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "packages/sdk-ts (whole suite) + typecheck + build",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test && bun x tsc -p tsconfig.json --noEmit && bun run build (bun 1.3.14): 540 pass, 2 skip, 0 fail; tsc exit 0; build ok",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "8dcc056468cc12b119e2419d9d8ad86bc1d96fde",
+   "result": "pass",
+   "detail": "sdk.kept_connection_after_create passed on Dev and on Prod: a create held until running, then its exec and delete sent at once, all answered on the create's HTTP/1.1 connection; Dev exec 55.7 ms, Prod (through the CDN) 254.9 ms",
+   "source": "giga runs 20261215T132339-1c8e2e (target dev) and 20261215T132341-cec345 (target prod)"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "8dcc056468cc12b119e2419d9d8ad86bc1d96fde",
+   "result": "pass",
+   "detail": "This commit's SDK, bundled into the benchmark adapter, ran 2 c100 bursts and 1 oci-tti run on Prod from a US-East runner interleaved with the published 0.13.5: 2 lookups per burst (vs 102-103), connect p50 96 and 92 ms (vs 213 and 111), 100/100 success each, oci first exec 147 ms (vs 185), 1 connection per process (vs 2)",
+   "source": "runs c100-ab3-N1/O2/N3/O4 and oci-ab3-N1/O2, 2026-12-15T13:23Z-13:27Z, netprobe.mjs output summarized by absum.py"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "an end-to-end time-to-interactive gain at c100",
+   "why": "on Prod the control plane's create queue (p50 about 1.6 s) absorbs the earlier arrival: TTI p50 is flat within run-to-run noise over 5+5 runs; the change shows in the connect phase and the lookup count"
+  },
+  {
+   "what": "a pre-prod gate run with this change",
+   "why": "development agents do not dispatch it; the gate runs the release's verify/giga, including sdk.kept_connection_after_create, after merge"
+  },
+  {
+   "what": "the Node.js subprocess tests in CI",
+   "why": "the sdk job in tests.yml installs Bun only; the tests skip where no Node.js 22.3+ is on PATH, and adding setup-node changes .github/workflows, which the staging promotion refuses; follow-up"
+  }
+ ],
+ "rollback": "git revert of the squash commit; published SDKs are unaffected until a release carries it. Users of 0.13.6: PLATINUM_HTTP_POOL=0. No server or schema change",
+ "links": [
+  "packages/sdk-ts/src/transport.ts",
+  "packages/sdk-ts/test/transport.test.ts",
+  "verify/giga/checks_sdk_transport.py",
+  "verify/giga/test_sdk_transport.py"
+ ]
+}
