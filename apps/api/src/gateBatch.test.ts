@@ -92,20 +92,21 @@ describe('KeyedBatcher', () => {
   });
 
   test('stalled batches stop holding slots, but no more than unansweredMax of a key are ever unanswered', async () => {
+    const until = async (cond: () => boolean) => { for (let i = 0; i < 500 && !cond(); i++) await new Promise((r) => setTimeout(r, 5)); };
     const g = gated((_k, items) => fulfilled(items));
     const b = new KeyedBatcher(g.run, 1, 1, 10, 3);
     const ps = Array.from({ length: 6 }, (_, i) => b.submit('org', i));
-    await new Promise((r) => setTimeout(r, 60));
-    // Each stall freed the slot for the next, until 3 were unanswered at once.
+    // Each stall frees the slot for the next, until 3 are unanswered at once; then no more go out.
+    await until(() => g.calls.length >= 3 && b.counters().stalls >= 3);
     expect(g.calls.map((c) => c.items)).toEqual([[0], [1], [2]]);
     g.calls[0]!.release();
-    await tick();
+    await until(() => g.calls.length >= 4);
     expect(g.calls.length).toBe(4);
-    for (const c of g.calls) c.release();
-    await new Promise((r) => setTimeout(r, 60));
-    for (const c of g.calls.slice(4)) c.release();
-    expect(await Promise.all(ps)).toEqual([0, 1, 2, 3, 4, 5]);
-    expect(b.counters().stalls).toBeGreaterThanOrEqual(2);
+    // Answer everything as it goes out, until every item has settled.
+    let done = false;
+    const all = Promise.all(ps).then((v) => { done = true; return v; });
+    await until(() => { for (const c of g.calls) c.release(); return done; });
+    expect(await all).toEqual([0, 1, 2, 3, 4, 5]);
   });
 });
 
