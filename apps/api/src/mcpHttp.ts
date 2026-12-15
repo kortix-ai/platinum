@@ -11,6 +11,7 @@ import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
 import { matchSandboxHost } from './sandboxProxy';
+import { MCP_OAUTH_SCOPES } from './oauth';
 
 /**
  * The browser tools' CDP sockets, dialled through this process's own listener.
@@ -58,7 +59,20 @@ export function hostedPermissions(url: URL): { permissions?: Permission[]; error
   return { permissions: [...new Set(parts)] as Permission[] };
 }
 
-const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource`;
+// The MCP endpoint's own protected-resource document (RFC 9728 path-inserted
+// form). Its `resource` is "<api>/mcp", a spelling a client sends back
+// unchanged; the API's root document names the bare origin, which clients
+// re-serialise with a trailing slash (oauth.ts: oauthResourceAudiences).
+const resourceMetadata = () => `${discoveryApiUrl()}/.well-known/oauth-protected-resource/mcp`;
+
+/**
+ * The 401 challenge an MCP client starts OAuth from. `scope` names what the
+ * default tool groups need plus `offline_access` (oauth.ts: MCP_OAUTH_SCOPES),
+ * so a connector gets a refresh token and outlives its 15-minute access token.
+ */
+export function mcpChallenge(): string {
+  return `Bearer resource_metadata="${resourceMetadata()}", scope="${MCP_OAUTH_SCOPES.join(' ')}"`;
+}
 
 function unauthorized(): Response {
   return Response.json(
@@ -66,7 +80,7 @@ function unauthorized(): Response {
     {
       status: 401,
       headers: {
-        'www-authenticate': `Bearer resource_metadata="${resourceMetadata()}"`,
+        'www-authenticate': mcpChallenge(),
       },
     },
   );

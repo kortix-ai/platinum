@@ -116,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -230,6 +230,7 @@ import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
+import { imageCreateRegionFor } from '../imageCreateRegion';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
@@ -5355,7 +5356,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const refused = sshKeysRefusal(raw.ssh_keys, 'ssh_keys');
       if (refused) return err(c, 400, 'bad_request', refused);
     }
-    const regional = await regionalCreate(c, raw.region ?? undefined, !!raw.image);
+    // An image create that names no region goes where the org's other region-less creates go (its default
+    // template's region) when flags.image_creates_follow_placement is on for it (imageCreateRegion.ts); else,
+    // as before, to this control plane's region. Decided before any image build, from the body as sent.
+    const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
+    const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
 
     timing.mark('p_request');
@@ -7932,6 +7937,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // raises its scope's cpu.weight while an RPC to it runs (host-agent
               // exec_priority.go). Sent only when on.
               ...restoreExecPriorityPayload(auth.orgId),
+              // An org with holes served natively: the host's CH registers only the
+              // snapshot's data with its userfaultfd, and the kernel serves the
+              // holes (host-agent holes_native.go). Sent only when on.
+              ...restoreHolesNativePayload(auth.orgId),
               // An org with burst vCPUs restoring its burst capture (above): the vCPUs that capture has.
               // The host caps the VM's scope at them and weighs it as cpu. Sent only then.
               ...(burst ? { cpuMax: burst.vcpus } : {}),

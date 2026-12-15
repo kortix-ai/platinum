@@ -4,6 +4,7 @@ import { lateServer } from './test/lateServer';
 
 const pg = intPg(2);
 const email = `oauth-agent-${crypto.randomUUID()}@example.com`;
+const mcpEmail = `oauth-mcp-${crypto.randomUUID()}@example.com`;
 const password = 'correct horse battery staple';
 const redirectUri = 'http://127.0.0.1:8765/callback';
 const createdClients: string[] = [];
@@ -12,6 +13,7 @@ let base = '';
 let server: ReturnType<typeof Bun.serve> | undefined;
 let auth: any;
 let authenticateRequest: typeof import('./auth')['authenticateRequest'];
+let MCP_OAUTH_SCOPES: readonly string[];
 
 function cookieHeader(headers: Headers): string {
   const values = typeof (headers as any).getSetCookie === 'function'
@@ -43,6 +45,7 @@ beforeAll(async () => {
   process.env.PT_SIGNUP_MODE = 'open';
   ({ auth } = await import('./auth/index'));
   ({ authenticateRequest } = await import('./auth'));
+  ({ MCP_OAUTH_SCOPES } = await import('./oauth'));
   server = late.serve((req) => auth.handler(req));
 });
 
@@ -53,6 +56,7 @@ afterAll(async () => {
       await pg`DELETE FROM bauth_oauth_client WHERE client_id = ${clientId}`;
     }
     await pg`DELETE FROM bauth_user WHERE email = ${email}`;
+    await pg`DELETE FROM bauth_user WHERE email = ${mcpEmail}`;
   }
   await pg.end();
 });
@@ -199,5 +203,98 @@ describe('agent OAuth flow', () => {
 
     await pg`DELETE FROM bauth_session WHERE id = ${payload.sid}`;
     expect(await authenticateRequest(`Bearer ${tokens.access_token}`, undefined, new Request(`${base}/v1/me`))).toBeNull();
+  });
+  // The flow an MCP client runs from the /mcp 401: register with no scope,
+  // request the challenge's scopes, and name the resource the way MCP SDK
+  // <= 1.29 and pydantic-based clients do, as `new URL(resource).href`, which
+  // adds a trailing slash to a pathless origin. That spelling used to fail the
+  // authorize redirect with invalid_target, before the sign-in page.
+  dbTest('an MCP client signs in with the slash resource and keeps access with a refresh token', async () => {
+    const resource = new URL(base).href;
+    expect(resource).toBe(`${base}/`);
+
+    const registration = await request('/oauth2/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'MCP client',
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+      }),
+    });
+    expect(registration.status).toBe(201);
+    const { client_id: clientId } = await registration.json() as any;
+    createdClients.push(clientId);
+
+    const signup = await request('/sign-up/email', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: mcpEmail, password, name: 'MCP Owner' }),
+    });
+    expect(signup.status).toBe(200);
+    const cookie = cookieHeader(signup.headers);
+
+    const verifier = crypto.randomUUID() + crypto.randomUUID();
+    const challenge = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))).toString('base64url');
+    const authorize = new URL(`${base}/api/auth/oauth2/authorize`);
+    authorize.search = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: MCP_OAUTH_SCOPES.join(' '),
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      resource,
+      state: 'mcp-state',
+    }).toString();
+    const authorization = await fetch(authorize, { headers: { cookie }, redirect: 'manual' });
+    expect(authorization.status).toBe(302);
+    const consentLocation = authorization.headers.get('location')!;
+    expect(new URL(consentLocation, base).searchParams.get('error')).toBeNull();
+    expect(consentLocation).toContain('/oauth/consent?');
+
+    const consent = await request('/oauth2/consent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ accept: true, oauth_query: new URL(consentLocation, base).searchParams.toString() }),
+    });
+    expect([200, 302]).toContain(consent.status);
+    const callback = new URL(consent.status === 302 ? consent.headers.get('location')! : (await consent.json() as any).url);
+    const code = callback.searchParams.get('code');
+    expect(code).toBeString();
+
+    const token = await request('/oauth2/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirectUri,
+        code: code!, code_verifier: verifier, resource,
+      }),
+    });
+    expect(token.status).toBe(200);
+    const tokens = await token.json() as any;
+    expect(tokens.refresh_token).toStartWith('pt_refresh_');
+    const payload = JSON.parse(Buffer.from(tokens.access_token.split('.')[1], 'base64url').toString('utf8'));
+    expect(payload.aud).toContain(resource);
+
+    const mcpRequest = (accessToken: string) => new Request(`${base}/mcp`, { method: 'POST', headers: { authorization: `Bearer ${accessToken}` } });
+    const ctx = await authenticateRequest(`Bearer ${tokens.access_token}`, undefined, mcpRequest(tokens.access_token));
+    expect(ctx?.role).toBe('org');
+    expect(ctx?.scopes).toEqual(expect.arrayContaining(['sandboxes:write', 'volumes:write', 'browsers:write']));
+
+    // The connector's next access token, 15 minutes on.
+    const refreshed = await request('/oauth2/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token', client_id: clientId, refresh_token: tokens.refresh_token, resource,
+      }),
+    });
+    expect(refreshed.status).toBe(200);
+    const next = await refreshed.json() as any;
+    expect(next.access_token).not.toBe(tokens.access_token);
+    expect((await authenticateRequest(`Bearer ${next.access_token}`, undefined, mcpRequest(next.access_token)))?.orgId).toBe(ctx?.orgId);
   });
 });

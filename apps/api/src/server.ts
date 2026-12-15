@@ -34,7 +34,7 @@ import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
-import { signInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
+import { signInAttemptGate, socialSignInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
@@ -49,9 +49,9 @@ import {
 } from '@better-auth/oauth-provider';
 import {
   OAUTH_EXCLUDED_SCOPE_RESOURCES,
-  OAUTH_RESOURCE_SCOPES,
   oauthAgentAuthMetadata,
   oauthConsentRequest,
+  protectedResourceMetadata,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
 } from './oauth';
@@ -193,6 +193,7 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId,
 import { initObservability, captureException, flushSentry } from './observability';
 import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
+import { oauthSocialProviders, readOAuthLoginQuery, startOAuthSocialSignIn } from './oauthSocial';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
@@ -1620,9 +1621,13 @@ function oauthForwardRequest(req: Request, path: string, body: unknown): Request
 }
 
 app.get('/oauth/login', (c) => {
-  const oauthQuery = new URL(c.req.url).searchParams.toString();
+  // A social sign-in that failed comes back here with Better Auth's `error=`
+  // appended (oauthSocial.ts: errorCallbackURL), shown and dropped.
+  const { oauthQuery, failed } = readOAuthLoginQuery(new URL(c.req.url));
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
-  return c.html(renderOAuthLoginHtml(oauthQuery), 200, { 'cache-control': 'no-store' });
+  return c.html(renderOAuthLoginHtml(oauthQuery, failed ? 'That sign-in did not complete. Try again.' : undefined, oauthSocialProviders()), 200, {
+    'cache-control': 'no-store',
+  });
 });
 // Both POSTs hand their form to Better Auth in-process, past the /api/auth/*
 // mount: the same 1 MiB body cap, and the same session lane, apply here.
@@ -1635,7 +1640,7 @@ app.post('/oauth/login', async (c) => {
   // The sign-in throttle (verifyEmailGate.ts): this path never reaches it.
   const retryAfterS = await signInAttemptGate(email, c.req.raw.headers);
   if (retryAfterS != null) {
-    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.'), 429, {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.', oauthSocialProviders()), 429, {
       'cache-control': 'no-store', 'retry-after': String(retryAfterS),
     });
   }
@@ -1645,11 +1650,36 @@ app.post('/oauth/login', async (c) => {
     oauth_query: oauthQuery,
   })));
   if (response.status >= 400) {
-    return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.'), response.status as any, {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.', oauthSocialProviders()), response.status as any, {
       'cache-control': 'no-store',
     });
   }
   return response;
+});
+
+// "Continue with Google": starts the provider's sign-in carrying the signed
+// oauth_query; Better Auth resumes the authorization at the provider's callback
+// and lands on the consent page (oauthSocial.ts).
+app.post('/oauth/social', async (c) => {
+  const form = await c.req.parseBody();
+  const oauthQuery = String(form.oauth_query ?? '');
+  // Better Auth is called in-process, past the social sign-in gate in front of
+  // /api/auth/*; each start writes a state row, so it draws on the same bucket.
+  const retryAfterS = await socialSignInAttemptGate(c.req.raw.headers);
+  if (retryAfterS != null) {
+    return c.html(renderOAuthLoginHtml(oauthQuery.includes('sig=') ? oauthQuery : '', 'Too many sign-in attempts. Try again shortly.', oauthSocialProviders()), 429, {
+      'cache-control': 'no-store', 'retry-after': String(retryAfterS),
+    });
+  }
+  const started = await withAuthSlot('session', () => startOAuthSocialSignIn(
+    c.req.raw,
+    { provider: String(form.provider ?? ''), oauthQuery },
+    (request) => betterAuth.handler(request),
+  ));
+  if (started.ok) return started.response;
+  return c.html(renderOAuthLoginHtml(oauthQuery.includes('sig=') ? oauthQuery : '', started.error, oauthSocialProviders()), started.status, {
+    'cache-control': 'no-store',
+  });
 });
 
 app.get('/oauth/consent', async (c) => {
@@ -1691,19 +1721,16 @@ app.post('/oauth/consent', async (c) => {
 
 // RFC 9728 protected-resource discovery for OAuth resource JWTs and the
 // backwards-compatible scoped API-key bearer path.
-app.get('/.well-known/oauth-protected-resource', (c) => c.json({
-  resource: discoveryApiUrl(),
-  authorization_servers: [discoveryApiUrl()],
-  bearer_methods_supported: ['header'],
-  // Was a hand-copied duplicate of OAUTH_RESOURCE_SCOPES that had to be edited
-  // in lockstep with it, silently, or this document would advertise a scope the
-  // authorization server refuses (or omit one it grants). One list now.
-  scopes_supported: [...OAUTH_RESOURCE_SCOPES],
-  resource_name: 'Platinum API',
-  resource_documentation: 'https://www.platinum.dev/auth.md',
-  'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
-  'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
-}, 200, { 'cache-control': 'public, max-age=3600' }));
+//
+// Two documents: the API's at the root, and the MCP endpoint's at the
+// path-inserted URI (RFC 9728 §3.1) that MCP clients try first when a 401 names
+// no resource_metadata. Each document's `resource` must be the URL its client
+// derived, so the /mcp one names `<api>/mcp`; both audiences are accepted
+// (oauth.ts: oauthResourceAudiences).
+app.get('/.well-known/oauth-protected-resource', (c) => c.json(
+  protectedResourceMetadata(discoveryApiUrl(), discoveryApiUrl()), 200, { 'cache-control': 'public, max-age=3600' }));
+app.get('/.well-known/oauth-protected-resource/mcp', (c) => c.json(
+  protectedResourceMetadata(`${discoveryApiUrl()}/mcp`, discoveryApiUrl()), 200, { 'cache-control': 'public, max-age=3600' }));
 
 // Current experimental MCP Server Card plus the earlier scanner-compatible
 // serverInfo/transport/capabilities keys. The v1 schema is intentionally open;
@@ -1718,9 +1745,14 @@ app.get('/.well-known/mcp/server-card.json', (c) => c.json({
     type: 'streamable-http',
     url: `${discoveryApiUrl()}/mcp`,
     supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
+    // The header is optional: without it the client signs in with OAuth from
+    // the endpoint's 401 challenge. Its variable stays required, so a client
+    // that sends the header never sends it empty over its OAuth token.
     headers: [{
       name: 'Authorization',
       value: 'Bearer {api_key}',
+      isRequired: false,
+      description: 'Optional. A scoped Platinum API key for clients that cannot sign in with OAuth.',
       variables: { api_key: {
         description: 'A scoped Platinum API key created in the dashboard.',
         format: 'string', isRequired: true, isSecret: true,

@@ -2207,6 +2207,9 @@ func heartbeatLoop(ctx context.Context) {
 			ReapTemplates             []string `json:"reapTemplates"`
 			SerializeTemplateEviction bool     `json:"serializeTemplateEviction"`
 			ChExitEvidence            bool     `json:"chExitEvidence"`
+			// flags.root_disk_direct (root_disk_direct.go). Absent from a CP
+			// that predates it: root disks keep the mode they have.
+			RootDiskDirect *bool `json:"rootDiskDirect"`
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
@@ -2309,6 +2312,7 @@ func heartbeatLoop(ctx context.Context) {
 			}
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
+		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
@@ -5685,9 +5689,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// scope is weighted as cpu and capped at these. Absent = 0 = a VM of
 			// its charge, as before.
 			CpuMax int `json:"cpuMax,omitempty"`
+			// The org's holes served natively (CP restoreHolesNativeEnabled): the
+			// restore's CH registers only the snapshot's data with its
+			// userfaultfd, and the kernel serves the holes (holes_native.go).
+			// Absent = false = the whole of guest RAM registered, as before.
+			HolesNative bool `json:"holesNative,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -6292,12 +6301,16 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	if blkQueues > 8 {
 		blkQueues = 8 // past ~8 the per-queue host threads cost more than they win
 	}
-	diskSpec := func(path string) string {
-		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
-	}
-	diskArgs := []string{diskSpec(overlayPath)}
+	var diskArgs []string
 	if rootVol {
 		diskArgs = []string{volDiskSpec(rootDev, blkQueues)}
+	} else {
+		// direct=on when flags.root_disk_direct is on and the file allows it
+		// (root_disk_direct.go); otherwise the historical buffered spec.
+		diskArgs = []string{rootDiskSpec(overlayPath, blkQueues)}
+		if strings.HasSuffix(diskArgs[0], ",direct=on") {
+			log.Printf("[host-agent] %s root disk: direct I/O (flags.root_disk_direct)", sandboxID)
+		}
 	}
 	// Volume disks follow the rootfs (and the guest finds them by serial, not
 	// by vd letter). Only a cold boot that opened them carries any.
