@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  MCP_OAUTH_SCOPES,
   OAUTH_EXCLUDED_SCOPE_RESOURCES,
   OAUTH_RESOURCE_SCOPES,
   OAUTH_SUPPORTED_SCOPES,
   oauthAgentAuthMetadata,
+  oauthResourceAudiences,
   platinumScopesFromOAuth,
   renderOAuthConsentHtml,
   renderOAuthLoginHtml,
@@ -77,5 +79,24 @@ describe('the OAuth scope surface is a deliberate subset of the API-key one', ()
     expect(platinumScopesFromOAuth([...OAUTH_RESOURCE_SCOPES].filter((s) => s !== '*').join(' ')))
       .toEqual(['sandboxes:read', 'sandboxes:write', 'templates:read', 'templates:write',
         'volumes:read', 'volumes:write', 'apps:read', 'apps:write', 'browsers:read', 'browsers:write']);
+  });
+});
+
+describe('MCP clients can complete OAuth', () => {
+  // MCP SDK <= 1.29 and pydantic-based clients send the metadata's resource as
+  // a parsed URL's href: a pathless origin gains a trailing slash. Exact-match
+  // resources refused it with invalid_target before the sign-in page.
+  test('the trailing-slash spelling of the API is an accepted resource and audience', () => {
+    const aud = oauthResourceAudiences('https://api.platinum.dev');
+    expect(aud).toContain(new URL('https://api.platinum.dev').href);
+    expect(aud).toEqual(['https://api.platinum.dev', 'https://api.platinum.dev/', 'https://api.platinum.dev/mcp']);
+  });
+
+  test('the /mcp challenge scopes ask for a refresh token and only grantable scopes', () => {
+    expect(MCP_OAUTH_SCOPES).toContain('offline_access');
+    for (const scope of MCP_OAUTH_SCOPES) {
+      expect(OAUTH_SUPPORTED_SCOPES as readonly string[]).toContain(scope);
+    }
+    expect(MCP_OAUTH_SCOPES).not.toContain('*');
   });
 });

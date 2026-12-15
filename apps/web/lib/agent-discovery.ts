@@ -145,9 +145,9 @@ export const MCP_SERVER_CARD = {
           value: 'Bearer {credential}',
           variables: {
             credential: {
-              description: 'An OAuth resource access token or scoped Platinum API key.',
+              description: 'Optional. A scoped Platinum API key; without it the client signs in with OAuth.',
               format: 'string',
-              isRequired: true,
+              isRequired: false,
               isSecret: true,
             },
           },

@@ -71,6 +71,42 @@ export function oauthResource(): string {
   return publicApiUrl(oauthIssuer()).replace(/\/+$/, '');
 }
 
+/**
+ * Every spelling of this API an access token may name as its audience, which
+ * is also every `resource` (RFC 8707) the authorization server accepts.
+ *
+ * The bare origin, the same origin with a trailing slash, and the MCP endpoint.
+ * The slash form is the one MCP clients actually send: the MCP SDK reads the
+ * protected-resource document's `resource` ("https://api.platinum.dev") into a
+ * URL and sends `url.href`, which is "https://api.platinum.dev/". The provider
+ * matches resources exactly, so without this spelling every SDK-based client
+ * (Claude, Cursor, VS Code, Codex, connector platforms) got `invalid_target` on
+ * its first authorize redirect and never reached the sign-in page: prod held
+ * 193 registered clients and not one consent from a real MCP client.
+ */
+export function oauthResourceAudiences(resource = oauthResource()): string[] {
+  return [resource, `${resource}/`, `${resource}/mcp`];
+}
+
+/**
+ * The scopes the hosted MCP endpoint asks a client to request, sent as the
+ * `scope` of its 401 challenge (MCP authorization, scope selection: a client
+ * uses the challenge's scope before the metadata's `scopes_supported`).
+ *
+ * Without it a client requests `scopes_supported`, which lists no
+ * `offline_access`, so it gets no refresh token and its connection dies when
+ * the 15-minute access token expires. The resource scopes are what the
+ * endpoint's default tool groups (read, exec, write) call; a narrower grant at
+ * consent still works and a tool outside it answers `insufficient_scope`.
+ */
+export const MCP_OAUTH_SCOPES = [
+  'openid', 'offline_access',
+  'sandboxes:read', 'sandboxes:write',
+  'templates:read',
+  'volumes:read', 'volumes:write',
+  'browsers:read', 'browsers:write',
+] as const;
+
 export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
   const authBase = `${issuer}/api/auth`;
   const registerUri = `${authBase}/oauth2/register`;
