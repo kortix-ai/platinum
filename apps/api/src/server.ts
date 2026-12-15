@@ -184,6 +184,7 @@ import { startCellPairingWatch } from './cellPairingWatch';
 import { orgRuntimes, workersGate } from './runtimeAccess';
 import { apiOriginForRegion, listRegions } from './regions';
 import { createRegionsFor } from './createRegion';
+import { imageCreateCallerOf } from './imageCreateRegion';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
@@ -2507,11 +2508,12 @@ mountBrowserCompat(app, (req) => app.fetch(req));
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc. It also says where
 // this caller's creates that name no region land (create_region,
-// browser_create_region; createRegion.ts), so the SDK can send a first burst of
-// them straight to that region's API host. Each is left out when not known.
+// browser_create_region, image_create_region; createRegion.ts), so the SDK can
+// send a first burst of them straight to that region's API host. Each is left
+// out when not known.
 app.get('/v1/me', async (c) => {
   const auth = c.get('auth');
-  const regions = await createRegionsFor(auth);
+  const regions = await createRegionsFor(auth, {}, imageCreateCallerOf(c));
   return c.json({ orgId: auth.orgId, role: auth.role, userId: auth.userId, orgRole: auth.orgRole, ...regions });
 });
 

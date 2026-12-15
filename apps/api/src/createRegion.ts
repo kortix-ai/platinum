@@ -1,5 +1,5 @@
 // WHERE A CREATE THAT NAMES NO REGION LANDS, for GET /v1/me (`create_region`,
-// `browser_create_region`).
+// `browser_create_region`, `image_create_region`).
 //
 // WHY
 // api.platinum.dev is served from eu-west. An organization whose default template
@@ -29,6 +29,18 @@
 //     default browser region (limits.org_overrides[org].browserRegion) when the
 //     org may use it. Without one a browser lands by its template, which this
 //     does not read: the field is left out.
+//   image_create_region (POST /v1/sandboxes with an `image`, naming no region and
+//     no template, and no other field that places a create): only while
+//     flags.image_creates_follow_placement (or the org's
+//     imageCreatesFollowPlacement override) moves such a create
+//     (imageCreateRegion.ts): the region of the org's own default template, the
+//     region every control plane forwards it to. Without the flag, or when the
+//     rule leaves the create where it is received (no default template of the
+//     org's own, a region it may not use, a sandbox-scoped key, an in-process or
+//     already forwarded caller), the field is left out: such a create lands on
+//     whichever control plane takes it, so no one region can be named. The
+//     TypeScript SDK sends its region-less image creates to this region's host,
+//     naming it, only while the field is there (packages/sdk-ts/src/regional.ts).
 // Each is left out when it is not known: a deployment with no region at all, a
 // region the org may not use (the create would be refused), a name that is not a
 // configured public region, the bare operator token, a host or cache key (no
@@ -45,6 +57,9 @@ import { PT_REGION } from './cpRegion';
 import { defaultTemplateName, resolveOrgDefaultTemplate } from './defaultTemplate';
 import { isPublicRegion, landingRegionFor, normalizeToPublicRegion } from './regions';
 import { lookupTemplate } from './templateLookup';
+import { imageCreateRegion } from './imageCreateRegion';
+import { scopedSandboxIds } from './sandboxScope';
+import type { PlacementCaller } from './vol/defaultRegion';
 
 /** How long GET /v1/me waits for the template reads before it answers without the fields. */
 export const CREATE_REGION_READ_MS = 500;
@@ -58,13 +73,29 @@ export interface CreateRegionDeps {
   cpRegion: string;
   /** How long the reads may take. */
   readMs: number;
+  /** imageCreateRegion: where an image create naming no region is forwarded, or null (default: the real one). */
+  imageRegion?: typeof imageCreateRegion;
 }
 
-const DEFAULTS: CreateRegionDeps = { lookup: lookupTemplate, cpRegion: PT_REGION, readMs: CREATE_REGION_READ_MS };
+const DEFAULTS: CreateRegionDeps = { lookup: lookupTemplate, cpRegion: PT_REGION, readMs: CREATE_REGION_READ_MS, imageRegion: imageCreateRegion };
 
 export interface CreateRegions {
   create_region?: string;
   browser_create_region?: string;
+  image_create_region?: string;
+}
+
+/** The smallest image create body that names no region, no template and nothing else that places it. */
+const NEUTRAL_IMAGE_CREATE = Object.freeze({ image: Object.freeze({}) });
+
+/** The region an image create naming no region is made in when the org's placement moves it
+ *  (imageCreateRegion.ts), or null: then it lands on the control plane that takes it. */
+export async function imageCreateRegionOf(auth: AuthCtx, caller: PlacementCaller, given: Partial<CreateRegionDeps> = {}): Promise<string | null> {
+  const deps = { ...DEFAULTS, ...given };
+  // A sandbox-scoped key's creates stay in this region (imageCreateRegion.ts boundHere).
+  if (scopedSandboxIds(auth.scopes).length > 0) return null;
+  const region = await (deps.imageRegion ?? imageCreateRegion)(caller, NEUTRAL_IMAGE_CREATE, (key) => deps.lookup(key, auth));
+  return usable(auth.orgId, region) ? region : null;
 }
 
 /** Whether `region` is one a create of this org would be placed in, not refused for. */
@@ -89,9 +120,10 @@ export function browserCreateRegion(auth: AuthCtx): string | null {
   return usable(auth.orgId, preset) ? preset : null;
 }
 
-/** Both fields for GET /v1/me, each only when known. Never throws, and never
- *  holds the answer longer than `deps.readMs`. */
-export async function createRegionsFor(auth: AuthCtx, given: Partial<CreateRegionDeps> = {}): Promise<CreateRegions> {
+/** The fields for GET /v1/me, each only when known. Never throws, and never
+ *  holds the answer longer than `deps.readMs`. `caller` is the request as
+ *  placement sees it (imageCreateCallerOf); without it no image_create_region. */
+export async function createRegionsFor(auth: AuthCtx, given: Partial<CreateRegionDeps> = {}, caller?: PlacementCaller): Promise<CreateRegions> {
   const deps = { ...DEFAULTS, ...given };
   if (!auth?.orgId || (auth.role !== 'org' && auth.role !== 'admin') || isCrossOrgActor(auth)) return {};
   const out: CreateRegions = {};
@@ -102,8 +134,14 @@ export async function createRegionsFor(auth: AuthCtx, given: Partial<CreateRegio
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), deps.readMs); });
-    const sandbox = await Promise.race([sandboxCreateRegion(auth, deps).catch(() => null), late]);
+    // Each read on its own clock: a slow one leaves out its own field, never the other.
+    const image = caller ? imageCreateRegionOf(auth, caller, deps).catch(() => null) : Promise.resolve(null);
+    const [sandbox, imageRegion] = await Promise.all([
+      Promise.race([sandboxCreateRegion(auth, deps).catch(() => null), late]),
+      Promise.race([image, late]),
+    ]);
     if (sandbox) out.create_region = sandbox;
+    if (imageRegion) out.image_create_region = imageRegion;
   } catch { /* left out */ } finally {
     clearTimeout(timer);
   }

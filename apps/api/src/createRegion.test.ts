@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { __setConfigValueForTest, K } from './config';
 import { __resetOrgDefaultTemplateWarnings, defaultTemplateName } from './defaultTemplate';
-import { createRegionsFor, sandboxCreateRegion, type CreateRegionDeps } from './createRegion';
+import { createRegionsFor, imageCreateRegionOf, sandboxCreateRegion, type CreateRegionDeps } from './createRegion';
 
 type Row = { id: string; orgId: string | null; state: string; region?: string | null };
 const ORG = 'org_create_region';
@@ -21,6 +21,7 @@ function deps(rows: Record<string, Row>, cpRegion = 'eu-west', extra: Partial<Cr
 
 afterEach(() => {
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  __setConfigValueForTest('flags.image_creates_follow_placement', false);
   __resetOrgDefaultTemplateWarnings();
 });
 
@@ -105,5 +106,58 @@ describe('browser_create_region: a browser create naming no region', () => {
     expect((await createRegionsFor(org, deps({}).deps)).browser_create_region).toBeUndefined();
     __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { browserRegion: 'ap-south', regions: ['ap-south'] } });
     expect((await createRegionsFor(org, deps({}).deps)).browser_create_region).toBeUndefined();
+  });
+});
+
+describe('image_create_region: an image create naming no region, only while the org\'s placement moves it', () => {
+  const caller = { orgId: ORG, crossOrg: false, inProcess: false, proxied: false };
+  const US = { 'us-default': { id: 'tpl_us', orgId: ORG, state: 'ready', region: 'us-east' } };
+  const flagged = (extra: Record<string, unknown> = {}) =>
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { defaultTemplate: 'us-default', regions: ['us-east'], imageCreatesFollowPlacement: true, ...extra } });
+
+  test('the org override on, its default template in us-east: us-east, beside create_region (asked of the eu-west control plane)', async () => {
+    flagged();
+    expect(await createRegionsFor(org, deps(US).deps, caller)).toEqual({ create_region: 'us-east', image_create_region: 'us-east' });
+  });
+
+  test('the global flag on, with no override, names it too; an override of false wins over the flag', async () => {
+    __setConfigValueForTest('flags.image_creates_follow_placement', true);
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { defaultTemplate: 'us-default', regions: ['us-east'] } });
+    expect((await createRegionsFor(org, deps(US).deps, caller)).image_create_region).toBe('us-east');
+    flagged({ imageCreatesFollowPlacement: false });
+    expect((await createRegionsFor(org, deps(US).deps, caller)).image_create_region).toBeUndefined();
+  });
+
+  test('flag off (the default): left out, though create_region says us-east; such a create lands where it is received', async () => {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { defaultTemplate: 'us-default', regions: ['us-east'] } });
+    expect(await createRegionsFor(org, deps(US).deps, caller)).toEqual({ create_region: 'us-east' });
+  });
+
+  test('left out without the request (no caller), for an in-process, forwarded or operator caller, and for a sandbox-scoped key', async () => {
+    flagged();
+    expect((await createRegionsFor(org, deps(US).deps)).image_create_region).toBeUndefined();
+    for (const c of [{ ...caller, inProcess: true }, { ...caller, proxied: true }, { ...caller, crossOrg: true }]) {
+      expect((await createRegionsFor(org, deps(US).deps, c)).image_create_region).toBeUndefined();
+    }
+    const scoped = { ...org, scopes: ['sandbox:sbx_parent1'] };
+    expect(await imageCreateRegionOf(scoped, caller, deps(US).deps)).toBeNull();
+  });
+
+  test('left out with no default template of the org\'s own, or one in a region the org may not use', async () => {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { regions: ['us-east'], imageCreatesFollowPlacement: true } });
+    expect((await createRegionsFor(org, deps(US).deps, caller)).image_create_region).toBeUndefined();
+    flagged({ regions: [] });
+    expect((await createRegionsFor(org, deps(US).deps, caller)).image_create_region).toBeUndefined();
+  });
+
+  test('a decision slower than readMs, or one that throws, is left out and never holds the answer', async () => {
+    flagged();
+    const slow = deps(US, 'eu-west', { readMs: 20, imageRegion: () => new Promise((r) => setTimeout(() => r('us-east'), 200)) as any });
+    const t0 = Date.now();
+    // The slow image decision leaves out its own field only: create_region is still answered.
+    expect(await createRegionsFor(org, slow.deps, caller)).toEqual({ create_region: 'us-east' });
+    expect(Date.now() - t0).toBeLessThan(150);
+    const broken = deps(US, 'eu-west', { imageRegion: () => Promise.reject(new Error('boom')) as any });
+    expect(await createRegionsFor(org, broken.deps, caller)).toEqual({ create_region: 'us-east' });
   });
 });

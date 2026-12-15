@@ -15,9 +15,12 @@ OS_RELEASE = 'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nVERSION_ID="24.04"\n'
 
 
 class FakeApi:
-    def __init__(self, regions=("eu-west", "us-east"), follows=True, own=None, create_region="us-east", pending=0, template="node22-us"):
+    def __init__(self, regions=("eu-west", "us-east"), follows=True, own=None, create_region="us-east", pending=0, template="node22-us",
+                 image_region="server"):
         self.regions, self.follows, self.own, self.create_region, self.pending = list(regions), follows, own, create_region, pending
         self.template = template
+        # "server": GET /v1/me names image_create_region as apps/api/src/createRegion.ts does; else that value (None: left out).
+        self.image_region = image_region
         self.created, self.bodies = [], []
 
     def landing(self):
@@ -29,7 +32,10 @@ class FakeApi:
         if p == "/v1/regions":
             return 200, [{"region": r, "api_url": EU if i == 0 else US} for i, r in enumerate(self.regions)], 0
         if p == "/v1/me":
-            return 200, {"orgId": ORG, **({"create_region": self.create_region} if self.create_region else {})}, 0
+            on = self.own if self.own is not None else self.follows
+            image = (self.create_region if on and self.template else None) if self.image_region == "server" else self.image_region
+            return 200, {"orgId": ORG, **({"create_region": self.create_region} if self.create_region else {}),
+                         **({"image_create_region": image} if image else {})}, 0
         if p == "/internal/admin/config.json":
             ov = {ORG: {**({"defaultTemplate": self.template} if self.template else {}),
                         **({"imageCreatesFollowPlacement": self.own} if self.own is not None else {})}}
@@ -87,6 +93,16 @@ class ImagePlacement(unittest.TestCase):
         api = FakeApi(pending=2)
         self.assertEqual(run(api).metrics["image_create_region"], "us-east")
         self.assertEqual(len(api.bodies), 3)
+
+    def test_me_must_name_the_image_create_region_while_image_creates_follow(self):
+        with self.assertRaisesRegex(Fail, "image_create_region is None"):
+            run(FakeApi(image_region=None))
+        with self.assertRaisesRegex(Fail, "image_create_region is 'eu-west'"):
+            run(FakeApi(image_region="eu-west"))
+
+    def test_me_names_no_image_create_region_while_they_do_not(self):
+        with self.assertRaisesRegex(Fail, "while image creates do not follow"):
+            run(FakeApi(follows=False, image_region="us-east"))
 
     def test_single_region_skips(self):
         with self.assertRaisesRegex(Skip, "single-region"):

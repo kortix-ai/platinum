@@ -4617,6 +4617,8 @@ export interface components {
             create_region?: string;
             /** @description The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use. */
             browser_create_region?: string;
+            /** @description The region a sandbox create from an `image` that names no region and no template lands in for this caller, while the organization's image creates follow its placement (the region of its own default template). Left out otherwise: such a create then lands where it is received. */
+            image_create_region?: string;
         };
         Health: {
             status: string;

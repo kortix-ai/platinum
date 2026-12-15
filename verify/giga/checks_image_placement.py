@@ -11,9 +11,11 @@ The check, on its own org, through the default API host only:
    create lands in the only region with the flag on or off (evidence not_measured).
 2. The flag on for the org, read with the operator key (meta.admin_key_file) from the effective configuration:
    limits.org_overrides[org].imageCreatesFollowPlacement (true/false wins), else flags.image_creates_follow_placement.
-   Without the key, or off: Skip (off by default: nothing to observe). No defaultTemplate of the org's own: Skip.
+   Without the key, or off: Skip (off by default: nothing to observe), after checking that GET /v1/me names no
+   image_create_region (the TypeScript SDK sends image creates to that region only while it is named). No
+   defaultTemplate of the org's own: Skip.
 3. GET /v1/me create_region: where the org's region-less creates land (its default template's region). Absent, or
-   the default host's own region (nothing would move): Skip.
+   the default host's own region (nothing would move): Skip. Its image_create_region must name the same region.
 4. POST /v1/sandboxes {image: ubuntu:24.04} naming no region and no template -> the sandbox is in create_region, and a
    first exec through the default host reads Ubuntu 24.04 from /etc/os-release. The sandbox is deleted by the run.
 """
@@ -50,7 +52,7 @@ def _me(ctx):
     code, me, _ = ctx.req("GET", "/v1/me")
     if code != 200 or not isinstance(me, dict) or not me.get("orgId"):
         raise Fail(f"GET /v1/me -> {code}: named no orgId")
-    return me["orgId"], me.get("create_region")
+    return me["orgId"], me.get("create_region"), me.get("image_create_region")
 
 
 def _follows(ctx, admin, org):
@@ -80,9 +82,12 @@ def image_create_follows_org(ctx):
     admin = _admin(ctx)
     if not admin:
         raise Skip("needs the operator key (meta.admin_key_file) to read whether flags.image_creates_follow_placement is on for this org")
-    org, expected = _me(ctx)
+    org, expected, image_region = _me(ctx)
     on, template = _follows(ctx, admin, org)
     if not on:
+        if image_region is not None:
+            raise Fail(f"GET /v1/me names image_create_region {image_region!r} while image creates do not follow placement "
+                       "for this org: the TypeScript SDK would send them there, away from where the API puts them")
         raise Skip("flags.image_creates_follow_placement is off for this org (default): image creates stay on the serving region")
     if not template:
         raise Skip("the org has no defaultTemplate of its own: image creates follow only that (the environment default is not followed)")
@@ -90,6 +95,9 @@ def image_create_follows_org(ctx):
         raise Skip(f"GET /v1/me names no listed create_region ({expected!r}): where the org's creates land is not observable")
     if expected == home:
         raise Skip(f"the org's create region {expected!r} is the default host's own: an image create would not move")
+    if image_region != expected:
+        raise Fail(f"GET /v1/me image_create_region is {image_region!r}, not {expected!r} where the API puts the org's "
+                   "image creates: the TypeScript SDK sends its region-less image creates where that field says")
     ctx.reserve()
     body = {"image": {"base_image": IMAGE}, "metadata": {"giga_run": ctx.run_id}, "wait": True}
     for attempt in range(PENDING_TRIES):
