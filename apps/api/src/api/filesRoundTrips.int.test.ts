@@ -213,9 +213,10 @@ dbTest('filesFastPath on: a stop written here while the request\'s row read is o
     const traced = roundTrips(async () => {
       const r = await ops.read();
       return { status: r.status, body: await r.json().catch(() => ({})) as any };
-    }, 40);
+    }, 100);
     // Outside the trace (so not held): the stop commits while the arriving read
-    // is out. That read ran first, and its row says running.
+    // is out (held 100 ms, margin for a slow commit). That read ran first, and
+    // its row says running.
     await Bun.sleep(10);
     await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
     invalidateSbx(sbx);

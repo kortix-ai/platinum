@@ -97,6 +97,9 @@ def fast_path_round_trip(ctx):
         code, b = _as(ctx, kb, "POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped&wait_timeout_ms=60000")
         if code != 200 or (g.jbody(b) or {}).get("state") != "stopped":
             raise Fail(f"stop -> {code}: {b[:200]!r}")
+        # A stop answered by another control-plane process is unseen here for up to the row cache's 1 s
+        # (the documented window, as for /exec); a stop answered here is seen at once.
+        request_pause(ctx, 1.2)
         code, b = _as(ctx, kb, "GET", base)
         ctx.metric("read_after_stop_status", code)
         if code != 409 or _code(b) != "sandbox_not_running":
