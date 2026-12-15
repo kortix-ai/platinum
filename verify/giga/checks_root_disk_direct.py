@@ -112,14 +112,16 @@ def _is_prod(ctx):
 
 
 def _stop_without_memory(ctx, sid):
-    """Stop the sandbox and drop its memory, so the next start cold-boots. Whether the stop kept memory anyway is a
-    metric; the check goes on either way (its data check still reads from the disk)."""
+    """Stop the sandbox and drop its memory, so the next start cold-boots. Returns whether the stop really dropped it
+    (an agent that ignores the ask saves memory anyway; the check's data check still reads from the disk)."""
     code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/stop?wait_for_state=stopped", {"memory": "discard"}, timeout=240)
     if code not in (200, 202):
         raise Fail(f"stop with memory=discard -> {code}: {str(b)[:200]}")
     ctx.wait_state(sid, {"stopped"}, timeout=240)
     _, st, _ = ctx.req("GET", f"/v1/sandboxes/{sid}", timeout=30)
-    ctx.metric("on_again_memory_saved", str((st or {}).get("memory_saved") if isinstance(st, dict) else None))
+    saved = (st or {}).get("memory_saved") if isinstance(st, dict) else None
+    ctx.metric("on_again_memory_saved", str(saved))
+    return saved is False
 
 
 def _admin(ctx):
@@ -181,9 +183,12 @@ def root_disk_direct(ctx):
         sums["off"] = _write(ctx, sid, "off", "off")
         _flag(ctx, key, True)
         request_pause(ctx, SETTLE_S)
-        _stop_without_memory(ctx, sid)
+        cold = _stop_without_memory(ctx, sid)
         g.start(ctx, sid)
         _verify(ctx, sid, sums, "on again")
+        if not cold:
+            raise Skip("the stop kept the sandbox's memory, so the last start resumed instead of cold-booting: the "
+                       "data read back intact, but the geometry a cold boot probes was not checked")
     finally:
         with ctx.cleanup_phase():
             for s in list(ctx.sandboxes):

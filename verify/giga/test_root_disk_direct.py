@@ -203,6 +203,22 @@ class CheckRun(unittest.TestCase):
         self.assertIn("could not drop", str(e.exception))
         self.assertEqual((ctx.reverted, ctx.sandboxes), (1, []))
 
+    def test_a_stop_that_keeps_memory_skips_after_the_data_check(self):
+        ctx = FakeCtx(self.admin, "keeps")
+        orig = ctx.req
+
+        def req(method, path, body=None, **kw):
+            code, b, ms = orig(method, path, body, **kw)
+            if method == "GET" and path.startswith("/v1/sandboxes/"):
+                b = dict(b, memory_saved=True)
+            return code, b, ms
+        ctx.req = req
+        with self.assertRaises(s.Skip) as e:
+            REGISTRY["storage.root_disk_direct"].fn(ctx)
+        self.assertIn("kept the sandbox's memory", str(e.exception))
+        self.assertEqual(ctx.metrics["on_again_memory_saved"], "True")
+        self.assertEqual((ctx.reverted, ctx.sandboxes), (1, []))
+
     def test_production_skips_untouched(self):
         for target in (("prod-us", "https://us-east.api.platinum.dev"), ("x", "https://api.platinum.dev")):
             ctx = FakeCtx(self.admin, "keeps", target=target)

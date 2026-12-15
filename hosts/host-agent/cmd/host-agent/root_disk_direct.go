@@ -232,6 +232,7 @@ func bufferRootDiskInSnapshot(cfgPath string) error {
 	}
 	tmp := cfgPath + ".rootdisk.new"
 	if err := os.WriteFile(tmp, out, fi.Mode().Perm()); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write snapshot config: %w", err)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
