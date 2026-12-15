@@ -16,10 +16,10 @@ const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.P
 const sbx = await client.sandboxes.create({ template: "pt-base" }, { waitForRunning: true });
 
 await sbx.resize({ disk_gb: 3 });
-// { state: "running", cpu: 1, ram_mb: 512, disk_gb: 3, applies_at: "now", … }
+// { state: "running", disk_gb: 3, applies_at: "now", … }
 await sbx.stop({ waitForStopped: true });
 await sbx.resize({ cpu: 2, ram_mb: 1024 });
-// { state: "starting", cpu: 2, ram_mb: 1024, disk_gb: 3, … }
+// { state: "starting", cpu: 2, ram_mb: 1024, … }
 await sbx.waitRunning({ timeoutMs: 60_000 });
 await sbx.delete();
 ```
@@ -37,14 +37,14 @@ sbx.wait_running(timeout=60)
 sbx.delete()
 ```
 
-The disk grew while the sandbox ran. The vCPU and memory changed while it was stopped, and the sandbox booted again at the new size.
+The disk grows while the sandbox runs. The vCPU and memory change while it is stopped, and the sandbox boots again at the new size.
 
 ## Pick when to resize
 
 | | Running sandbox | Stopped sandbox |
 |---|---|---|
 | Grow `disk_gb` | yes, in place | yes |
-| Change `cpu` or `ram_mb` | no: stop it first | yes |
+| Change `cpu` or `ram_mb` | no, stop it first | yes |
 | Shrink `disk_gb` | no | no |
 | Memory and processes | kept | lost: the sandbox cold-boots |
 | State after the call | `running` | `starting`, then `running` |
@@ -66,10 +66,34 @@ pt sandbox resize $SBX --disk 20
 curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"disk_gb":20}'
-# {"id":"sbx_…","state":"running","cpu":1,"ram_mb":512,"disk_gb":20,"applies_at":"now"}
+# {"id":"sbx_…","state":"running","cpu":1,"ram_mb":512,"disk_gb":20,"host_id":"host_…","applies_at":"now"}
 ```
 
-The grow also adds a `disk_resized` [event](sandboxes-events.md).
+The grow also adds a `disk_resized` [event](sandboxes-events.md). Change `disk_gb` alone in this call: `cpu` and `ram_mb` need a stopped sandbox.
+
+## Let the disk grow by itself
+
+Set `disk_autogrow_max_gb` to let a running sandbox grow its own disk. When the disk passes 90% used, it grows by half, at least 10 GB, up to that size. Pass `0` to turn it off. It is off by default.
+
+```ts
+// sbx.resize() does not take this field: send the request directly
+await client.request("POST", `/v1/sandboxes/${sbx.id}/resize`, { disk_autogrow_max_gb: 50 });
+```
+```python
+# sbx.resize() does not take this field: send the request directly
+client.request("POST", f"/v1/sandboxes/{sbx.id}/resize", json={"disk_autogrow_max_gb": 50})
+```
+```bash
+pt api POST /v1/sandboxes/$SBX/resize -d '{"disk_autogrow_max_gb": 50}'
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"disk_autogrow_max_gb":50}'
+# {"id":"sbx_…","state":"running","disk_gb":2,"disk_autogrow_max_gb":50,"applies_at":"now",…}
+```
+
+The size never passes your tier's per-sandbox disk limit. Each grow adds a `disk_resized` event and bills at the new size.
 
 ## Change vCPU and memory
 
@@ -80,7 +104,7 @@ In the dashboard:
 3. Under **Resize**, set **vCPU**, **RAM (MiB)** and **Disk (GiB)**.
 4. Click **Apply**.
 
-Change vCPU and memory of a `stopped` sandbox by passing the new size.
+Stop the sandbox, then pass the new size.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -105,7 +129,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" \
 # {"id":"sbx_…","state":"starting","cpu":4,"ram_mb":8192,"disk_gb":2,"host_id":"host_…"}
 ```
 
-The sandbox boots again from its disk at the new size. Files are kept. Processes and memory from before the stop are gone. A `failed-start` sandbox can be resized the same way.
+The sandbox boots again from its disk at the new size. Files are kept. Processes and memory from before the stop are gone. You can resize a `failed-start` sandbox the same way, also at its current size, to boot it again from its disk.
 
 ## Limits
 
@@ -114,6 +138,7 @@ The sandbox boots again from its disk at the new size. Files are kept. Processes
 | `cpu` | 1 to 16, at most your tier's limit |
 | `ram_mb` | 256 to 32,768, at most your tier's limit |
 | `disk_gb` | grows only, up to 100, at most your tier's limit |
+| Template minimum | `cpu` and `ram_mb` cannot go below the template's own size |
 
 See [Sandbox limits](billing.md#sandbox-limits) for each tier.
 
@@ -121,11 +146,16 @@ See [Sandbox limits](billing.md#sandbox-limits) for each tier.
 
 | Status | `code` | Cause |
 |---|---|---|
-| `409` | `sandbox_not_resizable` | The sandbox is running and you changed `cpu` or `ram_mb`. Stop it first. |
-| `400` | `disk_shrink_unsupported` | `disk_gb` is smaller than now. A disk only grows. |
 | `400` | `no_change` | The size you asked for is the current size. |
-| `400` | `spec_over_tier_cap` | The size is over your tier's per-sandbox limit. |
+| `400` | `disk_shrink_unsupported` | `disk_gb` is smaller than now. A disk only grows. |
+| `400` | `spec_below_minimum` | The size is below the minimum for any sandbox. The body names the `minimum`. |
+| `400` | `below_template_minimum` | `cpu` or `ram_mb` is below the template's size. |
+| `400` | `spec_over_tier_cap` | The size is over your tier's per-sandbox limit. The body names the `cap`. |
+| `402` | `insufficient_credits` | Add credits, then resize. |
+| `409` | `sandbox_not_resizable` | The sandbox is running and you changed `cpu` or `ram_mb`, or it is in another state. Stop it first. |
 | `409` | `disk_grow_unsupported` | The running sandbox cannot grow its disk in place. Stop it and resize. |
+| `409` | `operation_in_progress` | Another start or resize of the sandbox runs now. Read the sandbox, then try again. |
+| `429` | `pool_exceeded` | The new size puts your organization over its running total. Stop other sandboxes. |
 | `503` | `capacity` | Its host has no room for the new size now. Try again later. |
 
 A failed resize leaves the sandbox at its old size.

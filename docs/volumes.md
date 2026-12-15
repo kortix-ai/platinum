@@ -2,14 +2,16 @@
 icon: HardDrive
 title: Volumes
 sidebarTitle: Overview
-description: Named file systems that outlive sandboxes. Mount one into one sandbox or many.
+description: A shared drive for your agents. Files outlive the sandbox, every change is a version you can restore, and each volume is also an S3 bucket.
 ---
 
-A volume is a named file system that outlives your sandboxes. Mount it into any sandbox in your organization to keep home directories, agent memory, datasets and build caches.
+A volume is a shared drive for your agents. Its files outlive the sandbox, every change is saved as a version you can restore, and each volume is also an S3 bucket.
 
-Manage volumes in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes).
+Mount one volume into one sandbox or many. Read and write its files with no sandbox running.
 
 ## Quickstart
+
+Write a file from a sandbox, delete the sandbox, then read the file from the volume.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -36,12 +38,49 @@ sbx.delete()
 
 print(vol.files.read_text("/hello.txt"))  # hello
 ```
+```bash
+pt vol create data
+SBX=$(pt sandbox create -v data:/data -q)
+pt sandbox exec "$SBX" 'echo hello > /data/hello.txt'
+pt sandbox rm "$SBX"
 
-The sandbox is gone and the file is still on the volume. Mount `data` into the next sandbox to continue.
+pt vol cat data:/hello.txt   # hello
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "data"}'
+SBX=$(curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"volumes": {"/data": {"volume": "data"}}}' | jq -r .id)
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"cmd": "echo hello > /data/hello.txt"}'
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+
+curl "$PT_API_URL/v1/volumes/data/files/content?path=/hello.txt" -H "Authorization: Bearer $PT_TOKEN"   # hello
+```
+
+The sandbox is gone and the file stays on the volume. Mount `data` into the next sandbox to continue.
+
+Manage volumes in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes).
+
+## What a volume gives you
+
+| You want to | Use | Page |
+| --- | --- | --- |
+| Keep files when a sandbox is deleted | Mount the volume at sandbox create | [Mount a volume](#mount-a-volume) |
+| Let many sandboxes work on the same files | A Drive, mounted in each sandbox | [Share a volume](#share-a-volume-across-sandboxes) |
+| Read and write files with no sandbox | The files API, `pt vol cp` | [Volume files](volumes-files.md) |
+| Undo a change | Versions, tags and `restore` | [Volume history](volumes-history.md) |
+| Try a change on a copy | `fork` | [Branches](volumes-branches.md) |
+| Use the AWS CLI, boto3 or another S3 client | The S3 API | [S3 API](volumes-s3.md) |
+| Copy an S3, R2 or GCS bucket in and out | A connected bucket | [Bring your own bucket](volumes-buckets.md) |
+| Edit files on your laptop | `pt vol mount` | [Mount on your machine](volumes-mount.md) |
+
+A volume holds files that outlive sandboxes. To save a sandbox's own disk, take a [snapshot](snapshots.md).
 
 ## Pick a type
 
-A volume is a **Drive** or a **Disk**. You get a Drive unless you ask for a Disk.
+A volume is a **Drive** or a **Disk**. A create without `type` makes a Drive, or a Disk where Drives are unavailable. The type is fixed at create; [convert](#convert-between-a-disk-and-a-drive) to change it.
 
 - **Drive**: one live file system that many sandboxes read and write at once.
 - **Disk**: a private copy in each sandbox, with changes shared as commits.
@@ -131,21 +170,27 @@ The mounts are in place before your first command runs.
 By default, a mount that fails fails the create. Mark a mount optional to start the sandbox without it. Platinum retries the mount and attaches it when it can.
 
 ```ts
-volumes: { "/team": team.subdir("/team").optional() }
+const team = await client.volumes.open("team");
+const sbx = await client.sandboxes.create({ volumes: { "/team": team.optional() } }, { waitForRunning: true });
 ```
 ```python
-volumes={"/team": team.subdir("/team").optional()}
+team = client.volumes.open("team")
+sbx = client.sandboxes.create(volumes={"/team": team.optional()}, wait_for_running=True)
 ```
 ```bash
-# No CLI flag for an optional mount. Use the SDK or the API.
+# The CLI has no flag for an optional mount. Use the SDK or the API (cURL tab).
 ```
 ```curl
-"volumes": {"/team": {"volume": "team", "subdir": "/team", "required": false}}
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"volumes": {"/team": {"volume": "team", "required": false}}}'
 ```
 
 The `sandbox.volume_mount_updated` webhook fires each time the mount's state changes.
 
 ### Attach to a running sandbox
+
+Attach a volume at a mount path, and detach it by the same path.
 
 ```ts
 const mount = await sbx.volumes.attach("/scratch", await client.volumes.open("scratch"));
@@ -163,10 +208,10 @@ pt vol detach $SBX:/scratch
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"volume": "scratch", "mount_path": "/scratch"}'
-curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fscratch" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-On a Disk, `detach` commits first. Pass `commit: false` to drop the uncommitted changes.
+Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes.
 
 ## Share a volume across sandboxes
 
@@ -174,31 +219,55 @@ Share a volume by mounting the same Drive in each sandbox. Every mount reads and
 
 ```ts
 const team = await client.volumes.create("team");
-const workers = await Promise.all([1, 2, 3].map(() =>
+const [a, b] = await Promise.all([1, 2].map(() =>
   client.sandboxes.create({ volumes: { "/team": team } }, { waitForRunning: true })));
 
-await workers[0].exec("echo ready > /team/status");
-console.log((await workers[1].exec("cat /team/status")).stdout); // ready
+await a.exec("echo ready > /team/status");
+console.log((await b.exec("cat /team/status")).stdout); // ready
 ```
 ```python
 team = client.volumes.create("team")
-workers = [client.sandboxes.create(volumes={"/team": team}, wait_for_running=True) for _ in range(3)]
+a, b = [client.sandboxes.create(volumes={"/team": team}, wait_for_running=True) for _ in range(2)]
 
-workers[0].exec("echo ready > /team/status")
-print(workers[1].exec("cat /team/status").stdout)  # ready
+a.exec("echo ready > /team/status")
+print(b.exec("cat /team/status").stdout)  # ready
+```
+```bash
+pt vol create team
+A=$(pt sandbox create -v team:/team -q)
+B=$(pt sandbox create -v team:/team -q)
+pt sandbox exec "$A" 'echo ready > /team/status'
+pt sandbox exec "$B" 'cat /team/status'   # ready
+```
+```curl
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "team"}'
+new_sandbox() {
+  curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+    -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+    -d '{"volumes": {"/team": {"volume": "team"}}}' | jq -r .id
+}
+A=$(new_sandbox); B=$(new_sandbox)
+curl -X POST "$PT_API_URL/v1/sandboxes/$A/exec" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"cmd": "echo ready > /team/status"}'
+curl -X POST "$PT_API_URL/v1/sandboxes/$B/exec" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"cmd": "cat /team/status"}'
+# {"result":{"ok":true,"stdout":"ready\n","exit_code":0}}
 ```
 
 What every mount of a Drive can count on:
 
-- **Close-to-open.** After a writer closes a file, every later `open` on any sandbox sees the new contents.
-- **Locks.** `flock`, POSIX `fcntl` and OFD locks hold across every mount. Locks of a sandbox that stops answering expire with its lease.
-- **Writer limit.** A Drive takes a fixed number of live read/write mounts. Read-only mounts and stopped sandboxes do not count.
+| Guarantee | What it means |
+| --- | --- |
+| Close-to-open | After a writer closes a file, every later `open` on any sandbox sees the new contents. |
+| Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The locks of a sandbox that stops answering expire with its lease. |
+| Writer limit | A Drive takes 10,000 live read/write mounts by default. Read-only mounts and stopped sandboxes do not count. |
 
 ## Commit and pull a Disk
 
 Each mount of a Disk is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
 
-A Disk mount commits on its own in the background. It also takes in other mounts' commits on its own, file by file. Force a commit when the next step needs your changes in the volume now:
+A Disk mount commits in the background, and takes in other mounts' commits file by file. Force a commit when the next step needs your changes in the volume now.
 
 ```ts
 const mount = sbx.volumes.get("/data");
@@ -216,15 +285,15 @@ pt vol pull $SBX:/data
 # Inside the sandbox, name the mount path only: pt vol commit /data
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/commit" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fdata/commit" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/$MOUNT_ID/pull" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fdata/pull" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
 When two mounts change the same file, the newer write wins the whole file. The other version stays beside it as a conflict copy, such as `notes (conflict …).txt`.
 
-The `sync_mode` field is deprecated. The API still accepts every value and ignores it, and a create that names it without a `type` still makes a Disk (with `type: "sharedfs"` it is a `400`). New Disks sync on their own as described here, and answer `"sync_mode": "drive"`. That value is how a Disk syncs, not the Drive type. An older Disk may answer `"git"`: it syncs only on commit and pull until Platinum converts it.
+> **Note:** `sync_mode` is deprecated. The API accepts and ignores it, but a create that names it without `type` makes a Disk. A Disk answers `"sync_mode": "drive"`, which names how a Disk syncs, not the Drive type. An older Disk may answer `"git"`: it syncs only on commit and pull until Platinum converts it.
 
 ## Convert between a Disk and a Drive
 
@@ -261,11 +330,17 @@ When `state` is `done`, `result` says how it ended:
 | --- | --- |
 | `converted` | The volume is a Drive now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
 | `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still a Disk. Start the move again once that sandbox is stopped. |
+| `already` | The volume already had the target type. Nothing changed. |
+| `rolled_back` | A move to a Drive could not attach the Drive mounts. The volume is a Disk again. |
 | `blocked`, `failed` | The volume is still a Disk. `detail` says why. |
 
-`interrupted` means the control plane running the move stopped. The volume is unchanged; start the move again and it carries on from what it already copied.
+`interrupted` means the control plane running the move stopped. The volume is unchanged. Start the move again, and it continues from what it already copied.
 
-A Drive converts to a Disk the same way, with `"block"` as the target (`vol.convert("block")`, `pt vol convert data block`): one that was a Disk before goes back to its Disk history, with what changed while it was a Drive written onto it, and one created as a Drive gets a new history holding its files. Running sandboxes get a Disk mount back at the same path. A Disk keeps each file's bytes, permission bits and modification time. Symbolic links are copied. Hard-linked files and unsupported entries block conversion. Extended attributes and ownership are not guaranteed. A volume larger than the organization's largest Disk is refused (`too_large`).
+Convert a Drive to a Disk the same way, with `block` as the target (`vol.convert("block")`, `pt vol convert data block`). Running sandboxes get a Disk mount back at the same path.
+
+- A Drive that was a Disk before goes back to its Disk history, with the Drive's changes written onto it. A Drive created as a Drive gets a new history that holds its files.
+- The Disk keeps each file's bytes, permission bits and modification time, and copies symbolic links. Extended attributes and ownership are not guaranteed.
+- Hard-linked files and unsupported entries block the move. A Drive larger than the organization's largest Disk is refused (`too_large`).
 
 After a move to a Drive:
 
@@ -305,7 +380,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Stored data of one volume, history included | 4 x its size. A `never_expire` volume: the larger of 400 GiB and 4 x its size, or its `max_stored_bytes` when that is smaller (see [Keep every version](volumes-history.md#keep-every-version)) |
 | Disk mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
-| Live read/write mounts of one Drive | Fixed per volume |
+| Live read/write mounts of one Drive | 10,000 by default |
 
 A full volume behaves like a full disk inside the sandbox. The other limits are on [Volume files](volumes-files.md#limits), [S3 API](volumes-s3.md#limits), [Bring your own bucket](volumes-buckets.md#limits) and [Branches](volumes-branches.md#limits).
 
@@ -341,15 +416,10 @@ The SDKs raise a matching error class, such as `VolumeBusyError` and `QuotaExcee
 
 ## Billing
 
-A volume bills for the data it stores, its history included, until you delete it. Data a [branch](volumes-branches.md#billing) shares with its original is billed once. See [Billing](billing.md) for the rate and how Platinum measures it.
+A volume bills $0.0599 per GiB-month for the compressed unique data it stores, its history included, until you delete it. Data a [branch](volumes-branches.md#billing) shares with its original is billed once. See [Billing](billing.md) for how Platinum measures it.
 
 ## See also
 
-- [Volume files](volumes-files.md): read and write files without a sandbox
-- [Branches](volumes-branches.md): start a new volume from another one's files
-- [S3 API](volumes-s3.md): use a volume as a bucket, with any S3 client
-- [Bring your own bucket](volumes-buckets.md): copy a bucket into a volume and back
-- [Mount a volume on your machine](volumes-mount.md): a volume as a folder on Linux or macOS
-- [Volume history](volumes-history.md): browse versions, tag and restore
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
 - [CLI](cli.md): every `pt vol` command
+- [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md): every volume method

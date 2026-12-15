@@ -121,7 +121,8 @@ test('no group heading repeats as the entry right under it', () => {
 });
 
 test('group names are in sentence case, like every other heading on the site', () => {
-  for (const h of HEADINGS) {
+  // Product names keep their capitals.
+  for (const h of HEADINGS.filter((h) => h !== 'AI Gateway')) {
     const rest = h.split(/\s+/).slice(1).filter((w) => !/^(API|SDKs?|MCP|CLI)$/.test(w));
     assert.ok(rest.every((w) => w === w.toLowerCase() || w === '&'), `"${h}"`);
   }

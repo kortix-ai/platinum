@@ -23,7 +23,7 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Egress | $0.04 per GiB | The data a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, both directions |
 | Template builds | $0.0018 per build-minute | The run time of each template build, per second |
-| Inference | per model | The tokens of each request. See [Inference](inference.md). |
+| AI Gateway | per model | The tokens of each request. See [AI Gateway](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
@@ -71,7 +71,7 @@ A build bills the run time of its last attempt. Time in the queue does not bill.
 | Disk | The sandbox is deleted. Archive it to halve the rate. |
 | Snapshot | You delete the snapshot or its sandbox |
 | Volume | You delete the volume |
-| Egress, residential proxy, inference | Nothing is sent |
+| Egress, residential proxy, AI Gateway | Nothing is sent |
 
 ## Add credits
 

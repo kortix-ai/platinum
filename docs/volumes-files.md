@@ -4,11 +4,16 @@ title: Volume files
 description: Read and write a volume's files without a sandbox, from the SDKs, the CLI or the API.
 ---
 
-Every volume is reachable without a sandbox. Use the files API for single files, the [S3 API](volumes-s3.md) for bulk data, and a [connected bucket](volumes-buckets.md) to import or export objects.
+The files API reads and writes a volume's files by path, with no sandbox running. Each write is saved as a new version in the volume's [history](volumes-history.md).
 
-To work on a volume with your own tools, [mount it on your machine](volumes-mount.md).
+| To | Use |
+| --- | --- |
+| Read or write single files | The files API on this page |
+| Move bulk data with S3 tools | The [S3 API](volumes-s3.md) |
+| Import or export a bucket you already have | A [connected bucket](volumes-buckets.md) |
+| Work with your own editor and tools | [Mount the volume on your machine](volumes-mount.md) |
 
-Browse and edit a volume's files in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes). Open the volume, then its **Files** tab.
+Browse and edit files in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes). Open the volume, then its **Files** tab.
 
 ## Read and write files
 
@@ -43,10 +48,12 @@ curl -X PUT "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" \
   -H "Authorization: Bearer $PT_TOKEN" --data-binary @config.json
 curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/volumes/data/files?path=/&recursive=true" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/volumes/data/files/move" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"src": "/config.json", "dst": "/etc/config.json"}'
 curl -X DELETE "$PT_API_URL/v1/volumes/data/files?path=/etc&recursive=true" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Every write lands in the volume's history. Pass `at` (a commit id or a tag) to any read to see an older version. See [Volume history](volumes-history.md).
+Pass `at`, a commit id or a tag, to any read to see an older version. See [Read an older version](volumes-history.md#read-an-older-version).
 
 ### Write large files
 
@@ -65,6 +72,16 @@ On a Drive, put larger files through a mount ([on your machine](volumes-mount.md
 
 On a Drive, make a symbolic link, or change a file's mode or modification time without rewriting it. Disks answer `422 block_unsupported`.
 
+```ts
+// The SDK has no symlink or attribute call. Use the API (cURL tab).
+```
+```python
+# The SDK has no symlink or attribute call. Use the API (cURL tab).
+```
+```bash
+pt api POST /v1/volumes/data/files/symlink -d '{"path": "/bin/latest", "target": "run.sh"}'
+pt api PATCH /v1/volumes/data/files -d '{"path": "/bin/run.sh", "mode": "755", "mtime_ms": 1700000000000}'
+```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/files/symlink" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"path": "/bin/latest", "target": "run.sh"}'
@@ -126,14 +143,6 @@ curl -X POST "$PT_API_URL/v1/volumes/data/files/upload/vu_…/commit" -H "Author
 ```
 
 If another write landed first, the upload fails with `409 head_moved` and nothing changes. Read the head and upload again. Without `base_id`, a later upload is merged with the other write.
-
-## Use any S3 client
-
-Every volume is also an S3 bucket. See [S3 API](volumes-s3.md).
-
-## Sync a bucket
-
-Copy a bucket you already have into a volume, and changes back. See [Bring your own bucket](volumes-buckets.md).
 
 ## Limits
 

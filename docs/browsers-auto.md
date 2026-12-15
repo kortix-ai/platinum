@@ -4,29 +4,41 @@ title: Auto mode
 description: Let a browser without a saved profile choose its own network and CAPTCHA handling, move when a site blocks it, and come back when the block is behind it.
 ---
 
-A browser created with `mode: "auto"` chooses what you leave out. Your code opens pages and does its work. It does not pick a proxy, decide when to solve a CAPTCHA, or notice that a site blocked it: the browser does all three.
+A browser created with `mode: "auto"` chooses its own network and CAPTCHA handling. It starts on the datacenter address, moves to a residential exit when a site blocks it, and moves back when the block is behind it. Your code opens pages and does its work.
 
 Auto mode is off until your organization is granted it. Without the grant, a create with `mode` answers `403 auto_mode_not_enabled`.
-
-Auto mode is for browsers **without** a saved profile. A [profile](browsers-profiles.md) is an identity: a signed-in account that changes address mid-session looks like a stolen session to the site. So a profile keeps the network it was created with, for life. Give it `proxy: { type: "managed", country }` for its own sticky residential exit, or nothing for the datacenter address. A create with both `mode: "auto"` and `profile_id` answers `400 auto_mode_profile`. The same goes for saved logins: a browser given `credentials` signs in, so `mode: "auto"` with `credentials` answers `400 auto_mode_credentials`.
 
 ## Turn it on
 
 ```ts
-const b = await pt.browsers.create({ mode: 'auto' });
+// The TypeScript SDK does not send `mode` yet. Send the body over REST (see the curl tab).
 ```
-
 ```python
-b = pt.browsers.create(mode="auto")
+browser = client.browsers.create(mode="auto")
+```
+```bash
+pt api POST /v1/browsers -d '{"mode": "auto"}'
+```
+```curl
+curl -X POST "$PT_API_URL/v1/browsers" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"mode": "auto"}'
 ```
 
-The exit country is `fingerprint.country`, or US when you give none:
+The exit country is `fingerprint.country`, or US when you give none. Add `"fingerprint": {"country": "DE"}` to the body for a German exit.
 
-```ts
-const b = await pt.browsers.create({ mode: 'auto', fingerprint: { country: 'DE' } });
-```
+Anything you give beside `mode` is kept as given:
 
-Anything you give beside `mode` is kept as given. With `proxy`, the network is fixed and auto never changes it. With `captcha`, even `{ solve: "off" }`, CAPTCHAs are handled as you said. With `headful`, you get a window. Headless is the default either way.
+- With `proxy`, the network is fixed and auto never changes it.
+- With `captcha`, even `{ "solve": "off" }`, CAPTCHAs are handled as you said.
+- With `headful`, you get a window. Headless is the default either way.
+
+### Use it only without a profile
+
+Auto mode is for browsers **without** a saved profile. A [profile](browsers-profiles.md) is an identity, and a signed-in account that changes address mid-session looks like a stolen session to the site.
+
+- A profile keeps the network it was created with, for life. Give it `proxy: { type: "managed", country }` for its own residential exit, or nothing for the datacenter address.
+- `mode: "auto"` with `profile_id` answers `400 auto_mode_profile`.
+- `mode: "auto"` with `credentials` answers `400 auto_mode_credentials`, because a browser with saved logins signs in.
 
 ## What the browser does
 

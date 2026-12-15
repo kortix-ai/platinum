@@ -31,7 +31,7 @@ page = sbx.events(limit=50)
 # {'events': [{'id': 'evt_…', 'type': 'disk_resized', 'severity': 'info', …}], 'next_cursor': None}
 ```
 
-Events come newest first. Each one has an `id`, a `time`, a `type`, a `severity`, a `message` and a `detail` object.
+Events come newest first. Each one has an `id`, a `time`, a `type`, a `severity`, a `message` and a `detail` object of numbers.
 
 ## Read the events
 
@@ -54,7 +54,7 @@ curl -sS "$PT_API_URL/v1/sandboxes/$SBX/events?limit=50" -H "Authorization: Bear
 
 `next_cursor` is `null` on the last page.
 
-## Know the event types
+## Look up an event type
 
 | `type` | What happened |
 |---|---|
@@ -69,14 +69,14 @@ curl -sS "$PT_API_URL/v1/sandboxes/$SBX/events?limit=50" -H "Authorization: Bear
 | `vm_exited` | The sandbox's microVM exited when it should not have. |
 | `vm_lost` | The sandbox's microVM was lost and the sandbox was marked failed. |
 | `agent_unreachable` | The agent inside the sandbox stopped answering. |
-| `archived` | The sandbox was archived early because its host was low on disk. |
-| `disk_pressure` | The disk is nearly full. `detail` has `used_pct` and `avail_bytes`. |
+| `archived` | The sandbox was archived early because its host was low on disk. See [Archive a sandbox](sandboxes-lifecycle.md#archive-a-sandbox). |
+| `disk_pressure` | The disk is nearly full. `detail` has `used_pct` and `avail_bytes`. [Grow the disk](sandboxes-resize.md). |
 | `disk_space_freed` | Space was freed on the disk. `detail` has `freed_bytes`. |
-| `disk_resized` | A disk resize was applied or scheduled. `detail` has `disk_gb`. |
+| `disk_resized` | A disk resize was applied or scheduled. `detail` has `disk_gb` and `from_gb`. |
 | `resized_live` | vCPU or memory changed while the sandbox ran. |
-| `unsaved_writes_lost` | The host was lost. Writes to a disk that were not yet saved are gone. |
+| `unsaved_writes_lost` | The host was lost. Writes to a disk that were not yet saved are gone. `detail` has `lost_bytes` and `unsaved_since_s`. |
 
-`severity` is `info`, `warn` or `error`. A `warn` on `disk_resized` or `resized_live` means the change did not happen.
+`severity` is `info`, `warn` or `error`. A `warn` on `disk_resized` or `resized_live` means the change did not happen. New types can appear: handle a `type` you do not know by its `severity` and `message`.
 
 ## Limits
 

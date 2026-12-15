@@ -182,7 +182,7 @@ export const CHANGES: Change[] = [
   {
     date: '2026-12-04', kind: 'Fixed', area: 'AI Gateway', title: '`usage` holds the OpenAI fields and the cost.',
     body: 'A response\'s `usage` carries the OpenAI keys plus `cost`, what the request cost in USD.',
-    prs: [3985], link: { href: '/docs/inference#quickstart', label: 'AI Gateway' },
+    prs: [3985], link: { href: '/docs/inference#read-your-usage', label: 'AI Gateway' },
   },
   {
     date: '2026-12-03', kind: 'New', area: 'Browsers', title: 'Fingerprints, proxies, headful browsers and Web Bot Auth.',

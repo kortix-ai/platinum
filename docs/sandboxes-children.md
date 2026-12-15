@@ -84,7 +84,9 @@ curl -sS "$PT_API_URL/v1/sandboxes?parent_id=sbx_01K…" -H "Authorization: Bear
 curl -sS "$PT_API_URL/v1/sandboxes?parent_id=none" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A list without `parent_id` returns every sandbox in the organization. A fork is not a child: it names its source in `forkedFromId`.
+A list without `parent_id` returns every sandbox in the organization. `children` returns the newest 50. To read more, list with `parent_id` and page through it.
+
+A fork is not a child. It names its source in `forkedFromId`.
 
 ## Delete a tree
 
@@ -109,6 +111,24 @@ curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$PARENT" -H "Authorization: Bearer 
 #  "detail":"1 live child sandbox(es) must be deleted first","children":["sbx_…"]}
 ```
 
-Deleting a sandbox never deletes its children.
+A delete never removes children. While a parent has live children, its delete fails with `409 sandbox_has_children` and lists their ids.
 
-To let code inside a sandbox manage only its own children, give it a key with the `sandbox:<id>` scope. See [Scope a key to one sandbox](api-keys.md#scope-a-key-to-one-sandbox).
+## Confine an agent to its children
+
+Give code inside a sandbox a key with the `sandbox:<id>` scope. The key acts only on that sandbox and its direct children. See [Scope a key to one sandbox](api-keys.md#scope-a-key-to-one-sandbox).
+
+| Call with a `sandbox:<id>` key | Result |
+|---|---|
+| Create with no `parent_id` | The new sandbox becomes a child of the key's sandbox. |
+| Create with another `parent_id` | `403 sandbox_out_of_scope`. |
+| Fork or clone | The copy becomes a child of the key's sandbox. |
+| List sandboxes | The key's sandbox and its children only. |
+| Delete the key's own sandbox | `403 cannot_delete_scope_root`. The key deletes only its children. |
+
+## Errors
+
+| Status | `code` | Fix |
+|---|---|---|
+| `403` | `sandbox_out_of_scope` | With a `sandbox:<id>` key, omit `parent_id` or pass the key's sandbox. |
+| `404` | `parent_not_found` | Use a live sandbox of your organization as `parent_id`. |
+| `409` | `sandbox_has_children` | Delete the children first. |

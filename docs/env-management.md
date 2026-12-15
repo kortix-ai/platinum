@@ -1,15 +1,15 @@
-# Environment + secrets
+# Control-plane environment
 
-This page is about the **control plane's own** configuration. For a tenant
-credential a sandbox spends without holding, see [secrets](secrets.md).
+The control plane reads its configuration from env profiles committed in this
+repo. [dotenvx](https://dotenvx.com) encrypts each profile, so git holds only
+ciphertext, and only the private decryption keys are secret. For a tenant
+credential that a sandbox spends without holding it, see [secrets](secrets.md).
 
-Platinum's control-plane config lives in the repo, encrypted with
-[dotenvx](https://dotenvx.com). The ciphertext is committed; only the private
-decryption key is secret. Git is the source of truth for what a control plane
-runs — `/etc/platinum.env` is a rendered artifact, not a file you edit.
+Git is the source of truth for what a control plane runs. `/etc/platinum.env`
+is rendered from a profile at deploy; do not edit it.
 
-Platinum has its **own keypairs**, one per environment. They are unrelated to
-Kortix's keys: different repo, different blast radius, no shared key material.
+Platinum has its own keypairs, one per environment. They share no key material
+with the Kortix repo's keys.
 
 | File | What it is | In git |
 | --- | --- | --- |
@@ -20,10 +20,10 @@ Kortix's keys: different repo, different blast radius, no shared key material.
 | `apps/api/.env.keys` | private keys — optional, the vault can serve them instead | **never** |
 | `apps/api/.env.example` | every key, documented, no values | yes |
 
-There is deliberately no committed `.env`: Bun auto-loads `.env` and `.env.local`
-from the working directory, and the control plane's working directory *is*
-`apps/api` — a committed `.env` would inject `encrypted:…` strings over the real
-values on the box. The named profiles never auto-load.
+Never commit a `.env`. Bun auto-loads `.env` and `.env.local` from the working
+directory, and the control plane runs in `apps/api`. A committed `.env` would
+load `encrypted:…` strings over the real values on the box. The named profiles
+never auto-load.
 
 ## Get set up
 
@@ -116,7 +116,7 @@ Adding a *new* key: set it in the profile, add it to `.env.example` with a
 one-line description, and use it in code. `env:set` on a key that isn't in
 `.env.example` is fine but leaves the surface undocumented.
 
-## How prod gets it
+## Know how a deploy renders the profile
 
 `infra/deploy-bundle.sh` renders the profile onto the box before the blue-green
 swap, if — and only if — the matching `DOTENV_PRIVATE_KEY_*` is present in the
@@ -130,8 +130,9 @@ Guards, in order:
 
 1. **No silent removals.** The render refuses if a key exists on the box but not
    in the profile. `PT_ENV_ALLOW_REMOVE=1` is the deliberate override.
-2. **Machine-managed keys survive.** `PT_SOURCE_VERSION` (stamped by the deploy)
-   and `PUBLIC_HOST_IP` (per node) are read off the box and re-appended.
+2. **Machine-managed keys survive.** `PT_SOURCE_VERSION` and
+   `PT_HOST_SOURCE_VERSIONS` (stamped by the deploy) and `PUBLIC_HOST_IP` (per
+   node) are read off the box and re-appended.
 3. **A backup per render.** `/etc/platinum.env.bak.<timestamp>`.
 4. **Blue-green contains the blast.** A broken env only fails the *incoming*
    color; the health gate aborts the swap and the old color keeps serving with
@@ -143,7 +144,7 @@ Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
 `deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
 The workflow never guesses an environment from a host alias.
 
-## Per-node values (a second region)
+## Set per-node values for a second region
 
 One lane profile renders onto **every** node in `CP_HOSTS`, so it can only hold
 what is true for all of them. A control plane in another region differs in a
@@ -283,7 +284,7 @@ A new keypair only stops *future* decryption. The old ciphertext is still in git
 history and anyone who had the old key can still read it there. If a key was
 genuinely exposed, rotate the **values** too.
 
-## Not covered here
+## Know what this page does not cover
 
 - **Other per-host settings.** Enrollment identity, control-plane URL, region,
   zone, and machine-specific values still come from the bootstrap-token install
@@ -293,7 +294,7 @@ genuinely exposed, rotate the **values** too.
   The only credential is the `VERCEL_TOKEN` secret in each GitHub Environment.
   Add a separate encrypted profile if the web app gains secrets.
 
-## If a secret leaks
+## Respond to a leaked secret
 
 It happened on 2026-07-25: `apps/api/.env.uitest` — 30 plaintext values — was
 committed in `3252751c` and deleted two commits later in the SAME PR. CI passed
@@ -317,7 +318,7 @@ Order of operations:
    private repo with rotated credentials, rotation alone is usually the right
    call.
 
-### The three layers that now stop it
+### Know the three layers that stop a leak
 
 | layer | what it catches | when |
 | --- | --- | --- |

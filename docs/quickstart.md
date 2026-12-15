@@ -4,7 +4,7 @@ title: Quickstart
 description: Get an API key, create a sandbox, run a command, stop and start it, and delete it.
 ---
 
-A sandbox is an isolated microVM that runs your code. This page takes you from an API key to a running sandbox in a few minutes.
+A sandbox is an isolated microVM that runs your code. It starts in under a second and keeps its disk until you delete it. This page takes you from an API key to a running sandbox in a few minutes.
 
 ## Know the four nouns
 
@@ -94,7 +94,7 @@ The default template boots with 1 vCPU, 512 MB of memory and a 2 GB disk. See [E
 
 ## Stop and start the sandbox
 
-Stop a sandbox to stop paying for its CPU and memory. Start brings back its memory and running processes.
+Stop a sandbox to stop paying for its CPU and memory. Start brings back its memory and running processes when the stop saved them.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -143,8 +143,8 @@ curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" \
 ## Next steps
 
 - [Sandboxes](sandboxes.md): create, find, rename and delete sandboxes.
-- [Volumes](volumes.md): persistent storage that outlives a sandbox.
-- [Browsers](browsers.md): headless Chromium you drive over CDP.
-- [Runners](runners.md): GitHub Actions jobs on Platinum.
-- [Inference](inference.md): OpenAI-compatible model endpoints.
+- [Volumes](volumes.md): file systems that outlive a sandbox.
+- [Browsers](browsers.md): Chromium you drive over CDP, with a profile that keeps its logins.
+- [CI runners](runners.md): GitHub Actions jobs, or [any CI](runners-any-ci.md), each in a fresh sandbox.
+- [AI Gateway](inference.md): open models behind one OpenAI-compatible API.
 - [TypeScript SDK](sdk/typescript.md), [Python SDK](sdk/python.md) and [CLI](cli.md): every call.

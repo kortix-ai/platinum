@@ -4,7 +4,7 @@ title: Manage browsers
 description: List, tag, pause, resume and delete browsers, mint fresh CDP URLs, share a live view, and follow browser events.
 ---
 
-A browser runs until you pause or delete it. This page shows how to find your browsers, pause them when idle, hand out CDP URLs and live links, and delete them. To create one, see [Browsers](browsers.md).
+A browser runs until you pause or delete it. Use the calls on this page to find browsers, pause and resume them, hand out CDP URLs and live links, give control to a person, and delete them. To create one, see [Browsers](browsers.md).
 
 ## List and get browsers
 
@@ -96,7 +96,7 @@ curl -g "$PT_API_URL/v1/browsers?metadata[user_id]=user-123" -H "Authorization: 
 curl -g "$PT_API_URL/v1/browsers/profiles?metadata[user_id]=user-123" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-A key is 1 to 64 letters, digits, `_`, `.`, `:` or `-`. A value is 1 to 512 characters. A row holds at most 50 keys, and a filter at most 5. Metadata is not secret: every key that can read the row sees it.
+A key is 1 to 64 letters, digits, `_`, `.`, `:` or `-`. A value is 1 to 512 characters. A row holds at most 50 keys and 16 KiB in all, and a filter at most 5 pairs. Metadata is not secret: every key that can read the row sees it.
 
 ## Pause and resume a browser
 
@@ -159,7 +159,8 @@ const capped = await client.browsers.create({ max_duration_minutes: 60 });
 console.log(capped.expires_at);
 ```
 ```python
-# Send "max_duration_minutes" in the body of POST /v1/browsers (see the curl tab).
+capped = client.browsers.create(max_duration_minutes=60)
+print(capped["expires_at"])
 ```
 ```bash
 pt browser create --max-duration 60
@@ -509,14 +510,16 @@ Each event is `{ id, type, browser_id, org_id, status, sandbox_id, region, seq, 
 A create refused before its sandbox exists records no event. The create call returns the error instead.
 
 ```ts
-// GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+const one = await client.browsers.events(browser.id);
+const all = await client.browsers.allEvents({ since: "2026-12-01T00:00:00Z", limit: 100 });
 ```
 ```python
-# GET /v1/browsers/{id}/events and GET /v1/browsers/events (see the curl tab).
+one = client.browsers.events(browser["id"])
+every = client.browsers.all_events(since="2026-12-01T00:00:00Z", limit=100)
 ```
 ```bash
-pt api /v1/browsers/brw_01.../events
-pt api /v1/browsers/events --query "since=2026-12-01T00:00:00Z&limit=100"
+pt browser events brw_01...
+pt browser events --since 2026-12-01T00:00:00Z --limit 100
 ```
 ```curl
 curl "$PT_API_URL/v1/browsers/$BROWSER_ID/events" -H "Authorization: Bearer $PT_TOKEN"

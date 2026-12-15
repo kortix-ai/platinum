@@ -134,12 +134,29 @@ curl "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/logs?stdout_offset=0&stderr
 
 Each stream keeps the last 256 KiB. When a reader falls behind, the oldest bytes are lost, and `stdout_dropped` or `stderr_dropped` says how many. Read output while the process runs: the buffer is not storage.
 
-`stream()` follows the output live over Server-Sent Events. It yields `stdout`, `stderr` and a final `exit` event. One connection lasts 30 minutes at most. The SDKs then reconnect at the last offset, so no byte is lost or repeated.
+### Stream output live
 
-```bash
-# REST: event: stdout | stderr | exit | error | end
-curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorization: Bearer $PT_TOKEN"
+Follow the output as it arrives by streaming it. The stream yields `stdout`, `stderr` and a final `exit` event.
+
+```ts
+for await (const ev of proc.stream()) {
+  if (ev.type === "stdout") process.stdout.write(ev.text);
+}
 ```
+```python
+for ev in proc.stream():
+    if ev.type == "stdout":
+        print(ev.data, end="")
+```
+```bash
+# no CLI command: the stream is Server-Sent Events, so use the cURL tab
+```
+```curl
+curl -N "$PT_API_URL/v1/sandboxes/$ID/processes/$HANDLE/stream" -H "Authorization: Bearer $PT_TOKEN"
+# event: stdout | stderr | exit | error | end
+```
+
+One connection lasts 30 minutes at most. The SDKs then reconnect at the last offset, so no byte is lost or repeated.
 
 ## Wait for a process to exit
 

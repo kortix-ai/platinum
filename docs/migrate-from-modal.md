@@ -39,7 +39,7 @@ export PT_API_URL=https://api.platinum.dev
 |---|---|---|
 | `PT_TOKEN` | TypeScript SDK, Python SDK, `pt` CLI | The API key. |
 | `PLATINUM_API_KEY` | `pt` CLI only | The API key. It wins over `PT_TOKEN`. |
-| `PLATINUM_API_URL`, else `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. The default is `https://api.platinum.dev`. The cURL examples below read `PT_API_URL`. `platinum-sdk` before 0.7.0 has no hosted default and reads only `PT_API_URL`: upgrade it. |
+| `PLATINUM_API_URL`, else `PT_API_URL` | TypeScript SDK, Python SDK, `pt` CLI | The API base URL. The default is `https://api.platinum.dev`. The cURL examples below read `PT_API_URL`. `platinum-sdk` before 0.7.0 has no hosted default: upgrade it. |
 
 With `PT_TOKEN` set, `new Platinum()` (TypeScript) and `Platinum()` (Python) need no arguments. `new Platinum()` replaces `new ModalClient()`. Platinum has no App, so drop `modal.App.lookup()`. A sandbox belongs to the organization of your API key.
 
@@ -72,7 +72,7 @@ Modal creates a sandbox inside an App. Platinum creates it through a client: `cl
 | [`unencrypted_ports=[port]`](https://modal.com/docs/guide/sandbox-networking) | `sbx.expose(port, { protocol: "tcp" })` | `sbx.expose(port, protocol="tcp")` | [Expose a raw TCP port](networking.md#expose-a-raw-tcp-port) |
 | [`block_network=True` / `blockNetwork: true`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ allowInternetAccess: false })` | `client.sandboxes.create(allow_internet_access=False)` | [Block internet access](egress.md#block-internet-access) |
 | [`outbound_domain_allowlist` · `outbound_cidr_allowlist`](https://modal.com/docs/guide/sandbox-networking) | `client.sandboxes.create({ network: { allowOut, denyOut } })` | `client.sandboxes.create(network={"allow_out": ..., "deny_out": ...})` | [Allow only some destinations](egress.md#allow-only-some-destinations) |
-| [`timeout=` / `timeoutMs`](https://modal.com/docs/guide/sandboxes) | No equivalent. See [Differences](#differences). | No equivalent. See [Differences](#differences). | [Auto-stop](sandboxes-auto-stop.md) |
+| [`timeout=` / `timeoutMs`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ ttl_seconds: 3600 })` (deletes it after 1 hour) | `client.sandboxes.create(ttl_seconds=3600)` (deletes it after 1 hour) | [Auto-stop & cleanup](sandboxes-auto-stop.md#delete-a-sandbox-after-a-fixed-time) |
 | [`idle_timeout=` / `idleTimeoutMs`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ auto_stop_minutes: 15 })` (stops after 15 idle minutes) | `client.sandboxes.create(auto_stop_minutes=15)` (stops after 15 idle minutes) | [Auto-stop](sandboxes-auto-stop.md) |
 | [`sb.terminate()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.delete()` (alias `sbx.kill()`) | `sbx.delete()` (alias `sbx.kill()`) | [Delete](sandboxes.md#delete-a-sandbox) |
 | [`sb.snapshot_filesystem()`, then `Sandbox.create(image=snapshot)`](https://modal.com/docs/guide/sandbox-snapshots) | `sbx.snapshot()`, then `sbx.clone({ snapshotId })` | `sbx.snapshot()`, then `sbx.clone(snapshot_id=...)` | [Clone or fork](snapshots.md#fork-a-sandbox) |
@@ -80,8 +80,8 @@ Modal creates a sandbox inside an App. Platinum creates it through a client: `cl
 | [`Volume.from_name(name, create_if_missing=True)`](https://modal.com/docs/guide/volumes) | `client.volumes.open(name)` | `client.volumes.open(name)` | [Volumes](volumes.md#create-a-volume) |
 | [`volumes={"/data": vol}`](https://modal.com/docs/guide/volumes) | `client.sandboxes.create({ volumes: { "/data": vol } })` | `client.sandboxes.create(volumes={"/data": vol})` | [Mount volumes](volumes.md#mount-a-volume) |
 | [`vol.with_mount_options(sub_path=..., read_only=True)`](https://modal.com/docs/guide/volumes) | `vol.subdir(path)`, `vol.readOnly()` | `vol.subdir(path)`, `vol.read_only()` | [Mount volumes](volumes.md#mount-a-volume) |
-| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()` | `sbx.volumes.get("/data").commit()` | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
-| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()` | `sbx.volumes.get("/data").pull()` | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
+| [`sync /data` in the sandbox](https://modal.com/docs/guide/volumes) | `sbx.volumes.get("/data").commit()`. A Drive needs none: every mount sees each write. | `sbx.volumes.get("/data").commit()`. A Drive needs none. | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
+| [`sb.reload_volumes()`](https://modal.com/docs/sdk/py/latest/Sandbox) | `sbx.volumes.get("/data").pull()`, on a Disk only | `sbx.volumes.get("/data").pull()`, on a Disk only | [Commit and pull](volumes.md#commit-and-pull-a-disk) |
 | [`secrets=[modal.Secret.from_name(name)]`](https://modal.com/docs/guide/secrets) | `client.sandboxes.create({ secrets: ["name"] })` for an HTTP header credential. Else use `env`. | `client.sandboxes.create(secrets=["name"])` for an HTTP header credential. Else use `env`. | [Secrets](secrets.md) |
 | [`set_tags(tags)`](https://modal.com/docs/guide/sandboxes) | `client.sandboxes.create({ metadata })`, at create only | `client.sandboxes.create(metadata={...})`, at create only | [Create](sandboxes.md#create-a-sandbox) |
 | [`gpu="A100"`](https://modal.com/docs/guide/gpu) | No general equivalent. See [Differences](#differences). | No general equivalent. See [Differences](#differences). | [Differences](#differences) |
@@ -306,7 +306,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template":"pt-base","volumes":{"/data":{"volume":"data"}}}'
 ```
 
-`volumes.open` creates a Drive when the name is new, and every mount sees each write live. With `type: "block"` it creates a Disk: each mount is a private copy, and writes commit in the background. `commit()` makes them durable now. `pull()` brings in other mounts' commits now and replaces `reload_volumes()`. An older custom template fails the mount with `template_lacks_volume_support`: rebuild it.
+`volumes.open` creates a Drive when the name is new, and every mount sees each write live. With `type: "block"` it creates a Disk: each mount is a private copy, and writes commit in the background. On a Disk, `commit()` makes your writes durable now, and `pull()` brings in other mounts' commits now. `pull()` replaces `reload_volumes()`. An older custom template fails the mount with `template_lacks_shared_volume_support` (a Drive) or `template_lacks_volume_support`: rebuild it.
 
 ## Templates
 
@@ -471,15 +471,15 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
   }'
 ```
 
-An identical spec reuses the cached build. An inline build must finish within 240 s. For a large image, build a named template first. See [Build inline at sandbox create](templates.md#build-inline-at-sandbox-create).
+An identical spec reuses the cached build. A create waits about 70 seconds for a new build. After that it returns `503 image_build_pending`, the build keeps running, and the SDK retries join it. For a large image, build a named template first. See [Build inline at sandbox create](templates.md#build-inline-at-sandbox-create).
 
 ## Differences
 
-> **Warning:** a Platinum sandbox has no lifetime deadline, so it does not end when Modal's `timeout` would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `auto_stop_minutes` and `auto_delete_days` at create.
+> **Warning:** a Platinum sandbox has no lifetime deadline unless you set `ttl_seconds`. Without it, the sandbox does not end when Modal's `timeout` would. A stopped sandbox still bills disk. Delete sandboxes you no longer need, or set `ttl_seconds`, `auto_stop_minutes` or `auto_delete_days` at create.
 
 | Area | Modal | Platinum |
 |---|---|---|
-| Lifetime | `timeout` is the maximum lifetime. The default is 5 minutes, and the maximum is 24 hours. | A sandbox stays until you delete it, or until its retention timers do. The SDKs set the timers at create only. See [Auto-stop](sandboxes-auto-stop.md). |
+| Lifetime | `timeout` is the maximum lifetime. The default is 5 minutes, and the maximum is 24 hours. | A sandbox has no maximum lifetime. It stays until you delete it, or until its retention timers do. `ttl_seconds` (60 to 86,400) deletes it at a deadline, and `update()` moves the deadline. The SDKs set the other timers at create only. See [Auto-stop & cleanup](sandboxes-auto-stop.md). |
 | Idle | `idle_timeout` terminates an idle sandbox. | `auto_stop_minutes` stops an idle sandbox. Stop keeps memory and processes where it can. `start()`, `resume()`, or a request to a [preview URL](networking.md#use-preview-urls) brings it back. See [Check what a stop kept](sandboxes-lifecycle.md#check-what-a-stop-kept). |
 | Apps | Each sandbox belongs to an App. | No App. A sandbox belongs to the organization of your API key. To group sandboxes, set `parent_id` at create. |
 | Entrypoint | `Sandbox.create("cmd", ...)` runs a command. The sandbox finishes when it exits. `sb.returncode` holds its exit code. | Create takes no command. The template's entrypoint runs at boot. For one job, start a [managed process](processes.md) and `wait()` for it. |

@@ -5,7 +5,7 @@ title: Mount a volume on your machine
 description: Mount a volume as a folder on Linux or macOS. A Drive mounts read-write and shows changes from everywhere else within seconds.
 ---
 
-Mount any volume as a folder on your own Linux or macOS machine. Edit it with your usual tools. A Drive is read-write and live: sandboxes and other machines see your saved files, and you see theirs, within seconds.
+`pt vol mount` mounts a volume as a folder on your Linux or macOS machine. Edit its files with your usual tools. A Drive mounts read-write and live: sandboxes and other machines see your saved files, and you see theirs, within seconds.
 
 ```bash
 pt vol mount data ~/data          # mounts and returns
@@ -80,7 +80,7 @@ Two machines writing the same file at once do not merge. The last one to save wi
 
 ## Run ptfs yourself
 
-`ptfs` takes its key from `PT_API_KEY`, or from the `default` entry of `~/.config/platinum/credentials` that `pt login` writes. It never accepts a key as an argument.
+`ptfs` takes its key from `PT_API_KEY`, or from the `default` entry (`--profile`) of `~/.config/platinum/credentials` that `pt login` writes. It never accepts a key as an argument.
 
 ```bash
 export PT_API_KEY=pt_live_...
@@ -98,6 +98,8 @@ ptfs unmount ~/data
 | `--nfs` | on for macOS | Linux: serve over NFS loopback instead of FUSE. Mounting NFS on Linux needs root. |
 | `--cache DIR`, `--cache-max-mb` | user cache folder, 10240 | Content cache |
 | `--rate`, `--concurrency` | 20, 8 | Requests per second and in flight |
+| `--profile` | `default` | The entry of `~/.config/platinum/credentials` to use |
+| `--keep-owner` | off | Show the volume's own owner and group instead of yours |
 
 ## Troubleshooting
 

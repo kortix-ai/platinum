@@ -6,7 +6,7 @@ description: Run a command or a code snippet in a sandbox and get its output in 
 
 `exec` runs one command in a sandbox and returns its output and exit code. `run-code` does the same for a Python, Node or shell snippet.
 
-Both need a `running` sandbox, unless you ask the call to [start the sandbox first](#start-a-stopped-sandbox-with-the-call).
+Both need a `running` sandbox, unless the call [starts the sandbox first](#start-a-stopped-sandbox-with-the-call).
 
 ## Quickstart
 
@@ -78,7 +78,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" \
 # {"result":{"ok":true,"stdout":"4\n","exit_code":0}}
 ```
 
-`sh(script)` is the same as `exec(["sh", "-c", script])`. The CLI always runs its command through `sh -c`, and exits with the command's exit code.
+`sh(script)` is the same as `exec(["sh", "-c", script])`. The CLI always runs its command through `sh -c`, and exits with the command's exit code. Set its deadline with `--timeout` in seconds.
 
 A non-zero exit code is a normal result: the call does not throw. Call `check()` to turn it into an error with code `exec_nonzero_exit`.
 
@@ -90,7 +90,7 @@ Each call starts a new process in `/` as `root`. Nothing carries over between ca
 
 The default deadline is 30 s, and one call waits about 85 s at most. A larger `timeout_ms` is lowered to what the call can deliver.
 
-At the deadline the command is stopped and the result has `timed_out: true`. The SDKs throw a `PlatinumError` with code `exec_failed`.
+At the deadline the command is stopped and the result has `timed_out: true`. The SDKs throw a `PlatinumError` with code `exec_failed`. The CLI exits with code `124`.
 
 ### Run a command for up to 290 s
 
@@ -153,15 +153,20 @@ Each call starts a new interpreter, so variables do not carry over. The same dea
 
 ### Keep state between calls
 
-Pass a `context` name to run Python in an interpreter that keeps its variables and imports. The published SDKs do not send `context` yet, so call the REST route.
+Pass a `context` name to run Python in an interpreter that keeps its variables and imports. Pass `reset` to start that interpreter fresh.
 
 ```ts
-// published SDK: no `context` option yet. Call POST /v1/sandboxes/:id/run-code with "context".
+await sbx.runCode("x = 41", { context: "nb" });
+const r = await sbx.runCode("x + 1", { context: "nb" });
+console.log(r.results); // [{ type: "text/plain", data: "42" }]
 ```
 ```python
-# published SDK: no `context` argument yet. Call POST /v1/sandboxes/:id/run-code with "context".
+sbx.run_code("x = 41", context="nb")
+r = sbx.run_code("x + 1", context="nb")
+print(r.results)  # [{"type": "text/plain", "data": "42"}]
 ```
 ```bash
+# no CLI flag: call the API through the CLI
 pt api POST /v1/sandboxes/$ID/run-code -d '{"code": "x = 41", "context": "nb"}'
 pt api POST /v1/sandboxes/$ID/run-code -d '{"code": "x + 1", "context": "nb"}'
 ```
@@ -171,6 +176,8 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
   -d '{"code": "x + 1", "context": "nb"}'
 # {"stdout":"","stderr":"","exit_code":0,"results":[{"type":"text/plain","data":"42"}],"exception":null,"context_started":false,…}
 ```
+
+A context call also returns `exception`, the error the cell raised or `null`. `context_started: true` means the interpreter is new, so earlier state is gone.
 
 ### When the interpreter is missing
 
@@ -182,13 +189,13 @@ The call still succeeds with exit code `127`, `code: "interpreter_not_found"`, a
 
 ## Start a stopped sandbox with the call
 
-Start a stopped or archived sandbox first by adding `?resume=true`. The published SDKs do not send it yet.
+Start a stopped or archived sandbox before the command by passing `resume`.
 
 ```ts
-// published SDK: no `resume` option yet. Call POST /v1/sandboxes/:id/exec?resume=true.
+const r = await sbx.exec("echo resumed", { resume: true });
 ```
 ```python
-# published SDK: no `resume` argument yet. Call POST /v1/sandboxes/:id/exec?resume=true.
+r = sbx.exec("echo resumed", resume=True)
 ```
 ```bash
 # no CLI flag: start the sandbox first
@@ -201,7 +208,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec?resume=true" \
 # {"result":{"ok":true,"stdout":"resumed\n","exit_code":0}}
 ```
 
-`?resume=true` also works on `run-code`, the [managed process](processes.md) calls and the [file](filesystem.md) calls. The start counts against the call's 85 s. The key needs `sandboxes:write`.
+`resume` also works on `run-code`. Over REST, `?resume=true` also works on the [managed process](processes.md) calls and the [file](filesystem.md) calls. The start counts against the call's 85 s. The key needs `sandboxes:write`.
 
 ## Limits
 

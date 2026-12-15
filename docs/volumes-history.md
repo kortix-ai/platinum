@@ -4,7 +4,7 @@ title: Volume history
 description: Browse a volume's versions, tag one, restore it, or branch a new volume from it.
 ---
 
-Every volume keeps versions of its files. A commit is one version, a tag names one, `restore` brings one back, and a [branch](volumes-branches.md) starts a new volume from one.
+Every volume keeps earlier versions of its files. A commit is one version. A tag names a version, `restore` brings one back, and a [branch](volumes-branches.md) starts a new volume from one.
 
 Open a volume in the **Volumes** tab of the [dashboard](https://www.platinum.dev/dashboard#volumes) to browse its versions, tag one, restore it or branch from it.
 
@@ -68,10 +68,6 @@ curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT
 
 On a Drive, every mount sees the restore at once, and `"path": "/config"` restores one path.
 
-## Fork a volume
-
-Start a new volume from any version. See [Branches](volumes-branches.md).
-
 ## Read an older version
 
 Read an older version by passing `at` to a files API read. No restore is needed.
@@ -90,6 +86,26 @@ curl "$PT_API_URL/v1/volumes/data/files/content?path=/config.json&at=before-migr
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+## Compare two versions
+
+List the files that changed between two versions of a Disk. Without `from` and `to`, it shows what the newest version changed.
+
+```ts
+const changes = await vol.diff({ from: "before-migration", to: "head" });
+// [{ status: "modified", path: "/config.json", old_path: null, type: "file", before: {…}, after: {…} }, …]
+```
+```python
+changes = vol.diff(from_="before-migration", to="head")
+```
+```bash
+pt vol diff data before-migration head
+```
+```curl
+curl "$PT_API_URL/v1/volumes/data/diff?from=before-migration&to=head" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`status` is `added`, `modified`, `deleted` or `renamed`. Pass `path` to list only the changes under one folder.
+
 ## How long versions are kept
 
 By default, history keeps the newest 50 commits and every commit from the last 7 days, thinned to one per 10 minutes once older than an hour. A write through the API, a restore, a fork and any commit that names `on_behalf_of` or `message` are never thinned. A merge commit that carries a pair is not thinned either; one without a pair is thinned like a sandbox's commits. Tags are kept until you remove them, so tag anything you want to keep longer. A Disk can keep every commit, or keep a window of its own: see [Keep every version](#keep-every-version).
@@ -105,8 +121,16 @@ A Disk takes its own `retention`, at create or by `PATCH`:
 | `{"mode": "window", "days": D, "keep_last": K}` | The default rule with your numbers: the newest `K` commits and every commit of the last `D` days. `D` is 1 to 3,650, `K` is 1 to 100,000. |
 
 ```ts
-const cfg = await client.volumes.create("config", { retention: { mode: "never_expire" } });
+const cfg = await client.volumes.create("config", { type: "block", retention: { mode: "never_expire" } });
 await client.volumes.setRetention("config", { mode: "window", days: 90, keep_last: 1000 });
+```
+```python
+cfg = client.volumes.create("config", type="block", retention={"mode": "never_expire"})
+client.volumes.set_retention("config", {"mode": "window", "days": 90, "keep_last": 1000})
+```
+```bash
+pt api POST /v1/volumes -d '{"name": "config", "type": "block", "retention": {"mode": "never_expire"}}'
+pt api PATCH /v1/volumes/config -d '{"retention": {"mode": "window", "days": 90, "keep_last": 1000}}'
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
@@ -124,6 +148,15 @@ curl -X PATCH "$PT_API_URL/v1/volumes/config" -H "Authorization: Bearer $PT_TOKE
 
 On a Disk, an API write can name who the change is for (`on_behalf_of`) and why (`message`). That covers a file write, an upload, a copy, a move, a removal, a new folder and a restore. Both are optional and are stored on the commit.
 
+```ts
+// The SDK does not send on_behalf_of or message. Use the API (cURL tab).
+```
+```python
+# The SDK does not send on_behalf_of or message. Use the API (cURL tab).
+```
+```bash
+pt api POST /v1/volumes/data/restore -d '{"to": "before-migration", "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration"}'
+```
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/restore" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"to": "before-migration", "on_behalf_of": {"kind": "agent", "id": "agt_7", "label": "Release agent"}, "message": "Undo the migration"}'
@@ -140,6 +173,20 @@ curl "$PT_API_URL/v1/volumes/data/commits?limit=1" -H "Authorization: Bearer $PT
 
 A redaction removes the content that one or more versions of a Disk added or changed, for good. Use it when a version holds data that must not stay, such as a credential written by mistake. Every other version reads as before.
 
+> **Warning:** You cannot undo a redaction. Run it with `dry_run` first and read the plan.
+
+```ts
+const plan = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", dryRun: true });
+const done = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", confirmDataLoss: true });
+```
+```python
+plan = vol.redact(["vc_..."], reason="A credential was written by mistake", dry_run=True)
+done = vol.redact(["vc_..."], reason="A credential was written by mistake", confirm_data_loss=True)
+```
+```bash
+pt api POST /v1/volumes/data/redactions -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "dry_run": true}'
+pt api POST /v1/volumes/data/redactions -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "confirm_data_loss": true}'
+```
 ```curl
 # 1. See the plan. Nothing changes.
 curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
@@ -149,14 +196,6 @@ curl -X POST "$PT_API_URL/v1/volumes/data/redactions" -H "Authorization: Bearer 
   -d '{"commits": ["vc_..."], "reason": "A credential was written by mistake", "confirm_data_loss": true}'
 # {"id": "vrd_...", "state": "done", "commits": ["vc_..."], "removed_paths": [{"commit_id": "vc_...", "paths": ["secret.env"]}],
 #  "plan": {"versions": [...], "holders": [...], "scrub": ["vc_..."], ...}, ...}
-```
-```ts
-const plan = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", dryRun: true });
-const done = await vol.redact(["vc_..."], { reason: "A credential was written by mistake", confirmDataLoss: true });
-```
-```python
-plan = vol.redact(["vc_..."], reason="A credential was written by mistake", dry_run=True)
-done = vol.redact(["vc_..."], reason="A credential was written by mistake", confirm_data_loss=True)
 ```
 
 - **Dry run first.** `"dry_run": true` shows what would change and changes nothing. A real run needs `"confirm_data_loss": true` and a `reason`.
@@ -169,7 +208,8 @@ done = vol.redact(["vc_..."], reason="A credential was written by mistake", conf
 
 | Limit | Value |
 | --- | --- |
-| Versions per `history` page | 200 |
+| Versions per `history` page | 200 (default 50) |
+| Tags per volume | 100 |
 
 ### Errors
 

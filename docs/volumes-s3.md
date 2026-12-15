@@ -5,7 +5,7 @@ sidebarTitle: S3 API
 description: Read and write a volume's files with the AWS CLI, an S3 SDK or any other S3 client.
 ---
 
-Every volume is also an S3 bucket. The bucket's name is the volume's name, and an object's key is the file's path. An object you put over S3 is a file in every sandbox that mounts the volume.
+Every volume is also an S3 bucket. The bucket's name is the volume's name, and an object's key is the file's path. Use the AWS CLI, boto3 or any other S3 client. An object you put over S3 is a file in every sandbox that mounts the volume.
 
 To copy a bucket you already have into a volume, see [Bring your own bucket](volumes-buckets.md).
 
@@ -182,13 +182,23 @@ Set `public_read` to let anyone read the volume's objects without credentials.
 
 > **Warning:** Every file in the volume becomes readable by anyone who has the volume's id and the file's path.
 
+```ts
+// setS3Config replaces every section. To change only public_read, use PATCH (cURL tab).
+```
+```python
+# set_s3_config replaces every section. To change only public_read, use PATCH (cURL tab).
+```
 ```bash
 pt api PATCH /v1/volumes/assets/s3-config -d '{"public_read": true}'
-curl "https://api.platinum.dev/v1/s3/vol_…/logo.png"
 ```
 ```curl
 curl -X PATCH "$PT_API_URL/v1/volumes/assets/s3-config" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"public_read": true}'
+```
+
+Anyone can then read an object by its URL:
+
+```bash
 curl "https://api.platinum.dev/v1/s3/vol_…/logo.png"
 ```
 

@@ -4,7 +4,7 @@ sidebarTitle: vs Modal
 description: "Compare Platinum as a Modal sandbox alternative for agent code: isolation, memory resume, disk forks, session limits, GPUs, pricing, and migration."
 ---
 
-Compared with Modal Sandboxes, Platinum is a Modal sandbox alternative for agent code that needs Cloud Hypervisor microVM isolation and stop/start with memory retained in the same sandbox. Pick Modal for GPU workloads and Python-native Functions alongside Sandboxes. Modal also offers a VM runtime: this is not a choice between hardware isolation and containers alone.
+Platinum is a Modal sandbox alternative for agent code that needs a Cloud Hypervisor microVM and stop/start that keeps memory in the same sandbox. Pick Modal for GPU workloads, or when your sandboxes run beside Python-native Modal Functions. Modal also offers a VM runtime, so the choice is not only hardware isolation against containers.
 
 For a multi-provider shortlist rather than this Platinum-versus-Modal comparison, use the [agent sandbox comparison](/docs/compare/agent-sandboxes).
 
@@ -42,7 +42,7 @@ The decision rule is specific: use Platinum stop/start to suspend and resume one
 |---|---|---|
 | CPU | $0.0324/vCPU-hour | $0.00003942/physical-core-second; $0.141912/physical-core-hour |
 | Memory | $0.0108/GiB-hour | $0.00000667/GiB-second; $0.024012/GiB-hour |
-| Volume storage | $0.0599/GiB-month, compressed unique history | $0.09/GiB-month; pricing lists 1 TiB/month free |
+| Volume storage | $0.0599/GiB-month, compressed unique data | $0.09/GiB-month; pricing lists 1 TiB/month free |
 | Internet egress | $0.04/GiB | $0.04/GiB; included usage depends on plan |
 
 Modal defines one physical core as two vCPUs equivalent. Dividing its published Sandbox core-hour rate by two gives $0.070956 per equivalent vCPU-hour; this is a billing-unit conversion, not a throughput benchmark. Modal meters the higher of requested and actual CPU and memory usage. Platinum meters the configured resources of a running sandbox per second.
@@ -53,11 +53,13 @@ Platinum stops compute billing when the sandbox stops; disk and snapshot storage
 
 ## When to pick Modal
 
-Pick Modal for GPU agents; pick Platinum for CPU-only agent sessions that must continue beyond 24 hours without snapshot-and-recreate orchestration, provided you configure idle-stop and retention timers accordingly and maintain sufficient credits. Platinum has no maximum lifetime, while Modal caps a Sandbox at 24 hours and recommends filesystem snapshots across sessions ([Platinum migration](/docs/migrate-from-modal), [Modal timeouts](https://modal.com/docs/guide/sandbox), checked November 2026). Neither a disk fork nor a filesystem snapshot carries a running process.
-
 Pick Modal when the agent needs a GPU in its execution environment. Its [GPU guide](https://modal.com/docs/guide/gpu), checked November 2026, supports selecting accelerator types and counts. Platinum's [migration guide](/docs/migrate-from-modal) says GPU Sandboxes are not generally available, so a general-purpose GPU migration is not a drop-in replacement.
 
 Pick Modal when your application already uses Python-native image definitions and Functions. Its [Sandbox guide](https://modal.com/docs/guide/sandbox), checked November 2026, shows creating Sandboxes from a Modal Function and defining images in Python. Keeping that orchestration together may matter more than changing the sandbox resource rate. Moving sandbox execution does not port a Function deployment automatically.
+
+## When to pick Platinum
+
+Pick Platinum for CPU-only agent sessions that must run past 24 hours without snapshot-and-recreate code. Set idle-stop and retention timers, and keep enough credits. Platinum has no maximum lifetime. Modal caps a Sandbox at 24 hours and recommends filesystem snapshots across sessions ([Platinum migration](/docs/migrate-from-modal), [Modal timeouts](https://modal.com/docs/guide/sandbox), checked November 2026). Neither a disk fork nor a filesystem snapshot carries a running process.
 
 ## Migrate the lifecycle before the workload
 

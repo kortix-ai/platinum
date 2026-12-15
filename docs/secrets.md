@@ -22,7 +22,7 @@ const secret = await client.secrets.create({
   allow: ["api.example.com"],
   headers: ["authorization"],
 });
-const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] }, { waitForRunning: true });
 console.log((await sbx.secrets.list()).state);   // "armed"
 
 await sbx.delete();
@@ -68,16 +68,36 @@ A secret carries one static header value, over HTTPS on port 443, to exact hostn
 
 ### Use placeholder mode
 
-Placeholder mode is in the REST API. The published SDKs and CLI do not have it yet. Create the secret with `mode: "placeholder"`, then attach it with the variable name in `env`.
+Create the secret with `mode: "placeholder"`, then attach it with the variable name in `env`.
 
 ```ts
-// not in the published SDK: send POST /v1/secrets with "mode": "placeholder" (see the cURL tab)
+await client.secrets.create({
+  name: "openai",
+  value: process.env.OPENAI_API_KEY!,
+  allow: ["api.openai.com"],
+  mode: "placeholder",
+});
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }] },
+  { waitForRunning: true },
+);
 ```
 ```python
-# not in the published SDK: send POST /v1/secrets with "mode": "placeholder" (see the cURL tab)
+client.secrets.create(
+    "openai",
+    os.environ["OPENAI_API_KEY"],
+    allow=["api.openai.com"],
+    mode="placeholder",
+)
+sbx = client.sandboxes.create(
+    template="pt-base",
+    secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}],
+    wait_for_running=True,
+)
 ```
 ```bash
-# not in the published CLI: use the REST calls in the cURL tab
+printf '%s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --mode placeholder
+pt sandbox create -t pt-base --secret openai=OPENAI_API_KEY
 ```
 ```curl
 jq -n '{name: "openai", value: env.OPENAI_API_KEY, allow: ["api.openai.com"], mode: "placeholder"}' \
@@ -159,7 +179,7 @@ In header mode, store the finished header value with its scheme, such as `Bearer
 Attach a secret by its name in the sandbox's `secrets` list. Attach at create when you can: the secret is armed before the sandbox boots.
 
 ```ts
-const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] }, { waitForRunning: true });
 ```
 ```python
 sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"], wait_for_running=True)
@@ -180,7 +200,7 @@ Each entry is a secret name, a `sec_…` id, or an object:
 |---|---|
 | `secret` | The secret's name or id. An unknown secret fails the create. |
 | `alias` | The key this attachment is addressed by. Default: the secret's name. In placeholder mode it is also the environment variable name. |
-| `env` | The same field as `alias`, for placeholder mode. Default: the name in upper snake case, so `openai-key` becomes `OPENAI_KEY`. Set it through the REST API. |
+| `env` | The same field as `alias`, for placeholder mode. Default: the name in upper snake case, so `openai-key` becomes `OPENAI_KEY`. In the CLI, write `--secret openai-key=OPENAI_KEY`. |
 | `header` | Header mode only. Which of the secret's `headers` to write. Default: the first one no other attachment uses on that host. |
 
 A sandbox holds at most 16 attachments.

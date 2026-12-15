@@ -9,7 +9,7 @@ A sandbox is an isolated microVM created from a [template](templates.md). Use it
 
 Manage sandboxes in the **Sandboxes** tab of the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A sandbox keeps its disk until you delete it, or until a [cleanup timer](sandboxes-auto-stop.md) deletes it.
 
-## Quickstart
+## Run your first sandbox
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -29,6 +29,22 @@ client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"]
 sbx = client.sandboxes.create(template="pt-base", wait_for_running=True)
 print(sbx.exec("uname -m").stdout)
 sbx.delete()
+```
+```bash
+SBX=$(pt sandbox create -t pt-base -q)
+pt sandbox exec $SBX "uname -m"
+pt sandbox rm $SBX
+```
+```curl
+SBX=$(curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base"}' | jq -r .id)
+
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cmd":"uname -m"}'
+
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 The sandbox boots, runs one command, and is deleted. The [Quickstart](quickstart.md) adds stop and start.
@@ -86,6 +102,7 @@ The size comes from the template unless you set it. A waited create returns once
 | `region` | the template's, else the region of the API that serves the call | Where the sandbox runs. See [Regions](regions.md). |
 | `parent_id` | none | Creates the sandbox as a child. See [Parent & child sandboxes](sandboxes-children.md). |
 | `auto_stop_minutes` · `auto_archive_days` · `auto_delete_days` | `0` · `7` · `0` | Cleanup timers. See [Auto-stop & cleanup](sandboxes-auto-stop.md). |
+| `ttl_seconds` | none | A hard lifetime, 60 to 86,400. The sandbox is deleted at its end. See [Auto-stop & cleanup](sandboxes-auto-stop.md#delete-a-sandbox-after-a-fixed-time). |
 | `metadata` | `{}` | Your own JSON, returned on reads. |
 
 The create also takes `expose` ([Networking](networking.md)), `volumes` ([Volumes](volumes.md)), `secrets` ([Secrets](secrets.md)) and `ssh_keys` ([Terminal](terminal.md)). Every field is in the [API reference](/docs/api).
@@ -233,6 +250,17 @@ except PlatinumError as e:
     if e.code != "name_taken":
         raise
     print("pick another name")
+```
+```bash
+pt sandbox create -t pt-base --name agent-1
+# ✗ (409) name 'agent-1' is already in use by another active sandbox in this org [name_taken]
+# the command exits with status 1
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","name":"agent-1"}'
+# {"error":"name 'agent-1' is already in use by another active sandbox in this org","code":"name_taken","name":"agent-1"}
 ```
 
 ## Billing
