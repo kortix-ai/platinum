@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "footer-compare",
+  "pr": 4596,
+  "commit": "64a84231a989",
+  "claim": "Every platinum.dev site page footer now links the 4 sandbox comparison pages (before: 0 links), so crawlers reach them in one hop.",
+  "metrics": [
+    {
+      "name": "comparison-page links in the /pricing site footer (giga web.footer_compare metric footer_compare_links)",
+      "unit": "links",
+      "before": 0,
+      "after": 4,
+      "n": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "cd verify/giga && python3 run_footer_check.py ORIGIN (a 15-line harness that calls checks_web_footer_compare.web_footer_compare with web_origin patched to ORIGIN). Before: https://www.platinum.dev (gh/prod a9f660290, without the change) -> Fail /pricing: the site footer does not link the 4 pages, footer_compare_links 0. After: next dev of 64a84231a on http://localhost:3931 -> PASS, footer_compare_links 4, each linked page 200"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/marketing-pages.test.ts (the footer adds the Compare column and every footer link resolves)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/marketing-pages.test.ts: 6 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web/lib/site-nav.ts restored from 64a84231a^: 5 pass, 1 fail (the header lists the five products in brand order, then the pages; the footer adds the rest)"
+    },
+    {
+      "id": "verify/giga/checks_web_footer_compare.py::web.footer_compare",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 run_footer_check.py http://localhost:3931 against next dev of 64a84231a: PASS, footer_compare_links 4",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against https://www.platinum.dev (gh/prod, without the change): Fail /pricing: the site footer does not link the 4 comparison pages"
+    },
+    {
+      "id": "verify/giga/test_web_footer_compare.py (7 tests: registered light web check, the served shape passes, a footer without the column, a page without the site footer, a 404 page, a linked page that 404s, links outside the footer do not count)",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_footer_compare: Ran 7 tests, OK",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "64a84231a989",
+      "detail": "web.footer_compare against next dev of the merged commit on localhost:3931 (API origin https://api-dev.platinum.dev): PASS, the /pricing footer links the 4 comparison pages and each answers 200",
+      "source": "cd verify/giga && python3 run_footer_check.py http://localhost:3931",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on the commit",
+      "why": "a web-only footer change with no API, host or latency path; the release gate runs web.footer_compare (light) on staging's head with the rest of the release"
+    },
+    {
+      "what": "crawl effect (Search Console internal links and indexing of the comparison pages)",
+      "why": "needs the change on platinum.dev and a crawl cycle; Search Console reports internal links days after a deploy"
+    }
+  ],
+  "rollback": "git revert 64a84231a on main and promote; the column is one entry in apps/web/lib/site-nav.ts and its CSS grid change in apps/web/app/_site/site.css",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4596",
+    "apps/web/lib/site-nav.ts"
+  ]
+}
