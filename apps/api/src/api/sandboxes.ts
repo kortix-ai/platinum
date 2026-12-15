@@ -115,7 +115,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, sandboxBurstVcpusFor, sandboxBurstColdPayload, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -7688,7 +7688,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
       // coldBurstThreads). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
       // vCPUs, so no host capability gate is needed here.
-      coldBurstN = orgBurstN > body.cpu && runtime === 'microvm' && !(body.gpus > 0) ? orgBurstN : 0;
+      coldBurstN = sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;
       let hostHasBurst = false;
       burst = null;
       if (cfg) {
@@ -12328,6 +12328,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         payload: {
           sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
           vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath,
+          // A resize's restart is a cold boot: the org's burst vCPUs, as its create had (config.ts).
+          ...sandboxBurstColdPayload(sbx.orgId, newCpu, sbx.gpus, (sbx as any).runtime),
         },
       });
     } catch (e: any) {

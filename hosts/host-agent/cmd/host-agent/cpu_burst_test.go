@@ -166,9 +166,8 @@ func TestAdoptedBurstVMKeepsItsCharge(t *testing.T) {
 	if got := adoptedCPU("sbx_none", 2); got != 2 {
 		t.Fatalf("no record: %d, want 2", got)
 	}
-	// A record that no longer describes the VM (it was live-resized up to its
-	// threads, or cold-booted bigger) is dropped.
-	setVMCPUMax("sbx_stale", 1, 4)
+	// A record whose charge is above the VM's vCPUs does not describe it: dropped.
+	setVMCPUMax("sbx_stale", 2, 4)
 	if got := adoptedCPU("sbx_stale", 1); got != 1 {
 		t.Fatalf("stale record: %d", got)
 	}
@@ -206,12 +205,12 @@ func TestStopMetaCarriesTheBurstForTheResume(t *testing.T) {
 func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	snap := readSource(t, "snapshot.go")
 	clone := funcBody(t, snap, "func restoreCloneFrom(")
-	set := strings.Index(clone, "setVMCPUMax(sandboxID, cpu, burstThreads(cpu, img.cpuMax, snapshotBootVcpus(cfgBytes)))")
+	set := strings.Index(clone, "restoreBurst(sandboxID, cpu, img.cpuMax, snapshotBootVcpus(cfgBytes))")
 	if set < 0 || set > strings.Index(clone, "prelaunchRestoreCH(") || set > strings.Index(clone, "startCH(") {
 		t.Fatal("restoreCloneFrom must set the burst from the payload and the image before its prelaunch and launch")
 	}
 	resume := funcBody(t, readSource(t, "pause.go"), "func loadAndResumeLocked(")
-	set = strings.Index(resume, "setVMCPUMax(sandboxID, meta.Cpu, burstThreads(meta.Cpu, meta.CpuMax, snapshotDirBootVcpus(snapDir)))")
+	set = strings.Index(resume, "restoreBurst(sandboxID, meta.Cpu, meta.CpuMax, snapshotDirBootVcpus(snapDir))")
 	if set < 0 || set > strings.Index(resume, "prelaunchCH(") {
 		t.Fatal("a resume must set the burst from its stop meta before its prelaunch")
 	}
@@ -235,6 +234,16 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	cr = cr[:strings.Index(cr, "\tcase \"")]
 	if !strings.Contains(cr, "noteBurstAsk(p.SandboxID, p.CpuMax)") || !strings.Contains(cr, "defer noteBurstAsk(p.SandboxID, 0)") {
 		t.Fatal("sandbox.create must hand its cpuMax to its own cold boot, and only to it")
+	}
+	rb := main[strings.Index(main, `case "sandbox.resize_boot":`):]
+	rb = rb[:strings.Index(rb, "\tcase \"")]
+	if !strings.Contains(rb, "noteBurstAsk(p.SandboxID, p.CpuMax)") || !strings.Contains(rb, "defer noteBurstAsk(p.SandboxID, 0)") {
+		t.Fatal("a resize's restart must boot the burst it is sent")
+	}
+	pz := readSource(t, "pause.go")
+	if !strings.Contains(pz, "CpuMax: stopMetaCPUMax(sandboxID, cpu), Cid: v.vsockCid, DiskOnly: true") ||
+		!strings.Contains(pz, "noteBurstAsk(sandboxID, meta.CpuMax)") {
+		t.Fatal("a disk-only stop keeps the burst floor and its start boots it")
 	}
 	if !strings.Contains(main, "cpu:   adoptedCPU(sandboxID, info.Config.Cpus.BootVcpus)") {
 		t.Fatal("an adopted VM must be recorded at its charge")
@@ -332,23 +341,68 @@ func TestResizeLiveOfABurstVMPastItsThreads(t *testing.T) {
 	if res["cpu"] != 8 || res["partial"] != false {
 		t.Fatalf("result %v", res)
 	}
-	if vmCPUMaxFor(id, 8) != 8 || stopMetaCPUMax(id, 8) != 0 {
-		t.Fatal("at a charge of its threads the VM no longer bursts")
+	if vmCPUMaxFor(id, 8) != 8 || stopMetaCPUMax(id, 8) != 4 {
+		t.Fatal("past its floor the VM runs its charge, and keeps the floor for a later resize down")
+	}
+}
+
+// The floor outlives a charge at or past it: 1 -> 4 -> 1 keeps 4 vCPUs, and
+// 1 -> 6 -> 2 ejects only down to the floor.
+func TestResizeLiveBurstFloorSurvivesAResizeToIt(t *testing.T) {
+	id := "sbx_lr_burst_floor"
+	r := burstRig(t, id, 1, 4, 16, "")
+	r.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}}
+	for _, c := range []int{4, 1} {
+		res, err := resizeSandboxLive(id, c, 2048)
+		if err != nil || res["cpu"] != c {
+			t.Fatalf("resize to %d: %v %v", c, res, err)
+		}
+	}
+	if c := r.calls(t); len(c) != 0 {
+		t.Fatalf("1 -> 4 -> 1 touched the vCPUs: %q", c)
+	}
+	if got := propsOf(r, len(r.props)-1); got != "CPUWeight=100 CPUQuota=400%" {
+		t.Fatalf("back at 1 the scope is %q, want weight 100 quota 400%%", got)
+	}
+	if vmCPUMaxFor(id, 1) != 4 || stopMetaCPUMax(id, 1) != 4 {
+		t.Fatal("the floor must survive a resize to it")
+	}
+
+	id2 := "sbx_lr_burst_floor2"
+	r2 := burstRig(t, id2, 1, 4, 16, chInfoJSON("Running", 6, 16, 2048, 0, 0, 2048))
+	r2.guest = []*liveGuestCompute{{CPUsOnline: 4, CPUsPresent: 4}, {CPUsOnline: 6, CPUsPresent: 6}}
+	if res, err := resizeSandboxLive(id2, 6, 2048); err != nil || res["cpu"] != 6 {
+		t.Fatalf("grow to 6: %v %v", res, err)
+	}
+	_ = os.WriteFile(filepath.Join(r2.dir, "info.json"), []byte(chInfoJSON("Running", 6, 16, 2048, 0, 0, 2048)), 0o644)
+	_ = os.WriteFile(filepath.Join(r2.dir, "after.json"), []byte(chInfoJSON("Running", 4, 16, 2048, 0, 0, 2048)), 0o644)
+	r2.guest = []*liveGuestCompute{{CPUsOnline: 6, CPUsPresent: 6}, {CPUsOnline: 4, CPUsPresent: 4}}
+	res, err := resizeSandboxLive(id2, 2, 2048)
+	if err != nil || res["cpu"] != 2 {
+		t.Fatalf("shrink to 2: %v %v", res, err)
+	}
+	if c := r2.calls(t); len(c) != 2 || c[0] != "resize --cpus 6" || c[1] != "resize --cpus 4" {
+		t.Fatalf("ch-remote calls %q, want a grow to 6 and an eject only down to the floor 4", c)
 	}
 }
 
 // A grow past the threads that stops short lands what is online, which the
 // control plane clamps between the old and the asked size.
 func TestBurstLanded(t *testing.T) {
-	for _, tc := range []struct{ online, cpu, threads, burst, want int }{
-		{4, 2, 4, 4, 2}, // within the threads: the charge
-		{4, 1, 4, 4, 1},
-		{6, 8, 8, 4, 6}, // grow past the threads, 6 of 8 online
-		{8, 8, 8, 4, 8},
-		{3, 2, 2, 0, 3}, // not a burst VM: what is online, as before
+	for _, tc := range []struct {
+		online, cpu, threads, burst int
+		planCPU                     bool
+		want                        int
+	}{
+		{4, 2, 4, 4, false, 2}, // within the floor: the charge
+		{4, 1, 4, 4, false, 1},
+		{3, 1, 4, 4, false, 1}, // the guest holds a vCPU offline: no vCPU changed, still the charge
+		{6, 8, 8, 4, true, 6},  // grow past the floor, 6 of 8 online
+		{8, 8, 8, 4, true, 8},
+		{3, 2, 2, 0, true, 3}, // not a burst VM: what is online, as before
 	} {
-		if got := burstLanded(tc.online, tc.cpu, tc.threads, tc.burst); got != tc.want {
-			t.Errorf("burstLanded(%d, %d, %d, %d) = %d, want %d", tc.online, tc.cpu, tc.threads, tc.burst, got, tc.want)
+		if got := burstLanded(tc.online, tc.cpu, tc.threads, tc.burst, tc.planCPU); got != tc.want {
+			t.Errorf("burstLanded(%+v) = %d, want %d", tc, got, tc.want)
 		}
 	}
 }

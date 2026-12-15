@@ -67,7 +67,7 @@ import {
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs, sandboxBurstColdPayload } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
@@ -5936,7 +5936,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
     SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
-           s.template_id, s.env_vars, s.metadata, s.error_message,
+           s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
       FROM ${sandboxes} s
@@ -6040,6 +6040,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           op: 'sandbox.create',
           payload: {
             sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            // The retry is the create's cold boot again: the org's burst vCPUs (config.ts).
+            ...sandboxBurstColdPayload(row.org_id, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
             kernelPath: (tplRow as any).kernelPath, rootfsPath: (tplRow as any).rootfsPath,
             envVars: row.env_vars ?? {},

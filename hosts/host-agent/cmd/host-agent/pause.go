@@ -843,7 +843,7 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		return err
@@ -2252,6 +2252,9 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 			return "", fmt.Errorf("disk-only resume: %w", verr)
 		}
 		timing.begin("disk_only_boot")
+		// A burst VM's disk-only start boots its floor again (cpu_burst.go).
+		noteBurstAsk(sandboxID, meta.CpuMax)
+		defer noteBurstAsk(sandboxID, 0)
 		bootOnce := func() (string, error) {
 			ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
 			if err != nil {
@@ -2377,7 +2380,7 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	chLog := openLogShared(jailDir, "ch.log")
 	// A burst VM resumes weighted and capped as it was stopped (cpu_burst.go),
 	// never above the vCPUs its image has; every other resume clears it.
-	setVMCPUMax(sandboxID, meta.Cpu, burstThreads(meta.Cpu, meta.CpuMax, snapshotDirBootVcpus(snapDir)))
+	restoreBurst(sandboxID, meta.Cpu, meta.CpuMax, snapshotDirBootVcpus(snapDir))
 	pre := prelaunchCH(sandboxID, meta.Cpu, meta.RamMb, args, chLog)
 	if pre != nil {
 		defer pre.abort() // every exit before the release; a no-op after it

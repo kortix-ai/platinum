@@ -625,10 +625,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	vmsMu.Lock()
 	charge := v.cpu
 	vmsMu.Unlock()
-	burst := 0
-	if charge > 0 && charge < before.BootVcpus {
-		burst = before.BootVcpus
-	}
+	burst := burstFloorFor(sandboxID)
 	threads := max(cpu, burst)
 	plan, err := planLiveResize(before, threads, ramMb)
 	if err != nil {
@@ -703,7 +700,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 	}
 	vmsMu.Unlock()
 	if burst > 0 {
-		setVMCPUMax(sandboxID, cpu, threads)
+		setVMBurst(sandboxID, cpu, burst) // the floor stays, whatever the charge
 	}
 
 	after := before
@@ -723,7 +720,10 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 		if after.ActualMb != lastMb {
 			lastMb, lastMove = after.ActualMb, time.Now()
 		}
-		if g.CPUsOnline == threads && (!plan.Memory || after.ActualMb == memTarget) {
+		// A burst VM whose vCPUs this resize does not change is done with them
+		// whatever the guest has online (it may hold one offline itself).
+		cpuDone := g.CPUsOnline == threads || (burst > 0 && !plan.CPU)
+		if cpuDone && (!plan.Memory || after.ActualMb == memTarget) {
 			break
 		}
 		// A block the guest could not empty (a page pinned for I/O at that
@@ -737,7 +737,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget+2))
 			_, _ = chRemoteCtx(sock, liveResizeCHDeadline, "resize", "--memory", fmt.Sprintf("%dM", memTarget))
 		}
-		if g.CPUsOnline == threads && time.Since(lastMove) > liveResizeStall {
+		if cpuDone && time.Since(lastMove) > liveResizeStall {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -768,7 +768,7 @@ func resizeSandboxLive(sandboxID string, cpu, ramMb int) (map[string]any, error)
 			log.Printf("[host-agent] %s resize_live: lower CPU weight and quota: %v", sandboxID, err)
 		}
 	}
-	res := liveResizeResult(before, after, g, burstLanded(g.CPUsOnline, cpu, threads, burst), after.ActualMb, cpu, ramMb, t0)
+	res := liveResizeResult(before, after, g, burstLanded(g.CPUsOnline, cpu, threads, burst, plan.CPU), after.ActualMb, cpu, ramMb, t0)
 	if inUseMb > 0 && memTarget > ramMb {
 		res["inUseMb"] = inUseMb
 	}
@@ -798,14 +798,18 @@ func liveResizeResult(before, after chCompute, g *liveGuestCompute, gotCPU, gotR
 }
 
 // burstLanded is the charge a live resize landed: the guest's online vCPUs for
-// a VM that does not burst; for a burst VM the asked charge once its threads
-// are online, else the vCPUs that are (a grow past its threads that stopped
-// short). Never its threads as such: the row bills the charge.
-func burstLanded(online, cpu, threads, burst int) int {
-	if burst == 0 || online < threads {
+// a VM that does not burst. For a burst VM, the asked charge when the resize
+// changed none of its vCPUs (planCPU false) or once all of them are online;
+// else the vCPUs that are (a grow past its floor that stopped short). Never
+// its threads as such: the row bills the charge.
+func burstLanded(online, cpu, threads, burst int, planCPU bool) int {
+	if burst == 0 {
 		return online
 	}
-	return cpu
+	if !planCPU || online >= threads {
+		return cpu
+	}
+	return online
 }
 
 // liveResizeRange is what one boot can be resized to live. The control plane

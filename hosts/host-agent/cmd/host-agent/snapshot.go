@@ -1246,7 +1246,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// A burst VM (cpu_burst.go) is capped at its threads: what it was asked for,
 	// never more than this image restores with. Recorded before any launch (the
 	// prelaunch below admits its scope early); every other restore clears it.
-	if n := setVMCPUMax(sandboxID, cpu, burstThreads(cpu, img.cpuMax, snapshotBootVcpus(cfgBytes))); n > cpu {
+	if n := restoreBurst(sandboxID, cpu, img.cpuMax, snapshotBootVcpus(cfgBytes)); n > cpu {
 		log.Printf("[host-agent] %s restore_clone: burst VM, %d vCPU threads charged as %d (image %d vCPU)", sandboxID, n, cpu, snapshotBootVcpus(cfgBytes))
 	}
 

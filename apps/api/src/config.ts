@@ -4227,6 +4227,17 @@ function burstVcpusOf(v: unknown): number {
 }
 
 /**
+ * What a cold boot of one org's sandbox of `cpu` vCPUs asks the host for (host-agent cpu_burst.go
+ * coldBurstThreads): `cpuMax`, its burst grant, when that is above cpu, for a microVM without GPUs; nothing
+ * otherwise. Sent on every cold boot the control plane makes of the sandbox: its create, a restore's cold
+ * fallback, a resize's restart and a failed cold boot's retry. An agent without it boots cpu vCPUs. Never throws.
+ */
+export function sandboxBurstColdPayload(orgId: string | null | undefined, cpu: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm'): { cpuMax?: number } {
+  const n = sandboxBurstVcpusFor(orgId);
+  return n > cpu && (runtime ?? 'microvm') === 'microvm' && !((gpus ?? 0) > 0) ? { cpuMax: n } : {};
+}
+
+/**
  * Every org with burst vCPUs, with its default template's name (orgDefaultTemplate; null when unset): what
  * the seed baker captures a burst image of (seedBaker.ts burstSnapshotConfigs). Never throws.
  */

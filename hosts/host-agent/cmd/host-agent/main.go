@@ -5141,8 +5141,13 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 			// Volume mounts at head: a resize is a cold boot like any other.
 			VolMounts json.RawMessage `json:"volMounts,omitempty"`
+			// Burst vCPUs (CP sandboxBurstColdPayload, cpu_burst.go): a resize's
+			// restart boots them as the create did. Absent = cpu vCPUs.
+			CpuMax int `json:"cpuMax,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		noteBurstAsk(p.SandboxID, p.CpuMax)
+		defer noteBurstAsk(p.SandboxID, 0)
 		// THE SECOND DOOR into the stop-snap tear. loadAndResume fences against
 		// the staging clone because a /start makes the guest run again; a RESIZE
 		// does exactly the same thing, and worse — resize2fs REWRITES the rootfs.
