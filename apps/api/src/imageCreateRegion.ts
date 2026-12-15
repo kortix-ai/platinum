@@ -23,12 +23,17 @@
 // template of its own, or one in this region; a body with any field that can
 // place a create on its own (volumes, a parent, a pool, a runtime, a runner, a
 // worker, GPUs, and every field not listed below), so a create that mounts a
-// volume is never sent away from it; a caller that cannot be forwarded with its
-// own credential (an in-process create of the compat layers or the browsers
-// service, a request that already hopped, a bare admin token).
+// volume is never sent away from it; a create bound to this region's tables: a
+// `sandbox:<id>` key's (its new sandbox is that sandbox's child, and the parent's
+// row is here) or one with an Idempotency-Key (the key's record is per region, so
+// a retry after the setting changed would make a second sandbox, not replay); a
+// caller that cannot be forwarded with its own credential (an in-process create
+// of the compat layers or the browsers service, a request that already hopped, a
+// bare admin token).
 import type { Context } from 'hono';
 import type { AuthCtx } from './auth';
 import { imageCreatesFollowPlacementEnabled } from './config';
+import { scopedSandboxIds } from './sandboxScope';
 import { lookupTemplate } from './templateLookup';
 import { orgDefaultVolumeRegion, PLACEMENT_DEPS, placementCallerOf, type PlacementCaller, type PlacementDeps } from './vol/defaultRegion';
 
@@ -80,9 +85,17 @@ export async function imageCreateRegion<T extends { id: string; orgId: string | 
   return orgDefaultVolumeRegion(caller, lookup, deps).catch(() => null);
 }
 
+/** Why this request's create belongs to this region whatever the org's placement, or null. */
+export function boundHere(c: Context): 'sandbox_scoped_key' | 'idempotency_key' | null {
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (scopedSandboxIds(auth?.scopes).length > 0) return 'sandbox_scoped_key';
+  if (c.req.header('idempotency-key') !== undefined) return 'idempotency_key';
+  return null;
+}
+
 /** imageCreateRegion for a POST /v1/sandboxes request, with the create's own template lookup. */
 export function imageCreateRegionFor(c: Context, body: unknown): Promise<string | null> {
-  if (!isNeutralImageCreate(body)) return Promise.resolve(null);
+  if (!isNeutralImageCreate(body) || boundHere(c)) return Promise.resolve(null);
   const auth = c.get('auth') as AuthCtx;
   return imageCreateRegion(imageCreateCallerOf(c), body, (key) => lookupTemplate(key, auth));
 }

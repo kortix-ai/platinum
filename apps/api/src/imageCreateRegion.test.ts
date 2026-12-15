@@ -5,7 +5,7 @@ import { describe, expect, mock, test } from 'bun:test';
 import { Hono } from 'hono';
 
 mock.module('./db/client', () => ({ db: {}, sql: {}, url: '' }));
-const { imageCreateRegion, imageCreateCallerOf, isNeutralImageCreate } = await import('./imageCreateRegion');
+const { imageCreateRegion, imageCreateCallerOf, isNeutralImageCreate, boundHere } = await import('./imageCreateRegion');
 const { imageCreatesFollowPlacementEnabled, __setConfigValueForTest, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } = await import('./config');
 
 type Row = { id: string; orgId: string | null; state: string; region?: string | null };
@@ -94,6 +94,20 @@ describe('who counts as in process', () => {
   };
   test('a compat-layer dispatch (c.env.__auth) is in process: forwardCreateToRegion could only refuse it', async () => {
     expect((await callerOf({ __auth: { role: 'org', orgId: 'org_a' } })).inProcess).toBe(true);
+  });
+  test('a sandbox-scoped key, or an Idempotency-Key, binds the create here; an ordinary key and request do not', async () => {
+    const reason = async (auth: Record<string, unknown>, headers: Record<string, string> = {}) => {
+      let seen: unknown;
+      const app = new Hono();
+      app.use('*', async (c: any, next) => { c.set('auth', auth); await next(); });
+      app.post('/', (c) => { seen = boundHere(c); return c.text('ok'); });
+      await app.request('/', { method: 'POST', body: '{}', headers });
+      return seen;
+    };
+    expect(await reason({ role: 'org', orgId: 'org_a', scopes: ['sandbox:sbx_parent1'] })).toBe('sandbox_scoped_key');
+    expect(await reason({ role: 'org', orgId: 'org_a' }, { 'Idempotency-Key': 'create-0001' })).toBe('idempotency_key');
+    expect(await reason({ role: 'org', orgId: 'org_a', scopes: ['sandboxes:write'] })).toBeNull();
+    expect(await reason({ role: 'org', orgId: 'org_a' })).toBeNull();
   });
   test('an ordinary request is not', async () => {
     const c = await callerOf();

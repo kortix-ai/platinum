@@ -11,8 +11,9 @@ The check, on its own org, through the default API host only:
    create lands in the only region with the flag on or off (evidence not_measured).
 2. The flag on for the org, read with the operator key (meta.admin_key_file) from the effective configuration:
    limits.org_overrides[org].imageCreatesFollowPlacement (true/false wins), else flags.image_creates_follow_placement.
-   Without the key, or off: Skip (off by default: nothing to observe).
-3. GET /v1/me create_region: where the org's region-less creates land. Absent: Skip.
+   Without the key, or off: Skip (off by default: nothing to observe). No defaultTemplate of the org's own: Skip.
+3. GET /v1/me create_region: where the org's region-less creates land (its default template's region). Absent, or
+   the default host's own region (nothing would move): Skip.
 4. POST /v1/sandboxes {image: ubuntu:24.04} naming no region and no template -> the sandbox is in create_region, and a
    first exec through the default host reads Ubuntu 24.04 from /etc/os-release. The sandbox is deleted by the run.
 """
@@ -52,7 +53,7 @@ def _me(ctx):
 
 
 def _follows(ctx, admin, org):
-    """Is flags.image_creates_follow_placement on for `org` (its own override wins), from the effective config."""
+    """(is flags.image_creates_follow_placement on for `org`, its own override winning; its own defaultTemplate or None)."""
     code, cfg, _ = ctx.req("GET", "/internal/admin/config.json", timeout=30, retry_503=False,
                            headers={"Authorization": f"Bearer {admin}"})
     rows = (cfg or {}).get("config") if isinstance(cfg, dict) else None
@@ -60,8 +61,11 @@ def _follows(ctx, admin, org):
         raise Fail(f"GET /internal/admin/config.json -> {code}: {str(cfg)[:160]}")
     value = {r.get("key"): r.get("value") for r in rows if isinstance(r, dict)}
     over = value.get("limits.org_overrides")
-    own = ((over or {}).get(org) or {}).get("imageCreatesFollowPlacement") if isinstance(over, dict) else None
-    return own if isinstance(own, bool) else value.get("flags.image_creates_follow_placement") is True
+    mine = ((over or {}).get(org) or {}) if isinstance(over, dict) else {}
+    own = mine.get("imageCreatesFollowPlacement")
+    tpl = mine.get("defaultTemplate")
+    on = own if isinstance(own, bool) else value.get("flags.image_creates_follow_placement") is True
+    return on, tpl if isinstance(tpl, str) and tpl else None
 
 
 @check("sandbox.placement.image_create_follows_org", "sandbox", kind="correctness", cost="medium")
@@ -76,10 +80,15 @@ def image_create_follows_org(ctx):
     if not admin:
         raise Skip("needs the operator key (meta.admin_key_file) to read whether flags.image_creates_follow_placement is on for this org")
     org, expected = _me(ctx)
-    if not _follows(ctx, admin, org):
+    on, template = _follows(ctx, admin, org)
+    if not on:
         raise Skip("flags.image_creates_follow_placement is off for this org (default): image creates stay on the serving region")
+    if not template:
+        raise Skip("the org has no defaultTemplate of its own: image creates follow only that (the environment default is not followed)")
     if expected not in regions:
         raise Skip(f"GET /v1/me names no listed create_region ({expected!r}): where the org's creates land is not observable")
+    if regions.get(expected) == own:
+        raise Skip(f"the org's create region {expected!r} is the default host's own: an image create would not move")
     ctx.reserve()
     body = {"image": {"base_image": IMAGE}, "metadata": {"giga_run": ctx.run_id}, "wait": True}
     for attempt in range(PENDING_TRIES):

@@ -29,10 +29,11 @@ const { sandboxesRoute } = await import('./sandboxes');
 
 const pg = intPg(2);
 let org = '', tpl = '';
+let scopes: string[] | null = null;
 const TEMPLATE = `img-place-${process.pid}`;
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
-  c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_image_placement', userId: null, scopes: null });
+  c.set('auth', { role: 'org', orgId: org, apiKeyId: 'key_image_placement', userId: null, scopes });
   await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);
@@ -53,7 +54,14 @@ beforeAll(async () => {
   tpl = await makeTemplate(pg, { state: 'ready', hostId: null, region: 'us-east' });
   await pg`UPDATE templates SET name = ${TEMPLATE}, org_id = ${org} WHERE id = ${tpl}`;
 });
-beforeEach(() => { seen.length = 0; follows(true); __setConfigValueForTest('flags.image_creates_follow_placement', false); });
+beforeEach(() => { seen.length = 0; scopes = null; follows(true); __setConfigValueForTest('flags.image_creates_follow_placement', false); });
+/** Made here: not forwarded, and not refused as a forward this control plane tried and could not make. */
+const madeHere = async (r: Response) => {
+  expect(forwarded(r)).toBe(false);
+  const b = await r.json().catch(() => ({})) as any;
+  expect(b.code).not.toBe('region_loop');
+  expect(b.code).not.toBe('cross_region_in_process');
+};
 afterAll(async () => {
   usEast.stop(true);
   __setConfigValueForTest('limits.org_overrides', {});
@@ -100,8 +108,15 @@ dbTest('a create that names a region, or mounts a volume, is not moved by the or
 });
 
 dbTest('a request that already hopped, or an in-process create, is made here', async () => {
-  expect(forwarded(await create(IMAGE, { [PROXY_HEADER]: '1' }))).toBe(false);
+  await madeHere(await create(IMAGE, { [PROXY_HEADER]: '1' }));
   const auth = { role: 'org', orgId: org, apiKeyId: null, userId: null, scopes: null };
-  expect(forwarded(await create(IMAGE, {}, { __auth: auth }))).toBe(false);
+  await madeHere(await create(IMAGE, {}, { __auth: auth }));
+  expect(seen).toHaveLength(0);
+});
+
+dbTest('a create bound to this region\'s rows stays: a sandbox-scoped key\'s child, a create with an Idempotency-Key', async () => {
+  await madeHere(await create(IMAGE, { 'idempotency-key': `img-place-${process.pid}-0001` }));
+  scopes = ['sandbox:sbx_01JIMAGEPLACEMENTPARENT'];
+  await madeHere(await create(IMAGE));
   expect(seen).toHaveLength(0);
 });

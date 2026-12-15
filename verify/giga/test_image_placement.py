@@ -15,8 +15,9 @@ OS_RELEASE = 'PRETTY_NAME="Ubuntu 24.04.3 LTS"\nVERSION_ID="24.04"\n'
 
 
 class FakeApi:
-    def __init__(self, regions=("eu-west", "us-east"), follows=True, own=None, create_region="us-east", pending=0):
+    def __init__(self, regions=("eu-west", "us-east"), follows=True, own=None, create_region="us-east", pending=0, template="node22-us"):
         self.regions, self.follows, self.own, self.create_region, self.pending = list(regions), follows, own, create_region, pending
+        self.template = template
         self.created, self.bodies = [], []
 
     def landing(self):
@@ -30,7 +31,8 @@ class FakeApi:
         if p == "/v1/me":
             return 200, {"orgId": ORG, **({"create_region": self.create_region} if self.create_region else {})}, 0
         if p == "/internal/admin/config.json":
-            ov = {ORG: {"imageCreatesFollowPlacement": self.own}} if self.own is not None else {}
+            ov = {ORG: {**({"defaultTemplate": self.template} if self.template else {}),
+                        **({"imageCreatesFollowPlacement": self.own} if self.own is not None else {})}}
             return 200, {"config": [{"key": "flags.image_creates_follow_placement", "value": self.follows},
                                     {"key": "limits.org_overrides", "value": ov}]}, 0
         if method == "POST" and p == "/v1/sandboxes":
@@ -97,6 +99,14 @@ class ImagePlacement(unittest.TestCase):
     def test_no_operator_key_skips(self):
         with self.assertRaisesRegex(Skip, "operator key"):
             run(FakeApi(), admin=False)
+
+    def test_no_default_template_of_its_own_skips(self):
+        with self.assertRaisesRegex(Skip, "defaultTemplate"):
+            run(FakeApi(template=None))
+
+    def test_a_create_region_served_by_the_default_host_skips(self):
+        with self.assertRaisesRegex(Skip, "would not move"):
+            run(FakeApi(create_region="eu-west"))
 
     def test_no_create_region_skips(self):
         with self.assertRaisesRegex(Skip, "create_region"):

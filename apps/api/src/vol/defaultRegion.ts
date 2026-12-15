@@ -63,7 +63,7 @@ export type PlacementDeps = {
 };
 
 /** The live inputs; an image create's region (imageCreateRegion.ts) reads the same ones under its own flag. */
-export const PLACEMENT_DEPS: PlacementDeps = { enabled: volumesFollowPlacementEnabled, orgDefaultTemplate, resolve: resolveOrgDefaultTemplate, normalize: normalizeToPublicRegion, orgMayUseRegion };
+export const PLACEMENT_DEPS: PlacementDeps = Object.freeze({ enabled: volumesFollowPlacementEnabled, orgDefaultTemplate, resolve: resolveOrgDefaultTemplate, normalize: normalizeToPublicRegion, orgMayUseRegion });
 
 /**
  * The public region of the org's default template, or null (this control plane's region, as before). The
