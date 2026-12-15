@@ -9,7 +9,9 @@ O = "https://www.platinum.dev"
 URL = f"{O}/blog/fork-a-sandbox"
 FEED = ('<?xml version="1.0"?><rss version="2.0"><channel><title>Platinum Blog</title>'
         f'<item><title>Fork &amp; run</title><link>{URL}</link></item></channel></rss>')
-INDEX = '<ol><li><h2><a href="/blog/fork-a-sandbox">Fork &amp; run</a></h2></li></ol>'
+BLOG_LD = ('<script type="application/ld+json">{"@type":"Blog","url":"%s/blog","blogPost":[{"@type":"BlogPosting",'
+           '"headline":"Fork & run","url":"%s"}]}</script>') % (O, URL)
+INDEX = BLOG_LD + '<ol><li><h2><a href="/blog/fork-a-sandbox">Fork &amp; run</a></h2></li></ol>'
 POST = (f'<link rel="canonical" href="{URL}"/><meta property="og:image" content="{O}/blog-og/fork-a-sandbox"/>'
         '<script type="application/ld+json">{"@type":"BlogPosting","headline":"Fork & run","datePublished":"2026-11-12","dateModified":"2026-11-12"}</script>'
         '<span><time dateTime="2026-11-12">Nov 12, 2026</time></span>')
@@ -53,6 +55,29 @@ class WebBlog(unittest.TestCase):
 
     def test_a_published_post_passes(self):
         self.run_check().metric.assert_any_call("blog_posts", 1)
+
+    def test_a_post_named_in_the_index_json_ld_but_not_shown_passes_beside_a_shown_one(self):
+        # #4578: people see only listed posts; the structured data names every one.
+        url2 = f"{O}/blog/second-post"
+        feed = FEED.replace("</channel>", f"<item><title>Second</title><link>{url2}</link></item></channel>")
+        index = INDEX.replace('}]}</script>', '},{"@type":"BlogPosting","headline":"Second","url":"%s"}]}</script>' % url2)
+        post2 = POST.replace(URL, url2).replace("fork-a-sandbox", "second-post").replace("Fork & run", "Second")
+        md2 = MD.replace("fork-a-sandbox", "second-post").replace("Fork & run", "Second")
+        sitemap = SITEMAP.replace("</urlset>", f"<url><loc>{url2}</loc><lastmod>2026-11-12</lastmod></url></urlset>")
+        llms = LLMS + f"- [Second]({url2}) — 2026-11-12: One line.\n"
+        ctx = self.run_check(**{"/blog/rss.xml": (200, {"content-type": "application/rss+xml"}, feed), "/blog": (200, {}, index),
+                                "/blog/second-post": (200, {}, post2),
+                                "/blog/second-post.md": (200, {"content-type": "text/markdown; charset=utf-8"}, md2),
+                                "/sitemap.xml": (200, {}, sitemap), "/llms.txt": (200, {}, llms)})
+        ctx.metric.assert_any_call("blog_posts_shown", 1)
+
+    def test_a_post_missing_from_the_index_json_ld_fails(self):
+        with self.assertRaisesRegex(Fail, "structured data does not name /blog/fork-a-sandbox"):
+            self.run_check(**{"/blog": (200, {}, INDEX.replace(BLOG_LD, ""))})
+
+    def test_an_index_that_shows_no_post_fails(self):
+        with self.assertRaisesRegex(Fail, "people see no post"):
+            self.run_check(**{"/blog": (200, {}, BLOG_LD + "<ol></ol>")})
 
     def test_no_post_and_no_blog_passes(self):
         ctx = self.run_check(**{"/blog/rss.xml": (404, {}, ""), "/blog": (404, {}, ""), "/sitemap.xml": (200, {}, EMPTY_SITEMAP),
