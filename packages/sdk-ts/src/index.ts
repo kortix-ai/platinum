@@ -2163,7 +2163,7 @@ export class Platinum {
     // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
     // Browsers ignore the extension. `dispatcher` is the process's pool
     // (transport.ts), an extension only Node's fetch reads.
-    const transport = this._transport;
+    const transport = this._transport?.current() ? this._transport : null;
     const requestInit = (signal?: AbortSignal) => ({
       method,
       headers,

@@ -186,6 +186,18 @@ describe('httpTransportFor', () => {
     expect(made).toBe(1);
     expect(Object.keys((httpTransportFor(host({ secureContext: () => undefined }))!.dispatcher as Agent).made.connect)).toEqual(['lookup']);
   });
+  test('current() is false once either global dispatcher is replaced', () => {
+    const agent = new Agent();
+    const globals: [unknown, unknown] = [agent, undefined];
+    const t = httpTransportFor(host({ globalDispatchers: () => [globals[0], globals[1]] }))!;
+    expect(t.current()).toBe(true);
+    globals[0] = new ProxyAgent();
+    expect(t.current()).toBe(false);
+    globals[0] = agent;
+    expect(t.current()).toBe(true);
+    globals[1] = new Agent();
+    expect(t.current()).toBe(false);
+  });
   test('turn() waits for setImmediate', async () => {
     const queued: Array<() => void> = [];
     const t = httpTransportFor(host({ setImmediate: (fn) => queued.push(fn) }))!;
@@ -225,7 +237,8 @@ describe('Platinum with the transport', () => {
   function rig() {
     const order: string[] = [];
     const dispatcher = { pool: true };
-    __resetHttpTransport({ dispatcher, turn: async () => { order.push('turn'); } });
+    const state = { current: true };
+    __resetHttpTransport({ dispatcher, turn: async () => { order.push('turn'); }, current: () => state.current });
     const seen: Array<{ url: string; dispatcher: unknown }> = [];
     globalThis.fetch = (async (url: any, init?: any) => {
       order.push('fetch');
@@ -234,7 +247,7 @@ describe('Platinum with the transport', () => {
       if (u.pathname === '/v1/sandboxes/sbx_1/exec') return new Response(JSON.stringify({ result: { stdout: 'v22\n', stderr: '', exit_code: 0 } }), { status: 200 });
       return new Response(JSON.stringify({ id: 'sbx_1', state: 'running', region: 'us-east', api_url: 'https://us-east.api.platinum.dev' }), { status: 200 });
     }) as typeof fetch;
-    return { order, seen, dispatcher };
+    return { order, seen, dispatcher, state };
   }
 
   test('every call, on the client and on a handle pinned to its region, goes through the pool after one turn', async () => {
@@ -245,6 +258,16 @@ describe('Platinum with the transport', () => {
     expect(seen.map((s) => s.url)).toEqual(['https://api.platinum.dev/v1/sandboxes/sbx_1', 'https://us-east.api.platinum.dev/v1/sandboxes/sbx_1/exec']);
     expect(seen.every((s) => s.dispatcher === dispatcher)).toBe(true);
     expect(order).toEqual(['turn', 'fetch', 'turn', 'fetch']);
+  });
+
+  test('once the process installs another global dispatcher, calls go through it as before', async () => {
+    const { order, seen, state } = rig();
+    const c = new Platinum({ token: 'pt_live_x', regionalRouting: false });
+    await c.request('GET', '/v1/me');
+    state.current = false;
+    await c.request('GET', '/v1/me');
+    expect(seen.map((s) => s.dispatcher === undefined)).toEqual([false, true]);
+    expect(order).toEqual(['turn', 'fetch', 'fetch']);
   });
 
   test('a client given its own fetch keeps it as it was: no dispatcher, no turn', async () => {

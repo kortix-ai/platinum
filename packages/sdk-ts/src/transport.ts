@@ -48,6 +48,9 @@
 //   proxy agent, an Agent with options (TLS, connect, interceptors) or any
 //   other dispatcher means the process chose its transport: calls go through
 //   it as before.
+// - Only while the global dispatcher stays the one the pool was copied from:
+//   a process that installs its own later (setGlobalDispatcher: a proxy, a
+//   MockAgent in tests) gets every call after that through it, as before.
 // - Keep-alive is undici's default: an idle connection is kept 4 s, or as long
 //   as the answer's Keep-Alive hint says.
 // - A lookup that fails is not kept, and every address it returned is handed
@@ -161,6 +164,8 @@ export interface HttpTransport {
   readonly dispatcher: object;
   /** Waits one event-loop turn: a connection an answer just freed is back in the pool after it. */
   turn(): Promise<void>;
+  /** False once the process installed another global dispatcher than the one the pool was copied from. */
+  current(): boolean;
 }
 
 /** What httpTransportFor() reads from the process; tests pass their own. */
@@ -184,8 +189,9 @@ export function httpTransportFor(host: TransportHost): HttpTransport | null {
   const resolve = host.dnsLookup();
   if (!resolve) return null;
   let dispatcher: object | null;
+  let g1: unknown, g2: unknown;
   try {
-    const [g1, g2] = host.globalDispatchers();
+    [g1, g2] = host.globalDispatchers();
     const secureContext = host.secureContext?.();
     dispatcher = poolLikeGlobal(g1, g2, { lookup: sharedLookup(resolve), ...(secureContext ? { secureContext } : {}) });
   } catch {
@@ -193,7 +199,18 @@ export function httpTransportFor(host: TransportHost): HttpTransport | null {
   }
   if (!dispatcher) return null;
   const later = host.setImmediate;
-  return { dispatcher, turn: () => new Promise<void>((res) => { later(res); }) };
+  return {
+    dispatcher,
+    turn: () => new Promise<void>((res) => { later(res); }),
+    current: () => {
+      try {
+        const [a, b] = host.globalDispatchers();
+        return a === g1 && b === g2;
+      } catch {
+        return false;
+      }
+    },
+  };
 }
 
 function processHost(): TransportHost {
