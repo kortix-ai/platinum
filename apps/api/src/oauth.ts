@@ -121,13 +121,26 @@ function escapeHtml(value: unknown): string {
 const htmlShell = (title: string, body: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escapeHtml(title)} · Platinum</title><style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#09090b;color:#e4e4e7;font:14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}.card{width:min(460px,100%);border:1px solid #3f3f46;background:#101014;padding:28px}h1{font-size:20px;margin:0 0 8px}p{color:#a1a1aa;line-height:1.55}label{display:block;color:#a1a1aa;margin:16px 0 6px}input{width:100%;border:1px solid #3f3f46;background:#09090b;color:#fafafa;padding:11px;font:inherit}button,.button{display:inline-block;border:1px solid #71717a;background:#e4e4e7;color:#09090b;padding:10px 14px;font:inherit;text-decoration:none;cursor:pointer}.secondary{background:transparent;color:#d4d4d8}.actions{display:flex;gap:10px;margin-top:22px}.error{color:#fca5a5}.scopes{border:1px solid #27272a;background:#09090b;padding:12px;margin:16px 0}.scopes code{display:block;padding:4px 0;color:#d4d4d8}.warn{border:1px solid #854d0e;background:#1c1405;color:#fde68a;padding:10px 12px}.dest{border:1px solid #3f3f46;background:#09090b;padding:12px;margin:8px 0}.dest strong{display:block;color:#fafafa;font-size:16px;word-break:break-all}.dest span{display:block;color:#a1a1aa;margin-top:4px}.uri{word-break:break-all}small{display:block;color:#71717a;margin-top:16px;line-height:1.45}</style></head><body><main class="card">${body}</main></body></html>`;
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#09090b;color:#e4e4e7;font:14px ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}.card{width:min(460px,100%);border:1px solid #3f3f46;background:#101014;padding:28px}h1{font-size:20px;margin:0 0 8px}p{color:#a1a1aa;line-height:1.55}label{display:block;color:#a1a1aa;margin:16px 0 6px}input{width:100%;border:1px solid #3f3f46;background:#09090b;color:#fafafa;padding:11px;font:inherit}button,.button{display:inline-block;border:1px solid #71717a;background:#e4e4e7;color:#09090b;padding:10px 14px;font:inherit;text-decoration:none;cursor:pointer}.secondary{background:transparent;color:#d4d4d8}.actions{display:flex;gap:10px;margin-top:22px}.error{color:#fca5a5}.social{margin-top:16px}.social button{width:100%}.or{margin:18px 0 0;font-size:13px;color:#71717a}.scopes{border:1px solid #27272a;background:#09090b;padding:12px;margin:16px 0}.scopes code{display:block;padding:4px 0;color:#d4d4d8}.warn{border:1px solid #854d0e;background:#1c1405;color:#fde68a;padding:10px 12px}.dest{border:1px solid #3f3f46;background:#09090b;padding:12px;margin:8px 0}.dest strong{display:block;color:#fafafa;font-size:16px;word-break:break-all}.dest span{display:block;color:#a1a1aa;margin-top:4px}.uri{word-break:break-all}small{display:block;color:#71717a;margin-top:16px;line-height:1.45}</style></head><body><main class="card">${body}</main></body></html>`;
 
-export function renderOAuthLoginHtml(oauthQuery: string, error?: string): string {
+const SOCIAL_LABELS: Record<string, string> = { google: 'Google', github: 'GitHub' };
+
+/**
+ * The sign-in page an OAuth authorization lands on. `socialProviders` adds a
+ * "Continue with …" button per provider (oauthSocial.ts); each posts the same
+ * signed oauth_query, so the authorization resumes after that sign-in.
+ */
+export function renderOAuthLoginHtml(oauthQuery: string, error?: string, socialProviders: readonly string[] = []): string {
+  const social = oauthQuery ? socialProviders.filter((p) => SOCIAL_LABELS[p]).map((p) => `
+<form method="post" action="/oauth/social" class="social">
+<input type="hidden" name="oauth_query" value="${escapeHtml(oauthQuery)}">
+<input type="hidden" name="provider" value="${escapeHtml(p)}">
+<button type="submit" class="secondary">Continue with ${escapeHtml(SOCIAL_LABELS[p])}</button>
+</form>`).join('') : '';
   return htmlShell('Authorize agent', `
 <h1>Sign in to authorize an agent</h1>
 <p>Use your Platinum account. The next screen shows the client and every requested permission before anything is granted.</p>
-${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}${social}${social ? '<p class="or">or sign in with your email</p>' : ''}
 <form method="post" action="/oauth/login">
 <input type="hidden" name="oauth_query" value="${escapeHtml(oauthQuery)}">
 <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>

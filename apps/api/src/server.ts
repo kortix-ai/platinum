@@ -193,6 +193,7 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId,
 import { initObservability, captureException, flushSentry } from './observability';
 import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
+import { oauthSocialProviders, startOAuthSocialSignIn } from './oauthSocial';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
@@ -1622,7 +1623,7 @@ function oauthForwardRequest(req: Request, path: string, body: unknown): Request
 app.get('/oauth/login', (c) => {
   const oauthQuery = new URL(c.req.url).searchParams.toString();
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
-  return c.html(renderOAuthLoginHtml(oauthQuery), 200, { 'cache-control': 'no-store' });
+  return c.html(renderOAuthLoginHtml(oauthQuery, undefined, oauthSocialProviders()), 200, { 'cache-control': 'no-store' });
 });
 // Both POSTs hand their form to Better Auth in-process, past the /api/auth/*
 // mount: the same 1 MiB body cap, and the same session lane, apply here.
@@ -1635,7 +1636,7 @@ app.post('/oauth/login', async (c) => {
   // The sign-in throttle (verifyEmailGate.ts): this path never reaches it.
   const retryAfterS = await signInAttemptGate(email, c.req.raw.headers);
   if (retryAfterS != null) {
-    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.'), 429, {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Too many sign-in attempts. Try again shortly.', oauthSocialProviders()), 429, {
       'cache-control': 'no-store', 'retry-after': String(retryAfterS),
     });
   }
@@ -1645,11 +1646,28 @@ app.post('/oauth/login', async (c) => {
     oauth_query: oauthQuery,
   })));
   if (response.status >= 400) {
-    return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.'), response.status as any, {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.', oauthSocialProviders()), response.status as any, {
       'cache-control': 'no-store',
     });
   }
   return response;
+});
+
+// "Continue with Google": starts the provider's sign-in carrying the signed
+// oauth_query; Better Auth resumes the authorization at the provider's callback
+// and lands on the consent page (oauthSocial.ts).
+app.post('/oauth/social', async (c) => {
+  const form = await c.req.parseBody();
+  const oauthQuery = String(form.oauth_query ?? '');
+  const started = await withAuthSlot('session', () => startOAuthSocialSignIn(
+    c.req.raw,
+    { provider: String(form.provider ?? ''), oauthQuery },
+    (request) => betterAuth.handler(request),
+  ));
+  if (started.ok) return started.response;
+  return c.html(renderOAuthLoginHtml(oauthQuery.includes('sig=') ? oauthQuery : '', started.error, oauthSocialProviders()), started.status, {
+    'cache-control': 'no-store',
+  });
 });
 
 app.get('/oauth/consent', async (c) => {
