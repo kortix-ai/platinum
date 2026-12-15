@@ -25,6 +25,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'hosted-mcp-server-code-sandbox': { art: 'code-interpreter', label: 'Hosted MCP' },
   'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
+  'railway-sandboxes-alternatives': { art: 'pause', label: 'Railway alternatives' },
   'rl-environments-fork': { art: 'fork', label: 'Reinforcement learning' },
   'runloop-alternatives': { art: 'pause', label: 'Agent devboxes' },
   'sandbox-preview-url': { art: 'coding-agents', label: 'Agent infrastructure' },
