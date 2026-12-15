@@ -34,7 +34,7 @@ import { installHostDbWake, startDbWake, stopDbWake } from './dbWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
-import { signInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
+import { signInAttemptGate, socialSignInAttemptGate, verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { spawnAdmissionCounters } from './spawnAdmission';
 import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds, shedBrakeCounters } from './sheddingBrake';
@@ -193,7 +193,7 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId,
 import { initObservability, captureException, flushSentry } from './observability';
 import { apiOnError } from './apiOnError';
 import { handleMcpHttp } from './mcpHttp';
-import { oauthSocialProviders, startOAuthSocialSignIn } from './oauthSocial';
+import { oauthSocialProviders, readOAuthLoginQuery, startOAuthSocialSignIn } from './oauthSocial';
 import { hostAgentCarriesSourceVersion } from './hostInstallArtifact';
 import {
   matchProxyHost, proxySandboxRequest, sandboxDomainConfigured, sandboxProxyMeteringDiagnostics,
@@ -1621,9 +1621,13 @@ function oauthForwardRequest(req: Request, path: string, body: unknown): Request
 }
 
 app.get('/oauth/login', (c) => {
-  const oauthQuery = new URL(c.req.url).searchParams.toString();
+  // A social sign-in that failed comes back here with Better Auth's `error=`
+  // appended (oauthSocial.ts: errorCallbackURL), shown and dropped.
+  const { oauthQuery, failed } = readOAuthLoginQuery(new URL(c.req.url));
   if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
-  return c.html(renderOAuthLoginHtml(oauthQuery, undefined, oauthSocialProviders()), 200, { 'cache-control': 'no-store' });
+  return c.html(renderOAuthLoginHtml(oauthQuery, failed ? 'That sign-in did not complete. Try again.' : undefined, oauthSocialProviders()), 200, {
+    'cache-control': 'no-store',
+  });
 });
 // Both POSTs hand their form to Better Auth in-process, past the /api/auth/*
 // mount: the same 1 MiB body cap, and the same session lane, apply here.
@@ -1659,6 +1663,14 @@ app.post('/oauth/login', async (c) => {
 app.post('/oauth/social', async (c) => {
   const form = await c.req.parseBody();
   const oauthQuery = String(form.oauth_query ?? '');
+  // Better Auth is called in-process, past the social sign-in gate in front of
+  // /api/auth/*; each start writes a state row, so it draws on the same bucket.
+  const retryAfterS = await socialSignInAttemptGate(c.req.raw.headers);
+  if (retryAfterS != null) {
+    return c.html(renderOAuthLoginHtml(oauthQuery.includes('sig=') ? oauthQuery : '', 'Too many sign-in attempts. Try again shortly.', oauthSocialProviders()), 429, {
+      'cache-control': 'no-store', 'retry-after': String(retryAfterS),
+    });
+  }
   const started = await withAuthSlot('session', () => startOAuthSocialSignIn(
     c.req.raw,
     { provider: String(form.provider ?? ''), oauthQuery },

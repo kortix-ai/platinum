@@ -19,6 +19,8 @@ let base = '';
 let server: ReturnType<typeof Bun.serve> | undefined;
 let auth: any;
 let startOAuthSocialSignIn: typeof import('./oauthSocial')['startOAuthSocialSignIn'];
+let readOAuthLoginQuery: typeof import('./oauthSocial')['readOAuthLoginQuery'];
+const googleSub = `g-${crypto.randomUUID()}`;
 const realFetch = globalThis.fetch;
 
 function setCookies(headers: Headers): string[] {
@@ -47,17 +49,19 @@ beforeAll(async () => {
   process.env.GOOGLE_CLIENT_ID = 'test-google-client.apps.googleusercontent.com';
   process.env.GOOGLE_CLIENT_SECRET = 'test-google-secret';
   ({ auth } = await import('./auth/index'));
-  ({ startOAuthSocialSignIn } = await import('./oauthSocial'));
+  ({ startOAuthSocialSignIn, readOAuthLoginQuery } = await import('./oauthSocial'));
   server = late.serve((req) => auth.handler(req));
 
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     if (url.startsWith('https://oauth2.googleapis.com/token')) {
+      // A code Google refuses: the user cancelled, or the code expired.
+      if (String(init?.body ?? '').includes('code=refused-code')) return Response.json({ error: 'invalid_grant' }, { status: 400 });
       const now = Math.floor(Date.now() / 1000);
       return Response.json({
         access_token: 'google-access', token_type: 'Bearer', expires_in: 3600, scope: 'openid email profile',
         id_token: idToken({
-          iss: 'https://accounts.google.com', aud: process.env.GOOGLE_CLIENT_ID, sub: `g-${crypto.randomUUID()}`,
+          iss: 'https://accounts.google.com', aud: process.env.GOOGLE_CLIENT_ID, sub: googleSub,
           email: googleEmail, email_verified: true, name: 'Google Person', iat: now, exp: now + 3600,
         }),
       });
@@ -77,7 +81,7 @@ afterAll(async () => {
 });
 
 describe('OAuth sign-in with Google', () => {
-  dbTest('the Google button resumes the authorization at the consent page', async () => {
+  dbTest('the Google button resumes the authorization at the consent page, for new and returning users and after a refusal', async () => {
     const registration = await fetch(`${base}/api/auth/oauth2/register`, {
       method: 'POST',
       headers: { origin: base, 'content-type': 'application/json' },
@@ -108,39 +112,54 @@ describe('OAuth sign-in with Google', () => {
 
     // A tampered query is refused before anyone is sent to Google.
     const tampered = await startOAuthSocialSignIn(
-      new Request(`${base}/oauth/social`, { method: 'POST', headers: { origin: base } }),
+      new Request(`${base}/oauth/social`, { method: 'POST', headers: { origin: base, 'sec-fetch-site': 'same-origin' } }),
       { provider: 'google', oauthQuery: oauthQuery.replace('social-state', 'other-state') },
       (r) => auth.handler(r), ['google'],
     );
     expect(tampered.ok).toBe(false);
 
-    // "Continue with Google": a redirect to Google with Platinum's callback.
-    const started = await startOAuthSocialSignIn(
-      new Request(`${base}/oauth/social`, { method: 'POST', headers: { origin: base } }),
-      { provider: 'google', oauthQuery },
-      (r) => auth.handler(r), ['google'],
-    );
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    expect(started.response.status).toBe(302);
-    const google = new URL(started.response.headers.get('location')!);
-    expect(google.origin).toBe('https://accounts.google.com');
-    expect(google.searchParams.get('redirect_uri')).toBe(`${base}/api/auth/callback/google`);
-    const state = google.searchParams.get('state')!;
-    expect(state).toBeString();
-    const stateCookies = cookieHeader(started.response.headers);
+    const page = { origin: base, 'sec-fetch-site': 'same-origin' };
+    const continueWithGoogle = async (query: string, code: string) => {
+      const started = await startOAuthSocialSignIn(
+        new Request(`${base}/oauth/social`, { method: 'POST', headers: page }),
+        { provider: 'google', oauthQuery: query },
+        (r) => auth.handler(r), ['google'],
+      );
+      expect(started.ok).toBe(true);
+      if (!started.ok) throw new Error(started.error);
+      expect(started.response.status).toBe(302);
+      const google = new URL(started.response.headers.get('location')!);
+      expect(google.origin).toBe('https://accounts.google.com');
+      expect(google.searchParams.get('redirect_uri')).toBe(`${base}/api/auth/callback/google`);
+      const state = google.searchParams.get('state')!;
+      // Google sends the browser back with a code.
+      return fetch(`${base}/api/auth/callback/google?code=${code}&state=${encodeURIComponent(state)}`, {
+        redirect: 'manual',
+        headers: { cookie: cookieHeader(started.response.headers), 'sec-fetch-mode': 'navigate', accept: 'text/html' },
+      });
+    };
+    const expectConsent = (callback: Response) => {
+      expect(callback.status).toBe(302);
+      expect(cookieHeader(callback.headers)).toContain('pt.session_token=');
+      const next = new URL(callback.headers.get('location')!, base);
+      expect(next.pathname).toBe('/oauth/consent');
+      expect(next.searchParams.get('client_id')).toBe(clientId);
+      expect(next.searchParams.get('state')).toBe('social-state');
+      expect(next.searchParams.get('sig')).toBeString();
+    };
 
-    // Google sends the browser back with a code.
-    const callback = await fetch(`${base}/api/auth/callback/google?code=google-code&state=${encodeURIComponent(state)}`, {
-      redirect: 'manual',
-      headers: { cookie: stateCookies, 'sec-fetch-mode': 'navigate', accept: 'text/html' },
-    });
-    expect(callback.status).toBe(302);
-    expect(cookieHeader(callback.headers)).toContain('pt.session_token=');
-    const next = new URL(callback.headers.get('location')!, base);
-    expect(next.pathname).toBe('/oauth/consent');
-    expect(next.searchParams.get('client_id')).toBe(clientId);
-    expect(next.searchParams.get('state')).toBe('social-state');
-    expect(next.searchParams.get('sig')).toBeString();
+    // A new Google user, then the same person again: an existing account with no password.
+    expectConsent(await continueWithGoogle(oauthQuery, 'google-code'));
+    expect((await pg`SELECT count(*)::int AS n FROM bauth_user WHERE email = ${googleEmail}`)[0].n).toBe(1);
+    expectConsent(await continueWithGoogle(oauthQuery, 'google-code-2'));
+
+    // A sign-in Google refuses comes back to the sign-in page, and its query still starts a new one.
+    const refused = await continueWithGoogle(oauthQuery, 'refused-code');
+    expect(refused.status).toBe(302);
+    const back = new URL(refused.headers.get('location')!, base);
+    expect(back.pathname).toBe('/oauth/login');
+    const again = readOAuthLoginQuery(back);
+    expect(again.failed).toBe(true);
+    expectConsent(await continueWithGoogle(again.oauthQuery, 'google-code-3'));
   });
 });
