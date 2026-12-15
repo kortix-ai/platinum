@@ -21,6 +21,9 @@ package main
 // AppImage). pt-init's pt-vm-baseline does it at boot (template-from-docker.sh);
 // a guest whose pt-init predates that gets it here, after every boot, restore
 // and resume.
+//
+// /tmp's device flushes follow flags.guest_tmp_no_flush (guest_tmp_flush.go),
+// after every boot, restore and resume.
 
 import (
 	"fmt"
@@ -80,7 +83,7 @@ if ! grep -q pt-vm-baseline "$R/sbin/pt-init" 2>/dev/null && [ -e "$R/dev/fuse" 
    && [ "$(stat -c %a "$R/dev/fuse" 2>/dev/null)" = 600 ] && chmod 0666 "$R/dev/fuse"; then
   echo "opened /dev/fuse"
 fi
-` + guestWritebackFor(lim).scriptFrom(guestWritebackFor(host)) + guestGuardInstallFor(lim, override) + `exit 0
+` + guestWritebackFor(lim).scriptFrom(guestWritebackFor(host)) + guestGuardInstallFor(lim, override) + guestTmpFlushScript() + `exit 0
 `
 }
 

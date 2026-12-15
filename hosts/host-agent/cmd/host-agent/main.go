@@ -2213,6 +2213,9 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
+			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
+			// that predates it: guests' /tmp stays as it is.
+			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2314,6 +2317,7 @@ func heartbeatLoop(ctx context.Context) {
 		volNoteGrantKeys(resp.VolGrantKeys)
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
+		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
