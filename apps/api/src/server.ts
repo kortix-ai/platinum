@@ -57,7 +57,8 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { oidcRoute } from './oidc/routes';
-import { sandboxesRoute } from './api/sandboxes';
+import { prefetchFilesRow, sandboxesRoute } from './api/sandboxes';
+import { filesTimingStart, filesTimingValue } from './filesTiming';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
@@ -261,8 +262,12 @@ app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
+  filesTimingStart(c, started);
   try {
     await next();
+    const timing = filesTimingValue(c);
+    if (timing && c.res) { try { c.res.headers.set('server-timing', timing); } catch { /* immutable headers: no timing */ } }
   } finally {
     const raw = c.req.path as string;
     if (!REQLOG_SKIP.test(raw)) {
@@ -2099,6 +2104,8 @@ app.use('/v1/*', async (c: any, next: any) => {
   // below, instead of after them (one sequential DB round trip fewer per
   // /v1/sandboxes/:id/* request on a multi-region control plane).
   if (auth) prefetchSandboxRegion(c.req.raw);
+  // flags.files_fast_path: a files request's row and host address reads start now too.
+  if (auth) prefetchFilesRow(c);
   // Per-org mutation ceiling. The only layer here that constrains an
   // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
   // rotatable the way a forwarded IP is. Admins exempt, matching the spawn

@@ -285,10 +285,35 @@ export class CrossRegionDialError extends Error {
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; hostHeartbeating: boolean; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
+// One read per sandbox at a time: a caller that misses while a read is out
+// waits for that read instead of sending its own (prefetchProxyRoute starts one
+// as a files request arrives; the request's own dial then joins it).
+const _proxyInflight = new Map<string, Promise<string>>();
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
-  const now = Date.now();
   const cached = _proxyCache.get(sandboxId);
-  if (cached && cached.until > now) return cached.url;
+  if (cached && cached.until > Date.now()) return cached.url;
+  const pending = _proxyInflight.get(sandboxId);
+  if (pending) return pending;
+  const read = readProxyRoute(sandboxId).finally(() => {
+    if (_proxyInflight.get(sandboxId) === read) _proxyInflight.delete(sandboxId);
+  });
+  _proxyInflight.set(sandboxId, read);
+  return read;
+}
+
+/**
+ * Start the host address read for a request about to dial this sandbox's host
+ * (flags.files_fast_path, api/sandboxes.ts prefetchFilesRow), so it overlaps
+ * the request's other reads instead of following them. Nothing when the
+ * address is cached or the sandbox's socket is on this machine. Never throws.
+ */
+export function prefetchProxyRoute(sandboxId: string): void {
+  if ((_proxyCache.get(sandboxId)?.until ?? 0) > Date.now() || !viaProxy(sandboxId)) return;
+  vsockProxyURLFor(sandboxId).catch(() => {});
+}
+
+async function readProxyRoute(sandboxId: string): Promise<string> {
+  const now = Date.now();
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
@@ -324,6 +349,9 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
 /** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
 export function forgetProxyRoute(sandboxId: string): void {
   _proxyCache.delete(sandboxId);
+  // A read already out may answer with the address from before the move: the
+  // next caller sends its own.
+  _proxyInflight.delete(sandboxId);
 }
 
 /** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
@@ -2478,7 +2506,7 @@ const publicPathHosts = new Set<string>();
 const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
 
 /** Test-only. */
-export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); }
 /** Is RPC to this host (by public_ip) currently on the public fallback path? */
 export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
 
