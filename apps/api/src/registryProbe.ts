@@ -13,10 +13,15 @@
 // is unknown, and the prebuild refuses it too: it never starts a build it
 // cannot show will pull.
 //
-// Only HTTPS, never to a loopback or literal-IP registry or token realm (the
-// call runs on a control plane with the operator's request). HEAD manifest
-// requests do not count against Docker Hub's anonymous pull limit.
+// Every request goes through net/publicEgress.ts pinnedFetch: HTTPS only, the
+// name resolved and every address checked against the blocked ranges, the
+// connection dialed at a vetted address (no rebinding), and a 3xx never
+// followed by fetch. A redirect is followed here, at most MAX_HOPS times, each
+// hop through the same checks. A registry named by a literal IP or a local name
+// is refused before any lookup. HEAD manifest requests do not count against
+// Docker Hub's anonymous pull limit.
 import { qualifyImageRef } from './api/templates';
+import { pinnedFetch } from './net/publicEgress';
 
 export type PullAnswer =
   | { public: true }
@@ -31,7 +36,10 @@ const MANIFEST_ACCEPT = [
 ].join(', ');
 
 /** Registries whose API answers on another host than the one in the image name. */
-const API_HOST: Record<string, string> = { 'docker.io': 'registry-1.docker.io', 'index.docker.io': 'registry-1.docker.io' };
+const DOCKER_HUB = new Set(['docker.io', 'index.docker.io', 'registry-1.docker.io']);
+const MAX_HOPS = 4;
+/** Per request: three requests at most (manifest, token, manifest) plus redirects stay well under a minute. */
+export const PROBE_REQUEST_TIMEOUT_MS = 5_000;
 
 export type ParsedRef = { registry: string; apiHost: string; repo: string; reference: string };
 
@@ -44,20 +52,29 @@ export function parseImageRef(ref: string): ParsedRef | null {
   let rest = full.slice(slash + 1);
   let reference = 'latest';
   const at = rest.indexOf('@');
-  if (at !== -1) { reference = rest.slice(at + 1); rest = rest.slice(0, at); }
-  else {
+  if (at !== -1) {
+    // A digest pins the image whatever tag stands before it (name:tag@sha256:...): the tag is not part of the repo.
+    reference = rest.slice(at + 1);
+    rest = rest.slice(0, at);
+    const colon = rest.lastIndexOf(':');
+    if (colon > rest.lastIndexOf('/')) rest = rest.slice(0, colon);
+  } else {
     const colon = rest.lastIndexOf(':');
     if (colon > rest.lastIndexOf('/')) { reference = rest.slice(colon + 1); rest = rest.slice(0, colon); }
   }
   if (!rest || !reference) return null;
-  return { registry, apiHost: API_HOST[registry] ?? registry, repo: rest, reference };
+  const hub = DOCKER_HUB.has(registry);
+  // Docker Hub serves official images only under library/ (docker.io/ubuntu is docker.io/library/ubuntu).
+  if (hub && !rest.includes('/')) rest = `library/${rest}`;
+  return { registry, apiHost: hub ? 'registry-1.docker.io' : registry, repo: rest, reference };
 }
 
-/** A host a control plane must not be sent to by an image name: loopback, a literal IP, a single label. */
-export function refusedRegistryHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/:\d+$/, '');
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local')) return true;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.startsWith('[') || h.includes('::')) return true;
+/** A registry host a control plane is never sent to by an image name: a literal IP, a local or single-label name. */
+export function refusedRegistryHost(hostPort: string): boolean {
+  let h: string;
+  try { h = new URL(`https://${hostPort}/`).hostname.toLowerCase(); } catch { return true; }
+  if (h.startsWith('[') || /^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;   // the URL parser normalizes 127.1, 0x7f.1, 169.254.43518
+  if (h === 'localhost' || /\.(localhost|local|internal|home\.arpa)$/.test(h)) return true;
   return !h.includes('.');
 }
 
@@ -69,18 +86,34 @@ export function bearerChallenge(header: string | null): Record<string, string> |
   return out.realm ? out : null;
 }
 
-type Fetch = (url: string, init?: RequestInit) => Promise<Response>;
+export type Fetch = (url: string, init: { method: string; headers?: Record<string, string>; timeoutMs?: number }) => Promise<Response>;
+const PINNED: Fetch = (url, init) => pinnedFetch(url, init);
+
+/** One request, its redirects followed by hand (each hop vetted by `fetchImpl`), a redirect to plain http refused. */
+async function follow(fetchImpl: Fetch, url: string, init: { method: string; headers?: Record<string, string> }, timeoutMs: number): Promise<Response> {
+  let current = url;
+  for (let hop = 0; hop <= MAX_HOPS; hop++) {
+    const r = await fetchImpl(current, { ...init, timeoutMs });
+    if (r.status < 300 || r.status >= 400) return r;
+    const loc = r.headers.get('location');
+    if (!loc) return r;
+    const next = new URL(loc, current);
+    if (next.protocol !== 'https:') throw new Error(`redirected to a non-https URL (${next.protocol})`);
+    if (refusedRegistryHost(next.host)) throw new Error(`redirected to a host this control plane does not call (${next.hostname})`);
+    current = next.toString();
+  }
+  throw new Error(`more than ${MAX_HOPS} redirects`);
+}
 
 /** Whether an anonymous client can pull `ref`'s manifest. Never throws. */
-export async function anonymousPull(ref: string, fetchImpl: Fetch = fetch, timeoutMs = 10_000): Promise<PullAnswer> {
+export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, timeoutMs = PROBE_REQUEST_TIMEOUT_MS): Promise<PullAnswer> {
   const p = parseImageRef(ref);
   if (!p) return { public: false, status: 400, reason: `not an image reference: ${ref}` };
   if (refusedRegistryHost(p.apiHost)) return { public: false, status: 400, reason: `registry ${p.registry} is not a public registry host` };
   const manifest = `https://${p.apiHost}/v2/${p.repo}/manifests/${p.reference}`;
-  const head = (token?: string) => fetchImpl(manifest, {
-    method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(timeoutMs),
-    headers: { accept: MANIFEST_ACCEPT, ...(token ? { authorization: `Bearer ${token}` } : {}) },
-  });
+  const head = (token?: string) => follow(fetchImpl, manifest, {
+    method: 'HEAD', headers: { accept: MANIFEST_ACCEPT, ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  }, timeoutMs);
   try {
     let r = await head();
     if (r.status === 401) {
@@ -91,7 +124,7 @@ export async function anonymousPull(ref: string, fetchImpl: Fetch = fetch, timeo
       if (realm.protocol !== 'https:' || refusedRegistryHost(realm.host)) return { public: null, reason: `${p.registry} named a token realm this control plane does not call: ${realm.host}` };
       if (ch.service) realm.searchParams.set('service', ch.service);
       realm.searchParams.set('scope', `repository:${p.repo}:pull`);
-      const t = await fetchImpl(realm.toString(), { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+      const t = await follow(fetchImpl, realm.toString(), { method: 'GET' }, timeoutMs);
       if (t.status === 401 || t.status === 403) return { public: false, status: t.status, reason: `${p.registry} gives no anonymous token for ${p.repo}` };
       if (!t.ok) return { public: null, reason: `${p.registry} token endpoint answered ${t.status}` };
       const body = await t.json().catch(() => null) as { token?: unknown; access_token?: unknown } | null;

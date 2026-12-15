@@ -25,6 +25,14 @@ describe('parseImageRef', () => {
     expect(parseImageRef('ghcr.io/a/b@sha256:abc')).toEqual({ registry: 'ghcr.io', apiHost: 'ghcr.io', repo: 'a/b', reference: 'sha256:abc' });
     expect(parseImageRef('registry.example.io:5000/team/img:2')).toMatchObject({ apiHost: 'registry.example.io:5000', repo: 'team/img', reference: '2' });
   });
+  test('a digest after a tag pins it: the tag is not part of the repository', () => {
+    expect(parseImageRef('ubuntu:24.04@sha256:abc')).toMatchObject({ repo: 'library/ubuntu', reference: 'sha256:abc' });
+  });
+  test('Docker Hub official images are served under library/, however the name is written', () => {
+    expect(parseImageRef('docker.io/ubuntu:24.04')).toMatchObject({ apiHost: 'registry-1.docker.io', repo: 'library/ubuntu', reference: '24.04' });
+    expect(parseImageRef('index.docker.io/ubuntu:24.04')).toMatchObject({ repo: 'library/ubuntu' });
+    expect(parseImageRef('docker.io/oven/bun:1.1')).toMatchObject({ repo: 'oven/bun' });
+  });
 });
 
 describe('anonymousPull', () => {
@@ -62,13 +70,25 @@ describe('anonymousPull', () => {
   test('never sent to loopback, a literal IP, a single-label host, or an http realm', async () => {
     let called = 0;
     const f = async () => { called++; return new Response(null, { status: 200 }); };
-    for (const ref of ['localhost:5000/x:1', '10.0.0.5:5000/x:1', '[::1]:5000/x:1', 'registry.local/x:1']) {
+    for (const ref of ['localhost:5000/x:1', '10.0.0.5:5000/x:1', '[::1]:5000/x:1', 'registry.local/x:1', '127.1:8443/x/y:1', '169.254.43518/x/y:1', '0x7f.1/x/y:1']) {
       expect(await anonymousPull(ref, f)).toMatchObject({ public: false, status: 400 });
     }
     expect(called).toBe(0);
     const http = registry(() => new Response(null, { status: 401, headers: { 'www-authenticate': 'Bearer realm="http://auth.example.io/token"' } }));
     expect((await anonymousPull('registry.example.io/a/b:1', http.f)).public).toBeNull();
     expect(http.calls).toHaveLength(1);
+  });
+  test('a redirect is followed by hand, never to plain http or an internal host', async () => {
+    const hops = registry((_a, url) => (url.startsWith('https://registry.example.io/')
+      ? new Response(null, { status: 307, headers: { location: 'https://mirror.example.io/v2/team/img/manifests/1.0' } })
+      : new Response(null, { status: 200 })));
+    expect(await anonymousPull('registry.example.io/team/img:1.0', hops.f)).toEqual({ public: true });
+    expect(hops.calls.map((c) => c.url)).toEqual(['https://registry.example.io/v2/team/img/manifests/1.0', 'https://mirror.example.io/v2/team/img/manifests/1.0']);
+    for (const location of ['http://mirror.example.io/v2/x', 'https://127.0.0.1/v2/x', 'https://metadata.internal/v2/x']) {
+      const bad = registry(() => new Response(null, { status: 302, headers: { location } }));
+      expect((await anonymousPull('registry.example.io/team/img:1.0', bad.f)).public).toBeNull();
+      expect(bad.calls).toHaveLength(1);
+    }
   });
   test('refusedRegistryHost and bearerChallenge', () => {
     expect(refusedRegistryHost('registry-1.docker.io')).toBe(false);

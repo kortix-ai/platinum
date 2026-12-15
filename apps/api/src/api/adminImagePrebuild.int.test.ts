@@ -28,14 +28,23 @@ let role: 'admin' | 'org' = 'admin';
 const pulled: string[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role, orgId: role === 'admin' ? 'org_operator' : ORG, apiKeyId: 'key_operator' }); await next(); });
-app.route('/internal/admin', makeAdminImagePrebuildRoute({
-  pull: async (ref) => { pulled.push(ref); return pull; },
+let creditBlock: string | null = null;
+const deps = (over: Record<string, unknown> = {}) => ({
+  pull: async (ref: string) => { pulled.push(ref); return pull; },
   resolve: resolveImageSpecToTemplate,
   hereRegion: () => 'eu-west',
-}));
-const prebuild = (body: unknown, org = ORG) => app.request(`/internal/admin/orgs/${org}/images/prebuild`, {
+  creditGate: async () => creditBlock,
+  ...over,
+}) as any;
+app.route('/internal/admin', makeAdminImagePrebuildRoute(deps()));
+// The same route on a us-east control plane (its own region, which this org is not granted).
+const east = new Hono<{ Variables: { auth: any } }>();
+east.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: 'org_operator', apiKeyId: 'key_operator' }); await next(); });
+east.route('/internal/admin', makeAdminImagePrebuildRoute(deps({ hereRegion: () => 'us-east' })));
+const prebuild = (body: unknown, org = ORG, on: { request: typeof app.request } = app) => on.request(`/internal/admin/orgs/${org}/images/prebuild`, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
 });
+const NO_ORG = 'org_01JNOSUCHORGPREBUILD0000';
 const inlineRows = async (org = ORG) =>
   (await pg!`SELECT id, name, state FROM templates WHERE org_id = ${org} AND name LIKE 'inline-%'`) as unknown as { id: string; name: string; state: string }[];
 const audits = async () => {
@@ -52,14 +61,14 @@ beforeAll(async () => {
            WHERE id = ${HOST}`;
 });
 beforeEach(async () => {
-  pull = { public: true }; role = 'admin'; pulled.length = 0;
+  pull = { public: true }; role = 'admin'; pulled.length = 0; creditBlock = null;
   if (DB_READY && !ORG) ORG = await makeOrg(pg!);
 });
 afterAll(async () => {
   if (!pg) return;
   await flushAudit().catch(() => {});
   await pg`DELETE FROM templates WHERE org_id = ${ORG}`.catch(() => {});
-  await pg`DELETE FROM audit_events WHERE org_id = ${ORG}`.catch(() => {});
+  await pg`DELETE FROM audit_events WHERE org_id = ${ORG} OR (action = 'template.prebuild' AND org_id IS NULL AND metadata->>'target_org' = ${NO_ORG})`.catch(() => {});
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`.catch(() => {});
   await pg`DELETE FROM hosts WHERE id = ${HOST}`.catch(() => {});
   if (ORG) await cleanupOrg(pg, ORG).catch(() => {});
@@ -83,7 +92,7 @@ dbTest('a prebuild starts the org\'s inline build (202), is idempotent while it 
   // Polling while it builds joins the same build.
   const again = await prebuild({ image: 'ubuntu:24.04' });
   expect(again.status).toBe(202);
-  expect(((await again.json()) as any).template_id).toBe(a.template_id);
+  expect(await again.json()).toMatchObject({ template_id: a.template_id, started: false });
   expect(await builds()).toBe(1);
 
   // The host finishes the build: the call answers 200 with the same id, and starts nothing.
@@ -105,6 +114,41 @@ dbTest('a prebuild starts the org\'s inline build (202), is idempotent while it 
   expect(rowsAudited[0]).toMatchObject({ resource_id: a.template_id });
   expect(rowsAudited[0].metadata).toMatchObject({ image: 'ubuntu:24.04', state: 'building', started: true });
 }, 30_000);
+
+dbTest('a failed build is answered with its log, not rebuilt by a poll; rebuild: true builds it again', async () => {
+  const builds = async () => (await pg!`SELECT count(*)::int AS n FROM host_commands WHERE host_id = ${HOST} AND op = 'template.build_from_spec'`)[0].n;
+  const first = await prebuild({ image: 'debian:12-slim' });
+  expect(first.status).toBe(202);
+  const { template_id: failedId } = await first.json() as any;
+  await pg!`UPDATE templates SET state = 'failed', build_logs = 'pull: manifest unknown for linux/amd64' WHERE id = ${failedId}`;
+  const n = await builds();
+  for (let i = 0; i < 2; i++) {
+    const poll = await prebuild({ image: 'debian:12-slim' });
+    expect(poll.status).toBe(422);
+    expect(await poll.json()).toMatchObject({ code: 'image_build_failed', template_id: failedId, build_logs: 'pull: manifest unknown for linux/amd64', retryable: false });
+  }
+  expect(await builds()).toBe(n);
+  expect((await pg!`SELECT state FROM templates WHERE id = ${failedId}`)[0]?.state).toBe('failed');
+  const again = await prebuild({ image: 'debian:12-slim', rebuild: true });
+  expect(again.status).toBe(202);
+  const b = await again.json() as any;
+  expect(b).toMatchObject({ state: 'building', started: true });
+  expect(b.template_id).not.toBe(failedId);
+  expect(await builds()).toBe(n + 1);
+}, 30_000);
+
+dbTest('refused before any build: a region the org is not granted, an org its credit gate blocks', async () => {
+  const before = (await inlineRows()).length;
+  const r = await prebuild({ image: 'ubuntu:24.04' }, ORG, east);
+  expect(r.status).toBe(403);
+  expect(await r.json()).toMatchObject({ code: 'region_not_enabled', region: 'us-east' });
+  creditBlock = 'org_suspended';
+  const s = await prebuild({ image: 'alpine:3.20' });
+  expect(s.status).toBe(403);
+  expect(await s.json()).toMatchObject({ code: 'organization_suspended' });
+  expect(pulled).toEqual([]);
+  expect((await inlineRows()).length).toBe(before);
+});
 
 dbTest('an image an anonymous pull cannot read is refused before any build, and audited', async () => {
   pull = { public: false, status: 401, reason: 'an anonymous pull cannot read docker.io/team/private:1 (401)' };
@@ -128,7 +172,12 @@ dbTest('refused: a floating tag, a malformed body, an unknown org, a non-operato
   expect(f.status).toBe(400);
   expect(await f.json()).toMatchObject({ code: 'floating_tag_rejected' });
   expect((await prebuild({ image: 'ubuntu:24.04', steps: ['RUN x'] })).status).toBe(400);
-  expect((await prebuild({ image: 'ubuntu:24.04' }, 'org_01JNOSUCHORGPREBUILD0000')).status).toBe(404);
+  await pg!`DELETE FROM audit_events WHERE action = 'template.prebuild' AND org_id IS NULL AND metadata->>'target_org' = ${NO_ORG}`;
+  expect((await prebuild({}, NO_ORG)).status).toBe(404);
+  await flushAudit();
+  // Recorded without an org: the audit row's foreign key names only organizations that exist.
+  const orphan = await pg!`SELECT org_id FROM audit_events WHERE action = 'template.prebuild' AND metadata->>'target_org' = ${NO_ORG}`;
+  expect(orphan.map((r: any) => r.org_id)).toEqual([null]);
   // Another control plane's region: built there, so the call names where to send it.
   const w = await prebuild({ image: 'ubuntu:24.04', region: 'us-east' });
   expect(w.status).toBe(409);
