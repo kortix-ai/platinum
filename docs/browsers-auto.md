@@ -11,7 +11,8 @@ Auto mode is off until your organization is granted it. Without the grant, a cre
 ## Turn it on
 
 ```ts
-// The TypeScript SDK does not send `mode` yet. Send the body over REST (see the curl tab).
+// Needs @platinum-dev/sdk after 0.13.5. Earlier versions drop `mode`: send the body over REST (see the curl tab).
+const browser = await client.browsers.create({ mode: "auto" });
 ```
 ```python
 browser = client.browsers.create(mode="auto")

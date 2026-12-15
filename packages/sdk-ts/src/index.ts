@@ -2557,6 +2557,7 @@ export class Platinum {
     create: async (opts?: BrowserCreateOptions): Promise<BrowserWithCdp> => {
       const body: Record<string, unknown> = {};
       if (opts?.name !== undefined) body.name = opts.name;
+      if (opts?.mode !== undefined) body.mode = opts.mode;
       if (opts?.idle_timeout_minutes !== undefined) body.idle_timeout_minutes = opts.idle_timeout_minutes;
       if (opts?.region !== undefined) body.region = opts.region;
       if (opts?.max_duration_minutes !== undefined) body.max_duration_minutes = opts.max_duration_minutes;

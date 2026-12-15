@@ -1,5 +1,11 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Fixed
+- `browsers.create({ mode: 'auto' })` sends `mode`. Before, the option was typed but never put in the request body,
+  so auto mode stayed off from TypeScript.
+
 ## 0.13.5
 
 ### Changed
