@@ -32,6 +32,7 @@ from core import Fail, Skip, check, note_born, tag_create
 
 CREATE_TRIES = 3
 RATE_LIMIT_TRIES = 3
+IDLE_OK_S = 40      # under the API's own Keep-Alive hint (apps/api/src/limits.ts, 50 s): idle longer tests keep-alive
 WAIT_MS = 60_000
 
 
@@ -54,6 +55,9 @@ def _call_kept(conn, method, path, key, body=None):
         out = _call(conn, method, path, key, body)
         if out[0] != 429 or attempt == RATE_LIMIT_TRIES - 1:
             return out
+        if out[2].get("connection", "").lower() == "close":
+            raise Skip(f"{method} {path.split('?')[0]} was rate limited with Connection: close: the rate limit, not "
+                       "connection reuse, decided it")
         time.sleep(_retry_after(out[2]))
 
 
@@ -103,7 +107,11 @@ def kept_connection_after_create(ctx):
     try:
         if code == 202 or created.get("wait_timed_out") or created.get("state") != "running":
             ctx.note(f"create {sid}: HTTP {code} state {created.get('state')!r} (wait ran out); polled to running")
+            t0 = time.monotonic()
             ctx.wait_state(sid, {"running"}, timeout=180)
+            if time.monotonic() - t0 > IDLE_OK_S:
+                raise Skip(f"the create's wait ran out and the box took {time.monotonic() - t0:.0f} s more to run: the "
+                           f"kept connection sat idle past {IDLE_OK_S} s, so reuse right after an answer was not exercised")
         if h.get("connection", "").lower() == "close":
             raise Fail(f"the create's answer says Connection: close: the SDK's first exec cannot reuse its connection")
         if "cf-ray" in h:
