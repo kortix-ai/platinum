@@ -1,0 +1,161 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-gate-batch",
+ "pr": 4593,
+ "commit": "1212fbab99d4e0e1e65726510f2b924c12a1260b",
+ "claim": "flags.create_gate_batch batches a create burst's org admissions and host reservations: 100 creates at once, 9.5 ms from the database, control-plane time to commit p50 282 -> 168 ms.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100, the create's reserve phase (org admission beside host reservation), flag absent",
+   "unit": "ms p50",
+   "before": 365,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-15T06:10:05Z/PT80S (bench c100 tti-ab2off-us)",
+   "source": "journalctl -u 'platinum-control-plane@*' --since '2026-12-15 06:10:00' --until '2026-12-15 06:11:30' | grep '[create-timing]' | grep the benchmark org's id (us-cp, read-only, via the operator Mac); p95 499; admit~ p50 156 / p95 347, resv~ p50 365 / p95 499"
+  },
+  {
+   "name": "Prod us-east c100, slot_begin (the spawn-slot plus connection wait before the spawn transaction), flag absent",
+   "unit": "ms p50",
+   "before": 248,
+   "n": 100,
+   "where": "prod",
+   "window": "2026-12-15T06:10:05Z/PT80S",
+   "source": "journalctl -u 'platinum-control-plane@*' --since '2026-12-15 06:10:00' --until '2026-12-15 06:11:30' | grep '[create-timing]' | grep the benchmark org's id (us-cp, read-only, via the operator Mac); p95 282; the create's control-plane total p50 649 / p95 797"
+  },
+  {
+   "name": "Advisory-lock wait of one 100-create burst's admissions, summed",
+   "unit": "ms",
+   "before": 819,
+   "after": 5,
+   "n_before": 100,
+   "n_after": 100,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh CPB_STATEMENTS=1: pg_stat_statements total_exec_time of SELECT pg_advisory_xact_lock(hashtext('sbx-admit:' || p_org)) per burst, off 819.2 ms, on 3.0-6.0 ms over 3 bursts"
+  },
+  {
+   "name": "Control-plane time to commit, 100 creates at once ([create-timing] total)",
+   "unit": "ms p50",
+   "before": 282,
+   "after": 168,
+   "n_before": 400,
+   "n_after": 400,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_ARMS=warm,warm,off,on,off,on,off,on,off,on and CPB_ARM_CONFIG toggling flags.create_gate_batch (100 creates at once per burst, Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config); pooled over the 4 bursts of each arm after 2 warm-up bursts; p95 366 -> 230"
+  },
+  {
+   "name": "The reserve phase (admission beside reservation), 100 creates at once",
+   "unit": "ms p50",
+   "before": 146,
+   "after": 86,
+   "n_before": 400,
+   "n_after": 400,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_ARMS=warm,warm,off,on,off,on,off,on,off,on and CPB_ARM_CONFIG toggling flags.create_gate_batch (100 creates at once per burst, Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config); pooled over the 4 bursts of each arm after 2 warm-up bursts; p95 187 -> 132; admit~ p50/p95 72/170 -> 71/114, resv~ p50 145 -> 79"
+  },
+  {
+   "name": "The wait for a spawn slot (new [create-timing] slot_wait), 100 creates at once",
+   "unit": "ms p50",
+   "before": 103,
+   "after": 43,
+   "n_before": 400,
+   "n_after": 400,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_ARMS=warm,warm,off,on,off,on,off,on,off,on and CPB_ARM_CONFIG toggling flags.create_gate_batch (100 creates at once per burst, Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config); pooled over the 4 bursts of each arm after 2 warm-up bursts; p95 122 -> 89; slot_begin (pool connection) p95 89 -> 15"
+  },
+  {
+   "name": "The create's answer in process, 100 creates at once (median over bursts of each burst's p50)",
+   "unit": "ms p50",
+   "before": 323,
+   "after": 209,
+   "n_before": 400,
+   "n_after": 400,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_ARMS=warm,warm,off,on,off,on,off,on,off,on and CPB_ARM_CONFIG toggling flags.create_gate_batch (100 creates at once per burst, Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config); pooled over the 4 bursts of each arm after 2 warm-up bursts; p95 382 -> 264, p99 388 -> 265 (medians over the 4 bursts of each arm)"
+  },
+  {
+   "name": "Dev c50 reserve phase before the change (flag absent; Dev set to the prod spawn-lock setting for the run)",
+   "unit": "ms p50",
+   "before": 142,
+   "n": 50,
+   "where": "dev",
+   "window": "2026-12-15T07:44Z",
+   "source": "scratch burst.py 50 + Dev CP journal [create-timing] (run base50a); second run base50b p50 229; slot_begin p50 106 / 141; DB backends mostly idle or in WAL waits (pg_stat_activity every 50 ms), CP main thread 63-68% busy"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.gateBatch.int.test.ts: off = no batches; on = 24 batched, all placed, nothing left; cap 7 of 20 exactly 7; room for 10 takes 10 of 16; refused, lost and dropped batches keep the cap and reserve once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxes.gateBatch.int.test.ts (bun 1.4.2, DATABASE_URL at a migrated Postgres 16): 8 pass, 3 runs in a row",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with admitInflight ignoring opts.batch and reserveSpread never batching: the batched-burst test fails, Expected 24, Received 0; with the blind re-run of a lost batch forced back: the lost-COMMIT tests fail, 2 of 20 admitted instead of 7, and 0 failed with 16 placed (each lost reservation reserved twice)"
+  },
+  {
+   "id": "apps/api/src/gateBatch.test.ts: lone items go at once, queued ones together in order, max per batch, keys apart, per-item settle, stall release, at most 4 unanswered, provenRolledBack classes",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/gateBatch.test.ts (bun 1.4.2): 10 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the module does not exist on main: the file fails to load"
+  },
+  {
+   "id": "apps/api/src/createGateBatchFlag.test.ts: off by default, the org override wins both ways, patchable and boolean-only",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/createGateBatchFlag.test.ts (bun 1.4.2): 3 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "createGateBatchEnabled and K.CREATE_GATE_BATCH do not exist on main"
+  },
+  {
+   "id": "apps/api related: 65 integration files on admission, spawn, reservation, scheduling, terminal and create paths; every API unit file; tsc; guards; infra shell suites",
+   "kind": "integration",
+   "command": "cd apps/api && scripts/test-files.sh over each file list (bun 1.4.2, a private migrated Postgres 16): 65 int files ok; all 983 API unit files ok but browsers/extensions(.e2e).test.ts (a file-mode assertion against this box's umask, no changed module); bunx tsc --noEmit exit 0; guards bun 1.3.14 test infra/ci 141 pass; infra/test/*.test.sh 117 pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_create_gate_batch.py::create.gate_batch_burst",
+   "kind": "giga",
+   "command": "GIGA_DEV_KEY_FILE=~/.config/pt-climb/dev.key python3 /work/dev/pt-climb/bin/giga-dev-one /work/dev/platinum-dev/.claude/worktrees/agent-a9d4b84fd0cdf989e create.gate_batch_burst out.jsonl",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "1212fbab99d4e0e1e65726510f2b924c12a1260b",
+   "result": "pass",
+   "detail": "cp-burst.sh, 10 bursts of 100 creates (2 warm-up, then off/on alternating 4 times), every create 201, hosts split 48-52 per arm; batches per burst with the flag on: 7-8 admission and 12-13 reservation transactions for 99 gates each, the largest 32 and 16; the burst's first create takes the terminal path and no gate",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_ARMS=warm,warm,off,on,off,on,off,on,off,on and CPB_ARM_CONFIG toggling flags.create_gate_batch (100 creates at once per burst, Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config); pooled over the 4 bursts of each arm after 2 warm-up bursts"
+  },
+  {
+   "kind": "giga",
+   "commit": "9feed60724f6a14ad5bc75ab797fa38403d0f1a7",
+   "result": "pass",
+   "detail": "create.gate_batch_burst on Dev, as-is mode (no operator key on this box; Dev has no such flag before this merges): 18 creates at once all ran and answered one exec; run 20261215T085749-e72c3f",
+   "source": "giga-dev-one on this PR's worktree, check create.gate_batch_burst"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the flag on Dev and on Prod us-east (ttiMs of the 100-create benchmark)",
+   "why": "Dev runs main, so the flag exists there only after merge; the post-merge Dev A/B (c50, the bench org's createGateBatch override on/off) is the next step. Prod config is the owner's to change"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; create.gate_batch_burst runs there with the operator key"
+  },
+  {
+   "what": "TLS and PlanetScale's own connection costs in the local burst",
+   "why": "the local Postgres has no TLS and its replies are delayed by netem alone; both arms pay the same"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/flags.create_gate_batch {\"value\": false} and PATCH /internal/admin/org-overrides/:orgId {\"unset\": [\"createGateBatch\"]} for each org that has it: every create sends its own gate statements again within one config refresh; or revert the PR (no migration, no host change)",
+ "links": [
+  "apps/api/src/gateBatch.ts",
+  "apps/api/scripts/cp-burst.sh"
+ ]
+}
