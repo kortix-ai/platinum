@@ -3107,8 +3107,9 @@ export class Platinum {
 
   /** Identity + role of the current bearer, and where its creates that name no
    *  region land (`create_region`: a sandbox naming no template;
-   *  `browser_create_region`: a browser), each when the API knows. */
-  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member'; create_region?: string; browser_create_region?: string }> {
+   *  `browser_create_region`: a browser; `image_create_region`: a sandbox from
+   *  an image, while the API moves those), each when the API knows. */
+  async me(): Promise<{ orgId: string; role: 'admin' | 'org'; userId?: string; orgRole?: 'owner' | 'admin' | 'member'; create_region?: string; browser_create_region?: string; image_create_region?: string }> {
     return this.request('GET', '/v1/me');
   }
 }

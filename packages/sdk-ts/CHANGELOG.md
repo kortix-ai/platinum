@@ -1,5 +1,20 @@
 # @platinum-dev/sdk changelog
 
+## 0.13.7
+
+### Changed
+- A sandbox create from an `image` that names no region and no template (and nothing else that places it: no volume,
+  pool, runtime, Idempotency-Key…) is now a learned create of its own, and it reads `image_create_region` from the
+  `GET /v1/me` read the client already makes. The API names that field only while it moves such creates to the
+  region of the organization's default template (`flags.image_creates_follow_placement`, per organization); the
+  client then sends the create straight to that region's API host, naming the region, so the create, its exec and
+  its delete never go through `https://api.platinum.dev`. On Prod from a US-East client, create plus first exec took
+  539 ms with the image sandbox in eu-west, 476 ms when the API forwarded it to us-east, and 258 ms when sent
+  straight to us-east (5 rounds each, 2026-12-15). Without the field (the flag off, or an API before it) the first
+  image create goes to the default host as before; when its answer shows it landed in another region, later ones go
+  there directly. Off with `PLATINUM_REGIONAL_CREATES=0`, `PLATINUM_REGIONAL_ROUTING=0`, `regionalRouting: false`,
+  another `apiUrl`, or a create that names its region.
+
 ## 0.13.6
 
 ### Changed

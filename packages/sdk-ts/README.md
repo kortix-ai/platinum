@@ -90,8 +90,11 @@ region's control plane. With the default URL, the client skips that hop:
   most 2 s (and at most their own timeout, which the wait does not use up); failed, late or older answers without
   the fields leave them as described above.
   What was learned steers for 10 minutes (1 minute for a token that is not a `pt_live_` key, whose organization can
-  change); then `GET /v1/me` is read again, and without an answer one create asks the default URL again. Sandbox creates with an `image`, volumes, a pool, a runner,
-  GPUs, a parent or an `Idempotency-Key` always go as written. A learned create the regional host refuses for its
+  change); then `GET /v1/me` is read again, and without an answer one create asks the default URL again. A sandbox
+  create from an `image` (and no template) follows `image_create_region`, which the API names only while it moves
+  such creates to the organization's default-template region, and otherwise learns from an image create's answer
+  as above. Sandbox creates with volumes, a pool, a runner, GPUs, a parent or an `Idempotency-Key` always go as
+  written. A learned create the regional host refuses for its
   region (`region_not_enabled`, unknown region, template not there) or cannot be connected to is sent, as written, to
   the default URL once; so is one refused before anything was made (a 503 `capacity`, `spawn_busy`,
   `creation_disabled`, `overloaded`… or a 5xx marked retryable), unless `retries: 0`. Any other 5xx stands, with no
