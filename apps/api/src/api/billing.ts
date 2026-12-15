@@ -708,17 +708,20 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       issuedStatement(auth.orgId, monthMs),
       chargedMicros(auth.orgId, monthMs),
     ]);
-    // The balance line says the usage was charged. A month metered but not (or
-    // only partly) debited, such as one before billing was enforced, shows the
-    // usage without it, and what the ledger did charge.
+    // The balance line says the usage was charged. A CLOSED month metered but
+    // not (or only partly) debited, such as one before billing was enforced,
+    // shows the usage without it, and what the ledger did charge. A month still
+    // running keeps it: its debits settle after the usage is read live, so the
+    // ledger trails it by design, and the month is not complete anyway.
+    const closed = Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS;
     const inFull = chargedInFull(charged, p);
-    const lines = inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
+    const lines = !closed || inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
     return c.json({
       month: monthKey(monthMs),
       // The month is closed, settled, every region's share is in and the
       // balance was charged for it: these lines are its final word. Never true
       // for a month still running.
-      complete: p.complete && inFull && Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS,
+      complete: p.complete && inFull && closed,
       usage_usd: p.usage_cents / 100,
       charged_usd: charged / 1e6,
       lines: lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),

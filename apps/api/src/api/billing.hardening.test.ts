@@ -1242,6 +1242,15 @@ test('a month metered but not charged in full shows its usage without the balanc
   expect(full.lines.at(-1).description).toBe('Charged to your Platinum credit balance');
 });
 
+test('a month still running keeps its balance line though the ledger trails the live usage', async () => {
+  // Debits settle after the usage is read live: mid-month the ledger is behind
+  // by design. The lines still total $0, and the month is not complete.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement')).json() as any;
+  expect(b).toMatchObject({ complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+});
+
 test('the usage statement names the Stripe statement once one was raised', async () => {
   state.stmtIssued = { invoice_id: 'in_usage_1', number: 'USG-0001' };
   const b = await (await get('/usage-statement?month=2026-11')).json() as any;
