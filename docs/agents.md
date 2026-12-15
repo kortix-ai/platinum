@@ -99,7 +99,7 @@ The config file holds the key in plain text. Mint a key with only the scopes the
 
 ## Choose the tools
 
-The server registers tools in groups. The model never sees a tool outside the granted groups. Choose the groups with `?permissions=` on the URL.
+The server registers tools in groups. The model never sees a tool outside the granted groups. The default grant is `read,exec,write`, which gives 47 tools. Choose the groups with `?permissions=` on the URL.
 
 ```text
 https://api.platinum.dev/mcp?permissions=read
