@@ -575,6 +575,7 @@ def _survive(ctx):
                 break
             if "No such process" not in out:
                 raise Fail(f"kill -9 {before} exit {rc}: {out[:160]!r}")
+            ctx.note(f"Chromium {before} was gone at the kill (it restarted on its own); killing the new one")
         else:
             raise Fail("Chromium's PID changed under every one of 5 kill attempts")
         t0 = clock()
