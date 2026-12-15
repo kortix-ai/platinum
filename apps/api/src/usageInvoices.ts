@@ -210,6 +210,32 @@ export interface StatementPreview {
  *  the usage readers differ by sub-microdollar rounding per settlement. */
 const tolerance = (globalMicros: number) => Math.max(10_000, globalMicros * 0.001);
 
+/** How long after a month ends its debits may still land in the ledger. A
+ *  settlement ships within minutes (prod 2026-11: the last row landed Dec 1);
+ *  a debit later than this leaves the month without a statement, not a wrong one. */
+const CHARGE_LAG_MS = 7 * 24 * 3600_000;
+const PERIOD_STAMP = '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$';
+
+/**
+ * What the org's balance was actually charged for the month, every meter: the
+ * credit ledger's usage rows for that period, by the same period rule as
+ * billingReconcile (the row's period stamp, else the month it was written in).
+ */
+export async function chargedMicros(orgId: string, monthMs: number): Promise<number> {
+  const start = new Date(monthMs).toISOString();
+  const r = rowsOf(await dbGlobal.execute(sql`
+    SELECT COALESCE(-SUM(amount_micros), 0)::bigint AS charged FROM credit_ledger
+     WHERE org_id = ${orgId} AND type = 'usage'
+       AND created_at >= ${start}::timestamptz
+       AND created_at < ${new Date(nextMonth(monthMs) + CHARGE_LAG_MS).toISOString()}::timestamptz
+       AND COALESCE(
+             CASE WHEN metadata->>'period' ~ ${PERIOD_STAMP} THEN (metadata->>'period')::timestamptz END,
+             date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           ) = ${start}::timestamptz
+  `))[0];
+  return Number(r?.charged ?? 0);
+}
+
 async function globalPeriodMicros(orgId: string, monthMs: number): Promise<number> {
   const r = rowsOf(await dbGlobal.execute(sql`
     SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_org
@@ -275,6 +301,12 @@ export async function previewStatement(
     lines,
     usage_cents,
   };
+}
+
+/** The ledger holds the month's usage, to the same tolerance the completeness check allows. */
+export function chargedInFull(charged: number, preview: StatementPreview): boolean {
+  const usage = Math.round(preview.reported_usd * 1e6);
+  return charged >= usage - tolerance(usage);
 }
 
 /** The statement already raised for (org, month), if any. */
@@ -402,6 +434,13 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
       return { status: 'incomplete', preview };
     }
     if (preview.usage_cents < 1) return recordSkip(orgId, monthMs, 'no_usage');
+    // Enforcement read now says nothing about the month itself. An org enforced
+    // from mid-October had September and October metered but not, or only
+    // partly, debited (prod 2026-12-15: September $156.39 metered, $0 charged;
+    // October $350.02, $40.50), and "Charged to your Platinum credit balance"
+    // would be false for both. The ledger is what was charged. Not recorded,
+    // like not_billed: a debit still in a region's outbox lands within minutes.
+    if (!chargedInFull(await chargedMicros(orgId, monthMs), preview)) return { status: 'skipped', reason: 'not_charged' };
     const cust = rowsOf(await dbGlobal.execute(sql`
       SELECT stripe_customer_id FROM billing_customers WHERE org_id = ${orgId} LIMIT 1
     `))[0]?.stripe_customer_id;
