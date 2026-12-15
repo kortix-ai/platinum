@@ -48,7 +48,7 @@ import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth } from './_helpers';
 import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
-import { monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
+import { BALANCE_LINE, monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -702,18 +702,26 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Loaded on use, like ../billingEvents: the route suites stub ../billing and
     // friends partially, and a static import would fail them at load.
-    const { issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
-    const [p, issued] = await Promise.all([
+    const { chargedInFull, chargedMicros, issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
+    const [p, issued, charged] = await Promise.all([
       previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
       issuedStatement(auth.orgId, monthMs),
+      chargedMicros(auth.orgId, monthMs),
     ]);
+    // The balance line says the usage was charged. A month metered but not (or
+    // only partly) debited, such as one before billing was enforced, shows the
+    // usage without it, and what the ledger did charge.
+    const inFull = chargedInFull(charged, p);
+    const lines = inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
     return c.json({
       month: monthKey(monthMs),
-      // The month is closed, settled, and every region's share is in: these
-      // lines are its final word. Never true for a month still running.
-      complete: p.complete && Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS,
+      // The month is closed, settled, every region's share is in and the
+      // balance was charged for it: these lines are its final word. Never true
+      // for a month still running.
+      complete: p.complete && inFull && Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS,
       usage_usd: p.usage_cents / 100,
-      lines: p.lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
+      charged_usd: charged / 1e6,
+      lines: lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
       // The Stripe statement raised for this month, once there is one.
       invoice_id: issued?.invoice_id ?? null,
       invoice_number: issued?.number ?? null,

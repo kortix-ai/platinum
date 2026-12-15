@@ -211,9 +211,10 @@ export interface StatementPreview {
 const tolerance = (globalMicros: number) => Math.max(10_000, globalMicros * 0.001);
 
 /** How long after a month ends its debits may still land in the ledger. A
- *  settlement ships within minutes (prod 2026-11: the last row landed Dec 1);
- *  a debit later than this leaves the month without a statement, not a wrong one. */
-const CHARGE_LAG_MS = 7 * 24 * 3600_000;
+ *  settlement ships within minutes (prod 2026-11: the last row landed Dec 1),
+ *  but a quarantined outbox row or a volume deferral can take days. Past this,
+ *  a month the ledger does not cover is settled as not_charged. */
+export const CHARGE_LAG_MS = 35 * 24 * 3600_000;
 const PERIOD_STAMP = '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$';
 
 /**
@@ -354,7 +355,7 @@ const keyBase = (orgId: string, monthMs: number) => `usage_stmt:${orgId}:${month
 export type IssueOutcome =
   | { status: 'issued'; invoice_id: string; number: string | null; preview?: StatementPreview }
   | { status: 'already'; state: string; invoice_id: string | null }
-  | { status: 'skipped'; reason: string }
+  | { status: 'skipped'; reason: string; charged_usd?: number; usage_usd?: number }
   | { status: 'incomplete'; preview: StatementPreview }
   | { status: 'busy' }
   | { status: 'stuck'; invoice_id: string | null }
@@ -438,9 +439,15 @@ export async function issueStatement(orgId: string, monthMs: number, nowMs = Dat
     // from mid-October had September and October metered but not, or only
     // partly, debited (prod 2026-12-15: September $156.39 metered, $0 charged;
     // October $350.02, $40.50), and "Charged to your Platinum credit balance"
-    // would be false for both. The ledger is what was charged. Not recorded,
-    // like not_billed: a debit still in a region's outbox lands within minutes.
-    if (!chargedInFull(await chargedMicros(orgId, monthMs), preview)) return { status: 'skipped', reason: 'not_charged' };
+    // would be false for both. The ledger is what was charged. Recorded only
+    // once no late debit can still land; until then the next pass asks again.
+    const charged = await chargedMicros(orgId, monthMs);
+    if (!chargedInFull(charged, preview)) {
+      const figures = { charged_usd: charged / 1e6, usage_usd: preview.reported_usd };
+      console.warn(`[usage-invoices] ${orgId} ${monthKey(monthMs)}: not charged in full, $${figures.charged_usd.toFixed(2)} of $${figures.usage_usd.toFixed(2)}`);
+      if (nowMs >= nextMonth(monthMs) + CHARGE_LAG_MS) await recordSkip(orgId, monthMs, 'not_charged');
+      return { status: 'skipped', reason: 'not_charged', ...figures };
+    }
     const cust = rowsOf(await dbGlobal.execute(sql`
       SELECT stripe_customer_id FROM billing_customers WHERE org_id = ${orgId} LIMIT 1
     `))[0]?.stripe_customer_id;

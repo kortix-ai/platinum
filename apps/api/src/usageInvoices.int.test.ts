@@ -104,7 +104,7 @@ mock.module('./stripe', () => ({
 }));
 
 const {
-  claimStatement, issueStatement, passMonths, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
+  CHARGE_LAG_MS, claimStatement, issueStatement, passMonths, previewStatement, regionalReportPass, reportRegionUsage, statementOrgs, statementPass,
 } = await import('./usageInvoices');
 
 let pg: ReturnType<typeof postgres>;
@@ -285,21 +285,35 @@ dbTest('no statement for a month the balance was not charged in full: only what 
   await reportRegionUsage(org, NOV);
   await usReports(org);
   expect((await previewStatement(org, NOV)).complete).toBe(true);
-  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_charged' });
+  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_charged', charged_usd: 40.5, usage_usd: 573.79 });
   expect(stripe.calls).toHaveLength(0);
+  // Not recorded while a late debit can still land.
   expect(await claim(org)).toBeUndefined();
 
   // Debits that are not November's: October's period, and one stamped November
   // that landed after the lag window. Neither makes November charged.
   const rest = EU_MICROS + US_MICROS - 40_500_000;
   await charge(org, rest, { period: Date.UTC(2026, 9, 1), at: Date.UTC(2026, 10, 2) });
-  await charge(org, rest, { at: Date.UTC(2026, 11, 20) });
-  expect(await issueStatement(org, NOV, AFTER_NOV)).toEqual({ status: 'skipped', reason: 'not_charged' });
+  await charge(org, rest, { at: Date.UTC(2027, 0, 20) });
+  expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('skipped');
   expect(await claim(org)).toBeUndefined();
 
   // The rest of November's debit lands (a settlement shipped late): raised.
   await charge(org, rest, { at: Date.UTC(2026, 11, 1, 3) });
   expect((await issueStatement(org, NOV, AFTER_NOV)).status).toBe('issued');
+
+  // Once no late debit can land (35 days after the month), the answer is
+  // settled and recorded, so the passes stop asking.
+  const never = await newOrg('never', { charged: 0 });
+  state.local[never] = EU;
+  await reportRegionUsage(never, NOV);
+  await usReports(never);
+  const settled = Date.UTC(2026, 11, 1) + CHARGE_LAG_MS;
+  expect(await claim(never)).toBeUndefined();
+  const calls = stripe.calls.length;
+  expect((await issueStatement(never, NOV, settled)).status).toBe('skipped');
+  expect(await claim(never)).toMatchObject({ state: 'skipped', reason: 'not_charged' });
+  expect(stripe.calls.length).toBe(calls);
 });
 
 dbTest('a region seen this month that has not reported THIS org yet holds the statement, even within tolerance', async () => {
