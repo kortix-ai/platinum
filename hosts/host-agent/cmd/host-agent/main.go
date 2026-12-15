@@ -5910,7 +5910,7 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	// A cold boot has cpu vCPUs, or the burst its create asked for
 	// (cpu_burst.go): bootCPU vCPUs, weighted as cpu and capped at them. Any
 	// earlier restore's burst is replaced.
-	bootCPU := setVMCPUMax(sandboxID, cpu, coldBurstThreads(cpu, burstAskFor(sandboxID), gpus, burstHostCPUs()))
+	bootCPU := setVMBurst(sandboxID, cpu, coldBurstFloor(burstAskFor(sandboxID), gpus, burstHostCPUs()))
 	if bootCPU > cpu {
 		log.Printf("[host-agent] %s cold boot: burst VM, %d vCPU threads charged as %d", sandboxID, bootCPU, cpu)
 	}

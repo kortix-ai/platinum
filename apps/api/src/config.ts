@@ -4228,7 +4228,7 @@ function burstVcpusOf(v: unknown): number {
 
 /**
  * What a cold boot of one org's sandbox of `cpu` vCPUs asks the host for (host-agent cpu_burst.go
- * coldBurstThreads): `cpuMax`, its burst grant, when that is above cpu, for a microVM without GPUs; nothing
+ * coldBurstFloor): `cpuMax`, its burst grant, when that is above cpu, for a microVM without GPUs; nothing
  * otherwise. Sent on every cold boot the control plane makes of the sandbox: its create, a restore's cold
  * fallback, a resize's restart and a failed cold boot's retry. An agent without it boots cpu vCPUs. Never throws.
  */

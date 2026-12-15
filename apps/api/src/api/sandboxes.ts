@@ -7686,7 +7686,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
       // The same grant on a cold boot (no capture matches the asked size, or a restore falls back): the host
       // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
-      // coldBurstThreads). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
+      // coldBurstFloor). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
       // vCPUs, so no host capability gate is needed here.
       coldBurstN = sandboxBurstColdPayload(auth.orgId, body.cpu, body.gpus, runtime).cpuMax ?? 0;
       let hostHasBurst = false;

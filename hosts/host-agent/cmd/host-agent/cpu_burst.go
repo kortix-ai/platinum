@@ -25,7 +25,7 @@ package main
 //     clone of the stopped sandbox restore it, at most the image's vCPUs.
 //   - a cold boot of a create that asks for it (sandbox.create cpuMax, the
 //     same grant): it boots with that many vCPUs, at most burstMaxVcpus and the
-//     host's own CPUs (coldBurstThreads). Every other cold boot (a disk-only
+//     host's own CPUs (coldBurstFloor). Every other cold boot (a disk-only
 //     stop, a user snapshot, a resize's restart) boots at its charge.
 //   - a live resize keeps the burst: N is the VM's burst FLOOR, kept in the
 //     record whatever its charge. Resized to c it runs max(c, N) vCPUs,
@@ -94,14 +94,15 @@ func burstAskFor(sandboxID string) int {
 // burstHostCPUs is this host's CPU count, a cold boot's ceiling (a test seam).
 var burstHostCPUs = runtime.NumCPU
 
-// coldBurstThreads is the vCPUs a cold boot charged cpu boots with when its
-// create asked for cpuMax: at most burstMaxVcpus and the host's own CPUs, and
-// cpu for a boot with GPUs or one that does not burst.
-func coldBurstThreads(cpu, cpuMax, gpus, hostCPUs int) int {
-	if gpus > 0 {
-		return cpu
+// coldBurstFloor is the burst floor a cold boot asked for (its create's, a
+// resize restart's or a disk-only stop's cpuMax) gets: at most burstMaxVcpus
+// and the host's own CPUs; 0 (none) with GPUs or no ask. The boot runs
+// max(cpu, floor) vCPUs (setVMBurst).
+func coldBurstFloor(ask, gpus, hostCPUs int) int {
+	if gpus > 0 || ask <= 0 {
+		return 0
 	}
-	return burstThreads(cpu, cpuMax, hostCPUs)
+	return min(min(ask, hostCPUs), burstMaxVcpus)
 }
 
 // burstRecordDir holds one record per burst VM, named by sandbox: "<cpu> <cpuMax>".

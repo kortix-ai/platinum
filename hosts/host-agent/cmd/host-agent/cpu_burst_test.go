@@ -220,7 +220,7 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	}
 	main := readSource(t, "main.go")
 	sv := funcBody(t, main, "func startVMAt(")
-	set = strings.Index(sv, "bootCPU := setVMCPUMax(sandboxID, cpu, coldBurstThreads(cpu, burstAskFor(sandboxID), gpus, burstHostCPUs()))")
+	set = strings.Index(sv, "bootCPU := setVMBurst(sandboxID, cpu, coldBurstFloor(burstAskFor(sandboxID), gpus, burstHostCPUs()))")
 	if set < 0 || set > strings.Index(sv, "prelaunchCH(") || set > strings.Index(sv, "startCH(") {
 		t.Fatal("a cold boot decides its burst (or clears an earlier one) before its prelaunch and launch")
 	}
@@ -409,18 +409,25 @@ func TestBurstLanded(t *testing.T) {
 
 // A create's cold boot takes the burst it asked for: at most 8 and the host's
 // CPUs, never with GPUs, never above the charge's own size.
-func TestColdBurstThreads(t *testing.T) {
-	for _, tc := range []struct{ cpu, ask, gpus, host, want int }{
-		{1, 4, 0, 16, 4},
-		{1, 4, 0, 2, 2},
-		{1, 64, 0, 128, burstMaxVcpus},
-		{1, 4, 1, 16, 1},
-		{4, 4, 0, 16, 4},
-		{8, 4, 0, 16, 8},
-		{1, 0, 0, 16, 1},
+func TestColdBurstFloor(t *testing.T) {
+	withBurstRoot(t)
+	for _, tc := range []struct{ cpu, ask, gpus, host, floor, boot int }{
+		{1, 4, 0, 16, 4, 4},
+		{1, 4, 0, 2, 2, 2},
+		{1, 64, 0, 128, burstMaxVcpus, burstMaxVcpus},
+		{1, 4, 1, 16, 0, 1}, // GPUs: never
+		{1, 0, 0, 16, 0, 1}, // no ask: the charge, no floor
+		{8, 4, 0, 16, 4, 8}, // a disk-only start charged past its floor keeps the floor
 	} {
-		if got := coldBurstThreads(tc.cpu, tc.ask, tc.gpus, tc.host); got != tc.want {
-			t.Errorf("coldBurstThreads(%d, %d, %d, %d) = %d, want %d", tc.cpu, tc.ask, tc.gpus, tc.host, got, tc.want)
+		f := coldBurstFloor(tc.ask, tc.gpus, tc.host)
+		if f != tc.floor {
+			t.Errorf("coldBurstFloor(%d, %d, %d) = %d, want %d", tc.ask, tc.gpus, tc.host, f, tc.floor)
+		}
+		if got := setVMBurst("sbx_cold", tc.cpu, f); got != tc.boot {
+			t.Errorf("cpu %d floor %d boots %d, want %d", tc.cpu, f, got, tc.boot)
+		}
+		if burstFloorFor("sbx_cold") != tc.floor {
+			t.Errorf("cpu %d: recorded floor %d, want %d", tc.cpu, burstFloorFor("sbx_cold"), tc.floor)
 		}
 	}
 }

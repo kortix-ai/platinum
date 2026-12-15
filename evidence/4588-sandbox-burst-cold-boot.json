@@ -31,7 +31,7 @@
       "command": "cd hosts/host-agent && umask 022 && GOTOOLCHAIN=go1.26.10 go test -count=1 -run 'Burst|ColdBurst|ResizeLive|LiveResize|StartVM|NativeScope|VMScopeArgs' ./cmd/host-agent/",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main: TestResizeLiveOfABurstVMKeepsItsVcpus and TestResizeLiveOfABurstVMPastItsThreads fail on the refusal 'resize_live unsupported: this VM runs 4 vCPU threads charged as 1'; TestColdBurstThreads and TestBurstLanded do not build (coldBurstThreads, burstLanded undefined); TestBurstIsDecidedBeforeEveryLaunch fails, startVMAt clears the burst"
+      "without_change": "On main: TestResizeLiveOfABurstVMKeepsItsVcpus and TestResizeLiveOfABurstVMPastItsThreads fail on the refusal 'resize_live unsupported: this VM runs 4 vCPU threads charged as 1'; TestColdBurstFloor and TestBurstLanded do not build (coldBurstFloor, burstLanded undefined); TestBurstIsDecidedBeforeEveryLaunch fails, startVMAt clears the burst"
     },
     {
       "id": "apps/api/src/sandboxBurstVcpus.test.ts",
