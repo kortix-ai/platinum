@@ -420,3 +420,47 @@ def abliterated_private(ctx):
         if c != 200 or r.get("model") != mid or not isinstance(cost, (int, float)) or cost <= 0:
             raise Fail(f"{mid} completion -> {c} {str(r)[:300]}")
         ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_cost_usd", cost)
+
+
+DSV_FLASH = "deepseek-v4.1-flash"
+WEATHER_TOOL = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+
+
+@check("inference.deepseek_flash_served", "inference", kind="correctness", cost="light")
+def deepseek_flash_served(ctx):
+    """DeepSeek V4.1 Flash, the first-listed model (Morph serves the 1214 checkpoint first since 2026-12-15),
+    answers a plain line, calls a tool with the right argument, and answers with reasoning off, all under
+    its public id. Which checkpoint served is not visible to a caller: alert-cron's vendor probe sends the
+    routed Morph id every 2 minutes and pages on a 404."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    if not any(isinstance(m, dict) and m.get("id") == DSV_FLASH for m in b.get("data") or []):
+        raise Skip(f"{DSV_FLASH} is not listed here (no vendor key on this target)")
+
+    def ask(body, label):
+        t0 = time.time()
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", dict(body, model=DSV_FLASH), timeout=120, retry_503=False)
+        if c == 402:
+            raise Skip(f"this target's org cannot pay for inference: {str(r)[:200]}")
+        if c != 200 or not isinstance(r, dict) or r.get("model") != DSV_FLASH:
+            raise Fail(f"{DSV_FLASH} {label} -> {c} {str(r)[:300]}")
+        ctx.time(f"dsv_flash_{label}", (time.time() - t0) * 1000)
+        return r["choices"][0]["message"]
+
+    m = ask({"max_tokens": 200, "messages": [{"role": "user", "content": "Reply with exactly the word: pong"}]}, "plain")
+    if "pong" not in (m.get("content") or "").lower():
+        raise Fail(f"{DSV_FLASH} plain answered {str(m.get('content'))[:120]!r}")
+    m = ask({"max_tokens": 300, "tools": WEATHER_TOOL,
+             "messages": [{"role": "user", "content": "What's the weather in Paris right now? Use the tool."}]}, "tool")
+    calls = [c.get("function") or {} for c in m.get("tool_calls") or []]
+    if not any(f.get("name") == "get_weather" and "paris" in str(f.get("arguments")).lower() for f in calls):
+        raise Fail(f"{DSV_FLASH} did not call get_weather for Paris: {str(m)[:300]}")
+    m = ask({"max_tokens": 50, "reasoning_effort": "none",
+             "messages": [{"role": "user", "content": "What is 17*23? Answer with the number only."}]}, "no_reasoning")
+    if "391" not in (m.get("content") or ""):
+        raise Fail(f"{DSV_FLASH} with reasoning off answered {str(m.get('content'))[:120]!r}")

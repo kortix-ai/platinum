@@ -131,7 +131,7 @@ const NOTICE_2026_10_18 = '2026-11-24';
 const VOICE_FAST_CHAIN: readonly ChainStep[] = [
   // Zen's public price for DeepSeek V4.1 Flash (opencode.ai/docs/zen, 2026-10-21).
   { upstream: 'zen', model: 'deepseek-v4.1-flash', cost: price(0.3, 0.006, 1.2), reasoningEffort: 'none' },
-  { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
+  { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
 ];
 const VOICE_FAILOVER_MS = 2_500;
 
@@ -146,12 +146,16 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     reasoningEfforts: ['none', 'low', 'high', 'max'],
     price: price(0.3, 0.006, 1.2),
     chain: [
-      { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6) },
+      // The 2026-12-14 checkpoint (1214) since 2026-12-15, on Morph and OpenRouter; checked live on
+      // Morph that day: chat, reasoning none/high, tool call and image input. Morph publishes no
+      // separate 1214 price, so `cost` stays its 1017 contract price. Zen lists
+      // deepseek-v4.1-flash-1214 but answered "Model is unavailable", so Zen keeps its default id.
+      { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6) },
       // Zen's public price (opencode.ai/docs/zen, 2026-10-21).
       { upstream: 'zen', cost: price(0.3, 0.006, 1.2) },
       {
         upstream: 'openrouter',
-        model: 'deepseek/deepseek-v4.1-flash-1017',
+        model: 'deepseek/deepseek-v4.1-flash-1214',
         pool: [
           { tag: 'deepinfra/fp8', from: NOTICE_2026_10_18 },
           { tag: 'deepinfra/fp8/priority', from: NOTICE_2026_10_18 },
