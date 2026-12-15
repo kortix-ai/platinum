@@ -57,7 +57,8 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { oidcRoute } from './oidc/routes';
-import { sandboxesRoute } from './api/sandboxes';
+import { prefetchFilesRow, sandboxesRoute } from './api/sandboxes';
+import { filesTimingStart, filesTimingValue } from './filesTiming';
 import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
@@ -261,8 +262,12 @@ app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
+  filesTimingStart(c, started);
   try {
     await next();
+    const timing = filesTimingValue(c);
+    if (timing && c.res) { try { c.res.headers.set('server-timing', timing); } catch { /* immutable headers: no timing */ } }
   } finally {
     const raw = c.req.path as string;
     if (!REQLOG_SKIP.test(raw)) {
@@ -2172,6 +2177,11 @@ app.use('/v1/*', async (c: any, next: any) => {
   // on prod 2026-11-01, 1-7 ms on Dev, whose DB is local). They go out together
   // now; the verdicts are read in the same order (403 suspended, then 410).
   // A refusal above the tombstone check leaves its answer unread, never unhandled.
+  //
+  // flags.files_fast_path: a files request's row and host address reads start
+  // here too, beside these two. After the write limiter above, which holds no
+  // database connection: a refused write never reads.
+  if (auth) prefetchFilesRow(c);
   let tombstoneEarly: Promise<boolean> | null = null;
   if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
     const p = new URL(c.req.url).pathname;

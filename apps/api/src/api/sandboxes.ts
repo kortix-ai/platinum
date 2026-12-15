@@ -52,7 +52,7 @@ import { PgDatabase } from 'drizzle-orm/pg-core';
 import { mintHmacToken, previewTokenSecret } from '../hmac';
 import { closeRevokedPreviewToken, forgetRoute } from '../sandboxProxy';
 import { previewTokenSignedFor } from '../../../edge/src/previewToken';
-import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, forgetProxyRoute, proxyRouteCached, type ReadinessProxyRow, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
+import { execInvm, execInvmLargeReply, isStreamedExecReply, type StreamedExecReply, statFile, listDir, deletePath, mkdir, readFileStream, writeFile, writeFileStream, probeReadinessInvm, WriteTooLargeForTransport, maxWriteFilePayloadBytes, hostHeartbeating, primeReadinessProxy, prefetchProxyRoute, forgetProxyRoute, proxyRouteCached, type ReadinessProxyRow, MAX_RPC_REPLY_BYTES, FileTooLargeToRead, type WriteFileAck, rpcReplyStarted, rpcRequestDelivered } from '../invmAgent';
 import { retryWhileHostAgentRestarts, isConnectionRefused, isConnectionReset, RESTART_RETRY_BUDGET_MS, RESTART_RETRY_DELAY_MS } from '../hostAgentRestartRetry';
 import {
   procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait, rpcRequestNotSent,
@@ -116,7 +116,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { completePipelinedEnabled, filesFastPathEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -232,6 +232,7 @@ import { recordCreateTiming } from '../createTimingLog';
 import { imageRefZ } from '../imageRef';
 import { imageCreateRegionFor } from '../imageCreateRegion';
 import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
+import { filesMark, filesOpDesc } from '../filesTiming';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
@@ -3852,6 +3853,12 @@ const CACHE_TTL_MS = 1000;
 // after invalidateSbx() ran for that write (loadFence.ts) — the stale-row exec
 // below would otherwise come back for a full TTL.
 const sbxFence = newLoadFence<string>();
+// Row reads a files request started as it arrived (prefetchFilesRow), by cache
+// key, while they are out: the request's own gates and guard join one instead
+// of sending another. Only the prefetch adds an entry, so with
+// flags.files_fast_path off this map stays empty. invalidateSbx drops an id's
+// entries: a caller after a lifecycle write never joins a read sent before it.
+const sbxInflight = new Map<string, Promise<SandboxRow | undefined>>();
 /** GET /v1/sandboxes at or past this logs [list-slow] with its parameters. */
 const LIST_SLOW_MS = 5_000;
 
@@ -3948,6 +3955,7 @@ export function __sbxCachedForTests(id: string): boolean {
 export function invalidateSbx(id: string): void {
   const suffix = `:${id}`;
   for (const k of sbxCache.keys()) if (k.endsWith(suffix)) sbxCache.delete(k);
+  for (const k of sbxInflight.keys()) if (k.endsWith(suffix)) sbxInflight.delete(k);
   // The env is no longer served from the cache, but its hash is kept: the next
   // read sends env_vars only if it changed (sandboxEnvCached).
   const heldEnv = envCache.get(id);
@@ -4070,6 +4078,11 @@ function gatePathOf(c: any): string {
 async function loadSbxCached(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
+  return { sbx: await sbxRowFor(auth, id), auth, id };
+}
+
+/** loadSbxCached's row, for a caller that has the id but no routed `:id` param (prefetchFilesRow). */
+async function sbxRowFor(auth: AuthCtx, id: string, share = false): Promise<SandboxRow | undefined> {
   // Cache key MUST mirror orgScope()'s predicate exactly: only the bare
   // ADMIN_TOKEN super-admin (no session) gets the cross-org '*' bucket. A
   // SESSION super-admin is org-scoped by the query below, so sharing the '*'
@@ -4077,16 +4090,23 @@ async function loadSbxCached(c: any) {
   // to a super-admin of a different org — cross-tenant command execution.
   const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
-  if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
+  if (hit && hit.expires > Date.now()) return hit.row;
+  const pending = sbxInflight.get(key);
+  if (pending) return pending;
   // Same org scope as the key above (orgScope/isCrossOrgActor), every column but
   // env_vars.
-  const sbx = await sbxFence.load(id, () => sandboxLiteRowById(auth, id),
+  const load = sbxFence.load(id, () => sandboxLiteRowById(auth, id),
     (row) => sbxCache.set(key, { row, expires: Date.now() + CACHE_TTL_MS }));
+  if (share && sbxInflight.size < 10_000) {
+    sbxInflight.set(key, load);
+    load.catch(() => {}).finally(() => { if (sbxInflight.get(key) === load) sbxInflight.delete(key); });
+  }
+  const sbx = await load;
   // Bound the map; 10k entries is plenty for any realistic burst.
   if (sbxCache.size > 10_000) {
     for (const [k, v] of sbxCache) { if (v.expires < Date.now()) sbxCache.delete(k); if (sbxCache.size < 5_000) break; }
   }
-  return { sbx, auth, id };
+  return sbx;
 }
 
 // Single source of truth for live per-sandbox utilisation, read from the
@@ -4265,15 +4285,79 @@ async function resumeForCall(c: any, id: string): Promise<Response | null> {
   return null;
 }
 
+// flags.files_fast_path: the routes whose guard may read the exec row cache.
+// Matched on c.req.path, the decoded path Hono routes on (see gatePathOf).
+const FILES_ROUTE_RE = /^\/v1\/sandboxes\/(sbx_[^/]+)\/files(?:\/(?:atomic|stat|list|find|grep|replace|watch|mkdir))?$/;
+type FilesRowPrefetch = { id: string; row: Promise<SandboxRow | undefined>; hit: boolean };
+
+/** Does the row cache hold this caller's row for `id` right now? */
+function sbxRowHeld(auth: AuthCtx, id: string): boolean {
+  return (sbxCache.get(`${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`)?.expires ?? 0) > Date.now();
+}
+
+/**
+ * flags.files_fast_path, as the request arrives (server.ts org gates, after the
+ * in-memory write limiter, before the suspension and tombstone checks): start
+ * the files guard's row read and the host address read now, so a request that
+ * needs them waits for one round trip beside those checks, not up to four in
+ * a row after them. Both are reads the request makes anyway (the gates'
+ * loadSbxCached, vsockProxyURLFor), cached for their usual TTLs; the row is
+ * read in the caller's org scope, and nothing is answered from either here. A
+ * request refused after this has paid those reads for nothing.
+ */
+export function prefetchFilesRow(c: any): void {
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (!auth || !filesFastPathEnabled(auth.orgId)) return;
+  const m = FILES_ROUTE_RE.exec(c.req.path);
+  if (!m) return;
+  const id = m[1];
+  const hit = sbxRowHeld(auth, id);
+  // Shared: the capability and sealed-browser gates (loadSbxCached) and the guard join this read.
+  const row = sbxRowFor(auth, id, true);
+  row.catch(() => {});
+  c.set('filesRow', { id, row, hit } satisfies FilesRowPrefetch);
+  prefetchProxyRoute(id);
+}
+
 // Fresh owner/state/address guard for file and SSH routes. These callers never
 // consume metadata, environment or lifecycle fields; do not load/decode them.
 // Keep the activity bump and immediate state/deletion checks, not the exec cache.
+//
+// EXCEPT for an org with flags.files_fast_path on, and on the files routes only
+// (FILES_ROUTE_RE): there a running row comes from the exec row cache
+// (loadSbxCached, CACHE_TTL_MS = 1 s, org-scoped, dropped by every lifecycle
+// write this process makes, its in-flight reads too). A stop or delete made by
+// ANOTHER control plane process can then go unseen for up to that second,
+// exactly as for /exec: the guest call fails at the host instead of answering
+// 409/404 here. A refusal is never answered from the cache: a cached row that
+// would refuse (gone, deleted, not running, no address) is read again fresh,
+// so a sandbox another process just created or started is served. The SSH key
+// route keeps the per-request read.
 //
 // `meter: 'file_read'` (GET /files/stat, list, find, grep, watch) also charges
 // the per-sandbox file-read bucket (sbxFileReadFlood) once ownership is proven,
 // so a caller can only spend the budget of a sandbox it can see.
 async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxRow | Response> {
-  let sbx = await sandboxRunningRowById(c.get('auth'), c.req.param('id'));
+  filesMark(c, 'mw');
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  let sbx: RunningSandboxRow | undefined;
+  if (filesFastPathEnabled(auth?.orgId) && FILES_ROUTE_RE.exec(c.req.path)?.[1] === id) {
+    const got = c.get('filesRow') as FilesRowPrefetch | undefined;
+    const pre = got?.id === id ? got : undefined;
+    let source = pre ? (pre.hit ? 'hit' : 'prefetch') : sbxRowHeld(auth, id) ? 'hit' : 'miss';
+    // Through the cache, not the prefetch's own promise: a lifecycle write
+    // here since the request arrived dropped both, and this reads afresh.
+    sbx = await sbxRowFor(auth, id);
+    if (!sbx || sbx.deletedAt || sbx.state !== 'running' || !sbx.internalIp) {
+      sbx = await sandboxRunningRowById(auth, id);
+      source = 'recheck';
+    }
+    filesMark(c, 'row', source);
+  } else {
+    sbx = await sandboxRunningRowById(auth, id);
+    filesMark(c, 'row', 'db');
+  }
   if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running' && resumeRequested(c)) {
     const refused = await resumeForCall(c, sbx.id);
@@ -4287,6 +4371,9 @@ async function loadRunning(c: any, meter?: 'file_read'): Promise<RunningSandboxR
     await brakeShed('ratelimit');
     return sbxRpcRefusal(c, 'file read');
   }
+  // Only once the caller is proven to own a live sandbox: the address cache is
+  // shared by every caller, so a refusal must not say whether it held one.
+  filesOpDesc(c, proxyRouteCached(sbx.id) ? 'route-hit' : 'route-miss');
   bumpActivity(sbx.id);
   return sbx;
 }
@@ -4810,6 +4897,7 @@ async function putSandboxFile(c: any, atomic: boolean): Promise<Response> {
       // destination before copying, so replaying an interrupted client body
       // would corrupt an existing file.
       spool = await spoolFileUpload(c.req.raw.body, declaredLen, signal, { orgId: c.get('auth')?.orgId });
+      filesMark(c, 'spool');
       ack = await writeWhole(spool);
     }
     const fileMode = await writtenFileMode(sbx.id, path, ack);

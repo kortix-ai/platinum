@@ -285,10 +285,43 @@ export class CrossRegionDialError extends Error {
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; hostHeartbeating: boolean; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
+// One read per sandbox at a time: a caller that misses while a read is out
+// waits for that read instead of sending its own (prefetchProxyRoute starts one
+// as a files request arrives; the request's own dial then joins it).
+const _proxyInflight = new Map<string, Promise<string>>();
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
-  const now = Date.now();
   const cached = _proxyCache.get(sandboxId);
-  if (cached && cached.until > now) return cached.url;
+  if (cached && cached.until > Date.now()) return cached.url;
+  const pending = _proxyInflight.get(sandboxId);
+  if (pending) return pending;
+  const read = readProxyRoute(sandboxId).finally(() => {
+    if (_proxyInflight.get(sandboxId) === read) _proxyInflight.delete(sandboxId);
+  });
+  _proxyInflight.set(sandboxId, read);
+  return read;
+}
+
+/**
+ * Start the host address read for a request about to dial this sandbox's host
+ * (flags.files_fast_path, api/sandboxes.ts prefetchFilesRow), so it overlaps
+ * the request's other reads instead of following them. Nothing when the
+ * address is cached or the sandbox's socket is on this machine. Never throws.
+ */
+export function prefetchProxyRoute(sandboxId: string): void {
+  if ((_proxyCache.get(sandboxId)?.until ?? 0) > Date.now() || !viaProxy(sandboxId)) return;
+  vsockProxyURLFor(sandboxId).catch(() => {});
+}
+
+// forgetProxyRoute's stamp per sandbox (a global counter), so a read that was
+// already out when the host moved the sandbox answers its own callers but never
+// stores the address from before the move. Cleared whole past 10k entries: a
+// read out across that clear stores as every read did before the stamp.
+let _proxyEpoch = 0;
+const _proxyForgotten = new Map<string, number>();
+
+async function readProxyRoute(sandboxId: string): Promise<string> {
+  const now = Date.now();
+  const epoch = _proxyEpoch;
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
@@ -303,7 +336,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<ReadinessProxyRow>;
-  return cacheProxyRow(sandboxId, rows[0], now);
+  return cacheProxyRow(sandboxId, rows[0], now, (_proxyForgotten.get(sandboxId) ?? 0) <= epoch);
 }
 
 export type ReadinessProxyRow = {
@@ -324,6 +357,11 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
 /** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
 export function forgetProxyRoute(sandboxId: string): void {
   _proxyCache.delete(sandboxId);
+  // A read already out may answer with the address from before the move: the
+  // next caller sends its own, and that read stores nothing (readProxyRoute).
+  _proxyInflight.delete(sandboxId);
+  if (_proxyForgotten.size >= 10_000) _proxyForgotten.clear();
+  _proxyForgotten.set(sandboxId, ++_proxyEpoch);
 }
 
 /** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
@@ -331,7 +369,7 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
-function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -372,7 +410,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  if (store) _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -2478,7 +2516,7 @@ const publicPathHosts = new Set<string>();
 const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
 
 /** Test-only. */
-export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); _proxyForgotten.clear(); }
 /** Is RPC to this host (by public_ip) currently on the public fallback path? */
 export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
 

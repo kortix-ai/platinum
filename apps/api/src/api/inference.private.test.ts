@@ -266,7 +266,7 @@ test('Zen out of balance: the voice fast model is served by Morph, reasoning sti
   const res = await chat(admin, 'gpt-oss-20b', 'low');
   expect(res.status).toBe(200);
   expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
-  expect(hits[1]!.json.model).toBe('morph-dsv41flash-1017');
+  expect(hits[1]!.json.model).toBe('morph-dsv41flash-1214');
   expect(hits[1]!.json.reasoning_effort).toBe('none');
   expect(((await res.json()) as any).model).toBe('gpt-oss-20b');
 });

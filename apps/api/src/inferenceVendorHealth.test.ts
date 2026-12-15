@@ -26,7 +26,7 @@ describe('what is probed', () => {
 
   test('the probe asks each chat vendor for the model Platinum routes there, with one tiny completion', () => {
     expect(probeModel('zen')).toBe('deepseek-v4.1-flash');
-    expect(probeModel('morph')).toBe('morph-dsv41flash-1017');
+    expect(probeModel('morph')).toBe('morph-dsv41flash-1214');
     // Bedrock is wired but no chain routes there (Ergo is Morph-only for now): nothing to probe.
     expect(probeModel('bedrock')).toBeUndefined();
     expect(probeModel('google')).toBe('gemini-3.5-flash-lite');
