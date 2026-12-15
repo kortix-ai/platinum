@@ -5577,6 +5577,14 @@ export async function patchOrgOverride(
         throw new Error(`browserVcpu 4 needs the org's per-sandbox caps at 4 vCPU and ${ram} MB or more (they are ${lim.maxCpu} vCPU, ${lim.maxRamMb} MB): set maxCpu and maxRamMb with it`);
       }
     }
+    // Browser burst vCPUs at or under the org's browser size would never burst (the burst capture is taken above
+    // the template's size): refused, so a number stored is a burst given. Judged when the patch touches either.
+    if (typeof entry.browserBurstVcpus === 'number' && ['browserBurstVcpus', 'browserVcpu'].some((f) => f in set || unset.includes(f))) {
+      const size = entry.browserVcpu === 4 ? 4 : 2;
+      if (entry.browserBurstVcpus <= size) {
+        throw new Error(`browserBurstVcpus ${entry.browserBurstVcpus} is not above this org's ${size} vCPU browsers: set it above ${size}, or unset it`);
+      }
+    }
     // Where a budget is derived (count x class x factor: a tier that names
     // none, free), it grows with the class: 3 volumes at 1024 GiB derive 12
     // TiB. An override that raises the size past its tier's then names its

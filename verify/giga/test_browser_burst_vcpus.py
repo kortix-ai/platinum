@@ -132,6 +132,22 @@ class BrowserBurstVcpusCheck(unittest.TestCase):
                 REGISTRY["browsers.burst_vcpus"].fn(ctx)
             self.assertEqual(ctx.patches[-1], {"unset": ["browserBurstVcpus"]}, lost)
 
+    def test_a_failed_put_back_still_releases_every_browser(self):
+        ctx = FakeCtx(self.admin, lambda n: {1: 2, 2: 4}.get(n, 2))
+        ctx.cpu = 4  # the burst browser reads cpu 4: the check fails with it still held
+        real = ctx.req
+
+        def put_back_fails(method, path, body=None, **kw):
+            if method == "PATCH" and body == {"unset": ["browserBurstVcpus"]}:
+                ctx.patches.append(body)
+                return 502, {}, 5
+            return real(method, path, body, **kw)
+        ctx.req = put_back_fails
+        with self.assertRaises(c.Fail):
+            REGISTRY["browsers.burst_vcpus"].fn(ctx)
+        self.assertEqual(ctx.patches[-1], {"unset": ["browserBurstVcpus"]})
+        self.assertIn("/v1/browsers/brw_T2", ctx.deleted)
+
     def test_hosts_without_cpu_burst_v_skip(self):
         ctx = FakeCtx(self.admin, lambda n: 2)
         ctx.burst_v = None

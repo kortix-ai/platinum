@@ -9,7 +9,10 @@ browsers.burst_vcpus creates a browser of the check's org before any grant (its 
 browser's size: else Skip, the org's browsers are another size here), grants the org BURST browser vCPUs with the
 target's operator credential (put back as it was after), and creates browsers until one restores the burst capture
 (its seed baker takes it on each host once the grant is seen): that browser's guest must report nproc = BURST while
-the API reports its sandbox's cpu as 2, and its CDP URL must answer Browser.getVersion. Then the grant is put back,
+the API reports its sandbox's cpu as 2, and its CDP URL must answer Browser.getVersion. A browser cold-booted under
+the grant (a host with no capture of the template) has BURST vCPUs too: nproc tells the grant applied, not which
+of the two paths gave it. The org's warm pool, if it has one, keys on the grant (warmPool.ts poolClass), so a claim
+never hands out a browser filled under the other setting. Then the grant is put back,
 and a browser created after must report nproc 2 again. It times browser_burst_vcpus_bake_wait_ms (grant to the first
 burst browser) and browser_burst_create_ms (that browser's create, POST to answer).
 No operator credential, or no host whose agent runs burst VMs: Skip.
@@ -148,7 +151,10 @@ def browsers_burst_vcpus(ctx):
             b, _, _, _, _ = _until(ctx, made, BROWSER_VCPUS, clock() + 300, MAX_CREATES[2], "after")
             _release(ctx, made, b["id"])
         finally:
-            if granted:
-                _put_back(ctx, admin, org, old)
-            for bid in list(made):
-                ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            # The browsers first: a put-back that fails (a 5xx) must not leave them running.
+            try:
+                for bid in list(made):
+                    ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            finally:
+                if granted:
+                    _put_back(ctx, admin, org, old)

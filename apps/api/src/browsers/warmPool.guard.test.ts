@@ -62,6 +62,13 @@ describe('the warm pool key covers every org setting a create reads', () => {
       + 'Add each to poolClass (warmPool.ts) or, if it cannot change a pooled browser, to NOT_IN_KEY here with why.').toEqual([]);
   });
 
+  // Read by the sandbox create route, not by createBrowser, so the scan above never sees it: a fill restores the
+  // browser template's burst capture under the org's grant (api/sandboxes.ts burstVcpusForTemplate).
+  test('the key hashes the org\'s browser burst vCPUs, which the sandbox route reads for a fill', () => {
+    expect(key).toMatch(/\bbrowserBurstVcpusFor\(orgId\)/);
+    expect(src('../seedBaker.ts')).toMatch(/isPlatformBrowserTemplate\(tpl\) \? browserBurstVcpusFor\(orgId\)/);
+  });
+
   test('NOT_IN_KEY names only reads that still exist', () => {
     for (const f of Object.keys(NOT_IN_KEY)) expect([f, createPath.includes(`${f}(`)]).toEqual([f, true]);
   });

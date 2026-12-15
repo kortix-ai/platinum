@@ -192,6 +192,12 @@ dbTest('browserBurstVcpus is taken from 3 to 8 vCPUs only, and unset turns it of
   expect(current()[OTHER].browserBurstVcpus).toBeUndefined();
   await patchOrgOverride(OTHER, { set: { browserBurstVcpus: 4 } }, 'test');
   expect(current()[OTHER].browserBurstVcpus).toBe(4);
-  await patchOrgOverride(OTHER, { unset: ['browserBurstVcpus'] }, 'test');
-  expect([current()[OTHER].browserBurstVcpus, current()[ORG].futureField]).toEqual([undefined, 'must-survive']);
+  // Not above the org's browsers (4 vCPU ones): it would never burst, so it is refused, either order.
+  await expect(patchOrgOverride(OTHER, { set: { browserVcpu: 4, maxCpu: 4, maxRamMb: 8192 } }, 'test')).rejects.toThrow('browserBurstVcpus 4 is not above this org\'s 4 vCPU browsers');
+  expect(current()[OTHER].browserVcpu).toBeUndefined();
+  await patchOrgOverride(OTHER, { set: { browserBurstVcpus: 8, browserVcpu: 4, maxCpu: 4, maxRamMb: 8192 } }, 'test');
+  await expect(patchOrgOverride(OTHER, { set: { browserBurstVcpus: 3 } }, 'test')).rejects.toThrow('browserBurstVcpus 3 is not above this org\'s 4 vCPU browsers');
+  expect(current()[OTHER].browserBurstVcpus).toBe(8);
+  await patchOrgOverride(OTHER, { unset: ['browserBurstVcpus', 'browserVcpu', 'maxCpu', 'maxRamMb'] }, 'test');
+  expect([current()[OTHER].browserBurstVcpus, current()[OTHER].browserVcpu, current()[ORG].futureField]).toEqual([undefined, undefined, 'must-survive']);
 });

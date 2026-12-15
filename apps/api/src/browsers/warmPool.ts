@@ -28,7 +28,7 @@ import { regionState, sandboxes } from '../db/schema';
 import { browsers } from './schema';
 import {
   K, cfgNumber, cfgString, browserActionSpeedEnabled, browserReducedMotionEnabled, browserAgentCompatEnabled, browserCamoWave, exitHostingFilterEnabled, browserDefaultPlatform,
-  browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
+  browserBurstVcpusFor, browserHumanLikeEnabled, browserProxySaver, browserProxySaverAds, browserVcpuFor, browserWarmPoolBucketSize, browserWarmPoolOrgs, browsersEnabled, orgMayUseRegion,
 } from '../config';
 import { browserSpec, RESTRICTED_GENERATION, type BrowserKind } from './image';
 import { browserBackForwardCacheEnabled } from '../config';
@@ -160,6 +160,10 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     compat: browserAgentCompatEnabled(orgId), saver, ads: saver && browserProxySaverAds(orgId), plat: browserDefaultPlatform(),
     // The org's browser size: its own template already (t), and its sandbox's size, both of the size.
     vcpu: browserVcpuFor(orgId),
+    // The org's browser burst vCPUs (config.ts browserBurstVcpusFor): a fill restores the burst capture under
+    // the grant (api/sandboxes.ts reads it), so a grant or a revoke retires what was filled before it. A key of its
+    // own only where granted, so every other org's keys stay as they were.
+    ...(browserBurstVcpusFor(orgId) ? { burst: browserBurstVcpusFor(orgId) } : {}),
     // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
     ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
     // Reduced motion is in the guest's env (REDUCED_MOTION_ENV): a key of its own only where it is on, so the

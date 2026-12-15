@@ -307,7 +307,9 @@ export function burstSnapshotConfigs(
       const owned = t.orgId === o.orgId;
       // Its default template by name: a global one, or its own (another org's same-named template never).
       const byDefault = o.defaultTemplate != null && t.name === o.defaultTemplate && (t.orgId == null || owned);
-      if (!(owned || byDefault) || !(o.vcpus > t.defaultCpu)) continue;
+      // Never a platform browser template (a default template named like one): a create of it reads only the
+      // browser grant (burstVcpusForTemplate), so nobody would restore the capture this grant baked.
+      if (!(owned || byDefault) || !(o.vcpus > t.defaultCpu) || isPlatformBrowserTemplate(t)) continue;
       const base = cfgOf(t);
       const name = burstSnapshotName(base.snapshotName, o.vcpus);
       if (!out.has(name)) out.set(name, { ...base, snapshotName: name, vcpus: o.vcpus });

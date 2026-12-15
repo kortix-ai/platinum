@@ -12,6 +12,7 @@ import { flushAudit } from '../audit';
 import { refreshStatefulTemplates } from '../seedBaker';
 import { sandboxesRoute } from './sandboxes';
 import { __resetCreateStormForTest, __setStormWindowMsForTest } from '../createStorm';
+import { internalRequest } from '../compat/core/dispatch';
 
 const pg = intPg();
 let org = '', host = '', tpl = '', btpl = '';
@@ -57,7 +58,7 @@ beforeAll(async () => {
   btpl = `tpl_bvcpub_${process.pid}`;
   await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, org_id, manifest_s3_key, capture, capture_condition, created_at)
            VALUES (${btpl}, ${BROWSER_NAME}, 'v1', '/x/vmlinux', ${`/x/${btpl}/rootfs.ext4`}, 2, 2048, 10, 'ready', NULL, ${`templates/${btpl}/manifest.json`}, 'stateful', ${pg.json({ cmd: 'true' })}, now())`;
-  saved =await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
+  saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${keys})`;
   await setConfig(K.BILLING_ENFORCED, true, 'burst-test');
   // The other cases create one after another, quickly: never a storm for them (the storm case sets its own).
   await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');
@@ -291,6 +292,17 @@ dbTest('a storm of browser creates gets no burst vCPUs past the storm size; a lo
     const lone = await createBrowser(); const lb = await lone.json() as any;
     expect(lone.status).toBe(201);
     expect((await command(lb.id)).payload?.cpuMax).toBe(4);
+    await Bun.sleep(500);
+    // The path browsers/service.ts takes: the in-process dispatcher (internalRequest) into this same route, with a
+    // browser's service metadata. Its creates are counted in the org's storm like any other.
+    __resetCreateStormForTest();
+    const auth = { role: 'org', orgId: org, apiKeyId: 'key_burst', scopes: undefined } as any;
+    const viaService = await Promise.all(Array.from({ length: 6 }, (_, i) => internalRequest<any>(auth, 'POST', '/',
+      { template: BROWSER_NAME, cpu: 2, ram_mb: 2048, disk_gb: 10, wait: false }, undefined, { browser_id: `brw_bvcpu_${process.pid}_${i}` })));
+    viaService.forEach((r, i) => expect(r.status, `service ${i}: ${JSON.stringify(r.body)}`).toBe(201));
+    const sc = await Promise.all(viaService.map((r) => command(r.body.id)));
+    expect(['service', sc.filter((c: any) => c.payload?.cpuMax === 4).length, sc.filter((c: any) => c.payload?.templateName === burst).length])
+      .toEqual(['service', 2, 2]);
   } finally {
     __setStormWindowMsForTest(null);
     await setConfig(K.SANDBOX_BURST_STORM_CREATES, 1000, 'burst-test');

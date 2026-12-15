@@ -99,9 +99,26 @@ test('the bake set is the sandbox grants\' and the browser grants\' captures, on
   });
   expect([...allBurstSnapshotConfigs(rows, cfgOf).keys()].sort())
     .toEqual(['stateful-tpl_headless-vcpu4', 'stateful-tpl_node-vcpu4', 'stateful-tpl_own-vcpu4']);
-  // The sandbox grant alone never bakes a browser template's burst capture.
-  __setConfigValueForTest(K.ORG_OVERRIDES, { org_s: { sandboxBurstVcpus: 4 } });
+  // The sandbox grant alone never bakes a browser template's burst capture, not even as its default template
+  // (no create of it would read that grant: burstVcpusForTemplate).
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_s: { sandboxBurstVcpus: 4, defaultTemplate: HEADLESS } });
   expect([...allBurstSnapshotConfigs(rows, cfgOf).keys()]).toEqual(['stateful-tpl_own-vcpu4']);
+});
+
+test('the warm pool key changes with the browser grant, and only for a granted org', async () => {
+  const { poolClass } = await import('./browsers/warmPool');
+  const b = { kind: 'headless' as const, country: null };
+  const plain = poolClass('org_b', b, 'tpl_headless', 'fr-par');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_b: { browserBurstVcpus: 4 }, org_x: { tier: 'pro' } });
+  const granted = poolClass('org_b', b, 'tpl_headless', 'fr-par');
+  expect(granted).not.toBe(plain);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_b: { browserBurstVcpus: 8 } });
+  expect(poolClass('org_b', b, 'tpl_headless', 'fr-par')).not.toBe(granted);
+  // An org without it keeps the key it had.
+  __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  const other = poolClass('org_x', b, 'tpl_headless', 'fr-par');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_b: { browserBurstVcpus: 4 } });
+  expect(poolClass('org_x', b, 'tpl_headless', 'fr-par')).toBe(other);
 });
 
 test('a platform browser template takes the browser grant, every other template the sandbox grant', () => {
