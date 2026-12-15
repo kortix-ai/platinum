@@ -139,3 +139,15 @@ test('only a host whose agent advertises cpuBurstV bakes or is sent a burst capt
   const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate'), hosts.indexOf('const registrationMetadataUpdate') + 400);
   expect(reg.match(/- 'cpuBurstV'/g)?.length).toBe(2);
 });
+
+test('both reads of the placed host carry the same metadata keys, cpuBurstV included', () => {
+  const keys = (src: string, from: string) => {
+    const at = src.indexOf(from);
+    const body = src.slice(src.indexOf('jsonb_build_object(', at), src.indexOf(')', src.indexOf('jsonb_build_object(', at) + 19));
+    return [...new Set([...body.matchAll(/'(\w+)',/g)].map((m) => m[1]))].sort();
+  };
+  const sched = keys(readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8'), 'const HOST_FACTS_RETURNING');
+  const create = keys(readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8'), 'const placedReads = async');
+  expect(sched).toEqual(['cpuBurstV', 'netPolicyV', 'snapshotTemplates']);
+  expect(create).toEqual(sched);
+});

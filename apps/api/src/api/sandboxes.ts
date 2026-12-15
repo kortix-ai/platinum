@@ -6992,12 +6992,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         const reads = await Promise.allSettled([
         tx.select({
           region: hosts.region,
-          // Create consumes only policy support and warm-snapshot presence.
-          // Do not transfer and parse unrelated heartbeat inventories under the spawn lock.
+          // Create consumes only policy support, warm-snapshot presence and whether the
+          // agent runs burst VMs (seedBaker.ts hostCanBurst). Do not transfer and parse
+          // unrelated heartbeat inventories under the spawn lock. scheduler.ts
+          // HOST_FACTS_RETURNING returns the same keys.
           metadata: sqlExpr`jsonb_build_object(
             'netPolicyV', ${hosts.metadata}->'netPolicyV',
             'snapshotTemplates', ${hosts.metadata}->'snapshotTemplates',
-            -- Whether the agent runs burst VMs (seedBaker.ts hostCanBurst): one small value.
             'cpuBurstV', ${hosts.metadata}->'cpuBurstV'
           )`,
           secretPolicyV: hosts.secretPolicyV, pool: hosts.pool,

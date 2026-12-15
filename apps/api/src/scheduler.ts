@@ -1293,7 +1293,8 @@ export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL] };
  * the UPDATE left it, and the UPDATE changes only the *_allocated counters.
  */
 const HOST_FACTS_RETURNING = sql`, region AS facts_region,
-       jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates') AS facts_metadata,
+       jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates',
+                          'cpuBurstV', metadata->'cpuBurstV') AS facts_metadata,
        secret_policy_v AS facts_secret_policy_v, pool AS facts_pool`;
 
 /** A placed host's facts, in placedReads' shape (api/sandboxes.ts). */

@@ -25,7 +25,7 @@ FIELD = "sandboxBurstVcpus"
 BURST = 2
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
 BAKE_WAIT_S = 900  # the plain capture, then the burst one, each on the placed host
-POLL_S = 30  # between creates while a capture is baked: a few creates per phase
+POLL_S = 75  # between creates while a capture is baked: MAX_CREATES x POLL_S covers BAKE_WAIT_S
 MAX_CREATES = (12, 12, 6)  # per phase (plain capture, burst capture, plain again): inside the 40-sandbox budget
 LOOP = "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done"
 _sleep = time.sleep  # a seam for the offline run (test_sandbox_burst_vcpus.py)
@@ -80,6 +80,17 @@ def _restored(ctx, name, want_nproc, deadline, max_creates):
         _sleep(POLL_S)
 
 
+def _burst_hosts(ctx, admin):
+    """How many of the target's hosts advertise burst VMs (metadata.cpuBurstV, host-agent cpu_burst.go); None
+    when the operator's host list cannot be read."""
+    code, b, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, retry_503=False, headers={"Authorization": f"Bearer {admin}"})
+    rows = b.get("hosts", b.get("rows", b.get("data", b))) if isinstance(b, dict) else b
+    if code != 200 or not isinstance(rows, list):
+        return None
+    return sum(1 for h in rows if isinstance(h, dict) and isinstance((h.get("metadata") or {}).get("cpuBurstV"), int)
+               and (h.get("metadata") or {}).get("cpuBurstV") >= 1)
+
+
 def _put_back(ctx, admin, org, old):
     """The org's sandboxBurstVcpus as it was before the check (old: the PATCH's `old` entry; None when its
     answer was lost, so unset, the value every org has unless granted)."""
@@ -100,6 +111,10 @@ def sandbox_burst_vcpus(ctx):
     org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:
         raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+    # The control plane and the host agents roll separately: until a host's agent advertises cpuBurstV, no
+    # burst capture is baked or restored there, and the check has nothing to see.
+    if _burst_hosts(ctx, admin) == 0:
+        raise Skip("no host advertises cpuBurstV yet (its agent predates burst vCPUs): roll the hosts")
     name = f"giga-burst-{ctx.run_id.lower()}"[:64]
     code, b, _ = ctx.req("POST", "/v1/templates/from-spec", {
         "name": name, "base_image": BASE_IMAGE, "entrypoint": "exec sleep 2147483647", "size_mb": 1024,
@@ -116,7 +131,11 @@ def sandbox_burst_vcpus(ctx):
         sid, _, _ = _restored(ctx, name, 1, clock() + BAKE_WAIT_S, MAX_CREATES[0])
         ctx.delete(sid)
         granted = True  # before the PATCH: a grant whose answer is lost is still put back
-        old = _patch(ctx, admin, org, {"set": {FIELD: BURST}}).get("old") or {}
+        try:
+            old = _patch(ctx, admin, org, {"set": {FIELD: BURST}}).get("old") or {}
+        except Fail:
+            granted = False  # refused with an answer: nothing was set, and a grant the org had stays
+            raise
         _sleep(SETTLE_S)
         sid, waited, tries = _restored(ctx, name, BURST, clock() + BAKE_WAIT_S, MAX_CREATES[1])
         ctx.metric("burst_vcpus_bake_wait_ms", round(waited))

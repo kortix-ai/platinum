@@ -20,7 +20,7 @@ class FakeCtx:
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "budget_sandboxes": 40})()
         self.run_id = "RUN1"
         self.created, self.sandboxes, self.patches, self.metrics, self.deleted = 0, [], [], {}, []
-        self.nproc, self.n, self.cpu = nproc, 0, 1
+        self.nproc, self.n, self.cpu, self.burst_v = nproc, 0, 1, 1
 
     def req(self, method, path, body=None, **kw):
         if path == "/v1/auth/me":
@@ -37,6 +37,8 @@ class FakeCtx:
             return 201, {"id": f"sbx_T{self.n}", "via": "restore"}, 5
         if method == "GET" and path.startswith("/v1/sandboxes/"):
             return 200, {"cpu": self.cpu}, 5
+        if method == "GET" and path == "/v1/admin/hosts":
+            return 200, {"data": [{"id": "h1", "metadata": {"cpuBurstV": self.burst_v}}] if self.burst_v is not None else [{"id": "h1", "metadata": {}}]}, 5
         if method == "DELETE":
             self.deleted.append(path)
             return 200, {}, 5
@@ -126,6 +128,27 @@ class BurstVcpusCheck(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             REGISTRY["sandbox.burst_vcpus"].fn(ctx)
         self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstVcpus"]})
+
+    def test_hosts_without_cpu_burst_v_skip(self):
+        ctx = FakeCtx(self.admin, lambda n: 1)
+        ctx.burst_v = None
+        with self.assertRaises(c.Skip):
+            REGISTRY["sandbox.burst_vcpus"].fn(ctx)
+        self.assertEqual(ctx.patches, [])
+
+    def test_a_refused_grant_keeps_what_the_org_had(self):
+        ctx = FakeCtx(self.admin, lambda n: 1)
+        real = ctx.req
+
+        def refuse(method, path, body=None, **kw):
+            if method == "PATCH":
+                ctx.patches.append(body)
+                return 400, {"error": "no"}, 5
+            return real(method, path, body, **kw)
+        ctx.req = refuse
+        with self.assertRaises(c.Fail):
+            REGISTRY["sandbox.burst_vcpus"].fn(ctx)
+        self.assertEqual(ctx.patches, [{"set": {"sandboxBurstVcpus": 2}}])
 
     def test_no_operator_key_skips(self):
         ctx = FakeCtx(None, lambda n: 1)

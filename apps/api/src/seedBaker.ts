@@ -430,6 +430,8 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   const [tpl] = await db.select().from(templates).where(eq(templates.id, tplId)).limit(1);
   if (!tpl || tpl.capture !== 'stateful') return;
   const snapshotName = `stateful-${tplId}`;
+  // A rebuilt template's burst captures get a fresh chance (burstGivenUp).
+  for (const name of [...burstGivenUp.keys()]) if (name.startsWith(`${snapshotName}-vcpu`)) burstGivenUp.delete(name);
   const readyHosts = await db.execute(sql`
     SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts}
      WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
@@ -938,6 +940,8 @@ export async function pageCacheRebakeStep(
       payload: { name, reason: PAGE_CACHE_DROP_REASON },
     });
     pageCacheDropped.add(k);
+    // The host drops the capture's burst captures with it (host-agent burstCaptureNames): bake them again too.
+    for (const b of burstResolved.keys()) if (b.startsWith(`${name}-vcpu`)) snapshotsBuiltPerHost.delete(`${hostId}|${b}`);
     console.log(`[seed-baker] ${name}@${hostId}: baked with the page cache dropped — dropped, re-baking once`);
     return 'bake';
   }
