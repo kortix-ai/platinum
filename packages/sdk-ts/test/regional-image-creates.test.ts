@@ -20,14 +20,18 @@ const json = (status: number, body: unknown) => new Response(JSON.stringify(body
 
 /** Prod for an organization whose default template is in us-east. `me`: GET /v1/me's extra fields. `follows`: the
  *  API forwards a region-less image create to us-east (the flag on), else it lands where it is received. */
-function api(me: Record<string, unknown>, follows: boolean, refuse?: (c: Call) => Response | null) {
+function api(me: Record<string, unknown> | ((origin: string) => Promise<Record<string, unknown>>), follows: boolean, refuse?: (c: Call) => Response | null) {
   const calls: Call[] = [];
   let seq = 0;
   const fetch = (async (url: any, init?: any) => {
     const u = new URL(String(url));
     const c: Call = { method: init?.method ?? 'GET', origin: u.origin, path: u.pathname, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined, headers: new Headers(init?.headers) };
     calls.push(c);
-    if (c.path === '/v1/me') { await new Promise((r) => setTimeout(r, 1)); return json(200, { orgId: 'org_1', role: 'org', ...me }); }
+    if (c.path === '/v1/me') {
+      if (typeof me === 'function') return json(200, { orgId: 'org_1', role: 'org', ...(await me(c.origin)) });
+      await new Promise((r) => setTimeout(r, 1));
+      return json(200, { orgId: 'org_1', role: 'org', ...me });
+    }
     if (c.path === '/v1/regions') return json(200, [{ region: 'eu-west', api_url: HOME }, { region: 'us-east', api_url: US }]);
     if (c.method === 'POST' && c.path === '/v1/sandboxes') {
       const refused = refuse?.(c);
@@ -115,6 +119,28 @@ describe('region-less image creates', () => {
     expect(a.creates()).toEqual([`${US} us-east`, `${HOME} -`, `${HOME} -`]);
   });
 
+  test('a regional answer releases the first image create; the default host\'s answer, when it says otherwise (the flag off), steers the next ones', async () => {
+    const a = api(async (origin) => {
+      if (origin === US) { await new Promise((r) => setTimeout(r, 1)); return { create_region: 'us-east', image_create_region: 'us-east' }; }
+      await new Promise((r) => setTimeout(r, 30));
+      return { create_region: 'us-east' };
+    }, false);
+    const c = hosted(a.fetch);
+    await c.sandboxes.create({ image: IMAGE });
+    await new Promise((r) => setTimeout(r, 40));
+    await c.sandboxes.create({ image: IMAGE });
+    expect(a.creates()).toEqual([`${US} us-east`, `${HOME} -`]);
+  });
+
+  test('503 image_build_pending on the region\'s host (nothing made): sent once, as written, to the default host', async () => {
+    let pending = 1;
+    const a = api({ create_region: 'us-east', image_create_region: 'us-east' }, true,
+      (x) => (x.origin === US && pending-- > 0 ? json(503, { error: 'building', code: 'image_build_pending', retryable: true, retry_after: 1 }) : null));
+    const s = await hosted(a.fetch).sandboxes.create({ image: IMAGE });
+    expect(a.creates()).toEqual([`${US} us-east`, `${HOME} -`]);
+    expect(s.id).toBe('sbx_1');
+  });
+
   test('kept as written: a region named, an Idempotency-Key, a template beside the image, a volume, PLATINUM_REGIONAL_CREATES=0, another apiUrl', async () => {
     const me = { create_region: 'us-east', image_create_region: 'us-east' };
     let a = api(me, true);
@@ -154,6 +180,9 @@ describe('shape', () => {
     expect(createShape('POST', '/v1/sandboxes', { image: IMAGE, volumes: [] })).toBeNull();
     expect(createShape('POST', '/v1/sandboxes', { image: IMAGE, pool: 'p' })).toBeNull();
     expect(createShape('POST', '/v1/sandboxes', { image: IMAGE, region: 'us-east' })).toBeNull();
+    // Stricter than the API where it costs nothing: a null template or region keeps the create as written.
+    expect(createShape('POST', '/v1/sandboxes', { image: IMAGE, template: null })).toBeNull();
+    expect(createShape('POST', '/v1/sandboxes', { image: IMAGE, region: null })).toBeNull();
     expect(createShape('POST', '/v1/sandboxes', { image: IMAGE }, { 'Idempotency-Key': 'k' })).toBeNull();
     // A sandbox create that is not from an image is as before: a null image still keeps it on the default host.
     expect(createShape('POST', '/v1/sandboxes', { name: 'n', image: null })).toBeNull();

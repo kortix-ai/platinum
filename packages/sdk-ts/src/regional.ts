@@ -176,7 +176,15 @@
 //     only while flags.image_creates_follow_placement moves such a create
 //     (apps/api/src/createRegion.ts). Without the field (the flag off, or an API
 //     before it) the read teaches nothing for images: the first image create
-//     goes to the default host, as before, and its answer teaches.
+//     goes to the default host, as before, and its answer teaches. As for the
+//     other kinds, a regional answer may release the first burst before the
+//     default host's (whose answer then replaces it): a regional control plane
+//     whose copy of the settings lags (the flag just turned off) can steer that
+//     burst to the region the flag named, a region the org may use and its other
+//     creates land in. And a learned region steers for its landing TTL: turning
+//     the flag off reaches a client within LANDED_TTL_MS (a session token's
+//     LANDED_SESSION_TTL_MS). The first image create of a token waits for the
+//     read, as a template create's does (one read per token per TTL).
 //   - Off with learned creates: `regionalRouting: false`,
 //     PLATINUM_REGIONAL_ROUTING=0, PLATINUM_REGIONAL_CREATES=0, a client pinned
 //     to a regional host, and a create naming a region or another template.
