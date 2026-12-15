@@ -136,7 +136,7 @@ https://api.platinum.dev/mcp?toolsets=sandbox,volumes
 | `runners` | The `runner_*` tools |
 | `secrets` | The `secret_*` tools and `sandbox_secrets_list` |
 
-Without `?toolsets=`, the server registers every toolset. `?toolsets=all` does the same. The two parameters combine, so `?permissions=read,exec,write,manage&toolsets=sandbox` gives the sandbox tools with `manage`.
+Without `?toolsets=`, the server registers every toolset. Platinum can set a smaller default for an organization. `?toolsets=all` always registers every toolset. The two parameters combine, so `?permissions=read,exec,write,manage&toolsets=sandbox` gives the sandbox tools with `manage`.
 
 ## Run the server locally
 

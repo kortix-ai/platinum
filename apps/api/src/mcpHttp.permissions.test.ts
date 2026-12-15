@@ -8,7 +8,11 @@ import { expect, mock, test } from 'bun:test';
 const builtWith: unknown[] = [];
 const toolsetsWith: unknown[] = [];
 let lean = false;
-mock.module('./config', () => ({ mcpHostedLeanDefaultEnabled: (orgId: string) => lean && orgId === 'org_mcp' }));
+let browsers = false;
+mock.module('./config', () => ({
+  mcpHostedLeanDefaultEnabled: (orgId: string) => lean && orgId === 'org_mcp',
+  browsersEnabled: (orgId: string) => browsers && orgId === 'org_mcp',
+}));
 mock.module('./auth', () => ({ authenticateRequest: async () => ({ orgId: 'org_mcp', userId: 'u', role: 'owner' }) }));
 mock.module('./dashboardOrigins', () => ({ isDashboardOrigin: () => true }));
 mock.module('./sandboxProxy', () => ({ matchSandboxHost: () => null }));
@@ -60,14 +64,28 @@ test('an unknown group or an empty value is a 400 and builds no server', async (
   expect(builtWith).toEqual([]);
 });
 
-test('without ?toolsets= every area registers, or the lean three when the org has the lean default', async () => {
+test('without ?toolsets= every area registers, or the lean set when the org has the lean default', async () => {
   toolsetsWith.length = 0;
   lean = false;
   expect((await post()).status).toBe(200);
   lean = true;
   expect((await post()).status).toBe(200);
-  lean = false;
-  expect(toolsetsWith).toEqual([undefined, ['sandbox', 'volumes', 'runners']]);
+  // An org with browsers keeps the browser tools in its lean default.
+  browsers = true;
+  expect((await post()).status).toBe(200);
+  lean = false; browsers = false;
+  expect(toolsetsWith).toEqual([undefined, ['sandbox', 'volumes', 'runners'], ['sandbox', 'volumes', 'runners', 'browser']]);
+});
+
+test('a combination that registers no tool is a 400 that says so', async () => {
+  builtWith.length = 0;
+  for (const q of ['?permissions=write&toolsets=runners', '?permissions=exec&toolsets=secrets', '?permissions=solve&toolsets=sandbox']) {
+    const r = await post(q);
+    expect(r.status).toBe(400);
+    expect((await r.json() as { code: string }).code).toBe('no_tools');
+  }
+  expect(builtWith).toEqual([]);
+  expect((await post('?permissions=read&toolsets=secrets')).status).toBe(200);
 });
 
 test('?toolsets= picks areas, all restores every one, and it wins over the lean default', async () => {

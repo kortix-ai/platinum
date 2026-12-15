@@ -108,7 +108,7 @@ claude mcp add --transport http platinum https://api.platinum.dev/mcp
 
 Headless clients (CI, scripts) send a scoped API key instead: `Authorization: Bearer $PT_TOKEN`. The default grant registers 47 tools in the `read`, `exec` and `write` groups: exec, files, volumes and the browser tools. Omit a `sandbox_id` and `run_command`/`run_code` target one auto-managed default sandbox.
 
-Shape the tool list on the URL. `?permissions=` picks groups (`read`, `exec`, `write`, `manage`, `solve`); add `manage` to create and delete sandboxes, browsers, volumes and runners. `?toolsets=` picks product areas (`sandbox`, `volumes`, `browser`, `runners`, `secrets`; default all), so `?toolsets=sandbox,volumes` keeps the model's context small. To pin the agent to one sandbox, run the server locally: `pt login`, then `pt mcp init <claude|cursor|windsurf>`. Full guide: https://www.platinum.dev/docs/agents
+Shape the tool list on the URL. `?permissions=` picks groups (`read`, `exec`, `write`, `manage`, `solve`); add `manage` to create and delete sandboxes, browsers, volumes and runners. `?toolsets=` picks product areas (`sandbox`, `volumes`, `browser`, `runners`, `secrets`, or `all`), so `?toolsets=sandbox,volumes` keeps the model's context small. To pin the agent to one sandbox, run the server locally: `pt login`, then `pt mcp init <claude|cursor|windsurf>`. Full guide: https://www.platinum.dev/docs/agents
 
 ## Inference
 

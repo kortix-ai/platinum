@@ -20,3 +20,25 @@ export function toolsetOf(tool: string): Toolset {
   // run_command, run_code, fs_*, sandbox_* (create, list, delete, expose, egress), template_list.
   return 'sandbox';
 }
+
+/** The permission groups each toolset has tools in (toolsets.test.ts pins this to the real registrations). */
+export const TOOLSET_GROUPS: Record<Toolset, readonly string[]> = {
+  sandbox: ['read', 'exec', 'write', 'manage'],
+  volumes: ['read', 'write', 'manage'],
+  browser: ['read', 'exec', 'write', 'manage', 'solve'],
+  runners: ['read', 'exec', 'manage'],
+  secrets: ['read', 'manage'],
+};
+
+/** server.ts DEFAULT_PERMISSIONS, repeated here so this module stays import-free (toolsets.test.ts pins them equal). */
+export const DEFAULT_GROUPS: readonly string[] = ['read', 'exec', 'write'];
+
+/**
+ * Would a server built with these groups and toolsets register any tool? Undefined means the
+ * default for each. A server with no tool never answers tools/list (the MCP SDK sets up its tool
+ * handlers on the first registration), so a caller refuses such a combination instead.
+ */
+export function registersAnyTool(groups: readonly string[] | undefined, toolsets: readonly Toolset[] | undefined): boolean {
+  const g = new Set(groups ?? DEFAULT_GROUPS);
+  return (toolsets ?? ALL_TOOLSETS).some((t) => TOOLSET_GROUPS[t].some((p) => g.has(p)));
+}

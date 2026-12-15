@@ -2,7 +2,7 @@
 
 The check speaks JSON-RPC to the target's own MCP endpoint (POST /mcp). A request with the default
 groups (read, exec, write) must list browser_captcha_detect and not browser_captcha_solve; one with
-/mcp?permissions=read,exec,write,solve lists both; manage is refused there with a 400. A browser made
+/mcp?permissions=read,exec,write,solve lists both; an unknown group is refused with a 400. A browser made
 over REST serves, from inside its own guest on localhost, a page with Cloudflare's real Turnstile widget
 and Cloudflare's always-interactive test sitekey (it works on any hostname, never judges the visitor,
 and needs one click). The agent detects the widget unsolved, solves it with one click, and detects it

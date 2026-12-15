@@ -7,8 +7,8 @@
 
 import { discoveryApiUrl, publicApiUrl, publicApiUrlForHost } from './publicUrl';
 import { BrowserPool, buildServer, mcpFetch, Platinum, type CdpRoute, type Permission } from '../../../packages/mcp/src/server.ts';
-import { ALL_TOOLSETS, type Toolset } from '../../../packages/mcp/src/toolsets.ts';
-import { mcpHostedLeanDefaultEnabled } from './config';
+import { ALL_TOOLSETS, registersAnyTool, type Toolset } from '../../../packages/mcp/src/toolsets.ts';
+import { browsersEnabled, mcpHostedLeanDefaultEnabled } from './config';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { newMcpTransport } from './mcpTransport';
@@ -64,17 +64,20 @@ export function hostedPermissions(url: URL): { permissions?: Permission[]; error
 }
 
 /** The toolsets a request without ?toolsets= gets when the lean default is on (config.ts:
- *  flags.mcp_hosted_lean_default): browser and secret tools load on request. */
+ *  flags.mcp_hosted_lean_default): secret tools load on request, and browser tools are in it only for
+ *  an org that has browsers (the 22 browser tools were 45% of the list, and browsers are off for most). */
 export const LEAN_TOOLSETS: readonly Toolset[] = ['sandbox', 'volumes', 'runners'];
+export function leanToolsets(browsers: boolean): Toolset[] {
+  return browsers ? [...LEAN_TOOLSETS, 'browser'] : [...LEAN_TOOLSETS];
+}
 
 /**
- * The product areas `?toolsets=` asks for (comma-separated, or `all`): undefined for the default, or
- * why the value is refused. The default is every toolset, or LEAN_TOOLSETS for an org with the lean
- * default on.
+ * The product areas `?toolsets=` asks for (comma-separated, or `all`): undefined for every toolset,
+ * or why the value is refused. Without the parameter, `defaults` (undefined: every toolset).
  */
-export function hostedToolsets(url: URL, leanDefault: boolean): { toolsets?: Toolset[]; error?: string } {
+export function hostedToolsets(url: URL, defaults?: Toolset[]): { toolsets?: Toolset[]; error?: string } {
   const raw = url.searchParams.get('toolsets');
-  if (raw === null) return leanDefault ? { toolsets: [...LEAN_TOOLSETS] } : {};
+  if (raw === null) return defaults ? { toolsets: [...defaults] } : {};
   const parts = raw.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
   if (parts.length === 1 && parts[0] === 'all') return {};
   const bad = parts.filter((p) => !(ALL_TOOLSETS as readonly string[]).includes(p));
@@ -147,8 +150,19 @@ export async function handleMcpHttp(request: Request): Promise<Response> {
   const requestUrl = new URL(request.url);
   const groups = hostedPermissions(requestUrl);
   if (groups.error) return Response.json({ error: groups.error, code: 'invalid_permissions' }, { status: 400 });
-  const areas = hostedToolsets(requestUrl, mcpHostedLeanDefaultEnabled(auth.orgId));
+  const lean = mcpHostedLeanDefaultEnabled(auth.orgId)
+    ? leanToolsets(browsersEnabled(auth.orgId ?? '', auth.role === 'admin'))
+    : undefined;
+  const areas = hostedToolsets(requestUrl, lean);
   if (areas.error) return Response.json({ error: areas.error, code: 'invalid_toolsets' }, { status: 400 });
+  // A combination with no tool (e.g. ?permissions=write&toolsets=runners) would build a server that
+  // answers tools/list with Method not found; say why instead.
+  if (!registersAnyTool(groups.permissions, areas.toolsets)) {
+    return Response.json({
+      error: 'these permissions and toolsets register no tool: add a group or a toolset',
+      code: 'no_tools',
+    }, { status: 400 });
+  }
 
   // The tools call this control plane back at its own public URL. Unset, a
   // production control plane (TLS ends in front of it, so the request reads

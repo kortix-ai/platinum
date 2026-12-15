@@ -4,8 +4,9 @@ The target's own MCP endpoint (POST /mcp, mcpHttp.ts) registers tools by permiss
 (?permissions=) and, orthogonally, by product area (?toolsets=: sandbox, volumes, browser, runners,
 secrets, or all). This walks what a client configures and asserts the listed tools: an area alone
 lists only that area's tools, ?toolsets=all lists every area, manage is granted only when asked for,
-and a bad value is a 400 that names the valid ones. It also records how many bytes of tool
-definitions (description + input schema, what a model reads) the default and the lean set carry.
+a bad value is a 400 that names the valid ones, and a combination with no tool is a 400 (no_tools).
+It also records how many bytes of tool definitions (description + input schema, what a model reads)
+the default and the lean set carry.
 Nothing is created: tools/list only.
 """
 import json
@@ -76,3 +77,7 @@ def mcp_hosted_toolsets(ctx):
     code, b, _ = ctx.req("POST", "/mcp?toolsets=shell", msg, timeout=60, retry_503=False, headers=ACCEPT)
     if code != 400 or not isinstance(b, dict) or b.get("code") != "invalid_toolsets":
         raise Fail(f"?toolsets=shell -> {code}: {str(b)[:200]}")
+    # A combination with no tool is refused with a reason, not served as a server without tools/list.
+    code, b, _ = ctx.req("POST", "/mcp?permissions=write&toolsets=runners", msg, timeout=60, retry_503=False, headers=ACCEPT)
+    if code != 400 or not isinstance(b, dict) or b.get("code") != "no_tools":
+        raise Fail(f"?permissions=write&toolsets=runners -> {code}: {str(b)[:200]}")
