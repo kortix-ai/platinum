@@ -38,6 +38,10 @@ function assertResolves(href: string, where: string) {
     return;
   }
   if (path === '/docs') return;
+  if (path.startsWith('/blog/')) {   // a post is a Markdown file the blog route renders
+    assert.ok(existsSync(join(WEB, 'blog', `${path.slice('/blog/'.length)}.md`)), `${where}: ${href} has no blog post`);
+    return;
+  }
   if (isApiProxyPath(path)) return;   // /status is the API's page through the same-origin proxy
   assert.ok(existsSync(join(WEB, 'app', path.slice(1), 'page.tsx')), `${where}: ${href} has no page`);
 }
@@ -45,7 +49,7 @@ function assertResolves(href: string, where: string) {
 test('the header lists the five products in brand order, then the pages; the footer adds the rest', () => {
   assert.deepEqual(PRODUCTS.map((p) => p.label), ['Sandboxes', 'Volumes', 'Runners', 'AI Gateway', 'Browsers']);
   assert.deepEqual(headerLinks(true).map((l) => l.label), ['Pricing', 'Docs', 'Blog', 'Changelog', 'Contact']);
-  assert.deepEqual(footerColumns(true).map((c) => c.label), ['Products', 'Resources', 'Company', 'Legal']);
+  assert.deepEqual(footerColumns(true).map((c) => c.label), ['Products', 'Resources', 'Compare', 'Company', 'Legal']);
   assert.equal(SIGN_IN.href, '/dashboard#login');
   assert.equal(START.href, '/dashboard#signup');
   for (const l of [...PRODUCTS, ...headerLinks(true), ...footerColumns(true).flatMap((c) => c.links)]) assertResolves(l.href, l.label);

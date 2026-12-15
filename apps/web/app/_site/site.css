@@ -219,10 +219,10 @@ html[data-pt-theme='light'] .landing-root .pt-foot-status[data-level='major_outa
 @media (hover: hover) and (pointer: fine) { .landing-root .pt-foot-theme button:hover { color: var(--pt-100); } }
 
 @media (min-width: 768px) {
-  .landing-root .pt-site-foot-in { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .landing-root .pt-site-foot-in { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (min-width: 1024px) {
-  .landing-root .pt-site-foot-in { grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)); padding-top: 80px; padding-bottom: 72px; }
+  .landing-root .pt-site-foot-in { grid-template-columns: minmax(0, 1.5fr) repeat(5, minmax(0, 1fr)); padding-top: 80px; padding-bottom: 72px; }
   .landing-root .pt-site-foot-brand { grid-column: auto; min-height: 100%; }
 }
 /* the base row's hairline runs the full width; its contents stay in the column */
