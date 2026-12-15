@@ -3,7 +3,7 @@
   "feature": "browser-burst-vcpus",
   "pr": 4614,
   "commit": "f7619be84636b35d9ec8ef78479d17b96906694d",
-  "claim": "A browserBurstVcpus 4 org's browser restores its template's 4 vCPU capture, charged as 2: Dev create to CDP-ready p50 2304 to 1510 ms, p90 2780 to 1687 ms.",
+  "claim": "The browser burst capture and payload (Dev stand-in on main, 4 vCPU capture, charged as 2): browser create to CDP-ready p50 2304 to 1510 ms, p90 2780 to 1687 ms.",
   "metrics": [
     {
       "name": "browser create to CDP-ready (POST /v1/browsers, then playwright connectOverCDP), p50, all hosts",
@@ -85,7 +85,8 @@
       "kind": "integration",
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55461/platinum_test (Postgres 16, migrated as CI does) bun test ./src/orgOverridePatch.int.test.ts (bun 1.4.2): 10 pass",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "On main browserBurstVcpus is not a patchable field: the PATCH refuses it as unknown, not with the range error the test expects, and a no-op grant at or under a 4 vCPU browser org's size is not refused."
     },
     {
       "id": "verify/giga/checks_browser_burst_vcpus.py::browsers.burst_vcpus",
@@ -102,13 +103,6 @@
       "result": "pass",
       "detail": "Dev runs main (0d0c3a880) until this merges, so the on arm used a stand-in giving the same capture and payload: the bench org's sandboxBurstVcpus 4 with the headless browser template as its default template. Main's baker baked stateful-tpl_01M9TY35HSYA6NRYS77KKVFHCY-vcpu4 (page cache kept) on both hosts holding the plain capture; on-arm browsers read nproc 4 and cpu 2 (24 of 24), off-arm nproc 2 (24 of 24); no create failed. Overrides put back after.",
       "source": "scratchpad devab.sh/devab2.sh log devab1.log and devab1-*.jsonl; the Dev control plane's /internal/admin/org-overrides readback after each PATCH"
-    },
-    {
-      "kind": "ci",
-      "commit": "f7619be84636b35d9ec8ef78479d17b96906694d",
-      "result": "pass",
-      "detail": "On this commit, run locally with the pinned tools: apps/api tsc --noEmit exits 0; browser and sandbox burst unit tests, the warm pool guard and unit tests pass; integration on a migrated Postgres 16: sandboxes.burstVcpus (8), orgOverridePatch (10), seedBaker retention/crossorg/owner/pagecache (23), restore cold fallback (4), fewer round trips (11), coldbootran (2), warmPool int/fastClaim/keeper (34) pass; bun 1.3.14 test infra/ci passes; 181 giga test modules pass.",
-      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit"
     }
   ],
   "not_measured": [

@@ -162,7 +162,8 @@ export function poolClass(orgId: string, b: PoolBucket, templateId: string, regi
     vcpu: browserVcpuFor(orgId),
     // The org's browser burst vCPUs (config.ts browserBurstVcpusFor): a fill restores the burst capture under
     // the grant (api/sandboxes.ts reads it), so a grant or a revoke retires what was filled before it. A key of its
-    // own only where granted, so every other org's keys stay as they were.
+    // own only where granted, so every other org's keys stay as they were. It keys the grant, not what a fill got: a
+    // fill before its host has the burst capture, or in a create storm, is a plain browser under this key.
     ...(browserBurstVcpusFor(orgId) ? { burst: browserBurstVcpusFor(orgId) } : {}),
     // Chromium's back/forward cache (image.ts BFCACHE_ENV): a pooled browser started with it or without it.
     ...(browserBackForwardCacheEnabled(orgId) ? { bf: 1 } : {}),
