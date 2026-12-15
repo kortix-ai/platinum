@@ -130,12 +130,14 @@ def sandbox_burst_vcpus(ctx):
         # The plain capture first: a 1 vCPU restore before the grant.
         sid, _, _ = _restored(ctx, name, 1, clock() + BAKE_WAIT_S, MAX_CREATES[0])
         ctx.delete(sid)
-        granted = True  # before the PATCH: a grant whose answer is lost is still put back
-        try:
-            old = _patch(ctx, admin, org, {"set": {FIELD: BURST}}).get("old") or {}
-        except Fail:
+        granted = True  # before the PATCH: a grant whose answer is lost (code 0, a 5xx) is still put back
+        code, b, _ = ctx.req("PATCH", f"/internal/admin/org-overrides/{g.q(org)}", {"set": {FIELD: BURST}},
+                             retry_503=False, headers={"Authorization": f"Bearer {admin}"})
+        if 400 <= code < 500:
             granted = False  # refused with an answer: nothing was set, and a grant the org had stays
-            raise
+        if code != 200 or not isinstance(b, dict):
+            raise Fail(f"PATCH /internal/admin/org-overrides/{org} set {FIELD} -> {code}: {str(b)[:200]}")
+        old = b.get("old") or {}
         _sleep(SETTLE_S)
         sid, waited, tries = _restored(ctx, name, BURST, clock() + BAKE_WAIT_S, MAX_CREATES[1])
         ctx.metric("burst_vcpus_bake_wait_ms", round(waited))

@@ -119,15 +119,21 @@ class BurstVcpusCheck(unittest.TestCase):
         ctx = FakeCtx(self.admin, lambda n: 1)
         real = ctx.req
 
-        def lossy(method, path, body=None, **kw):
-            if method == "PATCH" and body == {"set": {"sandboxBurstVcpus": 2}}:
-                ctx.patches.append(body)
-                raise TimeoutError("the answer was lost")
-            return real(method, path, body, **kw)
-        ctx.req = lossy
-        with self.assertRaises(TimeoutError):
-            REGISTRY["sandbox.burst_vcpus"].fn(ctx)
-        self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstVcpus"]})
+        for lost in ("raise", 0, 502):
+            ctx = FakeCtx(self.admin, lambda n: 1)
+            real = ctx.req
+
+            def lossy(method, path, body=None, lost=lost, ctx=ctx, real=real, **kw):
+                if method == "PATCH" and body == {"set": {"sandboxBurstVcpus": 2}}:
+                    ctx.patches.append(body)
+                    if lost == "raise":
+                        raise TimeoutError("the answer was lost")
+                    return lost, {}, 5  # core._req's code 0 on a timeout, or a gateway error
+                return real(method, path, body, **kw)
+            ctx.req = lossy
+            with self.assertRaises((TimeoutError, c.Fail)):
+                REGISTRY["sandbox.burst_vcpus"].fn(ctx)
+            self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstVcpus"]}, lost)
 
     def test_hosts_without_cpu_burst_v_skip(self):
         ctx = FakeCtx(self.admin, lambda n: 1)

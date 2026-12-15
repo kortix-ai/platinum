@@ -934,6 +934,9 @@ export async function pageCacheRebakeStep(
     if (now - removedAt < PAGE_CACHE_DROP_MAX_WAIT_MS && await restorePendingOn(hostId, name)) return 'skip';
     pageCacheRemovedAt.delete(k);
     await removeFromHostInventory(hostId, name, inv);
+    // The host drops the capture's burst captures with it (host-agent burstCaptureNames): out of the inventory
+    // too, so this pass never adopts them as built before the host's next report.
+    for (const b of [...(inv?.names ?? [])]) if (b.startsWith(`${name}-vcpu`)) await removeFromHostInventory(hostId, b, inv);
     await enqueueHostCommand({
       hostId, sandboxId: null,
       op: 'template.drop_snapshot',
