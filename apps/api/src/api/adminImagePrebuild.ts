@@ -57,7 +57,7 @@ import {
   readInlineTemplate, resolveImageSpecToTemplate,
 } from './templates';
 
-/** The longest a call may wait for the build: with the registry check (15 s at most) it stays under the edge's 100 s. */
+/** The longest a call may wait for the build: with the registry check (PROBE_DEADLINE_MS) it stays under the edge's 100 s. */
 export const PREBUILD_WAIT_MAX_S = 60;
 
 const Body = z.object({
@@ -141,6 +141,11 @@ export function makeAdminImagePrebuildRoute(deps: PrebuildDeps = DEPS) {
     const floating = floatingImageRefusal(image);
     if (floating) return refuse(400, floating.code, floating.error, { rejected: image }, image);
 
+    const waitMs = (body.wait_s ?? 0) * 1000;
+    // The registry check (PROBE_DEADLINE_MS) and a held wait together outlive the server's 60 s idle timeout:
+    // suspend it, as the create's inline build does, for every answer from here.
+    const restoreIdle = waitMs > 0 ? suspendServerIdleTimeout(c.env, c.req.raw) : () => {};
+    try {
     const pull = await deps.pull(image);
     if (pull.public === false) {
       return refuse(422, 'image_not_public', `${pull.reason}. Platinum holds no registry credentials for any organization, so a build host could not pull it.`, { image, registry_status: pull.status }, image);
@@ -162,9 +167,6 @@ export function makeAdminImagePrebuildRoute(deps: PrebuildDeps = DEPS) {
       }, 422);
     }
     const started = !before || before.state === 'failed';
-    const waitMs = (body.wait_s ?? 0) * 1000;
-    // A held wait outlives the server's 60 s idle timeout otherwise (as the create's inline build does).
-    const restoreIdle = waitMs > 0 ? suspendServerIdleTimeout(c.env, c.req.raw) : () => {};
     let templateId: string, built: boolean, pending = false;
     try {
       ({ templateId, built } = await deps.resolve(spec, caller, { waitTimeoutMs: waitMs, read: Promise.resolve(read) }));
@@ -188,8 +190,6 @@ export function makeAdminImagePrebuildRoute(deps: PrebuildDeps = DEPS) {
           code: quota ? 'template_quota_exceeded' : 'image_build_unavailable', detail: message.slice(0, 500), retryable: !quota,
         }, quota ? 409 : 503);
       }
-    } finally {
-      restoreIdle(false);
     }
     const [row] = await db.select({ name: templates.name, state: templates.state, capture: templates.capture })
       .from(templates).where(and(eq(templates.id, templateId), eq(templates.orgId, orgId))).limit(1);
@@ -202,6 +202,9 @@ export function makeAdminImagePrebuildRoute(deps: PrebuildDeps = DEPS) {
     };
     await record('ok', { image, region, state, started, name: out.name }, templateId);
     return c.json(out, state === 'ready' ? 200 : 202);
+    } finally {
+      restoreIdle(false);
+    }
   });
 }
 

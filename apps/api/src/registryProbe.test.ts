@@ -90,6 +90,20 @@ describe('anonymousPull', () => {
       expect(bad.calls).toHaveLength(1);
     }
   });
+  test('the token never follows a redirect to another origin', async () => {
+    const r = registry((auth, url) => {
+      if (url.startsWith('https://registry.example.io/')) return auth ? new Response(null, { status: 307, headers: { location: 'https://blobs.example.io/m' } }) : challenge();
+      return auth ? new Response(null, { status: 400 }) : new Response(null, { status: 200 });
+    });
+    expect(await anonymousPull('registry.example.io/team/img:1.0', r.f)).toEqual({ public: true });
+    expect(r.calls.at(-1)).toMatchObject({ url: 'https://blobs.example.io/m', auth: null });
+  });
+  test('one deadline for the whole probe: a registry that never answers is unknown within it', async () => {
+    const t0 = Date.now();
+    const answer = await anonymousPull('registry.example.io/team/img:1.0', () => new Promise<Response>(() => {}), 200);
+    expect(answer.public).toBeNull();
+    expect(Date.now() - t0).toBeLessThan(2_000);
+  });
   test('refusedRegistryHost and bearerChallenge', () => {
     expect(refusedRegistryHost('registry-1.docker.io')).toBe(false);
     expect(refusedRegistryHost('ghcr.io')).toBe(false);

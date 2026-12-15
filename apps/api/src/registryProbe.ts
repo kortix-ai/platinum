@@ -38,8 +38,8 @@ const MANIFEST_ACCEPT = [
 /** Registries whose API answers on another host than the one in the image name. */
 const DOCKER_HUB = new Set(['docker.io', 'index.docker.io', 'registry-1.docker.io']);
 const MAX_HOPS = 4;
-/** Per request: three requests at most (manifest, token, manifest) plus redirects stay well under a minute. */
-export const PROBE_REQUEST_TIMEOUT_MS = 5_000;
+/** The whole probe (name lookups, the token, every redirect) answers within this, or is unknown. */
+export const PROBE_DEADLINE_MS = 15_000;
 
 export type ParsedRef = { registry: string; apiHost: string; repo: string; reference: string };
 
@@ -89,31 +89,49 @@ export function bearerChallenge(header: string | null): Record<string, string> |
 export type Fetch = (url: string, init: { method: string; headers?: Record<string, string>; timeoutMs?: number }) => Promise<Response>;
 const PINNED: Fetch = (url, init) => pinnedFetch(url, init);
 
-/** One request, its redirects followed by hand (each hop vetted by `fetchImpl`), a redirect to plain http refused. */
-async function follow(fetchImpl: Fetch, url: string, init: { method: string; headers?: Record<string, string> }, timeoutMs: number): Promise<Response> {
+/** One request, its redirects followed by hand (each hop vetted by `fetchImpl`), a redirect to plain http refused.
+ *  Every hop gets what is left of the probe's one deadline. The token goes only to the origin it was asked for. */
+async function follow(fetchImpl: Fetch, url: string, init: { method: string; headers?: Record<string, string> }, deadline: number): Promise<Response> {
   let current = url;
+  let headers = init.headers;
   for (let hop = 0; hop <= MAX_HOPS; hop++) {
-    const r = await fetchImpl(current, { ...init, timeoutMs });
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('timed out');
+    const r = await fetchImpl(current, { method: init.method, headers, timeoutMs: left });
     if (r.status < 300 || r.status >= 400) return r;
     const loc = r.headers.get('location');
     if (!loc) return r;
     const next = new URL(loc, current);
     if (next.protocol !== 'https:') throw new Error(`redirected to a non-https URL (${next.protocol})`);
     if (refusedRegistryHost(next.host)) throw new Error(`redirected to a host this control plane does not call (${next.hostname})`);
+    if (next.origin !== new URL(current).origin && headers?.authorization) {
+      const { authorization: _drop, ...rest } = headers;
+      headers = rest;
+    }
     current = next.toString();
   }
   throw new Error(`more than ${MAX_HOPS} redirects`);
 }
 
-/** Whether an anonymous client can pull `ref`'s manifest. Never throws. */
-export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, timeoutMs = PROBE_REQUEST_TIMEOUT_MS): Promise<PullAnswer> {
+/** Whether an anonymous client can pull `ref`'s manifest, within `deadlineMs` in all (a name lookup has no timeout of
+ *  its own, so the whole probe races the deadline). Never throws. */
+export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, deadlineMs = PROBE_DEADLINE_MS): Promise<PullAnswer> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<PullAnswer>((resolve) => {
+    timer = setTimeout(() => resolve({ public: null, reason: `the registry did not answer within ${deadlineMs} ms` }), deadlineMs);
+  });
+  try { return await Promise.race([probe(ref, fetchImpl, Date.now() + deadlineMs), late]); }
+  finally { clearTimeout(timer); }
+}
+
+async function probe(ref: string, fetchImpl: Fetch, deadline: number): Promise<PullAnswer> {
   const p = parseImageRef(ref);
   if (!p) return { public: false, status: 400, reason: `not an image reference: ${ref}` };
   if (refusedRegistryHost(p.apiHost)) return { public: false, status: 400, reason: `registry ${p.registry} is not a public registry host` };
   const manifest = `https://${p.apiHost}/v2/${p.repo}/manifests/${p.reference}`;
   const head = (token?: string) => follow(fetchImpl, manifest, {
     method: 'HEAD', headers: { accept: MANIFEST_ACCEPT, ...(token ? { authorization: `Bearer ${token}` } : {}) },
-  }, timeoutMs);
+  }, deadline);
   try {
     let r = await head();
     if (r.status === 401) {
@@ -124,7 +142,7 @@ export async function anonymousPull(ref: string, fetchImpl: Fetch = PINNED, time
       if (realm.protocol !== 'https:' || refusedRegistryHost(realm.host)) return { public: null, reason: `${p.registry} named a token realm this control plane does not call: ${realm.host}` };
       if (ch.service) realm.searchParams.set('service', ch.service);
       realm.searchParams.set('scope', `repository:${p.repo}:pull`);
-      const t = await follow(fetchImpl, realm.toString(), { method: 'GET' }, timeoutMs);
+      const t = await follow(fetchImpl, realm.toString(), { method: 'GET' }, deadline);
       if (t.status === 401 || t.status === 403) return { public: false, status: t.status, reason: `${p.registry} gives no anonymous token for ${p.repo}` };
       if (!t.ok) return { public: null, reason: `${p.registry} token endpoint answered ${t.status}` };
       const body = await t.json().catch(() => null) as { token?: unknown; access_token?: unknown } | null;
