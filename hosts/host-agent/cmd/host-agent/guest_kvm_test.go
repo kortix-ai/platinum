@@ -6,12 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The baseline loads the CPU's kvm module when /dev/kvm is missing, only with
 // the flag on, and never fails.
 func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
-	for _, tool := range []string{"sh", "grep", "ln"} {
+	for _, tool := range []string{"sh", "grep", "ln", "sleep"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("no " + tool)
 		}
@@ -34,6 +35,11 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		haveKVM  bool   // /dev/kvm before the baseline
 		loadMade bool   // a load makes /dev/kvm
 		loadRC   int
+		uptime   string // /proc/uptime ("" leaves the file out)
+		kmodDisk bool   // a disk with serial pt-kmod is attached
+		// nameLoaderAfter: kernel.modprobe becomes pt-modprobe this long after
+		// the baseline starts (invm-agent's module disk setup on a cold boot).
+		nameLoaderAfter time.Duration
 	}
 	// run executes the whole guest baseline on a fake root and returns its
 	// output and each loader call as "<loader> <args>".
@@ -53,6 +59,13 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		write("proc/cpuinfo", g.cpuinfo, 0o644)
 		if g.loader != "" {
 			write("proc/sys/kernel/modprobe", g.loader+"\n", 0o644)
+		}
+		if g.uptime != "" {
+			write("proc/uptime", g.uptime+"\n", 0o644)
+		}
+		write("sys/block/vda/serial", "1792053786349", 0o644)
+		if g.kmodDisk {
+			write("sys/block/vdb/serial", guestKmodSerial, 0o644)
 		}
 		if err := os.MkdirAll(filepath.Join(root, "dev"), 0o755); err != nil {
 			t.Fatal(err)
@@ -76,6 +89,12 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		}
 		cmd := exec.Command("sh", "-c", guestBaselineScript(""))
 		cmd.Env = append(os.Environ(), "PT_BASELINE_ROOT="+root, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		if g.nameLoaderAfter > 0 {
+			name := time.AfterFunc(g.nameLoaderAfter, func() {
+				_ = os.WriteFile(filepath.Join(root, "proc/sys/kernel/modprobe"), []byte(ptModprobe+"\n"), 0o644)
+			})
+			defer name.Stop()
+		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("baseline: %v\n%s", err, out)
@@ -101,18 +120,16 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 			t.Fatalf("acted: loader calls %q, out:\n%s", calls, out)
 		}
 	}
-	const ptModprobe = "/usr/local/bin/pt-modprobe"
-
 	t.Run("on: svm loads kvm_amd with the kernel's loader and reports /dev/kvm", func(t *testing.T) {
 		out, calls := run(t, guest{flag: true, cpuinfo: amd, loader: ptModprobe, loadMade: true})
-		one(t, calls, "pt-modprobe kvm_amd")
+		one(t, calls, "pt-modprobe -q -- kvm_amd")
 		if strings.Count(out, "kvm on: kvm_amd\n") != 1 {
 			t.Fatalf("no single change line:\n%s", out)
 		}
 	})
 	t.Run("on: vmx loads kvm_intel; the vmx flags line is not the flags line", func(t *testing.T) {
 		out, calls := run(t, guest{flag: true, cpuinfo: intel, loader: ptModprobe, loadMade: true})
-		one(t, calls, "pt-modprobe kvm_intel")
+		one(t, calls, "pt-modprobe -q -- kvm_intel")
 		if !strings.Contains(out, "kvm on: kvm_intel") {
 			t.Fatalf("no change line:\n%s", out)
 		}
@@ -122,7 +139,7 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 	})
 	t.Run("on: svm as the last flag still counts, svm_lock alone does not", func(t *testing.T) {
 		_, calls := run(t, guest{flag: true, cpuinfo: "flags\t\t: fpu lm svm\n", loader: ptModprobe, loadMade: true})
-		one(t, calls, "pt-modprobe kvm_amd")
+		one(t, calls, "pt-modprobe -q -- kvm_amd")
 		out, calls := run(t, guest{flag: true, cpuinfo: "flags\t\t: fpu lm svm_lock vmxe\n", loader: ptModprobe, loadMade: true})
 		none(t, out, calls)
 	})
@@ -139,7 +156,7 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 	t.Run("on: no kernel loader, or one that is not there, falls back to modprobe on PATH", func(t *testing.T) {
 		for _, loader := range []string{"", "/sbin/modprobe", "modprobe"} {
 			out, calls := run(t, guest{flag: true, cpuinfo: amd, loader: loader, loadMade: true})
-			one(t, calls, "modprobe kvm_amd")
+			one(t, calls, "modprobe -q -- kvm_amd")
 			if !strings.Contains(out, "kvm on: kvm_amd") {
 				t.Fatalf("loader %q: no change line:\n%s", loader, out)
 			}
@@ -147,16 +164,45 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 	})
 	t.Run("on: a failed load reports nothing and the baseline still exits 0", func(t *testing.T) {
 		out, calls := run(t, guest{flag: true, cpuinfo: amd, loader: ptModprobe, loadRC: 1})
-		one(t, calls, "pt-modprobe kvm_amd")
+		one(t, calls, "pt-modprobe -q -- kvm_amd")
 		if strings.Contains(out, "kvm") {
 			t.Fatalf("reported a load that failed:\n%s", out)
 		}
 	})
 	t.Run("on: a load that makes no /dev/kvm reports nothing", func(t *testing.T) {
 		out, calls := run(t, guest{flag: true, cpuinfo: intel, loader: ptModprobe})
-		one(t, calls, "pt-modprobe kvm_intel")
+		one(t, calls, "pt-modprobe -q -- kvm_intel")
 		if strings.Contains(out, "kvm") {
 			t.Fatalf("reported /dev/kvm that is not there:\n%s", out)
+		}
+	})
+	t.Run("on: a cold boot waits for the agent to name pt-modprobe while the module disk is attached", func(t *testing.T) {
+		out, calls := run(t, guest{flag: true, cpuinfo: amd, loader: "/sbin/modprobe", uptime: "4.12 3.80", kmodDisk: true,
+			nameLoaderAfter: 300 * time.Millisecond, loadMade: true})
+		one(t, calls, "pt-modprobe -q -- kvm_amd")
+		if !strings.Contains(out, "kvm on: kvm_amd") {
+			t.Fatalf("no change line:\n%s", out)
+		}
+	})
+	t.Run("on: the wait is bounded, and only a fresh boot with the module disk waits", func(t *testing.T) {
+		for _, c := range []struct {
+			name       string
+			g          guest
+			min, under time.Duration
+		}{
+			{"never named", guest{uptime: "4.12 3.80", kmodDisk: true}, 1500 * time.Millisecond, 6 * time.Second},
+			{"no module disk", guest{uptime: "4.12 3.80"}, 0, time.Second},
+			{"booted long ago", guest{uptime: "600.50 590.00", kmodDisk: true}, 0, time.Second},
+			{"no uptime", guest{kmodDisk: true}, 0, time.Second},
+		} {
+			c.g.flag, c.g.cpuinfo, c.g.loader, c.g.loadMade = true, amd, "/sbin/modprobe", true
+			start := time.Now()
+			out, calls := run(t, c.g)
+			took := time.Since(start)
+			one(t, calls, "modprobe -q -- kvm_amd")
+			if took < c.min || took > c.under || !strings.Contains(out, "kvm on: kvm_amd") {
+				t.Fatalf("%s: took %v (want %v-%v), out:\n%s", c.name, took, c.min, c.under, out)
+			}
 		}
 	})
 	t.Run("off: nothing is loaded", func(t *testing.T) {

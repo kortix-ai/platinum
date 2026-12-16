@@ -59,14 +59,18 @@ class KvmSources(unittest.TestCase):
 
 class FakeGuest:
     """A guest whose kvm module the host agent's baseline loads at each create and start: `agent` is "follows" (this
-    change), "ignores" (an agent without it) or "novirt" (a CPU without svm or vmx)."""
+    change), "ignores" (an agent without it), "novirt" (a CPU without svm or vmx) or "carried" (a template captured
+    with the module loaded: every create has it, whatever the flag)."""
 
     def __init__(self, agent):
-        self.agent, self.loaded = agent, False
+        self.agent, self.loaded, self.mark = agent, agent == "carried", False
 
     def baseline(self, flag):
         if self.agent == "follows" and flag:
             self.loaded = True
+
+    def boot(self):
+        self.mark, self.loaded = False, self.agent == "carried"
 
     def probe(self):
         if self.agent == "novirt":
@@ -75,20 +79,23 @@ class FakeGuest:
 
 
 class FakeCtx:
-    """The parts of core.Ctx the check uses: a control plane holding the flag and one guest per create."""
+    """The parts of core.Ctx the check uses: a control plane holding the flag and one guest per create. Every
+    request and delete is logged in `calls`, in order."""
 
     def __init__(self, admin_file, agent, flag=False, name="lane", api="http://10.0.0.1:3000"):
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "name": name, "api": api})()
         self.agent, self.flag = agent, flag
-        self.calls, self.metrics, self.notes, self.guests, self.sandboxes, self.deleted = [], {}, [], {}, [], []
-        self.delete_codes = []
+        self.calls, self.metrics, self.notes, self.guests, self.sandboxes = [], {}, [], {}, []
+        self.delete_codes, self.put_answer = [], 200
 
     def req(self, method, path, body=None, **kw):
         self.calls.append((method, path))
         if method == "GET" and path == "/internal/admin/config.json":
             return 200, {"config": [{"key": "flags.other", "value": True}, {"key": s.FLAG, "value": self.flag}]}, 5
         if method == "PUT" and path == f"/internal/admin/config/{s.FLAG}":
-            old, self.flag = self.flag, body["value"]
+            old, self.flag = self.flag, body["value"]  # it commits, whatever the answer says
+            if self.put_answer != 200:
+                return self.put_answer, {"error": "upstream"}, 5
             return 200, {"ok": True, "old": old, "value": self.flag}, 5
         if method == "DELETE" and path == f"/internal/admin/config/{s.FLAG}":
             code = self.delete_codes.pop(0) if self.delete_codes else 200
@@ -105,8 +112,14 @@ class FakeCtx:
         return sid, 900
 
     def exec(self, sid, cmd, timeout_ms=60000):
+        guest = self.guests[sid]
+        if cmd == s.MARK:
+            guest.mark = True
+            return "marked\n", 0, 5.0
+        if cmd == s.MARKED:
+            return ("kept" if guest.mark else "gone") + "\n", 0, 5.0
         assert cmd == s.PROBE
-        return self.guests[sid].probe(), 0, 50.0
+        return guest.probe(), 0, 50.0
 
     def metric(self, name, value):
         self.metrics[name] = value
@@ -115,11 +128,14 @@ class FakeCtx:
         self.notes.append(msg)
 
     def delete(self, sid):
-        self.deleted.append(sid)
+        self.calls.append(("delete", sid))
         self.sandboxes.remove(sid)
 
     def cleanup_phase(self):
         return contextlib.nullcontext()
+
+
+FLAG_PATH = f"/internal/admin/config/{s.FLAG}"
 
 
 class KvmCheckRun(unittest.TestCase):
@@ -138,7 +154,10 @@ class KvmCheckRun(unittest.TestCase):
             ctx.stopped = sid
 
         def start(ctx, sid):
-            ctx.guests[sid].baseline(ctx.flag)  # a resume or boot runs the baseline
+            guest = ctx.guests[sid]
+            if getattr(ctx, "fresh_boot", False):  # a disk-only stop: the start boots afresh
+                guest.boot()
+            guest.baseline(ctx.flag)  # a resume or boot runs the baseline
         s.g.stop, s.g.start = stop, start
 
     def tearDown(self):
@@ -150,19 +169,28 @@ class KvmCheckRun(unittest.TestCase):
         except Exception as e:  # noqa: BLE001 - the verdict under test
             return None, e
 
-    def puts(self, ctx):
-        return [c for c in ctx.calls if c[0] in ("PUT", "DELETE")]
+    def flag_calls(self, ctx):
+        return [c[0] for c in ctx.calls if c[0] in ("PUT", "DELETE")]
 
-    def test_this_agent_passes_and_turns_the_flag_off_again(self):
+    def test_this_agent_passes_and_turns_the_flag_off_before_the_deletes(self):
         ctx = FakeCtx(self.admin, "follows")
         _, err = self.run_check(ctx)
         self.assertIsNone(err)
-        self.assertEqual(self.puts(ctx), [("PUT", f"/internal/admin/config/{s.FLAG}"),
-                                          ("DELETE", f"/internal/admin/config/{s.FLAG}")])
+        self.assertEqual(self.flag_calls(ctx), ["PUT", "DELETE"])
         self.assertIs(ctx.flag, False)
-        self.assertEqual((ctx.metrics["flag_old"], ctx.metrics["create_cpu"], ctx.metrics["create_dev_kvm"],
-                          ctx.metrics["start_dev_kvm"]), (False, "vmx", "a:e8", "a:e8"))
-        self.assertEqual((ctx.sandboxes, ctx.deleted), ([], ["sbx_T1"]))
+        self.assertEqual(ctx.calls[-3:], [("DELETE", FLAG_PATH), ("delete", "sbx_T1"), ("delete", "sbx_T2")])
+        self.assertEqual((ctx.metrics["flag_old"], ctx.metrics["off_dev_kvm"], ctx.metrics["create_cpu"],
+                          ctx.metrics["create_dev_kvm"], ctx.metrics["start_dev_kvm"],
+                          ctx.metrics["start_resumed_from_memory"]), (False, "none", "vmx", "a:e8", "a:e8", True))
+        self.assertEqual((ctx.sandboxes, ctx.notes), ([], []))
+
+    def test_a_start_that_boots_runs_the_baseline_again(self):
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.fresh_boot = True
+        _, err = self.run_check(ctx)
+        self.assertIsNone(err)
+        self.assertIs(ctx.metrics["start_resumed_from_memory"], False)
+        self.assertEqual(ctx.metrics["start_dev_kvm"], "a:e8")
 
     def test_an_agent_that_ignores_the_flag_fails(self):
         ctx = FakeCtx(self.admin, "ignores")
@@ -171,6 +199,13 @@ class KvmCheckRun(unittest.TestCase):
         self.assertIn("create: no /dev/kvm although the CPU has vmx", str(err))
         self.assertIs(ctx.flag, False)
         self.assertEqual(ctx.sandboxes, [])
+
+    def test_a_template_that_carries_the_module_is_noted(self):
+        ctx = FakeCtx(self.admin, "carried")
+        _, err = self.run_check(ctx)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics["off_dev_kvm"], "char")
+        self.assertIn("does not discriminate", " ".join(ctx.notes))
 
     def test_a_cpu_without_virtualization_skips(self):
         ctx = FakeCtx(self.admin, "novirt")
@@ -184,19 +219,20 @@ class KvmCheckRun(unittest.TestCase):
         ctx = FakeCtx(self.admin, "follows", flag=True)
         _, err = self.run_check(ctx)
         self.assertIsNone(err)
-        self.assertEqual(self.puts(ctx), [])
+        self.assertEqual(self.flag_calls(ctx), [])
         self.assertIs(ctx.flag, True)
+        self.assertNotIn("off_dev_kvm", ctx.metrics)
 
     def test_production_never_changes_the_flag(self):
         ctx = FakeCtx(self.admin, "follows", name="prod-us", api="https://api.platinum.dev")
         _, err = self.run_check(ctx)
         self.assertIsInstance(err, s.Skip)
         self.assertIn("never changes a production flag", str(err))
-        self.assertEqual((self.puts(ctx), ctx.guests), ([], {}))
+        self.assertEqual((self.flag_calls(ctx), ctx.guests), ([], {}))
         ctx = FakeCtx(self.admin, "follows", flag=True, name="prod-us", api="https://api.platinum.dev")
         _, err = self.run_check(ctx)
         self.assertIsNone(err)
-        self.assertEqual(self.puts(ctx), [])
+        self.assertEqual(self.flag_calls(ctx), [])
 
     def test_no_operator_key_skips_without_a_call(self):
         ctx = FakeCtx(os.path.join(tempfile.mkdtemp(), "missing"), "follows")
@@ -204,18 +240,36 @@ class KvmCheckRun(unittest.TestCase):
         self.assertIsInstance(err, s.Skip)
         self.assertEqual((ctx.calls, ctx.guests), ([], {}))
 
+    def test_a_put_whose_answer_is_lost_is_undone(self):
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.put_answer = 503
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("PUT", str(err))
+        self.assertEqual(self.flag_calls(ctx), ["PUT", "DELETE"])
+        self.assertIs(ctx.flag, False)
+        self.assertEqual(ctx.sandboxes, [])
+
     def test_a_flag_that_cannot_be_turned_off_fails_after_retries(self):
         ctx = FakeCtx(self.admin, "follows")
         ctx.delete_codes = [503, 503, 503]
         _, err = self.run_check(ctx)
         self.assertIsInstance(err, s.Fail)
         self.assertIn("was not put back off", str(err))
-        self.assertEqual(len([c for c in ctx.calls if c[0] == "DELETE"]), 3)
+        self.assertEqual(self.flag_calls(ctx), ["PUT", "DELETE", "DELETE", "DELETE"])
+        self.assertEqual(ctx.sandboxes, [])
         ctx = FakeCtx(self.admin, "follows")
         ctx.delete_codes = [503, 200]
         _, err = self.run_check(ctx)
         self.assertIsNone(err)
         self.assertIs(ctx.flag, False)
+
+    def test_a_skip_never_hides_a_flag_left_on(self):
+        ctx = FakeCtx(self.admin, "novirt")
+        ctx.delete_codes = [503, 503, 503]
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("was not put back off", str(err))
 
 
 if __name__ == "__main__":

@@ -29,14 +29,17 @@ import (
 // fails on it. /dev/kvm is the kernel's default, root only (0600), as a root
 // `modprobe` leaves it.
 //
-// Cost: a load took 126-162 ms in a 1 vCPU Dev guest (n=5), once per boot,
-// restore or resume of a guest without the module, in the baseline's
-// background exec; with /dev/kvm there the step is one test. The modules hold
-// 1.9 MB of guest memory (kvm_intel, kvm and irqbypass on Dev). The guest
-// kernel (6.8, no kvm.enable_virt_at_load) turns virtualization on in a CPU
-// only while a VM exists, so a loaded module with no VM running adds nothing
-// else to a snapshot: a Dev guest stopped and started from memory with it
-// loaded still created a VM and a vCPU through /dev/kvm.
+// Cost: a load took 126-162 ms of the guest's CPU in a 1 vCPU Dev guest
+// (n=5), once per boot, restore or resume of a guest without the module (so
+// every create from a template captured without it), in the baseline's
+// background exec beside the create's first commands; with /dev/kvm there the
+// step is one test. The modules hold 1.9 MB of guest memory (kvm_intel, kvm
+// and irqbypass on Dev). The guest kernel (6.8, no kvm.enable_virt_at_load)
+// turns virtualization on in a CPU only while a VM exists, so a loaded module
+// with no VM running adds nothing else to a snapshot: a Dev guest stopped and
+// started from memory with it loaded still created a VM and a vCPU through
+// /dev/kvm. A nested VM that is running still does not survive a stop and
+// start or a restore (docs/LIMITATIONS.md), as when a user loads the module.
 //
 // Off (or before the first heartbeat) nothing is loaded, and nothing is ever
 // unloaded: a guest that has the module keeps it until its next cold boot, and
@@ -58,10 +61,28 @@ func noteGuestKVM(v *bool) {
 	}
 }
 
+// ptModprobe is the loader invm-agent names in kernel.modprobe once the host's
+// module disk (serial guestKmodSerial) is mounted (invm-agent modprobe.go
+// modprobeLink).
+const ptModprobe = "/usr/local/bin/pt-modprobe"
+
+// On a cold boot invm-agent mounts the module disk beside its listener and
+// names pt-modprobe last, so a baseline that reaches the guest first would
+// find neither the host's modules nor its loader. The step waits for it, in
+// 0.1 s ticks, only while the disk is attached, the loader is not named yet
+// and the guest booted less than guestKVMWaitUptimeS ago (a restore or resume
+// of a guest whose agent never names it pays nothing).
+const (
+	guestKVMWaitTicks   = "20" // 2 s
+	guestKVMWaitUptimeS = "120"
+)
+
 // guestKVMScript is the guest baseline's kvm step: "" with the flag off, else
 // a load of the CPU's kvm module when /dev/kvm is missing. One line when it
 // made /dev/kvm, nothing otherwise. Paths, the loader named by
 // kernel.modprobe included, are under $R so a test can run it on a fake root.
+// The loader gets the kernel's own form (-q -- NAME), which kmod, busybox and
+// pt-modprobe all take.
 // The flags line is matched in the shell's grep, never parsed: "vmx flags" (a
 // separate Intel line) does not start with "flags".
 func guestKVMScript() string {
@@ -74,10 +95,16 @@ func guestKVMScript() string {
   elif grep -Eqs '^flags[[:space:]]*:.* vmx( |$)' "$R/proc/cpuinfo"; then pt_kvm=kvm_intel
   fi
   if [ -n "$pt_kvm" ]; then
-    pt_mp=
+    pt_mp='' pt_up='' pt_i=0
     read -r pt_mp 2>/dev/null < "$R/proc/sys/kernel/modprobe"
+    read -r pt_up _ 2>/dev/null < "$R/proc/uptime"
+    while [ "$pt_mp" != ` + ptModprobe + ` ] && [ "${pt_up%%.*}" -lt ` + guestKVMWaitUptimeS + ` ] 2>/dev/null && [ $pt_i -lt ` + guestKVMWaitTicks + ` ] \
+      && grep -qs '^` + guestKmodSerial + `' "$R"/sys/block/*/serial; do
+      sleep 0.1; pt_i=$((pt_i + 1))
+      read -r pt_mp 2>/dev/null < "$R/proc/sys/kernel/modprobe"
+    done
     case $pt_mp in /*) [ -f "$R$pt_mp" ] && [ -x "$R$pt_mp" ] && pt_mp=$R$pt_mp || pt_mp=modprobe ;; *) pt_mp=modprobe ;; esac
-    "$pt_mp" "$pt_kvm" </dev/null >/dev/null 2>&1
+    "$pt_mp" -q -- "$pt_kvm" </dev/null >/dev/null 2>&1
     if [ -c "$R/dev/kvm" ]; then echo "kvm on: $pt_kvm"; fi
   fi
 fi

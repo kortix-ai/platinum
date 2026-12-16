@@ -4,13 +4,15 @@ A guest's CPU shows svm (AMD hosts) or vmx (Intel hosts) in /proc/cpuinfo, but n
 kvm module, so there was no /dev/kvm. With the flag on, the guest baseline (host-agent guest_kvm.go, after every
 cold boot, restore and resume) loads kvm_amd or kvm_intel when /dev/kvm is missing.
 
-guest.kvm (heavy, serial, the operator key): off production, the flag on (SETTLE_S for the config and the next
-heartbeat); a new 1 vCPU / 512 MB sandbox whose CPU advertises svm or vmx must have /dev/kvm as a character device
-that root opens read-write within BASELINE_WAIT_S, and again after a stop and start (a resume or a boot runs the
-baseline again). A CPU with neither flag skips. A flag already on is only observed; one that was off is turned on
-for the check and its stored row removed afterwards (off again). The flag is global: for the check's ~2 minutes every
-guest that boots, restores or resumes on the target takes it. On production the check never changes the flag: it
-runs only when the operator key reads it on, and skips otherwise. Without the operator key it skips.
+guest.kvm (heavy, serial, the operator key): off production, a control sandbox created with the flag off (its
+/dev/kvm is a metric; one already there is noted, as the check then cannot discriminate), then the flag on (SETTLE_S
+for the config and the next heartbeat); a new 1 vCPU / 512 MB sandbox whose CPU advertises svm or vmx must have
+/dev/kvm as a character device that root opens read-write within BASELINE_WAIT_S, and again after a stop and start (a
+resume from memory keeps the module, a boot runs the baseline again; a metric says which). A CPU with neither flag
+skips. A flag already on is only observed; one that was off is turned on for the check and its stored row removed
+afterwards (off again), before the sandboxes are deleted. The flag is global: for the check's ~2 minutes every guest
+that boots, restores or resumes on the target takes it. On production the check never changes the flag: it runs only
+when the operator key reads it on, and skips otherwise. Without the operator key it skips.
 """
 import os
 import re
@@ -104,9 +106,15 @@ def _flag_back(ctx, key, tries=3):
     return last
 
 
+# A file in /tmp that only a resume from memory keeps (every boot recreates /tmp empty).
+MARK = "echo giga > /tmp/.giga-kvm-mark && test -s /tmp/.giga-kvm-mark && echo marked"
+MARKED = "test -f /tmp/.giga-kvm-mark && echo kept || echo gone"
+
+
 def _read(ctx, sid, tag):
     """PROBE until /dev/kvm opens (the baseline runs in the background) or BASELINE_WAIT_S passes."""
     deadline = time.monotonic() + BASELINE_WAIT_S
+    first = None
     while True:
         out, _, _ = ctx.exec(sid, PROBE, timeout_ms=30000)
         d = parse(out)
@@ -114,11 +122,13 @@ def _read(ctx, sid, tag):
             raise Skip(f"the guest's CPU advertises neither svm nor vmx here: no kvm module can load ({tag})")
         if d["uid"] != "0":
             raise Skip(f"exec runs as uid {d['uid'] or '?'} here, not root: /dev/kvm is root's ({tag})")
+        first = first or d
         why = verdict(d)
         if why is None or time.monotonic() > deadline:
             break
         time.sleep(2)
     ctx.metric(f"{tag}_cpu", d["cpu"])
+    ctx.metric(f"{tag}_first_probe_dev", first["dev"])
     ctx.metric(f"{tag}_kvm_modules", d["mods"].strip(","))
     if why:
         raise Fail(f"{tag}: {why}")
@@ -126,20 +136,45 @@ def _read(ctx, sid, tag):
     return d
 
 
+def _off_control(ctx):
+    """The flag still off: a new sandbox's /dev/kvm, expected none. A template captured with the module loaded gives
+    every create /dev/kvm whatever the flag, and the on-probe then cannot tell this agent from one that ignores the
+    flag: a note says so."""
+    sid, _ = ctx.create(shape=SHAPE)
+    out, _, _ = ctx.exec(sid, PROBE, timeout_ms=30000)
+    d = parse(out)
+    ctx.metric("off_dev_kvm", d["dev"] or "unknown")
+    if d["dev"] == "char":
+        ctx.note("with the flag off a new sandbox already has /dev/kvm (its template carries the module): the probe "
+                 "with the flag on does not discriminate on this target")
+
+
 def _observe(ctx):
+    """A new sandbox has /dev/kvm; after a stop and start it has it again (a resume from memory keeps the module, a
+    boot runs the baseline again: the metric says which)."""
     sid, _ = ctx.create(shape=SHAPE)
     _read(ctx, sid, "create")
+    out, _, _ = ctx.exec(sid, MARK, timeout_ms=30000)
+    marked = out.strip() == "marked"
     g.stop(ctx, sid)
     g.start(ctx, sid)
     _read(ctx, sid, "start")
+    if marked:
+        out, _, _ = ctx.exec(sid, MARKED, timeout_ms=30000)
+        ctx.metric("start_resumed_from_memory", out.strip() == "kept")
+
+
+def _delete_all(ctx):
+    for s in list(ctx.sandboxes):
+        ctx.delete(s)
 
 
 @check("guest.kvm", "guest", kind="correctness", cost="heavy", serial=True)
 def guest_kvm(ctx):
     """flags.guest_kvm on: a new sandbox whose CPU advertises svm or vmx has /dev/kvm, a character device root opens
     read-write, and has it again after a stop and start. A CPU with neither flag skips. Off production a flag that is
-    off is turned on for the check and off again after it; on production the check only observes, and only when the
-    flag is already on."""
+    off is turned on for the check and off again after it, and a sandbox created before it is turned on is the
+    control; on production the check only observes, and only when the flag is already on."""
     key = _admin(ctx)
     if not key:
         raise Skip(f"needs the operator key (meta.admin_key_file): {FLAG} is global and off by default")
@@ -152,12 +187,13 @@ def guest_kvm(ctx):
             _observe(ctx)
         finally:
             with ctx.cleanup_phase():
-                for s in list(ctx.sandboxes):
-                    ctx.delete(s)
+                _delete_all(ctx)
         return
-    # The undo runs whatever happened to the PUT: one that commits but whose answer is lost is still put back.
-    failed = None
+    failed, put = None, False
     try:
+        _off_control(ctx)
+        # From here the undo runs whatever happens to the PUT: one that commits but whose answer is lost is undone.
+        put = True
         _flag_on(ctx, key)
         request_pause(ctx, SETTLE_S)
         _observe(ctx)
@@ -166,10 +202,18 @@ def guest_kvm(ctx):
         raise
     finally:
         with ctx.cleanup_phase():
-            for s in list(ctx.sandboxes):
-                ctx.delete(s)
-            err = _flag_back(ctx, key)
-        if err:
-            if failed is None:
-                raise Fail(f"{FLAG} was not put back off ({err}): set it off by hand")
-            ctx.note(f"{FLAG} was not put back off ({err}): set it off by hand")
+            # The flag before the deletes: slow deletes can spend the cleanup budget, and a flag left on reaches
+            # every guest on the target.
+            err = None
+            if put:
+                try:
+                    err = _flag_back(ctx, key)
+                except Exception as e:  # noqa: BLE001 - a cleanup deadline or transport error still reports the flag
+                    err = f"{type(e).__name__}: {e}"
+            try:
+                _delete_all(ctx)
+            finally:
+                if err:
+                    if failed is None or isinstance(failed, Skip):
+                        raise Fail(f"{FLAG} was not put back off ({err}): set it off by hand")
+                    ctx.note(f"{FLAG} was not put back off ({err}): set it off by hand")
