@@ -5703,9 +5703,13 @@ func handle(ctx context.Context, c hostCommand) {
 			// restore is done, past the create's first command (guest_chores.go).
 			// Absent = false = they start at once, as before.
 			DeferChores bool `json:"deferChores,omitempty"`
+			// Wake-up list refinement (CP flags.template_hot_refine): up to this
+			// many restores of an image with a list also record their misses
+			// into it (template_hot_refine.go). Absent = 0 = off, as before.
+			HotRefine int `json:"hotRefine,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores, p.HotRefine)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

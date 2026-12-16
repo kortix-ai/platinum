@@ -116,7 +116,7 @@ func TestHolesNativeWiring(t *testing.T) {
 	}
 	body := funcBody(t, readSource(t, "snapshot.go"), "func restoreCloneFrom(")
 	hot := strings.Index(body, "hot := templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)")
-	mark := strings.Index(body, `holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record")`)
+	mark := strings.Index(body, `holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record" || hot.Refine)`)
 	spawn := strings.Index(body, "startCH(sandboxID, cpu, ramMb, args,")
 	if hot < 0 || mark < 0 || spawn < 0 || !(hot < mark && mark < spawn) {
 		t.Fatalf("restoreCloneFrom must write the marker after the wake-up list's hook and before CH starts (hook %d, marker %d, CH start %d)", hot, mark, spawn)
