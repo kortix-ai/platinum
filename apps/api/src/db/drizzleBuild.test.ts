@@ -1,4 +1,4 @@
-// DRIZZLE BUILDS STATEMENTS AS 0.45.2 DID, FOR LESS CPU (patches/drizzle-orm@0.45.2.patch, revision 2).
+// DRIZZLE BUILDS STATEMENTS AS 0.45.2 DID, FOR LESS CPU (patches/drizzle-orm@0.45.2.patch, revision 3).
 //
 // A local 100-create burst (2026-12-16, scripts/cp-cpu-burst.ts) spent 32% of the
 // control plane's main-thread CPU in drizzle building SQL text and 3% making each
@@ -9,6 +9,15 @@
 //     level with a config copied at every nested fragment;
 //   - a PgDatabase (every transaction is one) makes its relational query builders
 //     on the first read of .query.
+// Revision 3 (the same burst after revision 2: drizzle still 27% of a create's
+// main-thread CPU, is() alone 6%):
+//   - a chunk made by StringChunk, Param, SQL or Name itself takes its branch on one
+//     read of its prototype, not an is() per earlier kind (7 before a Param's);
+//   - PgDialect.prepareTyping answers per encoder prototype (up to 10 is() per param);
+//   - a nested SQL that leaves inlineParams as it is gets its parent's config, not a copy;
+//   - is() answers a yes from instanceof first; sql`` and sql.join walk arrays by
+//     index; a one-part StringChunk is its string; escapeName skips its regular
+//     expression for a name without a double quote.
 // Each part has a test here that fails with the patch reverted, and the builder is
 // held to 0.45.2's own algorithm (copied below as the reference) on every table of
 // the schema and every kind of chunk.
@@ -17,7 +26,10 @@ import {
   and, Column, entityKind, eq, getTableColumns, inArray, is, isNull, isSQLWrapper, Name, Param, Placeholder, SQL,
   sql, StringChunk, Subquery, Table, View,
 } from 'drizzle-orm';
-import { alias, isPgEnum, pgEnum, pgTable, pgView, text } from 'drizzle-orm/pg-core';
+import {
+  alias, isPgEnum, pgEnum, pgTable, pgView, text,
+  PgDate, PgDateString, PgJson, PgJsonb, PgNumeric, PgTime, PgTimestamp, PgTimestampString, PgUUID,
+} from 'drizzle-orm/pg-core';
 import { drizzle, PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import * as schema from './schema';
 
@@ -249,6 +261,83 @@ describe('is() answers once per prototype and type', () => {
     class Plain {}
     expect(() => isAny(new Map(), Plain)).toThrow(/doesn't look like a Drizzle entity/);
     expect(() => isAny(new Map(), Plain)).toThrow(/doesn't look like a Drizzle entity/);
+  });
+});
+
+// drizzle-orm 0.45.2, pg-core/dialect.js: PgDialect.prototype.prepareTyping, unpatched, asking the unpatched is().
+function referencePrepareTyping(encoder: any): string {
+  if (referenceIs(encoder, PgJsonb) || referenceIs(encoder, PgJson)) return 'json';
+  if (referenceIs(encoder, PgNumeric)) return 'decimal';
+  if (referenceIs(encoder, PgTime)) return 'time';
+  if (referenceIs(encoder, PgTimestamp) || referenceIs(encoder, PgTimestampString)) return 'timestamp';
+  if (referenceIs(encoder, PgDate) || referenceIs(encoder, PgDateString)) return 'date';
+  if (referenceIs(encoder, PgUUID)) return 'uuid';
+  return 'none';
+}
+
+/** `target` behind a Proxy that counts the reads of its prototype: is() reads it on every call. */
+function prototypeReads<T extends object>(target: T): { value: T; reads: () => number } {
+  let reads = 0;
+  const value = new Proxy(target, { getPrototypeOf: (t) => { reads++; return Reflect.getPrototypeOf(t); } });
+  return { value, reads: () => reads };
+}
+
+describe('revision 3: a chunk is asked fewer questions, with the same answers', () => {
+  test("a Param chunk takes its branch on one read of its prototype, not one is() per earlier kind", () => {
+    const { value: chunk, reads } = prototypeReads(new Param('v', schema.sandboxes.name));
+    const statement = new SQL([new StringChunk('select '), chunk as any, new StringChunk(' as v')]);
+    const before = reads();
+    expect(dialect.sqlToQuery(statement)).toEqual({ sql: 'select $1 as v', params: ['v'], typings: ['none'] });
+    // Revision 2 asked is() of StringChunk, Name, SQL, Table, Column, View, then Param: 7 reads.
+    expect(reads() - before).toBe(1);
+  });
+
+  test("prepareTyping answers an encoder from its prototype's answer: one read, not up to 10 is()", () => {
+    const { value: encoder, reads } = prototypeReads(schema.sandboxes.name as object);
+    expect(dialect.prepareTyping(encoder)).toBe('none');
+    const before = reads();
+    expect(dialect.prepareTyping(encoder)).toBe('none');
+    expect(reads() - before).toBe(1);
+  });
+
+  test('prepareTyping answers what 0.45.2 answered for every column of the schema and the plain encoders', () => {
+    let columns = 0;
+    for (const t of tables) {
+      for (const col of Object.values(getTableColumns(t)) as any[]) {
+        for (let round = 0; round < 2; round++) expect({ col: col.name, typing: dialect.prepareTyping(col) }).toEqual({ col: col.name, typing: referencePrepareTyping(col) });
+        columns++;
+      }
+    }
+    expect(columns).toBeGreaterThan(1000);
+    for (const e of [{ mapToDriverValue: (v: unknown) => v }, undefined, null]) {
+      expect(dialect.prepareTyping(e)).toBe(referencePrepareTyping(e));
+    }
+    // An object without a prototype: 0.45.2's is() throws on it, and so does this.
+    expect(() => referencePrepareTyping(Object.create(null))).toThrow(TypeError);
+    expect(() => dialect.prepareTyping(Object.create(null))).toThrow(TypeError);
+  });
+
+  test("a nested SQL that leaves inlineParams as it is gets its parent's config object, not a copy", () => {
+    const configs = new Set<unknown>();
+    const statement: any = sql`a ${1} ${sql`b ${2} ${sql`c ${3}`}`}`.inlineParams();
+    statement.mapInlineParam = function (chunk: unknown, config: unknown) {
+      configs.add(config);
+      return (SQL.prototype as any).mapInlineParam.call(this, chunk, config);
+    };
+    expect(dialect.sqlToQuery(statement)).toEqual({ sql: 'a 1 b 2 c 3', params: [] });
+    // Revision 2 copied the config for each nested SQL: 3 configs.
+    expect(configs.size).toBe(1);
+    // A nested SQL that turns inlineParams on still gets its own config.
+    const turnsOn: any = sql`a ${1} ${sql`b ${2}`.inlineParams()}`;
+    expect(same(turnsOn)).toEqual({ sql: 'a $1 b 2', params: [1], typings: ['none'] });
+  });
+
+  test('names with and without a double quote, multi-part and non-string chunks, sql.join with and without a separator', () => {
+    same(sql`select ${sql.identifier('plain')}, ${sql.identifier('we"ird')}, ${sql.identifier('"')}, ${sql.identifier('')}`);
+    same(new SQL([new StringChunk(['multi', '-', 'part']), new StringChunk([]), new StringChunk(7 as any), new StringChunk(['', 'x'])]));
+    same(sql.join([sql`a`, sql`${1}`, sql.identifier('n')]));
+    same(sql.join([sql`a`, , sql`${1}`] as any, sql`, `));
+    same(sql`${sql.join([], sql`, `)}x`);
   });
 });
 

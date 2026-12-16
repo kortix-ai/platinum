@@ -75,7 +75,8 @@ import { retryIdempotentWrite } from '../db/retry';
 import { finalizeInterval, prepareDeleteInterval, isComputeState, ensureWatermark, ensureWatermarkStatement, noteDeferredSettlement } from '../billingFinalize';
 import { closeOpenSegments } from '../billingSegmentWriter';
 import { hasCompleteImmutableResumeRefs, migrateSandbox, snapRefsFreshForCurrentStop, crossHostTransferRefusal, unarchivePayloadFor, unarchiveSnapRefsPayloadFor } from '../migration';
-import { rateAllow, rateCheck, rateRefund, envFloat, envInt, shouldAuditThrottle } from '../rateLimit';
+import { rateAllow, rateCheck, rateRefund, envFloat, envInt, shouldAuditThrottle, spawnAdmit, clientIp, rateIpKey, spawnIpKey } from '../rateLimit';
+import { importOnce } from '../importOnce';
 import { orgExposeRefund } from '../writeLimit';
 import { MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { acquireBodyTransfer, BodyBudgetExhausted, BODY_BUDGET_WAIT_MS } from '../bodyBudget';
@@ -237,6 +238,10 @@ import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
   transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
 } from '../sandboxState';
+
+// The webhook emitter, imported on a create's first sandbox.created and once (importOnce.ts): an import() per
+// create cost main-thread CPU.
+const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
@@ -4629,7 +4634,6 @@ function sseUnderHold(release: () => void, body: (stream: SSEStreamingApi) => Pr
 // Admins keep their existing full bypass.
 async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
   if (auth.role !== 'org') return null;
-  const { spawnAdmit, shouldAuditThrottle, clientIp, rateIpKey, spawnIpKey } = await import('../rateLimit');
   // The org's own limits (limits.org_overrides, then its tier) over the platform
   // defaults. An org with its own per-IP limits gets its own IP bucket.
   const lim = orgSpawnLimits(
@@ -6551,7 +6555,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (claimed.route) primeClaimedExecRoute(auth, claimed.id, claimed.route);
         kickSandboxPool();
         await audit(auth, 'sandbox.create', claimed.id, c);
-        fireForget('webhook.sandbox.created.pool', import('../webhookEmitter').then(({ fireWebhook }) =>
+        fireForget('webhook.sandbox.created.pool', webhookEmitterModule().then(({ fireWebhook }) =>
           fireWebhook(auth.orgId, 'sandbox.created', {
             sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
             cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, via: 'pool',
@@ -8516,7 +8520,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // net for the deploy window, where the old color still serves creates.
     // A warm-pool browser's sandbox (browsers/warmPool.ts) is no caller's until a create claims it:
     // its org gets no webhook for it.
-    if (!serviceMeta?.pool && !poolMark) fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+    if (!serviceMeta?.pool && !poolMark) fireForget('webhook.sandbox.created.cold', webhookEmitterModule().then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
@@ -14686,7 +14690,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // A warm-pool browser's sandbox (metadata.pool, browsers/warmPool.ts) was never its org's to see:
       // its retirement tells the org nothing, as its create did not.
       const pooled = (sbx.metadata as Record<string, unknown> | null)?.pool === true;
-      if (!pooled) import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
+      if (!pooled) webhookEmitterModule().then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
         sandbox_id: id, host_id: sbx.hostId,
       })).catch(() => {});
       // Its snapshots end with it (the host removes them; the meter stops at

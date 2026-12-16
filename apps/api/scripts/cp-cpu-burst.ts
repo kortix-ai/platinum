@@ -18,7 +18,8 @@
 // Env: CPU_N (100) clients per burst, CPU_BURSTS (3), CPU_IDLE_S (10) pause before
 // each burst, CPU_BOOT_MS (150) the fake host's boot, CPU_PROF_DIR (unset): run
 // the server under `bun --cpu-prof` and write the profile there, with the burst
-// windows (ms since the server process started) in windows.json beside it,
+// windows (ms since the server process started) in windows.json beside it, CPU_PRELOAD (unset): a
+// script the server preloads (bun --preload), e.g. to time what it builds,
 // CPU_APP_CONFIG ('{"k":v}') more app_config, CPU_ORG_OVERRIDE ('{"k":v}') more of
 // the org's override, CPU_KEEP=1 keeps the server's log. stdout is the summary only.
 import { join } from 'node:path';
@@ -115,7 +116,8 @@ await pg`INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name)
          VALUES (${`key_cpu_${RUN}`}, ${orgId}, ${userId}, ${`pt_live_${pub}`}, ${await sha256Hex(token)}, ${pg.json(['*'])}, 'cpu')`;
 
 // The us-east control plane's create-path config (cp-burst.ts, read 2026-12-15) and the benchmark
-// org's flags of 2026-12-16: createGateBatch (#4593), hosts.poll_claim_max 16 (#4591).
+// org's flags of 2026-12-16: createGateBatch (#4593), hosts.poll_claim_max 16 (#4591). The exec path's
+// flags are Prod's global ones: exec_route_prime and exec_wait_coming_up (on for every org since 2026-12-12).
 const OVERRIDE = {
   inflight: 150, sandboxes: 300, maxTotalCpu: 900, maxTotalRamMb: 1740800, maxTotalDiskGb: 4000,
   spawnBurst: 300, spawnRatePerS: 100, spawnIpBurst: 200, spawnIpRatePerS: 50, mutBurst: 1000, mutRatePerS: 200,
@@ -131,6 +133,8 @@ const CONFIG: Record<string, unknown> = {
   'flags.spawn_fewer_round_trips': true,
   'flags.sched_burst_spread_adaptive': true,
   'flags.spawn_burst_queue': true,
+  'flags.exec_route_prime': true,
+  'flags.exec_wait_coming_up': true,
   'hosts.complete_pipelined': true,
   'hosts.poll_claim_max': 16,
   'limits.db_warm_on_open': 64,
@@ -159,7 +163,8 @@ const env: Record<string, string> = {
   PT_VSOCK_PROXY_CA: join(work, 'ca.pem'), PT_VSOCK_PROXY_PORT: String(vsock.port), PT_VSOCK_PROXY_TOKEN: 'cp-cpu-proxy',
   NODE_ENV: 'production',
 };
-const args = ['--no-env-file', ...(PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`] : []), 'src/server.ts'];
+const args = ['--no-env-file', ...(PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`] : []),
+  ...(process.env.CPU_PRELOAD ? ['--preload', process.env.CPU_PRELOAD] : []), 'src/server.ts'];
 const srvLog = createWriteStream(join(work, 'server.log'));
 const srvStart = performance.now();
 const srv = spawn(process.execPath, args, { cwd: API_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
