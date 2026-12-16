@@ -91,7 +91,8 @@ export async function computeComponents(diag?: StatusDiag, opts: { recheckMs?: n
   //    statement waits for. The sampler is a leader loop, outside any request,
   //    so without it the default background lane (db.background_pool) took the
   //    probe: there it waited behind leader-loop statements no user waits for,
-  //    and turned three public days yellow (db/lane.ts onRequestPool).
+  //    and three such samples turned two public days yellow (db/lane.ts
+  //    onRequestPool).
   let api: Level = 'operational';
   let apiDetail: string;
   try {

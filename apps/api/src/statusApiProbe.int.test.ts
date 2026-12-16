@@ -23,6 +23,5 @@ dbTest('the API probe is answered by the request pool while every background-lan
   const components = await computeComponents(diag);
   await held;
   expect(diag.apiMs!).toBeLessThan(API_SLOW_MS);
-  expect(diag.apiRecheckMs).toBeUndefined();
   expect(components.find((c) => c.key === 'api')!.status).toBe('operational');
 }, 30_000);

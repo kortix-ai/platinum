@@ -38,8 +38,8 @@ test('outside a request, statements go to the background client and lifecycle st
 });
 
 // The status page's liveness probe measures the request pool (status.ts computeComponents). It runs in a leader
-// loop, so without onRequestPool the default background lane took it (prod 2026-12-10 and -14: three yellow days
-// from leader-loop statements no user waited behind).
+// loop, so without onRequestPool the default background lane took it (prod 2026-12-10 and -14: three samples, two
+// yellow days, from leader-loop statements no user waited behind).
 test('onRequestPool keeps statements on the request pool outside a request, in a lane, and in work it does not await', async () => {
   const base = fake('base'), bg = fake('bg'), lane = fake('lane');
   const sql: any = laneRouted(base);
