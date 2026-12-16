@@ -14,7 +14,7 @@ import {
 } from './config';
 import {
   burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, isBurstCapture, isBurstCaptureOf,
-  staleBurstNames, statefulCfgFor,
+  snapshotDropNames, staleBurstNames, statefulCfgFor,
 } from './seedBaker';
 import { guestRamMb } from './scheduler';
 import { ALL_BROWSER_TEMPLATE_PREFIXES } from './browsers/image';
@@ -92,8 +92,27 @@ test('the create decides burst RAM once, before any gate, under the burst vCPUs\
   // Its capture is the one taken at its RAM, or a cold boot at it: never the plain capture.
   expect(src).toContain('const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN, burstRamMb) : null;');
   expect(src).toContain('if (burstRamMb && !(burstWant && hostHasBurst)) useRestore = false;');
-  // A cpu or ram_mb resize of a burst RAM sandbox is refused.
+  // A cpu or ram_mb resize of a burst RAM sandbox is refused; its disk-only resize books and boots the guest's RAM.
   expect(src).toContain("'burst_ram_resize_unsupported'");
+  expect(src).toContain('const bootRam = guestRamMb({ ramMb: newRam, burstRamMb: sbx.burstRamMb });');
+  expect(src).toContain('sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk,');
+  // A resident /resume, which books nothing more before the start is queued, judges the host at the guest's RAM.
+  expect(src).toContain('|| !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })');
+  // A stop's deadline is sized from the guest's memory image.
+  expect(read('sandboxStopAdmission.ts')).toContain('GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb');
+});
+
+test('a template delete, purge or org erasure drops its burst captures by name, on any agent', () => {
+  const snaps = [{ name: 'stateful-tpl_x' }, { name: 'stateful-tpl_x-vcpu8' }, { name: 'stateful-tpl_x-ram16384' },
+    { name: 'stateful-tpl_x-vcpu8-ram16384' }, { name: 'stateful-tpl_xy-ram16384' }, { name: 'stateful-tpl_z' }];
+  expect(snapshotDropNames('stateful-tpl_x', snaps).sort())
+    .toEqual(['stateful-tpl_x', 'stateful-tpl_x-ram16384', 'stateful-tpl_x-vcpu8', 'stateful-tpl_x-vcpu8-ram16384']);
+  expect(snapshotDropNames('stateful-tpl_x', null)).toEqual(['stateful-tpl_x']);
+  for (const [file, call] of [
+    [['api', 'templates.ts'], 'snapshotDropNames(`stateful-${t}`, h.snaps)'],
+    [['orgErasure.ts'], 'snapshotDropNames(`stateful-${id}`, snaps.get(hid))'],
+    [['api', 'admin.ts'], 'snapshotDropNames(`stateful-${t.id}`, h.snaps)'],
+  ] as const) expect([file.join('/'), read(...file).includes(call)]).toEqual([file.join('/'), true]);
 });
 
 test('burst captures are named for their vCPUs, their RAM or both, and a template\'s are found by that name only', () => {
