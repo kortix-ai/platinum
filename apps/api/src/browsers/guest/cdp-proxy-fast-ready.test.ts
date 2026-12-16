@@ -14,7 +14,7 @@ import type { Server, ServerWebSocket } from 'bun';
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const f of cleanup.splice(0)) f(); });
 
-// Below Linux's ephemeral range (32768-60999) and the sibling proxy tests' 23000-29000.
+// Below Linux's ephemeral range (32768-60999) and the sibling proxy tests' 21000-29000.
 let nextPort = 14000 + Math.floor(Math.random() * 6000);
 
 /** A scripted Chromium on `port`: /json/version, and every command answered (Browser.getVersion with a product). */

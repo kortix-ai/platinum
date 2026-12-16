@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { __setConfigValueForTest, browserFastReadyEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
 import { FAST_READY_ENV } from './image';
+import { poolClass } from './warmPool';
 
 afterEach(() => {
   __setConfigValueForTest(K.BROWSER_FAST_READY, undefined);
@@ -44,4 +45,12 @@ test('the create writes the env the guest reads', () => {
   expect(proxy).toContain(`process.env.${FAST_READY_ENV} === '1'`);
   const service = readFileSync(join(import.meta.dir, 'service.ts'), 'utf8');
   expect(service).toContain('browserFastReadyEnabled(auth.orgId) ? { [FAST_READY_ENV]: \'1\' } : {}');
+});
+
+test('a pooled browser of an org with it has another key; every other org\'s key is as before', () => {
+  const b = { kind: 'headless', country: null, restricted: false } as Parameters<typeof poolClass>[1];
+  const off = poolClass('org_a', b, 'tpl_x', 'eu-west');
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { browserFastReady: true } });
+  expect(poolClass('org_a', b, 'tpl_x', 'eu-west')).not.toBe(off);
+  expect(poolClass('org_b', b, 'tpl_x', 'eu-west')).toBe(off);
 });

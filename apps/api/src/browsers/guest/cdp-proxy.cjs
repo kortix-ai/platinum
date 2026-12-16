@@ -423,11 +423,13 @@ const fastReady = () => !LIVE && process.env.PT_BROWSER_FAST_READY === '1';
 /** Part 12: how often the session tries Chromium's port while Chromium is still starting. */
 const FAST_POLL_MS = 5;
 /** Part 12: the fast polls run only this long after this proxy's start or after an attached session closed (a
- *  Chromium restarting); past it a Chromium that is down is looked for at CHROMIUM_POLL_MS, as without part 12. */
+ *  Chromium restarting); past it a Chromium that is down is looked for at CHROMIUM_POLL_MS, as without part 12.
+ *  Monotonic time: a prestarted proxy is released before the host steps a restored guest's wall clock forward
+ *  from the capture's time (image.ts LIVE_CLOCK), so Date.now() would jump by the image's age. */
 const FAST_WINDOW_MS = 15000;
-let fastUntil = Date.now() + FAST_WINDOW_MS;
+let fastUntil = performance.now() + FAST_WINDOW_MS;
 /** Part 12's polls now: the setting, inside the window. */
-const fastPoll = () => fastReady() && Date.now() < fastUntil;
+const fastPoll = () => fastReady() && performance.now() < fastUntil;
 const EXIT_HOLD_FILE = process.env.PT_EXIT_HOLD_FILE || '/var/lib/pt-browser-launch/exit-hold';
 const EXIT_REFUSED_FILE = process.env.PT_EXIT_REFUSED_FILE || '/var/lib/pt-browser-launch/exit-refused';
 const EXIT_HOLD_WAIT_MS = Number(process.env.PT_EXIT_HOLD_WAIT_MS || 30000);
@@ -526,7 +528,7 @@ const browserPath = async () => (await browserVersion())?.path ?? null;
  *  sent), trying every FAST_POLL_MS, once `stop()` is true, or after a second (well inside a try's
  *  INJECTOR_TRY_MS: the version read then fails and the next try starts, as each poll did). */
 async function chromiumListening(stop) {
-  for (const end = Date.now() + 1000; !stop() && Date.now() < end;) {
+  for (const end = performance.now() + 1000; !stop() && performance.now() < end;) {
     const up = await new Promise((resolve) => {
       const s = net.connect(CHROMIUM_PORT, '127.0.0.1');
       s.once('connect', () => { s.destroy(); resolve(true); });
@@ -1173,7 +1175,7 @@ function startInjector() {
     ws.onclose = () => {
       log('the injector session closed; opening it again');
       // Part 12: a session that was on Chromium closes when it goes away: the next one may be found fast again.
-      if (injector.ok) fastUntil = Date.now() + FAST_WINDOW_MS;
+      if (injector.ok) fastUntil = performance.now() + FAST_WINDOW_MS;
       retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000);
     };
     ws.onmessage = (m) => {
