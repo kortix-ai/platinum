@@ -125,6 +125,8 @@ const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
 // ./sandboxes, imported on first use (it imports this file) and once: every running report arms an exec route
 // prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
 const sandboxesModule = importOnce(() => import('./sandboxes'));
+// The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
 // columns vsockProxyURLFor and readHostRegion read, at the same commit.
@@ -1238,7 +1240,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   }
   if (webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
     try {
-      const { fireWebhook } = await import('../webhookEmitter');
+      const { fireWebhook } = await webhookEmitterModule();
       fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
         sandbox_id: sbxId, state: u.state, internal_ip: u.internalIp,
       });
@@ -5319,7 +5321,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (body.sandboxStateUpdate && webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
       try {
-        const { fireWebhook } = await import('../webhookEmitter');
+        const { fireWebhook } = await webhookEmitterModule();
         fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
           sandbox_id: body.sandboxStateUpdate.sandboxId,
           state: body.sandboxStateUpdate.state,
@@ -5563,7 +5565,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         console.warn(`[hosts] template ${r.templateId} build completed but the row is deprecated or purged (deleted mid-build) — not ratifying`);
       } else {
         try {
-          const { fireWebhook } = await import('../webhookEmitter');
+          const { fireWebhook } = await webhookEmitterModule();
           const [t] = await db.select().from(templates).where(eq(templates.id, boundTemplateId!)).limit(1);
           if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
             template_id: boundTemplateId, state: isDone ? 'ready' : 'failed', image: t.image,

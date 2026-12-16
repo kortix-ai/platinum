@@ -1,8 +1,8 @@
 // A lazily imported module is loaded once (importOnce.ts), and the create path's
 // per-request import() calls go through it: in a local 100-create burst
-// (2026-12-16, scripts/cp-cpu-burst.ts) three import() calls per create cost
-// 1.4-1.9% of the create's main-thread CPU (Bun resolves and looks the module up
-// on every call).
+// (2026-12-16, scripts/cp-cpu-burst.ts) the import() calls of a create and its
+// running report cost 1.4-1.9% of the create's main-thread CPU (Bun resolves and
+// looks the module up on every call).
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,6 +48,16 @@ describe("the create path's lazy imports go through importOnce", () => {
     expect(count(hosts, '(await sandboxesModule()).armExecRoutePrime(')).toBe(2);
     expect(count(hosts, '(await sandboxesModule()).dropExecRoute(')).toBe(1);
     expect(count(hosts, '(await sandboxesModule()).invalidateSbx(')).toBe(1);
+    // sandbox.state_updated (one-trip and ordinary completion) and template.state_updated.
+    expect(hosts).toContain("const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));");
+    expect(count(hosts, "import('../webhookEmitter')")).toBe(1);
+    expect(count(hosts, 'const { fireWebhook } = await webhookEmitterModule();')).toBe(3);
+  });
+
+  test("creditGateCache.ts: a gate read takes ./billingGate from one importOnce", () => {
+    const gate = src('creditGateCache.ts');
+    expect(gate).toContain("const billingGateModule = importOnce(() => import('./billingGate'));");
+    expect(count(gate, "import('./billingGate')")).toBe(1);
   });
 
   test("sandboxes.ts: a create's spawn throttle imports rateLimit statically, its sandbox.created webhook from one importOnce", () => {

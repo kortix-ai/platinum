@@ -332,6 +332,14 @@ describe('revision 3: a chunk is asked fewer questions, with the same answers', 
     expect(same(turnsOn)).toEqual({ sql: 'a $1 b 2', params: [1], typings: ['none'] });
   });
 
+  test("escapeName quotes every name as 0.45.2's regular expression did", () => {
+    for (const name of ['plain', 'sandboxes', 'we"ird', '"', '""', '', 'a b', 'snake_case', 'Ünïcode', 'x"y"z']) {
+      expect(dialect.escapeName(name)).toBe(`"${name.replace(/"/g, '""')}"`);
+    }
+    // A name that is not a string fails as it did (0.45.2 called .replace on it).
+    expect(() => dialect.escapeName(7 as any)).toThrow(TypeError);
+  });
+
   test('names with and without a double quote, multi-part and non-string chunks, sql.join with and without a separator', () => {
     same(sql`select ${sql.identifier('plain')}, ${sql.identifier('we"ird')}, ${sql.identifier('"')}, ${sql.identifier('')}`);
     same(new SQL([new StringChunk(['multi', '-', 'part']), new StringChunk([]), new StringChunk(7 as any), new StringChunk(['', 'x'])]));
