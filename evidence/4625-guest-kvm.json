@@ -2,26 +2,26 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "guest-kvm",
   "pr": 4625,
-  "commit": "167c973c22c9",
-  "claim": "With flags.guest_kvm a new guest whose CPU has svm or vmx gets /dev/kvm: 0 of 7 Dev sandboxes had it before, 6 of 6 after.",
+  "commit": "c1654e312094",
+  "claim": "With flags.guest_kvm a new guest whose CPU has svm or vmx gets /dev/kvm: 0 of 9 Dev sandboxes had it before, 8 of 8 after.",
   "metrics": [
     {
       "name": "new 1 vCPU Dev sandboxes (vmx CPU, E5-2640 v3 host) with a /dev/kvm root opens read-write",
       "unit": "sandboxes",
       "before": 0,
-      "after": 6,
-      "n_before": 7,
-      "n_after": 6,
+      "after": 8,
+      "n_before": 9,
+      "n_after": 8,
       "where": "dev",
-      "source": "giga guest.kvm PROBE through POST /v1/sandboxes/{id}/exec on api-dev, 2026-12-16 18:1x-19:2xZ: seven fresh creates printed dev=none open=no mods= (cpu=vmx uid=0); after the generated kvm step (3) or the whole baseline with the flag on (3), at a3fac1c00, 3982a5767 and 167c973c2, each printed 'kvm on: kvm_intel', then dev=char open=rw devno=a:e8 mods=kvm_intel,kvm"
+      "source": "giga guest.kvm PROBE through POST /v1/sandboxes/{id}/exec on api-dev, 2026-12-16 18:1x-19:4xZ: nine fresh creates printed dev=none open=no mods= (cpu=vmx uid=0); after the generated kvm step (4) or the whole baseline with the flag on (4), at a3fac1c00, 3982a5767, 167c973c2 and c1654e312, each printed 'kvm on: kvm_intel', then dev=char open=rw devno=a:e8 mods=kvm_intel,kvm"
     },
     {
-      "name": "the kvm step's run time in a 1 vCPU Dev guest when the module is not loaded (median of 15)",
+      "name": "the kvm step's run time in a 1 vCPU Dev guest when the module is not loaded (median of 22)",
       "unit": "ms",
       "after": 126,
-      "n": 15,
+      "n": 22,
       "where": "dev",
-      "source": "the generated step run 5 times in each of three guests (a3fac1c00, 3982a5767, 167c973c2), rmmod kvm_intel kvm irqbypass before each, date +%s%N around sh: 162, 133, 126, 126, 126; 151, 135, 125, 123, 124; 153, 138, 130, 125, 125 ms; with /dev/kvm present: 2 ms and no output"
+      "source": "date +%s%N around sh: the first load in two fresh guests 120 (a3fac1c00) and 185 ms (c1654e312); then 5 runs in each of four guests, rmmod kvm_intel kvm irqbypass before each: 162 133 126 126 126; 151 135 125 123 124; 153 138 130 125 125; 159 126 126 125 131 ms; with /dev/kvm present: 2 ms, no output"
     },
     {
       "name": "guest memory held by the loaded kvm modules (kvm_intel + kvm + irqbypass, /proc/modules sizes)",
@@ -39,7 +39,7 @@
       "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=3 -run 'TestGuestKVM|TestGuestTmp|TestGuestBaseline|TestGuestSysctl' ./cmd/host-agent/",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With guestKVMScript() removed from guestBaselineScript, 8 of 11 subtests fail, e.g. guest_kvm_test.go:144: loader calls [], want exactly \"pt-modprobe -q -- kvm_amd\". With the cold-boot wait at 0 ticks: loader calls [\"modprobe -q -- kvm_amd\"], want exactly \"pt-modprobe -q -- kvm_amd\"; never mounted: 0 ticks (want 10)."
+      "without_change": "With guestKVMScript() removed from guestBaselineScript, 8 of 11 subtests fail, e.g. guest_kvm_test.go:168: loader calls [], want exactly \"pt-modprobe -q -- kvm_amd\". With the cold-boot wait at 0 ticks: loader calls [\"modprobe -q -- kvm_amd\"], want exactly \"pt-modprobe -q -- kvm_amd\"; never mounted: 0 ticks (want 10)."
     },
     {
       "id": "hosts/host-agent/cmd/host-agent/guest_kvm_test.go::TestGuestKVMHeartbeatField",
@@ -60,7 +60,7 @@
     {
       "id": "verify/giga/checks_guest_kvm.py::guest.kvm",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_guest_kvm: 17 pass, the check run end to end on a fake control plane: this agent passes, one that ignores the flag fails, no svm/vmx skips, production never changes the flag, a lost PUT answer and a Skip still undo it. Live: the lane's per-PR dynamic run.",
+      "command": "cd verify/giga && python3 -m unittest test_guest_kvm: 20 pass, the check run end to end on a fake control plane: this agent passes, one that ignores the flag fails, no svm/vmx skips, production never changes the flag, a lost PUT answer and a Skip still undo it. Live: the lane's per-PR dynamic run.",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "A guest that gets no kvm module with the flag on (an agent without guest_kvm.go): Fail 'create: no /dev/kvm although the CPU has vmx (kvm modules loaded: none)'; on main the check module does not exist."
@@ -69,10 +69,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "167c973c22c9",
+      "commit": "c1654e312094",
       "result": "pass",
       "detail": "In fresh 1 vCPU Dev guests (kernel 6.8.0-88, vmx, pt-modprobe loader) the kvm step and the whole 55 KB baseline this commit generates, flag on, each printed 'kvm on: kvm_intel', exit 0, a rerun nothing; /dev/kvm 10:232 opened read-write; perl ioctls KVM_GET_API_VERSION=12, KVM_CREATE_VM, KVM_CREATE_VCPU ok, again after a stop and start from memory. Dev runs main's agent: heartbeat not exercised.",
-      "source": "scripts dumped from the package and run through POST /v1/sandboxes/{id}/exec on api-dev in sbx_01MA038PRTM41X79K7E4X7R5BW and sbx_01MA038QYTPPGB4K0QP0KAS7RB, 2026-12-16 19:2xZ"
+      "source": "scripts dumped from the package and run through POST /v1/sandboxes/{id}/exec on api-dev in sbx_01MA04B31VPFDTNDVDF76BP5XD and sbx_01MA04B4B9CXHHAHHR6Z9B9W9S, 2026-12-16 19:4xZ"
     }
   ],
   "not_measured": [
