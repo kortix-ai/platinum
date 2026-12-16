@@ -27,9 +27,14 @@ SETTLE_S = 60  # app_config refreshes every 20 s on every control-plane node (co
 CDP_ANSWER_TIMEOUT_S = 30
 FLAG = "flags.template_hot_refine"
 READ_OK = "__journal_read__"
-# template_hot_refine.go's lines: a refining restore, and its recording's end.
+# template_hot_refine.go's lines: a refining restore, and every way its recording ends (template_hot.go): kept or
+# not, withdrawn at a teardown before the prefault, or given up at the collector's deadline.
 REFINING = re.compile(r"\[perf\] (sbx_[0-9A-Za-z]+) template-hot \S+ refine recording")
-SETTLED = re.compile(r"\[template-hot\] \S+: (?:refined by|no refinement from|refinement from) (sbx_[0-9A-Za-z]+)")
+SETTLED = re.compile(r"\[template-hot\] \S+: (?:refined by |no refinement from |refinement from |no list from )?(sbx_[0-9A-Za-z]+)"
+                     r"(?=: | not kept| torn down before its prefault)")
+# A refining restore's recording ends at its prefault (~1-3 s for a browser): its browser is kept that long, so the
+# refinement is taken, not withdrawn by the teardown.
+PREFAULT_S = 5
 
 
 def unsettled(log, sids):
@@ -107,14 +112,19 @@ def browsers_restore_wake_list_refine(ctx):
                     runs.append({"create_ms": create_ms, "cdp_ms": round((clock() - t1) * 1000)})
                     if create_ms > 2 * BROWSER_CREATE_MAX_MS:
                         raise Fail(f"create {i + 1} took {create_ms} ms with refinement on (ceiling {2 * BROWSER_CREATE_MAX_MS})")
+                    time.sleep(PREFAULT_S)
                 finally:
                     ctx.req("DELETE", f"/v1/browsers/{b['id']}", timeout=120)
         finally:
             _flag(ctx, admin, before if isinstance(before, int) and before > 0 else None)
         ctx.metric("wake_list_refine", runs)
         time.sleep(5)  # a recording settles at its clone's teardown (the kill gate) or its prefault
-        refined, open_ = unsettled(_journal(ctx), sids)
+        log = _journal(ctx)
+        refined, open_ = unsettled(log, sids)
+        # How many refined: 0 on a host whose CH cannot record or an image whose refinements are spent (the agent is
+        # quiet then), which the creates above still cover.
         ctx.metric("wake_list_refined_creates", len(refined))
+        ctx.metric("wake_list_refinements_kept", sum(1 for s in sids if f"refined by {s}:" in log))
         if open_:
             raise Fail(f"refining restores whose recording never settled: {', '.join(open_)}")
 

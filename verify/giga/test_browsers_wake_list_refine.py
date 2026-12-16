@@ -27,7 +27,8 @@ class WakeListRefineCheck(unittest.TestCase):
             hot = f.read()
         self.assertIn('"[perf] %s template-hot %s refine recording"', refine)
         for line in ('"[template-hot] %s: refined by %s:', '"[template-hot] %s: no refinement from %s: %s"',
-                     '"[template-hot] %s: refinement from %s not kept: %v"'):
+                     '"[template-hot] %s: refinement from %s not kept: %v"', '"[template-hot] %s: no list from %s: nothing recorded within %s"',
+                     '"[template-hot] %s: %s torn down before its prefault was done;'):
             self.assertIn(line, hot)
 
     def test_unsettled_names_a_refining_create_with_no_end(self):
@@ -44,6 +45,11 @@ class WakeListRefineCheck(unittest.TestCase):
         refined, open_ = c.unsettled(log + "\n[template-hot] stateful-tpl_x-vcpu4: no refinement from sbx_B: the clone's jail is gone", ["sbx_A", "sbx_B"])
         self.assertEqual(open_, [])
         self.assertTrue(re.search(c.SETTLED, "[template-hot] t: refinement from sbx_Q not kept: boom"))
+        for line in ("[template-hot] t: sbx_B torn down before its prefault was done; its recording is withdrawn and the attempt given back",
+                     "[template-hot] t: no list from sbx_B: nothing recorded within 2m0s"):
+            self.assertEqual(c.unsettled(log + "\n" + line, ["sbx_B"])[1], [], line)
+        # A line of another sandbox settles nothing.
+        self.assertEqual(c.unsettled("[perf] sbx_B template-hot t refine recording\n[template-hot] t: refined by sbx_BB: 1 missed pages of 1 added, 2 in the list", ["sbx_B"])[1], ["sbx_B"])
 
 
 if __name__ == "__main__":
