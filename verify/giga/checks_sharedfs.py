@@ -873,6 +873,45 @@ def _pieces(ctx, w, r):
         raise Fail(f"the writer still reads its own old bytes 10 s after another host changed the file: {out[:200]!r}")
 
 
+QUIET_OPENS = """import json, multiprocessing, os, sys, time
+d = sys.argv[1]
+def busy(i, until):
+    fd, b, off = os.open(f"{d}/busy{i}", os.O_WRONLY | os.O_CREAT, 0o644), bytes(4096), 0
+    while time.time() < until:
+        os.pwrite(fd, b, off)
+        off = (off + 4096) % (64 << 20)
+    os.close(fd)
+open(f"{d}/quiet", "w").write("quiet")
+until = time.time() + 8
+ps = [multiprocessing.Process(target=busy, args=(i, until)) for i in range(4)]
+[p.start() for p in ps]
+time.sleep(1)
+took, end = [], time.time() + 5
+while time.time() < end and len(took) < 500:
+    t = time.time()
+    os.close(os.open(f"{d}/quiet", os.O_RDONLY))
+    took.append(time.time() - t)
+[p.join() for p in ps]
+took.sort()
+print(json.dumps({"n": len(took), "p50_ms": round(took[len(took) // 2] * 1e3, 3),
+                  "failed": [p.exitcode for p in ps if p.exitcode]}))"""
+
+
+def _quiet(ctx, w):
+    """Programs that keep writing other files do not hold up the open of one."""
+    ctx.exec(w, f"cat > /tmp/quiet.py <<'PYEOF'\n{QUIET_OPENS}\nPYEOF")
+    out, _, _ = ctx.exec(w, f"python3 /tmp/quiet.py {MNT} 2>&1", timeout_ms=120000)
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Fail(f"opening a file while others are written: {out[:200]!r}")
+    if res["failed"]:
+        raise Fail(f"a writer failed while another file was opened: {res}")
+    ctx.metric("shared_open_beside_writers_p50_ms", res["p50_ms"])
+    if res["p50_ms"] > 250:
+        raise Fail(f"opening a file took {res['p50_ms']} ms at the median while 4 programs wrote other files")
+
+
 @check("volume.shared.bulk_writes_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def bulk_writes_read_back(ctx):
     """A writer on one host writes a 512 MiB file (1 MiB writes of unique random bytes, one fsync)
@@ -880,9 +919,10 @@ def bulk_writes_read_back(ctx):
     byte back (sha256 per file). Each file is a run of whole chunks, PUT through the chunk path a
     metad pair streams to its peer and uploads once (hosts/sharedfs/internal/metad/pair.go).
     The writer then writes a file in 4 KiB pieces and reads it back, and reads it again after the
-    other host changed one byte of it (_pieces).
+    other host changed one byte of it (_pieces). Last, four programs write files in 4 KiB pieces and
+    the open of another file must not wait for them (_quiet).
     Metrics: shared_bulk_512m_write_mibps (write to the end of the fsync), shared_bulk_4m_files_per_s,
-    shared_4k_pieces_write_mibps and shared_own_file_read_mibps."""
+    shared_4k_pieces_write_mibps, shared_own_file_read_mibps and shared_open_beside_writers_p50_ms."""
     def body(vols):
         hosts = _need_hosts(ctx, 2)[:2]
         v = _volume(ctx, vols, "bulk")
@@ -907,6 +947,7 @@ def bulk_writes_read_back(ctx):
             raise Fail(f"the sandbox on {hosts[1]} read wrong bytes in {chk['bad'][:5]} of the {chk['n']} files "
                        f"{hosts[0]} wrote")
         _pieces(ctx, w, r)
+        _quiet(ctx, w)
     _run(ctx, body)
 
 
