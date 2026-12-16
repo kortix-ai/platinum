@@ -30,11 +30,11 @@ import (
 // fails on it. /dev/kvm is the kernel's default, root only (0600), as a root
 // `modprobe` leaves it.
 //
-// Cost: a load took 126-162 ms of the guest's CPU in a 1 vCPU Dev guest
-// (n=5), once per boot, restore or resume of a guest without the module (so
-// every create from a template captured without it), in the baseline's
-// background exec beside the create's first commands; with /dev/kvm there the
-// step is one test. The modules hold 1.9 MB of guest memory (kvm_intel, kvm
+// Cost: a load took 120-185 ms of the guest's CPU in 1 vCPU Dev guests
+// (n=22, median 126), once per boot, restore or resume of a guest without the
+// module (so every create from a template captured without it), in the
+// baseline's background exec beside the create's first commands; with
+// /dev/kvm there the step is one test. The modules hold 1.9 MB of guest memory (kvm_intel, kvm
 // and irqbypass on Dev). The guest kernel (6.8, no kvm.enable_virt_at_load)
 // turns virtualization on in a CPU only while a VM exists, so a loaded module
 // with no VM running adds nothing else to a snapshot: a Dev guest stopped and
