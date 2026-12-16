@@ -996,7 +996,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null, path: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -1130,7 +1130,7 @@ function startInjector() {
     if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
     for (const r of pending.values()) r(null);
     pending.clear();
-    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null });
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null, path: null });
     injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
   };
   const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
@@ -1346,6 +1346,8 @@ function startInjector() {
         startTiming.logged = true;
         console.log(`[cdp-proxy] timing boot=${PRESTARTED ? 'prestart' : `${Math.round(T0)}ms`} listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
       }
+      // Part 12: the browser target this session is on, for a client let in while it stays (retry clears it).
+      injector.path = v.path;
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
@@ -2180,10 +2182,10 @@ srv.on('upgrade', async (q, c, head) => {
   // proxy listens, which a live image's has since the bake) waits for both, and a Chromium the
   // supervisor restarts (about 2 s) too. Its options and filter are read once it is let in.
   const builderWatch = LIVE && local(c) && !released();
+  const fast = fastReady();
   if (!builderWatch) {
     // Part 12: woken the moment the session is ready (a session opened again makes a new `ready`, so each
     // wait still ends within CHROMIUM_POLL_MS to read it, and to see the client gone).
-    const fast = fastReady();
     for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) {
       await (fast ? Promise.race([injector.ready, sleep(CHROMIUM_POLL_MS)]) : sleep(CHROMIUM_POLL_MS));
     }
@@ -2191,7 +2193,8 @@ srv.on('upgrade', async (q, c, head) => {
     // the browser's (a regular one lets a client through without its fingerprint, as before).
     if (LIVE && !injector.ok) return refuse(c, '503 Service Unavailable');
   }
-  let path = await browserPath();
+  // Part 12: the path the ready session is on, without asking a Chromium still starting for it again.
+  let path = (fast && injector.ok && injector.path) || await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
     await sleep(CHROMIUM_POLL_MS);
     path = await browserPath();
