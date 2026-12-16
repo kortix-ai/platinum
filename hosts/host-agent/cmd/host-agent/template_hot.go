@@ -541,6 +541,10 @@ func (r *templateHotRecording) finish(pages []uint64, why string) {
 	tpl := filepath.Base(r.snapDir)
 	if r.refine {
 		if why != "" {
+			// The clone, not the image, ended it (its jail went before the record was complete): given back.
+			if why == templateHotJailGone {
+				refundTemplateHotRefine(r.snapDir, r.id)
+			}
 			log.Printf("[template-hot] %s: no refinement from %s: %s", tpl, r.sandboxID, why)
 			return
 		}
@@ -600,12 +604,15 @@ func templateHotBeforeKill(jailDir string) {
 	})
 }
 
+// templateHotJailGone: why a recording ended because its clone's jail (and record) went.
+const templateHotJailGone = "the clone's jail is gone"
+
 // poll looks at the record once. done with why=="" and pages: a complete list
 // from a session that reached its prefault. done with why: give up.
 func (r *templateHotRecording) poll() (pages []uint64, why string, done bool) {
 	data, err := readHotRecord(r.jailDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, "the clone's jail is gone", true
+		return nil, templateHotJailGone, true
 	}
 	if err != nil {
 		return nil, err.Error(), true

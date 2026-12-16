@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -64,7 +65,7 @@ func templateHotRefine(sandboxID, snapDir, cloneSnapDir, jailDir string, step te
 	case "":
 		step.Refine = true
 		log.Printf("[perf] %s template-hot %s refine recording", sandboxID, filepath.Base(snapDir))
-	case "refinements spent", "recording":
+	case "refinements spent", "recording", "ch cannot record":
 	default:
 		log.Printf("[perf] %s template-hot %s refine skipped(%s)", sandboxID, filepath.Base(snapDir), why)
 	}
@@ -81,6 +82,18 @@ func templateHotRefineStart(sandboxID, snapDir, cloneSnapDir, jailDir string, re
 	}
 	listPath := templateHotListPath(snapDir, id)
 	countPath := templateHotRefinesPath(snapDir, id)
+	// The list this restore replayed must be this image's: a re-bake between templateHotPrepare and here gives the
+	// image another identity, which has no list yet (its first restore records one; nothing to refine).
+	if _, err := os.Lstat(listPath); err != nil {
+		return "no list"
+	}
+	// The cheap refusals first (templateHotPrepareTemplate's order): a recording image, spent refinements.
+	templateHotInFlight.Lock()
+	busy := templateHotInFlight.m[listPath]
+	templateHotInFlight.Unlock()
+	if busy {
+		return "recording"
+	}
 	if n, ok := readAttempts(countPath); !ok || n >= refine {
 		return "refinements spent"
 	}

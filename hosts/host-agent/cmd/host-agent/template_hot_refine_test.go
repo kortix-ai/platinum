@@ -75,8 +75,19 @@ func TestTemplateHotRefineAppendsMissesToTheList(t *testing.T) {
 
 	// A refining session that missed nothing writes an empty record: the list stays, the refinement counts.
 	_, jail = f.refineClone("sbx_r2", 2)
-	chRecords(t, jail, nil, true) // CH 0012 writes the header with a count of 0
-	f.started[len(f.started)-1].collect()
+	chRecords(t, jail, nil, false) // CH 0012 writes the header with a count of 0, then its "prefault done" line
+	r2 := f.started[len(f.started)-1]
+	if _, _, done := r2.poll(); done {
+		t.Fatal("an empty record before the prefault is done must keep the recording waiting")
+	}
+	chRecords(t, jail, nil, true)
+	r2.collect()
+	if _, err := os.Stat(filepath.Join(jail, "snap", templateHotRecordFile)); err == nil {
+		t.Fatal("an empty refinement's record is removed once taken")
+	}
+	if n, _ := readAttempts(templateHotRefinesPath(f.snapDir, f.id())); n != 2 {
+		t.Fatalf("refinements counted: %d, want 2", n)
+	}
 	if got := f.list(); len(got) != len(want) {
 		t.Fatalf("an empty refinement changed the list: %#x", got)
 	}
@@ -129,5 +140,25 @@ func TestTemplateHotRefineRunsInTheRestoreHook(t *testing.T) {
 	holes := strings.Index(body, `holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record" || hot.Refine)`)
 	if prep < 0 || ref < prep || holes < ref {
 		t.Fatalf("restore hook order: prepare %d, refine %d, holes %d", prep, ref, holes)
+	}
+}
+
+// A refining clone whose jail goes before its record is complete (a failed CH start tears the jail down without the
+// kill gate) gives its refinement back; the list is unchanged.
+func TestTemplateHotRefineJailGoneGivesTheRefinementBack(t *testing.T) {
+	f := newTemplateHotFixture(t)
+	_, jail := f.clone("sbx_first")
+	chRecords(t, jail, []uint64{0x1000}, true)
+	f.started[0].collect()
+	_, jail = f.refineClone("sbx_r1", 1)
+	if err := os.RemoveAll(jail); err != nil {
+		t.Fatal(err)
+	}
+	f.started[len(f.started)-1].collect()
+	if n, _ := readAttempts(templateHotRefinesPath(f.snapDir, f.id())); n != 0 {
+		t.Fatalf("refinements counted after the jail went: %d, want 0", n)
+	}
+	if got := f.list(); len(got) != 1 {
+		t.Fatalf("the list changed: %#x", got)
 	}
 }
