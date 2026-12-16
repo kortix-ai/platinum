@@ -2,28 +2,28 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "browser-fast-ready",
  "pr": 4622,
- "commit": "f9286b26a4d0617636637070b5c5a5a2ce327dc0",
- "claim": "A granted org's first CDP client reaches a starting Chromium sooner: on a Dev guest, Chromium start to the client's first answer 513 -> 446 ms p50 (n=8 each).",
+ "commit": "6f6e1128d05f48267278e1f14547873f47028451",
+ "claim": "A granted org's first CDP client reaches a starting Chromium sooner: on a Dev guest, Chromium start to the client's first answer 480 -> 426 ms p50 (n=8/7).",
  "metrics": [
   {
    "name": "chromium_start_to_first_client_answer_p50",
    "unit": "ms",
-   "before": 513.1,
-   "after": 445.9,
+   "before": 479.95,
+   "after": 425.6,
    "n_before": 8,
-   "n_after": 8,
+   "n_after": 7,
    "where": "dev",
-   "source": "~/.cache/brwphase-1216/drive_fr.py dev <this commit's apps/api/src/browsers/guest/cdp-proxy.cjs> 16 (frbench.cjs in one Dev browser guest, 4 vCPU, 2026-12-16): the proxy beside the guest's own modules, a raw client held on it, then Chromium started with the guest's chromium.flags and a fresh profile; PT_BROWSER_FAST_READY=1 and unset alternated over 16 rounds. A 14-round run before the path reuse: 508.4 -> 423.4."
+   "source": "~/.cache/brwphase-1216/drive_fr.py dev <this commit's apps/api/src/browsers/guest/cdp-proxy.cjs> 16 (frbench.cjs in one Dev browser guest, 4 vCPU, 2026-12-16 ~17:55Z): the proxy beside the guest's own modules, a raw client held on it, then Chromium started with the guest's chromium.flags and a fresh profile; PT_BROWSER_FAST_READY=1 and unset alternated over 16 rounds. The first round (always the on arm, the guest's first Chromium start, 1412 ms) is left out. Earlier runs of the pre-review code: 513 -> 446, 508 -> 423."
   },
   {
    "name": "chromium_port_open_to_first_client_answer_p50",
    "unit": "ms",
-   "before": 269.9,
-   "after": 221.7,
+   "before": 245.2,
+   "after": 210,
    "n_before": 8,
-   "n_after": 8,
+   "n_after": 7,
    "where": "dev",
-   "source": "Same 16 rounds: from the moment Chromium's DevTools port first takes a connection (polled at 1 ms in the harness) to the held client's first answer through the proxy."
+   "source": "Same rounds: from the moment Chromium's DevTools port first takes a connection (polled at 1 ms in the harness) to the held client's first answer through the proxy."
   },
   {
    "name": "first_answer_after_chromium_listens_p50",
@@ -32,7 +32,7 @@
    "after": 25,
    "n": 7,
    "where": "local",
-   "source": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fast-ready.test.ts (scripted Chromium, node proxy as the guest runs it): the before figure is the same test against gh/main's cdp-proxy.cjs with the env set; after, this commit (22-27 ms over 7 starts)."
+   "source": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fast-ready.test.ts (scripted Chromium, node proxy as the guest runs it): the before figure is the same test against gh/main's cdp-proxy.cjs with the env set (82.6 ms, rerun on this commit's test); after, this commit (22-27 ms over 7 starts; 9 of 9 runs passed, 3 of them side by side)."
   },
   {
    "name": "prod_us_node1_upgrade_held_for_chromium_p50",
@@ -50,7 +50,7 @@
    "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-fast-ready.test.ts",
    "result": "pass",
    "fails_without_change": true,
-   "without_change": "With gh/main's cdp-proxy.cjs and the env set: expect(median(on)).toBeLessThan(60) fails, received 82.6 ms (no fast path, both arms ~85 ms)."
+   "without_change": "With gh/main's cdp-proxy.cjs and the env set: expect(median(on)).toBeLessThan(60) fails, received 82.57 ms (no fast path, both arms ~85 ms)."
   },
   {
    "id": "apps/api/src/browsers/fastReadyFlag.test.ts",
@@ -79,9 +79,9 @@
  "eval": [
   {
    "kind": "live-dev",
-   "commit": "f9286b26a4d0617636637070b5c5a5a2ce327dc0",
+   "commit": "6f6e1128d05f48267278e1f14547873f47028451",
    "result": "pass",
-   "detail": "This commit's CDP proxy run in a fresh Dev browser guest against a real Chromium started with the guest's own switches: with PT_BROWSER_FAST_READY=1 every held client got its first answer (16 of 16 rounds across both arms), 67 ms sooner at the median than without it.",
+   "detail": "This commit's CDP proxy run in a fresh Dev browser guest against a real Chromium started with the guest's own switches: every held client got its first answer in all 16 rounds, with PT_BROWSER_FAST_READY=1 54 ms sooner at the median than without it (cold first round left out).",
    "source": "~/.cache/brwphase-1216/drive_fr.py dev, frbench.cjs"
   }
  ],
