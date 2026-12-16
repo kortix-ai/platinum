@@ -5698,9 +5698,14 @@ func handle(ctx context.Context, c hostCommand) {
 			// userfaultfd, and the kernel serves the holes (holes_native.go).
 			// Absent = false = the whole of guest RAM registered, as before.
 			HolesNative bool `json:"holesNative,omitempty"`
+			// The org's deferred guest chores (CP restoreDeferGuestChoresEnabled):
+			// the /tmp migration and the guest baseline start a second after the
+			// restore is done, past the create's first command (guest_chores.go).
+			// Absent = false = they start at once, as before.
+			DeferChores bool `json:"deferChores,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative)
+		ip, err := restoreCloneOpts(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars, p.Egress, p.FastNet, p.CpuHeadroom, p.ExecPriority, p.CpuMax, p.HolesNative, p.DeferChores)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -7733,6 +7738,7 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	forgetPlatformAgentState(sandboxID)
 	forgetGuestLiveness(sandboxID)
 	dropStagedRunEnv(sandboxID) // bootenv.go: it holds the boot's credentials
+	dropGuestChores(sandboxID)  // guest_chores.go: a guest going away needs no upkeep
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
