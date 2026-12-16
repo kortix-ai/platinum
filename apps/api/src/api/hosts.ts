@@ -132,6 +132,22 @@ const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_ob
   'host_alive', h.last_heartbeat > now() - interval '60 seconds',
   'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
+// What the one-trip completion reads of the sandbox row it locks (completeRunningInOneTrip): its org (the
+// audit row, the exec prime), its runtime (a cell resets the peer cache), and its relocation origin and stop
+// epoch. The lock is the same with 4 columns as with 77, and the other 73 were built into the statement,
+// sent back and parsed on every create's completion (2026-12-16, a local 100-create burst: the widest
+// statement drizzle built per create, ~5% of the control plane's main-thread CPU per create).
+export const ONE_TRIP_LOCKED_COLUMNS = {
+  orgId: sandboxes.orgId,
+  runtime: sandboxes.runtime,
+  relocationOriginHostId: sandboxes.relocationOriginHostId,
+  snapCaptureToken: sandboxes.snapCaptureToken,
+};
+type OneTripLockedRow = Pick<LockedSandboxRow, keyof typeof ONE_TRIP_LOCKED_COLUMNS>;
+/** The one-trip completion's row lock (completeRunningInOneTrip): the sandbox's row, FOR UPDATE, the columns it reads. */
+export function oneTripSandboxLock(tx: any, sbxId: string) {
+  return tx.select(ONE_TRIP_LOCKED_COLUMNS).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
+}
 
 // Ceiling on how long the CP will hold a command poll open. It must stay under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -1110,7 +1126,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
           sql`NOT (${hostCommands.op} = 'sandbox.create' AND CASE WHEN jsonb_typeof(${hostCommands.payload} -> 'volMounts') = 'array'
                    THEN jsonb_array_length(${hostCommands.payload} -> 'volMounts') > 0 ELSE false END)`,
         )).returning({ ...COMPLETION_COMMAND_COLUMNS, __finalized: sql<string>`set_config('pt.complete_finalized', ${finalized}, false)` }),
-        tx.select(SANDBOX_NO_ENV).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update'),
+        oneTripSandboxLock(tx, sbxId),
         tx.update(sandboxes).set(upd).where(and(
           eq(sandboxes.id, sbxId),
           eq(sandboxes.hostId, hostId),
@@ -1139,7 +1155,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     oneTripCompletionCounts.fellBack++;
     return null;
   }
-  const [finalizedRows, locked, applied] = answers as [any[], LockedSandboxRow[], any[]];
+  const [finalizedRows, locked, applied] = answers as [any[], OneTripLockedRow[], any[]];
   // No such command at all (the refusal reads its row): nothing was written, the ordinary path answers it.
   if (!finalizedRows.length || !applied.length) {
     settlePrime?.(undefined);
@@ -1148,7 +1164,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   }
   oneTripCompletionCounts.committed++;
   const { __finalized: _finalized, ...finalizedRow } = finalizedRows[0] as typeof hostCommands.$inferSelect & { __finalized?: string };
-  const lockedSandboxRow = locked[0] as LockedSandboxRow | undefined;
+  const lockedSandboxRow = locked[0] as OneTripLockedRow | undefined;
   const isStart = finalizedRow.op === 'sandbox.start';
   const { __hasMounts: hasMounts, __oneTrip: _marker, ...returned } = applied[0];
   // The waiters' event carries what the ordinary path's carries; the prime gets the row it would.
