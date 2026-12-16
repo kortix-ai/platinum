@@ -135,6 +135,7 @@ type Relay struct {
 	// notesQ / notesW count notifications queued and written to the kernel;
 	// lockReqs holds the unique ids of the lock requests out (lockReply).
 	notesQ, notesW atomic.Uint64
+	notesErr       atomic.Uint64 // written but refused by the kernel (ENOENT aside)
 	lockReqs       sync.Map
 
 	// Directory leases (lease_linux.go).
@@ -237,8 +238,9 @@ func Mount(opts Options) (*Relay, error) {
 	r.connID = connIDOf(r.target)
 	r.conn = conn
 
-	r.wg.Add(5)
+	r.wg.Add(6)
 	go r.writeSender()
+	go r.invalidator()
 	go r.leaser()
 	go r.notifications()
 	go r.acker()
@@ -791,7 +793,10 @@ func (r *Relay) notifications() {
 			return
 		case msg := <-r.notes:
 			err := writeDev(r.dev, msg)
-			r.notesW.Add(1)
+			r.notesW.Add(1) // handled: lockWait waits for it either way
+			if err != nil && err != unix.ENOENT {
+				r.notesErr.Add(1)
+			}
 			if err == unix.ENODEV {
 				r.fail(errors.New("nodefsrelay: fuse connection ended"))
 				return
