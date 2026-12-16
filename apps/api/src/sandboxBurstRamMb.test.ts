@@ -171,5 +171,7 @@ test('every host allocation and org pool sum counts a burst sandbox at its guest
   expect(idx).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_burst_ram_idx');
   expect(idx).toContain('WHERE burst_ram_mb IS NOT NULL');
   // A stop's deadline and a start's recovered shape size the guest's memory image.
-  expect(read('hostCommandPolicy.ts')).toContain('SELECT GREATEST(ram_mb, COALESCE(burst_ram_mb, 0)) AS "ramMb"');
+  const hcp = read('hostCommandPolicy.ts');
+  expect(hcp).toContain('SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb",');
+  expect(hcp).toContain('if (row && Number(row.burstRamMb) > Number(row.ramMb)) row.ramMb = Number(row.burstRamMb);');
 });

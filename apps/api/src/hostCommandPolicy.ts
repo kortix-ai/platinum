@@ -1131,14 +1131,16 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      -- The guest's RAM (a burst RAM sandbox's burst_ram_mb above ram_mb): what its memory image holds.
-      SELECT GREATEST(ram_mb, COALESCE(burst_ram_mb, 0)) AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
              EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
                        AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
         FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
+    // Every use below is of the guest's memory (its stop image, its archive, a start's recovered shape): a burst
+    // RAM sandbox's is its burst_ram_mb (scheduler.ts guestRamMb).
+    if (row && Number(row.burstRamMb) > Number(row.ramMb)) row.ramMb = Number(row.burstRamMb);
     if (forOffload) {
       // Each op is sized by the object IT writes: a backup by the last backup
       // tarball, an archive by the last archive. They compress differently and
