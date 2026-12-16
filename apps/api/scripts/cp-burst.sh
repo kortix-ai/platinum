@@ -11,7 +11,9 @@
 # sudo for nsenter and tc), runs the burst with the bun the api-int job pins,
 # and removes the container. Touches no other database and no deployed
 # environment. Env for the burst (CPB_N, CPB_ARMS, CPB_ARM_CONFIG, CPB_IDLE_S,
-# CPB_APP_CONFIG, CPB_LINES) passes through.
+# CPB_APP_CONFIG, CPB_LINES) passes through. CPB_SCRIPT runs another burst
+# against the same database instead (scripts/cp-cpu-burst.ts: the server's CPU
+# per create; its CPU_* env passes through too).
 set -euo pipefail
 API_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_DIR="$(cd "$API_DIR/../.." && pwd)"
@@ -60,6 +62,6 @@ sudo -n nsenter -t "$PID" -n tc qdisc add dev eth0 root netem delay "${RTT}ms" \
 say "postgres :$PORT, replies delayed ${RTT} ms (netem in $C)"
 
 status=0
-"$BUN_CMD" scripts/cp-burst.ts 2>>"$LOG" || status=$?
+"$BUN_CMD" "${CPB_SCRIPT:-scripts/cp-burst.ts}" 2>>"$LOG" || status=$?
 [ "$status" -eq 0 ] || { say "burst failed (exit $status); last lines of $LOG:"; tail -25 "$LOG" >&2; }
 exit "$status"

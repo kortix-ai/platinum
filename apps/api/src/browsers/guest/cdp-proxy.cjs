@@ -244,11 +244,26 @@
 //    reading, as it does part 4's. A console_events browser is
 //    relayed byte for byte (part 4), so a client there sets its own; a browser created without a
 //    fingerprint has no injector session on its pages, so none of it.
+// 12. Fast ready, for a browser created with it (flags.browser_fast_ready, its org's browserFastReady:
+//    image.ts FAST_READY_ENV in the env). A create answers once this proxy listens, while Chromium is
+//    still starting, so a client's first upgrade waits here for Chromium (below). Two polls stood
+//    between Chromium answering and that client: the session looked for Chromium every
+//    CHROMIUM_POLL_MS (a version read, refused until Chromium listens), and a held upgrade looked
+//    for the session every CHROMIUM_POLL_MS too, 50 ms each, about 50 ms together on average added
+//    to every first connect. With it on, the session tries a bare connection to Chromium's port every
+//    FAST_POLL_MS (refused at once while nothing listens, no request made) and reads the version
+//    once one is taken, Node's WebSocket client is loaded once the port listens rather than at the
+//    session's first open, and a held upgrade goes on the moment the session is ready, on the path
+//    the session found. The fast polls run for FAST_WINDOW_MS after this proxy starts or after an
+//    attached session closes (a Chromium restarting); a Chromium down longer is looked for at
+//    CHROMIUM_POLL_MS. Chromium, its switches and what a client or a page sees are unchanged; only
+//    when the first client gets in. A live image keeps its own waits (its proxy runs with the
+//    builder's env).
 //
 // The proxy may start before Chromium answers (a browser restored from the template's image
 // starts both at once, and the create hands it out once this listens: image.ts CAPTURE_HOLD).
 // Until Chromium answers, the session is tried again every CHROMIUM_POLL_MS, and an upgrade waits
-// for Chromium up to UPGRADE_WAIT_MS before it answers 503.
+// for Chromium up to UPGRADE_WAIT_MS before it answers 503 (part 12 shortens both waits).
 //
 // A live image (browsers/liveImage.ts, image.ts LIVE_SH) holds this proxy and its Chromium already
 // running: both start in the template's builder, whose env names the image's class
@@ -402,6 +417,19 @@ const consoleEvents = () => process.env.PT_BROWSER_CONSOLE_EVENTS === '1' || req
   || (LIVE && liveOpts().PT_BROWSER_CONSOLE_EVENTS === '1');
 const UPGRADE_WAIT_MS = 15000;
 const CHROMIUM_POLL_MS = 50;
+/** Part 12 (fast ready): read at each try of the session and at each client, from the env (a guest restored
+ *  from the template's image has it once its proxy is released). Never a live image's. */
+const fastReady = () => !LIVE && process.env.PT_BROWSER_FAST_READY === '1';
+/** Part 12: how often the session tries Chromium's port while Chromium is still starting. */
+const FAST_POLL_MS = 5;
+/** Part 12: the fast polls run only this long after this proxy's start or after an attached session closed (a
+ *  Chromium restarting); past it a Chromium that is down is looked for at CHROMIUM_POLL_MS, as without part 12.
+ *  Monotonic time: a prestarted proxy is released before the host steps a restored guest's wall clock forward
+ *  from the capture's time (image.ts LIVE_CLOCK), so Date.now() would jump by the image's age. */
+const FAST_WINDOW_MS = 15000;
+let fastUntil = performance.now() + FAST_WINDOW_MS;
+/** Part 12's polls now: the setting, inside the window. */
+const fastPoll = () => fastReady() && performance.now() < fastUntil;
 const EXIT_HOLD_FILE = process.env.PT_EXIT_HOLD_FILE || '/var/lib/pt-browser-launch/exit-hold';
 const EXIT_REFUSED_FILE = process.env.PT_EXIT_REFUSED_FILE || '/var/lib/pt-browser-launch/exit-refused';
 const EXIT_HOLD_WAIT_MS = Number(process.env.PT_EXIT_HOLD_WAIT_MS || 30000);
@@ -496,6 +524,20 @@ const browserVersion = () => new Promise((resolve) => {
   g.on('error', () => resolve(null)); g.on('timeout', () => { g.destroy(); resolve(null); });
 });
 const browserPath = async () => (await browserVersion())?.path ?? null;
+/** Part 12: resolves once something takes a bare connection on Chromium's port (closed at once, no request
+ *  sent), trying every FAST_POLL_MS, once `stop()` is true, or after a second (well inside a try's
+ *  INJECTOR_TRY_MS: the version read then fails and the next try starts, as each poll did). */
+async function chromiumListening(stop) {
+  for (const end = performance.now() + 1000; !stop() && performance.now() < end;) {
+    const up = await new Promise((resolve) => {
+      const s = net.connect(CHROMIUM_PORT, '127.0.0.1');
+      s.once('connect', () => { s.destroy(); resolve(true); });
+      s.once('error', () => { s.destroy(); resolve(false); });
+    });
+    if (up) return;
+    await sleep(FAST_POLL_MS);
+  }
+}
 
 // ── the fingerprint ─────────────────────────────────────────────────────────
 
@@ -966,7 +1008,7 @@ function matchVersion(f, product) {
 // `call` sends the session a command; `held` counts the pages being created with a URL whose
 // documents it pauses, `admitting` the paused requests not yet let go, and `fetching` is the
 // Fetch.enable on its way or answered.
-const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null };
+const injector = { ws: null, ready: null, ok: false, dl: null, targets: new Map(), call: null, held: 0, admitting: 0, fetching: null, refit: null, repersona: null, fit: null, send: null, path: null };
 /** The Chromium (its browser target's path) whose start page has had the focus: a session opened
  *  again on the same Chromium leaves its pages as they are. */
 let focusedOn = null;
@@ -1100,15 +1142,25 @@ function startInjector() {
     if (sock) { sock.onclose = null; try { sock.close(); } catch { /* already closed */ } }
     for (const r of pending.values()) r(null);
     pending.clear();
-    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null });
+    Object.assign(injector, { ws: null, call: null, held: 0, admitting: 0, fetching: null, refit: null, fit: null, send: null, path: null });
     injector.targets.clear(); resetReady(); setTimeout(startInjector, ms);
   };
-  const guard = setTimeout(() => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); }, INJECTOR_TRY_MS);
+  const giveUp = () => { log('the injector session did not attach in time; opening it again'); retry(CHROMIUM_POLL_MS); };
+  let guard = setTimeout(giveUp, INJECTOR_TRY_MS);
 
   (async () => {
+    // Part 12: a Chromium still starting is found by its port, then read; the try's INJECTOR_TRY_MS counts
+    // from there, as it did from a poll that found Chromium.
+    const fast = fastPoll();
+    if (fast) {
+      await chromiumListening(() => over);
+      if (over) return;
+      clearTimeout(guard);
+      guard = setTimeout(giveUp, INJECTOR_TRY_MS);
+    }
     const v = await browserVersion();
     if (over) return;
-    if (!v) return retry(CHROMIUM_POLL_MS);
+    if (!v) return retry(fast ? FAST_POLL_MS : CHROMIUM_POLL_MS);
     // Null until a live image is released: its targets go on with nothing of a browser's own.
     let f = fp && matchVersion(fp, v.product);
     meta = f ? f.uaMetadata : null; uaNow = f ? f.userAgent : null;
@@ -1116,11 +1168,16 @@ function startInjector() {
     // A handshake that fails (refused, closed before the upgrade, or Chromium refusing the id of the
     // one it replaced) fires only `error` in Node 22: no `close`, readyState left at 0. Main ignored
     // it, so that try waited out the whole INJECTOR_TRY_MS; it is made again at the poll's pace.
-    ws.onerror = () => retry(CHROMIUM_POLL_MS);
+    ws.onerror = () => retry(fast ? FAST_POLL_MS : CHROMIUM_POLL_MS);
     // A session that was attached closes when Chromium goes away (a restart the create asked for
     // starts the next one at once): look for it again at the poll's pace, as on a first start. One
     // that opened and never attached (Chromium refused the attach) waits a second before it tries again.
-    ws.onclose = () => { log('the injector session closed; opening it again'); retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000); };
+    ws.onclose = () => {
+      log('the injector session closed; opening it again');
+      // Part 12: a session that was on Chromium closes when it goes away: the next one may be found fast again.
+      if (injector.ok) fastUntil = performance.now() + FAST_WINDOW_MS;
+      retry(injector.ok || LIVE ? CHROMIUM_POLL_MS : 1000);
+    };
     ws.onmessage = (m) => {
       let msg; try { msg = JSON.parse(m.data); } catch { return; }
       if (msg.id) { const r = pending.get(msg.id); if (r) { pending.delete(msg.id); r(msg.error ? null : msg.result); } return; }
@@ -1309,6 +1366,8 @@ function startInjector() {
         startTiming.logged = true;
         console.log(`[cdp-proxy] timing boot=${PRESTARTED ? 'prestart' : `${Math.round(T0)}ms`} listen=${startTiming.listen ?? '-'}ms injector=${Math.round(performance.now() - T0)}ms`);
       }
+      // Part 12: the browser target this session is on, for a client let in while it stays (retry clears it).
+      injector.path = v.path;
       markReady();
     };
   })().catch((e) => { log('injector:', e.message); retry(); });
@@ -2143,13 +2202,19 @@ srv.on('upgrade', async (q, c, head) => {
   // proxy listens, which a live image's has since the bake) waits for both, and a Chromium the
   // supervisor restarts (about 2 s) too. Its options and filter are read once it is let in.
   const builderWatch = LIVE && local(c) && !released();
+  const fast = fastReady();
   if (!builderWatch) {
-    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) await sleep(CHROMIUM_POLL_MS);
+    // Part 12: woken the moment the session is ready (a session opened again makes a new `ready`, so each
+    // wait still ends within CHROMIUM_POLL_MS to read it, and to see the client gone).
+    for (const end = Date.now() + (LIVE ? UPGRADE_WAIT_MS : INJECTOR_WAIT_MS); !injector.ok && Date.now() < end && !c.destroyed;) {
+      await (fast ? Promise.race([injector.ready, sleep(CHROMIUM_POLL_MS)]) : sleep(CHROMIUM_POLL_MS));
+    }
     // A live browser whose identity is still not on never fails open: the image's identity is not
     // the browser's (a regular one lets a client through without its fingerprint, as before).
     if (LIVE && !injector.ok) return refuse(c, '503 Service Unavailable');
   }
-  let path = await browserPath();
+  // Part 12: the path the ready session is on, without asking a Chromium still starting for it again.
+  let path = (fast && injector.ok && injector.path) || await browserPath();
   for (const end = Date.now() + UPGRADE_WAIT_MS; !path && Date.now() < end && !c.destroyed;) {
     await sleep(CHROMIUM_POLL_MS);
     path = await browserPath();
@@ -2198,6 +2263,12 @@ srv.on('upgrade', async (q, c, head) => {
     hide(b, u, undefined, guarded);
   });
 });
-srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0', () => { startTiming.listen = Math.round(performance.now() - T0); });
+srv.listen(PORT, process.env.PT_PROXY_HOST || '0.0.0.0', () => {
+  startTiming.listen = Math.round(performance.now() - T0);
+  // Part 12: Node loads its WebSocket client (undici) on first use, ~30 ms of a fresh process's CPU that the
+  // session's first open paid after Chromium answered. Loaded once the port takes clients (the create waits for
+  // that, never for this), while Chromium is still starting.
+  if (fastReady()) setImmediate(() => void globalThis.WebSocket);
+});
 startInjector();
 startKeeper();

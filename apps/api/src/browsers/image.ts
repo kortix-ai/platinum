@@ -162,6 +162,11 @@ export const ACTION_SPEED_ENV = 'PT_BROWSER_ACTION_SPEED';
  *  (guest/cdp-proxy.cjs): every page and frame it prepares reads prefers-reduced-motion: reduce. Read where
  *  ACTION_SPEED_ENV is: the proxy's env, or for a live image the live-opts the release writes (LIVE_SH). */
 export const REDUCED_MOTION_ENV = 'PT_BROWSER_REDUCED_MOTION';
+/** Fast ready (config.ts browserFastReadyEnabled): '1' in a create's env turns on the CDP proxy's part 12
+ *  (guest/cdp-proxy.cjs): its session finds a starting Chromium by its port every 5 ms, and a client held for
+ *  Chromium goes on the moment the session is ready. Read from the proxy's env at each try and each client
+ *  (a guest restored from the template's image has it once its proxy is released). Never a live image's. */
+export const FAST_READY_ENV = 'PT_BROWSER_FAST_READY';
 /** The same, as a file the create writes beside the launch settings (root's, 0644, on the root disk
  *  so a pause or a cold boot keeps it), which the proxy reads at each client: a guest restored from
  *  the template's image may run its proxy before the host wrote the create's env (CAPTURE_HOLD). */
