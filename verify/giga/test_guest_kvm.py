@@ -62,8 +62,8 @@ class FakeGuest:
     change), "ignores" (an agent without it), "novirt" (a CPU without svm or vmx) or "carried" (a template captured
     with the module loaded: every create has it, whatever the flag)."""
 
-    def __init__(self, agent):
-        self.agent, self.loaded, self.mark = agent, agent == "carried", False
+    def __init__(self, agent, uid="0"):
+        self.agent, self.loaded, self.mark, self.uid = agent, agent == "carried", False, uid
 
     def baseline(self, flag):
         if self.agent == "follows" and flag:
@@ -73,9 +73,8 @@ class FakeGuest:
         self.mark, self.loaded = False, self.agent == "carried"
 
     def probe(self):
-        if self.agent == "novirt":
-            return NO_VIRT
-        return LOADED if self.loaded else MISSING
+        out = NO_VIRT if self.agent == "novirt" else LOADED if self.loaded else MISSING
+        return out.replace("uid=0", f"uid={self.uid}")
 
 
 class FakeCtx:
@@ -86,7 +85,7 @@ class FakeCtx:
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "name": name, "api": api})()
         self.agent, self.flag = agent, flag
         self.calls, self.metrics, self.notes, self.guests, self.sandboxes = [], {}, [], {}, []
-        self.delete_codes, self.put_answer, self.delete_raises = [], 200, None
+        self.delete_codes, self.put_answer, self.delete_raises, self.uid = [], 200, None, "0"
 
     def req(self, method, path, body=None, **kw):
         self.calls.append((method, path))
@@ -108,7 +107,7 @@ class FakeCtx:
 
     def create(self, shape=None, **kw):
         sid = f"sbx_T{len(self.guests) + 1}"
-        self.guests[sid] = FakeGuest(self.agent)
+        self.guests[sid] = FakeGuest(self.agent, self.uid)
         self.guests[sid].baseline(self.flag)
         self.sandboxes.append(sid)
         return sid, 900
@@ -217,6 +216,44 @@ class KvmCheckRun(unittest.TestCase):
         self.assertEqual(self.flag_calls(ctx), [])
         self.assertIs(ctx.flag, False)
         self.assertEqual(ctx.sandboxes, [])
+
+    def test_a_probe_that_is_not_roots_skips_before_the_flag_is_touched(self):
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.uid = "1000"
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Skip)
+        self.assertIn("not root", str(err))
+        self.assertEqual(self.flag_calls(ctx), [])
+
+    def test_a_lost_probe_output_fails(self):
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.exec = lambda sid, cmd, timeout_ms=60000: ("", 0, 5.0)
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("no cpu= line", str(err))
+        self.assertEqual(self.flag_calls(ctx), [])
+
+    def test_a_flag_left_on_outranks_an_error_but_not_a_failure(self):
+        # The sandbox made with the flag on cannot be created (an error, not a verdict): the flag left on is the Fail.
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.delete_codes = [503, 503, 503]
+        real = ctx.create
+
+        def create(shape=None, **kw):
+            if ctx.flag:
+                raise RuntimeError("create: HTTP 500")
+            return real(shape=shape, **kw)
+        ctx.create = create
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("was not put back off", str(err))
+        # The check's own Fail stays the verdict; the flag left on is a note beside it.
+        ctx = FakeCtx(self.admin, "ignores")
+        ctx.delete_codes = [503, 503, 503]
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("create: no /dev/kvm", str(err))
+        self.assertIn("was not put back off", " ".join(ctx.notes))
 
     def test_a_flag_already_on_is_only_observed(self):
         ctx = FakeCtx(self.admin, "follows", flag=True)

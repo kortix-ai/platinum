@@ -73,14 +73,16 @@ const (
 // On a cold boot invm-agent mounts the module disk beside its listener, then
 // links and names pt-modprobe, so a baseline that reaches the guest first
 // would find neither the host's modules nor a loader that reads them. While
-// the disk is attached but not mounted and the guest's uptime is under
-// guestKVMWaitUptimeS, the step waits for the mount in 0.1 s ticks, at most
-// guestKVMWaitTicks; once it is mounted the step runs pt-modprobe itself (the
-// agent names it a few ms later). A memory snapshot keeps the uptime, so a
+// the disk is attached and the guest's uptime is under guestKVMWaitUptimeS,
+// the step waits for the mount and the pt-modprobe link in 0.1 s ticks, at
+// most guestKVMWaitTicks, then runs pt-modprobe itself (the agent names it in
+// kernel.modprobe a few ms later). A memory snapshot keeps the uptime, so a
 // create from a template captured that soon after its boot whose agent never
 // mounts the disk (an agent from before the disk, a failed mount) waits the
-// whole second too, in the background baseline. A guest without the disk, one
-// that has it mounted, or one up for longer never waits.
+// whole second too, in the background baseline, which holds the guest's gate
+// meanwhile: an agent upgrade after that boot that finds the guest busy for a
+// second is left for the next boot or resume (platform_boot.go). A guest
+// without the disk, one that has it ready, or one up for longer never waits.
 const (
 	guestKVMWaitTicks   = "10" // 1 s
 	guestKVMWaitUptimeS = "120"
@@ -97,9 +99,10 @@ func guestKVMScript() string {
 	if !guestKVM.Load() {
 		return ""
 	}
-	// The mount point is /proc/mounts' second field: /lib/modules/.pt-kmod,
-	// or /usr/lib/... where /lib is a link; never the overlay's lowerdir=.
-	mounted := `grep -Eqs '^[^ ]+ [^ ]*` + strings.ReplaceAll(ptKmodMount, ".", `\.`) + ` ' "$R/proc/mounts"`
+	// The disk is ready when /proc/mounts' second field is its mount point
+	// (/usr/lib/... where /lib is a link; never the overlay's lowerdir= or
+	// .pt-kmod-work) and the agent's pt-modprobe link is there.
+	ready := `{ grep -Eqs '^[^ ]+ (/usr)?` + strings.ReplaceAll(ptKmodMount, ".", `\.`) + ` ' "$R/proc/mounts" && [ -f "$R` + ptModprobe + `" ] && [ -x "$R` + ptModprobe + `" ]; }`
 	return `if [ ! -c "$R/dev/kvm" ]; then
   pt_kvm=
   if grep -Eqs '^flags[[:space:]]*:.* svm( |$)' "$R/proc/cpuinfo"; then pt_kvm=kvm_amd
@@ -108,11 +111,11 @@ func guestKVMScript() string {
   if [ -n "$pt_kvm" ]; then
     pt_mp='' pt_up='' pt_i=0
     read -r pt_up _ 2>/dev/null < "$R/proc/uptime"
-    if [ "${pt_up%%.*}" -lt ` + guestKVMWaitUptimeS + ` ] 2>/dev/null && ! ` + mounted + ` \
-       && grep -qs '^` + guestKmodSerial + `' "$R"/sys/block/*/serial; then
-      while [ $pt_i -lt ` + guestKVMWaitTicks + ` ] && ! ` + mounted + `; do sleep 0.1; pt_i=$((pt_i + 1)); done
+    if [ "${pt_up%%.*}" -lt ` + guestKVMWaitUptimeS + ` ] 2>/dev/null && ! ` + ready + ` \
+       && grep -qsx ` + guestKmodSerial + ` "$R"/sys/block/*/serial; then
+      while [ $pt_i -lt ` + guestKVMWaitTicks + ` ] && ! ` + ready + `; do sleep 0.1; pt_i=$((pt_i + 1)); done
     fi
-    if ` + mounted + ` && [ -f "$R` + ptModprobe + `" ] && [ -x "$R` + ptModprobe + `" ]; then
+    if ` + ready + `; then
       pt_mp=$R` + ptModprobe + `
     else
       read -r pt_mp 2>/dev/null < "$R/proc/sys/kernel/modprobe"

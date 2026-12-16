@@ -37,10 +37,15 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		loadRC   int
 		uptime   string // /proc/uptime ("" leaves the file out)
 		kmodDisk bool   // a disk with serial pt-kmod is attached
+		serial   string // that disk's serial ("" is pt-kmod)
 		mounted  bool   // invm-agent has mounted it
+		// mountLine replaces the disk's /proc/mounts line.
+		mountLine string
 		// mountAt: the disk is mounted during the step's sleep call number
 		// mountAt (invm-agent's setup on a cold boot); 0 never.
-		mountAt int
+		mountAt     int
+		noLink      bool // no /usr/local/bin/pt-modprobe in the guest
+		imageLoader bool // the image has its own /sbin/modprobe
 	}
 	// ticks is the number of sleep calls the last run made.
 	ticks := 0
@@ -69,14 +74,22 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		}
 		write("sys/block/vda/serial", "1792053786349", 0o644)
 		if g.kmodDisk {
-			write("sys/block/vdb/serial", guestKmodSerial, 0o644)
+			serial := guestKmodSerial
+			if g.serial != "" {
+				serial = g.serial
+			}
+			write("sys/block/vdb/serial", serial, 0o644)
 		}
 		const kmodMount = "/dev/vdb /usr/lib/modules/.pt-kmod squashfs ro,nosuid,nodev,noexec,relatime 0 0\n"
 		mounts := "/dev/vda / ext4 rw,relatime 0 0\n" +
 			// The overlay names the disk's mount point only in its options.
-			"overlay /usr/lib/modules/6.8.0-88-generic overlay rw,relatime,lowerdir=/lib/modules/.pt-kmod,upperdir=/lib/modules/6.8.0-88-generic 0 0\n"
+			"overlay /usr/lib/modules/6.8.0-88-generic overlay rw,relatime,lowerdir=/lib/modules/.pt-kmod,upperdir=/lib/modules/6.8.0-88-generic,workdir=/lib/modules/.pt-kmod-work 0 0\n"
 		if g.mounted {
-			mounts = kmodMount + mounts
+			line := kmodMount
+			if g.mountLine != "" {
+				line = g.mountLine + "\n"
+			}
+			mounts = line + mounts
 		}
 		write("proc/mounts", mounts, 0o644)
 		if err := os.MkdirAll(filepath.Join(root, "dev"), 0o755); err != nil {
@@ -92,17 +105,28 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		if g.loadMade {
 			made = "ln -s /dev/null \"$PT_BASELINE_ROOT/dev/kvm\"\n"
 		}
-		stub := "#!/bin/sh\necho \"${0##*/} $*\" >> " + logf + "\n" + made + "exit " + string(rune('0'+g.loadRC)) + "\n"
-		// The kernel's loader as invm-agent names it, and a modprobe on PATH.
-		write("usr/local/bin/pt-modprobe", stub, 0o755)
+		// Each loader logs its own label: invm-agent's pt-modprobe, the
+		// image's /sbin/modprobe, and a modprobe on PATH.
+		stub := func(label string) string {
+			return "#!/bin/sh\necho \"" + label + " $*\" >> " + logf + "\n" + made + "exit " + string(rune('0'+g.loadRC)) + "\n"
+		}
+		if !g.noLink {
+			write("usr/local/bin/pt-modprobe", stub("pt-modprobe"), 0o755)
+		}
+		if g.imageLoader {
+			write("sbin/modprobe", stub("sbin-modprobe"), 0o755)
+		}
 		bin := t.TempDir()
-		if err := os.WriteFile(filepath.Join(bin, "modprobe"), []byte(stub), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, "modprobe"), []byte(stub("modprobe")), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		// sleep counts its calls, mounts the disk on call mountAt, and stops
+		// the baseline after 50 (a wait without its bound).
 		tickf := filepath.Join(t.TempDir(), "sleep.log")
-		sleep := "#!/bin/sh\necho \"$*\" >> " + tickf + "\n" +
-			"[ \"$(grep -c . " + tickf + ")\" -eq " + strconv.Itoa(g.mountAt) + " ] && echo '" +
+		sleep := "#!/bin/sh\necho \"$*\" >> " + tickf + "\nn=$(grep -c . " + tickf + ")\n" +
+			"[ \"$n\" -eq " + strconv.Itoa(g.mountAt) + " ] && echo '" +
 			strings.TrimSuffix(kmodMount, "\n") + "' >> \"$PT_BASELINE_ROOT/proc/mounts\"\n" +
+			"[ \"$n\" -gt 50 ] && kill $PPID\n" +
 			"exit 0\n"
 		if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte(sleep), 0o755); err != nil {
 			t.Fatal(err)
@@ -205,17 +229,30 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 			t.Fatalf("%d ticks (want 3), out:\n%s", ticks, out)
 		}
 	})
-	t.Run("on: only a fresh guest with the disk attached and not mounted waits, at most 1 s", func(t *testing.T) {
+	t.Run("on: only a fresh guest whose attached module disk is not ready waits, at most 1 s", func(t *testing.T) {
+		const fresh = "4.12 3.80"
 		for _, c := range []struct {
 			name  string
 			g     guest
 			ticks int
 			call  string
 		}{
-			{"never mounted", guest{uptime: "4.12 3.80", kmodDisk: true}, 10, "modprobe -q -- kvm_amd"},
-			{"already mounted", guest{uptime: "4.12 3.80", kmodDisk: true, mounted: true}, 0, "pt-modprobe -q -- kvm_amd"},
-			{"mounted and named", guest{uptime: "4.12 3.80", kmodDisk: true, mounted: true, loader: ptModprobe}, 0, "pt-modprobe -q -- kvm_amd"},
-			{"no module disk", guest{uptime: "4.12 3.80"}, 0, "modprobe -q -- kvm_amd"},
+			{"never mounted", guest{uptime: fresh, kmodDisk: true}, 10, "modprobe -q -- kvm_amd"},
+			{"already mounted", guest{uptime: fresh, kmodDisk: true, mounted: true}, 0, "pt-modprobe -q -- kvm_amd"},
+			{"mounted on /lib", guest{uptime: fresh, kmodDisk: true, mounted: true,
+				mountLine: "/dev/vdb /lib/modules/.pt-kmod squashfs ro,relatime 0 0"}, 0, "pt-modprobe -q -- kvm_amd"},
+			{"mounted and named", guest{uptime: fresh, kmodDisk: true, mounted: true, loader: ptModprobe}, 0, "pt-modprobe -q -- kvm_amd"},
+			{"mounted, the image's loader still named", guest{uptime: fresh, kmodDisk: true, mounted: true, imageLoader: true},
+				0, "pt-modprobe -q -- kvm_amd"},
+			{"mounted, no pt-modprobe link yet", guest{uptime: fresh, kmodDisk: true, mounted: true, noLink: true},
+				10, "modprobe -q -- kvm_amd"},
+			{"only the overlay's workdir mounted", guest{uptime: fresh, kmodDisk: true, mounted: true,
+				mountLine: "/dev/vdc /usr/lib/modules/.pt-kmod-work ext4 rw 0 0"}, 10, "modprobe -q -- kvm_amd"},
+			{"mounted elsewhere", guest{uptime: fresh, kmodDisk: true, mounted: true,
+				mountLine: "/dev/vdb /mnt/x/lib/modules/.pt-kmod squashfs ro 0 0"}, 10, "modprobe -q -- kvm_amd"},
+			{"another disk's serial", guest{uptime: fresh, kmodDisk: true, serial: "pt-kmod-x"}, 0, "modprobe -q -- kvm_amd"},
+			{"no module disk, the image's loader", guest{uptime: fresh, imageLoader: true}, 0, "sbin-modprobe -q -- kvm_amd"},
+			{"no module disk", guest{uptime: fresh}, 0, "modprobe -q -- kvm_amd"},
 			{"up for long", guest{uptime: "600.50 590.00", kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},
 			{"no uptime", guest{kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},
 			{"odd uptime", guest{uptime: "x 1", kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},

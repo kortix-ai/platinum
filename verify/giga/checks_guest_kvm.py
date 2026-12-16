@@ -112,7 +112,9 @@ MARKED = "test -f /tmp/.giga-kvm-mark && echo kept || echo gone"
 
 
 def _usable(d, tag):
-    """Skip where no kvm module can load or the probe is not root's."""
+    """Skip where no kvm module can load or the probe is not root's; a probe that printed nothing is a failure."""
+    if not d["cpu"]:
+        raise Fail(f"the probe printed no cpu= line ({tag}): its output was lost")
     if d["cpu"] not in ("svm", "vmx"):
         raise Skip(f"the guest's CPU advertises neither svm nor vmx here: no kvm module can load ({tag})")
     if d["uid"] != "0":
