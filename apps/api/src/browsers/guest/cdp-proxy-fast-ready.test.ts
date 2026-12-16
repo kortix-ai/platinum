@@ -14,7 +14,8 @@ import type { Server, ServerWebSocket } from 'bun';
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const f of cleanup.splice(0)) f(); });
 
-let nextPort = 31000 + Math.floor(Math.random() * 4000);
+// Below Linux's ephemeral range (32768-60999) and the sibling proxy tests' 23000-29000.
+let nextPort = 14000 + Math.floor(Math.random() * 6000);
 
 /** A scripted Chromium on `port`: /json/version, and every command answered (Browser.getVersion with a product). */
 function chromium(port: number): Server<undefined> {
@@ -51,7 +52,8 @@ async function firstAnswerAfterChromium(fast: boolean, startsAfterMs: number): P
     stdout: 'ignore', stderr: 'inherit',
   });
   let fake: Server<undefined> | null = null;
-  cleanup.push(() => { p.kill(9); fake?.stop(true); rmSync(dl, { recursive: true, force: true }); });
+  const done = () => { p.kill(9); fake?.stop(true); fake = null; rmSync(dl, { recursive: true, force: true }); };
+  cleanup.push(done);
   // The proxy listens (the create's answer), then the client connects and waits there.
   for (let i = 0; i < 200; i++) {
     const ok = await new Promise<boolean>((res) => {
@@ -68,10 +70,15 @@ async function firstAnswerAfterChromium(fast: boolean, startsAfterMs: number): P
     w.onmessage = (m) => { const r = JSON.parse(String(m.data)); if (r.id === 1 && r.result?.product) { resolve(performance.now()); w.close(); } };
     w.onerror = () => reject(new Error('client refused'));
   });
-  await Bun.sleep(startsAfterMs);
-  fake = chromium(chromiumPort);
-  listenedAt = performance.now();
-  return (await answered) - listenedAt;
+  answered.catch(() => {}); // awaited below; a refusal before then is not unhandled
+  try {
+    await Bun.sleep(startsAfterMs);
+    fake = chromium(chromiumPort);
+    listenedAt = performance.now();
+    return (await answered) - listenedAt;
+  } finally {
+    done(); // each round's proxy and Chromium go before the next round's start
+  }
 }
 
 const median = (a: number[]) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)]!;
