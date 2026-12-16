@@ -51,7 +51,7 @@
   {
    "id": "verify/giga/checks_browsers_wake_list_refine.py::browsers.restore_wake_list_refine",
    "kind": "giga",
-   "command": "~/.cache/brwphase-1216/grun2.py: the check's create and CDP loop (4 browsers one after another, each running and answering Browser.getVersion, each deleted) against Dev, PASS 4/4; Dev's control plane runs main (the flag step needs a CP with this head) and Dev hosts' CH has no patch 0012, so refinement itself and the journal step do not run there. Lane: giga.py run --check browsers.restore_wake_list_refine",
+   "command": "~/.cache/brwphase-1216/grun2.py: the check's create and CDP loop (4 browsers in a row, each running and answering Browser.getVersion, then deleted) on Dev: PASS 4/4. Dev runs main (no flag yet) and its CH lacks patch 0012, so refinement and the journal step do not run there. Lane: giga.py run --check browsers.restore_wake_list_refine",
    "result": "pass",
    "fails_without_change": false
   }
