@@ -6006,13 +6006,14 @@ export async function reconcileFailedColdBoots(): Promise<void> {
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
+    // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
+    const guestRam = guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null });
     const sched = await schedule({
       // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
-      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -6043,7 +6044,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           sandboxId: row.id,
           op: 'sandbox.create',
           payload: {
-            sandboxId: row.id, cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            sandboxId: row.id, cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
             // The retry is the create's cold boot again: the org's burst vCPUs for its template (seedBaker.ts).
             ...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
