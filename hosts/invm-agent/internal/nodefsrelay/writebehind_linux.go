@@ -64,6 +64,8 @@ const (
 	opWrite   = 16
 	opRelease = 18
 	opFsync   = 20
+	opSetattr = 4
+	opOpen    = 14
 
 	writeHdr = nodefswire.FuseInHeaderLen + 40 // fuse_in_header, fuse_write_in
 
@@ -492,10 +494,15 @@ func (r *Relay) writeBarrier(msg []byte) {
 	w := &r.wb
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	// On an open file, its own writes; the rest, every write.
+	// A request about one file, its own writes; the rest, every write. A
+	// file's bytes, size and times are all such a request can tell, and a
+	// file's writes are all that change them (a hard link is the same
+	// node), so a slow write of one file holds up no request of another.
+	// Directory requests (a listing carries its files' sizes), renames,
+	// locks and the rest still wait for every write.
 	var one bool
 	switch op {
-	case opRead, opWrite, opRelease, opFlush:
+	case opRead, opWrite, opRelease, opFlush, opFsync, opGetattr, opSetattr, opOpen:
 		one = true
 	}
 	for !r.stopped() {

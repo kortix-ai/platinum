@@ -282,3 +282,50 @@ func TestWriteBehindDropsAFailedWritesPagesWithAFullQueue(t *testing.T) {
 		}
 	}
 }
+
+func wbReq(op uint32, unique, node uint64) []byte {
+	m := make([]byte, nodefswire.FuseInHeaderLen+16)
+	binary.LittleEndian.PutUint32(m, uint32(len(m)))
+	binary.LittleEndian.PutUint32(m[4:], op)
+	binary.LittleEndian.PutUint64(m[8:], unique)
+	binary.LittleEndian.PutUint64(m[16:], node)
+	return m
+}
+
+// A request about another file goes on while a file's write is out; one
+// about that file, or about a directory, waits for it.
+func TestWriteBehindHoldsUpOnlyItsOwnFile(t *testing.T) {
+	w := newWBRelay(t)
+	u := w.start()
+	for _, op := range []uint32{opRead, opWrite, opFlush, opFsync, opGetattr, opSetattr, opOpen} {
+		done := make(chan struct{})
+		go func() { w.writeBarrier(wbReq(op, 100, wbNode+1)); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("op %d on another file waited for this file's write", op)
+		}
+	}
+	var held []chan struct{}
+	for _, c := range []struct {
+		op   uint32
+		node uint64
+	}{{opFsync, wbNode}, {opGetattr, wbNode}, {opOpen, wbNode}, {opLookup, wbNode + 1}, {opRename, wbNode + 1}, {opGetlk, wbNode + 1}} {
+		done := make(chan struct{})
+		go func() { w.writeBarrier(wbReq(c.op, 102, c.node)); close(done) }()
+		select {
+		case <-done:
+			t.Fatalf("op %d on node %d went before the write it must follow", c.op, c.node)
+		case <-time.After(30 * time.Millisecond):
+		}
+		held = append(held, done)
+	}
+	w.reply(u, 0)
+	for i, done := range held {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("request %d still held once the write was answered", i)
+		}
+	}
+}
