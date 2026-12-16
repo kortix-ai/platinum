@@ -113,6 +113,22 @@ func TestDecoderHasMoreThanOneSlot(t *testing.T) {
 	}
 }
 
+func TestEncoderHasMoreThanOneSlot(t *testing.T) {
+	procs := runtime.GOMAXPROCS(0)
+	got := zstdEncodeConcurrency()
+	if want := min(zstdEncodeMax, procs); got != want {
+		t.Fatalf("encoder slots = %d, want min(%d, GOMAXPROCS %d) = %d", got, zstdEncodeMax, procs, want)
+	}
+	if procs > 1 && got < 2 {
+		t.Fatalf("encoder has %d slot(s) on %d procs: encodes queue one at a time", got, procs)
+	}
+	prev := runtime.GOMAXPROCS(32)
+	defer runtime.GOMAXPROCS(prev)
+	if got := zstdEncodeConcurrency(); got != zstdEncodeMax {
+		t.Fatalf("on 32 procs the encoder has %d slots, want the bound %d", got, zstdEncodeMax)
+	}
+}
+
 // parallelRatio: (wall time of `workers` goroutines each doing work(n)) over (one goroutine doing
 // work(workers*n)). Near 1/workers where the cores exist, near 1 where they do not.
 func parallelRatio(workers int, work func(n int), n int) float64 {
@@ -159,5 +175,45 @@ func BenchmarkDecodeChunkFanout(b *testing.B) {
 			wg.Wait()
 			b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "chunks/s")
 		})
+	}
+}
+
+func BenchmarkEncodeChunkFanout(b *testing.B) {
+	raw := parallelChunk()
+	for _, fan := range []int{1, 4, 8, 16} {
+		b.Run(map[int]string{1: "fan1", 4: "fan4", 8: "fan8", 16: "fan16"}[fan], func(b *testing.B) {
+			work := make(chan struct{}, b.N)
+			for i := 0; i < b.N; i++ {
+				work <- struct{}{}
+			}
+			close(work)
+			b.ResetTimer()
+			start := time.Now()
+			var wg sync.WaitGroup
+			for w := 0; w < fan; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range work {
+						_ = encodeChunk(raw)
+					}
+				}()
+			}
+			wg.Wait()
+			b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "chunks/s")
+		})
+	}
+}
+
+func BenchmarkDecodeVerifyEncodedChunk(b *testing.B) {
+	raw := parallelChunk()
+	wantSHA := hexSHA(raw)
+	blob := encodeChunk(raw)
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := DecodeVerifyEncodedChunk(wantSHA, blob); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

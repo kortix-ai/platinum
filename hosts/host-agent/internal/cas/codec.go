@@ -105,6 +105,10 @@ var (
 	zstdDec     *zstd.Decoder
 )
 
+const zstdEncodeMax = 16
+
+func zstdEncodeConcurrency() int { return min(zstdEncodeMax, runtime.GOMAXPROCS(0)) }
+
 func getZstdEnc() *zstd.Encoder {
 	zstdEncOnce.Do(func() {
 		// SpeedDefault (level 3) on a 1 MiB chunk: ~250 MiB/s/core
@@ -117,7 +121,7 @@ func getZstdEnc() *zstd.Encoder {
 		// call is self-contained and the larger window would just sit idle.
 		e, err := zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderConcurrency(zstdEncodeConcurrency()),
 			zstd.WithLowerEncoderMem(true),
 		)
 		if err != nil {

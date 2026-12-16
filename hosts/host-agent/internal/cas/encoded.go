@@ -14,12 +14,17 @@ import (
 // every L2 hit twice during a resume burst.
 func DecodeVerifyEncodedChunk(wantSHA string, encoded []byte) ([]byte, error) {
 	raw, err := decodeChunk(encoded)
-	if err != nil || (len(raw) > 0 && len(raw) <= ChunkSize && hexSHA(raw) != wantSHA) {
-		// A raw chunk that starts with the v2 magic, stored bare before
-		// producers wrapped such chunks, is still those bytes.
-		if len(encoded) <= ChunkSize && hexSHA(encoded) == wantSHA {
-			return encoded, nil
+	var got string
+	if err == nil && len(raw) > 0 && len(raw) <= ChunkSize {
+		got = hexSHA(raw)
+		if got == wantSHA {
+			return raw, nil
 		}
+	}
+	// A raw chunk that starts with the v2 magic, stored bare before
+	// producers wrapped such chunks, is still those bytes.
+	if len(encoded) <= ChunkSize && hexSHA(encoded) == wantSHA {
+		return encoded, nil
 	}
 	if err != nil {
 		return nil, err
@@ -29,11 +34,7 @@ func DecodeVerifyEncodedChunk(wantSHA string, encoded []byte) ([]byte, error) {
 	if len(raw) == 0 || len(raw) > ChunkSize {
 		return nil, fmt.Errorf("decoded chunk size %d, want 1..%d", len(raw), ChunkSize)
 	}
-	sum := sha256.Sum256(raw)
-	if got := hex.EncodeToString(sum[:]); got != wantSHA {
-		return nil, fmt.Errorf("decoded chunk sha256 %s, want %s", got, wantSHA)
-	}
-	return raw, nil
+	return nil, fmt.Errorf("decoded chunk sha256 %s, want %s", got, wantSHA)
 }
 
 // VerifyEncodedChunk is the compatibility wrapper used by callers that only
