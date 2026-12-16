@@ -25,7 +25,7 @@ Groq is not a vendor since 2026-11-11 (its key answered 401), and OpenRouter's
 account is gone (401 "User not found" since about 2026-10-28): both keys are
 blank in `.env.prod`, so their steps are skipped. `qwen3.8-27b` and
 `gpt-oss-20b`, the ids the Kortix voice asks for, are DeepSeek V4.1 Flash on
-Zen, then on Morph, at its price, reasoning pinned to `none`; the
+Morph (1214), then on Zen, at its price, reasoning pinned to `none`; the
 transcription ids are Inworld STT 1, then Google.
 
 - Auth: API key with `inference:write` (`inference:read` for `/models`).
