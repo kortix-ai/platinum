@@ -1,8 +1,11 @@
 """A burst of creates runs whole, and each create's host completion is audited once, in its own org.
 
-Every statement the control plane sends is built by drizzle, and patches/drizzle-orm@0.45.2.patch (revision 2) builds
-them for less CPU: a single-pass builder, is() answered once per prototype and type, and a transaction's relational
-query builders made on first use. The one-trip completion of a running report (hosts.complete_pipelined) locks the
+Every statement the control plane sends is built by drizzle, and patches/drizzle-orm@0.45.2.patch builds them for less
+CPU: revision 2, a single-pass builder, is() answered once per prototype and type, and a transaction's relational query
+builders made on first use; revision 3, a plain chunk's branch taken on one read of its prototype, prepareTyping answered
+per encoder prototype, a nested SQL's config reused. Every id the burst mints (commands, audit rows, billing events) is a
+ulid drawn from a random-byte pool (patches/ulid@2.4.0.patch), and the running report's exec route prime and the
+create's webhook import their modules once (apps/api/src/importOnce.ts). The one-trip completion of a running report (hosts.complete_pipelined) locks the
 sandbox's row reading the 4 columns it uses instead of 77 (apps/api/src/api/hosts.ts oneTripSandboxLock). The text and
 parameters of every statement are held to drizzle 0.45.2's own by apps/api/src/db/drizzleBuild.test.ts, the lock by
 hosts.oneTripLock.test.ts, the completion by hosts.complete-one-trip.int.test.ts against Postgres; this is the live
