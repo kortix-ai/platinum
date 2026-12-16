@@ -22,6 +22,9 @@ let ttsErrorFirst = false;
 let zenStatus = 200;
 let zenDelayMs = 0;
 let zenRejects: string | undefined;
+let morphStatus = 200;
+let morphDelayMs = 0;
+let morphRejects: string | undefined;
 let googleStatus = 200;
 let googleTranscript: unknown = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
 const GEMINI_PCM = [new Uint8Array([7, 8, 9, 10]), new Uint8Array([11, 12])];
@@ -76,6 +79,9 @@ beforeAll(() => {
   serve('MORPH', async (req) => {
     const json = await req.json() as any;
     hits.push({ path: new URL(req.url).pathname, headers: req.headers, json });
+    if (morphDelayMs) await Bun.sleep(morphDelayMs);
+    if (morphRejects) return Response.json({ error: { message: `[invalid_request_error] Extra inputs are not permitted, field: '${morphRejects}'`, type: 'invalid_request_error' } }, { status: 400 });
+    if (morphStatus !== 200) return Response.json({ error: { message: 'Insufficient balance' } }, { status: morphStatus });
     return Response.json({ id: 'chatcmpl-morph', model: json.model, choices: [{ message: { content: 'ok' } }],
       usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } });
   });
@@ -123,7 +129,7 @@ afterAll(() => {
 });
 beforeEach(() => {
   hits = []; sttStatus = 200; sttDelayMs = 0; sttTranscript = 'Hello there.'; sttAudioMs = 2400;
-  ttsStatus = 200; ttsErrorFirst = false; zenStatus = 200; zenDelayMs = 0; zenRejects = undefined; googleStatus = 200;
+  ttsStatus = 200; ttsErrorFirst = false; zenStatus = 200; zenDelayMs = 0; zenRejects = undefined; morphStatus = 200; morphDelayMs = 0; morphRejects = undefined; googleStatus = 200;
   googleTranscript = { speech: true, transcript: 'Hello from the fallback.', language: 'en' };
   __resetBreakersForTest();
 });
@@ -213,11 +219,11 @@ test('the abliterated models are served by Morph under its ids, priced above Mor
 });
 
 // Groq's key answered 401 on 2026-11-11 and Groq was dropped: the voice's two fast
-// ids are DeepSeek V4.1 Flash, Zen first and Morph second, so one vendor's dead
-// key or empty balance never silences a call. Reasoning is pinned off on both:
-// the router asks gpt-oss-20b for `low`, which on DeepSeek spent a 4-token
-// budget reasoning.
-test('the voice fast models are served by Zen under their own ids, as DeepSeek V4.1 Flash, reasoning pinned off', async () => {
+// ids are DeepSeek V4.1 Flash, Morph first (1214; p50 386-406 ms on voice-sized
+// requests, 2026-12-16) and Zen second, so one vendor's dead key or empty balance
+// never silences a call. Reasoning is pinned off on both: the router asks
+// gpt-oss-20b for `low`, which on DeepSeek spent a 4-token budget reasoning.
+test('the voice fast models are served by Morph under their own ids, as DeepSeek V4.1 Flash 1214, reasoning pinned off', async () => {
   for (const [id, asked] of [['qwen3.8-27b', 'none'], ['gpt-oss-20b', 'low']] as const) {
     hits = [];
     const res = await chat(admin, id, asked);
@@ -225,13 +231,9 @@ test('the voice fast models are served by Zen under their own ids, as DeepSeek V
     const j = await res.json() as any;
     expect(hits).toHaveLength(1);
     expect(hits[0]!.path).toBe('/chat/completions');
-    expect(hits[0]!.json.model).toBe('deepseek-v4.1-flash');
+    expect(hits[0]!.json.model).toBe('morph-dsv41flash-1214');
     expect(hits[0]!.json.reasoning_effort).toBe('none');
-    // Zen is strict OpenAI: OpenRouter's `provider` and Groq's `reasoning_format` (sent by every Kortix voice step) never reach it.
-    expect(hits[0]!.json.provider).toBeUndefined();
-    expect(hits[0]!.json.reasoning_format).toBeUndefined();
-    expect(hits[0]!.headers.get('authorization')).toBe('Bearer zen-key');
-    expect(hits[0]!.headers.get('x-opencode-session')).toBeTruthy();
+    expect(hits[0]!.headers.get('authorization')).toBe('Bearer morph-key');
     expect(j.model).toBe(id);
     // DeepSeek V4.1 Flash's price: $0.30 in / $1.20 out per 1M.
     expect(j.usage.cost).toBeCloseTo((10 * 0.3 + 2 * 1.2) / 1e6, 12);
@@ -241,10 +243,16 @@ test('the voice fast models are served by Zen under their own ids, as DeepSeek V
 // Prod 2026-11-12: Zen answered 400 "Extra inputs are not permitted" to a field
 // Morph ignores, and the router handed the 400 to the voice as its own error.
 test('a 400 naming a field the vendor does not take fails over to the next vendor; the last vendor\'s 400 is the caller\'s', async () => {
-  zenRejects = 'logit_bias';
+  morphRejects = 'logit_bias';
   const res = await chat(admin, 'qwen3.8-27b');
   expect(res.status).toBe(200);
-  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer morph-key', 'Bearer zen-key']);
+  // Zen is strict OpenAI: OpenRouter's `provider` and Groq's `reasoning_format` (sent by every Kortix voice step) never reach it.
+  expect(hits[1]!.json.provider).toBeUndefined();
+  expect(hits[1]!.json.reasoning_format).toBeUndefined();
+  expect(hits[1]!.headers.get('x-opencode-session')).toBeTruthy();
+  morphRejects = undefined;
+  zenRejects = 'logit_bias';
   expect(((await res.json()) as any).model).toBe('qwen3.8-27b');
   // GLM: Zen, then Morph, then OpenRouter (no fake: unreachable). Zen's schema 400 still fails over.
   hits = [];
@@ -261,27 +269,28 @@ test('unsupportedField: only a 400/422 that names a refused field', () => {
   expect(unsupportedField(503, 'Extra inputs are not permitted')).toBe(false);
 });
 
-test('Zen out of balance: the voice fast model is served by Morph, reasoning still pinned off', async () => {
-  zenStatus = 402;
+test('Morph out of balance: the voice fast model is served by Zen, reasoning still pinned off', async () => {
+  morphStatus = 402;
   const res = await chat(admin, 'gpt-oss-20b', 'low');
   expect(res.status).toBe(200);
-  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
-  expect(hits[1]!.json.model).toBe('morph-dsv41flash-1214');
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer morph-key', 'Bearer zen-key']);
+  expect(hits[1]!.json.model).toBe('deepseek-v4.1-flash');
   expect(hits[1]!.json.reasoning_effort).toBe('none');
   expect(((await res.json()) as any).model).toBe('gpt-oss-20b');
 });
 
 // Morph took over 10 s on 6 of 20 voice-sized requests (2026-11-11). A voice step
 // is not streamed, so before failoverAfterMs a stalled vendor held the call
-// until the caller gave up; now the next vendor answers after 2.5 s.
+// until the caller gave up; now the next vendor answers after 2.5 s. Morph is
+// first since 2026-12-16, so a stalled Morph is the case that matters.
 test('a voice fast model abandons a vendor that has not answered in 2.5 s, streamed or not', async () => {
-  zenDelayMs = 4_000;
+  morphDelayMs = 4_000;
   const t = Date.now();
   const res = await chat(admin, 'qwen3.8-27b');
   const took = Date.now() - t;
   expect(res.status).toBe(200);
-  expect(((await res.json()) as any).choices[0].message.content).toBe('ok');
-  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer zen-key', 'Bearer morph-key']);
+  expect(((await res.json()) as any).choices[0].message.content).toBe('zen ok');
+  expect(hits.map((h) => h.headers.get('authorization'))).toEqual(['Bearer morph-key', 'Bearer zen-key']);
   expect(took).toBeGreaterThanOrEqual(2_400);
   expect(took).toBeLessThan(3_900);
 }, 10_000);
