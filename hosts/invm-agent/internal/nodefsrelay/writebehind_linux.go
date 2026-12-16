@@ -49,6 +49,7 @@ package nodefsrelay
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -86,12 +87,24 @@ type writeBehind struct {
 	errs   map[uint64]writeErr // by handle, until its RELEASE
 	fail   map[uint64]syscall.Errno
 	ends   map[uint64]uint64 // where each handle's last small write ended
+	seeds  map[uint64]seed   // the WRITE that set an end, until it is answered
+	inval  map[uint64]uint64 // nodes whose pages must be dropped, by igen (invalidator)
+	igen   uint64
 	unique uint64
 	off    time.Time // answer nothing before
 	ready  []*writeRun
 	kick   chan struct{}
+	ikick  chan struct{} // inval grew
 
 	taken, sent atomic.Uint64
+	dropped     atomic.Uint64 // inval delivered to the kernel
+}
+
+// seed is a WRITE sent to the server whose end was recorded in ends: if it
+// fails or is cut short, the next write there is not where the file goes on.
+type seed struct {
+	fh   uint64
+	size uint32
 }
 
 // writeRun is a handle's writes the server has not answered: out, the WRITE
@@ -102,6 +115,7 @@ type writeRun struct {
 	cur      []byte // its message
 	rest     []byte // what the server left of cur: the next to send
 	next     []byte // a whole WRITE message; nil = none
+	end      uint64 // the offset after the last write taken into the run
 }
 
 type writeErr struct {
@@ -115,7 +129,10 @@ func (w *writeBehind) init() {
 	w.errs = map[uint64]writeErr{}
 	w.fail = map[uint64]syscall.Errno{}
 	w.ends = map[uint64]uint64{}
+	w.seeds = map[uint64]seed{}
+	w.inval = map[uint64]uint64{}
 	w.kick = make(chan struct{}, 1)
+	w.ikick = make(chan struct{}, 1)
 }
 
 // wake lets every waiter see that the relay stopped.
@@ -150,6 +167,7 @@ func (r *Relay) writeLocally(msg []byte) bool {
 	if !w.on.Load() || size > wbSmall || int(size) != len(msg)-writeHdr || flags != 0 ||
 		open&(syscall.O_APPEND|unix.O_DIRECT|unix.O_SYNC|unix.O_DSYNC) != 0 ||
 		(!w.off.IsZero() && time.Now().Before(w.off)) {
+		delete(w.ends, fh) // it moves the file on where nothing here looks
 		w.mu.Unlock()
 		return false
 	}
@@ -164,10 +182,7 @@ func (r *Relay) writeLocally(msg []byte) bool {
 	run := w.runs[fh]
 	if end, ok := w.ends[fh]; run == nil && (!ok || end != off) {
 		// The first of them, or elsewhere in the file: the writer waits.
-		if len(w.ends) >= wbEnds {
-			clear(w.ends)
-		}
-		w.ends[fh] = off + uint64(size)
+		w.seed(fh, unique, off, size)
 		w.mu.Unlock()
 		return false
 	}
@@ -181,10 +196,26 @@ func (r *Relay) writeLocally(msg []byte) bool {
 			w.runs[fh] = run
 			break
 		}
-		if run.next == nil || (writeEnd(run.next) == off && len(run.next)+int(size) <= writeHdr+wbMax) {
+		if off != run.end {
+			// Elsewhere in the file while the handle's writes are out: it
+			// waits for them, and then for the server as the first of a
+			// handle does, so a failure is told by the write that met it.
+			for w.runs[fh] != nil && !r.stopped() {
+				w.cond.Wait()
+			}
+			if e, ok := w.errs[fh]; ok {
+				w.mu.Unlock()
+				r.answer(unique, e.errno, nil)
+				return true
+			}
+			w.seed(fh, unique, off, size)
+			w.mu.Unlock()
+			return false
+		}
+		if run.next == nil || len(run.next)+int(size) <= writeHdr+wbMax {
 			break
 		}
-		// Full, or elsewhere in the file: after the one out.
+		// Full: after the one out.
 		if r.stopped() {
 			w.mu.Unlock()
 			return false
@@ -205,11 +236,12 @@ func (r *Relay) writeLocally(msg []byte) bool {
 		binary.LittleEndian.PutUint32(run.next, n)
 		binary.LittleEndian.PutUint32(run.next[nodefswire.FuseInHeaderLen+16:], n-writeHdr)
 	}
+	run.end = off + uint64(size)
 	var first []byte
 	if run.out == 0 {
 		first = w.take(run)
 	}
-	w.ends[fh] = off + uint64(size)
+	w.ends[fh] = run.end
 	w.mu.Unlock()
 	w.taken.Add(1)
 	var out [8]byte // fuse_write_out
@@ -225,6 +257,20 @@ func (r *Relay) writeLocally(msg []byte) bool {
 func writeEnd(m []byte) uint64 {
 	in := m[nodefswire.FuseInHeaderLen:]
 	return binary.LittleEndian.Uint64(in[8:]) + uint64(binary.LittleEndian.Uint32(in[16:]))
+}
+
+// seed records where a WRITE the server answers itself ends, so the next
+// one there may be taken here. mu held.
+func (w *writeBehind) seed(fh, unique, off uint64, size uint32) {
+	if len(w.ends) >= wbEnds {
+		clear(w.ends)
+	}
+	if len(w.seeds) >= wbEnds {
+		clear(w.seeds) // their ends stay: a lost seed only keeps a bad end
+		clear(w.ends)  // so they go too
+	}
+	w.ends[fh] = off + uint64(size)
+	w.seeds[unique] = seed{fh: fh, size: size}
 }
 
 // take makes run's next WRITE the one out, for the caller to send. mu held.
@@ -265,6 +311,17 @@ func (r *Relay) writeReply(p []byte) bool {
 	unique := binary.LittleEndian.Uint64(p[8:])
 	w.mu.Lock()
 	if unique&nodefswire.WriteBehindUnique == 0 {
+		if sd, ok := w.seeds[unique]; ok {
+			delete(w.seeds, unique)
+			// Failed or cut short: the file does not go on where it said.
+			var n uint32
+			if len(p) >= nodefswire.FuseOutHeaderLen+4 {
+				n = binary.LittleEndian.Uint32(p[nodefswire.FuseOutHeaderLen:])
+			}
+			if binary.LittleEndian.Uint32(p[4:]) != 0 || n != sd.size {
+				delete(w.ends, sd.fh)
+			}
+		}
 		if e, ok := w.fail[unique]; ok {
 			delete(w.fail, unique)
 			if binary.LittleEndian.Uint32(p[4:]) == 0 {
@@ -304,7 +361,14 @@ func (r *Relay) writeReply(p []byte) bool {
 		w.errs[run.fh] = writeErr{node: run.node, errno: errno}
 		w.off = time.Now().Add(wbOff)
 		delete(w.runs, run.fh)
-		r.notify(invalInode(run.node))
+		// Its pages hold bytes the file does not: they must go, so this is
+		// not a notification the queue may drop (invalidator).
+		w.igen++
+		w.inval[run.node] = w.igen
+		select {
+		case w.ikick <- struct{}{}:
+		default:
+		}
 	case run.next != nil || run.rest != nil:
 		// Sent by writeSender: the reader must not wait for the socket.
 		w.ready = append(w.ready, run)
@@ -318,6 +382,63 @@ func (r *Relay) writeReply(p []byte) bool {
 	}
 	w.cond.Broadcast()
 	return true
+}
+
+// invalidator drops the guest's pages of the files whose write failed at
+// the server after it was answered here: they hold bytes the file does not,
+// and a read served from them would see those. notify may drop a
+// notification when its queue is full, so these are kept apart until the
+// kernel has taken them. Writing one waits for the page locks of a READ in
+// flight, so it is done here, never on the request or reply path. A kernel
+// that will not take one ends the relay: the mount fails rather than
+// serving bytes the file does not have.
+func (r *Relay) invalidator() {
+	defer r.wg.Done()
+	w := &r.wb
+	backoff := time.Millisecond
+	for {
+		select {
+		case <-r.done:
+			return
+		case <-w.ikick:
+		}
+		for {
+			w.mu.Lock()
+			var node, gen uint64
+			for n, g := range w.inval {
+				node, gen = n, g
+				break
+			}
+			w.mu.Unlock()
+			if gen == 0 {
+				break
+			}
+			switch err := writeDev(r.dev, invalInode(node)); err {
+			case nil, unix.ENOENT: // dropped, or the kernel holds nothing of it
+				w.mu.Lock()
+				if w.inval[node] == gen { // not failed again meanwhile
+					delete(w.inval, node)
+				}
+				w.mu.Unlock()
+				w.dropped.Add(1)
+				backoff = time.Millisecond
+			case unix.ENODEV:
+				r.fail(errClosedDev)
+				return
+			default:
+				if backoff > time.Second {
+					r.fail(fmt.Errorf("nodefsrelay: the pages of a failed write cannot be dropped: %w", err))
+					return
+				}
+				select {
+				case <-r.done:
+					return
+				case <-time.After(backoff):
+				}
+				backoff *= 2
+			}
+		}
+	}
 }
 
 // writeSender sends the WRITEs that grew while the ones before them were
@@ -443,9 +564,14 @@ func (r *Relay) answer(unique uint64, errno syscall.Errno, body []byte) {
 
 // WriteStats is how many WRITEs the relay answered itself and how many it
 // made of them.
-type WriteStats struct{ Taken, Sent uint64 }
+// Dropped is how many failed writes' pages it had the kernel drop, and
+// Pending how many it has yet to.
+type WriteStats struct{ Taken, Sent, Dropped, Pending uint64 }
 
 // Writes reports them.
 func (r *Relay) Writes() WriteStats {
-	return WriteStats{Taken: r.wb.taken.Load(), Sent: r.wb.sent.Load()}
+	r.wb.mu.Lock()
+	pending := uint64(len(r.wb.inval))
+	r.wb.mu.Unlock()
+	return WriteStats{Taken: r.wb.taken.Load(), Sent: r.wb.sent.Load(), Dropped: r.wb.dropped.Load(), Pending: pending}
 }
