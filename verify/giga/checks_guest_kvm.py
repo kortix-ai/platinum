@@ -111,6 +111,14 @@ MARK = "echo giga > /tmp/.giga-kvm-mark && test -s /tmp/.giga-kvm-mark && echo m
 MARKED = "test -f /tmp/.giga-kvm-mark && echo kept || echo gone"
 
 
+def _usable(d, tag):
+    """Skip where no kvm module can load or the probe is not root's."""
+    if d["cpu"] not in ("svm", "vmx"):
+        raise Skip(f"the guest's CPU advertises neither svm nor vmx here: no kvm module can load ({tag})")
+    if d["uid"] != "0":
+        raise Skip(f"exec runs as uid {d['uid'] or '?'} here, not root: /dev/kvm is root's ({tag})")
+
+
 def _read(ctx, sid, tag):
     """PROBE until /dev/kvm opens (the baseline runs in the background) or BASELINE_WAIT_S passes."""
     deadline = time.monotonic() + BASELINE_WAIT_S
@@ -118,10 +126,7 @@ def _read(ctx, sid, tag):
     while True:
         out, _, _ = ctx.exec(sid, PROBE, timeout_ms=30000)
         d = parse(out)
-        if d["cpu"] not in ("svm", "vmx"):
-            raise Skip(f"the guest's CPU advertises neither svm nor vmx here: no kvm module can load ({tag})")
-        if d["uid"] != "0":
-            raise Skip(f"exec runs as uid {d['uid'] or '?'} here, not root: /dev/kvm is root's ({tag})")
+        _usable(d, tag)
         first = first or d
         why = verdict(d)
         if why is None or time.monotonic() > deadline:
@@ -137,16 +142,18 @@ def _read(ctx, sid, tag):
 
 
 def _off_control(ctx):
-    """The flag still off: a new sandbox's /dev/kvm, expected none. A template captured with the module loaded gives
-    every create /dev/kvm whatever the flag, and the on-probe then cannot tell this agent from one that ignores the
-    flag: a note says so."""
+    """The flag still off: a new sandbox's /dev/kvm, expected none. A CPU without svm or vmx, or a probe that is not
+    root's, skips here, before the flag is touched. A /dev/kvm already there means the probe with the flag on cannot
+    tell this agent from one that ignores the flag: a note says so."""
     sid, _ = ctx.create(shape=SHAPE)
     out, _, _ = ctx.exec(sid, PROBE, timeout_ms=30000)
     d = parse(out)
+    _usable(d, "flag off")
     ctx.metric("off_dev_kvm", d["dev"] or "unknown")
     if d["dev"] == "char":
-        ctx.note("with the flag off a new sandbox already has /dev/kvm (its template carries the module): the probe "
-                 "with the flag on does not discriminate on this target")
+        ctx.note("with the flag off a new sandbox already has /dev/kvm: its template carries the module, or hosts still "
+                 f"apply the flag from a run less than {SETTLE_S} s ago; the probe with the flag on does not "
+                 "discriminate here")
 
 
 def _observe(ctx):
@@ -213,7 +220,8 @@ def guest_kvm(ctx):
             try:
                 _delete_all(ctx)
             finally:
+                # A flag left on outranks every other outcome but a failure of the check itself.
                 if err:
-                    if failed is None or isinstance(failed, Skip):
+                    if failed is None or (isinstance(failed, Exception) and not isinstance(failed, Fail)):
                         raise Fail(f"{FLAG} was not put back off ({err}): set it off by hand")
                     ctx.note(f"{FLAG} was not put back off ({err}): set it off by hand")

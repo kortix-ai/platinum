@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"strings"
 	"sync/atomic"
 )
 
@@ -21,9 +22,9 @@ import (
 // With the flag on, the guest baseline (guest_baseline.go: after every cold
 // boot, restore and resume) loads kvm_amd when /proc/cpuinfo's flags name svm,
 // kvm_intel when they name vmx, and prints one line once /dev/kvm exists. The
-// loader is the kernel's own (kernel.modprobe: invm-agent's pt-modprobe when
-// the host's module disk is attached, which reads the host's zstd-compressed
-// tree that many images' modprobe cannot, or that image lacks entirely), else
+// loader is invm-agent's pt-modprobe when the host's module disk is mounted (it
+// reads the host's zstd-compressed tree, which many images' modprobe cannot,
+// or that image lacks entirely), else the kernel's own (kernel.modprobe), else
 // `modprobe` on PATH. A guest that already has /dev/kvm, a CPU without either
 // flag, or a load that fails is left as it is, silently: the baseline never
 // fails on it. /dev/kvm is the kernel's default, root only (0600), as a root
@@ -61,19 +62,27 @@ func noteGuestKVM(v *bool) {
 	}
 }
 
-// ptModprobe is the loader invm-agent names in kernel.modprobe once the host's
-// module disk (serial guestKmodSerial) is mounted (invm-agent modprobe.go
-// modprobeLink).
-const ptModprobe = "/usr/local/bin/pt-modprobe"
-
-// On a cold boot invm-agent mounts the module disk beside its listener and
-// names pt-modprobe last, so a baseline that reaches the guest first would
-// find neither the host's modules nor its loader. The step waits for it, in
-// 0.1 s ticks, only while the disk is attached, the loader is not named yet
-// and the guest booted less than guestKVMWaitUptimeS ago (a restore or resume
-// of a guest whose agent never names it pays nothing).
+// ptModprobe is the loader invm-agent links and names in kernel.modprobe once
+// it has mounted the host's module disk (serial guestKmodSerial) on
+// ptKmodMount (invm-agent modprobe.go: modprobeLink, sharedModDir).
 const (
-	guestKVMWaitTicks   = "20" // 2 s
+	ptModprobe  = "/usr/local/bin/pt-modprobe"
+	ptKmodMount = "/lib/modules/.pt-kmod"
+)
+
+// On a cold boot invm-agent mounts the module disk beside its listener, then
+// links and names pt-modprobe, so a baseline that reaches the guest first
+// would find neither the host's modules nor a loader that reads them. While
+// the disk is attached but not mounted and the guest's uptime is under
+// guestKVMWaitUptimeS, the step waits for the mount in 0.1 s ticks, at most
+// guestKVMWaitTicks; once it is mounted the step runs pt-modprobe itself (the
+// agent names it a few ms later). A memory snapshot keeps the uptime, so a
+// create from a template captured that soon after its boot whose agent never
+// mounts the disk (an agent from before the disk, a failed mount) waits the
+// whole second too, in the background baseline. A guest without the disk, one
+// that has it mounted, or one up for longer never waits.
+const (
+	guestKVMWaitTicks   = "10" // 1 s
 	guestKVMWaitUptimeS = "120"
 )
 
@@ -82,13 +91,15 @@ const (
 // made /dev/kvm, nothing otherwise. Paths, the loader named by
 // kernel.modprobe included, are under $R so a test can run it on a fake root.
 // The loader gets the kernel's own form (-q -- NAME), which kmod, busybox and
-// pt-modprobe all take.
-// The flags line is matched in the shell's grep, never parsed: "vmx flags" (a
-// separate Intel line) does not start with "flags".
+// pt-modprobe all take. The flags line is matched in the shell's grep, never
+// parsed: "vmx flags" (a separate Intel line) does not start with "flags".
 func guestKVMScript() string {
 	if !guestKVM.Load() {
 		return ""
 	}
+	// The mount point is /proc/mounts' second field: /lib/modules/.pt-kmod,
+	// or /usr/lib/... where /lib is a link; never the overlay's lowerdir=.
+	mounted := `grep -Eqs '^[^ ]+ [^ ]*` + strings.ReplaceAll(ptKmodMount, ".", `\.`) + ` ' "$R/proc/mounts"`
 	return `if [ ! -c "$R/dev/kvm" ]; then
   pt_kvm=
   if grep -Eqs '^flags[[:space:]]*:.* svm( |$)' "$R/proc/cpuinfo"; then pt_kvm=kvm_amd
@@ -96,14 +107,17 @@ func guestKVMScript() string {
   fi
   if [ -n "$pt_kvm" ]; then
     pt_mp='' pt_up='' pt_i=0
-    read -r pt_mp 2>/dev/null < "$R/proc/sys/kernel/modprobe"
     read -r pt_up _ 2>/dev/null < "$R/proc/uptime"
-    while [ "$pt_mp" != ` + ptModprobe + ` ] && [ "${pt_up%%.*}" -lt ` + guestKVMWaitUptimeS + ` ] 2>/dev/null && [ $pt_i -lt ` + guestKVMWaitTicks + ` ] \
-      && grep -qs '^` + guestKmodSerial + `' "$R"/sys/block/*/serial; do
-      sleep 0.1; pt_i=$((pt_i + 1))
+    if [ "${pt_up%%.*}" -lt ` + guestKVMWaitUptimeS + ` ] 2>/dev/null && ! ` + mounted + ` \
+       && grep -qs '^` + guestKmodSerial + `' "$R"/sys/block/*/serial; then
+      while [ $pt_i -lt ` + guestKVMWaitTicks + ` ] && ! ` + mounted + `; do sleep 0.1; pt_i=$((pt_i + 1)); done
+    fi
+    if ` + mounted + ` && [ -f "$R` + ptModprobe + `" ] && [ -x "$R` + ptModprobe + `" ]; then
+      pt_mp=$R` + ptModprobe + `
+    else
       read -r pt_mp 2>/dev/null < "$R/proc/sys/kernel/modprobe"
-    done
-    case $pt_mp in /*) [ -f "$R$pt_mp" ] && [ -x "$R$pt_mp" ] && pt_mp=$R$pt_mp || pt_mp=modprobe ;; *) pt_mp=modprobe ;; esac
+      case $pt_mp in /*) [ -f "$R$pt_mp" ] && [ -x "$R$pt_mp" ] && pt_mp=$R$pt_mp || pt_mp=modprobe ;; *) pt_mp=modprobe ;; esac
+    fi
     "$pt_mp" -q -- "$pt_kvm" </dev/null >/dev/null 2>&1
     if [ -c "$R/dev/kvm" ]; then echo "kvm on: $pt_kvm"; fi
   fi

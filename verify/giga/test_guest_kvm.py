@@ -86,7 +86,7 @@ class FakeCtx:
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "name": name, "api": api})()
         self.agent, self.flag = agent, flag
         self.calls, self.metrics, self.notes, self.guests, self.sandboxes = [], {}, [], {}, []
-        self.delete_codes, self.put_answer = [], 200
+        self.delete_codes, self.put_answer, self.delete_raises = [], 200, None
 
     def req(self, method, path, body=None, **kw):
         self.calls.append((method, path))
@@ -98,6 +98,8 @@ class FakeCtx:
                 return self.put_answer, {"error": "upstream"}, 5
             return 200, {"ok": True, "old": old, "value": self.flag}, 5
         if method == "DELETE" and path == f"/internal/admin/config/{s.FLAG}":
+            if self.delete_raises is not None:
+                raise self.delete_raises
             code = self.delete_codes.pop(0) if self.delete_codes else 200
             if code == 200:
                 self.flag = False
@@ -207,11 +209,12 @@ class KvmCheckRun(unittest.TestCase):
         self.assertEqual(ctx.metrics["off_dev_kvm"], "char")
         self.assertIn("does not discriminate", " ".join(ctx.notes))
 
-    def test_a_cpu_without_virtualization_skips(self):
+    def test_a_cpu_without_virtualization_skips_before_the_flag_is_touched(self):
         ctx = FakeCtx(self.admin, "novirt")
         _, err = self.run_check(ctx)
         self.assertIsInstance(err, s.Skip)
         self.assertIn("neither svm nor vmx", str(err))
+        self.assertEqual(self.flag_calls(ctx), [])
         self.assertIs(ctx.flag, False)
         self.assertEqual(ctx.sandboxes, [])
 
@@ -265,11 +268,27 @@ class KvmCheckRun(unittest.TestCase):
         self.assertIs(ctx.flag, False)
 
     def test_a_skip_never_hides_a_flag_left_on(self):
-        ctx = FakeCtx(self.admin, "novirt")
+        ctx = FakeCtx(self.admin, "follows")
         ctx.delete_codes = [503, 503, 503]
+        real = ctx.exec
+
+        def novirt_after_flag(sid, cmd, timeout_ms=60000):  # the control passes, the sandbox made with the flag on skips
+            out, rc, ms = real(sid, cmd, timeout_ms)
+            return (NO_VIRT if sid != "sbx_T1" and cmd == s.PROBE else out), rc, ms
+        ctx.exec = novirt_after_flag
         _, err = self.run_check(ctx)
         self.assertIsInstance(err, s.Fail)
         self.assertIn("was not put back off", str(err))
+        self.assertEqual(ctx.sandboxes, [])
+
+    def test_an_undo_that_raises_still_fails_the_check_and_deletes(self):
+        from dynamic_cases import Incomplete
+        ctx = FakeCtx(self.admin, "follows")
+        ctx.delete_raises = Incomplete("deadline")
+        _, err = self.run_check(ctx)
+        self.assertIsInstance(err, s.Fail)
+        self.assertIn("was not put back off (Incomplete", str(err))
+        self.assertEqual(ctx.sandboxes, [])
 
 
 if __name__ == "__main__":

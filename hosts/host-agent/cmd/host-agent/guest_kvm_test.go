@@ -4,15 +4,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // The baseline loads the CPU's kvm module when /dev/kvm is missing, only with
 // the flag on, and never fails.
 func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
-	for _, tool := range []string{"sh", "grep", "ln", "sleep"} {
+	for _, tool := range []string{"sh", "grep", "ln"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip("no " + tool)
 		}
@@ -37,12 +37,16 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		loadRC   int
 		uptime   string // /proc/uptime ("" leaves the file out)
 		kmodDisk bool   // a disk with serial pt-kmod is attached
-		// nameLoaderAfter: kernel.modprobe becomes pt-modprobe this long after
-		// the baseline starts (invm-agent's module disk setup on a cold boot).
-		nameLoaderAfter time.Duration
+		mounted  bool   // invm-agent has mounted it
+		// mountAt: the disk is mounted during the step's sleep call number
+		// mountAt (invm-agent's setup on a cold boot); 0 never.
+		mountAt int
 	}
+	// ticks is the number of sleep calls the last run made.
+	ticks := 0
 	// run executes the whole guest baseline on a fake root and returns its
-	// output and each loader call as "<loader> <args>".
+	// output and each loader call as "<loader> <args>". sleep is a stub that
+	// counts its calls, so no case depends on the wall clock.
 	run := func(t *testing.T, g guest) (string, []string) {
 		t.Helper()
 		guestKVM.Store(g.flag)
@@ -67,6 +71,14 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		if g.kmodDisk {
 			write("sys/block/vdb/serial", guestKmodSerial, 0o644)
 		}
+		const kmodMount = "/dev/vdb /usr/lib/modules/.pt-kmod squashfs ro,nosuid,nodev,noexec,relatime 0 0\n"
+		mounts := "/dev/vda / ext4 rw,relatime 0 0\n" +
+			// The overlay names the disk's mount point only in its options.
+			"overlay /usr/lib/modules/6.8.0-88-generic overlay rw,relatime,lowerdir=/lib/modules/.pt-kmod,upperdir=/lib/modules/6.8.0-88-generic 0 0\n"
+		if g.mounted {
+			mounts = kmodMount + mounts
+		}
+		write("proc/mounts", mounts, 0o644)
 		if err := os.MkdirAll(filepath.Join(root, "dev"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -87,17 +99,24 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(bin, "modprobe"), []byte(stub), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		tickf := filepath.Join(t.TempDir(), "sleep.log")
+		sleep := "#!/bin/sh\necho \"$*\" >> " + tickf + "\n" +
+			"[ \"$(grep -c . " + tickf + ")\" -eq " + strconv.Itoa(g.mountAt) + " ] && echo '" +
+			strings.TrimSuffix(kmodMount, "\n") + "' >> \"$PT_BASELINE_ROOT/proc/mounts\"\n" +
+			"exit 0\n"
+		if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte(sleep), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		cmd := exec.Command("sh", "-c", guestBaselineScript(""))
 		cmd.Env = append(os.Environ(), "PT_BASELINE_ROOT="+root, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		if g.nameLoaderAfter > 0 {
-			name := time.AfterFunc(g.nameLoaderAfter, func() {
-				_ = os.WriteFile(filepath.Join(root, "proc/sys/kernel/modprobe"), []byte(ptModprobe+"\n"), 0o644)
-			})
-			defer name.Stop()
-		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("baseline: %v\n%s", err, out)
+		}
+		tb, _ := os.ReadFile(tickf)
+		ticks = strings.Count(string(tb), "0.1\n")
+		if strings.Count(string(tb), "\n") != ticks {
+			t.Fatalf("sleep called with other arguments: %q", tb)
 		}
 		b, _ := os.ReadFile(logf)
 		var calls []string
@@ -176,32 +195,39 @@ func TestGuestKVMLoadsTheCPUsModule(t *testing.T) {
 			t.Fatalf("reported /dev/kvm that is not there:\n%s", out)
 		}
 	})
-	t.Run("on: a cold boot waits for the agent to name pt-modprobe while the module disk is attached", func(t *testing.T) {
+	t.Run("on: a cold boot waits for the module disk's mount, then runs pt-modprobe itself", func(t *testing.T) {
+		// kernel.modprobe still names the image's loader: the agent names
+		// pt-modprobe a few ms after the mount.
 		out, calls := run(t, guest{flag: true, cpuinfo: amd, loader: "/sbin/modprobe", uptime: "4.12 3.80", kmodDisk: true,
-			nameLoaderAfter: 300 * time.Millisecond, loadMade: true})
+			mountAt: 3, loadMade: true})
 		one(t, calls, "pt-modprobe -q -- kvm_amd")
-		if !strings.Contains(out, "kvm on: kvm_amd") {
-			t.Fatalf("no change line:\n%s", out)
+		if ticks != 3 || !strings.Contains(out, "kvm on: kvm_amd") {
+			t.Fatalf("%d ticks (want 3), out:\n%s", ticks, out)
 		}
 	})
-	t.Run("on: the wait is bounded, and only a fresh boot with the module disk waits", func(t *testing.T) {
+	t.Run("on: only a fresh guest with the disk attached and not mounted waits, at most 1 s", func(t *testing.T) {
 		for _, c := range []struct {
-			name       string
-			g          guest
-			min, under time.Duration
+			name  string
+			g     guest
+			ticks int
+			call  string
 		}{
-			{"never named", guest{uptime: "4.12 3.80", kmodDisk: true}, 1500 * time.Millisecond, 6 * time.Second},
-			{"no module disk", guest{uptime: "4.12 3.80"}, 0, time.Second},
-			{"booted long ago", guest{uptime: "600.50 590.00", kmodDisk: true}, 0, time.Second},
-			{"no uptime", guest{kmodDisk: true}, 0, time.Second},
+			{"never mounted", guest{uptime: "4.12 3.80", kmodDisk: true}, 10, "modprobe -q -- kvm_amd"},
+			{"already mounted", guest{uptime: "4.12 3.80", kmodDisk: true, mounted: true}, 0, "pt-modprobe -q -- kvm_amd"},
+			{"mounted and named", guest{uptime: "4.12 3.80", kmodDisk: true, mounted: true, loader: ptModprobe}, 0, "pt-modprobe -q -- kvm_amd"},
+			{"no module disk", guest{uptime: "4.12 3.80"}, 0, "modprobe -q -- kvm_amd"},
+			{"up for long", guest{uptime: "600.50 590.00", kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},
+			{"no uptime", guest{kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},
+			{"odd uptime", guest{uptime: "x 1", kmodDisk: true}, 0, "modprobe -q -- kvm_amd"},
 		} {
-			c.g.flag, c.g.cpuinfo, c.g.loader, c.g.loadMade = true, amd, "/sbin/modprobe", true
-			start := time.Now()
+			c.g.flag, c.g.cpuinfo, c.g.loadMade = true, amd, true
+			if c.g.loader == "" {
+				c.g.loader = "/sbin/modprobe" // the kernel's default, absent from the fake root
+			}
 			out, calls := run(t, c.g)
-			took := time.Since(start)
-			one(t, calls, "modprobe -q -- kvm_amd")
-			if took < c.min || took > c.under || !strings.Contains(out, "kvm on: kvm_amd") {
-				t.Fatalf("%s: took %v (want %v-%v), out:\n%s", c.name, took, c.min, c.under, out)
+			one(t, calls, c.call)
+			if ticks != c.ticks || !strings.Contains(out, "kvm on: kvm_amd") {
+				t.Fatalf("%s: %d ticks (want %d), out:\n%s", c.name, ticks, c.ticks, out)
 			}
 		}
 	})
