@@ -2216,6 +2216,9 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
 			// that predates it: guests' /tmp stays as it is.
 			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
+			// flags.guest_kvm (guest_kvm.go). Absent from a CP that predates
+			// it: guests' kvm module stays as it is.
+			GuestKVM *bool `json:"guestKvm"`
 			// Scratch files this host should delete (scratch_disk.go); absent
 			// from a control plane that predates them, or when it had no opinion.
 			ScratchDrop []string `json:"scratchDrop"`
@@ -2318,6 +2321,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
+		noteGuestKVM(resp.GuestKVM)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
 		noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
