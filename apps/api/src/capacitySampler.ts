@@ -15,7 +15,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
-import { cpuAllocRatio, ramAllocRatioFor } from './scheduler';
+import { GUEST_RAM_SQL, cpuAllocRatio, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
 import {
   computeCapacityPlan, DEFAULT_PLAN_PARAMS,
@@ -39,7 +39,8 @@ export async function sampleCapacity(ex: Exec = db): Promise<number> {
     INSERT INTO capacity_samples (ts, region, pool, org_id, sandboxes, cpu, ram_mb, disk_gb)
     SELECT to_timestamp(floor(extract(epoch FROM now()) / 300) * 300),
            COALESCE(region, 'unknown'), COALESCE(placed_pool, 'general'), org_id,
-           count(*)::int, COALESCE(sum(cpu), 0)::int, COALESCE(sum(ram_mb), 0)::bigint, COALESCE(sum(disk_gb), 0)::int
+           -- RAM: the guests' (a burst RAM sandbox's burst_ram_mb above its ram_mb), as the hosts and the pool count it.
+           count(*)::int, COALESCE(sum(cpu), 0)::int, COALESCE(sum(${GUEST_RAM_SQL}), 0)::bigint, COALESCE(sum(disk_gb), 0)::int
       FROM sandboxes
      -- The allocated set, stated verbatim as the live-disk partial indexes'
      -- predicate (liveDiskIndex.int.test.ts) and as orgPool.ts counts it.
