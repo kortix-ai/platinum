@@ -1215,15 +1215,20 @@ type cloneImage struct {
 	// flags.restore_defer_guest_chores); false, the default, starts them at
 	// once, as before.
 	deferChores bool
+	// hotRefine: up to this many restores of an image with a wake-up list
+	// also record their misses into it (template_hot_refine.go). Set from the
+	// restore_clone payload (the control plane's flags.template_hot_refine); 0,
+	// the default, leaves a list as it was recorded.
+	hotRefine int
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false, 0)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool, deferChores bool) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores, hotRefine: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool, deferChores bool, hotRefine int) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1245,7 +1250,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
-		cpuMax: cpuMax, holesNative: holesNative, deferChores: deferChores,
+		cpuMax: cpuMax, holesNative: holesNative, deferChores: deferChores, hotRefine: hotRefine,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1455,9 +1460,12 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// A template's wake-up list for CH to replay, or a request to record it
 	// (template_hot.go), after any warm of the image above. Never fails the restore.
 	hot := templateHotPrepare(sandboxID, snapDir, cloneSnapDir, jailDir)
+	// A replaying restore may also record its misses into the list when the
+	// control plane asks (template_hot_refine.go). Never fails the restore.
+	hot = templateHotRefine(sandboxID, snapDir, cloneSnapDir, jailDir, hot, img.hotRefine)
 	// Holes served by the kernel when the control plane asks (holes_native.go),
-	// never for the restore that records the template's list. Never fails the restore.
-	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record")
+	// never for a restore that records the template's list or its misses. Never fails the restore.
+	holesNativePrepare(sandboxID, jailDir, img.holesNative, hot.Mode == "record" || hot.Refine)
 	// Provenance for the kill gate, written before the guest can fault.
 	if werr := os.WriteFile(uffdSessionMarkerPath(jailDir), nil, 0644); werr != nil {
 		log.Printf("[host-agent] restore_clone %s: could not write the uffd-session marker (a kill mid-prefault will not wait for it): %v", sandboxID, werr)
