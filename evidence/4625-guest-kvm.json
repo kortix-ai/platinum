@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guest-kvm",
+  "pr": 4625,
+  "commit": "167c973c22c9",
+  "claim": "With flags.guest_kvm a new guest whose CPU has svm or vmx gets /dev/kvm: 0 of 7 Dev sandboxes had it before, 6 of 6 after.",
+  "metrics": [
+    {
+      "name": "new 1 vCPU Dev sandboxes (vmx CPU, E5-2640 v3 host) with a /dev/kvm root opens read-write",
+      "unit": "sandboxes",
+      "before": 0,
+      "after": 6,
+      "n_before": 7,
+      "n_after": 6,
+      "where": "dev",
+      "source": "giga guest.kvm PROBE through POST /v1/sandboxes/{id}/exec on api-dev, 2026-12-16 18:1x-19:2xZ: seven fresh creates printed dev=none open=no mods= (cpu=vmx uid=0); after the generated kvm step (3) or the whole baseline with the flag on (3), at a3fac1c00, 3982a5767 and 167c973c2, each printed 'kvm on: kvm_intel', then dev=char open=rw devno=a:e8 mods=kvm_intel,kvm"
+    },
+    {
+      "name": "the kvm step's run time in a 1 vCPU Dev guest when the module is not loaded (median of 15)",
+      "unit": "ms",
+      "after": 126,
+      "n": 15,
+      "where": "dev",
+      "source": "the generated step run 5 times in each of three guests (a3fac1c00, 3982a5767, 167c973c2), rmmod kvm_intel kvm irqbypass before each, date +%s%N around sh: 162, 133, 126, 126, 126; 151, 135, 125, 123, 124; 153, 138, 130, 125, 125 ms; with /dev/kvm present: 2 ms and no output"
+    },
+    {
+      "name": "guest memory held by the loaded kvm modules (kvm_intel + kvm + irqbypass, /proc/modules sizes)",
+      "unit": "bytes",
+      "after": 1908736,
+      "n": 1,
+      "where": "dev",
+      "source": "grep -E '^(kvm_intel|kvm|irqbypass) ' /proc/modules in a Dev guest after the step: 487424 + 1409024 + 12288"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_kvm_test.go::TestGuestKVMLoadsTheCPUsModule",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=3 -run 'TestGuestKVM|TestGuestTmp|TestGuestBaseline|TestGuestSysctl' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guestKVMScript() removed from guestBaselineScript, 8 of 11 subtests fail, e.g. guest_kvm_test.go:144: loader calls [], want exactly \"pt-modprobe -q -- kvm_amd\". With the cold-boot wait at 0 ticks: loader calls [\"modprobe -q -- kvm_amd\"], want exactly \"pt-modprobe -q -- kvm_amd\"; never mounted: 0 ticks (want 10)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_kvm_test.go::TestGuestKVMHeartbeatField",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -count=3 -run 'TestGuestKVM|TestGuestTmp|TestGuestBaseline|TestGuestSysctl' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the heartbeat's noteGuestKVM(resp.GuestKVM) call removed from main.go: guest_kvm_test.go:196: the heartbeat does not apply guestKvm."
+    },
+    {
+      "id": "apps/api/src/api/hosts.guest-kvm.int.test.ts::flags.guest_kvm on the heartbeat",
+      "kind": "integration",
+      "command": "cd apps/api && bun run db:migrate, then scripts/test-files.sh with src/api/hosts.guest-kvm.int.test.ts against a migrated postgres:16 (bun 1.4.2), as the api-int job does",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With guestKvm removed from the heartbeat answer in hosts.ts: Expected: false, Received: undefined."
+    },
+    {
+      "id": "verify/giga/checks_guest_kvm.py::guest.kvm",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_guest_kvm: 17 pass, the check run end to end on a fake control plane: this agent passes, one that ignores the flag fails, no svm/vmx skips, production never changes the flag, a lost PUT answer and a Skip still undo it. Live: the lane's per-PR dynamic run.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A guest that gets no kvm module with the flag on (an agent without guest_kvm.go): Fail 'create: no /dev/kvm although the CPU has vmx (kvm modules loaded: none)'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "167c973c22c9",
+      "result": "pass",
+      "detail": "In fresh 1 vCPU Dev guests (kernel 6.8.0-88, vmx, pt-modprobe loader) the kvm step and the whole 55 KB baseline this commit generates, flag on, each printed 'kvm on: kvm_intel', exit 0, a rerun nothing; /dev/kvm 10:232 opened read-write; perl ioctls KVM_GET_API_VERSION=12, KVM_CREATE_VM, KVM_CREATE_VCPU ok, again after a stop and start from memory. Dev runs main's agent: heartbeat not exercised.",
+      "source": "scripts dumped from the package and run through POST /v1/sandboxes/{id}/exec on api-dev in sbx_01MA038PRTM41X79K7E4X7R5BW and sbx_01MA038QYTPPGB4K0QP0KAS7RB, 2026-12-16 19:2xZ"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test guest.kvm live on hosts running this agent",
+      "why": "Dev and Prod run the agent from before this change; the lane's per-PR dynamic run and the pre-prod gate run it once the PR is admitted, and the Dev proof follows the merge's Dev host roll."
+    },
+    {
+      "what": "the pre-prod gate run on this head",
+      "why": "The lane runs it after ready-for-test; with the flag off everywhere the baseline loads nothing, so it exercises the old behaviour."
+    },
+    {
+      "what": "kvm_amd through the agent on Prod us-east AMD hosts, and the effect on a create's first exec with the flag on",
+      "why": "It needs this release, a host roll and the flag on Prod, which is not an agent's change. kvm_amd was loaded by hand there (modprobe rc 0, both hosts, 2026-12-16)."
+    }
+  ],
+  "rollback": "Set flags.guest_kvm to false (PUT /internal/admin/config/flags.guest_kvm {\"value\":false}) and let it reach the hosts (about 25 s): no guest loads the module any more; guests that have it keep /dev/kvm until their next cold boot. Then revert if wanted; no schema or API change.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/guest_kvm.go",
+    "hosts/host-agent/cmd/host-agent/guest_baseline.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_guest_kvm.py"
+  ]
+}
