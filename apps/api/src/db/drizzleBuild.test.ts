@@ -22,12 +22,13 @@ import { drizzle, PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import * as schema from './schema';
 
 const IsAlias = Symbol.for('drizzle:IsAlias');
-// is() without its type guard: the reference indexes chunks by drizzle's internal symbols.
+// is() without its type guard, for a class that is not a drizzle entity.
 const isAny = is as (value: any, type: any) => boolean;
 const ViewBaseConfig = Symbol.for('drizzle:ViewBaseConfig');
 
 // drizzle-orm 0.45.2, sql/sql.js: mergeQueries and SQL.prototype.buildQueryFromSourceParams, unpatched,
-// recursing into itself (the original recursed through `this.buildQueryFromSourceParams`).
+// recursing into itself (the original recursed through `this.buildQueryFromSourceParams`) and asking the
+// unpatched is() below, so the reference shares nothing the patch changed.
 function mergeQueries(queries: any[]) {
   const result: any = { sql: '', params: [] };
   for (const query of queries) {
@@ -47,8 +48,8 @@ function reference(this: any, chunks: any[], _config: any): any {
   });
   const { casing, escapeName, escapeParam, prepareTyping, inlineParams, paramStartIndex } = config;
   return mergeQueries(chunks.map((chunk: any) => {
-    if (isAny(chunk, StringChunk)) return { sql: chunk.value.join(''), params: [] };
-    if (isAny(chunk, Name)) return { sql: escapeName(chunk.value), params: [] };
+    if (referenceIs(chunk, StringChunk)) return { sql: chunk.value.join(''), params: [] };
+    if (referenceIs(chunk, Name)) return { sql: escapeName(chunk.value), params: [] };
     if (chunk === undefined) return { sql: '', params: [] };
     if (Array.isArray(chunk)) {
       const result: any[] = [new StringChunk('(')];
@@ -59,13 +60,13 @@ function reference(this: any, chunks: any[], _config: any): any {
       result.push(new StringChunk(')'));
       return reference.call(this, result, config);
     }
-    if (isAny(chunk, SQL)) return reference.call(this, chunk.queryChunks, { ...config, inlineParams: inlineParams || chunk.shouldInlineParams });
-    if (isAny(chunk, Table)) {
+    if (referenceIs(chunk, SQL)) return reference.call(this, chunk.queryChunks, { ...config, inlineParams: inlineParams || chunk.shouldInlineParams });
+    if (referenceIs(chunk, Table)) {
       const schemaName = chunk[(Table as any).Symbol.Schema];
       const tableName = chunk[(Table as any).Symbol.Name];
       return { sql: schemaName === undefined || chunk[IsAlias] ? escapeName(tableName) : escapeName(schemaName) + '.' + escapeName(tableName), params: [] };
     }
-    if (isAny(chunk, Column)) {
+    if (referenceIs(chunk, Column)) {
       const columnName = casing.getColumnCasing(chunk);
       if (_config.invokeSource === 'indexes') return { sql: escapeName(columnName), params: [] };
       const schemaName = chunk.table[(Table as any).Symbol.Schema];
@@ -76,23 +77,23 @@ function reference(this: any, chunks: any[], _config: any): any {
         params: [],
       };
     }
-    if (isAny(chunk, View)) {
+    if (referenceIs(chunk, View)) {
       const schemaName = chunk[ViewBaseConfig].schema;
       const viewName = chunk[ViewBaseConfig].name;
       return { sql: schemaName === undefined || chunk[ViewBaseConfig].isAlias ? escapeName(viewName) : escapeName(schemaName) + '.' + escapeName(viewName), params: [] };
     }
-    if (isAny(chunk, Param)) {
-      if (isAny(chunk.value, Placeholder)) return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ['none'] };
+    if (referenceIs(chunk, Param)) {
+      if (referenceIs(chunk.value, Placeholder)) return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ['none'] };
       const mappedValue = chunk.value === null ? null : chunk.encoder.mapToDriverValue(chunk.value);
-      if (isAny(mappedValue, SQL)) return reference.call(this, [mappedValue], config);
+      if (referenceIs(mappedValue, SQL)) return reference.call(this, [mappedValue], config);
       if (inlineParams) return { sql: this.mapInlineParam(mappedValue, config), params: [] };
       let typings = ['none'];
       if (prepareTyping) typings = [prepareTyping(chunk.encoder)];
       return { sql: escapeParam(paramStartIndex.value++, mappedValue), params: [mappedValue], typings };
     }
-    if (isAny(chunk, Placeholder)) return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ['none'] };
-    if (isAny(chunk, SQL.Aliased) && chunk.fieldAlias !== undefined) return { sql: escapeName(chunk.fieldAlias), params: [] };
-    if (isAny(chunk, Subquery)) {
+    if (referenceIs(chunk, Placeholder)) return { sql: escapeParam(paramStartIndex.value++, chunk), params: [chunk], typings: ['none'] };
+    if (referenceIs(chunk, SQL.Aliased) && chunk.fieldAlias !== undefined) return { sql: escapeName(chunk.fieldAlias), params: [] };
+    if (referenceIs(chunk, Subquery)) {
       if (chunk._.isWith) return { sql: escapeName(chunk._.alias), params: [] };
       return reference.call(this, [new StringChunk('('), chunk._.sql, new StringChunk(') '), new Name(chunk._.alias)], config);
     }
@@ -133,7 +134,7 @@ function same(q: any, invokeSource?: string) {
   const s = sqlOf(q);
   const got = dialect.sqlToQuery(s, invokeSource);
   const want = reference.call(s, s.queryChunks, configFor(invokeSource));
-  expect(got).toEqual(want);
+  expect(got).toStrictEqual(want);
   return got;
 }
 

@@ -1,6 +1,6 @@
 Platinum patch revision 2. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch.
 drizzle-orm 0.44+ wraps every failed pg query in DrizzleQueryError (message = the SQL and its params, driver error on .cause). This rethrows the postgres.js error unchanged, as 0.36 did: the control plane classifies database failures by the driver error's own fields (code, constraint_name, message; db/pgErrors.ts, dbErrors.ts, apiOnError.ts), and query params must not reach error messages or logs.
-Revision 2, building statements (ESM build only, the one the API loads; src/db/drizzleBuild.test.ts): is() remembers its answer per value prototype and type; SQL.buildQueryFromSourceParams writes one result as it walks the chunks instead of a part per chunk merged level by level (same text, params and typings as 0.45.2); a PgDatabase (every transaction is one) makes its relational query builders on the first read of .query, not one per schema table up front. A local 100-create burst spent 32% of the control plane's main-thread CPU in drizzle building SQL and 3% making transactions' builders (2026-12-16).
+Revision 2, building statements (the ESM build, which every import in the API loads; a require('drizzle-orm') gets the unpatched CJS copy and builds the same statements, slower; src/db/drizzleBuild.test.ts): is() remembers its answer per value prototype and type; SQL.buildQueryFromSourceParams writes one result as it walks the chunks instead of a part per chunk merged level by level (same text, params and typings as 0.45.2); a PgDatabase (every transaction is one) makes its relational query builders on the first read of .query, not one per schema table up front. A local 100-create burst spent 32% of the control plane's main-thread CPU in drizzle building SQL and 3% making transactions' builders (2026-12-16).
 diff --git a/pg-core/session.cjs b/pg-core/session.cjs
 index 99dcd0002d050c309f05ffc14de58443139fca51..1f68d8514ecf89bf9cc1d8027230276795d528db 100644
 --- a/pg-core/session.cjs
@@ -245,7 +245,7 @@ diff --git a/sql/sql.js b/sql/sql.js
 +      out.params.push(value);
 +      (out.typings ??= []).push(typing);
 +    };
-+    for (let i = 0; i < chunks.length; i++) {
++    for (let i = 0, n = chunks.length; i < n; i++) {
 +      if (!(i in chunks)) {
 +        continue;
 +      }

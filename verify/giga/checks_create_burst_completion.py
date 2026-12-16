@@ -26,8 +26,10 @@ DONE = ("host.sandbox.create.done", "host.sandbox.restore_clone.done")   # the c
 
 
 def _audited(ctx, ids, since):
-    """{sandbox id: its completion rows (DONE)} in the caller's org since `since`, or None without audit access."""
-    seen = {sid: 0 for sid in ids}
+    """{sandbox id: its completion rows (DONE)} in the caller's org since `since`, or None without audit access.
+    Rows are counted by their own id: a row that lands while the pages are read shifts the next page by one, and
+    the row it pushes down must not count twice."""
+    rows = {sid: set() for sid in ids}
     offset = 0
     while True:
         code, b, _ = ctx.req("GET", f"/v1/audit?action={PREFIX}&since={since}&limit=200&offset={offset}",
@@ -37,10 +39,10 @@ def _audited(ctx, ids, since):
         if code != 200 or not isinstance(b, dict):
             raise Fail(f"GET /v1/audit?action={PREFIX} -> {code}: {str(b)[:160]}")
         for r in b.get("rows") or []:
-            if isinstance(r, dict) and r.get("resourceId") in seen and r.get("action") in DONE:
-                seen[r["resourceId"]] += 1
+            if isinstance(r, dict) and r.get("resourceId") in rows and r.get("action") in DONE:
+                rows[r["resourceId"]].add(r.get("id"))
         if not b.get("has_more") or offset > 5000:
-            return seen
+            return {sid: len(found) for sid, found in rows.items()}
         offset += 200
 
 

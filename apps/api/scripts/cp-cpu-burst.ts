@@ -146,8 +146,11 @@ log(`fixtures: org ${orgId}, hosts ${HOSTS.join(' ')}, template ${TPL}`);
 
 // ── the server, in its own process ────────────────────────────────────────────
 const PORT = 20000 + Math.floor(Math.random() * 20000);
+// Only what the burst needs, and no env file (--no-env-file below): apps/api/.env.local holds a developer's
+// plaintext profile, and the server must reach nothing but this loopback database and the fakes.
 const env: Record<string, string> = {
-  ...process.env as Record<string, string>,
+  PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: process.env.HOME ?? '/tmp', TMPDIR: process.env.TMPDIR ?? tmpdir(),
+  DATABASE_URL: url,
   PORT: String(PORT),
   PT_REGION: 'eu-west', PT_DB_POOL_MAX: process.env.PT_DB_POOL_MAX ?? '16', PT_DB_POOL_MIN: process.env.PT_DB_POOL_MIN ?? '4',
   PT_DB_POOL_MONITOR: '0', PT_S3_BUCKET: 'cpu', PT_S3_ENDPOINT: 'http://127.0.0.1:1', PT_S3_ACCESS_KEY: 'cpu', PT_S3_SECRET_KEY: 'cpu',
@@ -156,13 +159,20 @@ const env: Record<string, string> = {
   PT_VSOCK_PROXY_CA: join(work, 'ca.pem'), PT_VSOCK_PROXY_PORT: String(vsock.port), PT_VSOCK_PROXY_TOKEN: 'cp-cpu-proxy',
   NODE_ENV: 'production',
 };
-const args = PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`, 'src/server.ts'] : ['src/server.ts'];
+const args = ['--no-env-file', ...(PROF_DIR ? ['--cpu-prof', `--cpu-prof-dir=${PROF_DIR}`] : []), 'src/server.ts'];
 const srvLog = createWriteStream(join(work, 'server.log'));
 const srvStart = performance.now();
 const srv = spawn(process.execPath, args, { cwd: API_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
 srv.stdout!.pipe(srvLog);
 srv.stderr!.pipe(srvLog);
 const PID = srv.pid!;
+// However this process ends (a refused fixture, a failed warm-up, a throw), the server goes with it: a child
+// left behind keeps running against a database cp-burst.sh has already removed.
+let srvExited = false;
+srv.once('exit', () => { srvExited = true; });
+process.on('exit', () => { if (!srvExited) try { srv.kill('SIGKILL'); } catch { /* gone */ } });
+process.on('uncaughtException', (e) => { log(`failed: ${e?.stack ?? e}`); process.exit(1); });
+process.on('unhandledRejection', (e: any) => { log(`failed: ${e?.stack ?? e}`); process.exit(1); });
 const BASE = `http://127.0.0.1:${PORT}`;
 for (let i = 0; ; i++) {
   if (i > 600) { log('server did not answer /health in 60 s; see', join(work, 'server.log')); process.exit(1); }
