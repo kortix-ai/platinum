@@ -54,7 +54,32 @@ export function setBackgroundLane(client: object | null, inRequest: () => boolea
 /** Whether a default background lane is set (tests, startup log). */
 export const backgroundLaneOn = (): boolean => background !== null;
 
-const backgroundHere = (): object | null => (background && !requestHere() ? background : null);
+// THE REQUEST POOL, ON PURPOSE.
+//
+// One reader outside any request must stay on the request pool: the public
+// status page's liveness probe (status.ts computeComponents), whose job is to
+// measure what a user's statement waits for there. It runs in the status
+// sampler, a leader loop, so once db.background_pool came on in Production
+// (2026-12-09 13:04) its SELECT 1 went to the background lane's few
+// connections, where postgres.js queues it behind whatever leader-loop
+// statement holds the connection it lands on. Prod 2026-12-10 01:26 and 06:42
+// and 2026-12-14 11:40: the probe and its re-check both took over a second, and
+// each sample turned the public day yellow. In those seconds no host saw an
+// error, and user creates were written and claimed by their hosts in 0.1-0.3 s.
+const requestPoolHere = new AsyncLocalStorage<true>();
+
+/** Run `fn` with every statement it sends to the request pool kept there:
+ *  neither the default background lane nor an explicit lane takes it. Work it
+ *  starts and does not await stays on the request pool too. What `fn` returns
+ *  is awaited inside: a drizzle query is lazy and picks its pool only when
+ *  awaited, so `onRequestPool(() => db.execute(q))` would otherwise send it
+ *  from the caller's context. */
+export function onRequestPool<T>(fn: () => PromiseLike<T>): Promise<T> {
+  return lane.exit(() => requestPoolHere.run(true, async () => await fn()));
+}
+
+const backgroundHere = (): object | null =>
+  (background && !requestHere() && requestPoolHere.getStore() !== true ? background : null);
 
 /**
  * The request pool's client, routed: the lane's client when one is active,
