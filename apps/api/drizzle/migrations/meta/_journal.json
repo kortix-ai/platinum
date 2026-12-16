@@ -1751,6 +1751,13 @@
       "when": 1797265890556,
       "tag": "0261_usage_statements",
       "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "7",
+      "when": 1797454160564,
+      "tag": "0262_sandbox_burst_ram",
+      "breakpoints": true
     }
   ]
 }

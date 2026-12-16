@@ -131,7 +131,15 @@ export async function orgPoolUsage(ex: Exec, orgId: string, excludeId?: string):
 /** orgPoolUsage's statement, for a caller that sends it in a pipelined batch. */
 export function orgPoolUsageStatement(orgId: string, excludeId?: string) {
   return sql`
-    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::bigint AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
+    SELECT COALESCE(SUM(cpu), 0)::int AS cpu,
+           -- The guests' RAM: a burst RAM sandbox's burst_ram_mb above its ram_mb, from the partial index of such
+           -- rows (sandbox_spawn_check_pool, migration 0262, reads the same), so the main sum stays as it was.
+           (COALESCE(SUM(ram_mb), 0) + (SELECT COALESCE(SUM(GREATEST(b.burst_ram_mb - b.ram_mb, 0)), 0) FROM sandboxes b
+              WHERE b.org_id = ${orgId} AND b.burst_ram_mb IS NOT NULL AND b.deleted_at IS NULL
+                AND b.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+                AND (b.metadata->>'pool') IS DISTINCT FROM 'true'
+                AND b.id <> COALESCE(${excludeId ?? null}, '__none__')))::bigint AS ram_mb,
+           COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL

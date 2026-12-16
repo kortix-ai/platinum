@@ -573,7 +573,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);

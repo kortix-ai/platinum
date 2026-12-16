@@ -437,12 +437,16 @@ func TestColdBurstFloor(t *testing.T) {
 func TestBurstCaptureNames(t *testing.T) {
 	root := t.TempDir()
 	for _, d := range []string{"stateful-tpl_x", "stateful-tpl_x-vcpu4", "stateful-tpl_x-vcpu8", "stateful-tpl_xy-vcpu4",
-		"stateful-tpl_x-vcpu", "stateful-tpl_x-vcpu4x", "stateful-tpl_x-vcpu-1"} {
+		"stateful-tpl_x-vcpu", "stateful-tpl_x-vcpu4x", "stateful-tpl_x-vcpu-1",
+		// Burst RAM (sandboxBurstRamMb): alone, and with burst vCPUs in one image.
+		"stateful-tpl_x-ram16384", "stateful-tpl_x-vcpu8-ram16384", "stateful-tpl_xy-ram16384",
+		"stateful-tpl_x-ram", "stateful-tpl_x-ram16g", "stateful-tpl_x-vcpu8-ram", "stateful-tpl_x-vcpu8-ram16384-x",
+		"stateful-tpl_x-ram16384-vcpu8", "stateful-tpl_x-other"} {
 		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
 	}
 	_ = os.WriteFile(filepath.Join(root, "stateful-tpl_x-vcpu2"), []byte("a file"), 0o644)
 	got := burstCaptureNames(root, "stateful-tpl_x")
-	if strings.Join(got, " ") != "stateful-tpl_x-vcpu4 stateful-tpl_x-vcpu8" {
+	if strings.Join(got, " ") != "stateful-tpl_x-ram16384 stateful-tpl_x-vcpu4 stateful-tpl_x-vcpu8 stateful-tpl_x-vcpu8-ram16384" {
 		t.Fatalf("burst captures %q", got)
 	}
 	if burstCaptureNames(filepath.Join(root, "none"), "stateful-tpl_x") != nil {

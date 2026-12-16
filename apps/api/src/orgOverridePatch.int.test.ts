@@ -183,6 +183,19 @@ dbTest('sandboxBurstVcpus is taken from 2 to 8 vCPUs only, and unset turns it of
   expect([current()[OTHER].sandboxBurstVcpus, current()[ORG].futureField]).toEqual([undefined, 'must-survive']);
 });
 
+// Burst RAM (config.ts sandboxBurstRamMbFor) reads anything outside 2048..16384 MiB as off: the PATCH refuses it, so
+// a number stored is the guest RAM given, and unsetting it is the way off.
+dbTest('sandboxBurstRamMb is taken from 2048 to 16384 MiB only, and unset turns it off', async () => {
+  for (const bad of [0, 1024, 2047, 16385, 32768, 4096.5, '16384']) {
+    await expect(patchOrgOverride(OTHER, { set: { sandboxBurstRamMb: bad } }, 'test')).rejects.toThrow('sandboxBurstRamMb must be an integer from 2048 to 16384 MiB');
+  }
+  expect(current()[OTHER].sandboxBurstRamMb).toBeUndefined();
+  await patchOrgOverride(OTHER, { set: { sandboxBurstRamMb: 16384 } }, 'test');
+  expect(current()[OTHER].sandboxBurstRamMb).toBe(16384);
+  await patchOrgOverride(OTHER, { unset: ['sandboxBurstRamMb'] }, 'test');
+  expect([current()[OTHER].sandboxBurstRamMb, current()[ORG].futureField]).toEqual([undefined, 'must-survive']);
+});
+
 // Browser burst vCPUs (config.ts browserBurstVcpusFor) read anything outside 3..8 as off (2 is a browser's own size):
 // the PATCH refuses it, so a number stored is the burst given, and unsetting it is the way off.
 dbTest('browserBurstVcpus is taken from 3 to 8 vCPUs only, and unset turns it off', async () => {

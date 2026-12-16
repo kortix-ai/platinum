@@ -15,7 +15,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
-import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
+import { K, browserBurstOrgs, browserBurstVcpusFor, browserProxyPrestartEnabled, browserTemplateDensifyEnabled, burstColdPayloadOf, burstRamOf, cfgNumber, guestSrsoMicrocodeEnabled, orgGrantedPools, orgSpecLimits, sandboxBurstColdPayload, sandboxBurstOrgs, sandboxBurstRamMbFor, sandboxBurstVcpusFor, templateCompactEnabled, templateDensifyEnabled, templateZeroHolesEnabled } from "./config";
 import { GENERAL_POOL } from "./hostPools";
 import { ALL_BROWSER_TEMPLATE_PREFIXES, BROWSER_KINDS, BROWSER_VCPUS, PROXY_PRESTART_ENV, browserSpec, type BrowserVcpu } from "./browsers/image";
 
@@ -114,7 +114,19 @@ type SnapshotConfig = {
   // (sandboxes.ts); the restore names these vCPUs to the host (cpuMax), which caps the VM at them and
   // weighs it as `cpu` (host-agent cpu_burst.go). Unset for every other config: captured at `cpu`.
   vcpus?: number;
+  // A burst RAM capture (burstSnapshotConfigs, limits.org_overrides[org].sandboxBurstRamMb): the MiB its builder
+  // boots with, and so every restore of it has, above `ramMb`. `ramMb` stays the template's (what the restore gate
+  // matches against the create's ask); the restore names these MiB to the host (its ramMb) and the create was
+  // placed and admitted at them (sandboxes.ts). Unset for every other config: captured at `ramMb`.
+  burstRamMb?: number;
 };
+
+/** A burst capture (burstSnapshotConfigs, browserBurstSnapshotConfigs): taken at more vCPUs or more RAM than its
+ *  template's own size. Its builder needs a host that runs burst VMs, and one that keeps failing is given up, never
+ *  the template. */
+export function isBurstCapture(cfg: Pick<SnapshotConfig, 'vcpus' | 'burstRamMb'>): boolean {
+  return !!(cfg.vcpus || cfg.burstRamMb);
+}
 
 // DEPRECATION DEBT: the two hardcoded kortix entries below predate stateful
 // capture. The generic, client-agnostic replacement is capture='stateful' on
@@ -289,16 +301,28 @@ const burstResolved = new Map<string, SnapshotConfig>();
 // extra capture per such template and N, and only while some org holds the grant; once none does, the
 // capture leaves the keep-list (desiredSnapshotNames) and the host's evictor reclaims it.
 
-/** The snapshot name of `snapshotName`'s capture at `vcpus` vCPUs. */
-export function burstSnapshotName(snapshotName: string, vcpus: number): string {
-  return `${snapshotName}-vcpu${vcpus}`;
+// Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, M MiB) is the same mechanism for memory: a capture's
+// RAM is fixed in its image too, so a granted org's lone create of the template's size restores the template's
+// capture taken at M MiB (and at N vCPUs when it also has burst vCPUs: one image holds both, `-vcpu<N>-ram<M>`,
+// or `-ram<M>` alone). Unlike vCPUs, RAM is not overcommitted: that create is placed and admitted at M (sandboxes.ts).
+
+/** The snapshot name of `snapshotName`'s capture at `vcpus` vCPUs and `ramMb` MiB (each 0: the template's own). */
+export function burstSnapshotName(snapshotName: string, vcpus: number, ramMb = 0): string {
+  return `${snapshotName}${vcpus > 0 ? `-vcpu${vcpus}` : ''}${ramMb > 0 ? `-ram${ramMb}` : ''}`;
+}
+
+/** Is `name` one of the burst captures of the capture `snapshotName` (burstSnapshotName: `-vcpu<N>`,
+ *  `-vcpu<N>-ram<M>` or `-ram<M>` after it)? The host agent drops the same ones with it (cpu_burst.go
+ *  burstCaptureNames). */
+export function isBurstCaptureOf(name: string, snapshotName: string): boolean {
+  return name.startsWith(`${snapshotName}-`) && /^(vcpu[0-9]+(-ram[0-9]+)?|ram[0-9]+)$/.test(name.slice(snapshotName.length + 1));
 }
 
 /** The burst captures `orgs` (config.ts sandboxBurstOrgs) need of the stateful templates `rows`, by name:
- *  one per template and N, for a template above whose size N is. Pure. */
+ *  one per template and grant, for a template below whose size the grant is (its vCPUs, its RAM or both). Pure. */
 export function burstSnapshotConfigs(
-  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number }>,
-  orgs: Array<{ orgId: string; vcpus: number; defaultTemplate: string | null }>,
+  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number; defaultRamMb?: number | null }>,
+  orgs: Array<{ orgId: string; vcpus: number; ramMb?: number; defaultTemplate: string | null }>,
   cfgOf: (row: any) => SnapshotConfig,
 ): Map<string, SnapshotConfig> {
   const out = new Map<string, SnapshotConfig>();
@@ -309,10 +333,15 @@ export function burstSnapshotConfigs(
       const byDefault = o.defaultTemplate != null && t.name === o.defaultTemplate && (t.orgId == null || owned);
       // Never a platform browser template (a default template named like one): a create of it reads only the
       // browser grant (burstVcpusForTemplate), so nobody would restore the capture this grant baked.
-      if (!(owned || byDefault) || !(o.vcpus > t.defaultCpu) || isPlatformBrowserTemplate(t)) continue;
+      if (!(owned || byDefault) || isPlatformBrowserTemplate(t)) continue;
       const base = cfgOf(t);
-      const name = burstSnapshotName(base.snapshotName, o.vcpus);
-      if (!out.has(name)) out.set(name, { ...base, snapshotName: name, vcpus: o.vcpus });
+      const vcpus = o.vcpus > t.defaultCpu ? o.vcpus : 0;
+      // The template's own RAM, from its row (the keep-list's cfgOf names only the snapshot).
+      const tplRam = Number(t.defaultRamMb ?? base.ramMb);
+      const ramMb = Number.isFinite(tplRam) && (o.ramMb ?? 0) > tplRam ? o.ramMb! : 0;
+      if (!vcpus && !ramMb) continue;
+      const name = burstSnapshotName(base.snapshotName, vcpus, ramMb);
+      if (!out.has(name)) out.set(name, { ...base, snapshotName: name, ...(vcpus ? { vcpus } : {}), ...(ramMb ? { burstRamMb: ramMb } : {}) });
     }
   }
   return out;
@@ -351,7 +380,7 @@ export function browserBurstSnapshotConfigs(
 /** Every burst capture the grants want of `rows`: the sandbox grants' (burstSnapshotConfigs) and the browser
  *  grants' (browserBurstSnapshotConfigs); one capture per name, whichever grant wants it. */
 export function allBurstSnapshotConfigs(
-  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number }>,
+  rows: Array<{ id: string; name: string; orgId?: string | null; defaultCpu: number; defaultRamMb?: number | null }>,
   cfgOf: (row: any) => SnapshotConfig,
 ): Map<string, SnapshotConfig> {
   return new Map([...burstSnapshotConfigs(rows, sandboxBurstOrgs(), cfgOf), ...browserBurstSnapshotConfigs(rows, browserBurstOrgs(), cfgOf)]);
@@ -403,10 +432,24 @@ function burstNotGivenUp(all: Map<string, SnapshotConfig>, now = Date.now()): Ma
 }
 
 /** The burst capture a create of `cpu` vCPUs by `orgId`'s burst N restores in place of `snapshotName`, or
- *  null when it does not burst (N not above cpu, or no grant). Only a stateful capture has one. */
-export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: number): string | null {
-  if (!snapshotName.startsWith('stateful-') || !(vcpus > cpu)) return null;
-  return burstSnapshotName(snapshotName, vcpus);
+ *  null when it does not burst (N not above cpu, or no grant). Only a stateful capture has one. With
+ *  `burstRamMb` (the create's guest RAM under a burst RAM grant, burstRamMbForCreate; 0 = none), the capture
+ *  taken at that RAM too: N only when above cpu. */
+export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: number, burstRamMb = 0): string | null {
+  const v = vcpus > cpu ? vcpus : 0;
+  if (!snapshotName.startsWith('stateful-') || !(v || burstRamMb > 0)) return null;
+  return burstSnapshotName(snapshotName, v, burstRamMb > 0 ? burstRamMb : 0);
+}
+
+/** The guest RAM a create of `ramMb` MiB from `tpl` by `orgId` gets under its burst RAM grant (config.ts
+ *  sandboxBurstRamMbFor): the grant's M when above ramMb, for a microVM without GPUs, never for a platform browser
+ *  template (a browser keeps its size); 0 = no burst. The create gates it on a create storm itself. Never throws. */
+export function burstRamMbForCreate(
+  orgId: string | null | undefined, tpl: { name?: string | null; orgId?: string | null } | null | undefined,
+  ramMb: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm',
+): number {
+  if (tpl && isPlatformBrowserTemplate(tpl)) return 0;
+  return burstRamOf(sandboxBurstRamMbFor(orgId), ramMb, gpus, runtime);
 }
 // Consecutive aborted stateful captures per snapshot — 3 strikes marks the
 // template failed so a doomed capture condition can't churn builders forever.
@@ -497,7 +540,7 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   if (!tpl || tpl.capture !== 'stateful') return;
   const snapshotName = `stateful-${tplId}`;
   // A rebuilt template's burst captures get a fresh chance (burstGivenUp).
-  for (const name of [...burstGivenUp.keys()]) if (name.startsWith(`${snapshotName}-vcpu`)) burstGivenUp.delete(name);
+  for (const name of [...burstGivenUp.keys()]) if (isBurstCaptureOf(name, snapshotName)) burstGivenUp.delete(name);
   const readyHosts = await db.execute(sql`
     SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts}
      WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
@@ -506,7 +549,7 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
     // Its burst captures (burstSnapshotName) hold the same stale image: every one the host reports, and
     // every one this process wants (a bake that finished after the host's last report).
     const names = new Set([snapshotName, ...staleBurstNames(snapshotName, h.snaps)]);
-    for (const n of burstResolved.keys()) if (n.startsWith(`${snapshotName}-vcpu`)) names.add(n);
+    for (const n of burstResolved.keys()) if (isBurstCaptureOf(n, snapshotName)) names.add(n);
     for (const name of names) {
       snapshotsBuiltPerHost.delete(`${h.id}|${name}`);
       lastBuildFailure.delete(`${h.id}|${name}`);
@@ -526,9 +569,8 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
 /** The burst captures of `snapshotName` a host's snapshotTemplates report names. */
 export function staleBurstNames(snapshotName: string, snaps: unknown): string[] {
   if (!Array.isArray(snaps)) return [];
-  const prefix = `${snapshotName}-vcpu`;
   return snaps.map((s: any) => (typeof s === 'string' ? s : s?.name))
-    .filter((n: unknown): n is string => typeof n === 'string' && n.startsWith(prefix) && /^[0-9]+$/.test(n.slice(prefix.length)));
+    .filter((n: unknown): n is string => typeof n === 'string' && isBurstCaptureOf(n, snapshotName));
 }
 
 // Trigger a warm-capture for a capture='stateful' template (boot → condition →
@@ -589,7 +631,7 @@ export async function desiredSnapshotNames(): Promise<string[]> {
   const names = new Set<string>();
   for (const c of SNAPSHOT_CONFIGS) names.add(c.snapshotName);
   for (const c of dynamicResolved.values()) names.add(c.snapshotName);
-  const rows = await db.select({ id: templates.id, name: templates.name, orgId: templates.orgId, defaultCpu: templates.defaultCpu })
+  const rows = await db.select({ id: templates.id, name: templates.name, orgId: templates.orgId, defaultCpu: templates.defaultCpu, defaultRamMb: templates.defaultRamMb })
     .from(templates)
     .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready'), await statefulWarmEligible()));
   for (const r of rows) names.add(`stateful-${r.id}`);
@@ -1007,7 +1049,7 @@ export async function pageCacheRebakeStep(
     await removeFromHostInventory(hostId, name, inv);
     // The host drops the capture's burst captures with it (host-agent burstCaptureNames): out of the inventory
     // too, so this pass never adopts them as built before the host's next report.
-    for (const b of [...(inv?.names ?? [])]) if (b.startsWith(`${name}-vcpu`)) await removeFromHostInventory(hostId, b, inv);
+    for (const b of [...(inv?.names ?? [])]) if (isBurstCaptureOf(b, name)) await removeFromHostInventory(hostId, b, inv);
     await enqueueHostCommand({
       hostId, sandboxId: null,
       op: 'template.drop_snapshot',
@@ -1015,7 +1057,7 @@ export async function pageCacheRebakeStep(
     });
     pageCacheDropped.add(k);
     // The host drops the capture's burst captures with it (host-agent burstCaptureNames): bake them again too.
-    for (const b of burstResolved.keys()) if (b.startsWith(`${name}-vcpu`)) snapshotsBuiltPerHost.delete(`${hostId}|${b}`);
+    for (const b of burstResolved.keys()) if (isBurstCaptureOf(b, name)) snapshotsBuiltPerHost.delete(`${hostId}|${b}`);
     console.log(`[seed-baker] ${name}@${hostId}: baked with the page cache dropped — dropped, re-baking once`);
     return 'bake';
   }
@@ -1141,17 +1183,18 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
   // must run the guest kernel the template was built with (guestKernel.ts); a
   // host on another kernel refuses here instead of relaunching a VM that never
   // reaches vsock-ready.
-  // A burst capture's builder (SnapshotConfig.vcpus) boots, is placed and is charged at its vCPUs: it is a
-  // full VM of that size while it lives, and its capture is what every restore of it has.
+  // A burst capture's builder (SnapshotConfig.vcpus, burstRamMb) boots, is placed and is charged at its vCPUs
+  // and RAM: it is a full VM of that size while it lives, and its capture is what every restore of it has.
   const builderCpu = cfg.vcpus ?? cfg.cpu;
+  const builderRamMb = cfg.burstRamMb ?? cfg.ramMb;
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, {
-        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
+        cpu: builderCpu, ramMb: builderRamMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel,
         // A named host is still fenced by pool: maintainOnce already skips the
         // rest, and an admin capture naming a dedicated host is refused here.
         pools: bakePoolsFor(tpl.orgId),
       })
-    : await schedule({ cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
+    : await schedule({ cpu: builderCpu, ramMb: builderRamMb, diskGb: cfg.diskGb, guestKernel: tpl.guestKernel });
   if (!placement) return false;
 
   // The templates this one was derived from, for its guest SRSO mode: a template derived from a browser
@@ -1179,7 +1222,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       templateId: tpl.id,
       hostId: placement.hostId,
       state: "provisioning",
-      cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+      cpu: builderCpu, ramMb: builderRamMb, diskGb: cfg.diskGb,
       vsockCid: placement.vsockCid,
       metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
     });
@@ -1189,7 +1232,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       op: "sandbox.create",
       payload: {
         sandboxId: builderId,
-        cpu: builderCpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+        cpu: builderCpu, ramMb: builderRamMb, diskGb: cfg.diskGb,
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
@@ -1353,7 +1396,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     // re-booting the doomed builder. A real rebuild re-sets capture='stateful'.
     const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;
     captureAborts.set(cfg.snapshotName, aborts);
-    if (cfg.vcpus) {
+    if (isBurstCapture(cfg)) {
       // A burst capture (burstSnapshotConfigs) that keeps failing is given up, never the template: its plain
       // capture serves the org's creates as before.
       if (aborts >= BURST_GIVE_UP_STRIKES) {
@@ -1512,7 +1555,7 @@ async function maintainOnce(): Promise<void> {
       if (owner && bakeHeld(cfg, owner)) return;
       // Only the hosts in a pool this template's owner can be placed in; a burst capture only on a host whose
       // agent runs burst VMs (hostCanBurst).
-      const cfgHostIds = (await bakeHostIdsFor(cfg, poolOfHost)).filter((h) => !cfg.vcpus || burstHosts.has(h));
+      const cfgHostIds = (await bakeHostIdsFor(cfg, poolOfHost)).filter((h) => !isBurstCapture(cfg) || burstHosts.has(h));
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host
@@ -1588,8 +1631,8 @@ async function maintainOnce(): Promise<void> {
     snapshotsBuiltPerHost.get(`${h}|${c.snapshotName}`) || hostSnaps.get(h)?.has(c.snapshotName)).length;
   const baked = new Map(cfgs.map((c) => [c, bakedOn(c)]));
   // A burst capture (burstSnapshotConfigs) after every plain one: a plain capture is what makes a template
-  // warm for everyone, a burst one only adds vCPUs to a granted org's creates.
-  cfgs.sort((a, b) => (a.vcpus ? 1 : 0) - (b.vcpus ? 1 : 0) || baked.get(a)! - baked.get(b)!);
+  // warm for everyone, a burst one only adds vCPUs or RAM to a granted org's creates.
+  cfgs.sort((a, b) => (isBurstCapture(a) ? 1 : 0) - (isBurstCapture(b) ? 1 : 0) || baked.get(a)! - baked.get(b)!);
   let nextCfg = 0;
   await Promise.all(
     Array.from({ length: Math.min(3, cfgs.length) }, async () => {

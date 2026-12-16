@@ -49,7 +49,7 @@ import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
 import { ENV_BY_REF_KEY } from './hostCommandEnv';
 import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
-import { expiredRecentReservations, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { GUEST_RAM_SQL, expiredRecentReservations, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { poolPlacementForSandbox, poolTiers } from './hostPools';
 import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
@@ -3055,7 +3055,8 @@ async function cycle(): Promise<void> {
     WITH live AS (
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
-             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             -- Its guest RAM: a burst RAM sandbox holds more than it asked for (scheduler.ts GUEST_RAM_SQL).
+             COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb,
              COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
@@ -4463,7 +4464,7 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.stopped_at
       FROM ${sandboxes} s
@@ -4517,7 +4518,7 @@ export async function restorePhantomReaped(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -4542,7 +4543,7 @@ export async function restorePhantomReaped(): Promise<void> {
         if (!current || current.state !== 'failed-start'
           || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()) return;
         if (current.host_id) {
-          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+          await releaseCapacity(current.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
         }
         await tx.update(sandboxes).set({
           state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
@@ -4553,19 +4554,19 @@ export async function restorePhantomReaped(): Promise<void> {
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] phantom-restore ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       continue;
     }
     wakeHost(sched.hostId);
@@ -5745,7 +5746,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['status', 'error_message'])})
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
            s.metadata, l.error_message
       FROM ${sandboxes} s
@@ -5805,7 +5806,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           )).returning({ id: sandboxes.id });
           flipped = moved.length > 0;
           if (flipped && row.host_id) {
-            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+            await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
         });
       } catch (e: any) {
@@ -5833,7 +5834,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -5856,7 +5857,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           throw new Error('sandbox restore generation changed before retry admission');
         }
         if (prevHostId) {
-          await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+          await releaseCapacity(prevHostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
         }
         await tx.update(sandboxes).set({
           hostId: sched.hostId,
@@ -5871,7 +5872,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
@@ -5880,7 +5881,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -5937,7 +5938,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
     WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
            s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
@@ -6010,7 +6011,8 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(row.id, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
@@ -6041,7 +6043,7 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           sandboxId: row.id,
           op: 'sandbox.create',
           payload: {
-            sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            sandboxId: row.id, cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
             // The retry is the create's cold boot again: the org's burst vCPUs for its template (seedBaker.ts).
             ...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
@@ -6777,7 +6779,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.runtime,
            s.region, s.backup_s3_key,
            s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
       FROM ${sandboxes} s
@@ -6846,7 +6848,7 @@ export async function restoreLostStopSnap(): Promise<void> {
       // within its pool (spilling only if its fallback allows), an unpooled one
       // never lands on a dedicated host.
       ...(await poolPlacementForSandbox(sbxId, db)),
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       region: normalizeToPublicRegion(row.region) ?? undefined,
@@ -6864,7 +6866,7 @@ export async function restoreLostStopSnap(): Promise<void> {
           .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
         if (!locked || locked.state !== 'failed-start') return;
         if (locked.hostId) {
-          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+          await releaseCapacity(locked.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
         }
         await tx.update(sandboxes).set({
           state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
@@ -6874,19 +6876,19 @@ export async function restoreLostStopSnap(): Promise<void> {
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] lost stop-snap ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       continue;
     }
     wakeHost(sched.hostId);
@@ -6942,7 +6944,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // message so the user/SDK can react.
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const lostSbx = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb,
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
@@ -7033,7 +7035,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           computeUntil: isComputeState(stale.prev_state),
           label: 'host-loss (stale backup)',
         });
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('./hostEvents');
         recordHostEvent({
           hostId: row.host_id,
@@ -7064,7 +7066,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // within its pool (spilling only if its fallback allows), an unpooled one
         // never lands on a dedicated host.
         ...(await poolPlacementForSandbox(sbxId, db)),
-        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS is
@@ -7113,24 +7115,24 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
             payload: {
               sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
               kernelPath: (tplRow as any).kernelPath,
             },
           }, tx);
           return true;
         });
       } catch (error: any) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: admission failed — ${error?.message ?? error}`);
         continue;
       }
       if (!claimed) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         continue;
       }
       // The previous host is past its loss grace, so release only after the
       // target claim committed. The target reservation belongs to the restore.
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       wakeHost(sched.hostId);
       console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
     } else {
@@ -7187,7 +7189,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           label: 'host-loss (no backup)',
         });
       }
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
     }
   }

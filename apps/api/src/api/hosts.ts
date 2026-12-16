@@ -15,7 +15,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEv
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { releaseCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -2997,7 +2997,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const sumRow = (await db.execute(sql`
           SELECT
             COALESCE(SUM(cpu), 0)::int     AS cpu,
-            COALESCE(SUM(ram_mb), 0)::int  AS ram,
+            COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int  AS ram,
             COALESCE(SUM(disk_gb), 0)::int AS disk,
             COALESCE(SUM(gpus), 0)::int    AS gpus
             FROM ${sandboxes} WHERE id = ANY(${phLit}::text[])

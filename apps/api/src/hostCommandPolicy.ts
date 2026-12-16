@@ -1131,7 +1131,8 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+      -- The guest's RAM (a burst RAM sandbox's burst_ram_mb above ram_mb): what its memory image holds.
+      SELECT GREATEST(ram_mb, COALESCE(burst_ram_mb, 0)) AS "ramMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
              EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
                        AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"

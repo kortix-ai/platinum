@@ -272,24 +272,47 @@ func adoptedCPU(sandboxID string, vcpus int) int {
 }
 
 // burstCaptureNames are the burst captures of the template capture `name` under
-// root: `<name>-vcpu<N>` (the control plane's seedBaker.ts burstSnapshotName).
+// root: `<name>-vcpu<N>`, `<name>-vcpu<N>-ram<M>` and `<name>-ram<M>` (the
+// control plane's seedBaker.ts burstSnapshotName: an org's burst vCPUs, its
+// burst RAM, or both, in one image).
 func burstCaptureNames(root, name string) []string {
 	ents, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
-	prefix := name + "-vcpu"
 	var out []string
 	for _, e := range ents {
-		n, ok := strings.CutPrefix(e.Name(), prefix)
-		if !ok || n == "" || !e.IsDir() {
+		n, ok := strings.CutPrefix(e.Name(), name+"-")
+		if !ok || !e.IsDir() {
 			continue
 		}
-		if _, err := strconv.Atoi(n); err == nil && strings.Trim(n, "0123456789") == "" {
+		if burstCaptureSuffix(n) {
 			out = append(out, e.Name())
 		}
 	}
 	return out
+}
+
+// burstCaptureSuffix reports whether s (what follows "<name>-") names a burst
+// capture: "vcpu<N>", "vcpu<N>-ram<M>" or "ram<M>", each a whole number.
+func burstCaptureSuffix(s string) bool {
+	if v, ok := strings.CutPrefix(s, "vcpu"); ok {
+		num, ram, hasRAM := strings.Cut(v, "-ram")
+		return wholeNumber(num) && (!hasRAM || wholeNumber(ram))
+	}
+	if m, ok := strings.CutPrefix(s, "ram"); ok {
+		return wholeNumber(m)
+	}
+	return false
+}
+
+// wholeNumber reports whether s is one or more decimal digits.
+func wholeNumber(s string) bool {
+	if s == "" || strings.Trim(s, "0123456789") != "" {
+		return false
+	}
+	_, err := strconv.Atoi(s)
+	return err == nil
 }
 
 // snapshotBootVcpus is the vCPU count a CH snapshot config restores with, or 0

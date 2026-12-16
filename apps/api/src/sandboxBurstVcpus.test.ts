@@ -33,8 +33,8 @@ test('off for every org until granted; only a whole number in range is a grant',
   expect(sandboxBurstVcpusFor('org_max')).toBe(SANDBOX_BURST_VCPUS_MAX);
   for (const o of ['org_one', 'org_big', 'org_plain', 'org_x']) expect(sandboxBurstVcpusFor(o)).toBe(0);
   expect(sandboxBurstOrgs()).toEqual([
-    { orgId: 'org_on', vcpus: 4, defaultTemplate: 'node22-us' },
-    { orgId: 'org_max', vcpus: SANDBOX_BURST_VCPUS_MAX, defaultTemplate: null },
+    { orgId: 'org_on', vcpus: 4, ramMb: 0, defaultTemplate: 'node22-us' },
+    { orgId: 'org_max', vcpus: SANDBOX_BURST_VCPUS_MAX, ramMb: 0, defaultTemplate: null },
   ]);
 });
 
@@ -123,13 +123,13 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(at).toBeGreaterThan(0);
   const restorePayload = src.slice(at, src.indexOf('[COLD_FALLBACK_KEY]', at));
   expect(restorePayload).toContain('templateName: burst?.snapshotName ?? cfg!.snapshotName');
-  expect(restorePayload).toContain('...(burst ? { cpuMax: burst.vcpus } : {}),');
-  // The row and the restore keep the asked cpu: billing and placement are untouched.
-  expect(restorePayload).toContain('cpu: body.cpu, ramMb: body.ram_mb');
+  expect(restorePayload).toContain('...(burst?.vcpus ? { cpuMax: burst.vcpus } : {}),');
+  // The restore keeps the asked cpu (billing and placement are untouched) and the guest's RAM (burst RAM's, or the ask).
+  expect(restorePayload).toContain('cpu: body.cpu, ramMb: placeRamMb');
   // A cold boot (the create's own, and a restore's cold fallback) asks for the grant's vCPUs.
   const cold = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('[COLD_FALLBACK_KEY]', at) + 4000);
   expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
-  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,', at));
+  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: placeRamMb, diskGb: body.disk_gb, gpus: body.gpus,', at));
   expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
   expect(src).toContain("coldBurstN = burstStormed ? 0 : burstColdPayloadFor(auth.orgId, tpl, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
   // A resize's restart and a failed cold boot's retry boot the grant too.
@@ -139,17 +139,18 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   expect(rec).toContain('...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),');
   // Only a restore the host has the burst capture for, decided after useRestore.
   const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
-  expect(gate.slice(0, 400)).toContain('if (useRestore && burstWant && hostHasBurst) {');
+  expect(gate.slice(0, 900)).toContain('if (useRestore && burstWant && hostHasBurst) {');
 });
 
 test('only a host whose agent advertises cpuBurstV bakes or is sent a burst capture; register drops the key', () => {
   expect(hostCanBurst({ cpuBurstV: 1 })).toBe(true);
   for (const m of [{}, null, undefined, { cpuBurstV: 0 }, { cpuBurstV: '1' }]) expect(hostCanBurst(m)).toBe(false);
   const baker = readFileSync(join(import.meta.dir, 'seedBaker.ts'), 'utf8');
-  expect(baker).toContain('.filter((h) => !cfg.vcpus || burstHosts.has(h))');
+  expect(baker).toContain('.filter((h) => !isBurstCapture(cfg) || burstHosts.has(h))');
   // A failing burst capture is given up, never the template.
   const abort = baker.slice(baker.indexOf('const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;'));
-  expect(abort.indexOf('if (cfg.vcpus) {')).toBeLessThan(abort.indexOf("set({ capture: 'none'"));
+  expect(abort.indexOf('if (isBurstCapture(cfg)) {')).toBeGreaterThan(-1);
+  expect(abort.indexOf('if (isBurstCapture(cfg)) {')).toBeLessThan(abort.indexOf("set({ capture: 'none'"));
   const hosts = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
   const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate'), hosts.indexOf('const registrationMetadataUpdate') + 400);
   expect(reg.match(/- 'cpuBurstV'/g)?.length).toBe(2);

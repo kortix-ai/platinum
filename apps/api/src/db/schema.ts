@@ -1019,6 +1019,12 @@ export const sandboxes = pgTable('sandboxes', {
   ramMb: integer('ram_mb').notNull(),
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
+  // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
+  // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
+  // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,
+  // sandbox_spawn_check_pool), so a burst guest is never overcommitted. Set by the create; a clone or fork of its
+  // image (which has its RAM) copies it.
+  burstRamMb: integer('burst_ram_mb'),
   vsockCid: integer('vsock_cid'),
   internalIp: text('internal_ip'),
   exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),

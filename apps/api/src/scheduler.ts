@@ -146,6 +146,20 @@ export const newCapacityReconcileDeferral = (): CapacityReconcileDeferral => ({ 
 export const RESERVATION_GRACE_S = 15;
 
 const ALLOC_COLUMNS = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' } as const;
+
+/**
+ * A sandbox row's guest RAM, what it holds on its host: its ram_mb, or a burst RAM sandbox's burst_ram_mb above it
+ * (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor). ram_mb stays what the create asked
+ * for and what billing reads; every host allocation and org pool sum counts this. Unqualified columns of
+ * `sandboxes`: a query naming the table under an alias writes its own.
+ */
+export const GUEST_RAM_SQL = sql`GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))`;
+
+/** GUEST_RAM_SQL's value for a row in hand: its ram_mb, or its burst_ram_mb when above it. burstRamMb is required
+ *  so a narrowed row read without the column does not compile instead of counting the RAM it asked for. */
+export function guestRamMb(row: { ramMb: number; burstRamMb: number | null }): number {
+  return Math.max(row.ramMb, row.burstRamMb ?? 0);
+}
 type AllocColumn = keyof typeof ALLOC_COLUMNS;
 
 /** The recent reservations of host `h`, one column (cpu, ram_mb, disk_gb, gpus): 0 when none. */
@@ -173,7 +187,8 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
     WITH live AS (
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
-             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             -- Its guest RAM: a burst RAM sandbox holds more than it asked for (GUEST_RAM_SQL).
+             COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb,
              -- A running box's scratch disk (scratchDisk.ts) reserves its full
              -- size on its host: a sparse file can fill to it, and a few boxes
              -- filling 400 GB each must not ENOSPC every tenant's data root.
