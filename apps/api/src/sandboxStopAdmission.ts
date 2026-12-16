@@ -78,7 +78,9 @@ export async function claimAndEnqueueSandboxStop(
       UPDATE ${sandboxes}
          SET state = 'stopping'
        WHERE ${and(...conditions)!}
-      RETURNING ${sandboxes.id} AS id, ${sandboxes.orgId} AS org_id, ${sandboxes.runtime} AS runtime, ${sandboxes.ramMb} AS ram_mb, ${browserSandboxSql()} AS browser
+      -- ram_mb: the guest's (a burst RAM sandbox's burst_ram_mb above it), what its stop image and the host's prefault wait hold.
+      RETURNING ${sandboxes.id} AS id, ${sandboxes.orgId} AS org_id, ${sandboxes.runtime} AS runtime,
+                GREATEST(${sandboxes.ramMb}, COALESCE(${sandboxes.burstRamMb}, 0)) AS ram_mb, ${browserSandboxSql()} AS browser
     ), command AS (
       INSERT INTO ${hostCommands} (id, host_id, sandbox_id, op, payload, status, visibility_timeout_s, max_attempts)
       SELECT ${commandId}, ${args.hostId}, c.id, 'sandbox.stop',

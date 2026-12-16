@@ -23,7 +23,7 @@ import { getTableColumns } from 'drizzle-orm/utils';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
-import { captureStatefulTemplate } from '../seedBaker';
+import { captureStatefulTemplate, snapshotDropNames } from '../seedBaker';
 import { cachedOpLatencySeries } from '../adminMetrics';
 import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
 import { replicateTemplate } from '../templateResidency';
@@ -2428,7 +2428,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // their rootfs sits on whichever host last spawned them; we enqueue the evict
     // on every ready host so the dir is dropped wherever it landed.
     const readyHostRows = await db.execute(sql`
-      SELECT id FROM hosts WHERE state = 'ready'`) as any[];
+      SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM hosts WHERE state = 'ready'`) as any[];
     const readyHostIds = readyHostRows.map((h: any) => h.id as string);
     const perHost: Record<string, { templates: number; sandboxes: number }> = {};
     const bump = (hid: string | null, k: 'templates' | 'sandboxes') => {
@@ -2496,10 +2496,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         commandsEnqueued++;
       }
       // Stateful captures also carry a warm snapshot dir on every host.
+      // With every burst capture of it the host reports (seedBaker.ts snapshotDropNames).
       if (t.capture === 'stateful') {
-        for (const hid of readyHostIds) {
-          await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name: `stateful-${t.id}` } });
-          commandsEnqueued++;
+        for (const h of readyHostRows) {
+          for (const name of snapshotDropNames(`stateful-${t.id}`, h.snaps)) {
+            await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.drop_snapshot', payload: { name } });
+            commandsEnqueued++;
+          }
         }
       }
     }

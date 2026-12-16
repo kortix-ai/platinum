@@ -5254,7 +5254,7 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
         // registry, the stuck-transition reaper and its partial index already know.
         await enqueueHostCommand({
           hostId: sbx.hostId, sandboxId: newId, op: 'sandbox.clone',
-          payload: { sandboxId: newId, sourceSandboxId: id, memory: true, vsockCid: cid, cpu: sbx.cpu, ramMb: sbx.ramMb, ...createEnvPayload(envVars) },
+          payload: { sandboxId: newId, sourceSandboxId: id, memory: true, vsockCid: cid, cpu: sbx.cpu, ramMb: guestRamMb(sbx), ...createEnvPayload(envVars) },
         }, tx);
         await ensureWatermark(newId, new Date(), tx);
       }));
@@ -12295,6 +12295,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
     const newDisk = body.disk_gb ?? sbx.diskGb;
+    // The RAM the box boots with, books on its host and counts in the org's pool: newRam, or a burst RAM sandbox's
+    // burst_ram_mb above it (its cpu and ram_mb cannot change, above: only its disk grows, and its burst is kept).
+    const bootRam = guestRamMb({ ramMb: newRam, burstRamMb: sbx.burstRamMb });
     // A same-size request is a no-op for a stopped box, but for a failed-start
     // box it's a valid RECOVERY: cold-boot the intact overlay at the same size to
     // un-strand it. So only reject the no-op when the box is already stopped.
@@ -12335,7 +12338,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
       // now, so not yet counted — exclude it defensively and add the new size).
       // Every role: an admin resize can starve the region too (orgPool.ts).
-      const pv = await poolViolation(db, sbx.orgId, newCpu, newRam, newDisk, id);
+      const pv = await poolViolation(db, sbx.orgId, newCpu, bootRam, newDisk, id);
       if (pv) return c.json(poolExceededBody(pv), 429);
     }
     // Live cpu/ram resize of a running box (liveResize.ts): reserve the delta,
@@ -12452,7 +12455,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(id);
     const volNeeds = await sandboxMountPlacement(id);
     const ok = await reserveCapacity(sbx.hostId!, {
-      cpu: newCpu, ramMb: newRam, diskGb: newDisk,
+      cpu: newCpu, ramMb: bootRam, diskGb: newDisk,
       gpus: sbx.gpus ?? 0, minSecretPolicyV, ...volNeeds,
     });
     if (!ok) {
@@ -12518,14 +12521,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       await enqueueHostCommand({
         hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
         payload: {
-          sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
+          sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
           vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath,
           // A resize's restart is a cold boot: the org's burst vCPUs for its template, as its create had (seedBaker.ts).
           ...burstColdPayloadFor(sbx.orgId, tpl, newCpu, sbx.gpus, (sbx as any).runtime),
         },
       });
     } catch (e: any) {
-      await releaseCapacity(sbx.hostId!, newCpu, newRam, newDisk, sbx.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sbx.hostId!, newCpu, bootRam, newDisk, sbx.gpus ?? 0).catch(() => {});
       await transitionSandboxState(db, id, {
         from: 'starting', to: resizeFrom, claimToken: resizeClaim.token,
         set: { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
@@ -13715,7 +13718,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // The admission rule reserveCapacity() applies to a resident /start, not
         // the raw totals: a host filled past its raw line under an alloc ratio > 1
         // can still take its own box back, and must not push it across hosts.
-        || !residentStartFits(srcHost, sbx)
+        // At the guest's RAM: a burst RAM sandbox resumes its image at its burst_ram_mb (scheduler.ts guestRamMb),
+        // and this resident path books nothing more before the start is queued.
+        || !residentStartFits(srcHost, { cpu: sbx.cpu, ramMb: guestRamMb(sbx), diskGb: sbx.diskGb })
         || (cpuPct != null && Number(cpuPct) >= hostCpuRefusePct())
         // CP can't reach this host's data plane → resuming here is a black hole
         // (exec/files would fail). Force a migrate to a reachable host instead.

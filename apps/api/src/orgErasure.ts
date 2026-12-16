@@ -895,8 +895,14 @@ async function eraseTemplateCopies(ctx: Ctx): Promise<void> {
           await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.evict', payload: { name: evictDir } }).catch(() => {});
         }
         if (t.capture === 'stateful') {
+          // With every burst capture of it the host reports (seedBaker.ts snapshotDropNames): its memory images go too.
+          const { snapshotDropNames } = await import('./seedBaker');
+          const snaps = new Map(((await db.execute(sql`SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM hosts WHERE state = 'ready'`)) as any[])
+            .map((h) => [String(h.id), h.snaps]));
           for (const hid of hosts) {
-            await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name: `stateful-${id}` } }).catch(() => {});
+            for (const name of snapshotDropNames(`stateful-${id}`, snaps.get(hid))) {
+              await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name } }).catch(() => {});
+            }
           }
         }
         t.evicted = true;

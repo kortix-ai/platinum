@@ -2193,14 +2193,17 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reaper (different directory tree), so drop them explicitly.
     // The hosts' commands are independent: queued TEMPLATE_DELETE_FANOUT at a
     // time, not one host after another (see evictRootfs).
+    // Each with the burst captures of it the host reports (seedBaker.ts snapshotDropNames): an older agent drops
+    // only some of them with it.
     const dropSnapshots = async (tplIds: string[]) => {
       if (!tplIds.length) return;
-      const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
-      const commands = (ready as any[]).flatMap((h) => tplIds.map((t) => ({ hostId: h.id as string, t })));
-      await forEachBounded(commands, TEMPLATE_DELETE_FANOUT, ({ hostId, t }) => enqueueHostCommand({
+      const { snapshotDropNames } = await import('../seedBaker');
+      const ready = await db.execute(sqlExpr`SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts} WHERE state = 'ready'`);
+      const commands = (ready as any[]).flatMap((h) => tplIds.flatMap((t) => snapshotDropNames(`stateful-${t}`, h.snaps).map((name) => ({ hostId: h.id as string, name }))));
+      await forEachBounded(commands, TEMPLATE_DELETE_FANOUT, ({ hostId, name }) => enqueueHostCommand({
         hostId, sandboxId: null,
         op: 'template.drop_snapshot',
-        payload: { name: `stateful-${t}` },
+        payload: { name },
       }));
     };
     await dropSnapshots(tpl.capture === 'stateful' && !neverOnAHost ? [id] : []);

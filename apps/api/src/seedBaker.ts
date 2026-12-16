@@ -566,6 +566,14 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
     console.warn(`[stateful] re-capture after rebuild ${tplId}: ${e?.message ?? e}`));
 }
 
+/** The snapshot names a drop of the template capture `snapshotName` on a host names (a template delete, purge or org
+ *  erasure): it, and every burst capture of it the host's snapshotTemplates report (staleBurstNames). An agent from
+ *  before burst RAM drops only the `-vcpu<N>` captures with their template (cpu_burst.go burstCaptureNames); named
+ *  here, the `-ram<M>` and `-vcpu<N>-ram<M>` ones go too, on any agent. */
+export function snapshotDropNames(snapshotName: string, snaps: unknown): string[] {
+  return [snapshotName, ...staleBurstNames(snapshotName, snaps)];
+}
+
 /** The burst captures of `snapshotName` a host's snapshotTemplates report names. */
 export function staleBurstNames(snapshotName: string, snaps: unknown): string[] {
   if (!Array.isArray(snaps)) return [];
