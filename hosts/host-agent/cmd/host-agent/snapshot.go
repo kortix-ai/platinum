@@ -1208,15 +1208,22 @@ type cloneImage struct {
 	// flags.restore_holes_native); false, the default, registers all of guest
 	// RAM, as before.
 	holesNative bool
+	// deferChores: the /tmp migration and the guest baseline start
+	// guestChoresDelay after the restore is done, past the create's first
+	// command, instead of beside it (guest_chores.go). Set from the
+	// restore_clone payload (the control plane's
+	// flags.restore_defer_guest_chores); false, the default, starts them at
+	// once, as before.
+	deferChores bool
 }
 
 func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire) (string, error) {
-	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false)
+	return restoreCloneOpts(sandboxID, templateName, cpu, ramMb, envVars, egress, false, 0, false, 0, false, false)
 }
 
 // restoreCloneOpts is restoreClone with the per-call options the control plane
-// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative: see cloneImage).
-func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool) (string, error) {
+// may send (fastNet, cpuHeadroom, execPriority, cpuMax, holesNative, deferChores: see cloneImage).
+func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string, egress *egresspolicy.Wire, fastNet bool, cpuHeadroom int, execPriority bool, cpuMax int, holesNative bool, deferChores bool) (string, error) {
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
 	if err != nil {
@@ -1238,7 +1245,7 @@ func restoreCloneOpts(sandboxID, templateName string, cpu, ramMb int, envVars ma
 		snapDir: snapDir, rootfs: filepath.Join(snapDir, "rootfs-template.ext4"),
 		bakedMac: meta.GuestMac, bakedIP: meta.GuestIP, bindBaked: true, fastNet: fastNet,
 		thawFS: meta.FsFrozen, cpuHeadroom: clampRestoreHeadroom(cpuHeadroom), execPriority: execPriority,
-		cpuMax: cpuMax, holesNative: holesNative,
+		cpuMax: cpuMax, holesNative: holesNative, deferChores: deferChores,
 	}, cpu, ramMb, envVars, egress)
 }
 
@@ -1707,12 +1714,13 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// keepalive launcher alone sleeps 0.5s in-guest (setsid race guard), and
 	// together they added ~0.6s of synchronous tail to EVERY restore_clone.
 	// Run them in the background; the 30s ensureNetKeepalives sweep re-covers
-	// any launch that loses a race with the first user exec.
+	// any launch that loses a race with the first user exec. The /tmp migration
+	// and the guest baseline start with them, or past the create's first
+	// command with deferChores (guest_chores.go).
 	go func() {
 		guestSyncClock(sandboxID)
 		go startGuestNetKeepalive(sandboxID)
-		go migrateGuestTmp(sandboxID)
-		go applyGuestBaseline(sandboxID)
+		startGuestChores(sandboxID, epoch, img.deferChores)
 	}()
 
 	// The restore is done and the control plane is told running next: for the
