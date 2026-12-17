@@ -25,7 +25,7 @@ class Parse(unittest.TestCase):
         got = s.parse_host(TOTAL + "\n" + FAST + "\n", SID)
         self.assertEqual(got["restore"], (187, "10.42.31.155"))
         self.assertEqual(got["fast"], {"verify_ms": 88, "how": "dial", "dials": 1, "probes": 9, "resends": 0,
-                                       "settle": "early", "saw": True})
+                                       "settle": "early", "saw": True, "seen": "saw=true wait=7 steps=0 93ms"})
         self.assertEqual(s.parse_host(TOTAL, "sbx_other"), {"restore": None, "fast": None})
 
     def test_probe(self):

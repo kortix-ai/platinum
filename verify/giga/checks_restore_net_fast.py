@@ -27,12 +27,12 @@ from core import Fail, Skip, check, request_pause
 
 FLAG = "flags.restore_net_fast_verify"
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node; hosts read it every 5 s
-ROUNDS = 3
+ROUNDS = 4
 PROBE_AFTER_MS = 20  # the first probe goes out 2 ms into the verify, the next 4 ms later
 READ_OK = "__journal_read__"
 TOTAL = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=(\d+)ms .* net=(\d+)ms .*newIp=([0-9.]+)")
 FAST = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone net-fast verify=(\d+)ms how=(\w+) dials=(\d+) probes=(\d+) "
-                  r"resends=(\d+) settle=(early|after)\(saw=(true|false)")
+                  r"resends=(\d+) settle=(early|after)\((saw=(true|false)[^)]*)\)")
 # eth0's state as the first command sees it: operstate, IPv6 off (1/0), link-local present (1/0), the IPv4 address.
 PROBE = ("s=$(cat /sys/class/net/eth0/operstate 2>/dev/null); d=$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6 "
          "2>/dev/null || echo 1); l=0; grep -qE '^fe80[0-9a-f]* .* eth0$' /proc/net/if_inet6 2>/dev/null && l=1; "
@@ -50,7 +50,7 @@ def parse_host(out, sid):
         if m and m.group(1) == sid:
             got["fast"] = {"verify_ms": int(m.group(2)), "how": m.group(3), "dials": int(m.group(4)),
                            "probes": int(m.group(5)), "resends": int(m.group(6)), "settle": m.group(7),
-                           "saw": m.group(8) == "true"}
+                           "saw": m.group(9) == "true", "seen": m.group(8)}
     return got
 
 
@@ -157,6 +157,7 @@ def sandbox_restore_net_fast_verify(ctx):
         raise Skip(f"none of the {ROUNDS} creates was a warm fork (no restoreClone TOTAL line): the flag applies to "
                    "restores only")
     if not any(m["settle"] == "early" and m["saw"] for m in seen):
-        raise Fail(f"no restore's settle ran early on a complete move ({[m['settle'] for m in seen]}): every one fell "
-                   "back to the settle after the verify, so the flag changed nothing")
+        why = [f"{m['settle']}({m['seen']}) resends={m['resends']}" for m in seen]
+        raise Fail(f"no restore's settle ran early on a complete move: every one fell back to the settle after the "
+                   f"verify ({why}; a host-side retry of the first send also forces it), so the flag changed nothing")
     return {"restores": restores, "moves": seen}

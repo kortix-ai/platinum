@@ -2734,14 +2734,10 @@ var reconfigureNetBudget = 30 * time.Second
 // guestSendRawFn is guestSendRaw; tests replace it.
 var guestSendRawFn = guestSendRaw
 
-// guestSendRetry sends an idempotent guest request until one attempt answers
-// or the budget is spent; each attempt's timeout doubles from 2 s.
-func guestSendRetry(sandboxID string, payload map[string]any, budget time.Duration) error {
-	_, err := guestSendRetryN(sandboxID, payload, budget)
-	return err
-}
-
-// guestSendRetryN is guestSendRetry that also answers how many sends it made.
+// guestSendRetryN sends an idempotent guest request until one attempt answers
+// or the budget is spent; each attempt's timeout doubles from 2 s. It answers
+// how many sends it made: copies before the one that answered may still be
+// applied after it (restoreCloneFrom's early net settle falls back on them).
 func guestSendRetryN(sandboxID string, payload map[string]any, budget time.Duration) (int, error) {
 	deadline := time.Now().Add(budget)
 	timeout := 2 * time.Second

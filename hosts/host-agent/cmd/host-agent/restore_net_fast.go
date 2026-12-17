@@ -370,10 +370,11 @@ func startGuestNetSettleEarly(sandboxID, newIP string, sendAttempts int) *earlyN
 func finishGuestNetSettle(sandboxID string, e *earlyNetSettle, vr fastVerifyResult) string {
 	o := <-e.done
 	seen := fmt.Sprintf("(saw=%t wait=%s steps=%s %dms)", o.sawIP, o.waitSteps, o.settleSteps, o.took.Milliseconds())
-	if o.err == nil && !o.sawIP && o.waitSteps == "200" && vr.how == "neigh" {
-		// The guest never showed its new address in 2 s, and the verify passed on
-		// a neighbour entry alone, which a prior tenant's stale entry also passes.
-		log.Printf("[host-agent] WARN %s IP verify passed on the neighbour table only, and the guest did not show the new address or its route in 2 s", sandboxID)
+	if o.err == nil && !o.sawIP && o.waitSteps == "200" && o.took >= 1500*time.Millisecond && vr.how == "neigh" {
+		// The guest waited out its bound without showing the move, and the verify
+		// passed on a neighbour entry alone, which a prior tenant's stale entry
+		// also passes.
+		log.Printf("[host-agent] WARN %s IP verify passed on the neighbour table only, and the guest did not show the new address and its route in %dms", sandboxID, o.took.Milliseconds())
 	}
 	if o.err != nil || !o.sawIP || vr.resends > 0 || e.sendAttempts > 1 {
 		if o.err != nil {
