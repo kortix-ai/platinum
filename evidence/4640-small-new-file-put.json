@@ -1,0 +1,129 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "small-new-file-put",
+  "pr": 4640,
+  "commit": "bca587f41b4ad032c0a27f7386d827ce80377a69",
+  "claim": "A new 4 KiB file sent to a shared volume through the file API goes from 4.33 to 2.11 ms at the median, and from 4 metadata requests to 2.",
+  "metrics": [
+    {
+      "name": "PUT of a new 4 KiB file, p50",
+      "unit": "ms",
+      "before": 4.33,
+      "after": 2.11,
+      "n": 200,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 1 at a time, 40 a run), delay 0 on the metad-storage link with netem"
+    },
+    {
+      "name": "PUT of a new 4 KiB file, p50, 1 ms storage round trip",
+      "unit": "ms",
+      "before": 25.25,
+      "after": 10.61,
+      "n": 200,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 1 at a time, 40 a run), delay 1 ms on the metad-storage link with netem"
+    },
+    {
+      "name": "PUT of a new 4 KiB file, p50, 5 ms storage round trip",
+      "unit": "ms",
+      "before": 103.49,
+      "after": 44.13,
+      "n": 200,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 1 at a time, 40 a run), delay 5 ms on the metad-storage link with netem"
+    },
+    {
+      "name": "PUT of a new 4 KiB file, p50, 20 ms storage round trip",
+      "unit": "ms",
+      "before": 363.3,
+      "after": 159.09,
+      "n": 200,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 1 at a time, 40 a run), delay 20 ms on the metad-storage link with netem"
+    },
+    {
+      "name": "new 4 KiB files a second, 16 writers",
+      "unit": "files/s",
+      "before": 1676,
+      "after": 3597,
+      "n": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 16 at once, 320 a run), delay 0 on the metad-storage link with netem"
+    },
+    {
+      "name": "PUT of a new 64 KiB file, p50 (takes the old path)",
+      "unit": "ms",
+      "before": 8.01,
+      "after": 7.97,
+      "n": 200,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), metad over a 4-process FoundationDB and an S3-compatible store, HTTP client in its own network namespace; main 8a5a7d584 and this change in alternating order, 5 runs, median of the runs' p50: putbench.sh (fbench small -op put -kib 4, 1 at a time, -kib 64, 40 a run), delay 0 on the metad-storage link with netem"
+    },
+    {
+      "name": "PUT of a new 4 KiB file through the control plane's volume routes, p50",
+      "unit": "ms",
+      "before": 1.18,
+      "after": 1.0,
+      "n": 300,
+      "where": "bench",
+      "source": "rig jang, clients/ptfs/e2e stack (real volume routes and Postgres, metad on its memory store), main and this change alternating, 5 runs of 60: cpbench.py"
+    },
+    {
+      "name": "metadata requests for one new 100-byte PUT",
+      "unit": "requests",
+      "before": 4,
+      "after": 2,
+      "n": 10,
+      "where": "bench",
+      "source": "client2.OpStats() around 10 PUTs in a fileapi test: main lookup, create, rename, getattr 10 each; this change lookup and create 10 each"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/fileapi/smallput_test.go::TestSmallNewPutIsOneChange",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 ./internal/fileapi (whole package ok, 46 s, Linux)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main 8a5a7d584: the mount heard [create:.pt-put-028e26d22046-a> rename:.pt-put-028e26d22046-a>a] (size 0), want one create of a with its bytes"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 (whole package)",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -race -count=1 -timeout 580s ./internal/client2 (ok, 559 s, Linux)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs_small_put.py::volume.shared.small_new_files",
+      "kind": "giga",
+      "command": "clients/ptfs/e2e/start.sh on this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.shared.small_new_files: PASS 3 of 3 (runs 20261217T090342-285a25, -b64821, -973071)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "bca587f41b4ad032c0a27f7386d827ce80377a69",
+      "result": "pass",
+      "detail": "volume.shared.small_new_files, volume.shared.chunked_files_round_trip and volume.shared.burst_does_not_shed_other_volume each PASS 3 of 3 through the real control plane volume routes over this tree's metad",
+      "source": "rig jang, 2026-12-17 09:03Z, clients/ptfs/e2e/start.sh then verify/giga/giga.py run --target local --check for each id"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "production latency",
+      "why": "The added delays are a sweep on a rig; the round trip between metad and its database in production was not read"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "The release gate runs on staging's head"
+    },
+    {
+      "what": "a live check that fails without the change",
+      "why": "The API's answers are the same on main by design; only the number of transactions changes, which TestSmallNewPutIsOneChange sees"
+    }
+  ],
+  "rollback": "Revert the PR: small new files go by a temporary name and a rename again. Files written meanwhile are stored the same way and need nothing."
+}
