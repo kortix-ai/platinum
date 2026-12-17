@@ -1,0 +1,112 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-net-fast-verify",
+  "pr": 4647,
+  "commit": "2984f79d8a68a4e6a7c926cb1ca0ce5c8c7aef7b",
+  "claim": "With flags.restore_net_fast_verify a warm fork's IP verify sees the guest's new address 2.7 ms after it lands, not 67 ms (p50, real kernel), and its link settle runs during the move.",
+  "metrics": [
+    {
+      "name": "time from the guest holding its new address to the IP verify passing (p90 81.5 -> 6.8)",
+      "unit": "ms p50",
+      "before": 67.4,
+      "after": 2.7,
+      "n_before": 60,
+      "n_after": 60,
+      "where": "local",
+      "source": "sudo PT_RESTORE_NET_EMUL=1 PT_RESTORE_NET_EMUL_ROUNDS=20 ./ha.test -test.run '^TestRestoreNetMoveEmulation$' -test.v (go test -c of this commit's cmd/host-agent), kernel 6.8.0-88 (the guests' kernel): a bridge pt-br0 10.42.0.1/16 with ensureBridgeNeighProbe's 100 ms ARP retry in one network namespace, a guest on a veth port in another that takes its new address 30, 75 or 120 ms after the verify starts and sends nothing itself; verifyGuestOnIP (before) and verifyGuestOnIPFast (after) alternating, 20 rounds each per move time; per move time p50 before 67.4/22.0/80.9, after 1.7/6.8/2.7"
+    },
+    {
+      "name": "Dev restoreClone net=, lone template restores on main (p90 210; verify p50 94, serial settle exec p50 67)",
+      "unit": "ms p50",
+      "before": 123,
+      "n": 24,
+      "where": "dev",
+      "source": "lone.py before-lone 24 (scratch, under flock ~/dev/sbx-bench/runs/dev-burst.lock): POST /v1/sandboxes?wait_for_state=running of the Dev bench org's stateful node:22 template tpl_01M91H9H372XFN7JC64Z01ARFS (1 vCPU / 512 MB) 3.5 s apart, 2026-12-17 20:4xZ; net= from each restore's '[perf] ... restoreClone TOTAL' line (journalctl -u platinum-host-agent -o short-iso-precise on 62.210.94.136, 51.159.221.6, 51.159.110.159), split by a bridge capture (tcpdump -i pt-br0 -tt -e 'arp or tcp port 8000 or icmp6'): verify = the guest's first answer on newIp:8000, settle = the TOTAL line minus that"
+    },
+    {
+      "name": "Dev restoreClone net= in a 20-create burst on main (p90 260)",
+      "unit": "ms p50",
+      "before": 126,
+      "n": 20,
+      "where": "dev",
+      "source": "lone.py before-burst 20 20 (20 creates at once, same template, lock and capture as the lone metric), 2026-12-17 20:4xZ; verify p50 76 / p90 107, settle p50 51 / p90 148"
+    },
+    {
+      "name": "Dev restores whose verify needed a second dial round (its 150 ms dial timed out, then ip neigh and the 50 ms sleep)",
+      "unit": "restores",
+      "before": 6,
+      "n": 55,
+      "where": "dev",
+      "source": "the bridge captures above plus diag1/diag2 (11 lone restores of the same template, 20:33-20:36Z): restores with more than one SYN to newIp:8000; the guest's new address was seen at 207 and 270 ms after the attach in two of them"
+    },
+    {
+      "name": "Prod us-node1 restoreClone attach= + net=, max (plain: attach 2-3 net 44-90; browsers: attach 51-71 net 5-18)",
+      "unit": "ms range",
+      "before": 93,
+      "n": 53,
+      "where": "prod",
+      "source": "read-only: journalctl -u platinum-host-agent --since -6h on 23.29.127.142 (via the operator Mac), grep 'restoreClone TOTAL', 2026-12-17 ~21:00Z; attach+net 51-93 whatever the attach took, so most of net= is the guest's own move (its agent's 20 ms post-reply sleep and 25 ms link-settle poll); the host-side part is the verify's ARP wait and the ~5 ms serial settle exec"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/restore_net_fast_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=2 -run 'FastVerify|ARPRequestFrame|OpenARPProbe|GuestNewIPSettle|FinishGuestNetSettle|RestoreCloneStartsTheSettle|NoteRestoreNetFast|EveryRestoreVerify|GuestLinkSettle|VerifyTakes|VerifyStill|GuestIP6WiringFences|GuestSendRetry' ./cmd/host-agent/ (12 new tests; the probe-socket test passes as root)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the probes disabled (the select's probe() never called): FAIL TestFastVerifyPassesWithinAProbeOfTheGuestTakingItsAddress 'passed by \"dial\" with 0 probes'. On main TestRestoreCloneStartsTheSettleAtTheReconfigureBehindTheFlag fails ('restoreCloneFrom has no ...') and the other new tests do not compile (no verifyGuestOnIPFast, guestNewIPSettleScript, finishGuestNetSettle)."
+    },
+    {
+      "id": "apps/api/src/api/hosts.restore-net-fast-verify.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/api/hosts.restore-net-fast-verify.int.test.ts (bun 1.4.2, migrated Postgres 16); also every src/config.* test, configWriters.lint, registryProbe, the host route unit tests and the guest-kvm, ch-exit-evidence, root-disk-direct int tests; bunx tsc --noEmit 0",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the hosts.ts heartbeat line removed: (fail) 'off by default, then exactly the stored value', Expected false, Received undefined."
+    },
+    {
+      "id": "verify/giga/checks_restore_net_fast.py::sandbox.restore_net_fast_verify",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_restore_net_fast: 11 pass, the check run against a fake control plane and host journal: an agent with the fast move passes, one without it fails, one whose every settle fell back fails, no warm fork skips, no operator key skips, the flag is put back (or left on when it was on)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A host journal with the restore's TOTAL line and no net-fast line (the flag off, or an agent without restore_net_fast.go): Fail 'its host-agent logged no net-fast line'; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "2984f79d8a68a4e6a7c926cb1ca0ce5c8c7aef7b",
+      "result": "pass",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race, go vet and gofmt clean; the apps/api tests above pass; the netns emulation above; two rounds of independent review (PASS, their should-fixes applied). The full cmd/host-agent package with -race on the first commit failed only TestVolSQLiteSet* (the same 5 fail on gh/main on this machine), a densify test that passed on rerun, and TestGuestIP6WiringFences, fixed in the next commit.",
+      "source": "commands in tests[] and metrics[0]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev restoreClone net= with this agent and the flag on, and sandbox.restore_net_fast_verify on Dev",
+      "why": "Dev's hosts run main until this merges (deploy-hosts rolls Dev from main); the Dev A/B (24 lone + a 20-create burst, same template, lock and capture) and the giga check follow the merge in a follow-up evidence commit"
+    },
+    {
+      "what": "Prod restore latency with the flag on",
+      "why": "needs a release, a host roll and the flag; this PR makes no Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    },
+    {
+      "what": "the guest's own move (its agent's post-reply sleep and link-settle poll)",
+      "why": "in the in-VM agent baked into each template; not changed here"
+    }
+  ],
+  "rollback": "flags.restore_net_fast_verify off (DELETE /internal/admin/config/flags.restore_net_fast_verify, the default): the next restore verifies and settles as before; turn it off before reverting the change, since an agent keeps the last value a CP sent. No migration.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/restore_net_fast.go",
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "hosts/host-agent/cmd/host-agent/restore_net_fast_emul_test.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_restore_net_fast.py"
+  ]
+}
