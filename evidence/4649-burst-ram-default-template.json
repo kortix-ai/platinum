@@ -22,6 +22,24 @@
       "n": 1,
       "where": "local",
       "source": "apps/api/src/seedBaker.recaptureBurst.int.test.ts case 'a manual re-capture drops ...' (Postgres 16, bun 1.4.2): hosts.metadata.snapshotTemplates and template.drop_snapshot host_commands after captureStatefulTemplate(tpl, host, { dropBurstCaptures: true }); with the drop disabled both stay listed and no drop is queued"
+    },
+    {
+      "name": "Dev: guest MemTotal of an org-owned non-default template's lone create, unscoped vs scoped",
+      "unit": "MiB",
+      "before": 7942,
+      "after": 458,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "bench-node22-warm (1 vCPU / 512 MB, its -ram8192 capture on the host) created by name while defaultTemplate names another of the org's templates; before = sandboxBurstRamDefaultTemplateOnly unset (7942 x3, burst_ram_mb 8192), after = set (458 x3, burst_ram_mb null); devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026"
+    },
+    {
+      "name": "Dev: guest MemTotal of the default template's lone create with the scope set",
+      "unit": "MiB",
+      "after": 7942,
+      "n": 3,
+      "where": "dev",
+      "source": "a create naming no template while defaultTemplate is bench-node22-warm and the scope is set: 7942 x3, burst_ram_mb 8192, create to running 774/706/600 ms; devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026"
     }
   ],
   "tests": [
@@ -65,13 +83,16 @@
       "result": "pass",
       "detail": "On this commit, locally: tsc --noEmit exits 0; the 3 test files above plus seedBaker.owner, poolFence.background, sandboxes.burstRamCopy and orgOverridePatch int files pass on Postgres 16; verify/giga test_sandbox_burst_ram, test_sandbox_burst_ram_scope, test_benchmark_catalog, test_giga_cli, test_serial_pool and test_placement_prefer_hosts pass.",
       "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=8192 bunx tsc --noEmit (bun 1.4.2)"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "9dffa3d57e894cf5a3fda9bc10f104649c5eb337",
+      "result": "pass",
+      "detail": "Dev on the merge: scoped, the default template's lone creates run 7942 MiB guests and another of the org's templates runs at its 512 MB ask (458 MiB) with its RAM capture on the host; an admin re-capture on host_20XP2S7P7J6E978GCBBE867WRJ queued 5 template.drop_snapshot on that host only 6 s after the base capture, and the wanted -ram8192 was baked again 12 s later; the other hosts kept theirs.",
+      "source": "devproof run2.sh/measure.py (lone POST /v1/sandboxes waited to running, then exec MemTotal from /proc/meminfo), Dev bench org with sandboxBurstRamMb 8192, Dev on 9dffa3d57, 2026-12-17 23:35-23:39Z under flock ~/dev/sbx-bench/runs/dev-burst.lock; https://github.com/kortix-ai/platinum/pull/4649#issuecomment-7824780026; /internal/admin/commands.json for the host commands"
     }
   ],
   "not_measured": [
-    {
-      "what": "Dev with this change: with the scope on, an image create's guest RAM and the default-template lone create's guest RAM; a manual re-capture's burst captures dropped and baked again",
-      "why": "Dev's control plane runs main until this merges; measured right after merge and posted on the PR"
-    },
     {
       "what": "Prod: the image create's first exec with the scope on",
       "why": "needs a Production release and the operator's PATCH of the org's override"
@@ -79,6 +100,10 @@
     {
       "what": "the pre-prod gate on this head",
       "why": "the release gate runs it on the release; sandbox.burst_ram_default_template is in its heavy tier"
+    },
+    {
+      "what": "Dev: an image create (image.base_image) under the scope",
+      "why": "Dev image creates answered 502 at the inline-image resolve step on 2026-12-17 23:33Z, before any burst code (the org had no grant then); the same case, an org-owned template other than the default, was measured instead"
     }
   ],
   "rollback": "Scope: unset limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly (no other org is affected). Re-capture drop: revert the PR; it has no switch, and an admin re-capture drops every grant's burst captures of that template on that host, which the seed baker bakes again. No migration.",
