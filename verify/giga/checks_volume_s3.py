@@ -332,6 +332,65 @@ def s3_read_only_keys(ctx):
         raise Fail("; ".join(bad))
 
 
+def _record_of_version(s3, v):
+    """One key written 25 times, each with its own type, metadata and bytes, read all the while. A read that
+    carries metadata carries that of its own bytes, and once a write has answered, the next HEAD has it.
+    Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    types, bad, stop = ("image/png", "text/csv", "application/pdf"), [], []
+
+    def read():
+        n = 0
+        while not stop:
+            code, body, h = s3("GET", f"/{v}/k")
+            n += 1
+            i, m = body.decode(errors="replace"), h.get("x-amz-meta-i")
+            if code != 200 or (m is not None and (m != i or h.get("content-type") != types[int(i) % 3])):
+                bad.append(f"GetObject -> {code} bytes of write {i[:20]}, metadata of {m}, {h.get('content-type')}")
+        return n
+
+    put = lambda i: s3("PUT", f"/{v}/k", str(i).encode(), {"content-type": types[i % 3], "x-amz-meta-i": str(i)})[0]
+    if put(0) != 200:
+        raise Fail("PutObject failed")
+    with ThreadPoolExecutor(3) as ex:
+        readers = [ex.submit(read) for _ in range(3)]
+        try:
+            for i in range(1, 26):
+                code = put(i)
+                h = s3("HEAD", f"/{v}/k")[2]
+                if code != 200 or (h.get("x-amz-meta-i"), h.get("content-type")) != (str(i), types[i % 3]):
+                    bad.append(f"after write {i} ({code}) HeadObject has metadata of {h.get('x-amz-meta-i')}, {h.get('content-type')}")
+        finally:
+            stop.append(1)
+    if not all(r.result() for r in readers):
+        bad.append("no read ran beside the writes")
+    return bad[:5]
+
+
+@check("volume.s3.record_of_version", "volume", kind="correctness", needs=("fleet",))
+def s3_record_of_version(ctx):
+    """HeadObject and GetObject answer the Content-Type and metadata of the version they give, while the key is
+    written again and again. The file and its record are read at once, so a mismatch is the thing to catch."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3rv", type=None)
+            bad = _record_of_version(s3, v)
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.public_read", "volume", kind="correctness", needs=("fleet",))
 def s3_public_read(ctx):
     """A volume marked public_read (PATCH /v1/volumes/:v/s3-config) answers an unsigned GET and HEAD
