@@ -204,6 +204,62 @@ def s3_block_rehash_past_one_put(ctx):
         raise Fail("; ".join(bad))
 
 
+def _bulk_delete(s3, v, history):
+    """300 keys in 30 folders of block volume `v`, one DeleteObjects over them with a key that is not
+    there, a folder that keeps a file, and a repeat. Every key is answered, only what was named goes,
+    and the history grows by one commit. `history()` is how many commits it holds. Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    bad, keys = [], [f"d{i % 30:02d}/f{i:03d}" for i in range(300)]
+    with ThreadPoolExecutor(4) as ex:
+        codes = list(ex.map(lambda k: s3("PUT", f"/{v}/{k}", k.encode())[0], [*keys, "d00/keep"]))
+    if set(codes) != {200}:
+        raise Fail(f"PutObject -> {sorted(set(codes))}")
+    before = history()
+    named = [*keys, keys[0], "not/there", "d00/"]
+    body = "<Delete>" + "".join(f"<Object><Key>{k}</Key></Object>" for k in named) + "</Delete>"
+    code, out, _ = s3("POST", f"/{v}?delete", body.encode())
+    if code != 200 or b"<Error>" in out or out.count(b"<Deleted>") != len(named):
+        bad.append(f"DeleteObjects of {len(named)} keys -> {code}, {out.count(b'<Deleted>')} deleted: {out[:160]!r}")
+    left = re.findall(rb"<Key>([^<]*)</Key>", s3("GET", f"/{v}?list-type=2")[1])
+    if left != [b"d00/keep"]:
+        bad.append(f"after DeleteObjects the bucket lists {len(left)} keys {left[:3]}, want only d00/keep")
+    grew = history() - before
+    if grew != 1:
+        bad.append(f"one DeleteObjects made {grew} commits, want 1")
+    return bad
+
+
+@check("volume.s3.block_bulk_delete", "volume", kind="correctness", needs=("fleet",))
+def s3_block_bulk_delete(ctx):
+    """DeleteObjects on a Disk takes its keys out in one commit. Before: a commit a key, and a merge
+    for each delete that lost the race to the head, so 1000 keys were 1500 commits."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+
+    def history(v):
+        code, page, _ = ctx.req("GET", f"/v1/volumes/{v}/commits?limit=1")
+        if code != 200 or not page.get("commits"):
+            raise Fail(f"GET commits -> {code} {str(page)[:160]}")
+        return page["commits"][0]["seq"]
+
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3bd")
+            bad = _bulk_delete(s3, v, lambda: history(v))
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.object_store", "volume", kind="correctness", needs=("fleet",))
 def s3_object_store(ctx):
     """What an S3 app moving its object store onto a volume relies on: Content-Type and x-amz-meta-*

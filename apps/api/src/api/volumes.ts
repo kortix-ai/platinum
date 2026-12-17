@@ -44,7 +44,7 @@ import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -92,7 +92,7 @@ import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential, validRe
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
 import { scopedVolumeIds } from '../volumeScope';
-import { internalVolume } from '../internalRequest';
+import { internalRemovals, internalVolume } from '../internalRequest';
 import { publicApiUrl } from '../publicUrl';
 
 
@@ -1710,6 +1710,21 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    // Many paths of a block volume, removed in one commit: only a sender in
+    // this process names them (internalRequest.ts; the S3 API's DeleteObjects).
+    const together = internalRemovals(c.req.raw);
+    if (together) {
+      if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
+      const paths = together.map((p) => {
+        const path = normalizeVolPath(p);
+        if (!path) throw new VolConflict(400, 'bad_request', 'the volume root cannot be removed');
+        assertNotLostFound(path);
+        return path;
+      });
+      const r = await withVolumeWriteSlot(vol.id, () => removeFiles(vol, authorOf(auth, attributionFromQuery(() => undefined)), paths));
+      await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { paths: paths.length, commit_id: r.commitId } });
+      return c.json({ outcome: 'removed', commit_id: r.commitId, kept: r.kept.map(apiPath) });
+    }
     const path = normalizeVolPath(c.req.query('path'));
     const expected = c.req.header('x-pt-if-version');
     if (expected !== undefined && (!expected || boolQ(c.req.query('recursive')))) return err(c, 400, 'bad_request', 'expected a file version');

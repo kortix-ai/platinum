@@ -400,6 +400,55 @@ export function mutateFiles(vol: VolumeRecord, author: Author, ops: MutateOp[]) 
   }));
 }
 
+/** Stats in flight while removeFiles finds which of its paths are there. */
+const REMOVE_STATS_IN_FLIGHT = 8;
+/** The gateway's refusals of a removal that are about one path (volgw fsErr), not the volume. */
+const REMOVE_REFUSALS = new Set(['path_not_found', 'not_a_directory', 'directory_not_empty']);
+
+/**
+ * Remove these files (or empty folders) in one commit. The gateway applies a
+ * batch whole or not at all, and refuses one that names a path that is not
+ * there or a folder that holds files. Then each path is asked about at one
+ * commit, what can go is sent again, and the rest are answered as `kept`
+ * (a folder with files) or as gone already. Every path not in `kept` is off
+ * the head the commit landed on, or was never there.
+ */
+export async function removeFiles(vol: VolumeRecord, author: Author, paths: string[]): Promise<{ commitId: string | null; kept: string[] }> {
+  let left = [...new Set(paths)];
+  const kept: string[] = [];
+  for (let attempt = 1; left.length; attempt++) {
+    let base!: CommitRecord;
+    try {
+      const r = await mutate(vol, author, (b, commitId) => {
+        base = b;
+        return gatewayCall(vol, 'POST', 'mutate', {
+          json: { base: refOf(b), commitId, ops: left.map((p) => ({ op: 'remove', path: apiPath(p), recursive: false })) }, write: true, timeoutMs: 300_000,
+        });
+      });
+      return { commitId: r.commit_id, kept };
+    } catch (e) {
+      if (!(e instanceof GatewayError) || !REMOVE_REFUSALS.has(e.code) || attempt >= 3) throw e;
+    }
+    const there: string[] = [];
+    const ask = left;
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(REMOVE_STATS_IN_FLIGHT, ask.length) }, async () => {
+      for (let i = next++; i < ask.length; i = next++) {
+        const p = ask[i]!;
+        const st = await statFile(vol, base, p).catch((e) => {
+          if (e instanceof GatewayError && REMOVE_REFUSALS.has(e.code)) return null;
+          throw e;
+        });
+        if (!st) continue;
+        if (st.type === 'dir' && (await listFiles(vol, base, { path: p, recursive: false, limit: 1 })).entries.length) kept.push(p);
+        else there.push(p);
+      }
+    }));
+    left = there;
+  }
+  return { commitId: null, kept };
+}
+
 /**
  * Make sure `subPath` exists as a directory at the head, creating the missing
  * chain with one mkdirs commit when `create` is set. Without it a missing

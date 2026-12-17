@@ -58,6 +58,8 @@ import {
 } from '../vol/s3Objects';
 import { grantAllowsMutation, grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
 import type { VolumeRecord } from '../vol/commits';
+import { VolConflict } from '../vol/volConflict';
+import { assertNotLostFound } from '../vol/validate';
 import { LAT_MAX_BYTES, recordS3Answer } from '../vol/volApiStats';
 
 export const VOLUME_S3_PATH = '/v1/s3';
@@ -248,7 +250,7 @@ async function liveVolume(ctx: Ctx): Promise<VolumeRecord> {
 const FORWARDED = ['x-pt-peer-ip', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'user-agent'];
 
 /** One files-API request for this S3 call, on `bucket` (default: the call's own). */
-function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string; auditedBySender?: boolean } = {}): Promise<Response> {
+function api(ctx: Ctx, method: string, sub: string, query: Record<string, string | number | undefined> = {}, init: { headers?: Record<string, string>; body?: ReadableStream<Uint8Array> | Uint8Array | string | null; json?: unknown; bucket?: string; auditedBySender?: boolean; remove?: string[] } = {}): Promise<Response> {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query)) if (v !== undefined) qs.set(k, String(v));
   const headers = new Headers(ctx.fwd);
@@ -265,7 +267,7 @@ function api(ctx: Ctx, method: string, sub: string, query: Record<string, string
   // record only for the volume the path names, internalRequest.ts.)
   const vol = ctx.volumeRead();
   const known = vol && (method !== 'GET' || isSharedfs(vol)) ? vol : undefined;
-  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { volume: known, auditedBySender: init.auditedBySender }))).then((res) => {
+  return Promise.resolve(ctx.dispatch(internalRequest(path, { method, headers, body }, ctx.auth, { volume: known, auditedBySender: init.auditedBySender, remove: init.remove }))).then((res) => {
     if (res.status >= 500) dispatchedCall.set(res, `${method} ${path.split('?')[0]}`);
     return res;
   });
@@ -1395,8 +1397,8 @@ function forgetBatcher() {
     for (const [volumeId, rows] of byVolume) inFlight.push(forgetDeleted(volumeId, rows).catch(() => {}));
   };
   return {
-    add: (volumeId: string, path: string) => {
-      pending.push({ volumeId, path, deletedAt: new Date(Date.now()) }); // the time the file went, for forgetDeleted: no row is deleted here
+    add: (volumeId: string, path: string, at = new Date(Date.now())) => {
+      pending.push({ volumeId, path, deletedAt: at }); // the time the file went, for forgetDeleted: no row is deleted here
       if (pending.length >= FORGET_BATCH_KEYS) send();
     },
     flush: async () => { if (pending.length) send(); await Promise.all(inFlight); },
@@ -1427,6 +1429,47 @@ async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S
   });
 }
 
+/**
+ * Delete a DeleteObjects' keys from a block volume, where each delete sent on
+ * its own is a commit built from a whole image, and those that race another
+ * wait for a merge: here the keys the write budget covers now go together, as
+ * one commit (DELETE /files with `remove`). The budget is drawn as it is for
+ * single keys, one write a DELETE_KEYS_PER_TOKEN keys: with it full that is
+ * one commit for the call, and past it each commit takes what has come in. A
+ * batch the volume keeps refusing over one path is sent key by key.
+ */
+async function deleteTogether(ctx: Ctx, keys: Array<{ key: string; path: string; fail(e: unknown): void }>, forget: (volumeId: string, path: string, at: Date) => void, deadline: number): Promise<void> {
+  let paid = 1;   // the call's own charge covers the first block
+  for (let at = 0; at < keys.length;) {
+    const want = Math.ceil((keys.length - at) / DELETE_KEYS_PER_TOKEN);
+    try {
+      if (!paid) { await deleteWriteToken(ctx, deadline); paid = 1; }
+    } catch (e) {
+      for (const k of keys.slice(at)) k.fail(e);
+      return;
+    }
+    while (paid < want && orgS3WriteDecision(ctx.auth.orgId).ok) paid++;
+    const batch = keys.slice(at, at + paid * DELETE_KEYS_PER_TOKEN);
+    at += batch.length;
+    paid = 0;
+    try {
+      const vol = await liveVolume(ctx);
+      const sent = new Date(Date.now());   // a record written after this is a later object's (forgetDeleted)
+      const res = await api(ctx, 'DELETE', '/files', {}, { remove: batch.map((k) => k.path), auditedBySender: true });
+      if (res.ok) {
+        const kept = new Set<string>(((await res.json()) as { kept: string[] }).kept);
+        for (const k of batch) if (!kept.has(k.path)) forget(vol.id, k.path, sent);
+        continue;
+      }
+      const e = await fromApi(res);
+      if (e.code !== 'NoSuchKey' && e.status !== 409) throw e;
+      for (const k of batch) await deleteOne(ctx, k.key, (v, p) => forget(v, p, new Date(Date.now())), true).catch(k.fail);
+    } catch (e) {
+      for (const k of batch) k.fail(e);
+    }
+  }
+}
+
 async function deleteObjects(ctx: Ctx): Promise<Response> {
   const xml = await smallBody(ctx);
   if (!/<Delete[\s>]/.test(xml)) throw new S3Err(400, 'MalformedXML', 'the body is not a <Delete> document');
@@ -1454,28 +1497,48 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
       while (gates.length <= b) gates.push(gates[gates.length - 1]!.then(() => deleteWriteToken(ctx, deadline)));
       return gates[b]!;
     };
+    const answer = async () => {
+      await forgetting.flush();
+      await auditDeleteObjects(ctx, results);
+      let out = `<DeleteResult xmlns="${NS}">`;
+      for (const r of results) {
+        if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
+        else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
+      }
+      return `${out}</DeleteResult>`;
+    };
+    const failed = (i: number) => (e: unknown) => { results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error'); };
+    /** The key's path, when this call may delete it. */
+    const mayDelete = async (key: string): Promise<string> => {
+      const { path } = await storagePath(ctx, key);
+      if (ctx.grant && !grantAllowsMutation(ctx.grant, key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
+      return path;
+    };
+    const vol = await ctx.volume().catch(() => null);
+    if (vol && !isSharedfs(vol)) {
+      const together: Parameters<typeof deleteTogether>[1] = [];
+      for (const [i, r] of results.entries()) {
+        try {
+          const path = await mayDelete(r.key);
+          assertNotLostFound(path.slice(1));
+          together.push({ key: r.key, path, fail: failed(i) });
+        } catch (e) { failed(i)(e instanceof VolConflict ? new S3Err(400, 'InvalidArgument', e.message) : e); }
+      }
+      await deleteTogether(ctx, together, forgetting.add, deadline);
+      return answer();
+    }
     let next = 0;
     const worker = async () => {
       for (let i = next++; i < results.length; i = next++) {
         try {
-          await storagePath(ctx, results[i]!.key);
-          if (ctx.grant && !grantAllowsMutation(ctx.grant, results[i]!.key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
+          await mayDelete(results[i]!.key);
           await gate(Math.floor(i / DELETE_KEYS_PER_TOKEN));
           await deleteOne(ctx, results[i]!.key, forgetting.add, true);
-        } catch (e) {
-          results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error');
-        }
+        } catch (e) { failed(i)(e); }
       }
     };
     await Promise.all(Array.from({ length: Math.min(DELETES_IN_FLIGHT, keys.length) }, worker));
-    await forgetting.flush();
-    await auditDeleteObjects(ctx, results);
-    let out = `<DeleteResult xmlns="${NS}">`;
-    for (const r of results) {
-      if (r.err) out += `<Error>${el('Key', r.key)}${el('Code', r.err.code)}${el('Message', r.err.message)}</Error>`;
-      else if (!quiet) out += `<Deleted>${el('Key', r.key)}</Deleted>`;
-    }
-    return `${out}</DeleteResult>`;
+    return answer();
   };
   return slowXml(ctx, work());
 }
