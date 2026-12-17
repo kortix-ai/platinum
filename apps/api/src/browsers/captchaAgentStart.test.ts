@@ -78,6 +78,23 @@ describe('the CAPTCHA agent at create', () => {
     expect('recover_cf' in await config({ recover: false, cf: true })).toBe(false);
     expect('recover_cf' in await config({ recover: true, cf: true }, autoStart('US', false))).toBe(false);
   });
+  test('PerimeterX\'s challenge reaches the agent only with recovery and its grant (browserBlockPerimeterX); without it the config is as before', async () => {
+    guest.exit = 0;
+    const config = async (opts: { recover?: boolean; px?: boolean; ladder?: boolean }, auto: ReturnType<typeof autoStart> | null = null) => {
+      guest.files.clear();
+      await installCaptchaAgent('sbx_test', 'ptc_test', { solve: 'auto' } as never, auto, opts);
+      return JSON.parse(guest.files.get(`${CAPTCHA_CONFIG}.new`) ?? '{}');
+    };
+    const on = await config({ recover: true, px: true });
+    expect(on).toMatchObject({ recover: true, recover_px: true });
+    // One switch a site: the grant is not the ladder.
+    expect('recover_switches' in on).toBe(false);
+    expect('recover_px' in await config({ recover: true })).toBe(false);
+    expect('recover_px' in await config({ recover: true, ladder: true })).toBe(false);
+    // Recovery's: no recovery (or mode "auto"'s own egress ladder), no recover_px.
+    expect('recover_px' in await config({ recover: false, px: true })).toBe(false);
+    expect('recover_px' in await config({ recover: true, px: true }, autoStart('US', false))).toBe(false);
+  });
   test('the slide rung reaches the agent only for an auto browser the create turned it on for (captcha.slide)', async () => {
     guest.exit = 0;
     const config = async (settings: Record<string, unknown>) => {

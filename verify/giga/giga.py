@@ -352,7 +352,7 @@ SERIAL_CHAINS = {
         "browsers.prefer_hosts", "browsers.exit_quality_create", "browsers.fast_cdp_connect", "browsers.fit_window",
         "browsers.live_clipboard_paste", "browsers.platform_auto", "browsers.captcha_datadome_slide",
         "browsers.captcha_recaptcha_token_waits_for_field", "browsers.captcha_solve_survives_reload",
-        "browsers.recover_ladder", "browsers.recover_cloudflare",
+        "browsers.recover_ladder", "browsers.recover_cloudflare", "browsers.recover_perimeterx",
     }),
     "platform": frozenset({
         "volume.drive_to_shared.live", "snapshot.memory_clone_processes_survive", "snapshot.memory_fork_running_source",

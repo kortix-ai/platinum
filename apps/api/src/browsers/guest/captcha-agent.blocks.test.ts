@@ -111,6 +111,25 @@ const WALMART_BLOCKED: Doc = { status: 200, headers: blockHeaders({ 'x-akamai-tr
 const WALMART_FACTS: Facts = { status: 200, url: 'https://www.walmart.com/blocked?url=L3NlYXJjaD9xPWluc3RhbnQrcG90&uuid=x', title: 'Robot or human?',
   text: 'Robot or human? Activate and hold the button to confirm that you\'re human. Thank You!', px: true };
 
+// A site's home through a managed US exit PerimeterX refuses (Dev, 2026-12-17, IPRoyal 178.94.226.21; Prod us-east 2 of 2
+// such exits the day before): 403 from CloudFront (an x-px-blocked header beside it), on the page's own URL, titled "Access to this
+// page has been denied", its press-and-hold element and its first-party page config (blockFacts px). The site made up.
+const PX_HOME_DOC: Doc = { status: 403, headers: blockHeaders({ server: 'CloudFront', 'content-type': 'text/html' }) };
+const PX_HOME_FACTS: Facts = { status: 403, url: 'https://www.example.test/', title: 'Access to this page has been denied',
+  text: 'Press & Hold to confirm you are a human (and not a bot). Reference ID 00000000-0000-4000-8000-000000000000', px: true };
+
+describe('PerimeterX on the first request: the exit ladder\'s, or browserBlockPerimeterX\'s (both opts.px)', () => {
+  test('its challenge on a site\'s home (403, recorded) is a switch with opts.px, and nothing without it', () => {
+    expect(classifyBlock(PX_HOME_DOC, PX_HOME_FACTS, { px: true })).toEqual({ signal: 'perimeterx_block', action: 'switch' });
+    expect(classifyBlock(PX_HOME_DOC, PX_HOME_FACTS, { cf: true })).toBeNull();
+    expect(classifyBlock(PX_HOME_DOC, PX_HOME_FACTS)).toBeNull();
+    // The same page with neither its own script nor its config (facts.px false): not PerimeterX's.
+    expect(classifyBlock(PX_HOME_DOC, { ...PX_HOME_FACTS, px: false }, { px: true })).toBeNull();
+    // Its config and element on a page that loaded (200): not a block.
+    expect(classifyBlock({ status: 200, headers: {} }, { ...PX_HOME_FACTS, status: 200, title: 'Homes for sale' }, { px: true })).toBeNull();
+  });
+});
+
 describe('PerimeterX on the first request: the exit ladder\'s only', () => {
   test('walmart.com\'s /blocked (200) and a 403 with the press-and-hold frame are a switch with the ladder', () => {
     expect(classifyBlock(WALMART_BLOCKED, WALMART_FACTS, { px: true })).toEqual({ signal: 'perimeterx_block', action: 'switch' });

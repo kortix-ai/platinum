@@ -275,6 +275,8 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // remember per org and host which exits passed and failed (blockRecoveryLadderEnabled): off unless granted.
 // browserBlockCloudflare lets that recovery switch the exit of a first page Cloudflare's edge refused outright (a bare
 // 403 with no challenge in it, blockRecoveryCloudflareEnabled): off unless granted.
+// browserBlockPerimeterX lets that recovery switch the exit once for a first page PerimeterX answered with its
+// press-and-hold challenge, without the ladder (blockRecoveryPerimeterXEnabled): off unless granted.
 // Per-org booleans; each field's resolver (execWaitComingUpEnabled, templateDensifyEnabled,
 // restoreFastNetEnabled, execLongStreamEnabled,
 // schedBurstSpreadEnabled, spawnFewerRoundTripsEnabled, ...) says what it turns on.
@@ -292,7 +294,7 @@ const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'vol
 // sandboxPreferHostsLone: one org's lone creates of any size take its sandboxPreferHosts (sandboxPreferHostsFor, sandboxPreferHosts.ts).
 // filesFastPath: one org's /files requests read the sandbox row from the exec cache (filesFastPathEnabled).
 // filesPutStreamNew: one org's plain PUT /files of a new file reaches the guest while it uploads (filesPutStreamNewEnabled).
-const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'filesFastPath', 'filesPutStreamNew']);
+const ORG_BOOL_FIELDS = new Set(['inlineStateful', 'residentialProxy', 'cell', 'browsers', 'browserDisplayStream', 'runnerForkPrs', 'browserLiveImage', 'browserLiveImageAnyCpu', 'browserAnswerAtRestore', 'credentials', 'camoWave3', 'camoWave4', 'browserHumanLike', 'browserAccounts', 'browserExitRace', 'proxySaver', 'proxySaverAds', 'captchaSolving', 'captchaExitMove', 'captchaClick', 'captchaSlide', 'captchaCarry', 'browserPlatformAuto', 'residentialTargeting', 'browserActionSpeed', 'browserReducedMotion', 'browserAuto', 'browserBlockRecovery', 'browserBlockDirect', 'browserBlockLadder', 'browserBlockCloudflare', 'browserBlockPerimeterX', 'browserExitFilter', 'execWaitComingUp', 'execRoutePrime', 'templateDensify', 'templateCompact', 'templateZeroHoles', 'restoreFastNet', 'restoreCpuHeadroom', 'restoreExecPriority', 'restoreHolesNative', 'restoreDeferGuestChores', 'execLongStream', 'schedBurstSpread', 'spawnFewerRoundTrips', 'apiKeyAuthOneRead', 'durableSnapshots', 'browserWarmPool', 'browserInstantRelease', 'browserFitWindow', 'browserFastClaim', 'directRouting', 'completePipelined', 'deleteSettleAfterAnswer', 'completePipelinedClone', 'sandboxPreferHostsLone', 'usageInvoices', 'createGateBatch', 'filesFastPath', 'filesPutStreamNew']);
 
 // One org's own guest disk limits (orgDiskLimits): whole numbers, the org's
 // entry only (a tier never carries them). Stored values above the clamp are
@@ -465,6 +467,8 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   'browserBlockLadder',
   // Browsers: recovery's switch for a first page Cloudflare's edge refused outright, for one org (blockRecoveryCloudflareEnabled).
   'browserBlockCloudflare',
+  // Browsers: recovery's one switch for a first page PerimeterX challenged, for one org (blockRecoveryPerimeterXEnabled).
+  'browserBlockPerimeterX',
   // Browsers: the managed exit's quality filter for one org (exitHostingFilterEnabled).
   'browserExitFilter',
   // Browsers: a warm pool of ready browsers for one org (browserWarmPoolEnabled, browsers/warmPool.ts),
@@ -3369,6 +3373,20 @@ export function blockRecoveryCloudflareEnabled(orgId: string): boolean {
   try {
     const map = cfgJson<Record<string, { browserBlockRecovery?: unknown; browserBlockCloudflare?: unknown }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.browserBlockRecovery === true && map?.[orgId]?.browserBlockCloudflare === true;
+  } catch { return false; }
+}
+
+/**
+ * Browsers: whether first-page block recovery switches the exit once for a first page PerimeterX answered with its
+ * press-and-hold challenge (browserBlockPerimeterX: true), for an org that has recovery, with or without the ladder
+ * (guest/captcha-agent.cjs classifyBlock perimeterx_block). Without it only the ladder (browserBlockLadder) switches
+ * for that page. Off unless granted: each switch takes a new residential exit (billed per byte) and counts as one of
+ * the browser's exit moves.
+ */
+export function blockRecoveryPerimeterXEnabled(orgId: string): boolean {
+  try {
+    const map = cfgJson<Record<string, { browserBlockRecovery?: unknown; browserBlockPerimeterX?: unknown }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.browserBlockRecovery === true && map?.[orgId]?.browserBlockPerimeterX === true;
   } catch { return false; }
 }
 
