@@ -842,6 +842,12 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 		return nil, fmt.Errorf("template snapshot refused: the builder booted with live-resize headroom (max %d vCPU, virtio-mem %v); boot it with liveResize:false", c.MaxVcpus, c.VirtioMem)
 	}
 
+	// With flags.guest_kvm, the guest's kvm module is loaded before its memory is
+	// captured, so every restore of it has /dev/kvm (guest_kvm.go templateCaptureKVM).
+	// Before the template dir is cleared: the step waits on the guest, and a host
+	// still listing the old capture must not restore from an emptied dir meanwhile.
+	templateCaptureKVM(sandboxID, templateName)
+
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	if err := os.RemoveAll(snapDir); err != nil {
 		return nil, err
@@ -857,9 +863,6 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// it through its record: its release hands the capture back to root.
 	chownForRunningCH(v.apiSock, snapDir)
 
-	// With flags.guest_kvm, the guest's kvm module is loaded before its memory is
-	// captured, so every restore of it has /dev/kvm (guest_kvm.go templateCaptureKVM).
-	templateCaptureKVM(sandboxID, templateName)
 	// Pre-snapshot prep inside the guest (prepTemplateGuest): a sync, and unless the
 	// caller keeps the page cache, drop_caches and a zero-touch of free RAM. Best-effort.
 	prepTemplateGuest(sandboxID, keepPageCache)

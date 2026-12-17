@@ -59,7 +59,7 @@ import {
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
-import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostHasBurstCapture, hostBootsDiskCopyAtRam, burstVcpusForTemplate, burstColdPayloadFor, burstRamMbForCreate } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, burstSnapshotName, hostHasBurstCapture, hostBootsDiskCopyAtRam, burstVcpusForTemplate, burstColdPayloadFor, burstRamMbForCreate } from '../seedBaker';
 import { noteCreateRequest } from '../createStorm';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -95,7 +95,7 @@ function fileClientGone(message: string) {
   return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
-  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, residentStartFits,
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, releaseRamAboveLive, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
@@ -6912,9 +6912,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       : null;
     const placeRamMb = ramBurst?.ramMb ?? body.ram_mb;
     const preferSnapshotName = statefulMatch
-      // A burst RAM create wants the capture taken at its RAM: the hosts that have it first. Only a ranking,
-      // as for the plain one.
-      ? ramBurst?.snapshotName ?? poolPref!.snapshotName
+      // A burst RAM create wants the capture taken at its RAM: the hosts that have it first, then those with the
+      // capture at its burst vCPUs alone, then those with the plain one: what restores it at its ask where its burst
+      // RAM does not land (scheduler.ts snapshotRank). Only a ranking, as for the plain one.
+      ? (ramBurst
+        ? [ramBurst.snapshotName, ...(ramBurst.vcpus ? [burstSnapshotName(poolPref!.snapshotName, ramBurst.vcpus)] : []), poolPref!.snapshotName]
+        : poolPref!.snapshotName)
       : null;
     // A placeholder-mode secret needs a host that resolves guest-written
     // placeholders (v3); any other the header-mode floor (v2).
@@ -7954,9 +7957,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
       // A landed burst RAM create restores its burst capture (the plain one need not be on the host): every other
-      // condition here was checked before it was admitted at its RAM (BURST RAM above). Only the flag read again
-      // could differ (an operator turning stateful restores off between the two reads): then it boots cold at
-      // the RAM its row and its host booking record, as before this change.
+      // condition here was checked before it was admitted at its RAM (BURST RAM above). Two cases still boot it
+      // cold at the RAM its row and its host booking record (M), consistent but not the ask: the flag read again
+      // here turned off in between, and a restore the host fails falls back to a cold boot of the same payload
+      // (restoreColdFallback.ts).
       useRestore = restoreFlag && !!cfg && (hostHasSnapshot || !!landedRam) && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       if (useRestore && burstWant && hostHasBurst) {
         burst = { snapshotName: burstWant, vcpus: landedRam ? landedRam.vcpus : burstN > body.cpu ? burstN : 0 };
@@ -8286,9 +8290,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     }
     // A burst RAM create that did not land (BURST RAM, landedRam) runs at the RAM it asked for, while its placement
     // reserved M: M - ask goes back now, off the answer's path, leaving the booking a create of the ask would have
-    // made. Lost, the recompute takes it back once the reservation's grace is over (scheduler.ts RESERVATION_GRACE_S).
+    // made, and never below what the host's live sandboxes hold (a recompute may have run since the commit:
+    // scheduler.ts releaseRamAboveLive). Lost, the recompute takes it back once the reservation's grace is over.
     if (outcome?.kind === 'cold' && outcome.ramReleaseMb) {
-      fireForget('burst-ram release', releaseCapacity(outcome.placement.hostId, 0, outcome.ramReleaseMb, 0, 0));
+      fireForget('burst-ram release', releaseRamAboveLive(outcome.placement.hostId, outcome.ramReleaseMb));
     }
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled

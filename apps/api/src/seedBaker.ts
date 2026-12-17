@@ -346,6 +346,10 @@ export function burstSnapshotConfigs(
       if (!vcpus && !ramMb) continue;
       const name = burstSnapshotName(base.snapshotName, vcpus, ramMb);
       if (!out.has(name)) out.set(name, { ...base, snapshotName: name, ...(vcpus ? { vcpus } : {}), ...(ramMb ? { burstRamMb: ramMb } : {}) });
+      // An org with both grants also gets the capture at its vCPUs alone: a create whose burst RAM does not land
+      // (its host lacks the capture at M, api/sandboxes.ts BURST RAM) restores this one at its ask, with its vCPUs.
+      const vcpuOnly = vcpus && ramMb ? burstSnapshotName(base.snapshotName, vcpus) : null;
+      if (vcpuOnly && !out.has(vcpuOnly)) out.set(vcpuOnly, { ...base, snapshotName: vcpuOnly, vcpus });
     }
   }
   return out;

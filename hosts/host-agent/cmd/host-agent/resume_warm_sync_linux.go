@@ -364,10 +364,13 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 func warmTemplateMemorySync(sandboxID, snapDir string, budget time.Duration) (read int64, residentBefore float64, skipped string) {
 	read, residentBefore, skipped, mode := warmMemorySync(sandboxID, snapDir, templateHotList(snapDir), budget, nil)
 	if mode == "hot" && read > 0 {
-		warmStopSnapMemoryAsync(sandboxID, snapDir)
+		templateWarmRest(sandboxID, snapDir)
 	}
 	return read, residentBefore, skipped
 }
+
+// templateWarmRest brings in the rest of a template image after a hot-only warm (a test seam).
+var templateWarmRest = warmStopSnapMemoryAsync
 
 // warmMemorySync is the sync warm of snapDir's memory-ranges, its hot plan
 // from the list hot reads. mode is the plan it took: "hot" or "data".

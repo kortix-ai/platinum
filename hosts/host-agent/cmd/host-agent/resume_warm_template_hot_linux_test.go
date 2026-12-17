@@ -64,8 +64,11 @@ func TestTemplateRestoreWarmReadsTheTemplatesWakeUpList(t *testing.T) {
 	meminfoPath = meminfo
 	t.Cleanup(func() { meminfoPath = orig })
 	t.Setenv("PT_RESUME_SYNC_WARM_HOT", "1")
-	// The async WILLNEED that follows a hot warm reads the rest in the background: nothing here waits on it.
-	t.Setenv("PT_RESUME_WARM_IDLE_IO", "0")
+	// The async WILLNEED that follows a hot warm would bring the rest in behind the second warm below: noted, not run.
+	prevRest := templateWarmRest
+	var rest []string
+	templateWarmRest = func(id, dir string) { rest = append(rest, dir) }
+	t.Cleanup(func() { templateWarmRest = prevRest })
 
 	f, err := os.OpenFile(filepath.Join(snapDir, "memory-ranges"), os.O_RDWR, 0)
 	if err != nil {
@@ -110,12 +113,14 @@ func TestTemplateRestoreWarmReadsTheTemplatesWakeUpList(t *testing.T) {
 	if read != 100*4096 {
 		t.Fatalf("read %d bytes of a 32 MiB image, want exactly the list's 100 pages (%d)", read, 100*4096)
 	}
+	if len(rest) != 1 || rest[0] != snapDir {
+		t.Fatalf("after a hot-only warm the rest of the image is brought in once, got %v", rest)
+	}
 
 	// No list yet (the image's first warm restore on this host records it): every data byte, as before.
 	if err := os.Remove(templateHotListPath(snapDir, id)); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(200 * time.Millisecond) // the async WILLNEED of the first warm
 	cold()
 	read, _, why = warmTemplateMemorySync("sbx_tpl_warm", snapDir, 5*time.Second)
 	if why != "" || read != 32<<20 {

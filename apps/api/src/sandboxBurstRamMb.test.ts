@@ -92,7 +92,7 @@ test('the create wants burst RAM once, before any gate, under the burst vCPUs\' 
   // A landed burst restores the capture taken at its RAM; the reservation's surplus of one that did not land goes back.
   expect(src).toContain('const burstWant = landedRam ? landedRam.snapshotName : cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;');
   expect(src).toContain('ramReleaseMb: placeRamMb - createRamMb };');
-  expect(src).toContain("fireForget('burst-ram release', releaseCapacity(outcome.placement.hostId, 0, outcome.ramReleaseMb, 0, 0));");
+  expect(src).toContain("fireForget('burst-ram release', releaseRamAboveLive(outcome.placement.hostId, outcome.ramReleaseMb));");
   // A cpu or ram_mb resize of a burst RAM sandbox is refused; its disk-only resize books and boots the guest's RAM.
   expect(src).toContain("'burst_ram_resize_unsupported'");
   expect(src).toContain('const bootRam = guestRamMb({ ramMb: newRam, burstRamMb: sbx.burstRamMb });');
@@ -153,7 +153,9 @@ test('a granted org gets one burst capture per template, taken at its RAM (and i
   // Captured at 16 GiB, matched against (and charged at) the template's own size.
   expect([c.burstRamMb, c.ramMb, c.cpu, c.vcpus, c.templateId, isBurstCapture(c)]).toEqual([16384, 1024, 1, undefined, 'tpl_glob', true]);
   const both = burstSnapshotConfigs(rows, [{ orgId: 'org_b', vcpus: 8, ramMb: 16384, defaultTemplate: 'node22-us' }], statefulCfgFor);
-  expect([...both.keys()].sort()).toEqual(['stateful-tpl_big-vcpu8', 'stateful-tpl_glob-vcpu8-ram16384', 'stateful-tpl_own-vcpu8-ram16384']);
+  // With both grants, the capture at the vCPUs alone too: what a create whose burst RAM does not land restores.
+  expect([...both.keys()].sort()).toEqual(['stateful-tpl_big-vcpu8', 'stateful-tpl_glob-vcpu8', 'stateful-tpl_glob-vcpu8-ram16384', 'stateful-tpl_own-vcpu8', 'stateful-tpl_own-vcpu8-ram16384']);
+  expect([both.get('stateful-tpl_glob-vcpu8')!.vcpus, both.get('stateful-tpl_glob-vcpu8')!.burstRamMb]).toEqual([8, undefined]);
   expect([both.get('stateful-tpl_glob-vcpu8-ram16384')!.vcpus, both.get('stateful-tpl_glob-vcpu8-ram16384')!.burstRamMb]).toEqual([8, 16384]);
   expect(both.get('stateful-tpl_big-vcpu8')!.burstRamMb).toBeUndefined();
   // The keep-list names captures from rows alone (no template sizes in its cfgOf): the row's RAM decides.

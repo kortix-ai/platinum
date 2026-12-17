@@ -48,12 +48,12 @@ func TestTemplateCaptureLoadsTheKVMModuleFirst(t *testing.T) {
 	templateCaptureKVM("sbx_builder", "stateful-tpl_x")
 }
 
-// The step runs inside snapshotTemplate, before the guest is frozen and paused and its memory written: the
-// builder's own baseline (markBootReady, in the background) can lose that race.
+// The step runs inside snapshotTemplate, before the template dir is cleared and before the guest is frozen and
+// paused and its memory written: the builder's own baseline (markBootReady, in the background) can lose that race.
 func TestSnapshotTemplateLoadsKVMBeforeTheCapture(t *testing.T) {
 	body := funcBody(t, readSource(t, "snapshot.go"), "func snapshotTemplate(")
 	kvm := strings.Index(body, "templateCaptureKVM(sandboxID, templateName)")
-	for _, later := range []string{"prepTemplateGuest(sandboxID, keepPageCache)", "templateCaptureQuiesce(", `"pause"`, `"snapshot", "file://"+snapDir`} {
+	for _, later := range []string{"os.RemoveAll(snapDir)", "prepTemplateGuest(sandboxID, keepPageCache)", "templateCaptureQuiesce(", `"pause"`, `"snapshot", "file://"+snapDir`} {
 		at := strings.Index(body, later)
 		if kvm < 0 || at < 0 || kvm > at {
 			t.Fatalf("templateCaptureKVM (at %d) must come before %s (at %d)", kvm, later, at)

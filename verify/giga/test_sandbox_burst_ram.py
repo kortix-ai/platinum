@@ -21,14 +21,14 @@ class FakeCtx:
     `own_mem`; a fork has `fork_mem` (default `own_mem`). `sticky`: the burst outlives the put-back."""
 
     def __init__(self, admin_file, asked=1024, old=None, stateful=True, baked_after=0, burst_mem=3990, own_mem=990,
-                 fork_mem=None, bursts_cold=False, sticky=False, name="dev", api="https://api-dev.platinum.dev"):
+                 fork_mem=None, bursts_cold=False, sticky=False, rolled=True, name="dev", api="https://api-dev.platinum.dev"):
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "budget_sandboxes": 40, "name": name, "api": api})()
         self.run_id = "RUN1"
         self.created, self.reserved, self.sandboxes, self.patches, self.metrics, self.deleted, self.notes = 0, 0, [], [], {}, [], []
         self.asked, self.old, self.n, self.granted = asked, old, 0, old
         self.stateful, self.baked_after, self.host_reads = stateful, baked_after, 0
         self.burst_mem, self.own_mem, self.fork_mem = burst_mem, own_mem, own_mem if fork_mem is None else fork_mem
-        self.bursts_cold, self.sticky, self.burst = bursts_cold, sticky, {}
+        self.bursts_cold, self.sticky, self.burst, self.rolled = bursts_cold, sticky, {}, rolled
 
     def req(self, method, path, body=None, **kw):
         if path == "/v1/auth/me":
@@ -44,7 +44,10 @@ class FakeCtx:
         if method == "GET" and path == "/v1/admin/hosts":
             self.host_reads += 1
             names = [CAPTURE] if self.stateful and self.host_reads > self.baked_after else []
-            return 200, [{"id": "host_a", "metadata": {"snapshotTemplates": [{"name": f"stateful-{TID}"}] + [{"name": n} for n in names]}}], 5
+            md = {"snapshotTemplates": [{"name": f"stateful-{TID}"}] + [{"name": n} for n in names]}
+            if self.rolled:
+                md["diskCloneRamV"] = 1
+            return 200, [{"id": "host_a", "state": "ready", "metadata": md}], 5
         if method == "GET" and path == f"/v1/templates/{TID}":
             return 200, {"id": TID, "capture": "stateful" if self.stateful else None}, 5
         if method == "POST" and path == "/v1/sandboxes":
@@ -62,7 +65,8 @@ class FakeCtx:
         if method == "GET" and path.startswith("/v1/sandboxes/"):
             sid = path.rsplit("/", 1)[-1]
             b = self.burst.get(sid)
-            burst = self.granted if b or (b is None and self.bursts_cold) else None
+            fork_at_burst = b is None and (self.bursts_cold or self.fork_mem > self.own_mem)
+            burst = self.granted if b or fork_at_burst else None
             return 200, {"id": sid, "ramMb": self.asked, "burstRamMb": burst, "templateId": TID}, 5
         return 404, {}, 5
 
@@ -144,6 +148,12 @@ class BurstRamCheck(unittest.TestCase):
         self.assertIsInstance(err, c.Fail)
         self.assertIn("a fork of a 4096 MB burst guest", str(err))
         self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
+
+    def test_before_a_host_roll_a_fork_at_the_burst_ram_is_noted_not_failed(self):
+        ctx = FakeCtx(self.admin, fork_mem=3990, rolled=False)
+        _, err = self.run_with(ctx)
+        self.assertIsNone(err)
+        self.assertTrue(any("from before diskCloneRamV" in n for n in ctx.notes))
 
     def test_a_cold_boot_keeps_its_ram(self):
         ctx = FakeCtx(self.admin, stateful=False)

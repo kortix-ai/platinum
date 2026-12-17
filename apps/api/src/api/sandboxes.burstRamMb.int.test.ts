@@ -12,7 +12,7 @@ import { makeOrg, cleanupOrg } from '../test/factories';
 import { K, setConfig } from '../config';
 import { flushAudit } from '../audit';
 import { refreshStatefulTemplates } from '../seedBaker';
-import { reconcileHostCapacity } from '../scheduler';
+import { reconcileHostCapacity, releaseRamAboveLive } from '../scheduler';
 import { orgPoolUsage } from '../orgPool';
 import { db } from '../db/client';
 import { sampleUptime } from '../billing';
@@ -150,6 +150,73 @@ for (const collapse of [false, true]) dbTest(`a granted org's lone create gets a
     'granted, an ask at the grant': { op: 'sandbox.create', templateName: undefined, ramMb: GRANT, cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined, row: [GRANT, null], host: GRANT },
     'not granted': { op: 'sandbox.restore_clone', templateName: plain, ramMb: ASK, cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined, row: [ASK, null], host: ASK },
   });
+});
+
+// The give-back of a burst that did not land runs after the commit. A capacity recompute between the two (a pinned
+// host's reservation writes no recent-reservation row) has already set the counter to what the host runs: the
+// give-back then leaves it there instead of booking the host below its live sandboxes.
+dbTest("a burst that did not land gives back M - ask, never below what the host's live sandboxes hold", async () => {
+  await clearSandboxes();
+  await grant(GRANT);
+  await inventory([`stateful-${tpl}`]);
+  const r = await create(); const b = await r.json() as any;
+  expect(r.status).toBe(201);
+  expect(await hostRamSettled(ASK)).toBe(ASK);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${b.id}`;
+  // As the recompute leaves it: the live sum, the ask.
+  await pg`UPDATE hosts SET ram_allocated_mb = ${ASK} WHERE id = ${host}`;
+  await releaseRamAboveLive(host, GRANT - ASK);
+  expect(await hostRam()).toBe(ASK);
+  // With a reservation still on top of it, the give-back takes exactly M - ask.
+  await pg`UPDATE hosts SET ram_allocated_mb = ${GRANT + 1000} WHERE id = ${host}`;
+  await releaseRamAboveLive(host, GRANT - ASK);
+  expect(await hostRam()).toBe(ASK + 1000);
+});
+
+// Placement ranks the hosts with the capture at the grant's RAM first, then those with the capture at the burst
+// vCPUs alone, then those with the plain capture: what restores the create where its burst RAM does not land.
+dbTest('a granted create is placed on the host with the burst capture, else the vCPU capture, else the plain one', async () => {
+  const other = `host_bram2_${process.pid}`;
+  await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
+           VALUES (${other}, 'fr-par', 'tz', '203.0.113.98', 'ready', 100000, 100000000, 10000000, now(), now())`;
+  await pg`UPDATE hosts SET proxy_reachable = true WHERE id = ${other}`;
+  const plain = `stateful-${tpl}`, vcpu = `stateful-${tpl}-vcpu4`, both = `stateful-${tpl}-vcpu4-ram${GRANT}`;
+  const meta = (names: string[]) => pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3, cpuBurstV: 1,
+    snapshotTemplates: names.map((name) => ({ name })) });
+  try {
+    const seen: Record<string, unknown> = {};
+    for (const [label, mine, theirs] of [
+      ['the burst capture over the plain one', [plain, vcpu, both], [plain]],
+      ['the vCPU capture over the plain one', [plain, vcpu], [plain]],
+      ['the plain capture over none', [plain], []],
+    ] as const) {
+      const picks = new Set<string>();
+      for (let i = 0; i < 4; i++) {
+        await clearSandboxes();
+        await pg`UPDATE hosts SET ram_allocated_mb = 0, cpu_allocated = 0, disk_allocated_gb = 0 WHERE id = ${other}`;
+        await grant(GRANT, 4);
+        await pg`UPDATE hosts SET metadata = ${meta([...mine])} WHERE id = ${host}`;
+        await pg`UPDATE hosts SET metadata = ${meta([...theirs])} WHERE id = ${other}`;
+        const r = await create(); const b = await r.json() as any;
+        expect(r.status, `${label}: ${JSON.stringify(b)}`).toBe(201);
+        picks.add((await pg`SELECT host_id FROM sandboxes WHERE id = ${b.id}`)[0].host_id === host ? 'the host with it' : 'the other');
+      }
+      seen[label] = [...picks];
+    }
+    expect(seen).toEqual({
+      'the burst capture over the plain one': ['the host with it'],
+      'the vCPU capture over the plain one': ['the host with it'],
+      'the plain capture over none': ['the host with it'],
+    });
+  } finally {
+    await pg.begin(async (t: any) => {
+      await t`SET LOCAL session_replication_role = replica`;
+      await t`DELETE FROM host_commands WHERE host_id = ${other}`;
+      await t`UPDATE sandboxes SET host_id = ${host} WHERE host_id = ${other}`;
+      await t`DELETE FROM host_recent_reservations WHERE host_id = ${other}`;
+      await t`DELETE FROM hosts WHERE id = ${other}`;
+    });
+  }
 });
 
 // A create storm (createStorm.ts, config.ts sandboxBurstStormed, the burst vCPUs' gate): with

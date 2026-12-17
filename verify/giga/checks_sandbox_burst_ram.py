@@ -126,6 +126,17 @@ def _capture_baked(ctx, admin, tid):
     return False
 
 
+def _hosts_boot_copies_at_ask(ctx, admin):
+    """Does every ready host's agent boot a disk copy at the command's RAM (metadata.diskCloneRamV)? Before a host
+    roll a copy boots, and is booked, at the snapshot's burst RAM, as before."""
+    code, hosts, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, retry_503=False, headers={"Authorization": f"Bearer {admin}"})
+    if code != 200 or not isinstance(hosts, list):
+        return False
+    ready = [h for h in hosts if isinstance(h, dict) and h.get("state") == "ready"]
+    return bool(ready) and all(isinstance(((h.get("metadata") or {}).get("diskCloneRamV")), int)
+                               and (h.get("metadata") or {}).get("diskCloneRamV") >= 1 for h in ready)
+
+
 def _keeps_own_ram(sid, sb, mem, asked, what):
     if mem > max(asked * 1.1, asked + 128) or _burst(sb) not in (None, 0):
         raise Fail(f"{sid}: {what} has MemTotal {mem} MiB (burst_ram_mb {_burst(sb)!r}) for its {asked} MB: "
@@ -218,10 +229,16 @@ def sandbox_burst_ram(ctx):
                            f"want about {BURST_MB}")
             if _burst(sb) != BURST_MB:
                 raise Fail(f"{sid}: GET answers burst_ram_mb {_burst(sb)!r}, want {BURST_MB} (ram_mb {asked}, what is billed)")
-            # A disk copy cold-boots: at the RAM its source asked for.
+            # A disk copy cold-boots: at the RAM its source asked for, on a host whose agent can (diskCloneRamV).
+            rolled = _hosts_boot_copies_at_ask(ctx, admin)
             fid, fb, fmem = _fork_memtotal(ctx, sid)
             ctx.metric("burst_ram_fork_memtotal_mb", fmem)
-            _keeps_own_ram(fid, fb, fmem, asked, f"a fork of a {BURST_MB} MB burst guest of {asked} MB")
+            if rolled:
+                _keeps_own_ram(fid, fb, fmem, asked, f"a fork of a {BURST_MB} MB burst guest of {asked} MB")
+            elif not (BURST_MB * 0.85 <= fmem <= BURST_MB * 1.02 and _burst(fb) == BURST_MB):
+                _keeps_own_ram(fid, fb, fmem, asked, f"a fork of a {BURST_MB} MB burst guest of {asked} MB on a host from before diskCloneRamV")
+            else:
+                ctx.note("a host agent from before diskCloneRamV: the fork booted, and is booked, at the burst RAM, as before")
             ctx.delete(fid)
             ctx.delete(sid)
         err = _undo_with_retry(undo)

@@ -23,7 +23,7 @@ test('materialized rootfs locality stays below snapshots and above queue depth',
     scheduler.indexOf('      ORDER BY'),
     scheduler.indexOf('      LIMIT 1'),
   );
-  const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
+  const snapshot = order.indexOf('${snapshotRank(preferSnapshotName)} DESC,');
   const materialized = order.indexOf('recentTemplateMaterialization(preferTemplateId');
   const depth = order.indexOf('${hostInFlightDepth()} ASC,');
 

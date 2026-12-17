@@ -990,6 +990,26 @@ function reservationSql(strings: TemplateStringsArray, ...values: any[]): SQL {
   return sql(parts as unknown as TemplateStringsArray, ...values);
 }
 
+/**
+ * Warm-snapshot locality's rank of host `u` (allocationStatement's ORDER BY, spreadRankStatement's k_snapshot, the
+ * same text): with one name, 1 for a host whose heartbeat lists that capture, else 0. With several, in order of
+ * preference, the first name a host lists ranks it highest: n for the first, down to 1 for the last, 0 for none.
+ */
+function snapshotRank(names: readonly string[]): SQL {
+  const has = (name: string) => sql`EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(u.md->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+                 WHERE s->>'name' = ${name}
+              )`;
+  if (names.length === 1) return sql`(
+              CASE WHEN ${has(names[0]!)} THEN 1 ELSE 0 END
+            )`;
+  return sql`(
+              CASE ${sql.join(names.map((n, i) => sql`WHEN ${has(n)} THEN ${sql.raw(String(names.length - i))}`), sql` `)} ELSE 0 END
+            )`;
+}
+
 function allocationStatement(
   req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
   gpus: number,
@@ -998,7 +1018,7 @@ function allocationStatement(
   preferTemplateId: string | null,
   excludeHostIds: string[] | null = null,
   family: string | null = null,
-  preferSnapshotName: string | null = null,
+  preferSnapshotName: readonly string[] | null = null,
   requireS3Configured = false,
   requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
@@ -1069,14 +1089,7 @@ function allocationStatement(
         -- possible. Outranks rootfs locality: a host with the snapshot
         -- necessarily has the rootfs, but not vice versa.
         ${preferSnapshotName
-          ? sql`(
-              CASE WHEN EXISTS (
-                SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(u.md->'snapshotTemplates', '[]'::jsonb)
-                       ) s
-                 WHERE s->>'name' = ${preferSnapshotName}
-              ) THEN 1 ELSE 0 END
-            ) DESC,`
+          ? sql`${snapshotRank(preferSnapshotName)} DESC,`
           : sql``}
         ${preferTemplateDir || preferTemplateId
           ? sql`(
@@ -1435,14 +1448,7 @@ function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; 
   return sql`
     SELECT id,
       ${a.preferSnap
-        ? sql`(
-              CASE WHEN EXISTS (
-                SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(u.md->'snapshotTemplates', '[]'::jsonb)
-                       ) s
-                 WHERE s->>'name' = ${a.preferSnap}
-              ) THEN 1 ELSE 0 END
-            )`
+        ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
       ${a.preferTpl || a.preferTplId
         ? sql`(
@@ -1544,7 +1550,10 @@ type ScheduleRequest = {
     // Warm-snapshot locality (stateful templates): prefer hosts whose
     // heartbeat'd snapshotTemplates already include this snapshot, so the
     // spawn forks warm instead of cold-booting. Outranks preferTemplateDir.
-    preferSnapshotName?: string | null;
+    // Several names rank in order (snapshotRank): a burst RAM create's capture
+    // at its RAM first, then the plain capture its create restores when it
+    // lands where the burst capture is not (api/sandboxes.ts BURST RAM).
+    preferSnapshotName?: string | readonly string[] | null;
     // Require a host whose latest heartbeat says it can resolve S3 CAS refs.
     // Used by relocation paths that cannot fall back to source-host rsync.
     requireS3Configured?: boolean;
@@ -1629,7 +1638,9 @@ function placementArgs(req: ScheduleRequest) {
   const preferTplId = req.preferTemplateId && req.preferTemplateId.length ? req.preferTemplateId : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
-  const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
+  const preferSnapNames = (typeof req.preferSnapshotName === 'string' ? [req.preferSnapshotName] : req.preferSnapshotName ?? [])
+    .filter((n) => n && n.length);
+  const preferSnap = preferSnapNames.length ? [...new Set(preferSnapNames)] : null;
   const requireS3Configured = req.requireS3Configured === true;
   const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
@@ -2299,6 +2310,23 @@ async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
     if (((r as any[]).length ?? (r as any).rows?.length ?? 0) === 0) return cid;
   }
   throw new Error(`exhausted vsock cid pool on host ${hostId}`);
+}
+
+/**
+ * Give back `ramMb` of host `hostId`'s RAM booking, never below what its live sandboxes hold (their guest RAM,
+ * GUEST_RAM_SQL, as reconcileHostCapacity sums it). For a give-back that runs after its sandbox committed: a capacity
+ * recompute in between may already have set the counter to the live sum (a reservation that wrote no
+ * host_recent_reservations row, scheduleOnHost's), and taking the RAM off again would book the host below what it runs.
+ */
+export async function releaseRamAboveLive(hostId: string, ramMb: number): Promise<void> {
+  await db.execute(sql`
+    UPDATE ${hosts} h
+       SET ram_allocated_mb = GREATEST(h.ram_allocated_mb - ${ramMb}, (
+             SELECT COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int FROM ${sandboxes}
+              WHERE host_id = h.id AND deleted_at IS NULL
+                AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')), 0)
+     WHERE h.id = ${hostId}
+  `);
 }
 
 export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0, tx?: DBOrTx) {
