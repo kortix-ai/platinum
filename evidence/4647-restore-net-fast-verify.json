@@ -16,6 +16,26 @@
       "source": "sudo PT_RESTORE_NET_EMUL=1 PT_RESTORE_NET_EMUL_ROUNDS=20 ./ha.test -test.run '^TestRestoreNetMoveEmulation$' -test.v (go test -c of this commit's cmd/host-agent), kernel 6.8.0-88 (the guests' kernel): a bridge pt-br0 10.42.0.1/16 with ensureBridgeNeighProbe's 100 ms ARP retry in one network namespace, a guest on a veth port in another that takes its new address 30, 75 or 120 ms after the verify starts and sends nothing itself; verifyGuestOnIP (before) and verifyGuestOnIPFast (after) alternating, 20 rounds each per move time; per move time p50 before 67.4/22.0/80.9, after 1.7/6.8/2.7"
     },
     {
+      "name": "Dev restoreClone net=, lone template restores, flag off (main) vs on (p90 210 -> 178)",
+      "unit": "ms p50",
+      "before": 123,
+      "after": 103,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "dev",
+      "source": "lone.py after-lone 24 then after-burst 20 20 (scratch, under flock ~/dev/sbx-bench/runs/dev-burst.lock), 2026-12-17 22:21-22:24Z on main 068ff40e5 (every Dev host git:068ff40e5f55) with flags.restore_net_fast_verify on (PUT, reached all 3 hosts in 20 s, then DELETEd back to default): the same template, shape, capture and TOTAL-line read as the before arm; 43 of 44 restores logged settle=early(saw=true); the verify (net-fast line) p50 77 against 94 off; the early settle exec, started at the reconfigure, returned last in 23 of 24 (its shell starts late in a guest still faulting its memory)"
+    },
+    {
+      "name": "Dev restoreClone net= in a 20-create burst, flag off vs on (p90 260 -> 188)",
+      "unit": "ms p50",
+      "before": 126,
+      "after": 155,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "dev",
+      "source": "lone.py after-lone 24 then after-burst 20 20 (scratch, under flock ~/dev/sbx-bench/runs/dev-burst.lock), 2026-12-17 22:21-22:24Z on main 068ff40e5 (every Dev host git:068ff40e5f55) with flags.restore_net_fast_verify on (PUT, reached all 3 hosts in 20 s, then DELETEd back to default): the same template, shape, capture and TOTAL-line read as the before arm; 43 of 44 restores logged settle=early(saw=true); the early settle exec returned last in 18 of 20 and found the move already complete at its first look in 16, so in a burst its start, not the move, set net="
+    },
+    {
       "name": "Dev restoreClone net=, lone template restores on main (p90 210; verify p50 94, serial settle exec p50 67)",
       "unit": "ms p50",
       "before": 123,
@@ -68,7 +88,7 @@
     {
       "id": "verify/giga/checks_restore_net_fast.py::sandbox.restore_net_fast_verify",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_restore_net_fast: 11 pass, the check run against a fake control plane and host journal: an agent with the fast move passes, one without it fails, one whose every settle fell back fails, no warm fork skips, no operator key skips, the flag is put back (or left on when it was on)",
+      "command": "cd verify/giga && GIGA_TARGETS=scratch-dev-target.json (the bench org, template tpl_01M91H9H372XFN7JC64Z01ARFS at its own 1/512/2 shape, host access) python3 -I giga.py run --target dev-netfast --check sandbox.restore_net_fast_verify: PASS (run 20261217T222725-c917e1, restore_net 101 ms, verify 86 ms); also python3 -m unittest test_restore_net_fast, 11 pass",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "A host journal with the restore's TOTAL line and no net-fast line (the flag off, or an agent without restore_net_fast.go): Fail 'its host-agent logged no net-fast line'; on main the check module does not exist."
@@ -81,13 +101,16 @@
       "result": "pass",
       "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race, go vet and gofmt clean; the apps/api tests above pass; the netns emulation above; two rounds of independent review (PASS, their should-fixes applied). The full cmd/host-agent package with -race on this commit fails only TestVolSQLiteSet* (the same 5 fail on gh/main on this machine) and a densify test that needs unfragmented free space (passes alone); tsc 0, infra/ci 141 pass, 189 giga test modules pass.",
       "source": "commands in tests[] and metrics[0]"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "068ff40e5f550ecd65d107f7b386a04555e35982",
+      "result": "pass",
+      "detail": "Dev on this commit with the flag on: sandbox.restore_net_fast_verify PASS (20261217T222725-c917e1), sandbox.restore_burst_contract PASS (20261217T222827-337241, 7 warm forks with a net-fast line), browsers.fresh_restore_no_link_wait PASS (20261217T222500-aa2750; also PASS on main before, 20261217T215703-d721c3); 44 measured restores, none failed.",
+      "source": "giga.py runs above against the scratch dev target; host journals read through the operator Mac"
     }
   ],
   "not_measured": [
-    {
-      "what": "Dev restoreClone net= with this agent and the flag on, and sandbox.restore_net_fast_verify on Dev",
-      "why": "Dev's hosts run main until this merges (deploy-hosts rolls Dev from main); the Dev A/B (24 lone + a 20-create burst, same template, lock and capture) and the giga check follow the merge in a follow-up evidence commit"
-    },
     {
       "what": "Prod restore latency with the flag on",
       "why": "needs a release, a host roll and the flag; this PR makes no Production write"
@@ -99,6 +122,10 @@
     {
       "what": "the guest's own move (its agent's post-reply sleep and link-settle poll)",
       "why": "in the in-VM agent baked into each template; not changed here"
+    },
+    {
+      "what": "Prod net= with the flag on",
+      "why": "Prod's serial settle exec is about 5 ms (browser restores' net=), so the fold has less to save there than on Dev; on Dev a 20-create burst was slower at p50 with it on. Measure on one Prod host before a wide enable."
     }
   ],
   "rollback": "flags.restore_net_fast_verify off (DELETE /internal/admin/config/flags.restore_net_fast_verify, the default): the next restore verifies and settles as before; turn it off before reverting the change, since an agent keeps the last value a CP sent. No migration.",
