@@ -26,6 +26,11 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 	return 0, -1, "unsupported"
 }
 
+// warmTemplateMemorySync is a no-op off Linux, like warmStopSnapMemorySync.
+func warmTemplateMemorySync(sandboxID, snapDir string, budget time.Duration) (int64, float64, string) {
+	return 0, -1, "unsupported"
+}
+
 // stopSnapSyncWarmBudget mirrors the Linux knob so callers build everywhere.
 func stopSnapSyncWarmBudget() time.Duration { return 0 }
 

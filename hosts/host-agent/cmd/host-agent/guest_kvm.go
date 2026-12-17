@@ -4,6 +4,7 @@ import (
 	"log"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // /dev/kvm in every guest whose CPU can nest (flags.guest_kvm, off by default).
@@ -126,4 +127,45 @@ func guestKVMScript() string {
   fi
 fi
 `
+}
+
+// A TEMPLATE CAPTURE LOADS THE MODULE FIRST. A capture is the memory every
+// restore of it starts from, so a capture with the module loaded hands each
+// restore a /dev/kvm at once, and one without leaves each restore to load it in
+// its background baseline: 120-185 ms after the create, and a preflight that
+// looks for /dev/kvm right after the create misses it on a slower host (Prod
+// us-east 2026-12-17, us-node1). The builder's own baseline after its cold boot
+// (markBootReady) races the capture: on the OVH host it loaded kvm_amd 2 s
+// before the capture, on us-node1 the captures taken after the flag were
+// without it. So with the flag on, snapshotTemplate runs this step itself, and
+// waits for it, before the guest is frozen and its memory written. The same
+// step as the baseline's (guestKVMScript): a CPU without svm or vmx, a guest
+// that already has /dev/kvm, or a load that fails leaves the guest as it is,
+// and the capture goes on.
+
+// templateCaptureKVMTimeout bounds the step: the module disk wait (1 s at
+// most, guestKVMWaitTicks) and a load (120-185 ms on Dev).
+const templateCaptureKVMTimeout = 15 * time.Second
+
+// templateCaptureKVMExec runs the step in the guest (a test seam).
+var templateCaptureKVMExec = guestExec
+
+// templateCaptureKVM loads the CPU's kvm module in a template builder before
+// its capture, with flags.guest_kvm on. Never fails the capture.
+func templateCaptureKVM(sandboxID, templateName string) {
+	script := guestKVMScript()
+	if script == "" {
+		return
+	}
+	start := time.Now()
+	out, err := templateCaptureKVMExec(sandboxID, []string{"sh", "-c", "R=\n" + script + "exit 0\n"}, templateCaptureKVMTimeout)
+	if err != nil {
+		log.Printf("[host-agent] snapshot-template %s: kvm module step before the capture failed (%v); capturing without it", templateName, err)
+		return
+	}
+	stdout := ""
+	if m, ok := out.(map[string]any); ok {
+		stdout, _ = m["stdout"].(string)
+	}
+	log.Printf("[perf] %s snapshot-template %s kvm before capture %dms %q", sandboxID, templateName, time.Since(start).Milliseconds(), strings.TrimSpace(stdout))
 }

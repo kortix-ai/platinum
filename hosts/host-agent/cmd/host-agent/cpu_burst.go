@@ -67,6 +67,13 @@ const burstMaxVcpus = 8
 // only to a host that says so).
 const cpuBurstWireVersion = 1
 
+// diskCloneRamWireVersion is advertised at register as metadata.diskCloneRamV:
+// this agent boots a disk-only snapshot's clone at the sandbox.clone command's
+// ramMb (restoreVM). The control plane names it for a copy of a burst RAM
+// sandbox, which then boots at the RAM its source asked for, not the burst RAM
+// the snapshot recorded.
+const diskCloneRamWireVersion = 1
+
 // vmCPUMax: sandboxID -> the VM's burst floor N: the vCPUs it keeps whatever
 // its charge. It runs max(charge, N). Held from a burst launch until the VM's
 // next launch without one (or its delete), through live resizes.

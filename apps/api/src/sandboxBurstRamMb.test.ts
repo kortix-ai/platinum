@@ -13,8 +13,8 @@ import {
   SANDBOX_BURST_RAM_MB_MAX, SANDBOX_BURST_RAM_MB_MIN, sandboxBurstOrgs, sandboxBurstRamMbFor,
 } from './config';
 import {
-  burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, isBurstCapture, isBurstCaptureOf,
-  snapshotDropNames, staleBurstNames, statefulCfgFor,
+  burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, hostBootsDiskCopyAtRam, hostHasBurstCapture,
+  isBurstCapture, isBurstCaptureOf, snapshotDropNames, staleBurstNames, statefulCfgFor,
 } from './seedBaker';
 import { guestRamMb } from './scheduler';
 import { ALL_BROWSER_TEMPLATE_PREFIXES } from './browsers/image';
@@ -75,23 +75,24 @@ test('a create gets the grant only above its ask, for a microVM without GPUs, ne
   expect(burstRamMbForCreate('org_off', { name: 'node22-us', orgId: null }, 1024, 0)).toBe(0);
 });
 
-test('the create decides burst RAM once, before any gate, under the burst vCPUs\' storm gate, and never for a service or a warm-pool fill', () => {
+test('the create wants burst RAM once, before any gate, under the burst vCPUs\' storm gate, only to restore its capture, and never for a service or a warm-pool fill', () => {
   const src = read('api', 'sandboxes.ts');
   expect(src).toContain('const ramGrantMb = serviceMeta || poolMark ? 0 : burstRamMbForCreate(auth.orgId, tpl, body.ram_mb, body.gpus, runtime);');
-  expect(src).toContain("const burstRamMb = ramGrantMb > 0 && !sandboxBurstStormed(c.get('createsInFlight') ?? 0) ? ramGrantMb : 0;");
-  expect(src).toContain('const placeRamMb = burstRamMb || body.ram_mb;');
-  const decided = src.indexOf('const placeRamMb = burstRamMb || body.ram_mb;');
+  expect(src).toContain("&& !sandboxBurstStormed(c.get('createsInFlight') ?? 0)");
+  expect(src).toContain('const placeRamMb = ramBurst?.ramMb ?? body.ram_mb;');
+  const decided = src.indexOf('const placeRamMb = ramBurst?.ramMb ?? body.ram_mb;');
   // Before the org admission, the early reservation and the placement request that use it.
   for (const use of ['cpu: body.cpu, ramMb: placeRamMb, diskGb: placeDiskGb,', 'cpu: body.cpu, ramMb: placeRamMb, diskGb: body.disk_gb,']) {
     expect(src.indexOf(use)).toBeGreaterThan(decided);
   }
-  // The row keeps the ask and records the guest's RAM; the host is told the guest's RAM.
-  expect(src).toContain('...(burstRamMb ? { burstRamMb } : {}),');
-  expect(src).toContain('templateName: burst?.snapshotName ?? cfg!.snapshotName, cpu: body.cpu, ramMb: placeRamMb,');
-  expect(src).toContain(': { sandboxId: sbxId, cpu: body.cpu, ramMb: placeRamMb, diskGb: body.disk_gb, gpus: body.gpus,');
-  // Its capture is the one taken at its RAM, or a cold boot at it: never the plain capture.
-  expect(src).toContain('const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN, burstRamMb) : null;');
-  expect(src).toContain('if (burstRamMb && !(burstWant && hostHasBurst)) useRestore = false;');
+  // The row keeps the ask and records a landed burst's RAM; the host is told the guest's RAM.
+  expect(src).toContain('const createRamMb = landedRam?.ramMb ?? body.ram_mb;');
+  expect(src).toContain('templateName: burst?.snapshotName ?? cfg!.snapshotName, cpu: body.cpu, ramMb: createRamMb,');
+  expect(src).toContain(': { sandboxId: sbxId, cpu: body.cpu, ramMb: createRamMb, diskGb: body.disk_gb, gpus: body.gpus,');
+  // A landed burst restores the capture taken at its RAM; the reservation's surplus of one that did not land goes back.
+  expect(src).toContain('const burstWant = landedRam ? landedRam.snapshotName : cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;');
+  expect(src).toContain('ramReleaseMb: placeRamMb - createRamMb };');
+  expect(src).toContain("fireForget('burst-ram release', releaseCapacity(outcome.placement.hostId, 0, outcome.ramReleaseMb, 0, 0));");
   // A cpu or ram_mb resize of a burst RAM sandbox is refused; its disk-only resize books and boots the guest's RAM.
   expect(src).toContain("'burst_ram_resize_unsupported'");
   expect(src).toContain('const bootRam = guestRamMb({ ramMb: newRam, burstRamMb: sbx.burstRamMb });');
@@ -193,4 +194,26 @@ test('every host allocation and org pool sum counts a burst sandbox at its guest
   const hcp = read('hostCommandPolicy.ts');
   expect(hcp).toContain('SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb",');
   expect(hcp).toContain('if (row && Number(row.burstRamMb) > Number(row.ramMb)) row.ramMb = Number(row.burstRamMb);');
+});
+
+// The burst lands only by restoring the capture taken at it: on a host that lists that capture and runs burst VMs.
+// A disk copy of a burst sandbox is booked at its source's ask only on a host whose agent boots it there.
+test('a burst capture is restored only from a host that holds it and runs burst VMs; a disk copy at the ask only where the agent says so', () => {
+  const cap = 'stateful-tpl_x-vcpu8-ram16384';
+  expect(hostHasBurstCapture({ cpuBurstV: 1, snapshotTemplates: [{ name: 'stateful-tpl_x' }, { name: cap }] }, cap)).toBe(true);
+  expect(hostHasBurstCapture({ cpuBurstV: 1, snapshotTemplates: [{ name: 'stateful-tpl_x' }] }, cap)).toBe(false);
+  expect(hostHasBurstCapture({ snapshotTemplates: [{ name: cap }] }, cap)).toBe(false);
+  expect(hostHasBurstCapture(null, cap)).toBe(false);
+  expect(hostBootsDiskCopyAtRam({ diskCloneRamV: 1 })).toBe(true);
+  for (const m of [{}, { diskCloneRamV: 0 }, { diskCloneRamV: '1' }, null]) expect(hostBootsDiskCopyAtRam(m)).toBe(false);
+  // A capability that has to be able to fall: every register drops it before the agent's own body is merged.
+  const hosts = read('api', 'hosts.ts');
+  const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate'), hosts.indexOf('const id = body.id ?? `host_${ulid()}`;'));
+  expect(reg.match(/- 'diskCloneRamV'/g)?.length).toBe(2);
+  // The create wants the burst before admission only when it would restore its stateful capture, and lands it only
+  // where the placed host holds that capture.
+  const sbx = read('api', 'sandboxes.ts');
+  expect(sbx).toContain('const ramBurst = ramGrantMb > 0 && statefulMatch && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0');
+  expect(sbx).toContain('const landedRam = ramBurst && hostHasBurstCapture(hostRow?.metadata, ramBurst.snapshotName) ? ramBurst : null;');
+  expect(sbx).toContain('...(landedRam ? { burstRamMb: landedRam.ramMb } : {}),');
 });

@@ -59,7 +59,7 @@ import {
   isUnknownOpError, type ManagedProc, type ProcLogs,
 } from '../invmAgent';
 import { PROC_TAIL_WINDOW, PROC_TAIL_FLOOR_MS, PROC_TAIL_MIN_MS, nextTailNapMs } from '../procTail';
-import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostCanBurst, burstVcpusForTemplate, burstColdPayloadFor, burstRamMbForCreate } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate, burstSnapshotFor, hostHasBurstCapture, hostBootsDiskCopyAtRam, burstVcpusForTemplate, burstColdPayloadFor, burstRamMbForCreate } from '../seedBaker';
 import { noteCreateRequest } from '../createStorm';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -2915,6 +2915,29 @@ class SnapshotGoneError extends Error {}
 export const restoreSnapshotHook: { beforeWrite: null | (() => Promise<void>) } = { beforeWrite: null };
 
 /**
+ * BURST RAM ON A DISK COPY. A clone, a fork or a create from a snapshot of a burst RAM sandbox (a guest of
+ * burst_ram_mb above the ram_mb it asked for: limits.org_overrides[org].sandboxBurstRamMb) cold-boots the
+ * snapshot's disk (host-agent restoreVM: a snapshot is disk-only), and a cold boot's kernel initialises all of its
+ * RAM: a copy at 16 GiB of a 1 GiB ask restored in 616 ms where one at the ask took 330-345 (Prod 2026-12-17). The
+ * burst is a restore of a capture taken at M (POST /v1/sandboxes, BURST RAM), never a cold boot, so the copy boots
+ * at the RAM its source asked for, is booked on its host and counted in the org's pool at it, and has no
+ * burst_ram_mb. Only an agent that advertises metadata.diskCloneRamV boots a disk copy at the command's ramMb
+ * (host-agent restoreVM); on any other host the copy boots at the snapshot's RAM, booked and counted at it, as
+ * before. A memory fork (forkFromStoppedMemory, forkFromRunningMemory) restores its source's memory image, whose
+ * RAM is fixed: it keeps burst_ram_mb. `src` stands in for the source in every RAM sum of the copy; `payload`
+ * goes on its sandbox.clone command.
+ */
+async function diskCopyRam<T extends { ramMb: number; burstRamMb: number | null }>(
+  sbx: T, hostId: string,
+): Promise<{ src: T; payload: { ramMb?: number } }> {
+  // Only a burst RAM source asks the host anything: every other copy's path is what it was.
+  if (!(sbx.burstRamMb != null && sbx.burstRamMb > sbx.ramMb)) return { src: sbx, payload: {} };
+  const [h] = await db.select({ v: sqlExpr<unknown>`${hosts.metadata}->'diskCloneRamV'` }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  if (!hostBootsDiskCopyAtRam(h ? { diskCloneRamV: h.v } : null)) return { src: sbx, payload: {} };
+  return { src: { ...sbx, burstRamMb: null }, payload: { ramMb: sbx.ramMb } };
+}
+
+/**
  * A new sandbox restored from `snapId`, a snapshot of `sbx` held on `hostId`:
  * the shared tail of POST /:id/clone and POST /from-snapshot
  * (snapshotsDurable.ts). Reserves capacity on that host, then writes the child
@@ -2939,12 +2962,15 @@ async function restoreSnapshotAsNewSandbox(
   // create would be — otherwise the key cannot read or delete what it just
   // made (confinedCopyParent). Null for every unconfined caller: no change.
   const cloneParent = confinedCopyParent(sbx, confinementRoots(auth));
+  // A copy of a burst RAM source boots at the RAM the source asked for where its host can (diskCopyRam): `src`
+  // is the source as every RAM sum of the copy counts it.
+  const { src, payload: ramPayload } = await diskCopyRam(sbx, hostId);
   // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
   // clone (or a fork loop) can't overcommit the source host into OOM.
-  // The copy has its source image's guest RAM (a burst RAM source's burst_ram_mb, scheduler.ts guestRamMb).
+  // At the copy's guest RAM (scheduler.ts guestRamMb of src).
   const ok = await reserveCapacity(hostId, {
     cpu: sbx.cpu,
-    ramMb: guestRamMb(sbx),
+    ramMb: guestRamMb(src),
     diskGb: sbx.diskGb,
     newPlacement: true,
   });
@@ -2953,7 +2979,7 @@ async function restoreSnapshotAsNewSandbox(
   const ahead = opts.ahead || null;
   const [tpl2] = await (ahead ? ahead.template! : copySourceTemplateRow(sbx.templateId));
   if (!tpl2) {
-    await releaseCapacity(hostId, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    await releaseCapacity(hostId, sbx.cpu, guestRamMb(src), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
     return { ok: false, res: c.json({ error: 'template missing' }, 500) };
   }
   // Re-roll the vsock cid if a concurrent same-host placement grabbed it
@@ -2977,15 +3003,15 @@ async function restoreSnapshotAsNewSandbox(
     state: 'resuming',
     lifecycleClaimedAt: sqlExpr`NOW()`,
     cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-    // Its image's guest RAM above ram_mb, as its source's: counted on its host and in the org's pool.
-    burstRamMb: sbx.burstRamMb ?? null,
+    // Its guest's RAM above ram_mb (diskCopyRam): counted on its host and in the org's pool.
+    burstRamMb: src.burstRamMb ?? null,
     vsockCid: cid,
     ...copiedLifecycle(sbx),
     ...(cloneParent ? { parentId: cloneParent } : {}),
     metadata: { ...meta, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
   });
   const clonePayload = (cid: number) => ({ sourceSandboxId: sbx.id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath });
+    kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath, ...ramPayload });
   // The clone's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined_clone):
   // the host's running report of this cold boot may then commit in one round trip instead of four, as a create's
   // does. Only for an org with the setting; a refusal below leaves an entry no completion ever takes (it ages out).
@@ -2994,10 +3020,10 @@ async function restoreSnapshotAsNewSandbox(
     // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined), for a clone
     // onto the source's own host only.
     if (restoreSnapshotHook.beforeWrite) await restoreSnapshotHook.beforeWrite();
-    if (ahead && hostId === sbx.hostId && !opts.requireSnapshot) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload);
-    else if (ahead && ahead.pipelined) newCid = await copyInsertPipelined(sbx, cloneRow, clonePayload, { hostId, snapshotId: opts.requireSnapshot ? snapId : null });
+    if (ahead && hostId === sbx.hostId && !opts.requireSnapshot) newCid = await copyInsertPipelined(src, cloneRow, clonePayload);
+    else if (ahead && ahead.pipelined) newCid = await copyInsertPipelined(src, cloneRow, clonePayload, { hostId, snapshotId: opts.requireSnapshot ? snapId : null });
     else newCid = await writeWithVsockCid(hostId, (cid) => db.transaction(async (tx) => {
-      await lockedPoolRecheck(tx, sbx);
+      await lockedPoolRecheck(tx, src);
       // from-snapshot: the snapshot must still be there when the child is
       // written (FOR SHARE holds off a concurrent delete until the commit).
       if (opts.requireSnapshot) {
@@ -3021,7 +3047,7 @@ async function restoreSnapshotAsNewSandbox(
       await ensureWatermark(newId, new Date(), tx);
     }));
   } catch (error: any) {
-    await releaseCapacity(hostId, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+    await releaseCapacity(hostId, sbx.cpu, guestRamMb(src), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
     if (error instanceof PoolRefusedError) return { ok: false, res: c.json(poolExceededBody(error.refusal), 429) };
     if (error instanceof SnapshotGoneError) return { ok: false, res: err(c, 404, 'snapshot_not_found', 'snapshot not found') };
     return { ok: false, res: c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500) };
@@ -6304,17 +6330,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
     }
 
-    // BURST RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): a granted org's
-    // create of less RAM than the grant's M that is not part of a create storm (sandboxBurstStormed, the same
-    // gate as burst vCPUs) gets a guest of M MiB. Decided once, here, before any gate: the org admission, the
-    // host reservation and placement count M (placeRamMb), the host boots or restores the guest at M (BURST
-    // vCPUs below picks the capture), and the row records M in burst_ram_mb, what every host allocation and
-    // org pool sum counts (scheduler.ts GUEST_RAM_SQL). The row's ram_mb stays body.ram_mb: what the API
-    // answers and what billing reads. Not for a service's create (a browser keeps its size) or a warm-pool
-    // fill, nor a GPU or non-microVM sandbox (burstRamMbForCreate). No grant: placeRamMb is body.ram_mb.
+    // The org's burst RAM grant for this create (BURST RAM, below the warm-snapshot locality): not for a
+    // service's create (a browser keeps its size) or a warm-pool fill, nor a GPU or non-microVM sandbox
+    // (burstRamMbForCreate). 0: none.
     const ramGrantMb = serviceMeta || poolMark ? 0 : burstRamMbForCreate(auth.orgId, tpl, body.ram_mb, body.gpus, runtime);
-    const burstRamMb = ramGrantMb > 0 && !sandboxBurstStormed(c.get('createsInFlight') ?? 0) ? ramGrantMb : 0;
-    const placeRamMb = burstRamMb || body.ram_mb;
 
     // Resolve effective region to a PUBLIC region (eu-west, …) so placement can
     // fall back across all the datacenters in it — a template pinned to one DC
@@ -6787,7 +6806,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // The placed host's region as this transaction saw it (undefined: not read).
           hostRegion?: string | null;
           // The http exposures the sandbox's INSERT carried (createExposures), for the answer once it runs.
-          exposures?: CreateExposures | null };
+          exposures?: CreateExposures | null;
+          // RAM its placement reserved on its host beyond what its guest has: a burst RAM create placed at M on a
+          // host without its capture (BURST RAM, landedRam), given back after the commit. 0: none.
+          ramReleaseMb?: number };
 
     let outcome!: SpawnOutcome;
     let committedAudit: (() => Promise<void>) | undefined;
@@ -6861,18 +6883,39 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A create with env or secrets from an inline-image template cold-boots (templates.ts inlineCreateMayRestore).
     const mayRestore = inlineCreateMayRestore(tpl.name, Object.keys((body as { envVars?: Record<string, unknown> }).envVars ?? {}).length, attachSet.length);
     const poolPref = mayRestore ? snapshotConfigForTemplate(tpl.name, tpl.id, tpl.orgId) : undefined;
-    const preferSnapshotName =
-      poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
-        // A stateful cfg is resolved by id, so its templateId is tpl.id by
-        // construction; re-assert before steering placement at its snapshot so
-        // locality can never point a spawn at another org's warm host.
-        && poolPref.templateId === tpl.id
-        && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
-        // A burst RAM create restores only the capture taken at its RAM (BURST vCPUs below): the hosts that
-        // have it first (a host with a burst capture has the plain one). Only a ranking, as for the plain one.
-        ? (burstRamMb ? burstSnapshotFor(poolPref.snapshotName, body.cpu, burstVcpusForTemplate(auth.orgId, tpl), burstRamMb) : null)
-          ?? poolPref.snapshotName
-        : null;
+    const statefulMatch = !!poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
+      // A stateful cfg is resolved by id, so its templateId is tpl.id by
+      // construction; re-assert before steering placement at its snapshot so
+      // locality can never point a spawn at another org's warm host.
+      && poolPref.templateId === tpl.id
+      && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb;
+    // BURST RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): a granted org's
+    // create of less RAM than the grant's M gets a guest of M MiB ONLY when it restores its template's stateful
+    // capture taken at M (seedBaker.ts burstSnapshotFor, `-ram<M>` or `-vcpu<N>-ram<M>`). Every other create keeps
+    // the RAM it asked for: a cold boot's kernel initialises all of its RAM, so a 16 GiB cold boot costs that boot
+    // time (Prod 2026-12-17: a create from a snapshot of such a guest went from 330-345 to 616 ms) for RAM the
+    // create never asked for. So the burst is wanted here only for a create that would restore that capture: the
+    // stateful capture of its exact shape, no mounts, not skipWarmPool, and not part of a create storm
+    // (sandboxBurstStormed, the burst vCPUs' gate). Then the org admission, the host reservation and placement
+    // count M (placeRamMb). Placed on a host that lacks the capture, it lands at the ask after all (landedRam in
+    // the spawn transaction): its row, its host command and its host booking are the ask's (the M - ask the
+    // reservation held is given back after the commit). The row records a landed M in burst_ram_mb, what every
+    // host allocation and org pool sum counts (scheduler.ts GUEST_RAM_SQL); its ram_mb stays body.ram_mb, what
+    // the API answers and what billing reads. No grant: placeRamMb is body.ram_mb.
+    const ramBurst = ramGrantMb > 0 && statefulMatch && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0
+      && !sandboxBurstStormed(c.get('createsInFlight') ?? 0)
+      ? (() => {
+        const vcpus = burstVcpusForTemplate(auth.orgId, tpl);
+        const snapshotName = burstSnapshotFor(poolPref!.snapshotName, body.cpu, vcpus, ramGrantMb);
+        return snapshotName ? { snapshotName, ramMb: ramGrantMb, vcpus: vcpus > body.cpu ? vcpus : 0 } : null;
+      })()
+      : null;
+    const placeRamMb = ramBurst?.ramMb ?? body.ram_mb;
+    const preferSnapshotName = statefulMatch
+      // A burst RAM create wants the capture taken at its RAM: the hosts that have it first. Only a ranking,
+      // as for the plain one.
+      ? ramBurst?.snapshotName ?? poolPref!.snapshotName
+      : null;
     // A placeholder-mode secret needs a host that resolves guest-written
     // placeholders (v3); any other the header-mode floor (v2).
     const minSecretPolicyV = requiredSecretsWireV(attachSet.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
@@ -7442,6 +7485,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const sbxRegion = plainIdentity
         ? sqlExpr`(SELECT region FROM ${hosts} WHERE id = ${placement.hostId})`
         : hostRow?.region ?? null;
+      // BURST RAM lands only on a host that holds its capture and runs burst VMs (BURST RAM above;
+      // seedBaker.ts hostHasBurstCapture), read off the placed host's row in hand: a burst RAM create has a
+      // warm-snapshot config, so it never takes plain identity, and every other path read that row. On any
+      // other host the create keeps the RAM it asked for: its row, its host command and the restore decision
+      // below see no burst RAM (a burst vCPU capture or the plain one may still restore it), and the M - ask
+      // its placement reserved is given back after the commit (ramReleaseMb). Decided per attempt: a retried
+      // transaction places again.
+      const landedRam = ramBurst && hostHasBurstCapture(hostRow?.metadata, ramBurst.snapshotName) ? ramBurst : null;
+      const createRamMb = landedRam?.ramMb ?? body.ram_mb;
 
       // FAIL CLOSED on a host with no credential substitution layer.
       //
@@ -7537,8 +7589,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ramMb: body.ram_mb,
         diskGb: body.disk_gb,
         gpus: body.gpus,
-        // The guest's RAM above ram_mb (BURST RAM above), counted by its host and the org's pool.
-        ...(burstRamMb ? { burstRamMb } : {}),
+        // The guest's RAM above ram_mb when its burst landed (BURST RAM above), counted by its host and the org's pool.
+        ...(landedRam ? { burstRamMb: landedRam.ramMb } : {}),
         vsockCid: placement.vsockCid,
         autoStopMinutes:  body.auto_stop_minutes,
         autoArchiveDays:  body.auto_archive_days,
@@ -7844,13 +7896,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // count in the storm too) takes the org's browserBurstVcpus, never sandboxBurstVcpus: a browser
       // template's burst capture exists on a host once any org has the browser grant, and only an org with
       // that grant restores it (seedBaker.ts burstVcpusForTemplate, browserBurstSnapshotConfigs).
-      // A burst RAM create (BURST RAM, burstRamMb, decided before placement under the same storm gate) wants the
-      // capture taken at its guest's RAM, and at N vCPUs too when the org also has burst vCPUs: the seed baker
-      // takes one image of both (seedBaker.ts burstSnapshotConfigs, `-vcpu<N>-ram<M>` or `-ram<M>`).
+      // A burst RAM create whose burst landed (BURST RAM, landedRam: its capture is on the placed host, read
+      // before its row was written) restores the capture taken at its guest's RAM, and at N vCPUs too when the
+      // org also has burst vCPUs: the seed baker takes one image of both (seedBaker.ts burstSnapshotConfigs,
+      // `-vcpu<N>-ram<M>` or `-ram<M>`). The same capture its row and its placement were decided on.
       const burstStormed = sandboxBurstStormed(c.get('createsInFlight') ?? 0);
       const orgBurstN = burstStormed ? 0 : burstVcpusForTemplate(auth.orgId, tpl);
       const burstN = cfg ? orgBurstN : 0;
-      const burstWant = cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN, burstRamMb) : null;
+      const burstWant = landedRam ? landedRam.snapshotName : cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;
       // The same grant on a cold boot (no capture matches the asked size, or a restore falls back): the host
       // boots the guest with N vCPUs, weighted as body.cpu and capped at N (host-agent cpu_burst.go
       // coldBurstFloor). A microVM without GPUs only. An agent without it ignores cpuMax and boots body.cpu
@@ -7866,16 +7919,18 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // evaluate the identical predicate against the row in hand.
           const snaps = (hostRow?.metadata as any)?.snapshotTemplates;
           hostHasSnapshot = Array.isArray(snaps) && snaps.some((s: any) => s?.name === cfg!.snapshotName);
-          hostHasBurst = !!burstWant && hostCanBurst(hostRow?.metadata) && Array.isArray(snaps) && snaps.some((s: any) => s?.name === burstWant);
+          hostHasBurst = !!burstWant && hostHasBurstCapture(hostRow?.metadata, burstWant);
         } else {
-          // The burst capture's presence rides the same read (no extra round trip).
+          // The burst capture's presence rides the same read (no extra round trip). A landed burst RAM capture
+          // was read off this host before the row was written: that answer stands, so the row, the host booking
+          // and the restore agree.
           const presence = await tx.execute(sqlExpr`
             SELECT EXISTS (
               SELECT 1 FROM jsonb_array_elements(
                          COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
                        ) s
                WHERE s->>'name' = ${cfg.snapshotName}
-            ) AS present${burstWant ? sqlExpr`, EXISTS (
+            ) AS present${burstWant && !landedRam ? sqlExpr`, EXISTS (
               SELECT 1 FROM jsonb_array_elements(
                          COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
                        ) s
@@ -7885,7 +7940,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             FROM ${hosts} WHERE id = ${placement.hostId}
           `) as any[];
           hostHasSnapshot = !!presence[0]?.present;
-          hostHasBurst = !!burstWant && !!presence[0]?.burst_present;
+          hostHasBurst = !!landedRam || (!!burstWant && !!presence[0]?.burst_present);
         }
       }
       // restore_clone is faster but gated OFF by default (flags.ondemand_restore):
@@ -7898,13 +7953,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       // A warm fork resumes a snapshot built without the caller's volumes, so
       // any mount forces the cold path, which boots with them attached.
-      useRestore = restoreFlag && !!cfg && hostHasSnapshot && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
-      // A burst RAM create restores its burst capture or nothing: the plain capture's guest has body.ram_mb, below
-      // the RAM it was admitted and placed at and what its grant gives it. A host without that capture yet boots
-      // the guest cold at its RAM (placeRamMb, the payload below), with the grant's vCPUs (coldBurstN).
-      if (burstRamMb && !(burstWant && hostHasBurst)) useRestore = false;
+      // A landed burst RAM create restores its burst capture (the plain one need not be on the host): every other
+      // condition here was checked before it was admitted at its RAM (BURST RAM above). Only the flag read again
+      // could differ (an operator turning stateful restores off between the two reads): then it boots cold at
+      // the RAM its row and its host booking record, as before this change.
+      useRestore = restoreFlag && !!cfg && (hostHasSnapshot || !!landedRam) && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0;
       if (useRestore && burstWant && hostHasBurst) {
-        burst = { snapshotName: burstWant, vcpus: burstN > body.cpu ? burstN : 0 };
+        burst = { snapshotName: burstWant, vcpus: landedRam ? landedRam.vcpus : burstN > body.cpu ? burstN : 0 };
       }
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
@@ -7912,7 +7967,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // last_used_at bump below makes the baker converge on this gen within a
       // tick, so this should be a ONE-TIME line per new gen — if it repeats for
       // the same gen, something is wrong. Loud on purpose.
-      if (!useRestore && !body.skipWarmPool && !burstRamMb && isDynamicPoolTemplate(tpl.name)) {
+      if (!useRestore && !body.skipWarmPool && isDynamicPoolTemplate(tpl.name)) {
         // Rate-limited to once / 5 min per gen: a healthy new gen logs ONE line
         // (then converges warm); a STUCK gen logs every 5 min — which is itself
         // the alert ("this keeps printing → bake/bump is broken") without
@@ -8068,8 +8123,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          // ramMb: the guest's RAM (BURST RAM: the burst capture's), what the host sizes the VM's scope by.
-          ? { sandboxId: sbxId, templateName: burst?.snapshotName ?? cfg!.snapshotName, cpu: body.cpu, ramMb: placeRamMb, ...createEnvPayload(body.envVars),
+          // ramMb: the guest's RAM (BURST RAM: a landed burst capture's), what the host sizes the VM's scope by.
+          ? { sandboxId: sbxId, templateName: burst?.snapshotName ?? cfg!.snapshotName, cpu: body.cpu, ramMb: createRamMb, ...createEnvPayload(body.envVars),
               runtime, orgId: auth.orgId, worker: worker ?? undefined,
               ...(egressWire ? { egress: toHostPayload(sbxId, egressWire) } : {}),
               // An org with restoreFastNet: the host skips the shell MAC stamp for
@@ -8113,8 +8168,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                 manifestS3Bucket: manifestBucketForPlacement ?? undefined,
                 totalSizeBytes: tpl.totalSizeBytes ?? undefined,
               } }
-          // ramMb: the guest's RAM (BURST RAM: placeRamMb), the same the host was reserved at.
-          : { sandboxId: sbxId, cpu: body.cpu, ramMb: placeRamMb, diskGb: body.disk_gb, gpus: body.gpus,
+          // ramMb: the guest's RAM, what its row records (BURST RAM: a landed burst's M, else the ask).
+          : { sandboxId: sbxId, cpu: body.cpu, ramMb: createRamMb, diskGb: body.disk_gb, gpus: body.gpus,
               // Burst vCPUs for this cold boot (coldBurstN above): absent unless the org has the grant.
               ...(coldBurstN ? { cpuMax: coldBurstN } : {}),
               // Which backend to run, and whose prefix its storage belongs to.
@@ -8182,7 +8237,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
       const inserted = plainInserted ? (await plainInserted)[0] : null;
       outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null,
-        hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined, exposures: insertExposures };
+        hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined, exposures: insertExposures,
+        ramReleaseMb: placeRamMb - createRamMb };
       } finally {
         // Also drain a binding INSERT if snapshot/mount/policy construction
         // failed before enqueue; the original binding SQL error wins.
@@ -8227,6 +8283,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     else if (early) {
       await releaseCapacity(early.id, body.cpu, placeRamMb, placeDiskGb, body.gpus).catch(() => {});
       early = undefined;
+    }
+    // A burst RAM create that did not land (BURST RAM, landedRam) runs at the RAM it asked for, while its placement
+    // reserved M: M - ask goes back now, off the answer's path, leaving the booking a create of the ask would have
+    // made. Lost, the recompute takes it back once the reservation's grace is over (scheduler.ts RESERVATION_GRACE_S).
+    if (outcome?.kind === 'cold' && outcome.ramReleaseMb) {
+      fireForget('burst-ram release', releaseCapacity(outcome.placement.hostId, 0, outcome.ramReleaseMb, 0, 0));
     }
     // THE DEFERRED RECOMPUTE, run here and only here: the transaction has ended,
     // so the advisory lock is released and this request holds no pooled
@@ -13177,12 +13239,15 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Born a child of the caller's scope root when the caller is a
     // `sandbox:<id>` key — see the clone route above.
     const forkParent = confinedCopyParent(sbx, confinementRoots(auth));
+    // A fork of a burst RAM source boots at the RAM the source asked for where its host can (diskCopyRam): `src`
+    // is the source as every RAM sum of the fork counts it.
+    const { src, payload: ramPayload } = await diskCopyRam(sbx, sbx.hostId!);
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
     const ok = await reserveCapacity(sbx.hostId!, {
       cpu: sbx.cpu,
-      ramMb: guestRamMb(sbx),
+      ramMb: guestRamMb(src),
       diskGb: sbx.diskGb,
       newPlacement: true,
     });
@@ -13194,7 +13259,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 503);
     const [tpl3] = await (afterWait ? afterWait.template : copySourceTemplateRow(sbx.templateId));
     if (!tpl3) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(src), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       return c.json({ error: 'template missing', snapshot_id: snapId }, 500);
     }
     await regionSupply();   // lockedPoolRecheck: warm before the lock
@@ -13203,7 +13268,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
       region: childRegion(sbx),
       state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
-      burstRamMb: sbx.burstRamMb ?? null,
+      // Its guest's RAM above ram_mb (diskCopyRam).
+      burstRamMb: src.burstRamMb ?? null,
       forkedFromId: id,
       ...(forkParent ? { parentId: forkParent } : {}),
       language: sbx.language ?? null,
@@ -13215,14 +13281,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) } as Record<string, unknown>,
     });
     const forkPayload = (cid: number) => ({ sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
-      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath });
+      kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath, ...ramPayload });
     try {
       // spawnFewerRoundTrips: the same transaction in two flights (copyInsertPipelined).
       // The pool re-check is still the first thing it does, under the spawn lock.
-      if (ahead) await copyInsertPipelined(sbx, forkRow, forkPayload);
+      if (ahead) await copyInsertPipelined(src, forkRow, forkPayload);
       else await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
         // The early check above ran before a wait of up to 180 s.
-        await lockedPoolRecheck(tx, sbx);
+        await lockedPoolRecheck(tx, src);
         await tx.insert(sandboxes).values(forkRow(cid));
         await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
@@ -13233,7 +13299,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         await ensureWatermark(newId, new Date(), tx);
       }));
     } catch (error: any) {
-      await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(sbx), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sbx.hostId!, sbx.cpu, guestRamMb(src), sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
       // The snapshot stays, as on the capacity 503 above: clone it later.
       if (error instanceof PoolRefusedError) return c.json({ ...poolExceededBody(error.refusal), snapshot_id: snapId,
         retryable: false, hint: 'the snapshot is kept: clone snapshot_id instead of retrying the fork' }, 429);

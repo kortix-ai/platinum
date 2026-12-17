@@ -9,17 +9,26 @@ from core import REGISTRY
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 CONFIG_TS = os.path.join(ROOT, "apps", "api", "src", "config.ts")
+TID = "tpl_default"
+CAPTURE = f"stateful-{TID}-ram{c.BURST_MB}"
 
 
 class FakeCtx:
-    """The parts of core.Ctx the check uses, against a control plane whose n-th create answers ram_mb `asked` and
-    a guest of mem(n) MiB, and whose org has the grant `old` stored."""
+    """The parts of core.Ctx the check uses, against a control plane whose org has the grant `old` stored and whose
+    default template (`asked` MB) has a stateful capture or not. A create bursts when the grant is above `asked` and it
+    restores the capture at the grant (`stateful`, and the capture baked: after `baked_after` host-list reads), or always
+    with `bursts_cold` (a control plane from before the change). A burst guest has MemTotal `burst_mem`, any other
+    `own_mem`; a fork has `fork_mem` (default `own_mem`). `sticky`: the burst outlives the put-back."""
 
-    def __init__(self, admin_file, mem, asked=1024, old=None, name="dev", api="https://api-dev.platinum.dev"):
+    def __init__(self, admin_file, asked=1024, old=None, stateful=True, baked_after=0, burst_mem=3990, own_mem=990,
+                 fork_mem=None, bursts_cold=False, sticky=False, name="dev", api="https://api-dev.platinum.dev"):
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "budget_sandboxes": 40, "name": name, "api": api})()
         self.run_id = "RUN1"
         self.created, self.reserved, self.sandboxes, self.patches, self.metrics, self.deleted, self.notes = 0, 0, [], [], {}, [], []
-        self.mem, self.asked, self.old, self.n, self.granted = mem, asked, old, 0, old
+        self.asked, self.old, self.n, self.granted = asked, old, 0, old
+        self.stateful, self.baked_after, self.host_reads = stateful, baked_after, 0
+        self.burst_mem, self.own_mem, self.fork_mem = burst_mem, own_mem, own_mem if fork_mem is None else fork_mem
+        self.bursts_cold, self.sticky, self.burst = bursts_cold, sticky, {}
 
     def req(self, method, path, body=None, **kw):
         if path == "/v1/auth/me":
@@ -29,14 +38,32 @@ class FakeCtx:
             return 200, {"config": [{"key": "limits.org_overrides", "value": {"org_test": entry}}]}, 5
         if method == "PATCH" and path == "/internal/admin/org-overrides/org_test":
             self.patches.append(body)
-            self.granted = (body.get("set") or {}).get(c.FIELD)
+            if not (self.sticky and self.granted):
+                self.granted = (body.get("set") or {}).get(c.FIELD)
             return 200, {"ok": True}, 5
+        if method == "GET" and path == "/v1/admin/hosts":
+            self.host_reads += 1
+            names = [CAPTURE] if self.stateful and self.host_reads > self.baked_after else []
+            return 200, [{"id": "host_a", "metadata": {"snapshotTemplates": [{"name": f"stateful-{TID}"}] + [{"name": n} for n in names]}}], 5
+        if method == "GET" and path == f"/v1/templates/{TID}":
+            return 200, {"id": TID, "capture": "stateful" if self.stateful else None}, 5
         if method == "POST" and path == "/v1/sandboxes":
             self.n += 1
-            return 201, {"id": f"sbx_T{self.n}", "state": "running"}, 5
+            sid = f"sbx_T{self.n}"
+            granted = bool(self.granted and self.granted > self.asked)
+            baked = self.stateful and self.host_reads >= self.baked_after
+            self.burst[sid] = granted and (self.bursts_cold or baked)
+            return 201, {"id": sid, "state": "running"}, 5
+        if method == "POST" and path.endswith("/fork"):
+            self.n += 1
+            sid = f"sbx_T{self.n}"
+            self.burst[sid] = None  # a fork: its MemTotal is fork_mem, and it answers no burst unless bursts_cold
+            return 201, {"id": sid, "state": "resuming"}, 5
         if method == "GET" and path.startswith("/v1/sandboxes/"):
-            burst = self.granted if self.granted and self.granted > self.asked else None
-            return 200, {"id": path.rsplit("/", 1)[-1], "ramMb": self.asked, "burstRamMb": burst}, 5
+            sid = path.rsplit("/", 1)[-1]
+            b = self.burst.get(sid)
+            burst = self.granted if b or (b is None and self.bursts_cold) else None
+            return 200, {"id": sid, "ramMb": self.asked, "burstRamMb": burst, "templateId": TID}, 5
         return 404, {}, 5
 
     def reserve(self, n=1):
@@ -55,7 +82,9 @@ class FakeCtx:
 
     def exec(self, sid, cmd, timeout_ms=60000, check_rc=True):
         assert cmd == c.MEMINFO
-        return f"{self.mem(int(sid[5:])) * 1024}\n", "", 0
+        b = self.burst.get(sid)
+        mem = (self.burst_mem if self.bursts_cold else self.fork_mem) if b is None else (self.burst_mem if b else self.own_mem)
+        return f"{mem * 1024}\n", "", 0
 
     def metric(self, name, v):
         self.metrics[name] = v
@@ -93,36 +122,73 @@ class BurstRamCheck(unittest.TestCase):
         hi = int(re.search(r"export const SANDBOX_BURST_RAM_MB_MAX = (\d+);", src).group(1))
         self.assertTrue(lo <= c.BURST_MB <= hi)
 
-    def test_burst_then_own_ram_passes_and_puts_the_grant_back(self):
-        ctx = FakeCtx(self.admin, lambda n: {1: 3990, 2: 990}[n])
+    def test_a_restore_bursts_its_fork_does_not_and_the_grant_is_put_back(self):
+        ctx = FakeCtx(self.admin)
         _, err = self.run_with(ctx)
         self.assertIsNone(err)
         self.assertEqual(ctx.patches, [{"set": {"sandboxBurstRamMb": c.BURST_MB}}, {"unset": ["sandboxBurstRamMb"]}])
-        self.assertEqual((ctx.metrics["burst_ram_guest_memtotal_mb"], ctx.metrics["burst_ram_after_memtotal_mb"]), (3990, 990))
-        self.assertEqual(ctx.deleted, ["sbx_T1", "sbx_T2"])
+        self.assertEqual((ctx.metrics["burst_ram_guest_memtotal_mb"], ctx.metrics["burst_ram_fork_memtotal_mb"],
+                          ctx.metrics["burst_ram_after_memtotal_mb"]), (3990, 990, 990))
+        self.assertEqual(ctx.deleted, ["sbx_T2", "sbx_T1", "sbx_T3"])
 
-    def test_no_burst_fails_and_puts_the_grant_back(self):
-        ctx = FakeCtx(self.admin, lambda n: 990)
+    def test_a_restore_without_the_burst_fails_and_puts_the_grant_back(self):
+        ctx = FakeCtx(self.admin, burst_mem=990)
         _, err = self.run_with(ctx)
         self.assertIsInstance(err, c.Fail)
         self.assertIn("want about 4096", str(err))
         self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
 
+    def test_a_fork_at_the_burst_ram_fails(self):
+        ctx = FakeCtx(self.admin, fork_mem=3990)
+        _, err = self.run_with(ctx)
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("a fork of a 4096 MB burst guest", str(err))
+        self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
+
+    def test_a_cold_boot_keeps_its_ram(self):
+        ctx = FakeCtx(self.admin, stateful=False)
+        _, err = self.run_with(ctx)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics["burst_ram_cold_memtotal_mb"], 990)
+        self.assertTrue(any("no stateful capture" in n for n in ctx.notes))
+
+    def test_a_cold_boot_that_bursts_fails(self):
+        # The control plane before this change: every lone create of the org got the grant's RAM.
+        ctx = FakeCtx(self.admin, stateful=False, bursts_cold=True)
+        _, err = self.run_with(ctx)
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("must keep the RAM it asked for", str(err))
+        self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
+
+    def test_it_waits_for_the_capture_then_bursts(self):
+        ctx = FakeCtx(self.admin, baked_after=3)
+        _, err = self.run_with(ctx)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics["burst_ram_guest_memtotal_mb"], 3990)
+        self.assertEqual(ctx.deleted[0], "sbx_T1")  # the first create, placed before the capture, kept its RAM
+
+    def test_a_capture_never_baked_fails(self):
+        ctx = FakeCtx(self.admin, baked_after=10_000)
+        _, err = self.run_with(ctx)
+        self.assertIsInstance(err, c.Fail)
+        self.assertIn("no host has the capture", str(err))
+        self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
+
     def test_a_grant_still_applied_after_the_put_back_fails(self):
-        ctx = FakeCtx(self.admin, lambda n: 3990)
+        ctx = FakeCtx(self.admin, sticky=True)
         _, err = self.run_with(ctx)
         self.assertIsInstance(err, c.Fail)
         self.assertIn("still applied", str(err))
 
     def test_an_org_grant_is_put_back_as_it_was(self):
-        ctx = FakeCtx(self.admin, lambda n: 3990, old=8192)
+        ctx = FakeCtx(self.admin, old=8192)
         _, err = self.run_with(ctx)
         self.assertIsNone(err)
         self.assertEqual(ctx.patches, [{"set": {"sandboxBurstRamMb": c.BURST_MB}}, {"set": {"sandboxBurstRamMb": 8192}}])
 
     def test_a_grant_whose_answer_is_lost_is_still_put_back(self):
         for lost in ("raise", 0, 502):
-            ctx = FakeCtx(self.admin, lambda n: 990)
+            ctx = FakeCtx(self.admin)
             real = ctx.req
 
             def lossy(method, path, body=None, lost=lost, ctx=ctx, real=real, **kw):
@@ -138,7 +204,7 @@ class BurstRamCheck(unittest.TestCase):
             self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]}, lost)
 
     def test_a_put_back_that_fails_is_retried(self):
-        ctx = FakeCtx(self.admin, lambda n: {1: 3990, 2: 990}[n])
+        ctx = FakeCtx(self.admin)
         real, tries = ctx.req, []
 
         def flaky(method, path, body=None, **kw):
@@ -153,13 +219,13 @@ class BurstRamCheck(unittest.TestCase):
         self.assertEqual(len(tries), 3)
 
     def test_a_default_at_or_above_the_grant_skips_and_puts_it_back(self):
-        ctx = FakeCtx(self.admin, lambda n: 7990, asked=8192)
+        ctx = FakeCtx(self.admin, asked=8192, own_mem=7990)
         _, err = self.run_with(ctx)
         self.assertIsInstance(err, c.Skip)
         self.assertEqual(ctx.patches[-1], {"unset": ["sandboxBurstRamMb"]})
 
     def test_production_and_no_operator_key_skip_without_a_patch(self):
-        for ctx in (FakeCtx(self.admin, lambda n: 990, name="prod-eu", api="https://api.platinum.dev"), FakeCtx(None, lambda n: 990)):
+        for ctx in (FakeCtx(self.admin, name="prod-eu", api="https://api.platinum.dev"), FakeCtx(None)):
             _, err = self.run_with(ctx)
             self.assertIsInstance(err, c.Skip)
             self.assertEqual(ctx.patches, [])

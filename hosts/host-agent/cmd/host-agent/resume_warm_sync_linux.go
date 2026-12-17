@@ -249,7 +249,35 @@ func snapshotMemoryRanges(statePath string) ([][2]uint64, error) {
 // guest-physical page addresses) onto memory-ranges file offsets and merges
 // them into sorted [offset, length] runs. It returns the runs and their bytes.
 func hotWarmRuns(snapDir string, fileSize int64) ([][2]int64, int64, error) {
-	data, err := os.ReadFile(filepath.Join(snapDir, "memory-hot"))
+	return hotWarmRunsOf(stopSnapHotList(snapDir), snapDir, fileSize)
+}
+
+// stopSnapHotList reads a stop-snap's (or a fetched image's) own list: the
+// memory-hot CH wrote beside its memory-ranges.
+func stopSnapHotList(snapDir string) func() ([]byte, error) {
+	return func() ([]byte, error) { return os.ReadFile(filepath.Join(snapDir, "memory-hot")) }
+}
+
+// templateHotList reads a template capture's wake-up list: not a memory-hot
+// beside its memory-ranges (its builder was cold-booted, so CH never wrote
+// one), but the one its first warm restore on this host recorded,
+// memory-hot.<identity> (template_hot.go), refined by later ones
+// (template_hot_refine.go). A burst capture (cpu_burst.go) records its own:
+// its guest's layout is not its base capture's. Read with no symlink followed,
+// as template_hot.go reads it.
+func templateHotList(snapDir string) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		id, err := templateHotIdentity(snapDir)
+		if err != nil {
+			return nil, err
+		}
+		return readNoFollow(templateHotListPath(snapDir, id), hotRecordMaxBytes)
+	}
+}
+
+// hotWarmRunsOf is hotWarmRuns for the list read by hot.
+func hotWarmRunsOf(hot func() ([]byte, error), snapDir string, fileSize int64) ([][2]int64, int64, error) {
+	data, err := hot()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -322,29 +350,51 @@ func warmStopSnapMemorySync(sandboxID, snapDir string, budget time.Duration) (re
 // image is used at all, and a resume that turns into a cold boot must not keep
 // the disk busy reading an image it discarded.
 func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration, cancel <-chan struct{}) (read int64, residentBefore float64, skipped string) {
+	read, residentBefore, skipped, _ = warmMemorySync(sandboxID, snapDir, stopSnapHotList(snapDir), budget, cancel)
+	return read, residentBefore, skipped
+}
+
+// warmTemplateMemorySync is the sync warm of a template capture's image before
+// a restore of it (restoreCloneFrom). With PT_RESUME_SYNC_WARM_HOT=1 its hot
+// plan is the template's own wake-up list (templateHotList): a cold image
+// reads the pages its guest wakes on, not every data byte, and an async
+// WILLNEED (at the idle I/O class) then brings in the rest, as a resume of a
+// stop-snap does. Without a list yet (the image's first warm restore on this
+// host records it) it reads every data byte, as before.
+func warmTemplateMemorySync(sandboxID, snapDir string, budget time.Duration) (read int64, residentBefore float64, skipped string) {
+	read, residentBefore, skipped, mode := warmMemorySync(sandboxID, snapDir, templateHotList(snapDir), budget, nil)
+	if mode == "hot" && read > 0 {
+		warmStopSnapMemoryAsync(sandboxID, snapDir)
+	}
+	return read, residentBefore, skipped
+}
+
+// warmMemorySync is the sync warm of snapDir's memory-ranges, its hot plan
+// from the list hot reads. mode is the plan it took: "hot" or "data".
+func warmMemorySync(sandboxID, snapDir string, hot func() ([]byte, error), budget time.Duration, cancel <-chan struct{}) (read int64, residentBefore float64, skipped, mode string) {
 	residentBefore = -1
 	if budget <= 0 {
-		return 0, residentBefore, "disabled"
+		return 0, residentBefore, "disabled", ""
 	}
 	f, err := os.Open(filepath.Join(snapDir, "memory-ranges"))
 	if err != nil {
-		return 0, residentBefore, "no image"
+		return 0, residentBefore, "no image", ""
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil || fi.Size() <= 0 {
-		return 0, residentBefore, "empty image"
+		return 0, residentBefore, "empty image", ""
 	}
 	exts, dataBytes := dataExtents(int(f.Fd()), fi.Size())
 	if dataBytes <= 0 {
-		return 0, residentBefore, "no data extents"
+		return 0, residentBefore, "no data extents", ""
 	}
 	// The plan: every data extent in syncWarmChunk pieces, or (hot-only) the
 	// runs memory-hot names.
 	var plan [][2]int64
-	mode := "data"
+	mode = "data"
 	if stopSnapHotWarmOn() {
-		if runs, hb, herr := hotWarmRuns(snapDir, fi.Size()); herr == nil && hb < dataBytes/2 {
+		if runs, hb, herr := hotWarmRunsOf(hot, snapDir, fi.Size()); herr == nil && hb < dataBytes/2 {
 			plan, mode = runs, "hot"
 		} else if herr != nil {
 			log.Printf("[host-agent] %s: hot-only warm not used (%v); warming every data byte", sandboxID, herr)
@@ -367,13 +417,13 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 		residentBefore = residentDataSample(f, exts, dataBytes)
 	}
 	if residentBefore >= syncWarmHotFrac {
-		return 0, residentBefore, "hot"
+		return 0, residentBefore, "hot", mode
 	}
 	// The same memory-pressure guard as the async warm: never pull in more than
 	// half of MemAvailable, and nothing on a host already tight.
 	limit := readaheadBudget(dataBytes, memAvailableBytes())
 	if limit <= 0 {
-		return 0, residentBefore, "memory tight"
+		return 0, residentBefore, "memory tight", mode
 	}
 	if plan == nil {
 		for _, e := range exts {
@@ -435,7 +485,7 @@ func warmStopSnapMemorySyncUntil(sandboxID, snapDir string, budget time.Duration
 	}
 	log.Printf("[perf] %s memWarmSync mode=%s read=%dMiB of data=%dMiB (resident before %.0f%%) in %dms budget=%dms",
 		sandboxID, mode, read>>20, dataBytes>>20, 100*residentBefore, time.Since(t0).Milliseconds(), budget.Milliseconds())
-	return read, residentBefore, skipped
+	return read, residentBefore, skipped, mode
 }
 
 // isClosed reports whether ch is closed; a nil channel never is.

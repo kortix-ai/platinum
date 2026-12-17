@@ -91,7 +91,7 @@ func TestRestoreVMInPlaceFailureKeepsTheDisk(t *testing.T) {
 			restoreVMLaunch.waitCHAPIReady = func(string, string, string, int) error { return tc.apiWait }
 
 			withVMs(t, nil, func() {
-				_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", nil)
+				_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", 0, nil)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("restoreVM error = %v, want one containing %q", err, tc.wantErr)
 				}

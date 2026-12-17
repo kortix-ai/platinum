@@ -1705,6 +1705,11 @@ func register() (string, error) {
 			// control plane drops the key at every register, so an agent rolled
 			// back below it stops being sent burst captures.
 			"cpuBurstV": cpuBurstWireVersion,
+			// sandbox.clone of a disk-only snapshot boots at the command's ramMb
+			// (restoreVM diskRamMb): the control plane books a copy of a burst
+			// RAM sandbox at the RAM it asked for only on a host that says so,
+			// and drops the key at every register, as cpuBurstV.
+			"diskCloneRamV": diskCloneRamWireVersion,
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -3505,7 +3510,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, 0, p.Egress)
 		if err != nil {
 			volAbortBoot(p.SandboxID)
 			errMsg = err.Error()
@@ -3556,8 +3561,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// Memory: a new sandbox from the memory image of the STOPPED source's
 			// last stop (POST /:id/fork {memory: true}, memclone.go), not a disk
 			// snapshot: the source's processes continue in the clone.
-			Memory  bool              `json:"memory,omitempty"`
-			Cpu     int               `json:"cpu,omitempty"`
+			Memory bool `json:"memory,omitempty"`
+			Cpu    int  `json:"cpu,omitempty"`
+			// RamMb: a memory clone's guest RAM; on a disk copy, the RAM its
+			// cold boot gets in place of the snapshot's (restoreVM diskRamMb).
 			RamMb   int               `json:"ramMb,omitempty"`
 			EnvVars map[string]string `json:"envVars,omitempty"`
 		}
@@ -3574,7 +3581,9 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			break
 		}
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress)
+		// RamMb on a disk copy: the RAM it boots at (restoreVM diskRamMb), named only
+		// to an agent that advertises diskCloneRamV.
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}

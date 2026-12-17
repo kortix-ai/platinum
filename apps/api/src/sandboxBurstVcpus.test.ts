@@ -124,12 +124,12 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   const restorePayload = src.slice(at, src.indexOf('[COLD_FALLBACK_KEY]', at));
   expect(restorePayload).toContain('templateName: burst?.snapshotName ?? cfg!.snapshotName');
   expect(restorePayload).toContain('...(burst?.vcpus ? { cpuMax: burst.vcpus } : {}),');
-  // The restore keeps the asked cpu (billing and placement are untouched) and the guest's RAM (burst RAM's, or the ask).
-  expect(restorePayload).toContain('cpu: body.cpu, ramMb: placeRamMb');
+  // The restore keeps the asked cpu (billing and placement are untouched) and the guest's RAM (a landed burst RAM's, or the ask).
+  expect(restorePayload).toContain('cpu: body.cpu, ramMb: createRamMb');
   // A cold boot (the create's own, and a restore's cold fallback) asks for the grant's vCPUs.
   const cold = src.slice(src.indexOf('[COLD_FALLBACK_KEY]', at), src.indexOf('[COLD_FALLBACK_KEY]', at) + 4000);
   expect(cold).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
-  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: placeRamMb, diskGb: body.disk_gb, gpus: body.gpus,', at));
+  const createPayload = src.slice(src.indexOf(': { sandboxId: sbxId, cpu: body.cpu, ramMb: createRamMb, diskGb: body.disk_gb, gpus: body.gpus,', at));
   expect(createPayload.slice(0, 300)).toContain('...(coldBurstN ? { cpuMax: coldBurstN } : {}),');
   expect(src).toContain("coldBurstN = burstStormed ? 0 : burstColdPayloadFor(auth.orgId, tpl, body.cpu, body.gpus, runtime).cpuMax ?? 0;");
   // A resize's restart and a failed cold boot's retry boot the grant too.
@@ -138,7 +138,7 @@ test('the create sends the burst capture and its vCPUs on the restore_clone payl
   const rec = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   expect(rec).toContain('...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),');
   // Only a restore the host has the burst capture for, decided after useRestore.
-  const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && hostHasSnapshot'));
+  const gate = src.slice(src.indexOf('useRestore = restoreFlag && !!cfg && (hostHasSnapshot || !!landedRam)'));
   expect(gate.slice(0, 900)).toContain('if (useRestore && burstWant && hostHasBurst) {');
 });
 

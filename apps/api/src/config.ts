@@ -488,8 +488,9 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // Sandboxes: burst vCPUs for one org (sandboxBurstVcpusFor): a create of fewer vCPUs that restores a
   // stateful capture gets one taken at this many, charged and weighted as its own size. Unset = off.
   'sandboxBurstVcpus',
-  // Sandboxes: burst RAM for one org (sandboxBurstRamMbFor): a lone create of less RAM gets a guest of this many
-  // MiB, placed and admitted at it (sandboxes.burst_ram_mb), billed at what it asked. Unset = off.
+  // Sandboxes: burst RAM for one org (sandboxBurstRamMbFor): a lone create of less RAM that restores its template's
+  // capture taken at it gets a guest of this many MiB, placed and admitted at it (sandboxes.burst_ram_mb), billed at
+  // what it asked. A cold boot or a disk copy keeps the RAM it asked for. Unset = off.
   'sandboxBurstRamMb',
   // Browsers: burst vCPUs for one org's browsers (browserBurstVcpusFor): a browser restored from its platform
   // template's capture gets one taken at this many, charged, placed and weighted as its own size. Unset = off.
@@ -4407,9 +4408,12 @@ export const SANDBOX_BURST_RAM_MB_MAX = 16384;
 /**
  * One org's burst RAM: limits.org_overrides[org].sandboxBurstRamMb, or 0 (off: unset, out of range, or a config
  * read that fails). There is no global switch: it is a per-org grant. With M, a create of less than M MiB that is
- * not part of a create storm (sandboxBurstStormed) gets a guest of M MiB (seedBaker.ts burstRamMbForCreate): it is
- * placed on its host, admitted to the org's pool and counted in both at M (sandboxes.burst_ram_mb, scheduler.ts GUEST_RAM_SQL),
- * while its row's ram_mb and its bill keep the RAM it asked for. Never throws.
+ * not part of a create storm (sandboxBurstStormed) and restores its template's stateful capture taken at M on its
+ * host (seedBaker.ts burstRamMbForCreate, burstSnapshotConfigs) gets a guest of M MiB: it is placed on its host,
+ * admitted to the org's pool and counted in both at M (sandboxes.burst_ram_mb, scheduler.ts GUEST_RAM_SQL), while its
+ * row's ram_mb and its bill keep the RAM it asked for. A create that would cold-boot, and a disk copy of a burst
+ * sandbox (api/sandboxes.ts diskCopyRam), keep the RAM they asked for: a cold boot's kernel initialises all of its
+ * RAM. Never throws.
  */
 export function sandboxBurstRamMbFor(orgId: string | null | undefined): number {
   if (!orgId) return 0;

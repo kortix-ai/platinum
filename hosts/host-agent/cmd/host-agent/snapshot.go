@@ -247,7 +247,13 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //   - egress is the policy the control plane replayed into this command (the
 //     CLONE's own on the clone path), nil when it sent none. A parameter, not a
 //     lookup: see the note above applyEgressPolicyToTap.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire) (string, error) {
+//   - diskRamMb is the RAM a disk-only snapshot boots with when the command
+//     names one (sandbox.clone ramMb), 0 for the snapshot's own (snap-meta.json).
+//     A copy of a burst RAM sandbox (cpu_burst.go; the control plane's
+//     sandboxBurstRamMb) is named the RAM its source asked for: the snapshot
+//     recorded the guest's burst RAM, and a cold boot's kernel initialises all of
+//     it. A memory image's RAM is fixed in it, so it restores as it was.
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
@@ -297,12 +303,16 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		_ = json.Unmarshal(mb, &snapMeta)
 	}
 	if snapMeta.DiskOnly {
-		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, egress)
+		ramMb := snapMeta.RamMb
+		if diskRamMb > 0 {
+			ramMb = diskRamMb
+		}
+		ip, err := restoreVMLaunch.bootDisk(sandboxID, snapMeta.Cpu, ramMb, 0, 0, kernelPath, rootfsPath, vsockCid, egress)
 		if err != nil {
 			return "", fmt.Errorf("disk-only snapshot boot: %w", err)
 		}
-		log.Printf("[host-agent] sandbox %s restored DISK-ONLY from %s/%s (cold boot of snapshot disk, clone=%v ip=%s)",
-			sandboxID, srcSandbox, snapshotID, clone, ip)
+		log.Printf("[host-agent] sandbox %s restored DISK-ONLY from %s/%s (cold boot of snapshot disk, clone=%v ip=%s ram=%dMiB snapshot_ram=%dMiB)",
+			sandboxID, srcSandbox, snapshotID, clone, ip, ramMb, snapMeta.RamMb)
 		return ip, nil
 	}
 	// A memory image brings back only the devices its own config names, so
@@ -665,7 +675,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 var restoreVMLaunch = struct {
 	startCH        func(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error)
 	waitCHAPIReady func(sandboxID, apiSock, chLogPath string, chPid int) error
-}{startCH, waitCHAPIReady}
+	// bootDisk cold-boots a disk-only snapshot's disk (startVM).
+	bootDisk func(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, egress *egresspolicy.Wire) (string, error)
+}{startCH, waitCHAPIReady, startVM}
 
 // restoreVMFailTeardown stops a restore that failed with its hypervisor
 // launched. An in-place restore (sandbox.restore) runs in the jail of a STOPPED
@@ -845,6 +857,9 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	// it through its record: its release hands the capture back to root.
 	chownForRunningCH(v.apiSock, snapDir)
 
+	// With flags.guest_kvm, the guest's kvm module is loaded before its memory is
+	// captured, so every restore of it has /dev/kvm (guest_kvm.go templateCaptureKVM).
+	templateCaptureKVM(sandboxID, templateName)
 	// Pre-snapshot prep inside the guest (prepTemplateGuest): a sync, and unless the
 	// caller keeps the page cache, drop_caches and a zero-touch of free RAM. Best-effort.
 	prepTemplateGuest(sandboxID, keepPageCache)
@@ -1418,7 +1433,15 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// it in within templateRestoreWarmBudget, the resume path's sync warm with its memory guard.
 	tWarm := time.Now()
 	msCfg := tWarm.Sub(tTap).Milliseconds()
-	warmRead, warmResident, warmSkip := warmStopSnapMemorySyncUntil(sandboxID, snapDir, templateRestoreWarmBudget(), nil)
+	// A template's own wake-up list is its hot plan (warmTemplateMemorySync); a memory clone of a stopped
+	// sandbox (memclone.go) warms its image with the list CH wrote beside it, as its resume does.
+	warmSync := warmTemplateMemorySync
+	if !isTemplateSnapDir(snapDir) {
+		warmSync = func(id, dir string, budget time.Duration) (int64, float64, string) {
+			return warmStopSnapMemorySyncUntil(id, dir, budget, nil)
+		}
+	}
+	warmRead, warmResident, warmSkip := warmSync(sandboxID, snapDir, templateRestoreWarmBudget())
 	msWarm := time.Since(tWarm).Milliseconds()
 	if warmRead > 0 {
 		log.Printf("[host-agent] restore_clone %s: template image was %.0f%% resident; read %d MiB in %dms before the restore",

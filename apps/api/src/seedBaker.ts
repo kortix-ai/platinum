@@ -305,6 +305,10 @@ const burstResolved = new Map<string, SnapshotConfig>();
 // RAM is fixed in its image too, so a granted org's lone create of the template's size restores the template's
 // capture taken at M MiB (and at N vCPUs when it also has burst vCPUs: one image holds both, `-vcpu<N>-ram<M>`,
 // or `-ram<M>` alone). Unlike vCPUs, RAM is not overcommitted: that create is placed and admitted at M (sandboxes.ts).
+// The burst is that restore and nothing else: a create placed on a host without the capture, any other cold boot,
+// and a disk copy of a burst sandbox keep the RAM they asked for (a cold boot's kernel initialises all of its RAM).
+// Each capture records its own wake-up list on its first warm restore per host (host-agent template_hot.go): a
+// guest of M has another memory layout than the template's own capture, so the plain capture's list is no use to it.
 
 /** The snapshot name of `snapshotName`'s capture at `vcpus` vCPUs and `ramMb` MiB (each 0: the template's own). */
 export function burstSnapshotName(snapshotName: string, vcpus: number, ramMb = 0): string {
@@ -419,6 +423,21 @@ export function hostCanBurst(metadata: unknown): boolean {
   return typeof v === 'number' && v >= 1;
 }
 
+/** Does the host whose metadata this is hold the burst capture `name` and run burst VMs (hostCanBurst): what a
+ *  create needs to restore it. Its heartbeat's capture list (metadata.snapshotTemplates). */
+export function hostHasBurstCapture(metadata: unknown, name: string): boolean {
+  const snaps = (metadata as { snapshotTemplates?: unknown } | null | undefined)?.snapshotTemplates;
+  return hostCanBurst(metadata) && Array.isArray(snaps) && snaps.some((s: any) => s?.name === name);
+}
+
+/** A host whose agent boots a disk-only clone at the sandbox.clone command's ramMb (host-agent restoreVM, advertised
+ *  as metadata.diskCloneRamV): a disk copy of a burst RAM sandbox is booked at its source's ask there (api/sandboxes.ts
+ *  diskCopyRam). Register drops the key, so an agent rolled back below it loses it (hosts.ts). */
+export function hostBootsDiskCopyAtRam(metadata: unknown): boolean {
+  const v = (metadata as { diskCloneRamV?: unknown } | null | undefined)?.diskCloneRamV;
+  return typeof v === 'number' && v >= 1;
+}
+
 /** Burst captures given up after BURST_GIVE_UP_STRIKES unmet captures, by name: when. A burst capture runs the
  *  template's own capture condition at more vCPUs; one that keeps failing is left out (its creates restore the
  *  plain capture) for BURST_GIVE_UP_MS instead of costing an N-vCPU builder on every host every few minutes. */
@@ -441,9 +460,10 @@ export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: numbe
   return burstSnapshotName(snapshotName, v, burstRamMb > 0 ? burstRamMb : 0);
 }
 
-/** The guest RAM a create of `ramMb` MiB from `tpl` by `orgId` gets under its burst RAM grant (config.ts
+/** The guest RAM a create of `ramMb` MiB from `tpl` by `orgId` may get under its burst RAM grant (config.ts
  *  sandboxBurstRamMbFor): the grant's M when above ramMb, for a microVM without GPUs, never for a platform browser
- *  template (a browser keeps its size); 0 = no burst. The create gates it on a create storm itself. Never throws. */
+ *  template (a browser keeps its size); 0 = no burst. The create gates it on a create storm itself, and gets it only
+ *  by restoring the capture taken at M (api/sandboxes.ts BURST RAM). Never throws. */
 export function burstRamMbForCreate(
   orgId: string | null | undefined, tpl: { name?: string | null; orgId?: string | null } | null | undefined,
   ramMb: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm',

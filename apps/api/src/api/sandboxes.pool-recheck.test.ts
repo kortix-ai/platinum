@@ -102,10 +102,11 @@ test('clone and fork re-check the pool under the spawn lock before their sandbox
   for (const [path, r] of [['restoreSnapshotAsNewSandbox', shared], ['/:id/fork', route('/:id/fork')]] as const) {
     const tx = r.indexOf('db.transaction(async (tx) => {\n', r.indexOf('writeWithVsockCid('));
     expect(tx).toBeGreaterThan(-1);
-    const recheck = r.indexOf('await lockedPoolRecheck(tx, sbx);', tx);
+    // `src`: the source as the copy counts it (diskCopyRam: a disk copy of a burst RAM source at its ask).
+    const recheck = r.indexOf('await lockedPoolRecheck(tx, src);', tx);
     const ins = r.indexOf('tx.insert(sandboxes)', tx);
     expect({ path, recheckBeforeInsert: recheck > tx && recheck < ins }).toEqual({ path, recheckBeforeInsert: true });
-    // Its arguments may call (guestRamMb(sbx): a burst RAM source's guest RAM).
+    // Its arguments may call (guestRamMb(src): the copy's guest RAM).
     expect(r).toMatch(/await releaseCapacity\((?:[^()]|\([^()]*\))*\)\.catch\(\(\) => \{\}\);\n\s*(\/\/[^\n]*\n\s*)?if \(error instanceof PoolRefusedError\) return (\{ ok: false, res: )?c\.json\(/);
   }
   const fn = SRC.slice(SRC.indexOf('async function lockedPoolRecheck('), SRC.indexOf('async function lockedPoolRecheck(') + 800);
