@@ -79,7 +79,7 @@
       "kind": "ci",
       "commit": "2984f79d8a68a4e6a7c926cb1ca0ce5c8c7aef7b",
       "result": "pass",
-      "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race, go vet and gofmt clean; the apps/api tests above pass; the netns emulation above; two rounds of independent review (PASS, their should-fixes applied). The full cmd/host-agent package with -race on the first commit failed only TestVolSQLiteSet* (the same 5 fail on gh/main on this machine), a densify test that passed on rerun, and TestGuestIP6WiringFences, fixed in the next commit.",
+      "detail": "On this commit: the host-agent tests above pass under go1.26.10 with -race, go vet and gofmt clean; the apps/api tests above pass; the netns emulation above; two rounds of independent review (PASS, their should-fixes applied). The full cmd/host-agent package with -race on this commit fails only TestVolSQLiteSet* (the same 5 fail on gh/main on this machine) and a densify test that needs unfragmented free space (passes alone); tsc 0, infra/ci 141 pass, 189 giga test modules pass.",
       "source": "commands in tests[] and metrics[0]"
     }
   ],
