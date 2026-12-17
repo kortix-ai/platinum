@@ -53,7 +53,7 @@ import {
   S3ConfigError, contentTypeAllowed, corsFromXml, corsHeaders, corsRuleFor, corsToXml, lifecycleFromXml, lifecycleToXml, type S3Config,
 } from '../vol/s3Config';
 import {
-  MetadataTooLarge, forgetDeleted, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectsAfter, objectsWrittenBefore, recordObject,
+  MetadataTooLarge, forgetDeleted, forgetDeletedVolumesObjects, forgetIfVersion, forgetObjects, metaFromRequest, objectMeta, objectRecord, objectsAfter, objectsWrittenBefore, recordObject,
   type S3Checksum, type S3ObjectMeta,
 } from '../vol/s3Objects';
 import { grantAllowsMutation, grantReaches, isScopedAccessKey, parseVolumeS3AccessKey, scopedVolumeS3Secret, type VolumeS3Grant } from '../vol/s3Credentials';
@@ -1186,13 +1186,27 @@ async function metaOf(ctx: Ctx, path: string, st: Stat, bucket = ctx.bucket): Pr
   return vol ? objectMeta(vol.id, path, st.version) : null;
 }
 
+/**
+ * The call's key and its S3 record, read side by side: neither needs the
+ * other's answer, only their versions compared. A record of another version
+ * is read once more: a write of the key may have landed between the two.
+ */
+async function objectWithMeta(ctx: Ctx): Promise<{ o: Awaited<ReturnType<typeof objectAt>>; meta: S3ObjectMeta | null }> {
+  const record = ctx.volume().then(async (vol) => vol ? { volumeId: vol.id, r: await objectRecord(vol.id, (await storagePath(ctx, ctx.key)).path) } : null);
+  record.catch(() => {}); // the object's own refusal is the answer when both fail
+  const o = await objectAt(ctx, ctx.key);
+  if (o.folder) return { o, meta: null };
+  const got = await record;
+  if (!got?.r) return { o, meta: null };
+  return { o, meta: got.r.version === o.st.version ? got.r.meta : await objectMeta(got.volumeId, o.path, o.st.version) };
+}
+
 /** x-amz-checksum-<algo> and its type, as S3 answers them. Pure. */
 const checksumHeaders = (c: S3Checksum): Record<string, string> => ({ [`x-amz-checksum-${c.algo}`]: c.value, 'x-amz-checksum-type': c.type });
 
 async function getObject(ctx: Ctx, head: boolean): Promise<Response> {
-  const o = await objectAt(ctx, ctx.key);
+  const { o, meta } = await objectWithMeta(ctx);
   const etag = etagOf(o);
-  const meta = o.folder ? null : await metaOf(ctx, o.path, o.st);
   const headers: Record<string, string> = {
     etag, 'last-modified': httpDate(o.st.mtime), 'content-type': meta?.contentType ?? contentType(ctx.key, o.folder), 'accept-ranges': 'bytes',
     ...(meta?.headers ?? {}),
