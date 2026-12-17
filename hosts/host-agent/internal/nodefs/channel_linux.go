@@ -770,7 +770,7 @@ func (c *channel) pump() {
 		}
 		if full := c.takeRead(unique); full != nil {
 			putBuf(msg)
-			msg = smallCopy(full)
+			msg = full
 		}
 		if m := testMangleReply.Load(); m != nil {
 			(*m)(msg)
