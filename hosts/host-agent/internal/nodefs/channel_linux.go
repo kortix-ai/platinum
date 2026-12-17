@@ -101,8 +101,10 @@ type channel struct {
 	behindErr atomic.Uint64 // answered with an error the guest never saw
 
 	// reads holds the finished READ replies whose bytes did not go through
-	// go-fuse (rawFS.Read), by unique, until pump sends them.
-	reads map[uint64][]byte
+	// go-fuse (rawFS.Read), by unique, until pump sends them. writes holds
+	// the bytes of the WRITEs with go-fuse until rawFS.Write takes them.
+	reads  map[uint64][]byte
+	writes map[uint64][]byte
 
 	recvSeqA  atomic.Uint64 // copy of recvSeq for writers
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
@@ -185,6 +187,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.inflight = make(map[uint64]bool)
 	c.behind = make(map[uint64]behindReq)
 	c.reads = make(map[uint64][]byte)
+	c.writes = make(map[uint64][]byte)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -670,7 +673,14 @@ var pumpWrite = unix.Write
 // is retried, and any other failure ends the session, so the guest's
 // request fails with ENOTCONN instead of waiting forever for a reply no one
 // will send.
+//
+// A WRITE's bytes stay here for rawFS.Write: a message that large needs a
+// contiguous piece of kernel memory, and a host short of those would keep
+// the write waiting for one (see rawFS.Read).
 func (c *channel) toFuse(p []byte) {
+	if len(p) > writeInLen && binary.LittleEndian.Uint32(p[4:]) == opWrite {
+		p = c.putWrite(p)
+	}
 	backoff := time.Millisecond
 	for {
 		_, err := pumpWrite(c.pumpFd, p)
@@ -768,6 +778,9 @@ func (c *channel) pump() {
 			putBuf(msg)
 			continue
 		}
+		if b, ok := c.takeWrite(unique); ok {
+			putBuf(b) // go-fuse refused the WRITE without asking rawFS
+		}
 		if full := c.takeRead(unique); full != nil {
 			putBuf(msg)
 			msg = full
@@ -815,6 +828,35 @@ func (c *channel) putRead(unique uint64, msg []byte) {
 	c.qmu.Lock()
 	c.reads[unique] = msg
 	c.qmu.Unlock()
+}
+
+const (
+	opWrite    = 16                              // FUSE_WRITE
+	writeInLen = nodefswire.FuseInHeaderLen + 40 // fuse_in_header, fuse_write_in
+)
+
+// putWrite keeps the bytes of WRITE p for rawFS.Write and returns what
+// go-fuse gets: the request without them. p is still the caller's.
+func (c *channel) putWrite(p []byte) []byte {
+	// A buffer of its own, so the bytes start page aligned: a host fd
+	// opened O_DIRECT takes no others.
+	b := getBuf(len(p) - writeInLen)[:len(p)-writeInLen]
+	copy(b, p[writeInLen:])
+	c.qmu.Lock()
+	c.writes[binary.LittleEndian.Uint64(p[8:])] = b
+	c.qmu.Unlock()
+	head := append([]byte(nil), p[:writeInLen]...)
+	binary.LittleEndian.PutUint32(head, writeInLen)
+	return head
+}
+
+// takeWrite is the bytes putWrite kept for unique, the caller's now.
+func (c *channel) takeWrite(unique uint64) ([]byte, bool) {
+	c.qmu.Lock()
+	defer c.qmu.Unlock()
+	b, ok := c.writes[unique]
+	delete(c.writes, unique)
+	return b, ok
 }
 
 // takeRead is the reply putRead kept for unique, or nil.

@@ -770,6 +770,15 @@ func (r *rawFS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (fuse.
 	return fuse.ReadResultData(nil), fuse.OK
 }
 
+// Write gets the bytes from the channel, which kept them (channel.toFuse).
+func (r *rawFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (uint32, fuse.Status) {
+	if b, ok := r.s.ch.takeWrite(in.Unique); ok {
+		defer putBuf(b)
+		data = b
+	}
+	return r.RawFileSystem.Write(cancel, in, data)
+}
+
 func (r *rawFS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
 	start := r.s.attrStart()
 	return r.entry(start, r.RawFileSystem.Create(cancel, in, name, out), &out.EntryOut)

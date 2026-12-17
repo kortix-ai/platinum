@@ -58,3 +58,29 @@ func TestReadReplyNeedsNoBigSocketMessage(t *testing.T) {
 		t.Errorf("%d replies kept after they were sent", n)
 	}
 }
+
+// TestWriteNeedsNoBigSocketMessage is the same for the bytes of a WRITE on
+// their way to go-fuse.
+func TestWriteNeedsNoBigSocketMessage(t *testing.T) {
+	needFuse(t)
+	root := t.TempDir()
+	g := mountGuest(t, newTestHub(), Options{Root: root})
+	if _, err := os.Stat(g.mnt); err != nil { // INIT is answered
+		t.Fatal(err)
+	}
+	if err := unix.SetsockoptInt(g.sess.ch.pumpFd, unix.SOL_SOCKET, unix.SO_SNDBUF, 1); err != nil {
+		t.Fatal(err)
+	}
+	want := append(bytes.Repeat([]byte("0123456789abcde\n"), 3<<16), "tail"...)
+	if err := writeFile(g.path("f"), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "f")); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("the host has %d bytes (%v), want %d", len(got), err, len(want))
+	}
+	g.sess.ch.qmu.Lock()
+	defer g.sess.ch.qmu.Unlock()
+	if n := len(g.sess.ch.writes); n != 0 {
+		t.Errorf("the bytes of %d writes kept after they were made", n)
+	}
+}
