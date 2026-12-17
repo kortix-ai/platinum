@@ -46,7 +46,7 @@ async function hostRamSettled(want: number): Promise<number> {
   }
   return hostRam();
 }
-async function grant(ramMb: number | null, vcpus: number | null = null, pool: Record<string, number> = {}) {
+async function grant(ramMb: number | null, vcpus: number | null = null, pool: Record<string, unknown> = {}) {
   const base = saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {};
   await setConfig(K.ORG_OVERRIDES, { ...base, [org]: { tier: 'enterprise', inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000,
     spawnRatePerS: 1000, spawnBurst: 1000, spawnIpRatePerS: 1000, spawnIpBurst: 1000, ...pool,
@@ -149,6 +149,37 @@ for (const collapse of [false, true]) dbTest(`a granted org's lone create gets a
     'granted, skipWarmPool': { op: 'sandbox.create', templateName: undefined, ramMb: ASK, cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined, row: [ASK, null], host: ASK },
     'granted, an ask at the grant': { op: 'sandbox.create', templateName: undefined, ramMb: GRANT, cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined, row: [GRANT, null], host: GRANT },
     'not granted': { op: 'sandbox.restore_clone', templateName: plain, ramMb: ASK, cpu: 1, cpuMax: undefined, fallbackCpuMax: undefined, row: [ASK, null], host: ASK },
+  });
+});
+
+// Scoped to the default template (limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly): only a create of the
+// template the org's defaultTemplate names gets the burst RAM. A create of any other of its templates (its inline image
+// templates among them) restores the capture of its ask, with its burst vCPUs, on the same host with the same captures:
+// placed, admitted and booked at its ask.
+dbTest("scoped to the default template, only its creates get the burst RAM; another template's keep their ask and their burst vCPUs", async () => {
+  const plain = `stateful-${tpl}`, vcpu = `stateful-${tpl}-vcpu4`, both = `stateful-${tpl}-vcpu4-ram${GRANT}`;
+  const seen: Record<string, unknown> = {};
+  for (const [label, scope] of [
+    ['scoped, the template is the default', { sandboxBurstRamDefaultTemplateOnly: true, defaultTemplate: NAME }],
+    ['scoped, another template is the default', { sandboxBurstRamDefaultTemplateOnly: true, defaultTemplate: `${NAME}-default` }],
+    ['scoped, no default template', { sandboxBurstRamDefaultTemplateOnly: true }],
+    ['not scoped, another template is the default', { defaultTemplate: `${NAME}-default` }],
+  ] as const) {
+    await clearSandboxes();
+    await grant(GRANT, 4, { ...scope });
+    await inventory([plain, vcpu, both]);
+    const r = await create(); const body = await r.json() as any;
+    expect(r.status, `${label}: ${JSON.stringify(body)}`).toBe(201);
+    const cmd = await command(body.id);
+    const [row] = await pg`SELECT ram_mb, burst_ram_mb FROM sandboxes WHERE id = ${body.id}`;
+    seen[label] = { templateName: cmd.payload?.templateName, ramMb: cmd.payload?.ramMb, cpuMax: cmd.payload?.cpuMax,
+      row: [row.ram_mb, row.burst_ram_mb], host: await hostRamSettled(Math.max(row.ram_mb, row.burst_ram_mb ?? 0)) };
+  }
+  expect(seen).toEqual({
+    'scoped, the template is the default': { templateName: both, ramMb: GRANT, cpuMax: 4, row: [ASK, GRANT], host: GRANT },
+    'scoped, another template is the default': { templateName: vcpu, ramMb: ASK, cpuMax: 4, row: [ASK, null], host: ASK },
+    'scoped, no default template': { templateName: vcpu, ramMb: ASK, cpuMax: 4, row: [ASK, null], host: ASK },
+    'not scoped, another template is the default': { templateName: both, ramMb: GRANT, cpuMax: 4, row: [ASK, GRANT], host: GRANT },
   });
 });
 

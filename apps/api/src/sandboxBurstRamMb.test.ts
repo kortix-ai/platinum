@@ -10,11 +10,12 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   __setConfigValueForTest, burstRamOf, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY,
-  SANDBOX_BURST_RAM_MB_MAX, SANDBOX_BURST_RAM_MB_MIN, sandboxBurstOrgs, sandboxBurstRamMbFor,
+  SANDBOX_BURST_RAM_MB_MAX, SANDBOX_BURST_RAM_MB_MIN, sandboxBurstOrgs, sandboxBurstRamDefaultTemplateOnly, sandboxBurstRamMbFor,
 } from './config';
 import {
-  burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, hostBootsDiskCopyAtRam, hostHasBurstCapture,
-  isBurstCapture, isBurstCaptureOf, snapshotDropNames, staleBurstNames, statefulCfgFor,
+  BURST_UNLISTED_REBAKE_MS, burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, forgetUnlistedBurst,
+  hostBootsDiskCopyAtRam, hostHasBurstCapture, isBurstCapture, isBurstCaptureOf, isOrgDefaultTemplate, snapshotDropNames,
+  staleBurstNames, statefulCfgFor, __isBuiltForTests, __setBuiltForTests,
 } from './seedBaker';
 import { guestRamMb } from './scheduler';
 import { ALL_BROWSER_TEMPLATE_PREFIXES } from './browsers/image';
@@ -219,4 +220,91 @@ test('a burst capture is restored only from a host that holds it and runs burst 
   expect(sbx).toContain('const ramBurst = ramGrantMb > 0 && statefulMatch && !body.skipWarmPool && preparedMounts.length === 0 && heldMounts.length === 0');
   expect(sbx).toContain('const landedRam = ramBurst && hostHasBurstCapture(hostRow?.metadata, ramBurst.snapshotName) ? ramBurst : null;');
   expect(sbx).toContain('...(landedRam ? { burstRamMb: landedRam.ramMb } : {}),');
+});
+
+// limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly: the org's burst RAM for its default template's creates
+// only. Prod us-east 2026-12-17: an org granted 16384 MiB for a build bench on its default template had its image
+// creates (its own inline templates) restored at 16 GiB too, create to first exec 240 -> 297 ms.
+test('scoped to the default template: a patchable boolean, read as on only when true, carried to the seed baker', () => {
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('sandboxBurstRamDefaultTemplateOnly')).toBe(true);
+  const def = REGISTRY[K.ORG_OVERRIDES];
+  expect(configValidationError(def, { org_a: { sandboxBurstRamDefaultTemplateOnly: true } })).toBeNull();
+  expect(configValidationError(def, { org_a: { sandboxBurstRamDefaultTemplateOnly: 'yes' } })).toContain('sandboxBurstRamDefaultTemplateOnly must be a boolean');
+  __setConfigValueForTest(K.ORG_OVERRIDES, {
+    org_scoped: { sandboxBurstRamMb: 16384, sandboxBurstVcpus: 8, sandboxBurstRamDefaultTemplateOnly: true, defaultTemplate: 'node22-us' },
+    org_off: { sandboxBurstRamMb: 16384, sandboxBurstRamDefaultTemplateOnly: false },
+    org_vcpu: { sandboxBurstVcpus: 8, sandboxBurstRamDefaultTemplateOnly: true },
+  });
+  expect(sandboxBurstRamDefaultTemplateOnly('org_scoped')).toBe(true);
+  for (const o of ['org_off', 'org_x', null]) expect([o, sandboxBurstRamDefaultTemplateOnly(o)]).toEqual([o, false]);
+  // Carried only beside a RAM grant: a vCPU-only org has no burst RAM to scope.
+  expect(sandboxBurstOrgs()).toEqual([
+    { orgId: 'org_scoped', vcpus: 8, ramMb: 16384, defaultTemplate: 'node22-us', ramDefaultOnly: true },
+    { orgId: 'org_off', vcpus: 0, ramMb: 16384, defaultTemplate: null },
+    { orgId: 'org_vcpu', vcpus: 8, ramMb: 0, defaultTemplate: null },
+  ]);
+});
+
+test('scoped to the default template: only a create of the template its defaultTemplate names gets the burst RAM', () => {
+  const glob = { name: 'node22-us', orgId: null }, mine = { name: 'node22-us', orgId: 'org_s' };
+  const image = { name: 'img-3f9a1c', orgId: 'org_s' }, theirs = { name: 'node22-us', orgId: 'org_c' };
+  expect([isOrgDefaultTemplate('org_s', 'node22-us', glob), isOrgDefaultTemplate('org_s', 'node22-us', mine),
+    isOrgDefaultTemplate('org_s', 'node22-us', image), isOrgDefaultTemplate('org_s', 'node22-us', theirs),
+    isOrgDefaultTemplate('org_s', null, glob), isOrgDefaultTemplate(null, 'node22-us', glob)]).toEqual([true, true, false, false, false, false]);
+  __setConfigValueForTest(K.ORG_OVERRIDES, {
+    org_s: { sandboxBurstRamMb: 16384, sandboxBurstRamDefaultTemplateOnly: true, defaultTemplate: 'node22-us' },
+    org_nodefault: { sandboxBurstRamMb: 16384, sandboxBurstRamDefaultTemplateOnly: true },
+    org_all: { sandboxBurstRamMb: 16384, defaultTemplate: 'node22-us' },
+  });
+  const got = (org: string, t: { name: string; orgId: string | null } | null) => burstRamMbForCreate(org, t, 1024, 0);
+  expect([got('org_s', glob), got('org_s', mine), got('org_s', image), got('org_s', theirs), got('org_s', null)])
+    .toEqual([16384, 16384, 0, 0, 0]);
+  // No default template named: no template is the default, so none bursts its RAM.
+  expect(got('org_nodefault', glob)).toBe(0);
+  // Unscoped (the default): every template the grant covers, as before.
+  expect([got('org_all', glob), got('org_all', { ...image, orgId: 'org_all' })]).toEqual([16384, 16384]);
+});
+
+test('scoped to the default template: the seed baker takes no capture at the burst RAM of the org\'s other templates', () => {
+  const rows = [tpl('tpl_glob', 'node22-us', null), tpl('tpl_img', 'img-3f9a1c', 'org_b'), tpl('tpl_own', 'mine', 'org_b')];
+  const scoped = burstSnapshotConfigs(rows, [{ orgId: 'org_b', vcpus: 8, ramMb: 16384, defaultTemplate: 'node22-us', ramDefaultOnly: true }], statefulCfgFor);
+  // Its default template at both, and at its vCPUs alone; every other of its templates at its vCPUs only.
+  expect([...scoped.keys()].sort()).toEqual(['stateful-tpl_glob-vcpu8', 'stateful-tpl_glob-vcpu8-ram16384', 'stateful-tpl_img-vcpu8', 'stateful-tpl_own-vcpu8']);
+  expect(scoped.get('stateful-tpl_img-vcpu8')!.burstRamMb).toBeUndefined();
+  // RAM alone, scoped: the default template's capture at the RAM, nothing for the others.
+  const ramOnly = burstSnapshotConfigs(rows, [{ orgId: 'org_b', vcpus: 0, ramMb: 16384, defaultTemplate: 'node22-us', ramDefaultOnly: true }], statefulCfgFor);
+  expect([...ramOnly.keys()]).toEqual(['stateful-tpl_glob-ram16384']);
+  // Its own default template (not a global one) is its default too.
+  const ownDefault = burstSnapshotConfigs(rows, [{ orgId: 'org_b', vcpus: 0, ramMb: 16384, defaultTemplate: 'mine', ramDefaultOnly: true }], statefulCfgFor);
+  expect([...ownDefault.keys()]).toEqual(['stateful-tpl_own-ram16384']);
+  // Unscoped, as before: every template the grant covers at both.
+  const all = burstSnapshotConfigs(rows, [{ orgId: 'org_b', vcpus: 0, ramMb: 16384, defaultTemplate: 'node22-us' }], statefulCfgFor);
+  expect([...all.keys()].sort()).toEqual(['stateful-tpl_glob-ram16384', 'stateful-tpl_img-ram16384', 'stateful-tpl_own-ram16384']);
+});
+
+// A manual re-capture drops a template's burst captures on its host (seedBaker.ts dropBurstCapturesOn, the int test
+// seedBaker.recaptureBurst.int.test.ts) on whichever control plane took the request; only the region leader bakes, and
+// it holds each capture it baked or adopted as built for its life. One it holds whose host stops listing it is baked
+// again once it has stayed off the list for BURST_UNLISTED_REBAKE_MS, never on one beat's gap.
+test('a burst capture held as built but off its host\'s list for long enough is baked again; a brief gap is not', () => {
+  const k = 'host_u|stateful-tpl_x-vcpu8-ram16384';
+  expect(BURST_UNLISTED_REBAKE_MS).toBeGreaterThanOrEqual(120_000);
+  __setBuiltForTests(k, true);
+  const t0 = 1_000_000;
+  expect(forgetUnlistedBurst(k, false, t0)).toBe(false);
+  // Listed again within the window (a beat from before a bake overwrote its presence update): the clock restarts.
+  expect(forgetUnlistedBurst(k, true, t0 + 10_000)).toBe(false);
+  expect(forgetUnlistedBurst(k, false, t0 + BURST_UNLISTED_REBAKE_MS)).toBe(false);
+  expect(forgetUnlistedBurst(k, false, t0 + 2 * BURST_UNLISTED_REBAKE_MS - 1)).toBe(false);
+  expect(__isBuiltForTests(k)).toBe(true);
+  expect(forgetUnlistedBurst(k, false, t0 + 2 * BURST_UNLISTED_REBAKE_MS)).toBe(true);
+  expect(__isBuiltForTests(k)).toBe(false);
+  // Not held as built: nothing to forget, and no clock kept.
+  expect(forgetUnlistedBurst(k, false, t0 + 10 * BURST_UNLISTED_REBAKE_MS)).toBe(false);
+  // The maintain loop asks it of every burst capture, before it adopts the host's report or bakes.
+  const baker = read('seedBaker.ts');
+  const loop = baker.slice(baker.indexOf('const maintainCfg = async'));
+  const at = (x: string) => { const i = loop.indexOf(x); expect(i, x).toBeGreaterThan(0); return i; };
+  expect(at('isBurstCapture(cfg) && forgetUnlistedBurst(k, !!hostSnaps.get(hostId)?.has(cfg.snapshotName))'))
+    .toBeLessThan(at('snapshotsBuiltPerHost.set(k, true);'));
 });

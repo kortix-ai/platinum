@@ -496,6 +496,10 @@ export const ORG_OVERRIDE_PATCH_FIELDS = new Set([
   // capture taken at it gets a guest of this many MiB, placed and admitted at it (sandboxes.burst_ram_mb), billed at
   // what it asked. A cold boot or a disk copy keeps the RAM it asked for. Unset = off.
   'sandboxBurstRamMb',
+  // Sandboxes: that burst RAM for the creates of one org's default template only (sandboxBurstRamDefaultTemplateOnly):
+  // true = a create of any other template (its own, its inline image templates) keeps the RAM it asked for, and no
+  // capture at the burst RAM is taken of those. Unset = every template the grant covers.
+  'sandboxBurstRamDefaultTemplateOnly',
   // Browsers: burst vCPUs for one org's browsers (browserBurstVcpusFor): a browser restored from its platform
   // template's capture gets one taken at this many, charged, placed and weighted as its own size. Unset = off.
   'browserBurstVcpus',
@@ -4447,6 +4451,27 @@ function burstRamMbOf(v: unknown): number {
   return typeof v === 'number' && Number.isInteger(v) && v >= SANDBOX_BURST_RAM_MB_MIN && v <= SANDBOX_BURST_RAM_MB_MAX ? v : 0;
 }
 
+// sandboxBurstRamDefaultTemplateOnly: a boolean, patchable (the org-overrides PATCH).
+ORG_BOOL_FIELDS.add('sandboxBurstRamDefaultTemplateOnly');
+
+/**
+ * Is one org's burst RAM (sandboxBurstRamMbFor) for the creates of its default template only:
+ * limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly === true. Its default template is the one its
+ * defaultTemplate names (orgDefaultTemplate): a global template of that name or its own (seedBaker.ts
+ * isOrgDefaultTemplate); with no defaultTemplate, no template gets burst RAM. Every other create of the org (its own
+ * templates, its inline image templates) keeps the RAM it asked for, and the seed baker takes no capture at the
+ * burst RAM of those templates. Its burst vCPUs (sandboxBurstVcpus) are unchanged. Prod us-east 2026-12-17: an org
+ * granted 16384 MiB and 8 vCPUs for a build bench on its default template had its image creates restored at 16 GiB
+ * too, and their create to first exec went from 240 to 297 ms. Unset or false: every template the grant covers, as
+ * before. Never throws.
+ */
+export function sandboxBurstRamDefaultTemplateOnly(orgId: string | null | undefined): boolean {
+  if (!orgId) return false;
+  try {
+    return (cfgJson<Record<string, { sandboxBurstRamDefaultTemplateOnly?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.sandboxBurstRamDefaultTemplateOnly === true;
+  } catch { return false; }
+}
+
 /** The guest RAM a create of `ramMb` MiB gets under a burst RAM grant of `m` MiB: m when it is above ramMb, for a
  *  microVM without GPUs; 0 (no burst: the guest has ramMb) otherwise. */
 export function burstRamOf(m: number, ramMb: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm'): number {
@@ -4524,17 +4549,21 @@ export function browserBurstOrgs(): Array<{ orgId: string; vcpus: number; browse
 
 /**
  * Every org with burst vCPUs or burst RAM (0 for the one it lacks), with its default template's name
- * (orgDefaultTemplate; null when unset): what the seed baker captures a burst image of (seedBaker.ts
+ * (orgDefaultTemplate; null when unset), and ramDefaultOnly when its burst RAM is for that template only
+ * (sandboxBurstRamDefaultTemplateOnly): what the seed baker captures a burst image of (seedBaker.ts
  * burstSnapshotConfigs). Never throws.
  */
-export function sandboxBurstOrgs(): Array<{ orgId: string; vcpus: number; ramMb: number; defaultTemplate: string | null }> {
-  let all: Record<string, { sandboxBurstVcpus?: unknown; sandboxBurstRamMb?: unknown } | null> = {};
-  try { all = cfgJson<Record<string, { sandboxBurstVcpus?: unknown; sandboxBurstRamMb?: unknown } | null>>(K.ORG_OVERRIDES) || {}; } catch { return []; }
-  const out: Array<{ orgId: string; vcpus: number; ramMb: number; defaultTemplate: string | null }> = [];
+export function sandboxBurstOrgs(): Array<{ orgId: string; vcpus: number; ramMb: number; defaultTemplate: string | null; ramDefaultOnly?: true }> {
+  let all: Record<string, { sandboxBurstVcpus?: unknown; sandboxBurstRamMb?: unknown; sandboxBurstRamDefaultTemplateOnly?: unknown } | null> = {};
+  try { all = cfgJson<Record<string, { sandboxBurstVcpus?: unknown; sandboxBurstRamMb?: unknown; sandboxBurstRamDefaultTemplateOnly?: unknown } | null>>(K.ORG_OVERRIDES) || {}; } catch { return []; }
+  const out: Array<{ orgId: string; vcpus: number; ramMb: number; defaultTemplate: string | null; ramDefaultOnly?: true }> = [];
   for (const [orgId, entry] of Object.entries(all)) {
     const vcpus = burstVcpusOf(entry?.sandboxBurstVcpus);
     const ramMb = burstRamMbOf(entry?.sandboxBurstRamMb);
-    if (vcpus > 0 || ramMb > 0) out.push({ orgId, vcpus, ramMb, defaultTemplate: orgDefaultTemplate(orgId) });
+    if (vcpus > 0 || ramMb > 0) {
+      out.push({ orgId, vcpus, ramMb, defaultTemplate: orgDefaultTemplate(orgId),
+        ...(ramMb > 0 && entry?.sandboxBurstRamDefaultTemplateOnly === true ? { ramDefaultOnly: true as const } : {}) });
+    }
   }
   return out;
 }

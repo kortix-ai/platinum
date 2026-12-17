@@ -526,7 +526,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // edge-proxy timeout makes a synchronous response unreliable, so fire in the
     // background and return 202 immediately. Observe completion via the build
     // host's metadata.snapshotTemplates (name `stateful-<id>`) or CP logs.
-    void captureStatefulTemplate(id, host).then(
+    // Once it lands, the template's burst captures on that host are dropped and
+    // baked again from the current code (seedBaker.ts dropBurstCapturesOn): each
+    // is its own image, which this capture does not refresh.
+    void captureStatefulTemplate(id, host, { dropBurstCaptures: true }).then(
       (ok) => console.log(`[stateful-capture] ${id}: ${ok ? 'snapshot built' : 'failed / not eligible'}`),
       (e: any) => console.warn(`[stateful-capture] ${id}: ${e?.message ?? e}`),
     );
