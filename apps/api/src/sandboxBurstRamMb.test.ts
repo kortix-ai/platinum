@@ -91,7 +91,8 @@ test('the create wants burst RAM once, before any gate, under the burst vCPUs\' 
   expect(src).toContain(': { sandboxId: sbxId, cpu: body.cpu, ramMb: createRamMb, diskGb: body.disk_gb, gpus: body.gpus,');
   // A landed burst restores the capture taken at its RAM; the reservation's surplus of one that did not land goes back.
   expect(src).toContain('const burstWant = landedRam ? landedRam.snapshotName : cfg ? burstSnapshotFor(cfg.snapshotName, body.cpu, burstN) : null;');
-  expect(src).toContain('ramReleaseMb: placeRamMb - createRamMb };');
+  expect(src).toContain('ramReleaseMb: early === undefined ? 0 : ramSurplusMb };');
+  expect(src).toContain('if (ramSurplusMb > 0 && early === undefined) {');
   expect(src).toContain("fireForget('burst-ram release', releaseRamAboveLive(outcome.placement.hostId, outcome.ramReleaseMb));");
   // A cpu or ram_mb resize of a burst RAM sandbox is refused; its disk-only resize books and boots the guest's RAM.
   expect(src).toContain("'burst_ram_resize_unsupported'");

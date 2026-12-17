@@ -7497,6 +7497,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // transaction places again.
       const landedRam = ramBurst && hostHasBurstCapture(hostRow?.metadata, ramBurst.snapshotName) ? ramBurst : null;
       const createRamMb = landedRam?.ramMb ?? body.ram_mb;
+      // A reservation made in this transaction (no early one) holds its host row until the commit: its surplus goes
+      // back here, in the same transaction, so no recompute can see it in between. An early reservation's goes back
+      // after the commit (ramReleaseMb), where taking the host row's lock would hold up every create placing there.
+      const ramSurplusMb = placeRamMb - createRamMb;
+      if (ramSurplusMb > 0 && early === undefined) {
+        await releaseCapacity(placement.hostId, 0, ramSurplusMb, 0, 0, tx);
+      }
 
       // FAIL CLOSED on a host with no credential substitution layer.
       //
@@ -8242,7 +8249,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const inserted = plainInserted ? (await plainInserted)[0] : null;
       outcome = { kind: 'cold', sbxId, placement: terminalGates ? { ...placement, hostId: inserted!.hostId! } : placement, useRestore, placedPool: inserted?.placedPool ?? hostRow?.pool ?? placement.pool ?? null,
         hostRegion: inserted ? inserted.region : hostRow ? hostRow.region ?? null : undefined, exposures: insertExposures,
-        ramReleaseMb: placeRamMb - createRamMb };
+        ramReleaseMb: early === undefined ? 0 : ramSurplusMb };
       } finally {
         // Also drain a binding INSERT if snapshot/mount/policy construction
         // failed before enqueue; the original binding SQL error wins.
