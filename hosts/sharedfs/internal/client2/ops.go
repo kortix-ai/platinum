@@ -24,7 +24,13 @@ func (c *Client) createEntry(kind string, parent uint64, name string, mode, uid,
 type newContent struct {
 	data  []byte
 	mtime int64
+	// whole: the file is made with its content in the one transaction or
+	// not at all (errNotWhole): never an empty file the caller then fills
+	whole bool
 }
+
+// errNotWhole: nothing was made; the content could not go with the create.
+const errNotWhole = syscall.EOPNOTSUPP
 
 // createEntryWith is createEntry; nc (files only) is the new file's whole
 // content. In shared mode content of at most InlineMax bytes goes in the
@@ -66,6 +72,9 @@ func (c *Client) createEntryWith(kind string, parent uint64, name string, mode, 
 			withData = false
 		}
 	}
+	if nc != nil && nc.whole && !withData {
+		return nil, false, false, errNotWhole
+	}
 	ino, errno := c.allocIno()
 	if errno != 0 {
 		if withData {
@@ -91,7 +100,7 @@ func (c *Client) createEntryWith(kind string, parent uint64, name string, mode, 
 		req.Data, req.Size, req.Mtime = nc.data, int64(len(nc.data)), nc.mtime
 	}
 	r, errno := c.call(req)
-	if errno == syscall.EINVAL && withData && r != nil {
+	if errno == syscall.EINVAL && withData && r != nil && !nc.whole {
 		// refused, nothing done: by a metad that takes no content on a
 		// create, or for the request itself (a bad name). Once more
 		// without it; if that one is taken, two requests from now on

@@ -79,6 +79,30 @@ func (c *Client) LibCreateFrom(parent uint64, name string, mode uint32, mtimeNs 
 	return in.Ino, written, 0
 }
 
+// LibCreateWhole makes parent/name (O_EXCL) with data as its whole content
+// in one metad transaction: no reader ever sees it empty or partial.
+// ok false with errno 0: nothing was made, the content cannot go that way
+// (too long, the volume's budget); create and write it instead.
+func (c *Client) LibCreateWhole(parent uint64, name string, mode uint32, mtimeNs int64, data []byte) (in *wire2.Inode, ok bool, errno syscall.Errno) {
+	if len(data) > wire2.InlineMax || !c.cfg.NoLeases {
+		return nil, false, 0
+	}
+	in, _, wrote, errno := c.createEntryWith(wire2.OCreate, parent, name, mode, 0, 0, true, "", 0, &newContent{data: data, mtime: mtimeNs, whole: true})
+	if errno == errNotWhole {
+		return nil, false, 0
+	}
+	if errno != 0 {
+		return nil, false, errno
+	}
+	if !wrote { // a metad that takes no content on a create: fill it
+		if _, errno := c.LibWriteFrom(in.Ino, bytes.NewReader(data)); errno != 0 {
+			return nil, false, errno
+		}
+		in, errno = c.LibGetattr(in.Ino)
+	}
+	return in, errno == 0, errno
+}
+
 // LibWriteFile: open(O_WRONLY[|O_TRUNC]), write data at 0, close (publish).
 func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno {
 	fd, _ := c.file(ino)
