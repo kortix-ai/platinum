@@ -65,3 +65,19 @@ func TestDecodeVerifyEncodedChunkForms(t *testing.T) {
 		}
 	}
 }
+
+// A good chunk is hashed once: checking one allocates what one hash does.
+func TestDecodeVerifyHashesOnce(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x42}, ChunkSize)
+	sha := hexSHA(raw)
+	var sink string
+	one := testing.AllocsPerRun(20, func() { sink = hexSHA(raw) })
+	got := testing.AllocsPerRun(20, func() {
+		if _, err := DecodeVerifyEncodedChunk(sha, raw); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got != one || sink != sha {
+		t.Fatalf("checking a chunk allocates %v times, one hash %v", got, one)
+	}
+}
