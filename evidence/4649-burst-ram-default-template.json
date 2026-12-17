@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "burst-ram-default-template",
+  "pr": 4649,
+  "commit": "85fd8b36a0e6e2be7a0e1d4dbde9564abc8c07f8",
+  "claim": "Burst RAM scoped to an org's default template: its other templates restore at their ask (2048, not 8192 MB); a manual re-capture drops 2 stale burst captures for a re-bake.",
+  "metrics": [
+    {
+      "name": "guest RAM of a scoped org's lone create of a non-default template (8192 MB + 4 vCPU grant)",
+      "unit": "MB",
+      "before": 8192,
+      "after": 2048,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts case 'scoped, another template is the default' (Postgres 16, bun 1.4.2): the sandbox.restore_clone payload ramMb and hosts.ram_allocated_mb; with burstRamMbForCreate's scope line and burstSnapshotConfigs' scope reverted 8192 restoring -vcpu4-ram8192, with the change 2048 restoring -vcpu4 (cpuMax 4 kept)"
+    },
+    {
+      "name": "burst captures still listed on a host after an admin re-capture there",
+      "unit": "captures",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/seedBaker.recaptureBurst.int.test.ts case 'a manual re-capture drops ...' (Postgres 16, bun 1.4.2): hosts.metadata.snapshotTemplates and template.drop_snapshot host_commands after captureStatefulTemplate(tpl, host, { dropBurstCaptures: true }); with the drop disabled both stay listed and no drop is queued"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.burstRamMb.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/api/sandboxes.burstRamMb.int.test.ts (bun 1.4.2): 8 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scope reverted in seedBaker.ts: the scoped case fails: 'scoped, another template is the default' and 'scoped, no default template' restore -vcpu4-ram8192 at 8192 with burst_ram_mb 8192 and the host booked 8192 (want -vcpu4 at 2048, null, 2048)"
+    },
+    {
+      "id": "apps/api/src/seedBaker.recaptureBurst.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/seedBaker.recaptureBurst.int.test.ts (bun 1.4.2): 5 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with captureStatefulTemplate's drop disabled: 4 pass 1 fail: an admin re-capture leaves -vcpu8 and -vcpu8-ram16384 listed on its host with no template.drop_snapshot queued"
+    },
+    {
+      "id": "apps/api/src/sandboxBurstRamMb.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/sandboxBurstRamMb.test.ts ./src/sandboxBurstVcpus.test.ts ./src/config.validate.test.ts ./src/hostCommandPolicy.guestSrso.test.ts (bun 1.4.2): pass (13 in sandboxBurstRamMb.test.ts)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the scope reverted in seedBaker.ts: 11 pass 2 fail (burstRamMbForCreate gives 16384 to the org's image template; burstSnapshotConfigs bakes stateful-tpl_img-vcpu8-ram16384); on gh/main the file fails to load: config.ts exports no sandboxBurstRamDefaultTemplateOnly"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_burst_ram_scope.py::sandbox.burst_ram_default_template",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram_scope: 9 pass (the default template still bursts after its capture bakes, another template keeps its RAM, both settings put back as they were, a control plane that refuses the field or bursts another template fails; Skip on production or without the operator key). Live: the pre-prod gate's heavy tier.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against gh/main's control plane the check's first PATCH is refused (sandboxBurstRamDefaultTemplateOnly is not patchable) and it fails; test_another_template_that_bursts_fails models gh/main's unscoped burstRamMbForCreate and the check fails it: must keep the RAM it asked for"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "85fd8b36a0e6e2be7a0e1d4dbde9564abc8c07f8",
+      "result": "pass",
+      "detail": "On this commit, locally: tsc --noEmit exits 0; the 3 test files above plus seedBaker.owner, poolFence.background, sandboxes.burstRamCopy and orgOverridePatch int files pass on Postgres 16; verify/giga test_sandbox_burst_ram, test_sandbox_burst_ram_scope, test_benchmark_catalog, test_giga_cli, test_serial_pool and test_placement_prefer_hosts pass.",
+      "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=8192 bunx tsc --noEmit (bun 1.4.2)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev with this change: with the scope on, an image create's guest RAM and the default-template lone create's guest RAM; a manual re-capture's burst captures dropped and baked again",
+      "why": "Dev's control plane runs main until this merges; measured right after merge and posted on the PR"
+    },
+    {
+      "what": "Prod: the image create's first exec with the scope on",
+      "why": "needs a Production release and the operator's PATCH of the org's override"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "the release gate runs it on the release; sandbox.burst_ram_default_template is in its heavy tier"
+    }
+  ],
+  "rollback": "Unset limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly (no other org is affected), or revert the PR. No migration; the re-capture's drop only removes burst captures that the seed baker bakes again.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4649",
+    "https://github.com/kortix-ai/platinum/pull/4636",
+    "apps/api/src/seedBaker.ts",
+    "apps/api/src/api/admin.ts"
+  ]
+}
