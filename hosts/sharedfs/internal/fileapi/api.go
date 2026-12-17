@@ -104,6 +104,7 @@ type API struct {
 	httpBase string
 	hc       *http.Client
 	w        writers
+	ahead    chan struct{} // chunks held by read-ahead (readahead.go)
 	quit     chan struct{}
 }
 
@@ -118,13 +119,14 @@ func New(cfg Config) (*API, error) {
 		cfg.Idle = 2 * time.Minute
 	}
 	base := sfstls.HTTPBase(cfg.MetadHTTP, cfg.TLS != nil)
-	hc := &http.Client{Timeout: 120 * time.Second}
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	// one metad: keep what read-ahead uses open between chunks
+	tr := &http.Transport{DialContext: d.DialContext, MaxIdleConns: aheadMax, MaxIdleConnsPerHost: aheadMax, IdleConnTimeout: 90 * time.Second}
 	if cfg.TLS != nil {
-		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		hc.Transport = &http.Transport{DialContext: d.DialContext, DialTLSContext: cfg.TLS.DialTLS(d.DialContext, 0),
-			MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second}
+		tr.DialTLSContext = cfg.TLS.DialTLS(d.DialContext, 0)
 	}
-	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: hc, quit: make(chan struct{})}
+	hc := &http.Client{Transport: tr, Timeout: 120 * time.Second}
+	a := &API{cfg: cfg, httpBase: strings.TrimRight(base, "/"), hc: hc, ahead: make(chan struct{}, aheadMax), quit: make(chan struct{})}
 	go func() {
 		t := time.NewTicker(cfg.Idle / 4)
 		defer t.Stop()
