@@ -100,6 +100,10 @@ type channel struct {
 	behindN   atomic.Uint64 // taken
 	behindErr atomic.Uint64 // answered with an error the guest never saw
 
+	// reads holds the finished READ replies whose bytes did not go through
+	// go-fuse (rawFS.Read), by unique, until pump sends them.
+	reads map[uint64][]byte
+
 	recvSeqA  atomic.Uint64 // copy of recvSeq for writers
 	ackedRecv atomic.Uint64 // last request Seq acknowledged to the guest
 	ackKick   chan struct{}
@@ -180,6 +184,7 @@ func (c *channel) init(s *Session, fuseFd, pumpFd int) {
 	c.queued = make(map[uint64]bool)
 	c.inflight = make(map[uint64]bool)
 	c.behind = make(map[uint64]behindReq)
+	c.reads = make(map[uint64][]byte)
 	c.ackKick = make(chan struct{}, 1)
 	c.wg.Add(2)
 	go c.pump()
@@ -763,6 +768,10 @@ func (c *channel) pump() {
 			putBuf(msg)
 			continue
 		}
+		if full := c.takeRead(unique); full != nil {
+			putBuf(msg)
+			msg = smallCopy(full)
+		}
 		if m := testMangleReply.Load(); m != nil {
 			(*m)(msg)
 		}
@@ -795,6 +804,26 @@ func (c *channel) pump() {
 		}
 		c.s.emit(msg)
 	}
+}
+
+// putRead keeps msg, the whole reply to READ unique, for pump to send when
+// go-fuse answers it. It takes ownership of msg (a pooled buffer).
+func (c *channel) putRead(unique uint64, msg []byte) {
+	binary.LittleEndian.PutUint32(msg[0:], uint32(len(msg)))
+	binary.LittleEndian.PutUint32(msg[4:], 0)
+	binary.LittleEndian.PutUint64(msg[8:], unique)
+	c.qmu.Lock()
+	c.reads[unique] = msg
+	c.qmu.Unlock()
+}
+
+// takeRead is the reply putRead kept for unique, or nil.
+func (c *channel) takeRead(unique uint64) []byte {
+	c.qmu.Lock()
+	defer c.qmu.Unlock()
+	msg := c.reads[unique]
+	delete(c.reads, unique)
+	return msg
 }
 
 // takeReady takes the queued requests that may go to go-fuse now, within
