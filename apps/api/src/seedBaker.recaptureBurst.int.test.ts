@@ -155,6 +155,24 @@ dbTest("the drop waits for that host's restores of a burst capture, with it off 
   }
 });
 
+dbTest('a burst capture baked again while the drop waited (a leader that did not hold it) is kept, not dropped', async () => {
+  await pg!`DELETE FROM host_commands WHERE host_id IN (${HOST}, ${OTHER})`;
+  await hostReady(HOST, [base(), vcpu(), both()]);
+  __setBurstDropWaitsForTests({ gapMs: 400, maxWaitMs: 0, pollMs: 20 });
+  try {
+    const run = dropBurstCapturesOn(HOST, base());
+    await Bun.sleep(100);
+    // The leader's builder for -vcpu8 reaches its capture during the drop's wait.
+    await pg!`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+              VALUES (${`cmd_recap_snap_${process.pid}`}, ${HOST}, ${`sbx_recap_b_${process.pid}`}, 'template.snapshot',
+                      ${pg!.json({ sandboxId: `sbx_recap_b_${process.pid}`, templateName: vcpu() })}::jsonb, 'in_progress', now())`;
+    expect(await run).toEqual([both()]);
+    expect(await drops(HOST)).toEqual([[both(), BURST_RECAPTURE_DROP_REASON]]);
+  } finally {
+    __setBurstDropWaitsForTests({ gapMs: 0, maxWaitMs: 0, pollMs: 20 });
+  }
+});
+
 dbTest('the admin capture endpoint asks for the drop', async () => {
   const src = readFileSync(join(import.meta.dir, 'api', 'admin.ts'), 'utf8');
   expect(src).toContain('void captureStatefulTemplate(id, host, { dropBurstCaptures: true })');

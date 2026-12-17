@@ -54,7 +54,8 @@ class FakeCtx:
             self.n += 1
             sid = f"sbx_T{self.n}"
             grant = self.entry.get(b.FIELD)
-            covered = not (self.scoped and self.entry.get(c.SCOPE) is True) or self.entry.get("defaultTemplate") == self.name
+            covered = not (self.scoped and self.entry.get(c.SCOPE) is True) \
+                or str(self.entry.get("defaultTemplate")).lower() == self.name.lower()
             baked = self.stateful and self.host_reads >= self.baked_after
             self.burst[sid] = bool(grant and grant > self.asked and covered and baked)
             return 201, {"id": sid, "state": "running"}, 5
@@ -133,6 +134,21 @@ class BurstRamScopeCheck(unittest.TestCase):
         _, err = self.run_with(ctx)
         self.assertIsNone(err)
         self.assertEqual(ctx.metrics["burst_ram_scope_other_memtotal_mb"], 990)
+
+    def test_an_org_naming_no_default_keeps_its_ram_then_names_it_and_bursts_and_all_is_put_back(self):
+        ctx = FakeCtx(self.admin, entry={}, baked_after=1)
+        _, err = self.run_with(ctx)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.patches, [{"set": {b.FIELD: b.BURST_MB, c.SCOPE: True}}, {"set": {"defaultTemplate": "node22-us"}},
+                                       {"unset": ["defaultTemplate", b.FIELD, c.SCOPE]}])
+        self.assertEqual((ctx.metrics["burst_ram_scope_other_memtotal_mb"], ctx.metrics["burst_ram_scope_default_memtotal_mb"]), (990, 3990))
+        self.assertEqual(ctx.entry, {})
+
+    def test_a_default_named_in_another_case_is_the_default(self):
+        ctx = FakeCtx(self.admin, entry={"defaultTemplate": "Node22-US"})
+        _, err = self.run_with(ctx)
+        self.assertIsNone(err)
+        self.assertEqual(ctx.metrics["burst_ram_scope_default_memtotal_mb"], 3990)
 
     def test_another_template_that_bursts_fails(self):
         # A control plane that reads the grant without its scope (gh/main's burstRamMbForCreate): the lone create of a

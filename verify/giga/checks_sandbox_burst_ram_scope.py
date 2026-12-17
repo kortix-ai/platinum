@@ -7,12 +7,13 @@ image templates among them) keeps the RAM it asked for, and the seed baker takes
 
 sandbox.burst_ram_default_template, off production and with the target's operator credential only, grants the check's
 own org BURST_MB with the scope on in one PATCH (a control plane without the scope refuses the field as not
-patchable), then makes one create naming no template and no size. When its template has a stateful capture and is the
-one the org's defaultTemplate names, the check waits for its capture at BURST_MB on a host, and a lone create must run
-a guest of about BURST_MB. When the org's defaultTemplate does not name it (the environment's default, an org naming
-none), the lone create must keep its own RAM. A cold boot keeps its RAM either way. The grant and the scope are put
-back as they were (the undo is built before the PATCH and retried). Serial, as sandbox.burst_ram: the grant changes
-every create of the org while it is on.
+patchable), then makes one create naming no template and no size. When its template has a stateful capture and the
+org's defaultTemplate does not name it (the environment's default for an org naming none), the lone create must keep
+its own RAM; an org naming none then has that template named its defaultTemplate. Once its template is the one the
+org's defaultTemplate names, the check waits for its capture at BURST_MB on a host, and a lone create must run a guest
+of about BURST_MB. A cold boot keeps its RAM either way. The grant, the scope and the default are put back as they
+were (the undo is built before the PATCH and retried). Serial, as sandbox.burst_ram: the grant changes every create
+of the org while it is on.
 """
 import gutil as g
 import checks_sandbox_burst_ram as b
@@ -33,14 +34,20 @@ def _own_entry(ctx, admin, org):
     return entry if isinstance(entry, dict) else {}
 
 
+def _names_default(default_name, tid, name):
+    """Does the org's defaultTemplate name this template, as a create naming none looks it up (any case, or its id)?"""
+    return default_name is not None and (tid == default_name or (name or "").lower() == default_name.lower())
+
+
 def _template_name(ctx, tid):
     code, t, _ = ctx.req("GET", f"/v1/templates/{g.q(tid)}", timeout=30)
     return t.get("name") if code == 200 and isinstance(t, dict) else None
 
 
 def _undo_body(entry):
-    """The PATCH that puts the grant and the scope back as `entry` had them."""
-    put, drop = {}, []
+    """The PATCH that puts the grant, the scope and the default template back as `entry` had them (the check names a
+    default template only for an org that has none)."""
+    put, drop = {}, ([] if isinstance(entry.get("defaultTemplate"), str) else ["defaultTemplate"])
     old_grant = entry.get(b.FIELD)
     old_scope = entry.get(SCOPE)
     for field, old in ((b.FIELD, old_grant if isinstance(old_grant, int) and not isinstance(old_grant, bool) else None),
@@ -83,18 +90,27 @@ def sandbox_burst_ram_default_template(ctx):
             raise Skip(f"the org's default create has {asked} MB, not below the grant's {b.BURST_MB}: nothing to burst")
         stateful, tid = b._template_stateful(ctx, sb)
         name = _template_name(ctx, tid) if tid else None
-        is_default = default_name is not None and name == default_name
+        is_default = _names_default(default_name, tid, name)
         ctx.metric("burst_ram_scope_template_is_default", is_default)
-        if not stateful:
-            b._keeps_own_ram(sid, sb, mem, asked, f"a lone cold boot of {asked} MB under a scoped {b.BURST_MB} MB grant")
-            ctx.note(f"the org's default create ({tid}) has no stateful capture: checked that a cold boot keeps its RAM")
-            ctx.delete(sid)
-        elif not is_default:
+        if stateful and not is_default:
             ctx.metric("burst_ram_scope_other_memtotal_mb", mem)
             b._keeps_own_ram(sid, sb, mem, asked, f"a lone create of {name or tid}, which the org's defaultTemplate "
                              f"({default_name or 'unset'}) does not name, under a {b.BURST_MB} MB grant scoped to it")
             ctx.delete(sid)
-        else:
+            if default_name is not None or not name:
+                ctx.note(f"the org's defaultTemplate {default_name!r} names another template than {tid}: checked only "
+                         f"that this one keeps its RAM")
+            else:
+                # The org names none: name this template its default, so its creates come under the scope.
+                b._patch(ctx, admin, org, {"set": {"defaultTemplate": name}})
+                request_pause(ctx, b.SETTLE_S)
+                sid, sb, mem, _ = b._lone_create(ctx)
+                is_default = True
+        if not stateful:
+            b._keeps_own_ram(sid, sb, mem, asked, f"a lone cold boot of {asked} MB under a scoped {b.BURST_MB} MB grant")
+            ctx.note(f"the org's default create ({tid}) has no stateful capture: checked that a cold boot keeps its RAM")
+            ctx.delete(sid)
+        elif is_default:
             if b._burst(sb) in (None, 0):
                 # Placed before the capture at BURST_MB was on its host: no burst, the ask's guest.
                 b._keeps_own_ram(sid, sb, mem, asked, "a create placed on a host without the capture at the grant's RAM")

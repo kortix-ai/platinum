@@ -14,8 +14,8 @@ import {
 } from './config';
 import {
   BURST_UNLISTED_REBAKE_MS, burstRamMbForCreate, burstSnapshotConfigs, burstSnapshotFor, burstSnapshotName, forgetUnlistedBurst,
-  hostBootsDiskCopyAtRam, hostHasBurstCapture, isBurstCapture, isBurstCaptureOf, isOrgDefaultTemplate, snapshotDropNames,
-  staleBurstNames, statefulCfgFor, __isBuiltForTests, __setBuiltForTests,
+  hostBootsDiskCopyAtRam, hostHasBurstCapture, isBurstCapture, isBurstCaptureOf, isOrgDefaultTemplate, pruneUnlistedBurst,
+  snapshotDropNames, staleBurstNames, statefulCfgFor, __isBuiltForTests, __setBuiltForTests,
 } from './seedBaker';
 import { guestRamMb } from './scheduler';
 import { ALL_BROWSER_TEMPLATE_PREFIXES } from './browsers/image';
@@ -251,6 +251,9 @@ test('scoped to the default template: only a create of the template its defaultT
   expect([isOrgDefaultTemplate('org_s', 'node22-us', glob), isOrgDefaultTemplate('org_s', 'node22-us', mine),
     isOrgDefaultTemplate('org_s', 'node22-us', image), isOrgDefaultTemplate('org_s', 'node22-us', theirs),
     isOrgDefaultTemplate('org_s', null, glob), isOrgDefaultTemplate(null, 'node22-us', glob)]).toEqual([true, true, false, false, false, false]);
+  // As a create naming no template looks its default up (templateLookup.ts): the name in any case, or the id.
+  expect([isOrgDefaultTemplate('org_s', 'Node22-US', glob), isOrgDefaultTemplate('org_s', 'tpl_g', { ...glob, id: 'tpl_g' }),
+    isOrgDefaultTemplate('org_s', 'tpl_g', { ...theirs, id: 'tpl_g' })]).toEqual([true, true, false]);
   __setConfigValueForTest(K.ORG_OVERRIDES, {
     org_s: { sandboxBurstRamMb: 16384, sandboxBurstRamDefaultTemplateOnly: true, defaultTemplate: 'node22-us' },
     org_nodefault: { sandboxBurstRamMb: 16384, sandboxBurstRamDefaultTemplateOnly: true },
@@ -301,10 +304,20 @@ test('a burst capture held as built but off its host\'s list for long enough is 
   expect(__isBuiltForTests(k)).toBe(false);
   // Not held as built: nothing to forget, and no clock kept.
   expect(forgetUnlistedBurst(k, false, t0 + 10 * BURST_UNLISTED_REBAKE_MS)).toBe(false);
-  // The maintain loop asks it of every burst capture, before it adopts the host's report or bakes.
+  // A clock of a key a tick did not look at (owner held, host gone, capture no longer wanted) is dropped: a later
+  // look after a long pause starts its own, and one beat's gap then never re-bakes a capture that is there.
+  __setBuiltForTests(k, true);
+  expect(forgetUnlistedBurst(k, false, t0)).toBe(false);
+  pruneUnlistedBurst(new Set());
+  expect(forgetUnlistedBurst(k, false, t0 + 10 * BURST_UNLISTED_REBAKE_MS)).toBe(false);
+  pruneUnlistedBurst(new Set([k]));
+  expect(forgetUnlistedBurst(k, false, t0 + 11 * BURST_UNLISTED_REBAKE_MS)).toBe(true);
+  // The maintain loop asks it of every burst capture at the tick's host read, before it adopts the host's report or
+  // bakes, and prunes the clocks after the tick.
   const baker = read('seedBaker.ts');
   const loop = baker.slice(baker.indexOf('const maintainCfg = async'));
   const at = (x: string) => { const i = loop.indexOf(x); expect(i, x).toBeGreaterThan(0); return i; };
-  expect(at('isBurstCapture(cfg) && forgetUnlistedBurst(k, !!hostSnaps.get(hostId)?.has(cfg.snapshotName))'))
+  expect(at('forgetUnlistedBurst(k, !!hostSnaps.get(hostId)?.has(cfg.snapshotName), tickAt)'))
     .toBeLessThan(at('snapshotsBuiltPerHost.set(k, true);'));
+  expect(at('pruneUnlistedBurst(burstLooked);')).toBeGreaterThan(at('await maintainCfg(cfg);'));
 });

@@ -313,10 +313,12 @@ const burstResolved = new Map<string, SnapshotConfig>();
 // other templates (its inline image templates among them) get their burst vCPUs only, `-vcpu<N>`, and their creates
 // keep the RAM they asked for (burstRamMbForCreate).
 
-/** Is `t` the org's default template: named as its defaultTemplate (orgDefaultTemplate), a global template or the
- *  org's own (another org's same-named template never)? None without a defaultTemplate. */
-export function isOrgDefaultTemplate(orgId: string | null | undefined, defaultTemplate: string | null, t: { name?: string | null; orgId?: string | null }): boolean {
-  return !!orgId && defaultTemplate != null && t.name === defaultTemplate && (t.orgId == null || t.orgId === orgId);
+/** Is `t` the org's default template: what its defaultTemplate (orgDefaultTemplate) names, as a create naming no
+ *  template looks it up (templateLookup.ts: its name in any case, or its id), a global template or the org's own
+ *  (another org's same-named template never)? None without a defaultTemplate. */
+export function isOrgDefaultTemplate(orgId: string | null | undefined, defaultTemplate: string | null, t: { id?: string | null; name?: string | null; orgId?: string | null }): boolean {
+  if (!orgId || defaultTemplate == null || !(t.orgId == null || t.orgId === orgId)) return false;
+  return (typeof t.name === 'string' && t.name.toLowerCase() === defaultTemplate.toLowerCase()) || (t.id != null && t.id === defaultTemplate);
 }
 
 /** The snapshot name of `snapshotName`'s capture at `vcpus` vCPUs and `ramMb` MiB (each 0: the template's own). */
@@ -481,7 +483,7 @@ export function burstSnapshotFor(snapshotName: string, cpu: number, vcpus: numbe
  *  (sandboxBurstRamDefaultTemplateOnly, isOrgDefaultTemplate); 0 = no burst. The create gates it on a create storm
  *  itself, and gets it only by restoring the capture taken at M (api/sandboxes.ts BURST RAM). Never throws. */
 export function burstRamMbForCreate(
-  orgId: string | null | undefined, tpl: { name?: string | null; orgId?: string | null } | null | undefined,
+  orgId: string | null | undefined, tpl: { id?: string | null; name?: string | null; orgId?: string | null } | null | undefined,
   ramMb: number, gpus: number | null | undefined, runtime: string | null | undefined = 'microvm',
 ): number {
   if (tpl && isPlatformBrowserTemplate(tpl)) return 0;
@@ -644,11 +646,11 @@ export function __setBurstDropWaitsForTests(w: Partial<typeof burstDropWaits>): 
  *  (template.drop_snapshot) and forgotten as built. Returns the names dropped. */
 export async function dropBurstCapturesOn(hostId: string, snapshotName: string): Promise<string[]> {
   const [row] = await db.execute(sql`
-    SELECT COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM ${hosts} WHERE id = ${hostId} LIMIT 1`) as any[];
+    SELECT COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps, now() AS t0 FROM ${hosts} WHERE id = ${hostId} LIMIT 1`) as any[];
   const snaps = typeof row?.snaps === 'string' ? JSON.parse(row.snaps) : row?.snaps;
   const names = new Set(staleBurstNames(snapshotName, snaps));
   for (const n of burstResolved.keys()) if (isBurstCaptureOf(n, snapshotName)) names.add(n);
-  const list = [...names];
+  let list = [...names];
   if (!list.length) return [];
   const started = Date.now();
   const unlist = () => db.execute(sql`
@@ -665,6 +667,14 @@ export async function dropBurstCapturesOn(hostId: string, snapshotName: string):
     await unlist();
     await Bun.sleep(burstDropWaits.pollMs);
   }
+  // One the leader baked again meanwhile (its capture began after this drop did: a leader that did not hold it as
+  // built) is the current code's already: kept, not dropped under it.
+  const fresh = new Set((await db.execute(sql`
+    SELECT DISTINCT payload->>'templateName' AS name FROM ${hostCommands}
+     WHERE host_id = ${hostId} AND op = 'template.snapshot' AND created_at >= ${row?.t0 ?? new Date()}
+       AND payload->>'templateName' IN (${sql.join(list.map((n) => sql`${n}`), sql`, `)})`) as any[]).map((r) => r.name as string));
+  list = list.filter((n) => !fresh.has(n));
+  if (!list.length) return [];
   await unlist();
   for (const name of list) {
     await enqueueHostCommand({ hostId, sandboxId: null, op: 'template.drop_snapshot', payload: { name, reason: BURST_RECAPTURE_DROP_REASON } });
@@ -1232,17 +1242,18 @@ function forgetBuilt(k: string): void {
   buildFailCount.delete(k);
 }
 
-/** host|burst capture this process holds as built while the host's reports do not list it: since when. */
+/** host|burst capture this process holds as built while the host's reports do not list it: the maintain tick (its
+ *  host read) that first saw it unlisted. Kept only for the keys the last tick looked at (pruneUnlistedBurst). */
 const burstUnlistedSince = new Map<string, number>();
 /** How long a burst capture held as built may be missing from its host's reports before it is baked again. Far above
  *  the reports' own lag (a host scans and beats every 5 s, and a beat from before a bake can overwrite its presence
  *  update), and above dropBurstCapturesOn's longest wait, while the host still has the capture and lists it. */
 export const BURST_UNLISTED_REBAKE_MS = 180_000;
 
-/** The maintain loop's look at a burst capture `k` (host|name) on this tick: `listed` = the host's report lists it.
- *  One held as built here and unlisted for BURST_UNLISTED_REBAKE_MS is forgotten, so this tick bakes it again: the
- *  drop after a manual re-capture (dropBurstCapturesOn) runs on whichever control plane took the request, and only
- *  the region leader bakes. Returns whether it was forgotten. */
+/** The maintain loop's look at a burst capture `k` (host|name) on the tick that read the hosts at `now`: `listed` =
+ *  that read lists it. One held as built here and unlisted on every tick for BURST_UNLISTED_REBAKE_MS is forgotten,
+ *  so this tick bakes it again: the drop after a manual re-capture (dropBurstCapturesOn) runs on whichever control
+ *  plane took the request, and only the region leader bakes. Returns whether it was forgotten. */
 export function forgetUnlistedBurst(k: string, listed: boolean, now = Date.now()): boolean {
   if (listed || !snapshotsBuiltPerHost.get(k)) { burstUnlistedSince.delete(k); return false; }
   const since = burstUnlistedSince.get(k);
@@ -1251,6 +1262,11 @@ export function forgetUnlistedBurst(k: string, listed: boolean, now = Date.now()
   burstUnlistedSince.delete(k);
   forgetBuilt(k);
   return true;
+}
+/** After a maintain tick: the unlisted clocks of the keys it did not look at (an owner held, a host no longer ready,
+ *  a capture given up or no longer wanted) are dropped, so a later look starts a clock of its own. */
+export function pruneUnlistedBurst(looked: ReadonlySet<string>): void {
+  for (const k of [...burstUnlistedSince.keys()]) if (!looked.has(k)) burstUnlistedSince.delete(k);
 }
 export function __setBuiltForTests(k: string, built: boolean): void {
   if (built) snapshotsBuiltPerHost.set(k, true); else snapshotsBuiltPerHost.delete(k);
@@ -1664,6 +1680,9 @@ async function maintainOnce(): Promise<void> {
   `);
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
   if (!hostIds.length) return;
+  // The burst captures this tick looks at, and when it read the hosts (forgetUnlistedBurst, pruneUnlistedBurst).
+  const tickAt = Date.now();
+  const burstLooked = new Set<string>();
   const hostSnaps = new Map<string, Set<string>>();
   const poolOfHost = (readyHosts as any[]).map((r) => ({ id: r.id as string, pool: (r.pool ?? null) as string | null }));
   const burstHosts = new Set((readyHosts as any[]).filter((r) => hostCanBurst({ cpuBurstV: r.cpu_burst_v })).map((r) => r.id as string));
@@ -1713,8 +1732,11 @@ async function maintainOnce(): Promise<void> {
         if (pageCache === 'skip') return;
         // A burst capture held as built that its host has stopped listing (dropped after a manual re-capture,
         // dropBurstCapturesOn, possibly by another control plane): baked again (forgetUnlistedBurst).
-        if (isBurstCapture(cfg) && forgetUnlistedBurst(k, !!hostSnaps.get(hostId)?.has(cfg.snapshotName))) {
-          console.log(`[seed-baker] ${cfg.snapshotName}@${hostId}: not on the host's list for ${BURST_UNLISTED_REBAKE_MS / 1000} s — baking it again`);
+        if (isBurstCapture(cfg)) {
+          burstLooked.add(k);
+          if (forgetUnlistedBurst(k, !!hostSnaps.get(hostId)?.has(cfg.snapshotName), tickAt)) {
+            console.log(`[seed-baker] ${cfg.snapshotName}@${hostId}: not on the host's list for ${BURST_UNLISTED_REBAKE_MS / 1000} s — baking it again`);
+          }
         }
         // Trust the host's reported inventory: if it already carries this
         // snapshot (heartbeat scan or event-driven completion update), don't
@@ -1784,6 +1806,7 @@ async function maintainOnce(): Promise<void> {
       }
     }),
   );
+  pruneUnlistedBurst(burstLooked);
 
   // Garbage-collect pool failed-start leftovers. Each warm-pool builder or
   // refill that fails leaves a row in 'failed-start' state with deleted_at
