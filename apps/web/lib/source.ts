@@ -121,7 +121,9 @@ export const source = loader(
           // The generated API pages sit in one folder under the "API reference" heading. With no meta file of its
           // own, Fumadocs named it after its directory: the sidebar read "API reference", then "Api".
           folder(node, folderPath) {
-            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle), root: true } : node;
+            // /docs/api itself (api-index.tsx) is no generated page, so the folder names it as its index: the sidebar
+            // shows the root folder that holds the current URL, and without this it fell back to the guides there.
+            return folderPath === 'api' ? { ...node, name: 'Endpoints', icon: createElement(BracketsAngle), root: true, index: { type: 'page', name: 'API reference', url: '/docs/api' } } : node;
           },
           // Each `---Group---` separator and the pages under it become one collapsible folder, closed by default;
           // the folder holding the current page opens itself.

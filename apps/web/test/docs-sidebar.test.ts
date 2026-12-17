@@ -137,7 +137,8 @@ const ICONS = Object.fromEntries(
 
 test('every icon a sidebar entry names exists, and no two entries share one', () => {
   assert.ok(Object.keys(ICONS).length > 20, 'DOC_ICONS parsed out of lib/source.ts');
-  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\), root: true \}/);
+  // its index is /docs/api: without it that page's sidebar showed the guides
+  assert.match(SOURCE, /folderPath === 'api' \? \{ \.\.\.node, name: 'Endpoints', icon: createElement\(BracketsAngle\), root: true, index: \{ type: 'page', name: 'API reference', url: '\/docs\/api' \} \}/);
   const owner = new Map<string, string>();
   for (const e of ALL) {
     if (!e.icon) continue;
