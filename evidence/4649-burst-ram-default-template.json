@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "burst-ram-default-template",
   "pr": 4649,
-  "commit": "85fd8b36a0e6e2be7a0e1d4dbde9564abc8c07f8",
+  "commit": "5ff6b8c7083b46eb0ddedbcc8738c86ea3c906ea",
   "claim": "Burst RAM scoped to an org's default template: its other templates restore at their ask (2048, not 8192 MB); a manual re-capture drops 2 stale burst captures for a re-bake.",
   "metrics": [
     {
@@ -36,10 +36,10 @@
     {
       "id": "apps/api/src/seedBaker.recaptureBurst.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/seedBaker.recaptureBurst.int.test.ts (bun 1.4.2): 5 pass",
+      "command": "cd apps/api && DATABASE_URL=a migrated Postgres 16 bun test ./src/seedBaker.recaptureBurst.int.test.ts (bun 1.4.2): 6 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with captureStatefulTemplate's drop disabled: 4 pass 1 fail: an admin re-capture leaves -vcpu8 and -vcpu8-ram16384 listed on its host with no template.drop_snapshot queued"
+      "without_change": "with captureStatefulTemplate's drop disabled: 5 pass 1 fail: an admin re-capture leaves -vcpu8 and -vcpu8-ram16384 listed on its host with no template.drop_snapshot queued"
     },
     {
       "id": "apps/api/src/sandboxBurstRamMb.test.ts",
@@ -52,7 +52,7 @@
     {
       "id": "verify/giga/checks_sandbox_burst_ram_scope.py::sandbox.burst_ram_default_template",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram_scope: 9 pass (the default template still bursts after its capture bakes, another template keeps its RAM, both settings put back as they were, a control plane that refuses the field or bursts another template fails; Skip on production or without the operator key). Live: the pre-prod gate's heavy tier.",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_burst_ram_scope: 11 pass (the default template bursts once its capture bakes, another keeps its RAM, an org naming no default gets one named, all put back, a control plane refusing the field or bursting another template fails). Live: the pre-prod gate's heavy tier.",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "against gh/main's control plane the check's first PATCH is refused (sandboxBurstRamDefaultTemplateOnly is not patchable) and it fails; test_another_template_that_bursts_fails models gh/main's unscoped burstRamMbForCreate and the check fails it: must keep the RAM it asked for"
@@ -61,7 +61,7 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "85fd8b36a0e6e2be7a0e1d4dbde9564abc8c07f8",
+      "commit": "5ff6b8c7083b46eb0ddedbcc8738c86ea3c906ea",
       "result": "pass",
       "detail": "On this commit, locally: tsc --noEmit exits 0; the 3 test files above plus seedBaker.owner, poolFence.background, sandboxes.burstRamCopy and orgOverridePatch int files pass on Postgres 16; verify/giga test_sandbox_burst_ram, test_sandbox_burst_ram_scope, test_benchmark_catalog, test_giga_cli, test_serial_pool and test_placement_prefer_hosts pass.",
       "source": "commands in tests[]; cd apps/api && NODE_OPTIONS=--max-old-space-size=8192 bunx tsc --noEmit (bun 1.4.2)"
@@ -81,7 +81,7 @@
       "why": "the release gate runs it on the release; sandbox.burst_ram_default_template is in its heavy tier"
     }
   ],
-  "rollback": "Unset limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly (no other org is affected), or revert the PR. No migration; the re-capture's drop only removes burst captures that the seed baker bakes again.",
+  "rollback": "Scope: unset limits.org_overrides[org].sandboxBurstRamDefaultTemplateOnly (no other org is affected). Re-capture drop: revert the PR; it has no switch, and an admin re-capture drops every grant's burst captures of that template on that host, which the seed baker bakes again. No migration.",
   "links": [
     "https://github.com/kortix-ai/platinum/pull/4649",
     "https://github.com/kortix-ai/platinum/pull/4636",
