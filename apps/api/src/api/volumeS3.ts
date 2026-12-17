@@ -42,7 +42,7 @@ import { VOLUME_ID_RE } from '../vol/paths';
 import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { isBackingPath, mappedName, mergeMappedKeys } from '../vol/s3MappedKeys';
-import { keyCmp, LIST_CALLS_MAX, listKeys, type DirEntry, type Lister } from '../vol/s3Listing';
+import { keyCmp, LIST_CALLS_MAX, listKeys, readAhead, type DirEntry, type Lister } from '../vol/s3Listing';
 import {
   BLOCK, MAX_PARTS, PartTooLarge, StagingUnavailable, createUpload, dropUpload, openUploads, partInfos, partStream, putPart, stagedBytes, uploadMeta, uploadStaged, validUploadId, volumeStagedExcept,
   type PartInfo,
@@ -1063,7 +1063,7 @@ async function listObjects(ctx: Ctx, v2: boolean): Promise<Response> {
   const keys = configOf(await liveVolume(ctx)).mapped_keys ?? [];
   const lister = volumeLister(ctx, resume?.a, new Set(keys.map(mappedName)));
   const query = { prefix, delimiter: delim === '/', after: after || undefined, max: Math.min(max, 1000) };
-  const files = await listKeys(lister, query);
+  const files = await listKeys(readAhead(lister), query);
   const page = keys.length ? await mergeMappedKeys(keys, files, query, lister.mapped) : files;
   const enc = (s: string) => (urlEnc ? encodeURIComponent(s).replace(/%2F/g, '/') : s);
   let out = `<ListBucketResult xmlns="${NS}">${el('Name', ctx.bucket)}${el('Prefix', enc(prefix))}`;
