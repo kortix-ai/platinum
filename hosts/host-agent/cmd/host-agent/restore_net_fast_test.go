@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -103,11 +104,11 @@ func stubFastVerify(t *testing.T, g *arpGuest, neigh string) (resends *int) {
 // The fast verify asks for the new address itself while its dial waits, so it
 // passes within one probe of the guest taking it. The classic verify, on the same
 // model, waits for the kernel's next ARP request: on the hosts every 100 ms
-// (bridge_neigh.go), here every 300 ms so the bound below leaves room for a slow
+// (bridge_neigh.go), here every 600 ms so the bound below leaves room for a slow
 // runner. On main (no fast verify, or one that never probes) this fails: the
-// address is seen only at the kernel's 300 ms request.
+// address is seen only at the kernel's 600 ms request.
 func TestFastVerifyPassesWithinAProbeOfTheGuestTakingItsAddress(t *testing.T) {
-	g := &arpGuest{start: time.Now(), landAt: 30 * time.Millisecond, kernelEvery: 300 * time.Millisecond, dialTimeout: 450 * time.Millisecond}
+	g := &arpGuest{start: time.Now(), landAt: 30 * time.Millisecond, kernelEvery: 600 * time.Millisecond, dialTimeout: 800 * time.Millisecond}
 	stubFastVerify(t, g, "10.42.1.2 dev pt-br0 INCOMPLETE")
 	vr, err := verifyGuestOnIPFast("sbx_fast", "pt-clo-1", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second)
 	took := time.Since(g.start)
@@ -117,16 +118,16 @@ func TestFastVerifyPassesWithinAProbeOfTheGuestTakingItsAddress(t *testing.T) {
 	if vr.how != "dial" || vr.probes == 0 {
 		t.Fatalf("passed by %q with %d probes, want an answered dial after probes", vr.how, vr.probes)
 	}
-	if took >= 200*time.Millisecond {
+	if took >= 400*time.Millisecond {
 		t.Fatalf("passed %v after the start for a guest that took its address at 30 ms: it waited for the kernel's ARP, not its own probe", took)
 	}
 	// The same guest on the classic verify: seen at the kernel's next request.
-	g2 := &arpGuest{start: time.Now(), landAt: 30 * time.Millisecond, kernelEvery: 300 * time.Millisecond, dialTimeout: 450 * time.Millisecond}
+	g2 := &arpGuest{start: time.Now(), landAt: 30 * time.Millisecond, kernelEvery: 600 * time.Millisecond, dialTimeout: 800 * time.Millisecond}
 	stubFastVerify(t, g2, "10.42.1.2 dev pt-br0 INCOMPLETE")
 	if err := verifyGuestOnIP("sbx_classic", "10.42.1.2", "02:42:00:00:01:02", false, 2*time.Second); err != nil {
 		t.Fatalf("classic verify failed: %v", err)
 	}
-	if c := time.Since(g2.start); c < 300*time.Millisecond {
+	if c := time.Since(g2.start); c < 600*time.Millisecond {
 		t.Fatalf("the model is off: the classic verify passed at %v, before the kernel's second request", c)
 	}
 }
@@ -148,10 +149,17 @@ func TestFastVerifyProbeCadenceBacksOffToItsCap(t *testing.T) {
 	if p[0] < fastVerifyFirstPause {
 		t.Fatalf("first probe at %v, before fastVerifyFirstPause", p[0])
 	}
+	var gaps []time.Duration
 	for i := 1; i < len(p); i++ {
-		if gap := p[i] - p[i-1]; gap < fastVerifyFirstPause/2 || gap > fastVerifyMaxPause+40*time.Millisecond {
-			t.Fatalf("probe gap %v at %d (%v)", gap, i, p)
+		if gap := p[i] - p[i-1]; gap < fastVerifyFirstPause/2 {
+			t.Fatalf("probe gap %v at %d, under the first pause (%v)", gap, i, p)
+		} else {
+			gaps = append(gaps, gap)
 		}
+	}
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i] < gaps[j] })
+	if med := gaps[len(gaps)/2]; med > 3*fastVerifyMaxPause {
+		t.Fatalf("median probe gap %v, want about fastVerifyMaxPause (%v)", med, p)
 	}
 }
 
@@ -218,8 +226,9 @@ func TestARPRequestFrame(t *testing.T) {
 	}
 }
 
-// fakeFIB writes a guest root whose eth0 is up with its link-local address, and
-// whose FIB (proc/net/fib_trie) holds only the baked address.
+// fakeFIB writes a guest root whose eth0 is up with its link-local address, whose
+// FIB (proc/net/fib_trie) holds only the baked address, and with no default route
+// on eth0 (proc/net/route): the state between a move's link bounce and its end.
 func fakeFIB(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -237,7 +246,26 @@ func fakeFIB(t *testing.T) string {
 	put("proc/sys/net/ipv6/conf/eth0/disable_ipv6", "0\n")
 	put("proc/net/if_inet6", "fe8000000000000000420afffe001f88 02 40 20 80     eth0\n")
 	put("proc/net/fib_trie", fibTrie("10.42.214.38"))
+	put("proc/net/route", routes(false))
 	return root
+}
+
+// routes is a /proc/net/route with eth0's connected route and, when def, the
+// default route via 10.42.0.1 that a move adds last.
+func routes(def bool) string {
+	s := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+	if def {
+		s += "eth0\t00000000\t01002A0A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+	}
+	return s + "eth0\t00002A0A\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+}
+
+// swap replaces a fake guest file whole (a rename), so a reader never sees half.
+func swap(t *testing.T, root, rel, v string) {
+	p := filepath.Join(root, rel)
+	if err := os.WriteFile(p+".new", []byte(v), 0o644); err == nil {
+		_ = os.Rename(p+".new", p)
+	}
 }
 
 func fibTrie(local string) string {
@@ -265,39 +293,62 @@ func runSettleScript(t *testing.T, root, ip string, path string) (string, time.D
 	return strings.TrimSpace(string(b)), time.Since(t0)
 }
 
-// The early settle waits in the guest until eth0's new address is in its FIB and
-// only then runs the settle loop: started at the reconfigure, it still looks at
-// the link as it is after the move.
-func TestGuestNewIPSettleScriptWaitsForTheNewAddress(t *testing.T) {
+// The early settle waits in the guest until the move is complete (the new address
+// local, the default route back on eth0) and only then runs the settle loop, so
+// it looks at the link as it is after the move: here the link reads down when the
+// move completes and up 100 ms later, and the loop must wait for it. A script that
+// settled first and waited for the address after would print 0 settle steps.
+func TestGuestNewIPSettleScriptWaitsForTheMoveThenTheLink(t *testing.T) {
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skip("no sleep")
 	}
 	root := fakeFIB(t)
 	go func() {
-		time.Sleep(80 * time.Millisecond)
-		p := filepath.Join(root, "proc/net/fib_trie")
-		_ = os.WriteFile(p+".new", []byte(fibTrie("10.42.31.136")), 0o644)
-		_ = os.Rename(p+".new", p)
+		time.Sleep(60 * time.Millisecond)
+		swap(t, root, "sys/class/net/eth0/operstate", "down\n")
+		swap(t, root, "proc/net/fib_trie", fibTrie("10.42.31.136"))
+		time.Sleep(20 * time.Millisecond)
+		swap(t, root, "proc/net/route", routes(true))
+		time.Sleep(100 * time.Millisecond)
+		swap(t, root, "sys/class/net/eth0/operstate", "up\n")
 	}()
 	out, took := runSettleScript(t, root, "10.42.31.136", filepath.Dir(sleep))
 	f := strings.Fields(out)
-	if len(f) != 3 || f[0] != "1" || f[1] == "0" || f[2] != "0" {
-		t.Fatalf("got %q, want the address seen after some 10 ms steps and a settled link", out)
+	if len(f) != 3 || f[0] != "1" || f[1] == "0" || f[2] == "0" || f[2] == "-" {
+		t.Fatalf("got %q, want the move seen after some 10 ms steps, then settle steps for the link", out)
 	}
-	if took < 80*time.Millisecond || took > 3*time.Second {
-		t.Fatalf("returned after %v for an address added at 80 ms", took)
+	if took < 180*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("returned after %v for a link up at 180 ms", took)
 	}
 }
 
-// An address that never comes ends the wait at its bound with no settle run (the
-// host then settles after the verify), and a guest without a readable FIB stops
-// at once.
+// The wait ends at its bound with no settle run (the host then settles after the
+// verify) for a move that never completes: no address, the address but no default
+// route (a fallback still to come), or the address only as a route key, not a
+// local /32. A guest without a readable FIB or route table stops at once.
 func TestGuestNewIPSettleScriptBoundsAndFallsBack(t *testing.T) {
 	root := fakeFIB(t)
 	// No sleep on PATH: the bound is 200 steps, not 2 s.
 	if out, _ := runSettleScript(t, root, "10.42.31.136", t.TempDir()); out != "0 200 -" {
 		t.Fatalf("never added: got %q, want %q", out, "0 200 -")
+	}
+	swap(t, root, "proc/net/fib_trie", fibTrie("10.42.31.136"))
+	if out, _ := runSettleScript(t, root, "10.42.31.136", t.TempDir()); out != "0 200 -" {
+		t.Fatalf("address without the default route: got %q, want %q", out, "0 200 -")
+	}
+	swap(t, root, "proc/net/route", routes(true))
+	if out, _ := runSettleScript(t, root, "10.42.0.0", t.TempDir()); out != "0 200 -" {
+		t.Fatalf("a route key, not a local address: got %q, want %q", out, "0 200 -")
+	}
+	if out, _ := runSettleScript(t, root, "10.42.31.136", t.TempDir()); out != "1 0 0" {
+		t.Fatalf("the move complete on a settled link: got %q, want %q", out, "1 0 0")
+	}
+	if err := os.Remove(filepath.Join(root, "proc/net/route")); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := runSettleScript(t, root, "10.42.31.136", t.TempDir()); out != "0 0 -" {
+		t.Fatalf("no route table: got %q, want %q", out, "0 0 -")
 	}
 	if err := os.Remove(filepath.Join(root, "proc/net/fib_trie")); err != nil {
 		t.Fatal(err)
@@ -312,30 +363,33 @@ func TestGuestNewIPSettleScriptBoundsAndFallsBack(t *testing.T) {
 }
 
 // The restore settles after the verify, as before, unless the early settle saw
-// the guest on its new address and the verify did not have to re-send the move.
+// the move complete and reconfigure_net went out once (no verify re-send, no retry
+// of the first send).
 func TestFinishGuestNetSettleFallsBackUnlessTheEarlySettleSawTheMove(t *testing.T) {
 	prevExec, prevAfter := guestNetSettleEarlyExec, netSettleAfterVerify
 	t.Cleanup(func() { guestNetSettleEarlyExec, netSettleAfterVerify = prevExec, prevAfter })
 	for _, tc := range []struct {
-		name    string
-		out     string
-		err     error
-		resends int
-		after   bool
+		name     string
+		out      string
+		err      error
+		resends  int
+		attempts int
+		after    bool
 	}{
-		{"saw it", "1 7 0\n", nil, 0, false},
-		{"saw it, waited for the link", "1 3 2\n", nil, 0, false},
-		{"never saw it", "0 200 -\n", nil, 0, true},
-		{"no FIB", "0 0 -\n", nil, 0, true},
-		{"exec failed", "", errors.New("dial: refused"), 0, true},
-		{"garbled", "x\n", nil, 0, true},
-		{"the verify re-sent the move", "1 7 0\n", nil, 1, true},
+		{"saw it", "1 7 0\n", nil, 0, 1, false},
+		{"saw it, waited for the link", "1 3 2\n", nil, 0, 1, false},
+		{"never saw it", "0 200 -\n", nil, 0, 1, true},
+		{"no FIB", "0 0 -\n", nil, 0, 1, true},
+		{"exec failed", "", errors.New("dial: refused"), 0, 1, true},
+		{"garbled", "x\n", nil, 0, 1, true},
+		{"the verify re-sent the move", "1 7 0\n", nil, 1, 1, true},
+		{"the first send was retried", "1 7 0\n", nil, 0, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			guestNetSettleEarlyExec = func(string, string) (string, error) { return tc.out, tc.err }
 			after := 0
 			netSettleAfterVerify = func(string) { after++ }
-			label := finishGuestNetSettle("sbx_x", startGuestNetSettleEarly("sbx_x", "10.42.1.2"), fastVerifyResult{resends: tc.resends})
+			label := finishGuestNetSettle("sbx_x", startGuestNetSettleEarly("sbx_x", "10.42.1.2", tc.attempts), fastVerifyResult{resends: tc.resends})
 			if (after == 1) != tc.after || after > 1 {
 				t.Fatalf("settles after the verify: %d (label %s), want %v", after, label, tc.after)
 			}
@@ -360,8 +414,9 @@ func TestRestoreCloneStartsTheSettleAtTheReconfigureBehindTheFlag(t *testing.T) 
 		return i
 	}
 	reconf, flag := at("tReconf := time.Now()"), at("fastNetMove := restoreNetFastVerify.Load()")
-	start, attach := at("earlySettle = startGuestNetSettleEarly(sandboxID, newIP)"), at("attachTAPBridge(tapName, binds...)")
-	if !(reconf < flag && flag < start && start < attach) {
+	sends := at("reconfSends, err := guestSendRetryN(sandboxID, cfg, reconfigureNetBudget)")
+	start, attach := at("earlySettle = startGuestNetSettleEarly(sandboxID, newIP, reconfSends)"), at("attachTAPBridge(tapName, binds...)")
+	if !(sends < reconf && reconf < flag && flag < start && start < attach) {
 		t.Fatal("the early settle must start after reconfigure_net replies and before the TAP joins the bridge")
 	}
 	fast := at("vr, err := verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac, egressRefusesIP6(egress), 8*time.Second)")

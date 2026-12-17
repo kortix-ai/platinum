@@ -9,9 +9,12 @@ up and, with IPv6 on, holding its link-local address).
 
 sandbox.restore_net_fast_verify (heavy, serial, the operator key): the flag on (SETTLE_S for the config and the next
 heartbeat), ROUNDS creates of the target's template. Every create that was a warm fork must have logged its net-fast
-line (how its verify passed: dial or neigh; which settle held it: early or after), hold on eth0 the newIp its host
-routes, and, in its first command, eth0 up with its link-local address when IPv6 is on. Metrics: net= and the verify's
-time per restore. Without host access, or when no create was a restore: Skip (the line is what tells on from off).
+line (how its verify passed: dial or neigh; which settle held it: early or after), must have probed if its verify
+waited PROBE_AFTER_MS or more, must hold on eth0 the newIp its host routes, and, in its first command, must have eth0
+up with its link-local address when IPv6 is on (a sanity read: by then even a skipped settle has usually finished). At
+least one restore's settle must have run early and seen the move complete (settle=early(saw=true ...)): with every
+settle falling back to after the verify the flag would change nothing. Metrics: net= and the verify's time per
+restore. Without host access, or when no create was a restore: Skip (the line is what tells on from off).
 The flag's old value is put back (true again, else its stored row removed); for the check's ~1-2 minutes every warm
 fork on the target takes the flag's value.
 """
@@ -25,10 +28,11 @@ from core import Fail, Skip, check, request_pause
 FLAG = "flags.restore_net_fast_verify"
 SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node; hosts read it every 5 s
 ROUNDS = 3
+PROBE_AFTER_MS = 20  # the first probe goes out 2 ms into the verify, the next 4 ms later
 READ_OK = "__journal_read__"
 TOTAL = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone TOTAL=(\d+)ms .* net=(\d+)ms .*newIp=([0-9.]+)")
 FAST = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone net-fast verify=(\d+)ms how=(\w+) dials=(\d+) probes=(\d+) "
-                  r"resends=(\d+) settle=(early|after)")
+                  r"resends=(\d+) settle=(early|after)\(saw=(true|false)")
 # eth0's state as the first command sees it: operstate, IPv6 off (1/0), link-local present (1/0), the IPv4 address.
 PROBE = ("s=$(cat /sys/class/net/eth0/operstate 2>/dev/null); d=$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6 "
          "2>/dev/null || echo 1); l=0; grep -qE '^fe80[0-9a-f]* .* eth0$' /proc/net/if_inet6 2>/dev/null && l=1; "
@@ -45,7 +49,8 @@ def parse_host(out, sid):
         m = FAST.search(line)
         if m and m.group(1) == sid:
             got["fast"] = {"verify_ms": int(m.group(2)), "how": m.group(3), "dials": int(m.group(4)),
-                           "probes": int(m.group(5)), "resends": int(m.group(6)), "settle": m.group(7)}
+                           "probes": int(m.group(5)), "resends": int(m.group(6)), "settle": m.group(7),
+                           "saw": m.group(8) == "true"}
     return got
 
 
@@ -61,6 +66,8 @@ def verdict(host, eth0_ip, link):
         return "its host-agent logged no net-fast line (the flag off on its host, or an agent without restore_net_fast.go?)"
     if host["fast"]["how"] not in ("dial", "neigh"):
         return f"its verify passed by {host['fast']['how']!r}"
+    if host["fast"]["verify_ms"] >= PROBE_AFTER_MS and host["fast"]["probes"] == 0:
+        return f"its verify waited {host['fast']['verify_ms']} ms without one ARP probe (no packet socket on its host?)"
     net_ms, routed = host["restore"]
     if eth0_ip != routed:
         return f"eth0 holds {eth0_ip or 'no IPv4 address'} but the host routes {routed}"
@@ -149,4 +156,7 @@ def sandbox_restore_net_fast_verify(ctx):
     if not restores:
         raise Skip(f"none of the {ROUNDS} creates was a warm fork (no restoreClone TOTAL line): the flag applies to "
                    "restores only")
+    if not any(m["settle"] == "early" and m["saw"] for m in seen):
+        raise Fail(f"no restore's settle ran early on a complete move ({[m['settle'] for m in seen]}): every one fell "
+                   "back to the settle after the verify, so the flag changed nothing")
     return {"restores": restores, "moves": seen}

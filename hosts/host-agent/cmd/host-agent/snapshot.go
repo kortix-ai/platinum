@@ -1089,6 +1089,14 @@ var (
 	}
 )
 
+// verifyResend re-issues reconfigure_net from a verify round (verifyGuestOnIP and
+// verifyGuestOnIPFast). A var for tests.
+var verifyResend = func(sandboxID, newIP, newMac string, refuseIP6 bool) {
+	_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
+		"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
+	}, newIP, refuseIP6), 1*time.Second)
+}
+
 // verifyDialReachedGuest reports whether the dial's outcome came from the
 // guest at the dialled address: it accepted, or it answered with a reset
 // (ECONNREFUSED). Either needs the address resolved on the bridge and a
@@ -1657,7 +1665,8 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := withGuestIP6(map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}, newIP, egressRefusesIP6(egress))
-	if err := guestSendRetry(sandboxID, cfg, reconfigureNetBudget); err != nil {
+	reconfSends, err := guestSendRetryN(sandboxID, cfg, reconfigureNetBudget)
+	if err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
@@ -1667,7 +1676,7 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	fastNetMove := restoreNetFastVerify.Load()
 	var earlySettle *earlyNetSettle
 	if fastNetMove {
-		earlySettle = startGuestNetSettleEarly(sandboxID, newIP)
+		earlySettle = startGuestNetSettleEarly(sandboxID, newIP, reconfSends)
 	}
 
 	// Guest is now (asynchronously) flushing the baked IP and adding newIP. Join
@@ -2728,12 +2737,18 @@ var guestSendRawFn = guestSendRaw
 // guestSendRetry sends an idempotent guest request until one attempt answers
 // or the budget is spent; each attempt's timeout doubles from 2 s.
 func guestSendRetry(sandboxID string, payload map[string]any, budget time.Duration) error {
+	_, err := guestSendRetryN(sandboxID, payload, budget)
+	return err
+}
+
+// guestSendRetryN is guestSendRetry that also answers how many sends it made.
+func guestSendRetryN(sandboxID string, payload map[string]any, budget time.Duration) (int, error) {
 	deadline := time.Now().Add(budget)
 	timeout := 2 * time.Second
 	for attempt := 1; ; attempt++ {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return fmt.Errorf("no answer within %s", budget)
+			return attempt - 1, fmt.Errorf("no answer within %s", budget)
 		}
 		if timeout > left {
 			timeout = left
@@ -2743,10 +2758,10 @@ func guestSendRetry(sandboxID string, payload map[string]any, budget time.Durati
 			if attempt > 1 {
 				log.Printf("[host-agent] %s %v answered on attempt %d", sandboxID, payload["op"], attempt)
 			}
-			return nil
+			return attempt, nil
 		}
 		if time.Until(deadline) <= 0 {
-			return err
+			return attempt, err
 		}
 		log.Printf("[host-agent] %s %v attempt %d: %v (retrying)", sandboxID, payload["op"], attempt, err)
 		if timeout < 8*time.Second {

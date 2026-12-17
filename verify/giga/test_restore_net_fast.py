@@ -25,7 +25,7 @@ class Parse(unittest.TestCase):
         got = s.parse_host(TOTAL + "\n" + FAST + "\n", SID)
         self.assertEqual(got["restore"], (187, "10.42.31.155"))
         self.assertEqual(got["fast"], {"verify_ms": 88, "how": "dial", "dials": 1, "probes": 9, "resends": 0,
-                                       "settle": "early"})
+                                       "settle": "early", "saw": True})
         self.assertEqual(s.parse_host(TOTAL, "sbx_other"), {"restore": None, "fast": None})
 
     def test_probe(self):
@@ -40,6 +40,10 @@ class Parse(unittest.TestCase):
         self.assertIn("host routes 10.42.31.155", s.verdict(host, "10.42.220.50", s.parse_probe(UP)))
         self.assertIn("link-local", s.verdict(host, "10.42.31.155", s.parse_probe("oper=up v6off=0 ll=0")))
         self.assertIn("was down", s.verdict(host, "10.42.31.155", s.parse_probe("oper=down v6off=0 ll=1")))
+        unprobed = s.parse_host(TOTAL + "\n" + FAST.replace("probes=9", "probes=0"), SID)
+        self.assertIn("without one ARP probe", s.verdict(unprobed, "10.42.31.155", s.parse_probe(UP)))
+        quick = s.parse_host(TOTAL + "\n" + FAST.replace("probes=9", "probes=0").replace("verify=88ms", "verify=3ms"), SID)
+        self.assertIsNone(s.verdict(quick, "10.42.31.155", s.parse_probe(UP)))
 
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -57,7 +61,7 @@ class Sources(unittest.TestCase):
             src = f.read()
         fmt = re.search(r'"\[perf\] %s restoreClone net-fast ([^"]+)"', src)
         self.assertIsNotNone(fmt, "the agent's net-fast format string moved")
-        line = f"[perf] {SID} restoreClone net-fast " + fmt.group(1) % (88, "dial", 1, 9, 0, "early(saw=true)")
+        line = f"[perf] {SID} restoreClone net-fast " + fmt.group(1) % (88, "dial", 1, 9, 0, "early(saw=true wait=7 steps=0 93ms)")
         self.assertIsNotNone(s.FAST.search(line), line)
 
 
@@ -66,6 +70,7 @@ class FakeCtx:
     when `agent` is "fast" (this change), "classic" (an agent without it), or "cold" (no restore at all)."""
 
     def __init__(self, admin_file, agent, old=None):
+        """agent: "fast", "fast-after" (every settle fell back), "classic" or "cold"."""
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
         self.agent, self.old, self.flag = agent, old, bool(old)
         self.puts, self.reverted, self.sandboxes, self.deleted, self.notes, self.times = [], 0, [], [], [], {}
@@ -95,8 +100,11 @@ class FakeCtx:
         if self.agent == "cold":
             return s.READ_OK + "\n"
         lines = [TOTAL.replace(SID, sid)]
-        if self.agent == "fast" and self.flag:
-            lines.append(FAST.replace(SID, sid))
+        if self.agent.startswith("fast") and self.flag:
+            line = FAST.replace(SID, sid)
+            if self.agent == "fast-after":
+                line = line.replace("settle=early(saw=true wait=7", "settle=after(saw=false wait=200")
+            lines.append(line)
         return s.READ_OK + "\n" + "\n".join(lines) + "\n"
 
     def metric(self, *a):
@@ -148,6 +156,11 @@ class EndToEnd(unittest.TestCase):
         with self.assertRaises(Fail) as e:
             self.run_check("classic")
         self.assertIn("no net-fast line", str(e.exception))
+
+    def test_every_settle_falling_back_fails(self):
+        with self.assertRaises(Fail) as e:
+            self.run_check("fast-after")
+        self.assertIn("flag changed nothing", str(e.exception))
 
     def test_no_warm_fork_skips(self):
         with self.assertRaises(Skip):

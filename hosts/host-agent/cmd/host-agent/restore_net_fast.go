@@ -37,20 +37,21 @@ import (
 //     at 70-96 ms and its address seen at 88-90 ms when it ARPed for its gateway
 //     itself, at 211 and 270 ms when it did not.
 //   - The settle wait. A second guest exec, started only after the verify: a
-//     shell in a guest whose memory is still faulting in. 16 ms on Dev
-//     62.210.94.136, 83-109 ms on Dev h3, ~5 ms on Prod (net= of the browser
-//     restores above, whose address was already there).
+//     shell in a guest whose memory is still faulting in. 6-179 ms on Dev (p50
+//     75 over 55 restores), ~5 ms on Prod (net= of the browser restores above,
+//     whose address was already there).
 //
 // With the flag on:
 //
 //   - The settle exec starts as soon as reconfigure_net has replied, and its
-//     script waits in the guest until eth0 holds newIP before it runs the same
-//     settle loop (guestLinkSettleLoop). Every way the move is applied (the
-//     agent's netlink path, its ip(8) fallback, the shell MAC stamp before it)
-//     changes the MAC and takes the link down before newIP is added, so the
-//     loop still sees the link as it is after the move. It runs while the guest
-//     moves, not after. When it did not see newIP (no /proc/net/fib_trie, the
-//     exec failed, or the address came only after a re-sent reconfigure_net),
+//     script waits in the guest until the move is complete (newIP a local
+//     address, the default route back on eth0) before it runs the same settle
+//     loop (guestLinkSettleLoop), so the loop still sees the link as it is after
+//     the move (guestNewIPSettleScript says why for each apply path). It runs
+//     while the guest moves, not after. When it did not see the move complete
+//     (no /proc/net/fib_trie or /proc/net/route, the exec failed, or the 2 s
+//     bound), or reconfigure_net went out more than once (a verify re-send, or a
+//     retry of the first send: a later copy may bounce the link again),
 //     waitGuestNetSettled runs after the verify exactly as before.
 //   - The verify asks for newIP itself while its dial waits: an ARP request for
 //     newIP sent straight to the clone's own TAP (AF_PACKET), first after 2 ms,
@@ -90,14 +91,6 @@ var (
 	fastVerifyMaxPause   = 10 * time.Millisecond
 	fastVerifyResendGap  = 200 * time.Millisecond
 )
-
-// verifyResend re-issues reconfigure_net from a verify round (both verifies).
-// A var for tests.
-var verifyResend = func(sandboxID, newIP, newMac string, refuseIP6 bool) {
-	_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
-		"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
-	}, newIP, refuseIP6), 1*time.Second)
-}
 
 // netSettleAfterVerify is the settle a fast move falls back to. A var for tests.
 var netSettleAfterVerify = waitGuestNetSettled
@@ -235,9 +228,25 @@ var sysClassNet = "/sys/class/net"
 // (packet_release -> synchronize_net), 6-12 ms that a socket per restore added
 // to every verify in the netns emulation (restore_net_fast_emul_test.go).
 // Protocol 0: it sends and never receives. Unbound: each probe names its TAP.
-var arpProbeSocket = sync.OnceValues(func() (int, error) {
-	return unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
-})
+// A failed open (EMFILE in a burst, say) is tried again by the next restore.
+func arpProbeSocket() (int, error) {
+	arpProbeMu.Lock()
+	defer arpProbeMu.Unlock()
+	if arpProbeFD >= 0 {
+		return arpProbeFD, nil
+	}
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	arpProbeFD = fd
+	return fd, nil
+}
+
+var (
+	arpProbeMu sync.Mutex
+	arpProbeFD = -1
+)
 
 var broadcastMAC = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
@@ -262,20 +271,33 @@ func arpRequestFrame(srcMAC net.HardwareAddr, srcIP, target net.IP) []byte {
 }
 
 // guestNewIPSettleScript is the early settle's in-guest half: wait (200 x 10 ms,
-// at most 2 s) until eth0's new address is in the guest's FIB, then run the
-// settle loop. Shell builtins only, but for sleep, as guestLinkSettleLoop. Each
-// step reads eth0's carrier first, as the settle loop does (guestLinkSettleLoop:
-// it processes a deferred link event on the spot). A guest without a readable
-// /proc/net/fib_trie stops at once. Prints "<saw newIP 0|1> <wait steps>
-// <settle steps, or - when it did not run>". $R is a root prefix for tests.
+// at most 2 s) until the guest's move is complete, then run the settle loop. The
+// move is complete when the new address is a local address (a "/32 host LOCAL"
+// leaf in /proc/net/fib_trie) and the default route is back on eth0
+// (/proc/net/route). Every apply path takes the link down before it adds the
+// address, and adds the route last: reconfigure_net's netlink path (MAC, link
+// up and its own settle, IPv6, IPv4, then the route), its ip(8) fallback (down,
+// MAC, flush, add, up, then the route; it also runs when the netlink path failed
+// at the route, after IPv4 was on), and setGuestMAC's bounce, which comes before
+// reconfigure_net. A link that goes down drops the route with it, so the route
+// is what tells the last apply's end from a fallback still to come. Shell
+// builtins only, but for sleep, as guestLinkSettleLoop. Each step reads eth0's
+// carrier first, as the settle loop does (it processes a deferred link event on
+// the spot). A guest without a readable /proc/net/fib_trie or /proc/net/route
+// stops at once. Prints "<saw the move 0|1> <wait steps> <settle steps, or -
+// when it did not run>". $R is a root prefix for tests.
 func guestNewIPSettleScript(ip string) string {
 	a := net.ParseIP(ip).To4()
 	if a == nil {
 		return `echo "0 0 -"`
 	}
 	return `f=0; j=0; ip=` + a.String() + `; ` +
-		`if [ -r "$R/proc/net/fib_trie" ]; then while [ $j -lt 200 ]; do read -r _ 2>/dev/null <"$R/sys/class/net/eth0/carrier"; ` +
-		`while read -r a b _; do if [ "$a" = "|--" ] && [ "$b" = "$ip" ]; then f=1; break; fi; done <"$R/proc/net/fib_trie"; ` +
+		`if [ -r "$R/proc/net/fib_trie" ] && [ -r "$R/proc/net/route" ]; then while [ $j -lt 200 ]; do ` +
+		`read -r _ 2>/dev/null <"$R/sys/class/net/eth0/carrier"; l=0; m=0; ` +
+		`while read -r a b c _; do if [ $m = 1 ] && [ "$a $b $c" = "/32 host LOCAL" ]; then l=1; break; fi; ` +
+		`m=0; if [ "$a" = "|--" ] && [ "$b" = "$ip" ]; then m=1; fi; done <"$R/proc/net/fib_trie"; ` +
+		`if [ $l = 1 ]; then while read -r n d _; do if [ "$n" = eth0 ] && [ "$d" = 00000000 ]; then f=1; break; fi; ` +
+		`done <"$R/proc/net/route"; fi; ` +
 		`[ $f = 1 ] && break; j=$((j+1)); sleep 0.01 2>/dev/null; done; fi; ` +
 		`i=-; if [ $f = 1 ]; then ` + guestLinkSettleLoop + `; fi; echo "$f $j $i"`
 }
@@ -283,6 +305,9 @@ func guestNewIPSettleScript(ip string) string {
 // earlyNetSettle is a settle started when reconfigure_net replied.
 type earlyNetSettle struct {
 	done chan earlySettleOutcome
+	// sendAttempts is how many sends the first reconfigure_net took: copies
+	// before the one that answered may still be applied after this settle looked.
+	sendAttempts int
 }
 
 type earlySettleOutcome struct {
@@ -315,9 +340,10 @@ var guestNetSettleEarlyExec = func(sandboxID, script string) (string, error) {
 	return r.Stdout, nil
 }
 
-// startGuestNetSettleEarly starts the settle for a clone moving onto newIP.
-func startGuestNetSettleEarly(sandboxID, newIP string) *earlyNetSettle {
-	e := &earlyNetSettle{done: make(chan earlySettleOutcome, 1)}
+// startGuestNetSettleEarly starts the settle for a clone moving onto newIP;
+// sendAttempts is how many sends its reconfigure_net took.
+func startGuestNetSettleEarly(sandboxID, newIP string, sendAttempts int) *earlyNetSettle {
+	e := &earlyNetSettle{done: make(chan earlySettleOutcome, 1), sendAttempts: sendAttempts}
 	go func() {
 		t0 := time.Now()
 		out, err := guestNetSettleEarlyExec(sandboxID, guestNewIPSettleScript(newIP))
@@ -336,14 +362,20 @@ func startGuestNetSettleEarly(sandboxID, newIP string) *earlyNetSettle {
 
 // finishGuestNetSettle ends a restore's network move after its fast verify has
 // passed: it waits for the early settle and falls back to waitGuestNetSettled
-// when that settle did not see the guest on newIP, or when the verify had to
-// re-send reconfigure_net (a move that may have come later than the early
-// settle looked). Answers which settle held the restore and what the early one
+// when that settle did not see the guest's move complete, or when
+// reconfigure_net was sent more than once (by the verify, or by the first
+// send's own retries): a later copy may bounce the link after the early settle
+// looked. Answers which settle held the restore and what the early one
 // saw, for the restore's log line.
 func finishGuestNetSettle(sandboxID string, e *earlyNetSettle, vr fastVerifyResult) string {
 	o := <-e.done
 	seen := fmt.Sprintf("(saw=%t wait=%s steps=%s %dms)", o.sawIP, o.waitSteps, o.settleSteps, o.took.Milliseconds())
-	if o.err != nil || !o.sawIP || vr.resends > 0 {
+	if o.err == nil && !o.sawIP && o.waitSteps == "200" && vr.how == "neigh" {
+		// The guest never showed its new address in 2 s, and the verify passed on
+		// a neighbour entry alone, which a prior tenant's stale entry also passes.
+		log.Printf("[host-agent] WARN %s IP verify passed on the neighbour table only, and the guest did not show the new address or its route in 2 s", sandboxID)
+	}
+	if o.err != nil || !o.sawIP || vr.resends > 0 || e.sendAttempts > 1 {
 		if o.err != nil {
 			log.Printf("[host-agent] %s early net settle: %v; settling after the verify", sandboxID, o.err)
 		}
