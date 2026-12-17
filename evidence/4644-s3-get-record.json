@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "s3-get-record",
+  "pr": 4644,
+  "commit": "5e7544aa8bd1b067dbc9564ecb7014ac70471143",
+  "claim": "An S3 HEAD on a Drive takes 12.9 ms, not 26.9 ms, and a 4 KiB GET 18.5 ms, not 37.6 ms, with 5 ms added to each round trip.",
+  "metrics": [
+    {
+      "name": "HeadObject on a Drive",
+      "unit": "ms",
+      "before": 7.5,
+      "after": 6.6,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "HeadObject on a Drive",
+      "unit": "ms",
+      "before": 26.9,
+      "after": 12.9,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "HeadObject on a Disk",
+      "unit": "ms",
+      "before": 3.7,
+      "after": 3.3,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "HeadObject on a Disk",
+      "unit": "ms",
+      "before": 34.1,
+      "after": 20.6,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "GetObject of 4 KiB on a Drive",
+      "unit": "ms",
+      "before": 4.0,
+      "after": 3.9,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "GetObject of 4 KiB on a Drive",
+      "unit": "ms",
+      "before": 37.6,
+      "after": 18.5,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a real metadata service with a memory store; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "GetObject of 4 KiB on a Disk",
+      "unit": "ms",
+      "before": 3.9,
+      "after": 3.3,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "GetObject of 4 KiB on a Disk",
+      "unit": "ms",
+      "before": 48.2,
+      "after": 34.8,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts::a GET or HEAD asks for the file and its S3 record at once, and answers the record of the version it gives",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.objectStore.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main it fails: the record is asked for only after the stat answered, the 2 one after the other."
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.record_of_version",
+      "kind": "giga",
+      "command": "local runner calling the check's own body over HTTP against a local control plane, with a volume made for it in place of the sandbox fleet's",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "5e7544aa8bd1b067dbc9564ecb7014ac70471143",
+      "result": "pass",
+      "detail": "262 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
+      "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A deployed control plane, and the release check on the load lane",
+      "why": "The change is not deployed from a PR; the release gate runs the check on the lane."
+    }
+  ],
+  "rollback": "Revert the PR and deploy the control plane. No stored state depends on it."
+}
