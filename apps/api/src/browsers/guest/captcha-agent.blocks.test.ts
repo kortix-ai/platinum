@@ -111,9 +111,9 @@ const WALMART_BLOCKED: Doc = { status: 200, headers: blockHeaders({ 'x-akamai-tr
 const WALMART_FACTS: Facts = { status: 200, url: 'https://www.walmart.com/blocked?url=L3NlYXJjaD9xPWluc3RhbnQrcG90&uuid=x', title: 'Robot or human?',
   text: 'Robot or human? Activate and hold the button to confirm that you\'re human. Thank You!', px: true };
 
-// A site's home through a managed US exit PerimeterX refuses (Dev, 2026-12-17, IPRoyal 178.94.226.21; Prod us-east 2 of 2
-// such exits the day before): 403 from CloudFront (an x-px-blocked header beside it), on the page's own URL, titled "Access to this
-// page has been denied", its press-and-hold element and its first-party page config (blockFacts px). The site made up.
+// A site's home through a managed US exit PerimeterX refuses (Dev, 2026-12-17): 403 from CloudFront (an x-px-blocked header
+// beside it), on the page's own URL, titled "Access to this page has been denied", its press-and-hold element and its
+// first-party page config (blockFacts px, with browserBlockPerimeterX). The site made up.
 const PX_HOME_DOC: Doc = { status: 403, headers: blockHeaders({ server: 'CloudFront', 'content-type': 'text/html' }) };
 const PX_HOME_FACTS: Facts = { status: 403, url: 'https://www.example.test/', title: 'Access to this page has been denied',
   text: 'Press & Hold to confirm you are a human (and not a bot). Reference ID 00000000-0000-4000-8000-000000000000', px: true };
@@ -126,7 +126,7 @@ describe('PerimeterX on the first request: the exit ladder\'s, or browserBlockPe
     // The same page with neither its own script nor its config (facts.px false): not PerimeterX's.
     expect(classifyBlock(PX_HOME_DOC, { ...PX_HOME_FACTS, px: false }, { px: true })).toBeNull();
     // Its config and element on a page that loaded (200): not a block.
-    expect(classifyBlock({ status: 200, headers: {} }, { ...PX_HOME_FACTS, status: 200, title: 'Homes for sale' }, { px: true })).toBeNull();
+    expect(classifyBlock({ status: 200, headers: {} }, { ...PX_HOME_FACTS, status: 200, title: 'Welcome' }, { px: true })).toBeNull();
   });
 });
 

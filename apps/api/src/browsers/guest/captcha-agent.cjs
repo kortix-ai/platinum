@@ -89,7 +89,8 @@
 // first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
 // With config.recover_px (the org's browserBlockPerimeterX grant), that PerimeterX block is one switch without the ladder
 // too: its press-and-hold challenge on a first page (a 403 on the page's own URL, Prod us-east 2026-12-16/17: left so for
-// 120 s on exits the site refused), known by its element with its own script or its first-party page config (blockFacts).
+// 120 s on exits the site refused), known by its element with its own script, or (with the grant only) its first-party
+// page config (blockFacts px, pxConfig).
 // With config.recover_cf (the org's browserBlockCloudflare grant), Cloudflare's edge refusing the exit outright (its 403
 // with no challenge in it: no cf-mitigated, a bare line such as Glassdoor's 9-byte "Forbidden", or its own "you have been
 // blocked" page) is a switch too (cloudflare_block). The page after a switch may then be Cloudflare's challenge: that is
@@ -259,19 +260,21 @@ function blockFacts() {
   }
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
   // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
-  // a docs heading "PX Captcha", is never a block). Its own: a script or frame from its hosts or under /PX<app id>/, or,
-  // where the site serves PerimeterX first-party, the page's own config in an inline script (the app id, PX and 4-16
-  // letters or digits, beside where its client or captcha script comes from). That config is in the page as served, so
-  // it is there at the first look; the captcha script the page then adds from the site's host (/<app id>/captcha/) may
-  // load late or never, and the third-party client after it (Prod us-east, 2026-12-16: a 403 whose frame never drew in
-  // 120 s). A page without the element costs one lookup.
+  // a docs heading "PX Captcha", is never a block). `px`: a script or frame from its hosts or under /PX<app id>/.
+  // `pxConfig` (counted only where the org has browserBlockPerimeterX, recoverPage): where the site serves PerimeterX
+  // first-party, the page's own config in an inline script (the app id, PX and 4-16 letters or digits, beside where its
+  // client or captcha script comes from). That config is in the page as served, so it is there at the first look; the
+  // captcha script the page then adds from the site's host (/<app id>/captcha/) may load late or never, and the
+  // third-party client after it (Prod us-east, 2026-12-16: a 403 whose frame never drew in 120 s). A page without the
+  // element costs one lookup.
   out.px = false;
+  out.pxConfig = false;
   try {
     if (document.querySelector('#px-captcha')) {
-      const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+      out.px = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
         try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
       });
-      out.px = pxSrc || Array.from(document.scripts).some((s) => {
+      out.pxConfig = Array.from(document.scripts).some((s) => {
         const t = s.src ? '' : (s.textContent || '').slice(0, 20000);
         return /\b_pxAppId\s*=\s*['"]PX[A-Za-z0-9]{4,16}['"]/.test(t) && /\b(_pxJsClientSrc|_pxHostUrl|pxCaptchaSrc)\s*=/.test(t);
       });
@@ -1525,6 +1528,9 @@ class Agent {
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
     const px = { px: this.recoverSwitches > 1 || this.recoverPx, cf: this.recoverCf };
+    // PerimeterX's first-party page config counts as its own only where the org has browserBlockPerimeterX: the ladder
+    // alone reads the page as it did.
+    if (this.recoverPx && facts.pxConfig && !facts.px) facts.px = true;
     let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);

@@ -3,9 +3,9 @@
 limits.org_overrides[org].browserBlockPerimeterX with browserBlockRecovery).
 
 On Prod us-east (2026-12-16/17, the protected-sites bench, managed US exits, captcha auto, recovery and
-browserBlockCloudflare granted, no ladder) a site's first page was PerimeterX's challenge on 3 fresh browsers, each on an
-exit that site refused, and stayed so for 120 s; the next fresh browser, on another exit, passed in 4-7 s. Nothing here
-passes a press-and-hold, and without the ladder recovery never switched for it.
+browserBlockCloudflare granted, no ladder) the first visit of its PerimeterX site failed in 3 of 6 rounds: the challenge,
+on an exit that site refused, stayed for 120 s; the second visit, a new browser on another exit, passed in 3-7 s 6 of 6.
+Nothing here passes a press-and-hold, and without the ladder recovery never switched for it.
 
 A managed-proxy browser with captcha "auto" opens a page served from inside its own guest, on a name of its own under
 .localhost (new each run, so the org's per-host route memory of an earlier run never applies). The page answers its first

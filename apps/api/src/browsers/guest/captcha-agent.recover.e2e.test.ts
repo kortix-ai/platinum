@@ -353,15 +353,20 @@ suite('first-page block recovery in a real Chromium, with zero client calls', ()
     c.close();
   }, 90_000);
 
-  test('the exit ladder knows the first-party challenge by its page config too (its client never loaded)', async () => {
+  test('the first-party config counts only with browserBlockPerimeterX: the ladder alone reads that page as before (its client never loaded: nothing asked), the ladder with the grant switches', async () => {
     reset();
-    const c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    let c = await launch({ recover_switches: 3, recover_budget_ms: 8000 });
+    expect((await visit(c, at('/pxhome'), OK, 8_000)).value).toBeNull();
+    expect(cp.recovers).toHaveLength(0);
+    c.close();
+    reset();
+    c = await launch({ recover_switches: 3, recover_budget_ms: 8000, recover_px: true });
     const r = await visit(c, at('/pxhome'), OK, 30_000);
     expect(r.value).toBe('the results');
     expect(cp.recovers).toHaveLength(1);
     expect(cp.recovers[0]).toMatchObject({ signal: 'perimeterx_block', status: 403, whole: true, attempt: 1 });
     c.close();
-  }, 90_000);
+  }, 120_000);
 
   test('without browserBlockPerimeterX or the ladder (recovery and browserBlockCloudflare alone) the challenge asks nothing and stays, as before', async () => {
     reset();

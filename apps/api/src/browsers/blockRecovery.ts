@@ -68,11 +68,13 @@
 //
 // PerimeterX's press-and-hold challenge without the ladder (limits.org_overrides[org].browserBlockPerimeterX, with
 // browserBlockRecovery; off unless granted). Measured on Prod us-east, 2026-12-16/17 (the protected-sites bench, managed
-// US exits, captcha auto, recovery and browserBlockCloudflare granted, no ladder): a site's first page was PerimeterX's
-// challenge on 2 of 3 fresh browsers and stayed so for 120 s (no wait, click or solve here passes a press-and-hold), and
-// the next fresh browser, on another exit, passed it in 4-7 s 3 of 3. With the grant perimeterx_block is one switch, as
-// any refusal of the exit above: the agent classifies that page with its markers (guest/captcha-agent.cjs blockFacts
-// px), never by the site's name.
+// US exits, captcha auto, recovery and browserBlockCloudflare granted, no ladder): the first visit of its PerimeterX site
+// failed in 3 of 6 rounds, the challenge left so for 120 s (no wait, click or solve here passes a press-and-hold), each on
+// an exit the site refused (two from one /16 of the pool); the second visit, a new browser on another exit, passed in 3-7 s
+// 6 of 6. On Dev (the same grants and pool), first visits on exits from that /16 passed 3 of 11 without the grant and 10 of
+// 12 with it (each switched once and served in 9.7-12.1 s; 2 were refused again on the new exit). With the grant
+// perimeterx_block is one switch, as any refusal of the exit above: the agent knows that page by its markers
+// (guest/captcha-agent.cjs blockFacts px and pxConfig), never by the site's name.
 
 import { createHash } from 'node:crypto';
 import { and, eq, isNull, sql } from 'drizzle-orm';
@@ -433,7 +435,7 @@ export async function recoverFromBlock(b: RecoverBrowser, body: z.infer<typeof R
   const ladder = blockRecoveryLadderEnabled(b.orgId);
   const pxAlone = body.signal === 'perimeterx_block' && blockRecoveryPerimeterXEnabled(b.orgId);
   if (!ladder && LADDER_SIGNALS.has(body.signal) && !pxAlone) {
-    return none('ladder_off', `${body.signal} is switched for only with the exit ladder (browserBlockLadder) or browserBlockPerimeterX`);
+    return none('ladder_off', `${body.signal} is switched for only with the exit ladder (browserBlockLadder)`);
   }
   if (body.signal === 'cloudflare_block' && !blockRecoveryCloudflareEnabled(b.orgId)) {
     return none('cloudflare_block_off', 'cloudflare_block is switched for only with browserBlockCloudflare');
