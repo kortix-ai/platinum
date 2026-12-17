@@ -284,6 +284,58 @@ def s3_object_store(ctx):
         raise Fail("; ".join(bad))
 
 
+def _multipart_starts(s3, v):
+    """20 uploads opened and left open, then one more completed: every id is new, ListMultipartUploads names
+    each key, the completed one reads back and the rest are aborted. Returns what is wrong."""
+    bad, ids = [], {}
+    for i in range(21):
+        code, body, _ = s3("POST", f"/{v}/up/{i:02d}?uploads")
+        m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+        if code != 200 or not m:
+            raise Fail(f"CreateMultipartUpload {i} -> {code} {_code(body)}")
+        ids[f"up/{i:02d}"] = m.group(1).decode()
+    if len(set(ids.values())) != len(ids):
+        bad.append("two uploads were given one id")
+    open_now = lambda: sorted(k.decode() for k in re.findall(rb"<Upload><Key>([^<]*)</Key>", s3("GET", f"/{v}?uploads")[1]))
+    if open_now() != sorted(ids):
+        bad.append(f"ListMultipartUploads names {len(open_now())} uploads, want {len(ids)}")
+    uid, data = ids["up/20"], os.urandom(54321)
+    etag = s3("PUT", f"/{v}/up/20?partNumber=1&uploadId={uid}", data)[2].get("etag")
+    done = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+    code, body, _ = s3("POST", f"/{v}/up/20?uploadId={uid}", done.encode())
+    if code != 200 or _code(body) or s3("GET", f"/{v}/up/20")[1] != data:
+        bad.append(f"CompleteMultipartUpload beside 20 open ones -> {code} {_code(body)}, or it does not read back")
+    for k, i in ids.items():
+        if k != "up/20" and s3("DELETE", f"/{v}/{k}?uploadId={i}")[0] != 204:
+            bad.append(f"AbortMultipartUpload {k} failed")
+    if open_now():
+        bad.append(f"{len(open_now())} uploads left after every one ended")
+    return bad
+
+
+@check("volume.s3.multipart_starts", "volume", kind="correctness", needs=("fleet",))
+def s3_multipart_starts(ctx):
+    """Starting a multipart upload while many are open on the volume: each is its own, all are listed, and one
+    completes to its bytes. The open ones are counted on every start."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3ms", type=None)
+            bad = _multipart_starts(s3, v)
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.read_only_keys", "volume", kind="correctness", needs=("fleet",))
 def s3_read_only_keys(ctx):
     """A device credential with read_only_keys: it writes its own folder, reads the account policy
