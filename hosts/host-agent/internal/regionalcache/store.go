@@ -5,6 +5,7 @@
 package regionalcache
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"crypto/sha256"
@@ -271,6 +272,12 @@ type Store struct {
 	diskAvailable    func(string) (int64, error)
 	diskTotal        func(string) (int64, error)
 	diskInodes       func(string) (int64, int64, error)
+	statfsCustom     bool
+	statfsAt         time.Time
+	statfsAvail      int64
+	statfsTotal      int64
+	statfsFreeInodes int64
+	statfsTotInodes  int64
 	// indexLimitedBy names the constraint that set maxIndexEntries when it was
 	// not the operator's own number: "inodes" when the filesystem could not
 	// hold one file per configured entry. Empty means the configured limit
@@ -436,6 +443,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		diskAvailable:       cfg.DiskAvailableBytes,
 		diskTotal:           cfg.DiskTotalBytes,
 		diskInodes:          cfg.DiskInodes,
+		statfsCustom:        cfg.DiskAvailableBytes != nil || cfg.DiskTotalBytes != nil || cfg.DiskInodes != nil,
 		indexLimitedBy:      indexLimitedBy,
 		startupStarted:      time.Now(),
 		scanProgressEvery:   scanProgressEvery,
@@ -847,7 +855,7 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 	// from path and size only. Re-read and verify an existing publication before
 	// treating this PUT as a duplicate. The hash is present in inflight while we
 	// do this, so eviction will not unlink the candidate under inspection.
-	existingSize, exists, valid, err := s.inspectExisting(ctx, sha, path)
+	existingSize, exists, valid, err := s.inspectExisting(ctx, sha, path, encoded)
 	if err != nil {
 		return false, 0, err
 	}
@@ -901,11 +909,10 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: write temporary chunk: %w", err)
 	}
-	if err := tmp.Sync(); err != nil {
-		s.noteDiskFailure(err)
-		tmp.Close()
-		return false, 0, fmt.Errorf("regional cache: sync temporary chunk: %w", err)
-	}
+	// Disposable L2 cache: S3 is authoritative, startup load() sweeps .tmp-*
+	// files, and readers verify SHA-256 on every read. Skipping fsync avoids two
+	// synchronous journal barriers per chunk PUT while rename(2) still guarantees
+	// readers never observe partial writes.
 	if err := tmp.Close(); err != nil {
 		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: close temporary chunk: %w", err)
@@ -934,16 +941,14 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 	created = true
 	s.mu.Unlock()
 	s.noteDiskSuccess()
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 	return created, size, nil
 }
 
 // inspectExisting reads one stable inode snapshot. Atomic replacement or
 // unlink after os.Open cannot turn the returned bytes into a partial object.
-func (s *Store) inspectExisting(ctx context.Context, sha, path string) (size int64, exists, valid bool, err error) {
+// When incoming is already verified for sha, an exact byte match proves the
+// on-disk file is intact without re-decoding and re-hashing it a second time.
+func (s *Store) inspectExisting(ctx context.Context, sha, path string, incoming []byte) (size int64, exists, valid bool, err error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, false, false, nil
@@ -959,17 +964,20 @@ func (s *Store) inspectExisting(ctx context.Context, sha, path string) (size int
 	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
 		return info.Size(), true, false, nil
 	}
-	encoded, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
+	existing, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
 	if err != nil {
 		return 0, true, false, fmt.Errorf("regional cache: read existing chunk: %w", err)
 	}
-	if int64(len(encoded)) != info.Size() || int64(len(encoded)) > s.maxObjectBytes {
-		return int64(len(encoded)), true, false, nil
+	if int64(len(existing)) != info.Size() || int64(len(existing)) > s.maxObjectBytes {
+		return int64(len(existing)), true, false, nil
 	}
-	if err := s.verify(ctx, sha, encoded); err != nil {
-		return int64(len(encoded)), true, false, nil
+	if len(incoming) > 0 && bytes.Equal(existing, incoming) {
+		return int64(len(existing)), true, true, nil
 	}
-	return int64(len(encoded)), true, true, nil
+	if err := s.verify(ctx, sha, existing); err != nil {
+		return int64(len(existing)), true, false, nil
+	}
+	return int64(len(existing)), true, true, nil
 }
 
 func (s *Store) waitForEviction(ctx context.Context, sha string) error {
@@ -1150,54 +1158,69 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 		return ErrCapacity
 	}
 	if temporaryBytes > 0 {
-		available, err := s.diskAvailable(s.root)
-		if err != nil {
-			s.noteDiskFailure(err)
-			return fmt.Errorf("%w: stat filesystem: %v", ErrCapacity, err)
+		now := s.now()
+		const statfsCacheTTL = 250 * time.Millisecond
+		const statfsSafeHeadroomBytes = 64 << 20
+		const statfsSafeHeadroomInodes = 1024
+		useCached := !s.statfsCustom && !s.statfsAt.IsZero() && now.Sub(s.statfsAt) < statfsCacheTTL
+		var available, floor, freeInodes, totalInodes int64
+		var inodeErr error
+		if useCached {
+			available = s.statfsAvail
+			floor = minFreeBytesFor(s.statfsTotal)
+			freeInodes = s.statfsFreeInodes
+			totalInodes = s.statfsTotInodes
+			// Re-stat live if cached counters are anywhere near the floor.
+			if available < s.physicalReserved+temporaryBytes+floor+statfsSafeHeadroomBytes ||
+				(totalInodes > 0 && freeInodes < minFreeInodesFor(totalInodes)+statfsSafeHeadroomInodes) {
+				useCached = false
+			}
 		}
-		floor := s.minFreeBytesLocked()
-		needed := s.physicalReserved + temporaryBytes + floor
-		if available < needed {
-			shortfall := needed - available
-			target := s.used - shortfall
-			if target < 0 {
-				target = 0
-			}
-			if err := s.evictAndWaitLocked(ctx, target, s.maxIndexEntries); err != nil {
-				return err
-			}
+		if !useCached {
+			var err error
 			available, err = s.diskAvailable(s.root)
 			if err != nil {
 				s.noteDiskFailure(err)
-				return fmt.Errorf("%w: stat filesystem after eviction: %v", ErrCapacity, err)
+				return fmt.Errorf("%w: stat filesystem: %v", ErrCapacity, err)
 			}
-			if available < s.physicalReserved+temporaryBytes+floor {
-				return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d min_free=%d",
-					ErrFilesystemFloor, available, s.physicalReserved, temporaryBytes, floor)
+			total, totalErr := s.diskTotal(s.root)
+			if totalErr != nil {
+				total = 0
+			}
+			floor = minFreeBytesFor(total)
+			needed := s.physicalReserved + temporaryBytes + floor
+			if available < needed {
+				shortfall := needed - available
+				target := s.used - shortfall
+				if target < 0 {
+					target = 0
+				}
+				if err := s.evictAndWaitLocked(ctx, target, s.maxIndexEntries); err != nil {
+					return err
+				}
+				available, err = s.diskAvailable(s.root)
+				if err != nil {
+					s.noteDiskFailure(err)
+					return fmt.Errorf("%w: stat filesystem after eviction: %v", ErrCapacity, err)
+				}
+				if available < s.physicalReserved+temporaryBytes+floor {
+					return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d min_free=%d",
+						ErrFilesystemFloor, available, s.physicalReserved, temporaryBytes, floor)
+				}
+			}
+			freeInodes, totalInodes, inodeErr = s.diskInodes(s.root)
+			if !s.statfsCustom && inodeErr == nil {
+				s.statfsAt = now
+				s.statfsAvail = available
+				s.statfsTotal = total
+				s.statfsFreeInodes = freeInodes
+				s.statfsTotInodes = totalInodes
 			}
 		}
-		// The inode floor. A cache of small objects spends one inode per
-		// object against a table fixed at mkfs time, so it can reach the end
-		// of the filesystem with terabytes of blocks free — and the ENOSPC
-		// that follows is an unnamed write failure the store reads as a disk
-		// fault, which turns the node dark. Refusing here instead keeps reads
-		// serving and puts a name on the refusal.
-		//
-		// Eviction is deliberately not attempted first: unlike bytes, the
-		// store cannot know how many inodes its own entries are holding
-		// versus what else lives on the filesystem, and an eviction pass that
-		// does not move the number is a slow way to fail. Bytes evict, inodes
-		// refuse.
-		freeInodes, totalInodes, inodeErr := s.diskInodes(s.root)
 		switch {
 		case inodeErr != nil:
-			// Telemetry this cache could not collect is not grounds to refuse
-			// a write. noteDiskFailure still picks it up if the underlying
-			// errno is a real one.
 			s.noteDiskFailure(inodeErr)
 		case totalInodes <= 0:
-			// A filesystem that does not account inodes (btrfs, most network
-			// filesystems) reports zero. Unknown, not exhausted.
 		default:
 			if inodeFloor := minFreeInodesFor(totalInodes); freeInodes < inodeFloor {
 				return fmt.Errorf("%w: filesystem free_inodes=%d total_inodes=%d min_free_inodes=%d",
