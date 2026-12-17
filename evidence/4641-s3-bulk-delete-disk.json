@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "s3-bulk-delete-disk",
+  "pr": 4641,
+  "commit": "875a673ca0a184fffe4ecbb28e1b21fd8c71dd38",
+  "claim": "An S3 DeleteObjects of 1,000 keys on a Disk is 1 commit, not 1,000 and 500 merges; with 5 ms added to each round trip it takes 87 ms, not 57 s.",
+  "metrics": [
+    {
+      "name": "DeleteObjects of 1,000 keys on a Disk",
+      "unit": "ms",
+      "before": 4232.9,
+      "after": 53.4,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 0 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "DeleteObjects of 1,000 keys on a Disk",
+      "unit": "ms",
+      "before": 14980.6,
+      "after": 29.1,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 1 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "DeleteObjects of 1,000 keys on a Disk",
+      "unit": "ms",
+      "before": 57207.6,
+      "after": 87.0,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "DeleteObjects of 1,000 keys on a Disk",
+      "unit": "ms",
+      "before": 227380.2,
+      "after": 343.8,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 20 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "statements to Postgres for it",
+      "unit": "statements",
+      "before": 54586,
+      "after": 36,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "gateway calls for it",
+      "unit": "calls",
+      "before": 1000,
+      "after": 1,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "local",
+      "source": "laptop (10 cores), the S3 front and files API in one process over Postgres 16, a stand-in volume gateway that answers at once; 5 ms added to every round trip to Postgres, the gateway or file service and the object store by a local proxy (a sweep, not production latency); main 8a5a7d584 and this change in turn, 5 runs each, median. This change was timed in one build with three others that touch other S3 calls"
+    },
+    {
+      "name": "the real gateway applying 1,000 removals in one call",
+      "unit": "ms",
+      "after": 52.3,
+      "n_after": 5,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P), volgw Mutate over a real pt-volfs on a 2,019-file volume, object store reads 5 ms away; one removal in a call took 13.2 ms there"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumeS3.deleteBlock.int.test.ts::1000 keys of a block volume go in one commit, with one audit row, and no merge is left behind",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.deleteBlock.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main 3 of the file's 7 tests fail: this one runs past 60 s, its queued merges never landing without a host to run them."
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.block_bulk_delete",
+      "kind": "giga",
+      "command": "local runner calling the check's own body over HTTP against a local control plane, with a volume made for it in place of the sandbox fleet's",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On main: one DeleteObjects of 300 keys made 151 commits, want 1."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "875a673ca0a184fffe4ecbb28e1b21fd8c71dd38",
+      "result": "pass",
+      "detail": "263 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
+      "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The whole path with a real gateway behind the control plane",
+      "why": "The gateway needs a Linux host: its call was timed apart on a rig, and the control plane against a stand-in that answers and refuses as it does."
+    },
+    {
+      "what": "A deployed control plane, and the release check on the load lane",
+      "why": "The change is not deployed from a PR; the release gate runs the check on the lane."
+    }
+  ],
+  "rollback": "Revert the PR and deploy the control plane. No stored state depends on it: the commits are ordinary ones."
+}
