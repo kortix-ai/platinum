@@ -151,6 +151,65 @@ def s3_roundtrip(ctx):
         raise Fail("; ".join(bad))
 
 
+def _list_tree(s3, v):
+    """90 keys in 36 nested folders, with names that sort around "/": listed whole, in pages of 7, under a
+    prefix and after a key, each against a plain sort of the keys. Returns what is wrong."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    keys = [f"t/a{i}{sep}b{j}/f{k}" for i in range(6) for sep in ("/", "-", ".") for j in range(2) for k in range(2)]
+    keys += [f"t/a{i}.txt" for i in range(6)] + [f"t/a{i}/z" for i in range(6)] + ["t/a", "t0", "\u00e9/x", "z", "a", "t/a1!/q"]
+    with ThreadPoolExecutor(4) as ex:
+        codes = list(ex.map(lambda k: s3("PUT", f"/{v}/{k}", b"x")[0], keys))
+    if set(codes) != {200}:
+        raise Fail(f"PutObject -> {sorted(set(codes))}")
+    want = sorted(keys, key=lambda k: k.encode())
+
+    def listed(q, size):
+        got, token = [], None
+        for _ in range(len(keys) + 2):
+            code, body, _h = s3("GET", f"/{v}?list-type=2&max-keys={size}{q}" + (f"&continuation-token={token}" if token else ""))
+            if code != 200:
+                raise Fail(f"ListObjectsV2 {q} -> {code} {_code(body)}")
+            got += [k.decode() for k in re.findall(rb"<Key>([^<]*)</Key>", body)]
+            m = re.search(rb"<NextContinuationToken>([^<]+)<", body)
+            if not m:
+                return got
+            token = m.group(1).decode()
+        raise Fail(f"ListObjectsV2 {q} in pages of {size} does not end")
+
+    bad = []
+    for name, q, w in (("all", "", want), ("a prefix", "&prefix=t/a1", [k for k in want if k.startswith("t/a1")]),
+                       ("after a key", "&start-after=t/a3-b1/f0", [k for k in want if k.encode() > b"t/a3-b1/f0"])):
+        for size in (1000, 7):
+            got = listed(q, size)
+            if got != w:
+                bad.append(f"{name} in pages of {size}: {len(got)} keys, want {len(w)}; first difference {next((p for p in zip(got, w) if p[0] != p[1]), None)}")
+    return bad
+
+
+@check("volume.s3.list_tree", "volume", kind="correctness", needs=("fleet",))
+def s3_list_tree(ctx):
+    """A recursive ListObjectsV2 of a tree of small folders gives every key once, in S3 byte order, whole and
+    in small pages. Folders are read side by side, so the order is the thing to hold."""
+    code, cred, _ = ctx.req("POST", "/v1/volumes/s3-credentials", {})
+    if code == 404 and ctx.req("GET", "/v1/volumes?limit=1")[0] == 404:
+        raise Skip(f"volumes are not enabled for this org on {ctx.t.name}")
+    if code == 400:
+        raise Skip("the eval credential is not an API key; S3 credentials are made from one")
+    if code != 200 or not isinstance(cred, dict) or not cred.get("secret_access_key"):
+        raise Fail(f"s3-credentials -> {code}: {str(cred)[:160]}")
+    s3 = _signer(ctx, cred["access_key_id"], cred["secret_access_key"])
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            v, _ = vols.make("s3lt", type=None)
+            bad = _list_tree(s3, v)
+        finally:
+            vols.cleanup()
+    if bad:
+        raise Fail("; ".join(bad))
+
+
 @check("volume.s3.block_rehash_past_one_put", "volume", kind="correctness", cost="heavy", needs=("fleet",))
 def s3_block_rehash_past_one_put(ctx):
     """Past one single PUT (64 MiB) on a block volume, a write whose block hashes the server must
