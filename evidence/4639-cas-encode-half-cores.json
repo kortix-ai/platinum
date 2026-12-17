@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cas-encode-half-cores",
+  "pr": 4639,
+  "commit": "45341811f2857c48d98145791da623eebbe0c18c",
+  "claim": "With compression on, a 1 GiB chunk upload goes from 207 to 595 MiB/s when the store answers in 10 ms, and from 202 to 505 MiB/s at 50 ms, on a 6-core host.",
+  "metrics": [
+    {
+      "name": "upload speed, store answers after 10 ms",
+      "unit": "MiB/s",
+      "before": 207,
+      "after": 595,
+      "n_before": 7,
+      "n_after": 7,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P, 6 cores); main 8a5a7d584 and this commit in turn, 7 runs each, medians: ChunkAndUpload of a 1 GiB tar of system files, 64 workers, compression on, to an in-process store that answers each request after 10 ms"
+    },
+    {
+      "name": "upload speed, store answers after 50 ms",
+      "unit": "MiB/s",
+      "before": 202,
+      "after": 505,
+      "n_before": 7,
+      "n_after": 7,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P, 6 cores); main 8a5a7d584 and this commit in turn, 7 runs each, medians: ChunkAndUpload of a 1 GiB tar of system files, 64 workers, compression on, to an in-process store that answers each request after 50 ms"
+    },
+    {
+      "name": "a bystander program's 1 ms bursts during uploads, p99",
+      "unit": "ms",
+      "before": 0.92,
+      "after": 1.06,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P, 6 cores): 3 processes each doing a short burst every 4 ms while uploads loop, 8 s a run, median of 3 runs. Idle machine 1.08 ms. With every core compressing instead of half: 2.57 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/codec_parallel_test.go::TestEncoderSlots",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 ./internal/cas/ ./internal/regionalcache/ ./cmd/cache-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the change there is no slot count to ask for: the encoder is built with 1 slot and the test does not compile."
+    },
+    {
+      "id": "verify/giga/checks_deep_files.py::files.deep.persist_stop_start",
+      "kind": "giga",
+      "command": "release gate run on main 4919f94b3, before this change: a sandbox is stopped (its state uploaded as chunks) and started again (read back)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "45341811f2857c48d98145791da623eebbe0c18c",
+      "result": "pass",
+      "detail": "Race detector on internal/cas, internal/regionalcache and cmd/cache-agent: pass. Processor time for the 1 GiB upload 5.8 s before and 5.9 s after; peak memory 296 MiB before and 320 MiB after; bytes sent the same (26% of the input).",
+      "source": "rig jang (EPYC 4245P, 6 cores); main 8a5a7d584 and this commit in turn, 7 runs each, medians"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Upload speed from a production host to its real store",
+      "why": "Not run. With compression off the change has no effect: 1779 and 1790 MiB/s at 10 ms."
+    },
+    {
+      "what": "The gate check with this change in it",
+      "why": "The release gate runs it on the release that carries this PR."
+    }
+  ],
+  "rollback": "Revert the PR and ship the host agent. The stored bytes have the same format."
+}
