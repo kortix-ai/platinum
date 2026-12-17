@@ -1062,16 +1062,14 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, refuseIP6 bool, deadline t
 		// newMac false-negatives EVERY clone. allocIP reuses addresses round-robin
 		// and nothing deletes a bridge neighbour entry, so a prior tenant's stale
 		// entry can also pass here; an answered dial above is the stronger proof.
-		if strings.Contains(last, "lladdr ") && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
+		if neighResolved(last) {
 			return nil
 		}
 		// Guest hasn't landed newIP — re-issue reconfigure_net (skip round 0:
 		// the caller sent it <100ms ago; a duplicate just wastes a vsock RTT)
 		// and re-probe.
 		if round > 0 {
-			_ = guestSendRaw(sandboxID, withGuestIP6(map[string]any{
-				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
-			}, newIP, refuseIP6), 1*time.Second)
+			verifyResend(sandboxID, newIP, newMac, refuseIP6)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -1664,6 +1662,13 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
 	tReconf := time.Now()
+	// flags.restore_net_fast_verify (restore_net_fast.go): the settle starts now,
+	// in the guest, and waits there for newIP itself.
+	fastNetMove := restoreNetFastVerify.Load()
+	var earlySettle *earlyNetSettle
+	if fastNetMove {
+		earlySettle = startGuestNetSettleEarly(sandboxID, newIP)
+	}
 
 	// Guest is now (asynchronously) flushing the baked IP and adding newIP. Join
 	// the TAP to the bridge so the guest reaches the L2 network already at its
@@ -1709,11 +1714,22 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 	// reconfigure leaves the guest on its snapshot-baked IP while the row/edge
 	// use newIP → every ingress request 502s. Fail the clone so the pool reaps +
 	// rebuilds rather than serving an unreachable spare.
-	if err := verifyGuestOnIP(sandboxID, newIP, newMac, egressRefusesIP6(egress), 8*time.Second); err != nil {
-		stopVM(sandboxID)
-		return "", fmt.Errorf("restoreClone IP verify: %w", err)
+	if fastNetMove {
+		// The same gate, with the guest asked for newIP every few ms, and the
+		// settle that started at the reconfigure joined here.
+		vr, err := verifyGuestOnIPFast(sandboxID, tapName, newIP, newMac, egressRefusesIP6(egress), 8*time.Second)
+		if err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("restoreClone IP verify: %w", err)
+		}
+		logRestoreNetFast(sandboxID, vr, finishGuestNetSettle(sandboxID, earlySettle, vr))
+	} else {
+		if err := verifyGuestOnIP(sandboxID, newIP, newMac, egressRefusesIP6(egress), 8*time.Second); err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("restoreClone IP verify: %w", err)
+		}
+		waitGuestNetSettled(sandboxID)
 	}
-	waitGuestNetSettled(sandboxID)
 	tSettled := time.Now()
 
 	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
@@ -1794,7 +1810,9 @@ func restoreCloneFrom(sandboxID string, img cloneImage, cpu, ramMb int, envVars 
 		// and up to ~1 s under a c100 burst: the TAP's policy and bridge join, then
 		// net = the IP verify (ARP) and the link settle together (the settle must
 		// follow the verify directly, TestEveryRestoreVerifyIsFollowedByTheSettleWait;
-		// it logs its own wait), the env write and the egress CA.
+		// it logs its own wait; with flags.restore_net_fast_verify it starts at the
+		// reconfigure and is joined after the verify, and the net-fast line above
+		// splits the two), the env write and the egress CA.
 		tAttached.Sub(tReconf).Milliseconds(),
 		tSettled.Sub(tAttached).Milliseconds(),
 		tEnv.Sub(tSettled).Milliseconds(),

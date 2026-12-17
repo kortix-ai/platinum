@@ -1,0 +1,164 @@
+"""sandbox.restore_net_fast_verify's parsers and verdict on the lines a Dev host-agent writes, and the check run end to
+end against a fake control plane and host journal: an agent with the fast move passes, one without it fails, a target
+whose creates are not warm forks skips, and the flag is put back."""
+import contextlib
+import os
+import re
+import tempfile
+import unittest
+
+import checks_restore_net_fast as s
+from core import REGISTRY, Fail, Skip
+
+SID = "sbx_01MA2VQ2R71X8KBDWB139PVFYM"
+TOTAL = (f"2026/12/17 20:39:50 [perf] {SID} restoreClone TOTAL=358ms ch=36ms clone=0ms warm=3ms(hot) jail=0ms "
+         "tapup=3ms cfg=0ms hot=1ms launch=26ms resume=30ms ready=66ms reseed=31ms reconf=2ms identity_wait=0ms "
+         "attach=3ms net=187ms env=0ms ca=0ms scope=classic netlocks=first (oldIp=10.42.220.50 newIp=10.42.31.155 "
+         "tap=pt-clo-8091)")
+FAST = (f"2026/12/17 20:39:50 [perf] {SID} restoreClone net-fast verify=88ms how=dial dials=1 probes=9 resends=0 "
+        "settle=early(saw=true wait=7 steps=0 93ms)")
+UP = "oper=up v6off=0 ll=1"
+
+
+class Parse(unittest.TestCase):
+    def test_host_lines(self):
+        got = s.parse_host(TOTAL + "\n" + FAST + "\n", SID)
+        self.assertEqual(got["restore"], (187, "10.42.31.155"))
+        self.assertEqual(got["fast"], {"verify_ms": 88, "how": "dial", "dials": 1, "probes": 9, "resends": 0,
+                                       "settle": "early"})
+        self.assertEqual(s.parse_host(TOTAL, "sbx_other"), {"restore": None, "fast": None})
+
+    def test_probe(self):
+        self.assertEqual(s.parse_probe(UP + "\n"), {"oper": "up", "v6off": "0", "ll": "1"})
+        self.assertEqual(s.parse_probe(""), {"oper": "", "v6off": "1", "ll": "0"})
+
+    def test_verdict(self):
+        host = s.parse_host(TOTAL + "\n" + FAST, SID)
+        self.assertIsNone(s.verdict(host, "10.42.31.155", s.parse_probe(UP)))
+        self.assertIsNone(s.verdict(host, "10.42.31.155", s.parse_probe("oper=up v6off=1 ll=0")))
+        self.assertIn("no net-fast line", s.verdict(s.parse_host(TOTAL, SID), "10.42.31.155", s.parse_probe(UP)))
+        self.assertIn("host routes 10.42.31.155", s.verdict(host, "10.42.220.50", s.parse_probe(UP)))
+        self.assertIn("link-local", s.verdict(host, "10.42.31.155", s.parse_probe("oper=up v6off=0 ll=0")))
+        self.assertIn("was down", s.verdict(host, "10.42.31.155", s.parse_probe("oper=down v6off=0 ll=1")))
+
+
+ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
+
+
+class Sources(unittest.TestCase):
+    def test_registered_serial(self):
+        self.assertIn("sandbox.restore_net_fast_verify", REGISTRY)
+        self.assertTrue(REGISTRY["sandbox.restore_net_fast_verify"].serial)
+
+    def test_flag_and_line_are_the_platforms(self):
+        with open(os.path.join(ROOT, "apps", "api", "src", "config.ts")) as f:
+            self.assertIn(f"'{s.FLAG}': {{ type: 'boolean', default: false", f.read())
+        with open(os.path.join(ROOT, "hosts", "host-agent", "cmd", "host-agent", "restore_net_fast.go")) as f:
+            src = f.read()
+        fmt = re.search(r'"\[perf\] %s restoreClone net-fast ([^"]+)"', src)
+        self.assertIsNotNone(fmt, "the agent's net-fast format string moved")
+        line = f"[perf] {SID} restoreClone net-fast " + fmt.group(1) % (88, "dial", 1, 9, 0, "early(saw=true)")
+        self.assertIsNotNone(s.FAST.search(line), line)
+
+
+class FakeCtx:
+    """The parts of core.Ctx the check uses: a control plane holding the flag, warm forks that log the fast move
+    when `agent` is "fast" (this change), "classic" (an agent without it), or "cold" (no restore at all)."""
+
+    def __init__(self, admin_file, agent, old=None):
+        self.t = type("T", (), {"meta": {"admin_key_file": admin_file}})()
+        self.agent, self.old, self.flag = agent, old, bool(old)
+        self.puts, self.reverted, self.sandboxes, self.deleted, self.notes, self.times = [], 0, [], [], [], {}
+
+    def req(self, method, path, body=None, **kw):
+        if method == "PUT" and path == f"/internal/admin/config/{s.FLAG}":
+            self.puts.append(body["value"])
+            self.flag = body["value"]
+            return 200, {"ok": True, "old": self.old}, 5
+        if method == "DELETE" and path == f"/internal/admin/config/{s.FLAG}":
+            self.reverted += 1
+            self.flag = False
+            return 200, {"ok": True}, 5
+        return 404, {}, 5
+
+    def create(self, **kw):
+        sid = f"sbx_T{len(self.sandboxes) + len(self.deleted) + 1}"
+        self.sandboxes.append(sid)
+        return sid, 300
+
+    def exec(self, sid, cmd, **kw):
+        if "operstate" in cmd[-1]:
+            return UP + "\n", 0, 5.0
+        return "10.42.31.155\n", 0, 5.0
+
+    def journal(self, sid):
+        if self.agent == "cold":
+            return s.READ_OK + "\n"
+        lines = [TOTAL.replace(SID, sid)]
+        if self.agent == "fast" and self.flag:
+            lines.append(FAST.replace(SID, sid))
+        return s.READ_OK + "\n" + "\n".join(lines) + "\n"
+
+    def metric(self, *a):
+        pass
+
+    def time(self, name, v):
+        self.times.setdefault(name, []).append(v)
+
+    def note(self, msg):
+        self.notes.append(msg)
+
+    def delete(self, sid):
+        self.deleted.append(sid)
+        self.sandboxes.remove(sid)
+
+    def cleanup_phase(self):
+        return contextlib.nullcontext()
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        fd, self.key = tempfile.mkstemp(prefix="giga-net-fast-")
+        os.write(fd, b"k")
+        os.close(fd)
+        self.addCleanup(os.remove, self.key)
+        self._pause, self._lines = s.request_pause, s._host_lines
+        s.request_pause = lambda ctx, secs: None
+        self.addCleanup(setattr, s, "request_pause", self._pause)
+        self.addCleanup(setattr, s, "_host_lines", self._lines)
+
+    def run_check(self, agent, old=None):
+        ctx = FakeCtx(self.key, agent, old)
+        s._host_lines = lambda c, sid: c.journal(sid)
+        return ctx, s.sandbox_restore_net_fast_verify(ctx)
+
+    def test_fast_agent_passes_and_the_flag_is_put_back(self):
+        ctx, out = self.run_check("fast")
+        self.assertEqual(out["restores"], s.ROUNDS)
+        self.assertEqual(ctx.puts, [True])
+        self.assertEqual(ctx.reverted, 1)
+        self.assertEqual(ctx.sandboxes, [])
+        self.assertEqual(ctx.times["restore_net_verify"], [88] * s.ROUNDS)
+
+    def test_flag_that_was_on_stays_on(self):
+        ctx, _ = self.run_check("fast", old=True)
+        self.assertEqual((ctx.puts, ctx.reverted), ([True, True], 0))
+
+    def test_an_agent_without_the_fast_move_fails(self):
+        with self.assertRaises(Fail) as e:
+            self.run_check("classic")
+        self.assertIn("no net-fast line", str(e.exception))
+
+    def test_no_warm_fork_skips(self):
+        with self.assertRaises(Skip):
+            self.run_check("cold")
+
+    def test_no_operator_key_skips(self):
+        ctx = FakeCtx("/nonexistent/key", "fast")
+        with self.assertRaises(Skip):
+            s.sandbox_restore_net_fast_verify(ctx)
+        self.assertEqual(ctx.puts, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

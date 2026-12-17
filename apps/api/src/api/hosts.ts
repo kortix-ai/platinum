@@ -3381,6 +3381,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
       // flags.guest_tmp_no_flush: a guest's /tmp (an ephemeral loop-backed ext4) skips device flushes on fsync.
       guestTmpNoFlush: cfgBool(K.GUEST_TMP_NO_FLUSH),
+      // flags.restore_net_fast_verify: a warm fork's IP verify probes for the new address and its link settle starts at the reconfigure.
+      restoreNetFastVerify: cfgBool(K.RESTORE_NET_FAST_VERIFY),
       // flags.guest_kvm: the guest baseline loads the CPU's kvm module, so /dev/kvm exists where svm or vmx does.
       guestKvm: cfgBool(K.GUEST_KVM),
       // Sandbox ids whose scratch file this host should delete; absent when it

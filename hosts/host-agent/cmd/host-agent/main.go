@@ -2221,6 +2221,9 @@ func heartbeatLoop(ctx context.Context) {
 			// flags.guest_tmp_no_flush (guest_tmp_flush.go). Absent from a CP
 			// that predates it: guests' /tmp stays as it is.
 			GuestTmpNoFlush *bool `json:"guestTmpNoFlush"`
+			// flags.restore_net_fast_verify (restore_net_fast.go). Absent from a
+			// CP that predates it: restores verify and settle as before.
+			RestoreNetFastVerify *bool `json:"restoreNetFastVerify"`
 			// flags.guest_kvm (guest_kvm.go). Absent from a CP that predates
 			// it: guests' kvm module stays as it is.
 			GuestKVM *bool `json:"guestKvm"`
@@ -2326,6 +2329,7 @@ func heartbeatLoop(ctx context.Context) {
 		noteRootDiskDirect(resp.RootDiskDirect)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		noteGuestTmpNoFlush(resp.GuestTmpNoFlush)
+		noteRestoreNetFastVerify(resp.RestoreNetFastVerify)
 		noteGuestKVM(resp.GuestKVM)
 		chExitEvidence.Store(resp.ChExitEvidence)
 		takeL2Probe(resp.L2Probe)
