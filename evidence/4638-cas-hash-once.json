@@ -1,0 +1,63 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cas-hash-once",
+  "pr": 4638,
+  "commit": "f133df87b612fa294062fb4990e4c0acdbc91dd3",
+  "claim": "Checking a compressed 1 MiB chunk read from the regional cache goes from 0.918 ms to 0.524 ms of one core.",
+  "metrics": [
+    {
+      "name": "decompress and check one compressed 1 MiB chunk",
+      "unit": "ms",
+      "before": 0.918,
+      "after": 0.524,
+      "n_before": 7,
+      "n_after": 7,
+      "where": "bench",
+      "source": "rig jang (EPYC 4245P, 6 cores); main 8a5a7d584 and this commit in turn, 7 runs each, medians of ns/op: DecodeVerifyEncodedChunk on a compressible 1 MiB chunk, one goroutine"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/internal/cas/encoded_test.go::TestDecodeVerifyHashesOnce",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=3 -run HashesOnce ./internal/cas/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the old function it fails: checking a chunk allocates 4 times, one hash 2."
+    },
+    {
+      "id": "hosts/host-agent/internal/cas/encoded_test.go::TestDecodeVerifyEncodedChunkForms",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 ./internal/cas/ ./internal/regionalcache/ ./cmd/cache-agent/",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_files.py::files.deep.persist_stop_start",
+      "kind": "giga",
+      "command": "release gate run on main 4919f94b3, before this change: a sandbox is stopped (its state uploaded as chunks) and started again (read back)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "f133df87b612fa294062fb4990e4c0acdbc91dd3",
+      "result": "pass",
+      "detail": "Race detector on internal/cas, internal/regionalcache and cmd/cache-agent: pass. Against the old function on 200000 random, truncated, bit-flipped and oversized inputs: the same bytes and the same error text every time (61976 accepted, 138024 refused).",
+      "source": "rig jang (EPYC 4245P, 6 cores); main 8a5a7d584 and this commit in turn, 7 runs each, medians"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "The effect on a sandbox resume end to end",
+      "why": "Not run. The saving is processor time per chunk read: about 0.4 s per 1000 chunks."
+    },
+    {
+      "what": "The gate check with this change in it",
+      "why": "The release gate runs it on the release that carries this PR."
+    }
+  ],
+  "rollback": "Revert the PR and ship the host agent. Nothing stored depends on it."
+}
