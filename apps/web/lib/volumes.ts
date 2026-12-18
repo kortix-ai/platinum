@@ -467,6 +467,8 @@ export function withProvider(f: SourceForm, provider: SourceProviderId): SourceF
 export function sourceFormError(f: SourceForm): string | null {
   if (!f.bucket.trim()) return 'Enter the bucket name.';
   const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  if (p.id === 'aws' && !/^[a-z]{2}-[a-z-]+-\d+$/.test(f.region.trim())) return 'Choose a region or enter its code.';
+  if (p.id === 'custom' && f.region.trim() && !/^[a-z0-9][a-z0-9-]{0,31}$/.test(f.region.trim())) return 'Enter a signing region or choose auto.';
   if (p.endpoint === '' && !/^https:\/\/[^\s/]+\/?$/.test(f.endpoint.trim())) return 'Enter the https endpoint.';
   if (!f.accessKeyId.trim()) return 'Enter the access key.';
   if (!f.secretAccessKey) return 'Enter the secret.';
