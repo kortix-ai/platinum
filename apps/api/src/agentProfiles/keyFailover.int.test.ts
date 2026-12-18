@@ -161,3 +161,38 @@ dbTest('a sandbox sees one variable, its host gets the keys in order, and a swit
   expect(await env()).toEqual({});
   expect((await pg`SELECT count(*)::int AS n FROM sandbox_secret_bindings WHERE sandbox_id = ${id} AND revoked_at IS NULL`)[0]!.n).toBe(0);
 });
+
+dbTest('a provider whose key goes under two names has its further keys behind both', async () => {
+  for (const name of ['oa-1', 'oa-2', 'oa-3', 'oa-4', 'oa-5']) {
+    const r = await call('POST', '/v1/secrets', { name, mode: 'placeholder', allow: ['api.openai.com'], value: `sk-${name}` });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    ids[name] = r.body.id;
+  }
+  await call('POST', '/v1/secrets/profiles', { name: 'codex', keys: { openai: ['oa-1', 'oa-2'] } });
+  const made = await call('POST', '/v1/sandboxes', { template: tpl, name: `fo-${ulid().toLowerCase()}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, profile: 'codex' });
+  expect(made.status, JSON.stringify(made.body)).toBe(201);
+  const rows = () => pg`SELECT secret_id, env_name, placeholder, fallback_for FROM sandbox_secret_bindings WHERE sandbox_id = ${made.body.id} AND revoked_at IS NULL ORDER BY env_name`;
+  const env = async () => (await pg`SELECT env_vars FROM sandboxes WHERE id = ${made.body.id}`)[0]!.env_vars;
+  const before = await rows();
+  expect(before.map((r) => [r.env_name, r.secret_id, r.fallback_for])).toEqual([
+    ['CODEX_API_KEY', ids['oa-1'], null], ['CODEX_API_KEY-2', ids['oa-2'], 'CODEX_API_KEY'],
+    ['OPENAI_API_KEY', ids['oa-1'], null], ['OPENAI_API_KEY-2', ids['oa-2'], 'OPENAI_API_KEY'],
+  ]);
+  const held = { CODEX_API_KEY: before[0]!.placeholder, OPENAI_API_KEY: before[2]!.placeholder };
+  expect(await env()).toEqual(held);
+  // Deleting the first key moves the second behind both placeholders.
+  expect((await call('DELETE', `/v1/secrets/${ids['oa-1']}`)).status).toBe(200);
+  expect((await rows()).map((r) => [r.env_name, r.secret_id, r.placeholder])).toEqual([
+    ['CODEX_API_KEY', ids['oa-2'], held.CODEX_API_KEY], ['OPENAI_API_KEY', ids['oa-2'], held.OPENAI_API_KEY],
+  ]);
+  expect(await env()).toEqual(held);
+
+  // A sandbox carries 16: what counts is every name a key goes under. 4 x 2 OpenAI, 1, 3 x 2, and Claude Code's two on OpenRouter make 17.
+  for (const [name, host] of [['ds', 'api.deepseek.com'], ['or', 'openrouter.ai'], ['xai', 'api.x.ai'], ['groq', 'api.groq.com']] as const) {
+    for (const n of [1, 2]) expect((await call('POST', '/v1/secrets', { name: `${name}-${n}`, mode: 'placeholder', allow: [host], value: `sk-${name}-${n}` })).status).toBe(201);
+  }
+  const two = (n: string) => [`${n}-1`, `${n}-2`];
+  const full = { openai: ['oa-2', 'oa-3', 'oa-4', 'oa-5'], deepseek: 'ds-1', openrouter: two('or'), xai: two('xai'), groq: two('groq') };
+  const made2 = await call('POST', '/v1/secrets/profiles', { name: 'full', keys: full, agents: { 'claude-code': { provider: 'openrouter' } } });
+  expect([made2.status, made2.body.code]).toEqual([400, 'key_limit']);
+});
