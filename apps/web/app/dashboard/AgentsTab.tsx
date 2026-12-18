@@ -10,6 +10,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowSquareOut, CaretDown, CaretRight, Plus, Star, PencilSimple, Trash, X } from '@phosphor-icons/react';
 import { Button, Dialog, DialogContent, Field, Input, Select, Status, Tooltip, Alert, CodeBlock } from '@/components/ui';
 import { reportPageError } from '@/lib/page-error';
+import { ProviderLogo, RegionSelect, fits, hostsOf, moveRegion, regionOf, type CatalogProvider, type CatalogVia } from './AgentsProviders';
 
 const AGENT_LOGO: Record<string, string> = {
   'claude-code': '/landing/agents/claude.svg',
@@ -17,14 +18,10 @@ const AGENT_LOGO: Record<string, string> = {
   opencode: '/landing/agents/opencode.svg',
   pi: '/landing/agents/pi.svg',
 };
-const PROVIDER_LOGO: Record<string, string> = {
-  anthropic: '/landing/agents/claude.svg',
-  openai: '/landing/agents/openai.svg',
-};
 
 type Catalog = {
-  agents: { id: string; label: string; providers: string[]; models: string[]; modelEnv?: string }[];
-  providers: { id: string; label: string; env: string; host: string; keyUrl: string }[];
+  agents: { id: string; label: string; providers: string[]; models: string[]; modelEnv?: string; via?: Record<string, CatalogVia> }[];
+  providers: CatalogProvider[];
 };
 
 function Logo({ src, label, size = 20 }: { src?: string; label: string; size?: number }) {
@@ -84,6 +81,14 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
       if (done) toast.success(done);
       await refresh();
     } catch { /* toasted */ }
+  };
+
+  const changeRegion = async (p: CatalogProvider, region: string) => {
+    try {
+      await moveRegion(api, profile, p, region);
+      toast.success(`${p.label.replace(/ API key$/, '')} moved to ${region}`);
+    } catch { /* toasted */ }
+    await refresh();
   };
 
   const saveName = async () => {
@@ -162,6 +167,8 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
               const settings = profile?.agents?.[agent.id] ?? {};
               const connected = agent.providers.filter(hasKey);
               const using = settings.provider && hasKey(settings.provider) ? settings.provider : connected[0];
+              const via = using ? agent.via?.[using] : undefined;
+              const leftOut = (via?.excludes ?? []).filter(hasKey).map(id => providerById(id)!);
               const isOpen = !!open[agent.id];
               const isDefault = profile?.default_agent === agent.id;
               return (
@@ -200,15 +207,21 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                             {agent.providers.length > 1 && (
                               <input type="radio" name={`${agent.id}-provider`} checked={chosen} disabled={!live || !canManage}
                                 aria-label={`Use ${p.label}`}
-                                onChange={() => patch({ agents: { [agent.id]: { ...settings, provider: pid } } })} />
+                                onChange={() => patch({ agents: { [agent.id]: { provider: pid } } })} />
                             )}
-                            <Logo src={PROVIDER_LOGO[pid]} label={p.label} size={16} />
+                            <ProviderLogo id={pid} label={p.label} />
                             <span className="text-zinc-200 text-[13px]">{p.label}</span>
                             {live && <code className="text-[11px] text-zinc-500">{p.env}</code>}
                             {k && !live && <Status tone="warn">key deleted</Status>}
                             <span className="ml-auto flex items-center gap-3">
                               {live ? (
                                 <>
+                                  {p.region && (
+                                    <span className="w-[150px]">
+                                      <RegionSelect provider={p} value={regionOf(p, profile)} disabled={!canManage}
+                                        onChange={region => changeRegion(p, region)} />
+                                    </span>
+                                  )}
                                   <span className="text-[12px] text-zinc-400 font-mono">{k.secret_name}</span>
                                   {canManage && <Icon label="Disconnect" onClick={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)}><X size={14} /></Icon>}
                                 </>
@@ -227,11 +240,16 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                       })}
                       <div className="px-4 py-3 border-t border-zinc-900">
                         <div className="text-[12px] text-zinc-500 mb-1.5">Default model</div>
-                        <ModelInput agent={agent} value={settings.model ?? ''} disabled={!canManage}
-                          onSave={(model: string) => patch({ agents: { [agent.id]: { ...settings, model } } }, `${agent.label} model saved`)} />
+                        <ModelInput agent={via?.models ? { ...agent, models: via.models } : agent} fallback={via && (via.defaultModel ?? 'the provider’s default')} value={settings.model ?? ''} disabled={!canManage}
+                          onSave={(model: string) => patch({ agents: { [agent.id]: { ...settings, provider: settings.provider || using, model } } }, `${agent.label} model saved`)} />
                         {agent.modelEnv
                           ? <div className="text-[11px] text-zinc-600 mt-1.5">Set as <code>{agent.modelEnv}</code> in the sandbox.</div>
                           : <div className="text-[11px] text-zinc-600 mt-1.5">Saved with the profile; {agent.label} reads its model from its own config.</div>}
+                        {leftOut.map(p => (
+                          <div key={p.id} className="text-[11px] text-zinc-500 mt-1.5">
+                            <code>{p.env}</code> is left out of sandboxes while {agent.label} uses {providerById(using!)?.label.replace(/ API key$/, '')}.
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}
@@ -268,13 +286,13 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
   );
 }
 
-function ModelInput({ agent, value, disabled, onSave }: any) {
+function ModelInput({ agent, value, fallback, disabled, onSave }: any) {
   const [v, setV] = useState(value);
   useEffect(() => { setV(value); }, [value]);
   const listId = `models-${agent.id}`;
   return (
     <div className="flex gap-2">
-      <Input list={listId} value={v} disabled={disabled} placeholder={agent.models[0] ?? 'the agent’s own default'}
+      <Input list={listId} value={v} disabled={disabled} placeholder={fallback ?? agent.models[0] ?? 'the agent’s own default'}
         onChange={e => setV(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && v !== value) onSave(v); }} />
       <datalist id={listId}>{agent.models.map((m: string) => <option key={m} value={m} />)}</datalist>
       {v !== value && <Button onClick={() => onSave(v)}>Save</Button>}
@@ -284,7 +302,9 @@ function ModelInput({ agent, value, disabled, onSave }: any) {
 
 /** Paste a new key (stored as a placeholder-mode secret for the provider's host), or pick a secret that already fits. */
 function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any) {
-  const fitting = secrets.filter((s: any) => s.mode === 'placeholder' && (s.allow || []).includes(provider.host));
+  const [region, setRegion] = useState<string | undefined>(() => regionOf(provider, profile));
+  const hosts = hostsOf(provider, region);
+  const fitting = secrets.filter((s: any) => fits(s, provider, region));
   const [pick, setPick] = useState<string>('new');
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
@@ -294,12 +314,14 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
       let id = pick;
       if (pick === 'new') {
         const s = await api.post('/v1/secrets', {
-          name: secretNameFor(profile.name, provider.id), mode: 'placeholder', allow: [provider.host], value: value.trim(),
+          name: secretNameFor(profile.name, provider.id), mode: 'placeholder', allow: hosts, headers: provider.headers, value: value.trim(),
           description: `${provider.label} for agent profile ${profile.name}`,
         });
         id = s.id;
       }
-      await api.patch(`/v1/secrets/profiles/${profile.id}`, { keys: { [provider.id]: id } });
+      await api.patch(`/v1/secrets/profiles/${profile.id}`, {
+        keys: { [provider.id]: id }, ...(region && { provider_settings: { [provider.id]: { region } } }),
+      });
       toast.success(`${provider.label} connected to ${profile.name}`);
       await onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
@@ -307,12 +329,17 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
   return (
     <Dialog open onOpenChange={o => { if (!o) onClose(); }}>
       <DialogContent title={`Add ${provider.label}`}
-        description={`Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${provider.host}.`}
+        description={`Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${hosts[0]}.`}
         actions={<>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="accent" loading={busy} disabled={pick === 'new' && !value.trim()} onClick={save}>Connect</Button>
         </>}>
         <div className="flex flex-col gap-4">
+          {provider.region && (
+            <Field label="Region">
+              <RegionSelect provider={provider} value={region} onChange={r => { setRegion(r); setPick('new'); }} />
+            </Field>
+          )}
           {fitting.length > 0 && (
             <Field label="Key">
               <Select value={pick} onValueChange={setPick}
@@ -321,7 +348,7 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
           )}
           {pick === 'new' && (
             <Field label="API key" help={<>Stored encrypted as the secret <code>{secretNameFor(profile.name, provider.id)}</code>. <a className="underline" href={provider.keyUrl} target="_blank" rel="noreferrer">Get a key</a></>}>
-              <Input autoFocus type="password" autoComplete="off" value={value} onChange={e => setValue(e.target.value)} placeholder="sk-…" />
+              <Input autoFocus type="password" autoComplete="off" value={value} onChange={e => setValue(e.target.value)} placeholder="Paste the key" />
             </Field>
           )}
         </div>

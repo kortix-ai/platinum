@@ -14,7 +14,7 @@ export const MORE_PROVIDERS: readonly Provider[] = [
     host: 'bedrock-runtime.{region}.amazonaws.com',
     // Claude Code lists the account's inference profiles here to pick its default models.
     moreHosts: ['bedrock.{region}.amazonaws.com'],
-    keyUrl: 'https://console.aws.amazon.com/bedrock/home#/api-keys',
+    keyUrl: 'https://console.aws.amazon.com/bedrock',
     // pi's AWS client opens HTTP/2 unless told not to; the egress proxy serves credentialed hosts over HTTP/1.1.
     extraEnv: { AWS_BEDROCK_FORCE_HTTP1: '1' },
     region: {
