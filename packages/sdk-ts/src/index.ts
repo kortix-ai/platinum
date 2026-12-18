@@ -156,7 +156,11 @@ export interface SandboxSpec {
   cpu?:               number;      // default = template default
   ram_mb?:            number;
   disk_gb?:           number;
-  gpus?:              number;      // default 0 — requires hosts with vfio-bound GPUs
+  /** Whole GPUs to attach, default 0. Only for organizations with GPU access
+   *  (403 `gpu_not_enabled` otherwise); not generally available. Such a sandbox
+   *  stops without its memory, and snapshot, fork, clone and restore answer
+   *  409 `gpu_unsupported`. */
+  gpus?:              number;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */

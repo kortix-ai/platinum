@@ -240,6 +240,7 @@ const create = defineCommand({
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
+    gpus: { type: 'string', description: 'Whole GPUs to attach (needs GPU access for your organization)' },
     region: { type: 'string', description: 'Region' },
     runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
     worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
@@ -267,6 +268,7 @@ const create = defineCommand({
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
+    if (args.gpus) body.gpus = Number(args.gpus);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     if (args.runtime) body.runtime = args.runtime;
     if (args.worker) body.worker = args.worker;

@@ -13172,7 +13172,8 @@
                   "gpus": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 8
+                    "maximum": 8,
+                    "description": "Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and snapshot, fork, clone and restore answer 409 gpu_unsupported."
                   },
                   "env": {
                     "type": "object",
