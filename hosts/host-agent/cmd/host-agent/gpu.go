@@ -378,7 +378,12 @@ func gpuHolders() map[string]string {
 	return out
 }
 
-// gpuDeviceArgs is the --device flag for the devices, or nil for none.
+// gpuDeviceArgs is the launch flags for the devices, or nil for none.
+//
+// vfio_p2p_dma=off: by default every device BAR is also mapped for DMA from the
+// other devices, page by page. Two 128 GiB BARs took a boot from 4.9 s to 32 s
+// (nested rig, host kernel 6.8), and the driver only uses that path between
+// GPUs given a GPUDirect clique, which none is.
 //
 // No iommu=on: that puts the device behind a second, virtual IOMMU whose every
 // guest mapping becomes a host one, and the host allows 65,535 per VM. Guest
@@ -387,7 +392,7 @@ func gpuDeviceArgs(bdfs []string) []string {
 	if len(bdfs) == 0 {
 		return nil
 	}
-	args := []string{"--device"}
+	args := []string{"--platform", "vfio_p2p_dma=off", "--device"}
 	for _, bdf := range bdfs {
 		args = append(args, "path="+gpuPath(bdf))
 	}
@@ -396,7 +401,7 @@ func gpuDeviceArgs(bdfs []string) []string {
 
 // gpuCPUsArg lifts the fleet's 39-bit guest address width for a VM with GPUs.
 // The pin keeps a memory snapshot restorable on every host, and such a VM never
-// has one; 512 GiB has no room for the 64-128 GiB BARs of several large cards.
+// has one; 512 GiB holds two 128 GiB BARs at most.
 // Cloud Hypervisor then uses the host's own width, up to 46 bits.
 func gpuCPUsArg(cpusArg string, gpus int) string {
 	if gpus == 0 {
