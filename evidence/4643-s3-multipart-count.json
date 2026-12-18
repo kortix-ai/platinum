@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "s3-multipart-count",
   "pr": 4643,
-  "commit": "92423d5f01149fbb9a11146c9cc20b90ff0d42be",
+  "commit": "73e17fe8ea1480a85b5753b13f33b1972d3975ec",
   "claim": "Starting an S3 multipart upload with 99 open on the volume takes 23 ms, not 572 ms, with 5 ms added to each round trip.",
   "metrics": [
     {
@@ -86,7 +86,7 @@
   "eval": [
     {
       "kind": "load",
-      "commit": "92423d5f01149fbb9a11146c9cc20b90ff0d42be",
+      "commit": "73e17fe8ea1480a85b5753b13f33b1972d3975ec",
       "result": "pass",
       "detail": "262 files, all pass, 5 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
       "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
