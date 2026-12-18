@@ -31,13 +31,13 @@ jobs:
     env:
       HAS_APP: ${{ secrets.RUNNERS_FAILOVER_APP_ID != '' && secrets.RUNNERS_FAILOVER_APP_PRIVATE_KEY != '' }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # A GitHub App installation token (preferred) for every repo the App is
       # installed on in this owner; otherwise the RUNNERS_FAILOVER_TOKEN secret.
       - name: App token
         id: app
         if: env.HAS_APP == 'true'
-        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.RUNNERS_FAILOVER_APP_ID }}
           private-key: ${{ secrets.RUNNERS_FAILOVER_APP_PRIVATE_KEY }}
