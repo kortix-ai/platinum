@@ -12,6 +12,7 @@ import { Button, Dialog, DialogContent, Field, Input, Select, Status, Tooltip, A
 import { reportPageError } from '@/lib/page-error';
 import { ProviderLogo, RegionSelect, fits, hostsOf, moveRegion, regionOf, type CatalogProvider, type CatalogVia } from './AgentsProviders';
 import { AgentKeyList, type ProfileKey } from './AgentKeyList';
+import { ChatgptKey, ChatgptSignIn, type ChatgptLogin } from './ChatgptSignIn';
 
 const AGENT_LOGO: Record<string, string> = {
   'claude-code': '/landing/agents/claude.svg',
@@ -20,8 +21,8 @@ const AGENT_LOGO: Record<string, string> = {
   pi: '/landing/agents/pi.svg',
 };
 
-/** The API's limit per provider (agentProfiles/service.ts MAX_KEYS_PER_PROVIDER). */
-const MAX_KEYS = 5;
+/** The API's limits per provider (agentProfiles/service.ts): several keys, but one ChatGPT login. */
+const maxKeys = (provider: string) => (provider === 'chatgpt-token' ? 1 : 5);
 
 type Catalog = {
   agents: { id: string; label: string; providers: string[]; models: string[]; modelEnv?: string; via?: Record<string, CatalogVia> }[];
@@ -29,6 +30,10 @@ type Catalog = {
 };
 
 function Logo({ src, label, size = 20 }: { src?: string; label: string; size?: number }) {
+  // The OpenAI mark is one black path: drawn in the text colour, so it shows on either theme.
+  if (src?.endsWith('/openai.svg')) return (
+    <span aria-hidden className="shrink-0 bg-zinc-200" style={{ width: size, height: size, mask: `url(${src}) center / contain no-repeat` }} />
+  );
   if (src) return <img src={src} alt="" width={size} height={size} className="shrink-0 rounded-[4px]" />;
   return (
     <span aria-hidden className="shrink-0 grid place-items-center rounded-[4px] bg-zinc-800 text-zinc-300 font-medium"
@@ -60,15 +65,18 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
   const [err, setErr] = useState('');
   const [nameDlg, setNameDlg] = useState<null | { mode: 'new' | 'rename'; value: string }>(null);
   const [keyDlg, setKeyDlg] = useState<null | { provider: string }>(null);
+  const [logins, setLogins] = useState<ChatgptLogin[]>([]);
+  const [signIn, setSignIn] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
-      const [cat, list, sec] = await Promise.all([
+      const [cat, list, sec, cgl] = await Promise.all([
         catalog ? Promise.resolve(catalog) : api.get('/v1/secrets/profiles/catalog', { quiet: true }),
         api.get('/v1/secrets/profiles', { quiet: true }),
         api.get('/v1/secrets?limit=200', { quiet: true }).catch(() => ({ items: [] })),
+        api.get('/v1/secrets/profiles/chatgpt-logins', { quiet: true }).catch(() => ({ items: [] })),
       ]);
-      setCatalog(cat); setProfiles(list?.items ?? []); setSecrets(sec?.items ?? []); setErr('');
+      setCatalog(cat); setProfiles(list?.items ?? []); setSecrets(sec?.items ?? []); setLogins(cgl?.items ?? []); setErr('');
     } catch (e: any) { setErr(reportPageError(e, String(e?.body?.error || e?.message || e))); }
   }, [api, catalog]);
   useEffect(() => { refresh(); }, [authedAt]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -183,7 +191,8 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                     {isOpen ? <CaretDown size={14} className="text-zinc-500" /> : <CaretRight size={14} className="text-zinc-500" />}
                     <Logo src={AGENT_LOGO[agent.id]} label={agent.label} />
                     <span className="text-zinc-100 text-[14px] font-medium">{agent.label}</span>
-                    {using
+                    {using === 'chatgpt' && logins.find(l => l.secret_id === keyOf(using)?.secret_id)?.status === 'signed_out'
+                      ? <Status tone="warn">signed out</Status> : using
                       ? <Status tone="ok">{providerById(using)?.label.replace(/ API key$/, '')}</Status>
                       : <Status tone="neutral">no key</Status>}
                     <span className="ml-auto" onClick={e => e.stopPropagation()}>
@@ -218,10 +227,13 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                             )}
                             <ProviderLogo id={pid} label={p.label} />
                             <span className="text-zinc-200 text-[13px]">{p.label}</span>
-                            {live && <code className="text-[11px] text-zinc-500">{p.env}</code>}
+                            {live && !p.signIn && <code className="text-[11px] text-zinc-500">{p.env}</code>}
                             {k && !live && <Status tone="warn">key deleted</Status>}
                             <span className="ml-auto flex items-center gap-3">
-                              {live ? (
+                              {p.signIn ? (
+                                <ChatgptKey connected={live} login={logins.find(l => l.secret_id === k?.secret_id)} canManage={canManage}
+                                  onSignIn={() => setSignIn(true)} onDisconnect={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)} />
+                              ) : live ? (
                                 <>
                                   {p.region && (
                                     <span className="w-[150px]">
@@ -230,7 +242,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                                     </span>
                                   )}
                                   {!many && <span className="text-[12px] text-zinc-400 font-mono">{k.secret_name}</span>}
-                                  {canManage && liveKeys(pid).length < MAX_KEYS && <Icon label="Add another key, used when this one runs out" onClick={() => setKeyDlg({ provider: pid })}><Plus size={14} /></Icon>}
+                                  {canManage && liveKeys(pid).length < maxKeys(pid) && <Icon label="Add another key, used when this one runs out" onClick={() => setKeyDlg({ provider: pid })}><Plus size={14} /></Icon>}
                                   {canManage && !many && <Icon label="Disconnect" onClick={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)}><X size={14} /></Icon>}
                                 </>
                               ) : (
@@ -287,6 +299,11 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
             </Field>
           </DialogContent>
         </Dialog>
+      )}
+
+      {signIn && profile && (
+        <ChatgptSignIn api={api} toast={toast} profile={profile} onClose={() => setSignIn(false)}
+          onDone={async () => { setSignIn(false); await refresh(); }} />
       )}
 
       {keyDlg && profile && (
@@ -348,7 +365,7 @@ function AddKey({ api, toast, profile, provider, current, secrets, onClose, onDo
       <DialogContent title={`Add ${provider.label}`}
         description={current.length
           ? `Used when the account of the key before it runs out of credit. Sandboxes keep the same ${provider.env}.`
-          : `Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${hosts[0]}.`}
+          : `Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${hosts.join(', ')}.`}
         actions={<>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="accent" loading={busy} disabled={pick === 'new' && !value.trim()} onClick={save}>Connect</Button>
