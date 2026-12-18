@@ -137,6 +137,7 @@ export function withoutPlaceholderEnv(env: Record<string, string> | null | undef
  * same row lock) and with concurrent binds.
  */
 export async function syncPlaceholderEnv(tx: any, sandboxId: string): Promise<{ conflict: string | null }> {
+  await revokeOrphanFallbacks(tx, sandboxId);
   const live = await livePlaceholderBindings(tx, sandboxId);
   const want = new Map(live.map((b) => [b.envName, b.placeholder]));
   const [row] = await tx.select({ envVars: sandboxes.envVars, metadata: sandboxes.metadata })
@@ -166,20 +167,36 @@ export async function syncPlaceholderEnv(tx: any, sandboxId: string): Promise<{ 
   return { conflict: null };
 }
 
+/** A fallback key goes with the binding it stands in for: without that one's
+ *  placeholder nothing in the sandbox can use it. */
+async function revokeOrphanFallbacks(tx: any, sandboxId: string): Promise<void> {
+  const rows: Array<{ id: string; envName: string; fallbackFor: string | null }> = await tx.select({
+    id: sandboxSecretBindings.id, envName: sandboxSecretBindings.envName, fallbackFor: sandboxSecretBindings.fallbackFor,
+  }).from(sandboxSecretBindings)
+    .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const first = new Set(rows.filter((r) => !r.fallbackFor).map((r) => r.envName));
+  const orphans = rows.filter((r) => r.fallbackFor && !first.has(r.fallbackFor)).map((r) => r.id);
+  if (orphans.length) {
+    await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() }).where(inArray(sandboxSecretBindings.id, orphans));
+  }
+}
+
 /**
  * One sandbox's live placeholder-mode bindings: the env name each owns and the
  * placeholder it holds. Two plain selects rather than a join, the same shape
  * network.ts reads binding rows with: the secrets read is keyed on a small id
- * set, and a sandbox with no binding pays one query.
+ * set, and a sandbox with no binding pays one query. A fallback key is left out:
+ * it has no env var (keyFailover.ts).
  */
 export async function livePlaceholderBindings(
   dbOrTx: any, sandboxId: string,
 ): Promise<Array<{ envName: string; placeholder: string }>> {
-  const bindings: Array<{ envName: string; placeholder: string; secretId: string }> = await dbOrTx.select({
+  const rows: Array<{ envName: string; placeholder: string; secretId: string; fallbackFor: string | null }> = await dbOrTx.select({
     envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
-    secretId: sandboxSecretBindings.secretId,
+    secretId: sandboxSecretBindings.secretId, fallbackFor: sandboxSecretBindings.fallbackFor,
   }).from(sandboxSecretBindings)
     .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+  const bindings = rows.filter((b) => !b.fallbackFor);
   if (bindings.length === 0) return [];
   const ids = [...new Set(bindings.map((b) => b.secretId))];
   const modes: Array<{ id: string; mode: string | null }> = await dbOrTx.select({ id: orgSecrets.id, mode: orgSecrets.mode })

@@ -10,15 +10,18 @@ import { ulid } from 'ulid';
 import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { orgSecrets, SECRET_NAME_RE } from '../orgSecrets/schema';
-import { SecretInputError } from '../api/secrets';
+import { exhaustedSecrets } from '../orgSecrets/keyFailover';
+import { MAX_BINDINGS_PER_SANDBOX, SecretInputError } from '../api/secrets';
 import { agentProfiles, type ProfileAgents, type ProfileKeys, type ProfileProviderSettings } from './schema';
 import { AGENTS, agentById, providerById } from './catalog';
-import { expandProfile, hostOf, parseProviderSettings } from './expand';
+import { expandProfile, hostOf, keyIds, onlyKeys, parseProviderSettings, type AttachEntry } from './expand';
 
 export type ProfileRow = typeof agentProfiles.$inferSelect;
 
 /** Live profiles one org may hold. */
 export const MAX_PROFILES_PER_ORG = 100;
+/** Keys one provider may have in a profile. */
+export const MAX_KEYS_PER_PROVIDER = 5;
 // A leading ~ and a trailing [1m] are how some providers name "latest" and the 1M-context variant.
 const MODEL_RE = /^[A-Za-z0-9~][A-Za-z0-9._:/@-]{0,127}(\[1m\])?$/;
 const isProfileId = (s: string) => /^apf_[0-9A-HJKMNP-TV-Z]{26}$/.test(s);
@@ -65,7 +68,8 @@ export function parseAgents(raw: unknown): ProfileAgents {
 }
 
 /**
- * `keys`: {provider: secret id or name}, null removes one. Each secret must be a
+ * `keys`: {provider: secret id or name, or a list of them in the order they are
+ * used}, null or [] removes one. A list replaces the whole list. Each secret must be a
  * live placeholder-mode secret of this org whose allow list reaches the
  * provider's API host; otherwise attaching it would arm nothing the agent uses.
  */
@@ -75,36 +79,55 @@ export async function resolveKeys(
   if (raw === undefined) return base;
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new SecretInputError('keys must be an object keyed by provider');
   const out: ProfileKeys = { ...base };
-  const wanted: [string, string][] = [];
+  const wanted: [string, string[]][] = [];
   for (const [provider, ref] of Object.entries(raw as Record<string, unknown>)) {
     if (!providerById(provider)) throw new SecretInputError(`unknown provider ${JSON.stringify(provider)}`, 'invalid_provider');
-    if (ref === null) { delete out[provider]; continue; }
-    if (typeof ref !== 'string' || ref === '') throw new SecretInputError(`keys.${provider} must be a secret id or name`);
-    wanted.push([provider, ref]);
+    const list = ref === null ? [] : Array.isArray(ref) ? ref : [ref];
+    if (!list.length) { delete out[provider]; continue; }
+    if (!list.every((r): r is string => typeof r === 'string' && r !== '')) {
+      throw new SecretInputError(`keys.${provider} must be a secret id or name, or a list of them`);
+    }
+    if (list.length > MAX_KEYS_PER_PROVIDER) {
+      throw new SecretInputError(`keys.${provider} may hold at most ${MAX_KEYS_PER_PROVIDER} keys`, 'key_limit');
+    }
+    wanted.push([provider, list]);
   }
   if (!wanted.length) return out;
-  const refs = wanted.map(([, r]) => r);
+  const refs = wanted.flatMap(([, r]) => r);
   const rows = await dbGlobal.select().from(orgSecrets).where(and(
     eq(orgSecrets.orgId, orgId), isNull(orgSecrets.deletedAt),
     sql`(${inArray(orgSecrets.id, refs)} or ${inArray(orgSecrets.name, refs)})`,
   ));
-  for (const [provider, ref] of wanted) {
+  for (const [provider, list] of wanted) {
     const p = providerById(provider)!;
-    const s = rows.find((r) => r.id === ref || r.name === ref);
-    if (!s) throw new SecretInputError(`no secret ${JSON.stringify(ref)} in this organization`, 'secret_not_found', 404);
-    if (s.mode !== 'placeholder') {
-      throw new SecretInputError(`secret ${s.name} must be in placeholder mode to act as ${p.env}`, 'secret_wrong_mode', 409);
-    }
     const host = hostOf(p, settings);
-    if (!s.allow.includes(host)) {
-      throw new SecretInputError(`secret ${s.name} does not allow ${host}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
-    }
-    if (p.headers && !s.headers.includes(p.headers[0]!)) {
-      throw new SecretInputError(`secret ${s.name} does not allow the ${p.headers[0]} header, which carries ${p.env}`, 'secret_wrong_header', 409);
-    }
-    out[provider] = s.id;
+    const ids = list.map((ref) => {
+      const s = rows.find((r) => r.id === ref || r.name === ref);
+      if (!s) throw new SecretInputError(`no secret ${JSON.stringify(ref)} in this organization`, 'secret_not_found', 404);
+      if (s.mode !== 'placeholder') {
+        throw new SecretInputError(`secret ${s.name} must be in placeholder mode to act as ${p.env}`, 'secret_wrong_mode', 409);
+      }
+      if (!s.allow.includes(host)) {
+        throw new SecretInputError(`secret ${s.name} does not allow ${host}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
+      }
+      if (p.headers && !s.headers.includes(p.headers[0]!)) {
+        throw new SecretInputError(`secret ${s.name} does not allow the ${p.headers[0]} header, which carries ${p.env}`, 'secret_wrong_header', 409);
+      }
+      return s.id;
+    });
+    if (new Set(ids).size !== ids.length) throw new SecretInputError(`keys.${provider} names the same secret twice`, 'duplicate_secret');
+    // One key stays a plain id, as every profile stored it before lists.
+    out[provider] = ids.length === 1 ? ids[0]! : ids;
   }
   return out;
+}
+
+/** Every key takes a slot of the sandbox per env name it goes under, so the count is of what a create would attach. */
+function assertFitsSandbox(p: Parameters<typeof expandProfile>[0]): void {
+  const n = expandProfile(p).secrets.length;
+  if (n > MAX_BINDINGS_PER_SANDBOX) {
+    throw new SecretInputError(`this profile would attach ${n} secrets to a sandbox, which can carry ${MAX_BINDINGS_PER_SANDBOX}: remove a key`, 'key_limit');
+  }
 }
 
 export async function listProfiles(orgId: string): Promise<ProfileRow[]> {
@@ -128,6 +151,7 @@ export async function createProfile(orgId: string, userId: string | null, body: 
   const agents = parseAgents(body.agents);
   const providerSettings = parseProviderSettings(body.provider_settings);
   const keys = await resolveKeys(orgId, body.keys, {}, providerSettings);
+  assertFitsSandbox({ keys, agents, providerSettings });
   return dbGlobal.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`agent-profile:${orgId}`}))`);
     const live = await tx.select({ id: agentProfiles.id }).from(agentProfiles)
@@ -160,10 +184,11 @@ export async function updateProfile(orgId: string, current: ProfileRow, body: Re
     set.providerSettings = providerSettings;
     // A new region is a new host: a key the profile already holds must reach it too.
     const live = await secretsNamed(orgId, [current]);
-    const held = Object.fromEntries(Object.entries(current.keys).filter(([p, id]) => p in changed && live.has(id)));
+    const held = onlyKeys(current.keys, (id, p) => p in changed && live.has(id));
     await resolveKeys(orgId, { ...held, ...(body.keys as object | undefined) }, {}, providerSettings);
   }
   if (body.keys !== undefined) set.keys = await resolveKeys(orgId, body.keys, current.keys, providerSettings);
+  if (set.keys || set.agents) assertFitsSandbox({ keys: set.keys ?? current.keys, agents: set.agents ?? current.agents, providerSettings });
   return dbGlobal.transaction(async (tx) => {
     if (body.is_default === true) {
       await tx.update(agentProfiles).set({ isDefault: false })
@@ -190,19 +215,36 @@ export async function deleteProfile(orgId: string, current: ProfileRow): Promise
   });
 }
 
+type NamedSecret = { id: string; name: string; exhaustedUntil?: Date };
+
 /** The live secrets a set of profiles names, by id: the dashboard shows each key's name, and a deleted one as missing. */
-export async function secretsNamed(orgId: string, rows: ProfileRow[]): Promise<Map<string, { id: string; name: string }>> {
-  const ids = [...new Set(rows.flatMap((r) => Object.values(r.keys)))];
+export async function secretsNamed(orgId: string, rows: ProfileRow[]): Promise<Map<string, NamedSecret>> {
+  const ids = [...new Set(rows.flatMap((r) => Object.values(r.keys).flatMap(keyIds)))];
   if (!ids.length) return new Map();
   const live = await dbGlobal.select({ id: orgSecrets.id, name: orgSecrets.name }).from(orgSecrets)
     .where(and(eq(orgSecrets.orgId, orgId), isNull(orgSecrets.deletedAt), inArray(orgSecrets.id, ids)));
-  return new Map(live.map((s) => [s.id, s]));
+  const out = await exhaustedSecrets(orgId, live.map((s) => s.id));
+  return new Map(live.map((s) => [s.id, { ...s, exhaustedUntil: out.get(s.id) }]));
 }
 
-export function publicProfile(r: ProfileRow, secrets: Map<string, { id: string; name: string }>): Record<string, unknown> {
-  const keys: Record<string, { secret_id: string; secret_name: string | null; env: string }> = {};
-  for (const [provider, id] of Object.entries(r.keys)) {
-    keys[provider] = { secret_id: id, secret_name: secrets.get(id)?.name ?? null, env: providerById(provider)?.env ?? '' };
+/**
+ * `keys[provider]` names the first usable key, and `list` every key in order.
+ * `active` marks the one sandboxes use now: the first that exists and was not
+ * reported out of credit. None is active when all of them were.
+ */
+export function publicProfile(r: ProfileRow, secrets: Map<string, NamedSecret>): Record<string, unknown> {
+  const keys: Record<string, unknown> = {};
+  for (const [provider, stored] of Object.entries(r.keys)) {
+    const ids = keyIds(stored);
+    const first = ids.find((id) => secrets.has(id)) ?? ids[0]!;
+    const active = ids.find((id) => secrets.has(id) && !secrets.get(id)!.exhaustedUntil);
+    keys[provider] = {
+      secret_id: first, secret_name: secrets.get(first)?.name ?? null, env: providerById(provider)?.env ?? '',
+      list: ids.map((id) => ({
+        secret_id: id, secret_name: secrets.get(id)?.name ?? null, active: id === active,
+        exhausted_until: secrets.get(id)?.exhaustedUntil?.toISOString() ?? null,
+      })),
+    };
   }
   return {
     id: r.id, name: r.name, is_default: r.isDefault, default_agent: r.defaultAgent,
@@ -217,11 +259,10 @@ export function publicProfile(r: ProfileRow, secrets: Map<string, { id: string; 
  * dashboard shows it.
  */
 export async function expandForCreate(orgId: string, ref: string): Promise<{
-  profile: ProfileRow; secrets: { secret: string; alias: string }[]; env: Record<string, string>;
+  profile: ProfileRow; secrets: AttachEntry[]; env: Record<string, string>;
 }> {
   const profile = await findProfile(orgId, ref);
   if (!profile) throw new SecretInputError(`no agent profile ${JSON.stringify(ref)} in this organization`, 'profile_not_found', 404);
   const live = await secretsNamed(orgId, [profile]);
-  const keys = Object.fromEntries(Object.entries(profile.keys).filter(([, id]) => live.has(id)));
-  return { profile, ...expandProfile({ ...profile, keys }) };
+  return { profile, ...expandProfile({ ...profile, keys: onlyKeys(profile.keys, (id) => live.has(id)) }) };
 }
