@@ -17,7 +17,7 @@ const { hostsRoute } = await import('../api/hosts');
 const { openBundle } = await import('../orgSecrets/seal');
 const { rawFromX25519PublicKey, sealingKidFor } = await import('../orgSecrets/sealing');
 const { flushAudit } = await import('../audit');
-const { K, setConfig } = await import('../config');
+const { K, patchOrgOverride, setConfig } = await import('../config');
 
 const pg = intPg();
 const pair = generateKeyPairSync('x25519');
@@ -53,7 +53,7 @@ beforeAll(async () => {
     sealing_pubkey = ${pub.toString('base64')}, sealing_kid = ${sealingKidFor(pub)}, sealing_state = 'trusted', sealing_trusted_at = now(),
     metadata = ${pg.json({ s3Configured: true, netPolicyV: 2, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${[K.ORG_OVERRIDES, K.BILLING_ENFORCED]})`;
-  await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'key-failover-test');
+  await setConfig(K.ORG_OVERRIDES, { ...(saved.find((r) => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000, agentProfiles: true } }, 'key-failover-test');
   await setConfig(K.BILLING_ENFORCED, false, 'key-failover-test');
   for (const name of ['work', 'personal', 'spare']) {
     const r = await call('POST', '/v1/secrets', { name, mode: 'placeholder', allow: ['api.anthropic.com'], value: `sk-ant-${name}` });
@@ -195,4 +195,26 @@ dbTest('a provider whose key goes under two names has its further keys behind bo
   const full = { openai: ['oa-2', 'oa-3', 'oa-4', 'oa-5'], deepseek: 'ds-1', openrouter: two('or'), xai: two('xai'), groq: two('groq') };
   const made2 = await call('POST', '/v1/secrets/profiles', { name: 'full', keys: full, agents: { 'claude-code': { provider: 'openrouter' } } });
   expect([made2.status, made2.body.code]).toEqual([400, 'key_limit']);
+});
+
+dbTest('without agent profiles, fallback_for is an unknown field: each key is an ordinary attachment', async () => {
+  const create = (second: Record<string, unknown>) => call('POST', '/v1/sandboxes', {
+    template: tpl, name: `fo-${ulid().toLowerCase()}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false,
+    secrets: [{ secret: 'personal', alias: 'FIRST_KEY' }, { secret: 'spare', ...second }],
+  });
+  const bound = async (id: string) =>
+    (await pg`SELECT env_name, fallback_for FROM sandbox_secret_bindings WHERE sandbox_id = ${id} ORDER BY env_name`).map((r) => [r.env_name, r.fallback_for]);
+  expect((await create({ fallback_for: 7 })).status).toBe(400);
+  const on = await create({ fallback_for: 'FIRST_KEY' });
+  expect(await bound(on.body.id)).toEqual([['FIRST_KEY', null], ['FIRST_KEY-2', 'FIRST_KEY']]);
+  await patchOrgOverride(org, { set: { agentProfiles: false }, unset: [] }, 'key-failover-test');
+  try {
+    for (const value of ['FIRST_KEY', 'NO_SUCH_ALIAS', 7]) {
+      const off = await create({ fallback_for: value });
+      expect(off.status, JSON.stringify(off.body)).toBe(201);
+      expect(await bound(off.body.id)).toEqual([['FIRST_KEY', null], ['SPARE', null]]);
+    }
+  } finally {
+    await patchOrgOverride(org, { set: { agentProfiles: true }, unset: [] }, 'key-failover-test');
+  }
 });

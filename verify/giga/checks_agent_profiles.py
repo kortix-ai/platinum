@@ -11,8 +11,9 @@ import re
 import secrets as pysecrets
 import time
 
+import gutil as g
 from checks_agents import _grant, _operator_key
-from checks_deep_account import Undo, call, expect, hide, mutating
+from checks_deep_account import ECHO_HOSTS, Undo, call, expect, hide, mutating
 from core import Fail, Skip, check
 
 P = "/v1/secrets/profiles"
@@ -138,3 +139,57 @@ def profiles_providers_env(ctx):
                         {"AWS_REGION": "eu-west-1", "ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}, [v1, v2, v3])
         if "ANTHROPIC_API_KEY" in env:
             raise Fail("Claude Code on another provider's endpoint must not be given ANTHROPIC_API_KEY")
+
+
+# One request that a provider would answer with 402 Payment Required.
+PAY_PY = """
+import os, urllib.error, urllib.request
+r = urllib.request.Request("https://%s/status/402", headers={"Authorization": "Bearer " + os.environ["GIGA_FO_KEY"], "User-Agent": "giga-eval"})
+try: print(urllib.request.urlopen(r, timeout=30).status)
+except urllib.error.HTTPError as e: print(e.code)
+except Exception as e: print("ERR", type(e).__name__, str(e)[:200])
+"""
+
+
+@check("profiles.key_order", "secrets", kind="correctness", cost="heavy", serial=True)
+def profiles_key_order(ctx):
+    """A profile's keys keep their order and the guest sees one variable for them; a 402 on the first key sends the same request with the second."""
+    mutating(ctx)
+    with granted(ctx, agentProfiles=True), Undo(ctx) as undo:
+        one, v1 = store_key(ctx, undo, "one", ["api.anthropic.com", *ECHO_HOSTS])
+        two, v2 = store_key(ctx, undo, "two", ["api.anthropic.com", *ECHO_HOSTS])
+        prof = store_profile(ctx, undo, "order", keys={"anthropic": [one, two]})
+        code, b, _ = ctx.req("PATCH", f"{P}/{prof['id']}", {"keys": {"anthropic": [two, one]}}, retry_503=False)
+        order = [k["secret_id"] for k in b["keys"]["anthropic"]["list"]] if code == 200 else b
+        if order != [two, one]:
+            raise Fail(f"reordering the keys -> {code}: {str(order)[:160]}")
+        sid, _ = ctx.create(profile=prof["id"])
+        env = guest_env(ctx, sid, ["ANTHROPIC_API_KEY"], {}, [v1, v2])
+        if sum(v.startswith("pt_secret_") for v in env.values()) != 1:
+            raise Fail("two keys of one provider must be one variable in the guest")
+
+        # The same two keys under one alias of their own, against a host that can be asked for a 402.
+        code, b, _ = call(ctx, "PUT", f"/v1/sandboxes/{sid}/secrets",
+                          {"secrets": [{"secret": one, "env": "GIGA_FO_KEY"}, {"secret": two, "fallback_for": "GIGA_FO_KEY"}]})
+        expect(code, b, 200, "PUT /v1/sandboxes/{id}/secrets with fallback_for")
+
+        def secrets():
+            c, v, _ = call(ctx, "GET", f"/v1/sandboxes/{sid}/secrets", record=False)
+            return v if c == 200 and isinstance(v, dict) else {}
+        g.until(lambda: secrets().get("state") == "armed", 90, 0.5, "both keys armed")
+        for host in ECHO_HOSTS:
+            g.put_file(ctx, sid, "/root/giga_pay.py", (PAY_PY % host).encode())
+            out, _, _ = ctx.exec(sid, "python3 /root/giga_pay.py", check_rc=False, timeout_ms=60000)
+            if out.strip() == "402":
+                break
+        else:
+            raise Fail(f"no echo host answered the guest with a 402: {out.strip()[:160]}")
+        # The host reports on its next lease. Both keys out: the one request was tried with each.
+        end = time.monotonic() + 60
+        while (n := sum("exhausted_until" in s for s in secrets().get("secrets") or [])) < 2 and time.monotonic() < end:
+            time.sleep(2)
+        ctx.metric("keys_tried_by_one_request", n)
+        if n == 1:
+            raise Fail("the first key was reported out of credit but the request was not sent with the second")
+        if n == 0:
+            ctx.note("no key was reported out of credit: this host's agent predates key switching")

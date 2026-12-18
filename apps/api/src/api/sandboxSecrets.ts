@@ -109,8 +109,10 @@ export type AttachSpec = {
   alias: string | null;
   header: string | null;
   /** The alias of another entry this one is a further key for. Array order is
-   *  the order the keys are used in (orgSecrets/keyFailover.ts). */
-  fallbackFor?: string;
+   *  the order the keys are used in (orgSecrets/keyFailover.ts). As the caller
+   *  sent it: resolveAttachSet checks it, and drops it like any unknown field
+   *  for an org without agent profiles, the only thing that asks for it. */
+  fallbackFor?: unknown;
 };
 
 /** A spec whose `ref` resolved to a live secret in the caller's org. */
@@ -175,7 +177,7 @@ export function parseAttachSpecs(raw: unknown, field = 'secrets'): AttachSpec[] 
     const fallbackFor = e.fallback_for ?? e.fallbackFor;
     out.push({
       ref: ref.trim(),
-      ...(fallbackFor === undefined || fallbackFor === null ? {} : { fallbackFor: parseAlias(fallbackFor, 'fallback_for') }),
+      ...(fallbackFor === undefined || fallbackFor === null ? {} : { fallbackFor }),
       alias: aliasRaw === undefined ? null : parseAlias(aliasRaw),
       // Lowercased because HTTP field names are case-insensitive and the
       // secret's `headers[]` is stored lowercased — comparing the two without
@@ -260,6 +262,7 @@ export async function resolveAttachSet(
   const idMap = new Map(byIdRows.map((r) => [r.id, r]));
   const nameMap = new Map(byNameRows.map((r) => [r.name, r]));
 
+  const profiles = agentProfilesEnabled(orgId);
   const out: ResolvedAttach[] = [];
   const seenSecret = new Set<string>();
   const seenAlias = new Set<string>();
@@ -269,7 +272,7 @@ export async function resolveAttachSet(
     if (!row) {
       throw new SecretInputError(`no such secret in this organization: ${JSON.stringify(spec.ref)}`, 'secret_not_found', 404);
     }
-    if (seenSecret.has(row.id) && !(row.mode === 'placeholder' && agentProfilesEnabled(orgId))) {
+    if (seenSecret.has(row.id) && !(row.mode === 'placeholder' && profiles)) {
       // Two bindings of ONE secret on one sandbox is never what the caller
       // meant: the host substitutes each binding at most once per request, so
       // the second one lands in a second header on the same hosts and every
@@ -284,7 +287,7 @@ export async function resolveAttachSet(
     // In placeholder mode the alias IS the env var the guest reads, so its
     // default is the secret's name as one (`openai-key` → OPENAI_KEY) and an
     // explicit one has to be a valid, unreserved env var name.
-    const fallbackFor = spec.fallbackFor ?? null;
+    const fallbackFor = profiles && spec.fallbackFor !== undefined ? parseAlias(spec.fallbackFor, 'fallback_for') : null;
     const fallbackRank = fallbackFor ? (ranks.get(fallbackFor) ?? 0) + 1 : null;
     if (fallbackFor) ranks.set(fallbackFor, fallbackRank!);
     const alias = fallbackFor ? spec.alias ?? fallbackAlias(fallbackFor, fallbackRank!) : placeholderMode

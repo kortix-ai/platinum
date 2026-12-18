@@ -4688,8 +4688,6 @@ export interface components {
             env?: string;
             /** @description Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it. */
             header?: string;
-            /** @description Placeholder mode: the alias of another entry in this list. This secret is then a further key for that variable: when the provider answers that the account of the key before it is out of credit or over its spend limit, the same request is sent with this one. Several are used in array order. The sandbox sees no variable for it. */
-            fallback_for?: string;
         };
         AttachedSecret: {
             binding_id: string;
@@ -4709,12 +4707,6 @@ export interface components {
             env?: string;
             /** @description Placeholder mode only: the headers the placeholder may be swapped in. */
             headers?: string[];
-            /** @description Set on a further key: the alias it stands in for when the keys before it run out. */
-            fallback_for?: string;
-            /** @description With fallback_for: its place in the order, from 1. */
-            fallback_rank?: number;
-            /** @description Set while this key is passed over: a request from this sandbox found its account out of credit or over a spend limit. */
-            exhausted_until?: string;
             /** @enum {string|null} */
             on_echo?: "block" | "redact" | null;
             gen?: number | null;
