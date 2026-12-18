@@ -61,7 +61,11 @@ def _drive_once(origin, upstream, granted, override):
         _drive_clipboard(origin, f"{origin}/live#ws://127.0.0.1:{port}/?t=lv1.test.fixture", granted)
     finally:
         relay.terminate()
-        relay.wait(timeout=10)
+        try:
+            relay.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # a relay that ignores the terminate must not outlive the drive
+            relay.kill()
+            relay.wait()
         relay.stdout.close()
 
 
