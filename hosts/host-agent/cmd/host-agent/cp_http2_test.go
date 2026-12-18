@@ -137,9 +137,19 @@ func TestControlPlaneTransportLeavesADeadHTTP2Connection(t *testing.T) {
 	})
 }
 
+// http2Configured reports whether http2.ConfigureTransports ran on tr. Built
+// with Go 1.26 it leaves an "h2" entry in TLSNextProto; from Go 1.27 on it
+// sets Protocols instead. A plain clone of the default transport has neither.
+func http2Configured(tr *http.Transport) bool {
+	return tr.TLSNextProto["h2"] != nil || (tr.Protocols != nil && tr.Protocols.HTTP2())
+}
+
 func TestEveryControlPlaneTransportPings(t *testing.T) {
+	if http2Configured(http.DefaultTransport.(*http.Transport).Clone()) {
+		t.Fatal("http2Configured holds for a transport without health checks: it proves nothing")
+	}
 	for name, tr := range map[string]*http.Transport{"poll": pollTransport, "cp": cpTransport} {
-		if tr.TLSNextProto["h2"] == nil {
+		if !http2Configured(tr) {
 			t.Errorf("%s transport: HTTP/2 health checks are not configured", name)
 		}
 	}

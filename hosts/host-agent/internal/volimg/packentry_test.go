@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/adler32"
 	"io"
 	"math/rand/v2"
 	"os"
@@ -57,11 +58,34 @@ func gpkEncode(e gpkEntry, ofs uint64) (out []byte, distAt, distLen int) {
 	case 7:
 		out = append(out, e.base[:]...)
 	}
+	if e.level == zlib.NoCompression {
+		return append(out, gpkStored(e.data)...), distAt, distLen
+	}
 	var z bytes.Buffer
 	w, _ := zlib.NewWriterLevel(&z, e.level)
 	w.Write(e.data)
 	w.Close()
 	return append(out, z.Bytes()...), distAt, distLen
+}
+
+// gpkStored is data as a zlib stream of stored blocks, ended by an empty one.
+// Written out here because compress/zlib's own bytes differ between Go
+// releases: from 1.27 on it ends the stream with a different empty block.
+func gpkStored(data []byte) []byte {
+	z := []byte{0x78, 0x01}
+	block := func(final byte, b []byte) {
+		z = append(z, final)
+		z = binary.LittleEndian.AppendUint16(z, uint16(len(b)))
+		z = binary.LittleEndian.AppendUint16(z, ^uint16(len(b)))
+		z = append(z, b...)
+	}
+	for rest := data; len(rest) > 0; {
+		n := min(len(rest), 65535)
+		block(0, rest[:n])
+		rest = rest[n:]
+	}
+	block(1, nil)
+	return binary.BigEndian.AppendUint32(z, adler32.Checksum(data))
 }
 
 // gpkPack builds a pack of es and returns it with the start offset of each
@@ -511,7 +535,7 @@ func TestGitPackErrors(t *testing.T) {
 // The cut is part of the format: these chunks must not move.
 func TestGitPackCutGolden(t *testing.T) {
 	c := NewChunker(FileCDC)
-	// Stored zlib blocks: the bytes do not depend on the Go release's deflate.
+	// Stored zlib blocks (gpkStored): the bytes do not depend on the Go release.
 	es := gpkObjects(7, 2500)
 	for i := range es {
 		es[i].level = zlib.NoCompression

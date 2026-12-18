@@ -950,6 +950,10 @@ func TestCHCanTraverse(t *testing.T) {
 	_ = os.MkdirAll(open, 0o755)
 	shut := filepath.Join(base, "shut", "vms")
 	_ = os.MkdirAll(shut, 0o755)
+	// Chmod, not MkdirAll's mode: a 077 umask would shut every one of them.
+	for _, p := range []string{filepath.Join(base, "open"), open, shut} {
+		_ = os.Chmod(p, 0o755)
+	}
 	_ = os.Chmod(filepath.Join(base, "shut"), 0o750)
 	id := &chVMIdentity{UID: chPerVMProbeUID, GID: chPerVMProbeUID, Groups: []int{4242424}}
 	if blocked, ok := chCanTraverse(open, id); !ok {
