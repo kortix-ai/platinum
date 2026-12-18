@@ -28,6 +28,11 @@ type pauseTestVold struct {
 	calls  []string         // "<mount> <action>[ noGuest|noFreeze]"
 	// firstFreeze is when the first freeze came in.
 	firstFreeze time.Time
+	// delay holds an action ("freeze", "flush") this long before it answers,
+	// outside the lock, so calls to different mounts overlap.
+	delay map[string]time.Duration
+	// at is when each "<mount> <action>" call came in.
+	at map[string]time.Time
 }
 
 func (f *pauseTestVold) serve(t *testing.T) {
@@ -45,6 +50,17 @@ func (f *pauseTestVold) serve(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		p := strings.TrimPrefix(r.URL.Path, "/v1/mounts")
+		if _, act, ok := strings.Cut(strings.TrimPrefix(p, "/"), "/"); ok {
+			f.mu.Lock()
+			if f.at == nil {
+				f.at = map[string]time.Time{}
+			}
+			id, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+			f.at[id+" "+act] = time.Now()
+			d := f.delay[act]
+			f.mu.Unlock()
+			time.Sleep(d)
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if p == "" {
@@ -232,8 +248,8 @@ func TestVolStopCommitsWritesAfterThePauseFreeze(t *testing.T) {
 
 // A stop takes every mount's gates before it freezes any: a mount frozen
 // first and then left waiting behind a later mount's pull could thaw before
-// the VM paused. The freezes then run back to back, in mount order, each at
-// the generation vold has once the gates are held.
+// the VM paused. The freezes then run side by side, each at the generation
+// vold has once the gates are held.
 func TestVolQuiesceTakesEveryGateBeforeFreezing(t *testing.T) {
 	const sbx = "sbx_pausegates"
 	a, b := pauseTestMount(sbx, "vm_gate_a", 1), pauseTestMount(sbx, "vm_gate_b", 1)
@@ -263,8 +279,8 @@ func TestVolQuiesceTakesEveryGateBeforeFreezing(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if got := strings.Join(f.calls, ","); got != "vm_gate_a freeze,vm_gate_b freeze" {
-		t.Fatalf("calls = %q, want a's freeze then b's", got)
+	if got := strings.Join(f.calls, ","); got != "vm_gate_a freeze,vm_gate_b freeze" && got != "vm_gate_b freeze,vm_gate_a freeze" {
+		t.Fatalf("calls = %q, want one freeze of each", got)
 	}
 	if f.firstFreeze.Before(released) {
 		t.Fatalf("a was frozen %s before b's gate was free", released.Sub(f.firstFreeze))
@@ -318,5 +334,76 @@ func TestVolStopLateCommitFlushedOnlyWhenClean(t *testing.T) {
 	}
 	if _, ok := reports["vm_slow"]; ok || flushed["vm_slow"] != true {
 		t.Errorf("mount whose late commit landed before the close: flushed=%v report=%+v, want flushed, no report", flushed["vm_slow"], reports["vm_slow"])
+	}
+}
+
+// The freezes of a stop's mounts overlap: three mounts whose freeze takes
+// 200 ms each quiesce in about one freeze, not three.
+func TestVolQuiesceFreezesMountsSideBySide(t *testing.T) {
+	const sbx = "sbx_pauseparallel"
+	ms := []vold.MountInfo{pauseTestMount(sbx, "vm_par_a", 1), pauseTestMount(sbx, "vm_par_b", 1), pauseTestMount(sbx, "vm_par_c", 1)}
+	f := &pauseTestVold{mounts: ms, dirty: map[string]int64{}, delay: map[string]time.Duration{"freeze": 200 * time.Millisecond}}
+	f.serve(t)
+	volNoteSandbox(sbx)
+	t0 := time.Now()
+	s := volQuiesceForPause(sbx)
+	defer s.release()
+	took := time.Since(t0)
+	if len(s.frozen) != 3 || len(s.notFrozen) != 0 {
+		t.Fatalf("frozen %d, not frozen %v; want all three frozen", len(s.frozen), s.notFrozen)
+	}
+	for i, m := range s.frozen {
+		if m.MountID != ms[i].MountID {
+			t.Fatalf("frozen[%d] = %s, want mount order", i, m.MountID)
+		}
+	}
+	if took >= 500*time.Millisecond {
+		t.Fatalf("quiesce of three mounts took %s: the freezes ran one after another", took)
+	}
+}
+
+// The final commits start before the hypervisor pause (beginFlush) and finish
+// only collects them: each frozen mount is flushed once, the flush overlaps
+// whatever ran between the two calls, and a mount that was not frozen is
+// flushed by finish as before.
+func TestVolStopFinalCommitsRunUnderTheSnapshot(t *testing.T) {
+	const sbx = "sbx_pauseearly"
+	a, b, nf := pauseTestMount(sbx, "vm_early_a", 1), pauseTestMount(sbx, "vm_early_b", 1), pauseTestMount(sbx, "vm_early_nf", 1)
+	f := &pauseTestVold{dirty: map[string]int64{}, delay: map[string]time.Duration{"flush": 300 * time.Millisecond}}
+	f.serve(t)
+	s := &volPauseState{sandboxID: sbx, mounts: []vold.MountInfo{a, b, nf}, frozen: []vold.MountInfo{a, b},
+		notFrozen: map[string]bool{nf.MountID: true}}
+	t0 := time.Now()
+	s.beginFlush()
+	time.Sleep(250 * time.Millisecond) // the pause, the snapshot and the teardown
+	tFinish := time.Now()
+	report := s.finish(t.TempDir())
+	finishTook := time.Since(tFinish)
+	for _, id := range []string{a.MountID, b.MountID} {
+		if got := strings.Join(f.callsOf(id), ","); got != "flush,close noGuest" {
+			t.Errorf("%s calls = %q, want one flush and the close", id, got)
+		}
+		f.mu.Lock()
+		at := f.at[id+" flush"]
+		f.mu.Unlock()
+		if at.Sub(t0) > 100*time.Millisecond {
+			t.Errorf("%s flush began %s after beginFlush: it must start there, not in finish", id, at.Sub(t0))
+		}
+	}
+	f.mu.Lock()
+	nfAt := f.at[nf.MountID+" flush"]
+	f.mu.Unlock()
+	if nfAt.Before(tFinish) {
+		t.Errorf("the mount that was not frozen was flushed before finish")
+	}
+	// a and b had 250 ms of their 300 ms behind them; nf takes its whole 300 ms
+	// in finish, side by side with them.
+	if finishTook >= 550*time.Millisecond {
+		t.Errorf("finish took %s", finishTook)
+	}
+	for _, r := range report {
+		if r["mountId"] != nf.MountID && (r["flushed"] != true || r["commitId"] != "c_paused") {
+			t.Errorf("report %+v, want flushed at c_paused", r)
+		}
 	}
 }
