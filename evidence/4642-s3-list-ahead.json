@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "s3-list-ahead",
   "pr": 4642,
-  "commit": "0ed4c1300b27a43aa43b670e98d451ca45f704f0",
+  "commit": "da5dad2255d6c9e897c373a4a00fd8ae79fde288",
   "claim": "A recursive S3 listing of 1,000 keys in 200 folders takes 198 ms, not 1,579 ms, on a Drive with 5 ms added to each round trip.",
   "metrics": [
     {
@@ -113,7 +113,7 @@
   "eval": [
     {
       "kind": "load",
-      "commit": "0ed4c1300b27a43aa43b670e98d451ca45f704f0",
+      "commit": "da5dad2255d6c9e897c373a4a00fd8ae79fde288",
       "result": "pass",
       "detail": "262 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
       "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
