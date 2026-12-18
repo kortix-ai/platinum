@@ -69,7 +69,7 @@ beforeAll(async () => {
     secret_policy_v = 3, proxy_reachable = true, last_heartbeat = now(),
     metadata = ${pg.json({ s3Configured: true, netPolicyV: 2, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
-  await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'profiles-test');
+  await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000, agentProfiles: true } }, 'profiles-test');
   for (const key of flags.filter(k => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'profiles-test');
 });
 afterAll(async () => {
