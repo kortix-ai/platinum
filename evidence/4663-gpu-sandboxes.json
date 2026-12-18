@@ -1,0 +1,131 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-sandboxes",
+  "pr": 4663,
+  "commit": "faed9bf8c205d4412b152cbf6089d51ba55f2fb0",
+  "claim": "An organization with GPU access gets whole GPUs in a sandbox, each reset and checked before reuse; on a VFIO rig 0 devices were shared or leaked in 6 churn rounds.",
+  "metrics": [
+    {
+      "name": "creates with gpus=1 that reached running under the default privilege drop",
+      "unit": "creates",
+      "before": 0,
+      "after": 12,
+      "n_before": 3,
+      "n_after": 12,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "POST /v1/sandboxes?wait_for_state=running with gpus 1 against main's host agent, then this commit's (churn, 2 per round for 6 rounds)"
+    },
+    {
+      "name": "GPUs in the guest after stop and start",
+      "unit": "GPUs",
+      "before": 0,
+      "after": 1,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "POST stop, POST start, then count of class 0x03 in /sys/bus/pci/devices by exec; before: main's agent with the privilege drop off"
+    },
+    {
+      "name": "devices advertised as GPUs on a host with 2 usable ones, a NIC, an audio device and a display device without a reset",
+      "unit": "devices",
+      "before": 5,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "SELECT gpu_total FROM hosts after the agent registered"
+    },
+    {
+      "name": "pattern spots of one tenant readable by the next, with a scrub command set (before: without one)",
+      "unit": "spots",
+      "before": 126,
+      "after": 0,
+      "n_before": 126,
+      "n_after": 126,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "PT_GPU_HOST=l1ssh bash verify/p1-wave11-gpu-sandbox-e2e.sh, step 5"
+    },
+    {
+      "name": "VMM start to guest root mount with two 128 GiB BARs",
+      "unit": "ms",
+      "before": 32275,
+      "after": 4854,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "cloud-hypervisor started by hand with two devices, without and with --platform vfio_p2p_dma=off"
+    },
+    {
+      "name": "p50 create to running for a sandbox without a GPU",
+      "unit": "ms",
+      "before": 5341,
+      "after": 5342,
+      "n_before": 16,
+      "n_after": 16,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "POST /v1/sandboxes?wait_for_state=running, main's agent and this commit's interleaved on one host"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.gpu.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.gpu.int.test.ts (Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 4 of 5 fail: no gpu_unsupported refusal, gpu_total stays 1 after a quarantine report, gpu_seconds is undefined"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/gpu_test.go: TestGPUClaimEndsWithTheVMEntry",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=10 -run TestGPU ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the release back after the TAP teardown it failed 10 of 10 runs: the entry is gone and its claim is not"
+    },
+    {
+      "id": "infra/test/guest-gpu-hook.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/guest-gpu-hook.test.sh",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_gpu.py::gpu.create_or_refuse",
+      "kind": "giga",
+      "command": "python3 giga.py run --target rig --match gpu.create_or_refuse, for an organization with GPU access and for one without",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "faed9bf8c205d4412b152cbf6089d51ba55f2fb0",
+      "result": "pass",
+      "detail": "29 steps passed, 0 failed, 3 skipped because the device is not NVIDIA: create, refusals, stop/start, memory between tenants, agent restart under a live VM, kill -9, usage. nested KVM VM with an emulated IOMMU and display-class PCI devices on vfio-pci; fleet hypervisor build 93f18628b419, guest kernel built from infra/kernel",
+      "source": "PT_GPU_HOST=l1ssh bash verify/p1-wave11-gpu-sandbox-e2e.sh"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real GPU: nvidia-smi, CUDA, the reset and memory clearing of a real card",
+      "why": "no NVIDIA GPU was available; the verify script runs all of it on a GPU host"
+    },
+    {
+      "what": "guests with more than 39 physical address bits",
+      "why": "the rig machine itself has 39"
+    },
+    {
+      "what": "pre-prod gate and live-dev eval",
+      "why": "draft; neither lane has a GPU host and nothing was deployed"
+    }
+  ],
+  "rollback": "Revert the PR. billing_usage_segments.gpus (default 0) can stay. Access is per organization: POST /internal/admin/orgs/:id/gpu-enabled {\"enabled\": false}."
+}
