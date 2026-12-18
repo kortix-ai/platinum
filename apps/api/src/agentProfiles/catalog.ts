@@ -25,6 +25,10 @@ export type Provider = {
   extraEnv?: Record<string, string>;
   /** The provider's region: profile setting `provider_settings.<id>.region`, emitted as `env`. */
   region?: { env: string; default: string; options: string[] };
+  /** The key is no use unless it may go to every host, not just the API one. */
+  needsEveryHost?: boolean;
+  /** Connected by signing in (agentProfiles/chatgpt/), not by pasting a key. */
+  signIn?: 'chatgpt';
 };
 
 /** How an agent that talks to one provider at a time, through env, is pointed at this one. */
@@ -56,6 +60,10 @@ export const PROVIDERS: readonly Provider[] = [
   { id: 'anthropic', label: 'Anthropic API key', env: 'ANTHROPIC_API_KEY', host: 'api.anthropic.com', keyUrl: 'https://console.anthropic.com/settings/keys' },
   { id: 'openai', label: 'OpenAI API key', env: 'OPENAI_API_KEY', host: 'api.openai.com', keyUrl: 'https://platform.openai.com/api-keys' },
   { id: 'deepseek', label: 'DeepSeek API key', env: 'DEEPSEEK_API_KEY', host: 'api.deepseek.com', keyUrl: 'https://platform.deepseek.com/api_keys' },
+  // chatgpt.com serves every workspace but the US-residency ones, which Codex is sent to us.chatgpt.com for.
+  { id: 'chatgpt', label: 'ChatGPT plan', env: 'CHATGPT_PLAN_TOKEN', host: 'chatgpt.com', moreHosts: ['us.chatgpt.com'], needsEveryHost: true, keyUrl: 'https://chatgpt.com', signIn: 'chatgpt' },
+  // A personal access token (at-…). Codex asks auth.openai.com whose it is before it uses it.
+  { id: 'chatgpt-token', label: 'ChatGPT access token', env: 'CHATGPT_ACCESS_TOKEN', host: 'chatgpt.com', moreHosts: ['us.chatgpt.com', 'auth.openai.com'], needsEveryHost: true, keyUrl: 'https://learn.chatgpt.com/docs/enterprise/access-tokens' },
   { id: 'openrouter', label: 'OpenRouter API key', env: 'OPENROUTER_API_KEY', host: 'openrouter.ai', keyUrl: 'https://openrouter.ai/settings/keys' },
   ...MORE_PROVIDERS,
 ];
@@ -67,10 +75,13 @@ export const AGENTS: readonly Agent[] = [
   },
   // `codex exec` reads a key from CODEX_API_KEY only; OPENAI_API_KEY alone leaves it "Not logged in" (codex-rs/login
   // auth/manager.rs load_auth). The interactive TUI reads neither and asks for a login.
-  { id: 'codex', label: 'Codex', providers: ['openai'], models: [], via: { openai: { keyEnv: 'CODEX_API_KEY' } } },
-  { id: 'opencode', label: 'OpenCode', providers: ['anthropic', 'openai', 'deepseek', 'openrouter', ...MORE_PROVIDERS.map((p) => p.id)], models: [] },
+  // On a ChatGPT login it gets no CODEX_API_KEY: that variable wins over the login file.
+  { id: 'codex', label: 'Codex', providers: ['openai', 'chatgpt', 'chatgpt-token'], models: [], via: { openai: { keyEnv: 'CODEX_API_KEY' } } },
+  { id: 'opencode', label: 'OpenCode', providers: ['anthropic', 'openai', 'deepseek', 'openrouter', ...MORE_PROVIDERS.map((p) => p.id), 'chatgpt'], models: [] },
   { id: 'pi', label: 'PI', providers: ['anthropic', 'openai', 'deepseek', 'openrouter', ...MORE_PROVIDERS.map((p) => p.id)], models: [] },
 ];
 
 export const providerById = (id: string): Provider | undefined => PROVIDERS.find((p) => p.id === id);
+/** The providers behind flags.chatgpt_sign_in (config.ts chatgptSignInEnabled). */
+export const isChatgptProvider = (id: string): boolean => id === 'chatgpt' || id === 'chatgpt-token';
 export const agentById = (id: string): Agent | undefined => AGENTS.find((a) => a.id === id);
