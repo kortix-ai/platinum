@@ -1313,7 +1313,15 @@ async function remember(ctx: Ctx, path: string, version: string, m: S3ObjectMeta
  * `inBatch`: one key of a DeleteObjects, whose one audit row deleteObjects writes.
  */
 async function deleteOne(ctx: Ctx, key: string, forget?: (volumeId: string, path: string) => void, inBatch = false): Promise<void> {
-  const { path } = await storagePath(ctx, key);
+  const { path, folder } = await storagePath(ctx, key);
+  // "a/" names the folder a; a file a is another key, which this must not delete.
+  if (folder) {
+    const st = await statObject(ctx, path).catch((e) => {
+      if (e instanceof S3Err && e.code === 'NoSuchKey') return null;
+      throw e;
+    });
+    if (st?.type !== 'dir') return;
+  }
   // Read first: the files API then takes this read (api) rather than one of its own.
   const vol = await ctx.volume().catch(() => null);
   const res = await api(ctx, 'DELETE', '/files', { path }, { auditedBySender: inBatch });
