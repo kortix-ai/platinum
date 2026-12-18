@@ -20,6 +20,9 @@ const AGENT_LOGO: Record<string, string> = {
   pi: '/landing/agents/pi.svg',
 };
 
+/** The API's limit per provider (agentProfiles/service.ts MAX_KEYS_PER_PROVIDER). */
+const MAX_KEYS = 5;
+
 type Catalog = {
   agents: { id: string; label: string; providers: string[]; models: string[]; modelEnv?: string; via?: Record<string, CatalogVia> }[];
   providers: CatalogProvider[];
@@ -227,7 +230,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                                     </span>
                                   )}
                                   {!many && <span className="text-[12px] text-zinc-400 font-mono">{k.secret_name}</span>}
-                                  {canManage && <Icon label="Add another key, used when this one runs out" onClick={() => setKeyDlg({ provider: pid })}><Plus size={14} /></Icon>}
+                                  {canManage && liveKeys(pid).length < MAX_KEYS && <Icon label="Add another key, used when this one runs out" onClick={() => setKeyDlg({ provider: pid })}><Plus size={14} /></Icon>}
                                   {canManage && !many && <Icon label="Disconnect" onClick={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)}><X size={14} /></Icon>}
                                 </>
                               ) : (

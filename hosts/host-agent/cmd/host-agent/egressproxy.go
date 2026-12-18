@@ -1211,6 +1211,11 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
+		// The headers before any credential, for a second key to start from.
+		var bareHeader http.Header
+		if cur.hasFallbacks() {
+			bareHeader = req.Header.Clone()
+		}
 		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
 		noteBasic := func(extra []scrubExtra) {
 			if len(extra) == 0 {
@@ -1220,11 +1225,6 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				basicScrub = append(basicScrub, extra[:min(room, len(extra))]...)
 			}
 			sticky = sticky.withExtra(extra)
-		}
-		// The headers as the guest wrote them, for a second key to start from.
-		var guestHeader http.Header
-		if cur.hasFallbacks() {
-			guestHeader = req.Header.Clone()
 		}
 		guestSubstituted, extra := cur.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
 		substituted += guestSubstituted
@@ -1353,9 +1353,9 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				return
 			}
 		}
-		spent, canSwitch := cur.failoverKey()
+		spent, canSwitch := cur.failoverKey(req)
 		if canSwitch {
-			replay = keepForReplay(req)
+			replay = keepForReplay(ent.sandboxID, req)
 		}
 		if err := req.Write(up); err != nil {
 			closeUp()
@@ -1405,10 +1405,13 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 					return nil, spentKey{}, noReplay("nothing is armed any more")
 				}
 				next.tried = tried
-				req.Header = guestHeader.Clone()
+				req.Header = bareHeader.Clone()
 				req.Header.Del("Proxy-Connection")
+				if _, unresolved := next.substituteRequest(req, headers, host, port, pinnedHost); unresolved > 0 {
+					return nil, spentKey{}, noReplay("another credential on the request is no longer armed")
+				}
 				_, extra := next.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
-				key, ok := next.failoverKey()
+				key, ok := next.failoverKey(req)
 				if !ok {
 					return nil, spentKey{}, noReplay("no other key is available")
 				}
@@ -1439,6 +1442,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			})
 			replay.release()
 			replay = nil
+			req.Body = http.NoBody // sent; do not hold its copy while the answer streams
 		}
 		if hygiene {
 			if gerr := armedResponseGuard(resp); gerr != nil {

@@ -123,6 +123,45 @@ func wantEq(t *testing.T, what string, got, want any) {
 	}
 }
 
+func wantNothingHeld(t *testing.T) {
+	t.Helper()
+	replayHeld.Lock()
+	defer replayHeld.Unlock()
+	if replayHeld.total != 0 || len(replayHeld.bySandbox) != 0 {
+		t.Fatalf("replay copies still held: %d bytes, %v", replayHeld.total, replayHeld.bySandbox)
+	}
+}
+
+// The provider may be judging a credential or an account the guest named itself:
+// the org's key must not be blamed, nor the next one tried.
+func TestKeyFailoverIgnoresAnswersAboutTheGuestsOwnCredential(t *testing.T) {
+	for name, hdr := range map[string][2]string{
+		"own key":     {"Authorization", "Bearer sk-own-and-empty"},
+		"own project": {"OpenAI-Project", "proj_over_its_limit"},
+	} {
+		rig, p, ph := foRig(t, "sbx_fo", "10.42.11.5", 2)
+		p.set("sk-ant-key-1", foResp(400, "", foNoCredit))
+		req := rig.send(t, http.MethodPost, "/v1/messages", foHost, http.Header{"X-Api-Key": {ph}, hdr[0]: {hdr[1]}})
+		resp := rig.read(t, req)
+		_ = readBody(t, resp)
+		wantEq(t, name+": status", resp.StatusCode, 400)
+		wantEq(t, name+": calls", p.take(), []string{"sk-ant-key-1 "})
+		wantEq(t, name+": events", len(foEvents()), 0)
+	}
+}
+
+func TestReplayCopiesAreBoundedPerSandbox(t *testing.T) {
+	if !holdReplay("sbx_a", replaySandboxMax) || holdReplay("sbx_a", 1) {
+		t.Fatal("one sandbox is not held to its own bound")
+	}
+	if !holdReplay("sbx_b", replayBodyMax) {
+		t.Fatal("one sandbox used up another's share")
+	}
+	holdReplay("sbx_a", -replaySandboxMax)
+	holdReplay("sbx_b", -replayBodyMax)
+	wantNothingHeld(t)
+}
+
 func TestKeyFailoverSendsTheSameRequestWithTheNextKey(t *testing.T) {
 	rig, p, ph := foRig(t, "sbx_fo", "10.42.11.1", 3)
 	p.set("sk-ant-key-1", foResp(400, "", foNoCredit))
@@ -163,9 +202,7 @@ func TestKeyFailoverSendsTheSameRequestWithTheNextKey(t *testing.T) {
 	foPost(t, rig, ph, strings.NewReader("back"))
 	wantEq(t, "provider calls", p.take(), []string{"sk-ant-key-1 back"})
 	wantEq(t, "events", foEvents(), []string{"switched sb_1 sb_3"})
-	if n := replayBudget.Load(); n != 0 {
-		t.Fatalf("replay budget still holds %d bytes", n)
-	}
+	wantNothingHeld(t)
 }
 
 func TestKeyFailoverLeavesOtherAnswersAlone(t *testing.T) {
@@ -196,9 +233,7 @@ func TestKeyFailoverBodyTooLargeSwitchesTheNextRequest(t *testing.T) {
 	code, _ = foPost(t, rig, ph, strings.NewReader("small"))
 	wantEq(t, "status", code, 200)
 	wantEq(t, "provider calls", p.take(), []string{"sk-ant-key-2 small"})
-	if n := replayBudget.Load(); n != 0 {
-		t.Fatalf("replay budget still holds %d bytes", n)
-	}
+	wantNothingHeld(t)
 }
 
 // One key behaves as before: the provider's answer, no second request, no event.

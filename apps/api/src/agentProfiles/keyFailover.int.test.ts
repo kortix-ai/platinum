@@ -145,6 +145,17 @@ dbTest('a sandbox sees one variable, its host gets the keys in order, and a swit
   const same = await put([{ secret: 'work', alias: 'ANTHROPIC_API_KEY' }, { secret: 'personal', fallback_for: 'ANTHROPIC_API_KEY' }]);
   expect([same.status, same.body.epoch]).toEqual([200, 1]);
   expect((await put([{ secret: 'personal', fallback_for: 'ANTHROPIC_API_KEY' }])).body.code).toBe('invalid_fallback');
+  // Rotated, a key is no longer called out of credit.
+  expect((await call('POST', `/v1/secrets/${ids.work}/versions`, { value: 'sk-ant-work-2' })).status).toBe(200);
+  expect(order((await call('GET', '/v1/secrets/profiles/two')).body)).toEqual(['work*', 'personal']);
+  // Deleting the first key's secret puts the next one behind the same placeholder.
+  const three = await put([{ secret: 'work', alias: 'ANTHROPIC_API_KEY' }, { secret: 'personal', fallback_for: 'ANTHROPIC_API_KEY' }, { secret: 'spare', fallback_for: 'ANTHROPIC_API_KEY' }]);
+  expect(three.status, JSON.stringify(three.body)).toBe(200);
+  expect((await call('DELETE', `/v1/secrets/${ids.work}`)).status).toBe(200);
+  expect(await env()).toEqual({ ANTHROPIC_API_KEY: rows[0]!.placeholder });
+  const after = JSON.parse(openBundle((await lease()).body.items[0].bundle, { hostId: host, sandboxId: id }, hostPriv)).bindings;
+  expect(after.find((b: any) => b.value === 'sk-ant-personal')).toMatchObject({ placeholder: rows[0]!.placeholder, envName: 'ANTHROPIC_API_KEY' });
+  expect(after.find((b: any) => b.value === 'sk-ant-spare').fallbackFor).toBe(rows[0]!.placeholder);
   // Detaching the first key takes its variable and its fallbacks with it.
   expect((await call('DELETE', `/v1/sandboxes/${id}/secrets/ANTHROPIC_API_KEY`)).status).toBe(200);
   expect(await env()).toEqual({});

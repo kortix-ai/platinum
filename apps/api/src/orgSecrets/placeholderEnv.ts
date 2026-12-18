@@ -36,11 +36,11 @@
 // in a fork still holds the parent's placeholder, which resolves nowhere in the
 // child (the host keys the table by (sandbox, placeholder)).
 
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import { sandboxes } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from './schema';
 import { nextEnvUnset } from '../sandboxEnvExec';
-import { isPlaceholder } from './placeholder';
+import { isPlaceholder, mint } from './placeholder';
 
 /** An env var name: what a POSIX shell can export. Stricter than ALIAS_RE,
  *  which also admits '-'. */
@@ -165,6 +165,39 @@ export async function syncPlaceholderEnv(tx: any, sandboxId: string): Promise<{ 
     metadata: unset.length ? { ...rest, envUnset: unset } : rest,
   }).where(eq(sandboxes.id, sandboxId));
   return { conflict: null };
+}
+
+/**
+ * A first key's secret was deleted: in each sandbox that has fallbacks for it,
+ * the next one takes its place, under the same alias AND the same placeholder,
+ * so a process already holding that placeholder keeps working. Call after the
+ * revoke and before syncPlaceholderEnv, which would revoke the fallbacks.
+ */
+export async function promoteFallbacks(tx: any, secretId: string, sandboxIds: readonly string[]): Promise<void> {
+  if (!sandboxIds.length) return;
+  const rows: Array<typeof sandboxSecretBindings.$inferSelect> = await tx.select().from(sandboxSecretBindings)
+    .where(and(inArray(sandboxSecretBindings.sandboxId, [...sandboxIds]), isNull(sandboxSecretBindings.revokedAt)));
+  const firsts = new Set(rows.filter((r) => !r.fallbackFor).map((r) => `${r.sandboxId} ${r.envName}`));
+  const next = new Map<string, typeof rows[number]>();
+  for (const r of rows) {
+    const key = `${r.sandboxId} ${r.fallbackFor}`;
+    if (!r.fallbackFor || firsts.has(key)) continue;
+    const best = next.get(key);
+    if (!best || (r.fallbackRank ?? 0) < (best.fallbackRank ?? 0)) next.set(key, r);
+  }
+  for (const r of next.values()) {
+    const [gone] = await tx.select({ id: sandboxSecretBindings.id, placeholder: sandboxSecretBindings.placeholder })
+      .from(sandboxSecretBindings).where(and(
+        eq(sandboxSecretBindings.sandboxId, r.sandboxId), eq(sandboxSecretBindings.secretId, secretId),
+        eq(sandboxSecretBindings.envName, r.fallbackFor!),
+      )).orderBy(desc(sandboxSecretBindings.revokedAt)).limit(1);
+    if (!gone) continue;
+    // Placeholders are unique across revoked rows too, so the old row gives its up first.
+    await tx.update(sandboxSecretBindings).set({ placeholder: mint() }).where(eq(sandboxSecretBindings.id, gone.id));
+    await tx.update(sandboxSecretBindings)
+      .set({ placeholder: gone.placeholder, envName: r.fallbackFor!, fallbackFor: null, fallbackRank: null })
+      .where(eq(sandboxSecretBindings.id, r.id));
+  }
 }
 
 /** A fallback key goes with the binding it stands in for: without that one's

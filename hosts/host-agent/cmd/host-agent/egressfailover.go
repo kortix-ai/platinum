@@ -26,7 +26,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -35,11 +34,12 @@ const (
 	// request tries the key again, and is itself replayed if the key is still
 	// out, so topping an account up takes effect within this time.
 	keyCooldown = 10 * time.Minute
-	// replayBodyMax and replayBudgetMax bound the request bytes kept for a
-	// replay: per request, and over the whole host. Past either, the request
-	// goes out normally and just cannot be replayed.
-	replayBodyMax   = 16 << 20
-	replayBudgetMax = 256 << 20
+	// The request bytes kept for a replay: per request, per sandbox, and over
+	// the whole host. Past any of them, the request goes out normally and just
+	// cannot be replayed.
+	replayBodyMax    = 16 << 20
+	replaySandboxMax = 64 << 20
+	replayBudgetMax  = 256 << 20
 	// exhaustedBodyMax is the largest error body read to classify a response.
 	exhaustedBodyMax = 64 << 10
 	// keyEventsMax bounds the events waiting for the control plane.
@@ -282,23 +282,64 @@ func (a *armedSet) pickKey(b *armedBinding, header, host string) *armedBinding {
 	return soonest
 }
 
-// failoverKey is the substitution this request can fail over from: the only one
-// it made, of a binding with other keys. With two credentials on one request,
-// the answer does not say which of them is out.
-func (a *armedSet) failoverKey() (spentKey, bool) {
+// credentialHeaders name a credential, or the account to bill, to the providers.
+var credentialHeaders = []string{"Authorization", "X-Api-Key", "Api-Key", "Proxy-Authorization",
+	"Openai-Organization", "Openai-Project"}
+
+// failoverKey is the substitution req can fail over from: the only one made on
+// it, of a binding with other keys, and the only credential it carries. The
+// answer to a request that also carries a credential or an account of the
+// guest's own may be about that one, and must not count against the key.
+func (a *armedSet) failoverKey(req *http.Request) (spentKey, bool) {
 	if a == nil || len(a.spent) != 1 || len(a.spent[0].first.fallbacks) == 0 {
 		return spentKey{}, false
 	}
-	return a.spent[0], true
+	found := 0
+	for _, name := range credentialHeaders {
+		for _, v := range req.Header[name] {
+			if scheme, rest, ok := strings.Cut(v, " "); ok && strings.EqualFold(scheme, "bearer") {
+				v = strings.TrimSpace(rest)
+			}
+			if v != string(a.spent[0].key.value) {
+				return spentKey{}, false
+			}
+			found++
+		}
+	}
+	return a.spent[0], found == 1
 }
 
 // ── replaying a request ─────────────────────────────────────────────────────
 
-var replayBudget atomic.Int64
+// replayHeld counts the bytes kept, by sandbox and in all.
+var replayHeld = struct {
+	sync.Mutex
+	total     int64
+	bySandbox map[string]int64
+}{bySandbox: map[string]int64{}}
+
+// holdReplay changes a sandbox's count by n, or refuses when that passes a bound.
+func holdReplay(sandboxID string, n int64) bool {
+	replayHeld.Lock()
+	defer replayHeld.Unlock()
+	mine := replayHeld.bySandbox[sandboxID] + n
+	if n > 0 && (mine > replaySandboxMax || replayHeld.total+n > replayBudgetMax) {
+		return false
+	}
+	replayHeld.total += n
+	if mine == 0 {
+		delete(replayHeld.bySandbox, sandboxID)
+	} else {
+		replayHeld.bySandbox[sandboxID] = mine
+	}
+	return true
+}
 
 // replayBody passes a request body through and keeps a copy of it, until the
 // copy would pass one of the two bounds.
 type replayBody struct {
+	sandboxID string
+
 	src  io.ReadCloser
 	buf  []byte
 	over bool
@@ -322,8 +363,7 @@ func (r *replayBody) keep(p []byte) {
 			r.release()
 			return
 		}
-		if replayBudget.Add(more) > replayBudgetMax {
-			replayBudget.Add(-more)
+		if !holdReplay(r.sandboxID, more) {
 			r.release()
 			return
 		}
@@ -339,16 +379,16 @@ func (r *replayBody) release() {
 	if r == nil {
 		return
 	}
-	replayBudget.Add(-int64(cap(r.buf)))
+	holdReplay(r.sandboxID, -int64(cap(r.buf)))
 	r.buf, r.over = nil, true
 }
 
 // keepForReplay makes req replayable and returns the copy to release.
-func keepForReplay(req *http.Request) *replayBody {
+func keepForReplay(sandboxID string, req *http.Request) *replayBody {
 	if req.Body == nil || req.Body == http.NoBody {
 		return &replayBody{}
 	}
-	r := &replayBody{src: req.Body, over: len(req.Trailer) > 0}
+	r := &replayBody{sandboxID: sandboxID, src: req.Body, over: len(req.Trailer) > 0}
 	req.Body = r
 	return r
 }
