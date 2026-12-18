@@ -30,6 +30,9 @@ org.onError((e, c) => e instanceof ZodError ? c.json({ error: 'invalid body', is
 const host = new Hono<{ Variables: { auth: any } }>();
 host.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, apiKeyId: 'key_test', orgId: 'org_admin' }); await next(); });
 host.route('/h', hostsRoute);
+const edge = new Hono<{ Variables: { auth: any } }>();
+edge.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: HOST, apiKeyId: 'key_test', orgId: 'org_admin' }); await next(); });
+edge.route('/v1/sandboxes', sandboxesRoute);
 
 const post = (app: typeof org, path: string, body: unknown = {}) => app.request(path, {
   method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -126,16 +129,29 @@ dbTest('stop gives the GPU back without a memory image; start claims one again',
 
   // Another sandbox took the host's GPU meanwhile: refused, still stopped, nothing leaked.
   await pg`UPDATE hosts SET gpu_allocated = 1 WHERE id = ${HOST}`;
-  const busy = await call('start');
-  expect([busy.status, busy.body.code]).toEqual([503, 'capacity']);
-  expect(busy.body.error).toContain('1 GPU(s)');
-  expect([await stateOf(), await gpusHeld()]).toEqual(['stopped', 1]);
+  for (const op of ['start', 'resume']) {
+    const busy = await call(op);
+    expect([op, busy.status, busy.body.code]).toEqual([op, 503, 'capacity']);
+    expect(busy.body.error).toContain('1 GPU(s)');
+    expect([await stateOf(), await gpusHeld()]).toEqual(['stopped', 1]);
+  }
   await pg`UPDATE hosts SET gpu_allocated = 0 WHERE id = ${HOST}`;
 
-  const start = await call('start');
-  expect(start.status, JSON.stringify(start.body)).toBe(200);
-  const cmd = await hostReports('running');
-  expect([cmd.op, cmd.payload.gpus]).toEqual(['sandbox.start', 1]);
+  // /start, /resume, and the host edge's wake on a request to a stopped box all book the GPU.
+  const boots: Array<[string, () => Promise<{ status: number; body: any }>]> = [
+    ['start', () => call('start')], ['resume', () => call('resume')],
+    ['edge', async () => { const r = await post(edge, `/v1/sandboxes/${SBX}/resume`); return { status: r.status, body: await r.json() }; }],
+  ];
+  for (const [who, boot] of boots) {
+    const r = await boot();
+    expect([who, r.status, r.body.code]).toEqual([who, 200, undefined]);
+    expect([who, await gpusHeld()]).toEqual([who, 1]);
+    const cmd = await hostReports('running');
+    expect([who, cmd.op, cmd.payload.gpus]).toEqual([who, 'sandbox.start', 1]);
+    if (who === 'edge') break;
+    await call('stop');
+    await hostReports('stopped');
+  }
   expect([await stateOf(), await gpusHeld()]).toEqual(['running', 1]);
 });
 

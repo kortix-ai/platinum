@@ -153,7 +153,15 @@ func TestGPUReleaseResetsBeforeReuse(t *testing.T) {
 	if g.wasReset(gpuA) {
 		t.Fatal("reset under a live VM")
 	}
+	// A launch that names the device but has not opened it yet counts as well.
+	g.must(os.MkdirAll(g.root+"/proc/77", 0o755))
+	g.must(os.WriteFile(g.root+"/proc/77/cmdline", []byte("setpriv\x00--api-socket\x00/d/vms/sbx_a/api.sock\x00--device\x00path="+gpuPath(gpuA)+"\x00"), 0o644))
 	g.hold("1", false)
+	time.Sleep(50 * time.Millisecond)
+	if g.wasReset(gpuA) {
+		t.Fatal("reset under a VM about to open it")
+	}
+	g.must(os.RemoveAll(g.root + "/proc/77"))
 	if err := <-claimed; err != nil {
 		t.Fatal(err)
 	}
@@ -187,6 +195,50 @@ func TestGPUFailedResetQuarantines(t *testing.T) {
 	}
 	if _, err := claimGPUs("sbx_b", 1); err == nil {
 		t.Fatal("a quarantined device was handed out")
+	}
+}
+
+// A scrub that hangs, with a child holding its output open, ends in quarantine.
+func TestGPUScrubHangQuarantines(t *testing.T) {
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	prev := gpuScrubTimeout
+	gpuScrubTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { gpuScrubTimeout = prev })
+	scrub := filepath.Join(g.root, "scrub")
+	g.must(os.WriteFile(scrub, []byte("#!/bin/sh\nsleep 60\n"), 0o755))
+	t.Setenv("PT_GPU_SCRUB_CMD", scrub)
+	t0 := time.Now()
+	initGPUs()
+	waitGPU(t, "quarantined", func() bool { return gpuStateOf(gpuA) == "quarantined" })
+	if d := time.Since(t0); d > 2*time.Second {
+		t.Fatalf("took %s: the scrub's child outlived its timeout", d)
+	}
+}
+
+// A dying VM's late cleanup must not release what the sandbox's next VM claimed:
+// the claim ends with the entry, before the next VM can start.
+func TestGPUClaimEndsWithTheVMEntry(t *testing.T) {
+	g := newGPUTree(t)
+	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
+	initGPUs()
+	if _, err := claimGPUs("sbx_retry", 1); err != nil {
+		t.Fatal(err)
+	}
+	vmsMu.Lock()
+	vms["sbx_retry"] = &vmEntry{jailDir: g.root, epoch: 1}
+	vmsMu.Unlock()
+	setBootRetrying("sbx_retry", true)
+	t.Cleanup(func() { setBootRetrying("sbx_retry", false) })
+	done := make(chan struct{})
+	go func() { releaseDeadVM("sbx_retry", "test", 1); close(done) }()
+	waitGPU(t, "entry gone", func() bool { vmsMu.Lock(); defer vmsMu.Unlock(); return vms["sbx_retry"] == nil })
+	if _, err := claimGPUs("sbx_retry", 1); err != nil { // the next boot attempt
+		t.Fatal(err)
+	}
+	<-done
+	if gpusOf("sbx_retry") != 1 {
+		t.Fatal("the dead VM's cleanup released the next VM's GPU")
 	}
 }
 

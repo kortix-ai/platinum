@@ -15,7 +15,7 @@
 #   PT_API_KEY    an API key (or the admin token) whose org has GPU access.
 #                 The GPUs it can reach must be idle: the script takes them all.
 #   PT_GPU_TPL    a template with python3, and for an NVIDIA GPU its driver
-#                 (infra/scripts/template-cuda.sh)
+#                 (infra/templates/cuda)
 # Optional:
 #   PT_GPU_HOST   a command prefix that runs a shell string as root on the GPU
 #                 host ("ssh root@gpu-1", or "bash -c" on the host itself).
@@ -50,6 +50,10 @@ create() { # gpus → SBX, state in BODY
 }
 state() { [ -n "${SBX:-}" ] || return; api GET "/v1/sandboxes/$SBX"; j state; }
 wait_state() { for _ in $(seq "${2:-180}"); do [ "$(state)" = "$1" ] && return 0; sleep 1; done; return 1; }
+refused_create() { # one more GPU than there are: CODE and resource say why not
+  api POST /v1/sandboxes "{\"template\":\"$PT_GPU_TPL\",\"cpu\":$CPU,\"ram_mb\":$RAM,\"disk_gb\":$DISK,\"gpus\":1}"
+  local id; id=$(j id); [ -z "$id" ] || MADE+=("$id")
+}
 remove() { api DELETE "/v1/sandboxes/$1"; }
 free_gpus() { api GET /v1/gpu/capacity; j gpuFree; }
 wait_free() { for _ in $(seq 180); do [ "$(free_gpus)" = "$1" ] && return 0; sleep 1; done; return 1; }
@@ -180,7 +184,7 @@ remove "$A"; wait_free "$TOTAL" || nok "the GPU did not come back"
 create "$TOTAL" || nok "create with $TOTAL GPUs: $BODY"; W=$SBX
 check "all $TOTAL GPUs in one guest" [ "$(guest_py <<<"$SEE" | wc -w)" = "$TOTAL" ]
 OUT=$(guest_py write ${MEM:-} <<<"$VRAM"); echo "  tenant A planted: $OUT"
-api POST /v1/sandboxes "{\"template\":\"$PT_GPU_TPL\",\"cpu\":$CPU,\"ram_mb\":$RAM,\"disk_gb\":$DISK,\"gpus\":1}"
+refused_create
 check "one more GPU → 503 for gpu (got $CODE $(j resource))" [ "$CODE $(j resource)" = "503 gpu" ]
 if [[ $OUT =~ ^FOUND\ ([0-9]+)/([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ]; then
   remove "$W"; wait_free "$TOTAL"; create "$TOTAL" || nok "second create: $BODY"
@@ -196,15 +200,16 @@ remove "$SBX"; check "all GPUs free" wait_free "$TOTAL"
 hr "6. the host agent restarts under a live GPU sandbox"
 if [ -z "${PT_GPU_HOST:-}" ]; then skip "PT_GPU_HOST is not set: agent restart and kill -9 not tested"; else
   create 1 || nok "create: $BODY"; A=$SBX
-  dev() { on_host "tr '\\0' '\\n' < /proc/\$(pgrep -f 'cloud-hypervisor.*$1/api.sock' | head -1)/cmdline | grep -o 'devices/[0-9a-f:.]*' | sort | tr '\\n' ' '"; }
+  dev() { on_host "tr '\\0' '\\n' < /proc/\$(pgrep -f '[c]loud-hypervisor.*$1/api.sock' | head -1)/cmdline | grep -o 'devices/[0-9a-f:.]*' | sort | tr '\\n' ' '"; }
   DEV=$(dev "$A"); echo "  holds $DEV"
+  check "its hypervisor names a device" [ -n "$DEV" ]
   on_host 'systemctl restart platinum-host-agent'; sleep 20
   check "still running, same device" [ "$(state) $(dev "$A")" = "running $DEV" ]
   check "the guest still answers" [ "$(guest_py <<<"$SEE")" = "$SEEN" ]
   if [ "$TOTAL" -ge 2 ]; then
     create 1 || nok "a second create after the restart: $BODY"
     check "a new sandbox gets another device" [ "$(dev "$SBX")" != "$DEV" ]; remove "$SBX"
-  else api POST /v1/sandboxes "{\"template\":\"$PT_GPU_TPL\",\"cpu\":$CPU,\"ram_mb\":$RAM,\"disk_gb\":$DISK,\"gpus\":1}"
+  else refused_create
     check "the live device is not offered again" [ "$CODE" = 503 ]; fi
   wait_free $((TOTAL-1))
 

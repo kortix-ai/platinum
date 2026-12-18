@@ -472,7 +472,7 @@ host, which this does not manage. Use PCIe cards.
 When a sandbox stops, its GPU is reset by the kernel before anyone else can get
 it. A PCI reset does not promise to clear the card's memory. Set a command that
 does, and the agent runs it after every reset with the PCI address as its only
-argument. If it fails, the GPU is quarantined:
+argument. If it fails, or takes over a minute, the GPU is quarantined:
 
 ```
 PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env

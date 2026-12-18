@@ -72,6 +72,10 @@ var (
 	gpuProcRoot   = "/proc"
 	gpuPoll       = 100 * time.Millisecond
 	gpuRetryPause = time.Second
+	// An operator's scrub of one device's memory (PT_GPU_SCRUB_CMD). Under the
+	// claim's wait: a device being cleared counts as capacity, and the create
+	// placed on it must outwait it.
+	gpuScrubTimeout = time.Minute
 )
 
 const (
@@ -79,8 +83,6 @@ const (
 	gpuClaimWait     = 90 * time.Second
 	gpuHeldAfter     = time.Minute
 	gpuSweepAfter    = 2 * time.Minute
-	// An operator's scrub of one device's memory (PT_GPU_SCRUB_CMD).
-	gpuScrubTimeout = 5 * time.Minute
 )
 
 var bdfRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
@@ -294,7 +296,13 @@ func scrubGPU(d *gpuDevice) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), gpuScrubTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, cmd, d.bdf).CombinedOutput()
+	c := exec.CommandContext(ctx, cmd, d.bdf)
+	// The timeout takes the command's children too; one that keeps the output
+	// open must not keep the device "resetting" for good.
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+	c.WaitDelay = 5 * time.Second
+	out, err := c.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("memory scrub: %w: %s", err, tailString(strings.TrimSpace(string(out)), 300))
 	}
@@ -308,11 +316,12 @@ func tailString(s string, n int) string {
 	return s
 }
 
-// waitGPULetGo returns once no process holds the device's group, however long
+// waitGPULetGo returns once no process holds the device's group or names the
+// device on its command line (a launch that has yet to open it), however long
 // that takes: resetting a device under a live VM is not an option.
 func waitGPULetGo(d *gpuDevice) {
 	t0 := time.Now()
-	for gpuGroupBusy(d.group) {
+	for gpuNamed(d.bdf) || gpuGroupBusy(d.group) {
 		if time.Since(t0) > gpuHeldAfter {
 			gpuMu.Lock()
 			first := !d.held
@@ -342,6 +351,8 @@ func vfioGroupBusy(group string) bool {
 	_ = f.Close()
 	return false
 }
+
+func gpuNamed(bdf string) bool { return gpuHolders()[bdf] != "" }
 
 // gpuHolders maps each device named on a live process's command line to the
 // sandbox it runs. Every process is read, not only those already named

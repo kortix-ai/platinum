@@ -11219,6 +11219,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot restart pool VM' }, 409);
     const body = await c.req.json().catch(() => ({})) as { move?: unknown };
     const move = body?.move === true || c.req.query('move') === '1';
+    // Before the stop: a box that could not start again must not be stopped.
+    const noAccess = await gpuAccessRefusal(sbx);
+    if (noAccess) return c.json(noAccess, 403);
     try {
       const restart = await requestRestart(
         { id: sbx.id, state: sbx.state, hostId: sbx.hostId, metadata: sbx.metadata, startedAt: (sbx as any).startedAt ?? null },
@@ -13607,6 +13610,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (sbx.maxCostMicros != null || sbx.parentId != null) {
       const capped = await budgetRefusal(c, sbx);
       if (capped) return capped;
+    }
+    // A GPU has to be booked, and this route books nothing on the box's own host
+    // (a cpu or RAM overshoot is tolerated there; a second owner of a GPU is not).
+    // Every refusal above is settled, so it goes on as the /start it is.
+    if (sbx.gpus) {
+      const caller = auth?.role === 'host' ? { ...auth, role: 'org', orgId: sbx.orgId, hostId: undefined } as AuthCtx : auth;
+      const { search } = new URL(c.req.url);
+      return asCaller(caller).request(`/v1/sandboxes/${id}/start${search}`, { method: 'POST' });
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.

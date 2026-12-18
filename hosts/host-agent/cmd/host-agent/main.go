@@ -2496,7 +2496,7 @@ func reapStaleVM(sandboxID string) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
-		delete(vms, sandboxID)
+		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
 	if !ok {
@@ -2554,7 +2554,6 @@ func reapStaleVM(sandboxID string) {
 	// A cell's storage identity is bound to that address: it dies with it, as in
 	// teardownVM (2026-11-18 review).
 	releaseCellS3Identity(sandboxID)
-	releaseGPUs(sandboxID)
 	// THE JAIL DIR IS NOT OURS TO DELETE. `stale` is owned − live, and the CP
 	// computes `live` as state NOT IN ('deleted','failed-start') — so every row
 	// the control plane MARKS failed-start without deleting arrives here, and
@@ -5226,7 +5225,7 @@ func handle(ctx context.Context, c hostCommand) {
 			// follow once its agent answers.
 			go func(id string, mounts bool) {
 				defer guard("volResizeMounts")
-				if waitForGuestReady(id, guestReadyTimeout()) {
+				if waitForGuestReady(id, gpuReadyTimeout(p.Gpus, p.RamMb)) {
 					go startGuestNetKeepalive(id)
 					if mounts {
 						volAfterBoot(context.Background(), id, volBootGoesOn)
@@ -6726,7 +6725,7 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 		return
 	}
 	if stillTracked {
-		delete(vms, sandboxID)
+		untrackVM(sandboxID)
 	}
 	vmsMu.Unlock()
 	if !stillTracked {
@@ -6765,7 +6764,6 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 			}
 		}
 	}
-	releaseGPUs(sandboxID)
 	// The address just went back to the pool, so a cell's storage identity
 	// (bound to it) goes too, as teardownVM's does: the next guest given the
 	// address must not inherit it. Not during a cold-boot retry, which re-binds
@@ -7721,6 +7719,16 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 
 // pauseAndSave + loadAndResume + stopSnapMeta moved to pause.go
 
+// untrackVM drops a VM's entry and its claim on its GPUs in one step. The next
+// VM of the same sandbox can only start once the entry is gone, so a release any
+// later could take the devices that one has just claimed. The VM may still be
+// alive here: its devices are not reset before it has let go of them (gpu.go).
+// Requires vmsMu.
+func untrackVM(sandboxID string) {
+	delete(vms, sandboxID)
+	releaseGPUs(sandboxID)
+}
+
 // teardownVM is the shared kill path for both stop variants — kills CH,
 // tears down the TAP, releases the IP slot. The keepDisk
 // flag controls whether the per-VM jail dir on disk and any GPU passthrough
@@ -7740,7 +7748,9 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	dropGuestChores(sandboxID)  // guest_chores.go: a guest going away needs no upkeep
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
-	delete(vms, sandboxID)
+	if ok {
+		untrackVM(sandboxID)
+	}
 	vmsMu.Unlock()
 	if !ok {
 		return
@@ -7762,9 +7772,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		}()
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
-	// A stop gives its GPUs back too: the next start is a cold boot that claims
-	// again. Survivors or not: a device still held is not reset under its VM.
-	releaseGPUs(sandboxID)
 	if len(survivors) == 0 {
 		chUIDJailReleased(sandboxID) // ch_pervm_uid.go: a per-VM uid's jail is root's again
 	}
