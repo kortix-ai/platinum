@@ -117,7 +117,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
     } catch { /* toasted */ }
   };
 
-  if (err) return <Alert variant="error" title="Could not load agent profiles.">{err}</Alert>;
+  if (err) return <Alert variant="destructive" title="Could not load agent profiles.">{err}</Alert>;
   if (!catalog || profiles == null) return <div className="text-zinc-500 text-[13px] py-10">Loading…</div>;
 
   const providerById = (id: string) => catalog.providers.find(p => p.id === id);
@@ -172,7 +172,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                     <Logo src={AGENT_LOGO[agent.id]} label={agent.label} />
                     <span className="text-zinc-100 text-[14px] font-medium">{agent.label}</span>
                     {using
-                      ? <Status tone="success">{providerById(using)?.label.replace(/ API key$/, '')}</Status>
+                      ? <Status tone="ok">{providerById(using)?.label.replace(/ API key$/, '')}</Status>
                       : <Status tone="neutral">no key</Status>}
                     <span className="ml-auto" onClick={e => e.stopPropagation()}>
                       {canManage && (
@@ -205,7 +205,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                             <Logo src={PROVIDER_LOGO[pid]} label={p.label} size={16} />
                             <span className="text-zinc-200 text-[13px]">{p.label}</span>
                             {live && <code className="text-[11px] text-zinc-500">{p.env}</code>}
-                            {k && !live && <Status tone="warning">key deleted</Status>}
+                            {k && !live && <Status tone="warn">key deleted</Status>}
                             <span className="ml-auto flex items-center gap-3">
                               {live ? (
                                 <>
