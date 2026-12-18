@@ -159,12 +159,12 @@ def browsers_live_clipboard_paste(ctx):
 
                 with _local_origin(ctx.note) as origin:
                     driving.call("Page.bringToFront", session=d)
-                    drive_clipboard(origin, ctl["cdp_url"], granted=False, override=False)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=False, override=False, note=ctx.note)
                     if fixture_title() != "waiting":
                         raise Fail("the disabled viewer changed the remote fields")
                     reset = "a.value='';b.value='';a.focus();true"
                     agent.call("Runtime.evaluate", {"expression": reset, "returnByValue": True}, session=a)
-                    drive_clipboard(origin, ctl["cdp_url"], granted=True, override=None if enabled else True)
+                    drive_clipboard(origin, ctl["cdp_url"], granted=True, override=None if enabled else True, note=ctx.note)
                     if fixture_title() != "both fields passed":
                         raise Fail("the enabled viewer did not leave exactly one paste in both fields")
                 ctx.metric("clipboard_paste_fields_before", 0)
