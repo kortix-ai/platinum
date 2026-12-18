@@ -259,11 +259,13 @@ export async function resolveAttachSet(
     if (!row) {
       throw new SecretInputError(`no such secret in this organization: ${JSON.stringify(spec.ref)}`, 'secret_not_found', 404);
     }
-    if (seenSecret.has(row.id)) {
+    if (seenSecret.has(row.id) && row.mode !== 'placeholder') {
       // Two bindings of ONE secret on one sandbox is never what the caller
       // meant: the host substitutes each binding at most once per request, so
       // the second one lands in a second header on the same hosts and every
-      // origin sees two copies of the same credential.
+      // origin sees two copies of the same credential. Placeholder mode is
+      // exempt: the proxy writes nothing there, so a second alias is the same
+      // key under another env name, for a client that reads that one.
       throw new SecretInputError(`secret ${JSON.stringify(spec.ref)} is listed twice`, 'duplicate_secret');
     }
     seenSecret.add(row.id);

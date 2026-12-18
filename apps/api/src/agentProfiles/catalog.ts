@@ -14,6 +14,12 @@ export type Provider = {
   keyUrl: string;
 };
 
+/** How an agent that talks to one provider at a time, through env, is pointed at this one. */
+export type AgentVia = {
+  /** The env var the agent reads this provider's key from, when it is not the provider's own. */
+  keyEnv?: string;
+};
+
 export type Agent = {
   id: string;
   label: string;
@@ -21,6 +27,8 @@ export type Agent = {
   models: string[];
   /** Env var the agent reads its model from, when it has one. */
   modelEnv?: string;
+  /** Set for an agent whose provider is chosen by env: what each provider needs beyond its own key. */
+  via?: Record<string, AgentVia>;
 };
 
 export const PROVIDERS: readonly Provider[] = [
@@ -35,7 +43,9 @@ export const AGENTS: readonly Agent[] = [
     id: 'claude-code', label: 'Claude Code', providers: ['anthropic'], modelEnv: 'ANTHROPIC_MODEL',
     models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
   },
-  { id: 'codex', label: 'Codex', providers: ['openai'], models: [] },
+  // `codex exec` reads a key from CODEX_API_KEY only; OPENAI_API_KEY alone leaves it "Not logged in" (codex-rs/login
+  // auth/manager.rs load_auth). The interactive TUI reads neither and asks for a login.
+  { id: 'codex', label: 'Codex', providers: ['openai'], models: [], via: { openai: { keyEnv: 'CODEX_API_KEY' } } },
   { id: 'opencode', label: 'OpenCode', providers: ['anthropic', 'openai', 'deepseek', 'openrouter'], models: [] },
   { id: 'pi', label: 'PI', providers: ['anthropic', 'openai', 'deepseek', 'openrouter'], models: [] },
 ];

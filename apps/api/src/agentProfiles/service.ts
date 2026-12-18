@@ -162,6 +162,7 @@ export async function updateProfile(orgId: string, current: ProfileRow, body: Re
 /** Deletes the profile, never its secrets. If it was the default, the oldest remaining one becomes the default. */
 export async function deleteProfile(orgId: string, current: ProfileRow): Promise<void> {
   await dbGlobal.transaction(async (tx) => {
+    // DESTROY(agent-profile-delete): agent_profiles, not sandboxes.
     await tx.update(agentProfiles).set({ deletedAt: new Date(), isDefault: false }).where(eq(agentProfiles.id, current.id));
     if (!current.isDefault) return;
     const [next] = await tx.select({ id: agentProfiles.id }).from(agentProfiles)
@@ -194,7 +195,8 @@ export function publicProfile(r: ProfileRow, secrets: Map<string, { id: string; 
 
 /**
  * What `profile` adds to a create: one `secrets:` entry per key, under its
- * provider's env name, and each agent's model in the env var the agent reads.
+ * provider's env name (and a second where an agent reads another name), and
+ * each agent's model in the env var the agent reads.
  * A key whose secret was deleted since is left out, as the dashboard shows it.
  */
 export async function expandForCreate(orgId: string, ref: string): Promise<{
@@ -210,6 +212,14 @@ export async function expandForCreate(orgId: string, ref: string): Promise<{
   for (const [id, settings] of Object.entries(profile.agents)) {
     const agent = agentById(id);
     if (agent?.modelEnv && settings.model) env[agent.modelEnv] = settings.model;
+  }
+  // An agent that reads its key under a name of its own gets it there too, as a second placeholder.
+  const usable = (id: string) => live.has(profile.keys[id] ?? '');
+  for (const agent of AGENTS) {
+    const chosen: string | undefined = profile.agents[agent.id]?.provider;
+    const using: string | undefined = chosen && usable(chosen) ? chosen : agent.providers.find(usable);
+    const keyEnv = using && agent.via?.[using]?.keyEnv;
+    if (keyEnv) secrets.push({ secret: profile.keys[using]!, alias: keyEnv });
   }
   return { profile, secrets, env };
 }
