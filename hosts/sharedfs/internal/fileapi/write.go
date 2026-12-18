@@ -365,6 +365,15 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 	if o.Size >= 0 && n != o.Size {
 		return Entry{}, aerr(400, "bad_request", fmt.Sprintf("the body was %d bytes, not the %d declared", n, o.Size))
 	}
+	// The reply describes the version this write installs, read while the
+	// inode is still private under its temporary name. The rename does not
+	// change it, but once it lands another writer may replace the name and
+	// free the inode before a read after it, which made a committed write
+	// answer path_not_found.
+	in, e := c.LibGetattr(ino)
+	if e != 0 {
+		return Entry{}, errnoError(e, path)
+	}
 	// the condition is checked in the rename's own transaction: "absent"
 	// as RENAME_NOREPLACE, "*" or a fingerprint as the target's
 	// precondition (IfDest), so two writers from one version cannot both
@@ -396,13 +405,7 @@ func (a *API) put(vol string, parts []string, body io.Reader, o putOpts) (Entry,
 		return Entry{}, errnoError(e, path)
 	}
 	ok = true
-	// the version this write installed (the name may already be another
-	// writer's): its own inode, which the rename moved into place
-	in, e := c.LibGetattr(ino)
 	c.LibForget(ino) // published: the writer's cache need not keep it
-	if e != 0 {
-		return Entry{}, errnoError(e, path)
-	}
 	return entryOf(path, in), nil
 }
 
