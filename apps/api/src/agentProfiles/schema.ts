@@ -16,6 +16,8 @@ import { bauthOrganization } from '../auth/schema';
 export type ProfileKeys = Record<string, string>;
 /** agent id (catalog.ts) -> its settings in this profile. */
 export type ProfileAgents = Record<string, { provider?: string; model?: string }>;
+/** provider id -> its plain settings, e.g. {"amazon-bedrock": {"region": "eu-west-1"}}. */
+export type ProfileProviderSettings = Record<string, { region?: string }>;
 
 export const agentProfiles = pgTable('agent_profiles', {
   id: text('id').primaryKey(),                       // apf_<ulid>
@@ -26,6 +28,7 @@ export const agentProfiles = pgTable('agent_profiles', {
   defaultAgent: text('default_agent'),
   keys: jsonb('keys').$type<ProfileKeys>().notNull().default({}),
   agents: jsonb('agents').$type<ProfileAgents>().notNull().default({}),
+  providerSettings: jsonb('provider_settings').$type<ProfileProviderSettings>().notNull().default({}),
   createdBy: text('created_by'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),

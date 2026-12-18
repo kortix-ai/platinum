@@ -11,14 +11,16 @@ import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { orgSecrets, SECRET_NAME_RE } from '../orgSecrets/schema';
 import { SecretInputError } from '../api/secrets';
-import { agentProfiles, type ProfileAgents, type ProfileKeys } from './schema';
+import { agentProfiles, type ProfileAgents, type ProfileKeys, type ProfileProviderSettings } from './schema';
 import { AGENTS, agentById, providerById } from './catalog';
+import { expandProfile, hostOf, parseProviderSettings } from './expand';
 
 export type ProfileRow = typeof agentProfiles.$inferSelect;
 
 /** Live profiles one org may hold. */
 export const MAX_PROFILES_PER_ORG = 100;
-const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+// A leading ~ and a trailing [1m] are how some providers name "latest" and the 1M-context variant.
+const MODEL_RE = /^[A-Za-z0-9~][A-Za-z0-9._:/@-]{0,127}(\[1m\])?$/;
 const isProfileId = (s: string) => /^apf_[0-9A-HJKMNP-TV-Z]{26}$/.test(s);
 
 export function parseName(raw: unknown): string {
@@ -67,7 +69,9 @@ export function parseAgents(raw: unknown): ProfileAgents {
  * live placeholder-mode secret of this org whose allow list reaches the
  * provider's API host; otherwise attaching it would arm nothing the agent uses.
  */
-export async function resolveKeys(orgId: string, raw: unknown, base: ProfileKeys = {}): Promise<ProfileKeys> {
+export async function resolveKeys(
+  orgId: string, raw: unknown, base: ProfileKeys = {}, settings: ProfileProviderSettings = {},
+): Promise<ProfileKeys> {
   if (raw === undefined) return base;
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new SecretInputError('keys must be an object keyed by provider');
   const out: ProfileKeys = { ...base };
@@ -91,8 +95,12 @@ export async function resolveKeys(orgId: string, raw: unknown, base: ProfileKeys
     if (s.mode !== 'placeholder') {
       throw new SecretInputError(`secret ${s.name} must be in placeholder mode to act as ${p.env}`, 'secret_wrong_mode', 409);
     }
-    if (!s.allow.includes(p.host)) {
-      throw new SecretInputError(`secret ${s.name} does not allow ${p.host}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
+    const host = hostOf(p, settings);
+    if (!s.allow.includes(host)) {
+      throw new SecretInputError(`secret ${s.name} does not allow ${host}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
+    }
+    if (p.headers && !s.headers.includes(p.headers[0]!)) {
+      throw new SecretInputError(`secret ${s.name} does not allow the ${p.headers[0]} header, which carries ${p.env}`, 'secret_wrong_header', 409);
     }
     out[provider] = s.id;
   }
@@ -118,7 +126,8 @@ export async function createProfile(orgId: string, userId: string | null, body: 
   const name = parseName(body.name);
   const defaultAgent = parseDefaultAgent(body.default_agent);
   const agents = parseAgents(body.agents);
-  const keys = await resolveKeys(orgId, body.keys);
+  const providerSettings = parseProviderSettings(body.provider_settings);
+  const keys = await resolveKeys(orgId, body.keys, {}, providerSettings);
   return dbGlobal.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`agent-profile:${orgId}`}))`);
     const live = await tx.select({ id: agentProfiles.id }).from(agentProfiles)
@@ -133,7 +142,7 @@ export async function createProfile(orgId: string, userId: string | null, body: 
         .where(and(eq(agentProfiles.orgId, orgId), eq(agentProfiles.isDefault, true)));
     }
     const [row] = await tx.insert(agentProfiles).values({
-      id: `apf_${ulid()}`, orgId, name, isDefault, defaultAgent, keys, agents, createdBy: userId,
+      id: `apf_${ulid()}`, orgId, name, isDefault, defaultAgent, keys, agents, providerSettings, createdBy: userId,
     }).returning();
     return row!;
   });
@@ -145,7 +154,16 @@ export async function updateProfile(orgId: string, current: ProfileRow, body: Re
   if (body.default_agent !== undefined) set.defaultAgent = parseDefaultAgent(body.default_agent);
   // Agents merge per agent, so the dashboard can save one card without resending the rest.
   if (body.agents !== undefined) set.agents = { ...current.agents, ...parseAgents(body.agents) };
-  if (body.keys !== undefined) set.keys = await resolveKeys(orgId, body.keys, current.keys);
+  const changed = parseProviderSettings(body.provider_settings);
+  const providerSettings = { ...current.providerSettings, ...changed };
+  if (body.provider_settings !== undefined) {
+    set.providerSettings = providerSettings;
+    // A new region is a new host: a key the profile already holds must reach it too.
+    const live = await secretsNamed(orgId, [current]);
+    const held = Object.fromEntries(Object.entries(current.keys).filter(([p, id]) => p in changed && live.has(id)));
+    await resolveKeys(orgId, { ...held, ...(body.keys as object | undefined) }, {}, providerSettings);
+  }
+  if (body.keys !== undefined) set.keys = await resolveKeys(orgId, body.keys, current.keys, providerSettings);
   return dbGlobal.transaction(async (tx) => {
     if (body.is_default === true) {
       await tx.update(agentProfiles).set({ isDefault: false })
@@ -188,16 +206,15 @@ export function publicProfile(r: ProfileRow, secrets: Map<string, { id: string; 
   }
   return {
     id: r.id, name: r.name, is_default: r.isDefault, default_agent: r.defaultAgent,
-    keys, agents: r.agents,
+    keys, agents: r.agents, provider_settings: r.providerSettings,
     created_at: r.createdAt.toISOString(), updated_at: r.updatedAt.toISOString(),
   };
 }
 
 /**
- * What `profile` adds to a create: one `secrets:` entry per key, under its
- * provider's env name (and a second where an agent reads another name), and
- * each agent's model in the env var the agent reads.
- * A key whose secret was deleted since is left out, as the dashboard shows it.
+ * What `profile` adds to a create: its keys as `secrets:` entries and its settings
+ * as env (expand.ts). A key whose secret was deleted since is left out, as the
+ * dashboard shows it.
  */
 export async function expandForCreate(orgId: string, ref: string): Promise<{
   profile: ProfileRow; secrets: { secret: string; alias: string }[]; env: Record<string, string>;
@@ -205,21 +222,6 @@ export async function expandForCreate(orgId: string, ref: string): Promise<{
   const profile = await findProfile(orgId, ref);
   if (!profile) throw new SecretInputError(`no agent profile ${JSON.stringify(ref)} in this organization`, 'profile_not_found', 404);
   const live = await secretsNamed(orgId, [profile]);
-  const secrets = Object.entries(profile.keys)
-    .filter(([, id]) => live.has(id))
-    .map(([provider, id]) => ({ secret: id, alias: providerById(provider)!.env }));
-  const env: Record<string, string> = {};
-  for (const [id, settings] of Object.entries(profile.agents)) {
-    const agent = agentById(id);
-    if (agent?.modelEnv && settings.model) env[agent.modelEnv] = settings.model;
-  }
-  // An agent that reads its key under a name of its own gets it there too, as a second placeholder.
-  const usable = (id: string) => live.has(profile.keys[id] ?? '');
-  for (const agent of AGENTS) {
-    const chosen: string | undefined = profile.agents[agent.id]?.provider;
-    const using: string | undefined = chosen && usable(chosen) ? chosen : agent.providers.find(usable);
-    const keyEnv = using && agent.via?.[using]?.keyEnv;
-    if (keyEnv) secrets.push({ secret: profile.keys[using]!, alias: keyEnv });
-  }
-  return { profile, secrets, env };
+  const keys = Object.fromEntries(Object.entries(profile.keys).filter(([, id]) => live.has(id)));
+  return { profile, ...expandProfile({ ...profile, keys }) };
 }
