@@ -38,7 +38,7 @@ import { isUserOverLimit } from '../userSpendLimits';
 import { creditGateBlockReason } from '../billingGate';
 import { resolveVolume } from '../vol/service';
 import { isSharedfs } from '../vol/sharedfs';
-import { VOLUME_ID_RE } from '../vol/paths';
+import { VOLUME_ID_RE, VolPathError, normalizeVolPath } from '../vol/paths';
 import { SINGLE_PUT_MAX_BYTES, volumeSizeCap } from '../vol/limits';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { isBackingPath, mappedName, mergeMappedKeys } from '../vol/s3MappedKeys';
@@ -1433,12 +1433,12 @@ async function auditDeleteObjects(ctx: Ctx, results: Array<{ key: string; err: S
  * Delete a DeleteObjects' keys from a block volume, where each delete sent on
  * its own is a commit built from a whole image, and those that race another
  * wait for a merge: here the keys the write budget covers now go together, as
- * one commit (DELETE /files with `remove`). The budget is drawn as it is for
+ * one commit (DELETE /files with `remove`); a folder key ("a/") goes alone, as deleteOne deletes it. The budget is drawn as it is for
  * single keys, one write a DELETE_KEYS_PER_TOKEN keys: with it full that is
  * one commit for the call, and past it each commit takes what has come in. A
  * batch the volume keeps refusing over one path is sent key by key.
  */
-async function deleteTogether(ctx: Ctx, keys: Array<{ key: string; path: string; fail(e: unknown): void }>, forget: (volumeId: string, path: string, at: Date) => void, deadline: number): Promise<void> {
+async function deleteTogether(ctx: Ctx, keys: Array<{ key: string; path: string; folder: boolean; fail(e: unknown): void }>, forget: (volumeId: string, path: string, at: Date) => void, deadline: number): Promise<void> {
   let paid = 1;   // the call's own charge covers the first block
   for (let at = 0; at < keys.length;) {
     const want = Math.ceil((keys.length - at) / DELETE_KEYS_PER_TOKEN);
@@ -1449,9 +1449,14 @@ async function deleteTogether(ctx: Ctx, keys: Array<{ key: string; path: string;
       return;
     }
     while (paid < want && orgS3WriteDecision(ctx.auth.orgId).ok) paid++;
-    const batch = keys.slice(at, at + paid * DELETE_KEYS_PER_TOKEN);
-    at += batch.length;
+    const block = keys.slice(at, at + paid * DELETE_KEYS_PER_TOKEN);
+    at += block.length;
     paid = 0;
+    const one = (k: (typeof keys)[number]) => deleteOne(ctx, k.key, (v, p) => forget(v, p, new Date(Date.now())), true).catch(k.fail);
+    // A folder key ("a/") is deleted only where a folder is (deleteOne): never as a path in the batch.
+    for (const k of block) if (k.folder) await one(k);
+    const batch = block.filter((k) => !k.folder);
+    if (!batch.length) continue;
     try {
       const vol = await liveVolume(ctx);
       const sent = new Date(Date.now());   // a record written after this is a later object's (forgetDeleted)
@@ -1462,8 +1467,9 @@ async function deleteTogether(ctx: Ctx, keys: Array<{ key: string; path: string;
         continue;
       }
       const e = await fromApi(res);
-      if (e.code !== 'NoSuchKey' && e.status !== 409) throw e;
-      for (const k of batch) await deleteOne(ctx, k.key, (v, p) => forget(v, p, new Date(Date.now())), true).catch(k.fail);
+      // A refusal about one path (not there, a folder with files, a path it will not take) is that key's: key by key.
+      if (e.code !== 'NoSuchKey' && e.status !== 409 && e.status !== 400) throw e;
+      for (const k of batch) await one(k);
     } catch (e) {
       for (const k of batch) k.fail(e);
     }
@@ -1509,20 +1515,21 @@ async function deleteObjects(ctx: Ctx): Promise<Response> {
     };
     const failed = (i: number) => (e: unknown) => { results[i]!.err = e instanceof S3Err ? e : new S3Err(500, 'InternalError', 'internal error'); };
     /** The key's path, when this call may delete it. */
-    const mayDelete = async (key: string): Promise<string> => {
-      const { path } = await storagePath(ctx, key);
+    const mayDelete = async (key: string): Promise<{ path: string; folder: boolean }> => {
+      const at = await storagePath(ctx, key);
       if (ctx.grant && !grantAllowsMutation(ctx.grant, key)) throw denied(`the credential reaches only keys under ${JSON.stringify(ctx.grant.prefix)}`);
-      return path;
+      return at;
     };
     const vol = await ctx.volume().catch(() => null);
     if (vol && !isSharedfs(vol)) {
       const together: Parameters<typeof deleteTogether>[1] = [];
       for (const [i, r] of results.entries()) {
         try {
-          const path = await mayDelete(r.key);
-          assertNotLostFound(path.slice(1));
-          together.push({ key: r.key, path, fail: failed(i) });
-        } catch (e) { failed(i)(e instanceof VolConflict ? new S3Err(400, 'InvalidArgument', e.message) : e); }
+          const { path, folder } = await mayDelete(r.key);
+          // What the files API would refuse for this path refuses this key alone, never the batch it would go in.
+          assertNotLostFound(normalizeVolPath(path));
+          together.push({ key: r.key, path, folder, fail: failed(i) });
+        } catch (e) { failed(i)(e instanceof VolConflict || e instanceof VolPathError ? new S3Err(400, 'InvalidArgument', e.message) : e); }
       }
       await deleteTogether(ctx, together, forgetting.add, deadline);
       return answer();

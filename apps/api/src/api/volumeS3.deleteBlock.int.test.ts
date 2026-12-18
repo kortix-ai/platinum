@@ -41,7 +41,7 @@ const GIB = 1024 ** 3;
 const trees = new Map<string, Set<string>>();   // commit id -> file paths ("/a/b") and folders ("/a/")
 const mutations: string[][] = [];
 /** Answers the next removals instead of the tree: a failure of the gateway. */
-let refuse: null | (() => Response) = null;
+let refuse: null | (() => Response | null) = null;
 /** Runs once as a removal arrives, before it is applied. */
 let during: null | (() => Promise<void>) = null;
 const kids = (t: Set<string>, p: string) => [...t].filter((k) => k.startsWith(`${p}/`) && k !== `${p}/`);
@@ -66,7 +66,8 @@ const gateway = Bun.serve({
       const b = await req.json() as { base: { commitId: string }; commitId: string; ops: Array<{ op: string; path: string; recursive: boolean }> };
       mutations.push(b.ops.map((o) => o.path));
       const hook = during; during = null; await hook?.();
-      if (refuse) return refuse();
+      const refused = refuse?.();
+      if (refused) return refused;
       const t = new Set(trees.get(b.base.commitId));
       for (const o of b.ops) {
         expect([o.op, o.recursive]).toEqual(['remove', false]);
@@ -176,15 +177,36 @@ dbTest('1000 keys of a block volume go in one commit, with one audit row, and no
 
 dbTest('absent, repeated and reserved keys, a folder with files and an empty one: each key is answered for itself, and only what was asked for goes', async () => {
   const v = await volume(['/a', '/b/c', '/b/d', '/empty/', '/keep']);
-  const r = await del(v, ['a', 'a', 'nope', 'nope/deeper', 'b/', 'b/c', 'empty/', 'lost+found/x', 'bad//key']);
-  expect(r.deleted).toEqual(['a', 'a', 'nope', 'nope/deeper', 'b/', 'b/c', 'empty/']);   // S3: what is not there, and a folder that holds files, delete as done
+  const r = await del(v, ['a', 'a', 'nope', 'nope/deeper', 'b/', 'b/c', 'empty/', 'keep/', 'lost+found/x', 'bad//key']);
+  expect(r.deleted).toEqual(['a', 'a', 'nope', 'nope/deeper', 'b/', 'b/c', 'empty/', 'keep/']);   // S3: what is not there, and a folder that holds files, delete as done
   expect(r.errors).toEqual({ 'lost+found/x': 'InvalidArgument', 'bad//key': 'InvalidArgument' });
+  // "keep/" names a folder, not the file keep: the file stays.
   expect(await left(v)).toEqual(['/b/d', '/keep']);
-  expect(await commits(v)).toBe(1);
+  // The batch, and the empty folder's own removal (a folder key goes alone, as a single delete takes it).
+  expect(await commits(v)).toBe(2);
   // Nothing of it there: no commit at all.
   expect((await del(v, ['x1', 'x2', 'x3'])).deleted.length).toBe(3);
-  expect(await commits(v)).toBe(1);
+  expect(await commits(v)).toBe(2);
 });
+
+dbTest('a key the files API cannot take as a path fails alone: the other 998 keys still go, in one commit', async () => {
+  const keys = Array.from({ length: 998 }, (_, i) => `d${i % 20}/f${i}`);
+  // 4096 bytes is a key S3 allows, and one byte past the longest path a volume takes once it has its "/".
+  const long = 'x/'.repeat(1000) + 'y'.repeat(4096 - 2000);
+  expect(Buffer.byteLength(long)).toBe(4096);
+  const v = await volume([...keys.map((k) => `/${k}`), '/keep']);
+  const r = await del(v, [...keys.slice(0, 500), long, 'bad/../../key', ...keys.slice(500)]);
+  expect(r.errors).toEqual({ [long]: 'InvalidArgument', 'bad/../../key': 'InvalidArgument' });
+  expect(r.deleted.length).toBe(998);
+  expect(await left(v)).toEqual(['/keep']);
+  expect(await commits(v)).toBe(1);
+  // A refusal the gateway gives about one path (400) is answered key by key, not for the whole call.
+  const w = await volume(['/p', '/q']);
+  refuse = () => (mutations.at(-1)!.length > 1 ? Response.json({ code: 'bad_request', error: 'that path', path: '/p' }, { status: 400 }) : null);
+  const r2 = await del(w, ['p', 'q']);
+  expect([r2.deleted, r2.errors]).toEqual([['p', 'q'], {}]);
+  expect(await left(w)).toEqual([]);
+}, 60_000);
 
 dbTest('a scoped credential deletes only under its prefix, whatever else the call names', async () => {
   const v = await volume(['/in/a', '/in/b', '/out/a']);
