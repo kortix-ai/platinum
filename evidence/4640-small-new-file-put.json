@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "small-new-file-put",
   "pr": 4640,
-  "commit": "bca587f41b4ad032c0a27f7386d827ce80377a69",
+  "commit": "f3aeb6bb526f5e8cfe598981ce7ee979dc5e83e7",
   "claim": "A new 4 KiB file sent to a shared volume through the file API goes from 4.33 to 2.11 ms at the median, and from 4 metadata requests to 2.",
   "metrics": [
     {
@@ -97,7 +97,7 @@
     {
       "id": "verify/giga/checks_sharedfs_small_put.py::volume.shared.small_new_files",
       "kind": "giga",
-      "command": "clients/ptfs/e2e/start.sh on this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.shared.small_new_files: PASS 3 of 3 (runs 20261217T090342-285a25, -b64821, -973071)",
+      "command": "clients/ptfs/e2e/start.sh on this tree, then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.shared.small_new_files: PASS 3 of 3 on this commit (runs 20261218T100507-08ef0c, -66b34b, -478b55)",
       "result": "pass",
       "fails_without_change": false
     }
@@ -105,10 +105,10 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "bca587f41b4ad032c0a27f7386d827ce80377a69",
+      "commit": "f3aeb6bb526f5e8cfe598981ce7ee979dc5e83e7",
       "result": "pass",
-      "detail": "volume.shared.small_new_files, volume.shared.chunked_files_round_trip and volume.shared.burst_does_not_shed_other_volume each PASS 3 of 3 through the real control plane volume routes over this tree's metad",
-      "source": "rig jang, 2026-12-17 09:03Z, clients/ptfs/e2e/start.sh then verify/giga/giga.py run --target local --check for each id"
+      "detail": "On this rebased commit: volume.shared.small_new_files, volume.shared.chunked_files_round_trip and volume.shared.burst_does_not_shed_other_volume each PASS 3 of 3 through the real control plane volume routes over this tree's metad (runs 20261218T100506-* to 20261218T100510-*)",
+      "source": "rig jang, 2026-12-18 10:05Z, clients/ptfs/e2e/start.sh then verify/giga/giga.py run --target local --check for each id"
     }
   ],
   "not_measured": [
@@ -123,6 +123,10 @@
     {
       "what": "a live check that fails without the change",
       "why": "The API's answers are the same on main by design; only the number of transactions changes, which TestSmallNewPutIsOneChange sees"
+    },
+    {
+      "what": "numbers on the rebased commit",
+      "why": "Measured on bca587f41b4a. The rebase changed nothing under hosts/sharedfs or hosts/volfmt; main changed other verify/giga files, so the live checks and the race suites were run again on this commit"
     }
   ],
   "rollback": "Revert the PR: small new files go by a temporary name and a rename again. Files written meanwhile are stored the same way and need nothing."
