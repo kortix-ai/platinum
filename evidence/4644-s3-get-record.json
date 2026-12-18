@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "s3-get-record",
   "pr": 4644,
-  "commit": "5e7544aa8bd1b067dbc9564ecb7014ac70471143",
+  "commit": "235ee5273d0a48d5ff2554cf9f31c1fa5c0969e3",
   "claim": "An S3 HEAD on a Drive takes 12.9 ms, not 26.9 ms, and a 4 KiB GET 18.5 ms, not 37.6 ms, with 5 ms added to each round trip.",
   "metrics": [
     {
@@ -106,7 +106,7 @@
   "eval": [
     {
       "kind": "load",
-      "commit": "5e7544aa8bd1b067dbc9564ecb7014ac70471143",
+      "commit": "235ee5273d0a48d5ff2554cf9f31c1fa5c0969e3",
       "result": "pass",
       "detail": "262 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
       "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
