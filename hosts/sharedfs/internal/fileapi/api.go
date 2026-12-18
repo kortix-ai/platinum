@@ -635,7 +635,9 @@ func (a *API) hRead(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200)
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	if err := a.copyRange(ctx, s, in, off, n, w); err != nil {
+	sw := stallWriter(w, joinPath(parts))
+	defer sw.done()
+	if err := a.copyRange(ctx, s, in, off, n, sw); err != nil {
 		// the status is sent: cutting the connection short is the only signal
 		log.Printf("fileapi: read %s%s: %v", r.PathValue("vol"), joinPath(parts), err)
 		panic(http.ErrAbortHandler)

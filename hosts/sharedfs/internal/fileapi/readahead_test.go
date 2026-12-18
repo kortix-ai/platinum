@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,38 +200,142 @@ func TestReadAheadBadChunk(t *testing.T) {
 }
 
 // Readers that stop reading hold at most aheadMax chunks between them, and
-// another read still completes.
+// another read still completes beside them. (The stall is at the write, not
+// in the kernel's socket buffers, whose size differs between systems.)
 func TestReadAheadBounded(t *testing.T) {
 	r := newRig(t)
 	body := randBytes(24 << 20)
-	if p := r.put("v", "/big", body, nil); p.status != 201 {
-		t.Fatalf("put: %d", p.status)
-	}
-	s := r.slow(t, 0)
-	var conns []net.Conn
-	for i := 0; i < 2*aheadMax/(aheadChunks-1); i++ {
-		nc, err := net.Dial("tcp", r.srv.Listener.Addr().String())
-		if err != nil {
-			t.Fatal(err)
+	for _, p := range []string{"/big", "/other"} {
+		if x := r.put("v", p, body, nil); x.status != 201 {
+			t.Fatalf("put: %d", x.status)
 		}
-		nc.(*net.TCPConn).SetReadBuffer(4096)
-		io.WriteString(nc, "GET /v1/volumes/v/read?path=/big HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+testToken+"\r\n\r\n")
-		t.Cleanup(func() { nc.Close() }) // before the rig's, which waits for them
-		conns = append(conns, nc)
+	}
+	r.slow(t, 0)
+	stall := make(chan struct{})
+	var once sync.Once
+	// a read widens its window once its first chunk is written: stall after it
+	testBeforeWrite = func(path string, written int64) {
+		if path == "/big" && written >= 1<<20 {
+			<-stall
+		}
+	}
+	defer func() { testBeforeWrite = nil }()
+	release := func() { once.Do(func() { close(stall) }) }
+	defer release()
+	var wg sync.WaitGroup
+	for i := 0; i < 2*aheadMax/(aheadChunks-1); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if g := r.do("GET", "v", "read", url.Values{"path": {"/big"}}, nil); !bytes.Equal(g.body, body) {
+				t.Errorf("stalled read, once let go: %d, %d bytes", g.status, len(g.body))
+			}
+		}()
 	}
 	for end := time.Now().Add(10 * time.Second); len(r.api.ahead) < aheadMax && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 	}
 	if n := len(r.api.ahead); n != aheadMax {
 		t.Fatalf("stalled readers hold %d chunks, want the bound %d reached", n, aheadMax)
 	}
-	s.peak.Store(0)
-	if g := r.do("GET", "v", "read", url.Values{"path": {"/big"}}, nil); !bytes.Equal(g.body, body) {
+	if g := r.do("GET", "v", "read", url.Values{"path": {"/other"}}, nil); !bytes.Equal(g.body, body) {
 		t.Fatalf("read beside stalled readers: %d, %d bytes", g.status, len(g.body))
 	}
-	for _, nc := range conns {
-		nc.Close()
-	}
+	release()
+	wg.Wait()
 	r.heldNone(t)
+}
+
+// A reader that stops reading is cut off once a piece waits readStall, and
+// gives back what it held while its connection is still open. A reader that
+// keeps reading, however slowly, is not cut.
+func TestReadAheadStalledReaderLetsGo(t *testing.T) {
+	r := newRig(t)
+	body := randBytes(48 << 20) // more than any kernel's socket buffers hold
+	if x := r.put("v", "/big", body, nil); x.status != 201 {
+		t.Fatalf("put: %d", x.status)
+	}
+	r.slow(t, 0)
+	old := readStall
+	readStall = time.Second
+	defer func() { readStall = old }()
+	nc, err := net.Dial("tcp", r.srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	io.WriteString(nc, "GET /v1/volumes/v/read?path=/big HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "+testToken+"\r\n\r\n")
+	// past the first chunk (the window opens after it), then no more
+	if _, err := io.ReadFull(nc, make([]byte, 3<<19)); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); len(r.api.ahead) == 0 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+	}
+	if len(r.api.ahead) == 0 {
+		t.Fatal("the stalled reader never held read-ahead")
+	}
+	r.heldNone(t) // within heldNone's 5 s, the connection still open
+	// slow but moving: 256 KiB every 200 ms, so 4 MiB takes over 3
+	// readStalls, each 64 KiB piece taken well within one
+	req, _ := http.NewRequest("GET", r.srv.URL+"/v1/volumes/v/read?path=/big&len=4194304", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var got []byte
+	buf := make([]byte, 256<<10)
+	for {
+		time.Sleep(200 * time.Millisecond)
+		n, err := io.ReadFull(res.Body, buf)
+		got = append(got, buf[:n]...)
+		if err != nil {
+			break
+		}
+	}
+	if !bytes.Equal(got, body[:4<<20]) {
+		t.Fatalf("slow reader got %d bytes of 4 MiB, or other bytes", len(got))
+	}
+}
+
+// The deadline of a read's pieces ends with it: the next request on the same
+// kept-alive connection, after a pause longer than readStall, is answered.
+func TestReadDeadlineEndsWithTheRead(t *testing.T) {
+	r := newRig(t)
+	body := randBytes(3 << 20)
+	if x := r.put("v", "/f", body, nil); x.status != 201 {
+		t.Fatalf("put: %d", x.status)
+	}
+	old := readStall
+	readStall = 200 * time.Millisecond
+	defer func() { readStall = old }()
+	var conns atomic.Int64
+	tr := &http.Transport{MaxIdleConnsPerHost: 1}
+	defer tr.CloseIdleConnections()
+	c := &http.Client{Transport: tr}
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest("GET", r.srv.URL+"/v1/volumes/v/read?path=/f", nil)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(i httptrace.GotConnInfo) {
+				if !i.Reused {
+					conns.Add(1)
+				}
+			}}))
+		res, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || !bytes.Equal(b, body) {
+			t.Fatalf("read %d on one connection: %d bytes, %v", i, len(b), err)
+		}
+		time.Sleep(3 * readStall)
+	}
+	if n := conns.Load(); n != 1 {
+		t.Fatalf("%d connections, want the second read on the first's", n)
+	}
 }
 
 // Reads of two volumes and of two versions of one file at once each get

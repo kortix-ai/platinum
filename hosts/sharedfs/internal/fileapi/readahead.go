@@ -7,6 +7,8 @@ package fileapi
 
 import (
 	"context"
+	"net/http"
+	"time"
 )
 
 const (
@@ -101,4 +103,51 @@ func (a *API) endFetch(c *chunkFetch) {
 		c.held = false
 		<-a.ahead
 	}
+}
+
+// readStall: how long one piece of a GET's body may wait for the reader to
+// take it. A reader that stops reading would otherwise keep the chunks its
+// read fetched ahead (aheadMax between every read) for as long as its
+// connection stays open; one that reads, however slowly, is never cut.
+var readStall = 30 * time.Second
+
+// stallPiece: the body is written in pieces this long, each with its own
+// deadline, so a slow reader only has to take 64 KiB per readStall.
+const stallPiece = 64 << 10
+
+// testBeforeWrite: tests only (called with the read's path and the bytes it
+// wrote so far, before each piece).
+var testBeforeWrite func(path string, written int64)
+
+type stalledWriter struct {
+	w    http.ResponseWriter
+	rc   *http.ResponseController
+	path string
+	n    int64 // written
+}
+
+// stallWriter writes a GET's body to w, each piece within readStall.
+func stallWriter(w http.ResponseWriter, path string) *stalledWriter {
+	return &stalledWriter{w: w, rc: http.NewResponseController(w), path: path}
+}
+
+// done clears the deadline: the connection may serve another request.
+func (s *stalledWriter) done() { s.rc.SetWriteDeadline(time.Time{}) }
+
+func (s *stalledWriter) Write(b []byte) (int, error) {
+	n := 0
+	for n < len(b) {
+		p := b[n:min(len(b), n+stallPiece)]
+		if h := testBeforeWrite; h != nil {
+			h(s.path, s.n)
+		}
+		s.rc.SetWriteDeadline(time.Now().Add(readStall)) // a writer without deadlines: none
+		k, err := s.w.Write(p)
+		n += k
+		s.n += int64(k)
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
