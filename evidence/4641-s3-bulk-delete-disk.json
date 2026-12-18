@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "s3-bulk-delete-disk",
   "pr": 4641,
-  "commit": "875a673ca0a184fffe4ecbb28e1b21fd8c71dd38",
+  "commit": "61ec995a165a4e29e0309bcd883cc22843a3c6d9",
   "claim": "An S3 DeleteObjects of 1,000 keys on a Disk is 1 commit, not 1,000 and 500 merges; with 5 ms added to each round trip it takes 87 ms, not 57 s.",
   "metrics": [
     {
@@ -81,7 +81,7 @@
       "command": "cd apps/api && bun test src/api/volumeS3.deleteBlock.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main 3 of the file's 7 tests fail: this one runs past 60 s, its queued merges never landing without a host to run them."
+      "without_change": "On main 3 of the file's tests fail: this one runs past 60 s, its queued merges never landing without a host to run them. The bad-key test (one 4096-byte key and one that climbs out, among 998) fails before the fix: every key answered InvalidArgument and nothing deleted."
     },
     {
       "id": "verify/giga/checks_volume_s3.py::volume.s3.block_bulk_delete",
@@ -95,9 +95,9 @@
   "eval": [
     {
       "kind": "load",
-      "commit": "875a673ca0a184fffe4ecbb28e1b21fd8c71dd38",
+      "commit": "61ec995a165a4e29e0309bcd883cc22843a3c6d9",
       "result": "pass",
-      "detail": "263 files, all pass, 6 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run. tsc is clean.",
+      "detail": "263 files, all pass, 5 of them only on a database of their own (as CI gives each file) after failing on one shared by the whole run; rerun on the head with the bad-key fix. tsc is clean.",
       "source": "bun test, one process a file: src/vol, src/vol/source, src/api/volume*, src/audit*, src/sigv4* on bun 1.4.2 and Postgres 16, plus tsc --noEmit"
     }
   ],
