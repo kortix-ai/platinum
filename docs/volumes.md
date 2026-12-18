@@ -217,6 +217,11 @@ Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `d
 
 Share a volume by mounting the same Drive in each sandbox. Every mount reads and writes the same files.
 
+```sandbox-motion
+volume
+Two sandboxes mount the same shared volume. Each mount goes from `pending` to `mounted`.
+```
+
 ```ts
 const team = await client.volumes.create("team");
 const [a, b] = await Promise.all([1, 2].map(() =>
