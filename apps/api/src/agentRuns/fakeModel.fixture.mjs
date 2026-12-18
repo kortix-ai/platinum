@@ -8,6 +8,7 @@
 
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
 
 export const TOOL_OUTPUT = 'tool-ran-42';
 const commandFor = (seconds) => `echo tool-ran-$((40+2)); sleep ${seconds}`;
@@ -77,9 +78,13 @@ export async function startFakeModel({ port = 0, toolSeconds = 0, refuse = false
     const key = req.headers['x-api-key'] ?? (req.headers.authorization ?? '').replace(/^Bearer /, '');
     if (req.method === 'POST' && key) keys.add(String(key));
     let body = {};
-    try { body = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch { /* compressed or empty: answered below */ }
+    // Codex compresses its requests on a ChatGPT login.
+    const raw = Buffer.concat(chunks);
+    try { body = JSON.parse((req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw).toString() || '{}'); } catch { /* not JSON: answered below */ }
     log?.(req.method, req.url, body, req.headers);
     const path = (req.url ?? '').split('?')[0];
+    // As the egress proxy answers a websocket to a host that carries a secret: use HTTPS.
+    if (req.headers.upgrade === 'websocket') { res.writeHead(426); return res.end(); }
     if (refuse && req.method === 'POST') {
       res.writeHead(401, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }));

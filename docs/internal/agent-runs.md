@@ -41,7 +41,7 @@ The SDKs have the same as `sandbox.agents`, and the CLI as `pt agent run|ls|logs
 | `POST …/{run}/messages` | Steers: the agent takes `text` up between two steps. |
 | `POST …/{run}/cancel` | Stops the agent and the commands it is running. |
 
-`agent` and `model` default to the sandbox's agent profile. OpenCode and PI take `provider/model`. A run ends when the agent has nothing left to do; with `idle_timeout_s` it turns `idle` instead and waits that long for another message.
+`agent` and `model` default to the sandbox's agent profile. OpenCode and PI take `provider/model`. Claude Code and Codex take the model alone and run on the provider the sandbox was created with. On a ChatGPT login Codex uses that login even if the sandbox also holds an OpenAI key, and OpenCode names its models `openai/…`. A run ends when the agent has nothing left to do; with `idle_timeout_s` it turns `idle` instead and waits that long for another message.
 
 | Refusal | Cause |
 |---|---|
@@ -68,6 +68,7 @@ A text over 64 Ki characters is cut (`truncated`), a larger raw event left out (
 `runner.mjs` is sent into the sandbox with each run and started as a [managed process](../processes.md). It drives the CLI (`claude -p` with stream-json both ways, `codex app-server`, `opencode serve`, `pi --mode rpc`) and writes `/var/lib/platinum/agent-runs/<run>/events.jsonl` and `state.json`. The control plane stores nothing: every call above is made of the sandbox's own exec, process and file routes.
 
 - The agents run as root with their permission prompts off: the sandbox is the boundary.
+- Gemini CLI is not one of the agents: 0.74.1 takes one prompt per headless run, and a second one over ACP aborts the first, so it cannot be steered.
 - Runs live and die with the sandbox's disk. A stop that keeps memory keeps a run going; one that does not ends it as `failed`.
 - A run does not count as activity by itself. A sandbox with an auto-stop needs someone following the stream, or a longer timeout.
 - Anything in the sandbox runs as root too, so a run's log is as trustworthy as the sandbox's contents.

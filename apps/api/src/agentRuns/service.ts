@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import { AGENTS, agentById, providerById, type Agent } from '../agentProfiles/catalog';
+import { MODEL_RE } from '../agentProfiles/expand';
 import type { ProfileAgents } from '../agentProfiles/schema';
 import { AGENT_PACKAGES, AGENTS_TEMPLATE, AGENTS_WORKDIR } from './image';
 import { GuestError, type Guest } from './guest';
@@ -25,7 +26,11 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 /** Variables an agent signs in with besides its providers' API keys. */
 const OTHER_CREDENTIALS: Record<string, readonly string[]> = {
   'claude-code': ['ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
+  // The runner hands Codex a key under this name itself. A ChatGPT login counts through its provider's env name.
+  codex: ['OPENAI_API_KEY'],
 };
+/** The provider as OpenCode names it in a model: a ChatGPT login is its OpenAI provider (chatgpt/files.ts). */
+const modelProvider = (id: string) => (id === 'chatgpt' ? 'openai' : id);
 
 export class AgentRunError extends Error {
   constructor(readonly status: 400 | 404 | 409, readonly code: string, message: string) { super(message); }
@@ -43,7 +48,7 @@ const text = z.string().min(1).max(200_000);
 export const StartBody = z.object({
   agent: z.string().optional(),
   prompt: text,
-  model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/, 'not a model id').optional(),
+  model: z.string().regex(MODEL_RE, 'not a model id').optional(),
   cwd: z.string().max(4096).regex(/^\/[^\0]*$/, 'must be an absolute path').optional(),
   // 0: the run ends when the agent has nothing left to do. More: it waits this long for another message.
   idle_timeout_s: z.number().int().min(0).max(86_400).default(0),
@@ -61,23 +66,35 @@ export function resolveAgent(body: { agent?: string; model?: string }, sbx: RunS
     throw new AgentRunError(400, 'invalid_agent', `agent must be one of ${AGENTS.filter((a) => AGENT_PACKAGES[a.id]).map((a) => a.id).join(', ')}`);
   }
   const settings = sbx.profile?.agents[agent.id] ?? {};
-  const held = agent.providers.filter((p) => sbx.env[providerById(p)!.env]);
-  let provider = settings.provider ?? (held.length === 1 ? held[0] : undefined);
-  let model = body.model ?? settings.model ?? null;
-  if (model && agent.providers.length > 1) {
-    // These agents name a model `provider/model`. A profile keeps the two apart;
-    // a request may name both, or the model alone when the provider is known.
-    const named = agent.providers.find((p) => model!.startsWith(`${p}/`));
-    if (body.model && named) provider = named;
-    else if (!provider) throw new AgentRunError(400, 'invalid_model', `${agent.label} needs the provider in the model, as in ${agent.providers[0]}/<model>`);
-    else if (!model.startsWith(`${provider}/`)) model = `${provider}/${model}`;
-  } else if (!body.model && !settings.provider) provider = undefined;
+  const has = (name: string) => !!sbx.env[name];
+  const refuse = (names: string[]) => new AgentRunError(409, 'agent_key_missing',
+    `${agent.label} has no key in this sandbox: it needs ${[...new Set(names)].join(' or ')}. Create the sandbox with an agent profile that holds one, or attach the secret under that name`);
 
-  const wanted = (provider ? [provider] : agent.providers).map((p) => providerById(p)!.env);
-  if (![...wanted, ...(OTHER_CREDENTIALS[agent.id] ?? [])].some((k) => sbx.env[k])) {
-    throw new AgentRunError(409, 'agent_key_missing',
-      `${agent.label} has no key in this sandbox: it needs ${wanted.join(' or ')}. Create the sandbox with an agent profile that holds one, or attach the secret under that name`);
+  if (agent.via) {
+    // Its provider was settled by the sandbox's env when the sandbox was created, and so was the profile's model.
+    const needs = agent.providers.map((p) => {
+      const via = agent.via![p];
+      return [via?.keyEnv ?? providerById(p)!.env, ...Object.keys(via?.env ?? {})];
+    });
+    if (!needs.some((n) => n.every(has)) && !(OTHER_CREDENTIALS[agent.id] ?? []).some(has)) throw refuse(needs.map((n) => n[0]!));
+    return { agent, model: body.model ?? (agent.modelEnv && sbx.env[agent.modelEnv]) ?? settings.model ?? null };
   }
+
+  // The others name a model `provider/model`. A profile keeps the two apart; a
+  // request may name both, or the model alone when the provider is known.
+  const ids = [...new Set(agent.providers.map(modelProvider))];
+  const envsOf = (id: string) => agent.providers.filter((p) => modelProvider(p) === id).map((p) => providerById(p)!.env);
+  const held = ids.filter((id) => envsOf(id).some(has));
+  let provider = settings.provider ? modelProvider(settings.provider) : held.length === 1 ? held[0] : undefined;
+  let model = body.model ?? settings.model ?? null;
+  if (model) {
+    const named = ids.find((id) => model!.startsWith(`${id}/`));
+    if (body.model && named) provider = named;
+    else if (!provider) throw new AgentRunError(400, 'invalid_model', `${agent.label} needs the provider in the model, as in ${ids[0]}/<model>`);
+    else if (!model.startsWith(`${provider}/`)) model = `${provider}/${model}`;
+  }
+  const wanted = (provider ? [provider] : ids).flatMap(envsOf);
+  if (!wanted.some(has)) throw refuse(wanted);
   return { agent, model };
 }
 

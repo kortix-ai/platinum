@@ -254,11 +254,17 @@ async function codex(run, spec) {
   write(child, { method: 'initialized' });
   // The key is read from the environment rather than from a login on disk, so
   // the sandbox's placeholder is what goes out. Without one, Codex uses its own login.
-  const key = process.env.OPENAI_API_KEY ? {
+  // A profile that has Codex on an API key sets CODEX_API_KEY. One that has it on a
+  // ChatGPT login sets a CHATGPT_ variable instead, and any OPENAI_API_KEY beside it
+  // is there for the other agents.
+  const env = process.env;
+  const keyEnv = env.CODEX_API_KEY ? 'CODEX_API_KEY'
+    : env.OPENAI_API_KEY && !env.CHATGPT_PLAN_TOKEN && !env.CHATGPT_ACCESS_TOKEN ? 'OPENAI_API_KEY' : null;
+  const key = keyEnv ? {
     modelProvider: 'platinum-openai',
     config: { model_providers: { 'platinum-openai': {
       name: 'OpenAI', base_url: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
-      env_key: 'OPENAI_API_KEY', wire_api: 'responses',
+      env_key: keyEnv, wire_api: 'responses',
     } } },
   } : {};
   const started = await call('thread/start', {

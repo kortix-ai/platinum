@@ -22,6 +22,7 @@ import { sandboxGuest } from './guest';
 import { localSandbox } from './localGuest.fixture';
 import { startFakeModel } from './fakeModel.fixture.mjs';
 import { resolveAgent } from './service';
+import { codexAuthJson } from '../agentProfiles/chatgpt/files';
 import { requiredScope } from '../scopes';
 
 const pg = intPg(2);
@@ -206,6 +207,22 @@ describe('the real CLIs, against the fake model', () => {
   }
 });
 
+// The sandbox a profile makes when Codex runs on a ChatGPT login and another agent on an OpenAI key: the
+// files and env are the ones a create writes (agentProfiles/chatgpt/files.ts), the endpoint is the fake one.
+const codexAt = Bun.which('codex');
+test.skipIf(!DB_READY || !codexAt)('codex runs on a ChatGPT login, not on the OpenAI key beside it', async () => {
+  model.keys.clear();
+  const id = await sandbox({ CHATGPT_PLAN_TOKEN: 'pt_secret_PLAN', OPENAI_API_KEY: 'pt_secret_KEY' }, { path: `${dirname(codexAt!)}:${NODE_DIR}:/usr/bin:/bin` });
+  const home = join(root, id, '.codex');
+  writeFileSync(join(home, 'auth.json'), codexAuthJson({ kind: 'plan', account: { accountId: 'acct-1', userId: null, plan: 'plus', email: null } }, 'pt_secret_PLAN'));
+  writeFileSync(join(home, 'config.toml'), `openai_base_url = "${model.url}/v1"\nchatgpt_base_url = "${model.url}/backend-api/"\n`);
+  const run = await call('POST', `${id}/agent-runs`, { agent: 'codex', prompt: 'say: one', model: 'gpt-5.2-codex' });
+  expect(run.status).toBe(201);
+  const all = await follow(`${id}/agent-runs/${run.body.id}`);
+  expect(kinds(all).at(-1)).toBe('completed');
+  expect([...model.keys]).toEqual(['pt_secret_PLAN']);
+}, 90_000);
+
 test('reads need sandboxes:read, everything else sandboxes:write', () => {
   const run = '/v1/sandboxes/sbx_1/agent-runs';
   expect(requiredScope('GET', `${run}/run_1/events`)).toEqual({ resource: 'sandboxes', action: 'read' });
@@ -225,6 +242,23 @@ describe('which agent, model and key', () => {
     expect(of({ agent: 'pi' }, env('OPENROUTER_API_KEY'), { pi: { provider: 'openrouter', model: 'anthropic/claude-sonnet-5-5' } })).toEqual(['pi', 'openrouter/anthropic/claude-sonnet-5-5']);
     expect(of({ agent: 'opencode', model: 'openai/gpt-5.2' }, env('OPENAI_API_KEY', 'ANTHROPIC_API_KEY'), { opencode: { provider: 'anthropic' } })).toEqual(['opencode', 'openai/gpt-5.2']);
     expect(of({ agent: 'opencode', model: 'deepseek-v4' }, env('DEEPSEEK_API_KEY'))).toEqual(['opencode', 'deepseek/deepseek-v4']);
+  });
+  test('an agent on one provider at a time keeps the model as it is named, on whatever its sandbox was set up with', () => {
+    const kimi = { ...env('ANTHROPIC_AUTH_TOKEN', 'MOONSHOT_API_KEY'), ANTHROPIC_BASE_URL: 'https://api.moonshot.ai/anthropic', ANTHROPIC_MODEL: 'kimi-k3[1m]' };
+    // The profile moved on since; the sandbox did not.
+    expect(of({ agent: 'claude-code' }, kimi, { 'claude-code': { provider: 'anthropic', model: 'claude-opus-5-5' } })).toEqual(['claude-code', 'kimi-k3[1m]']);
+    expect(of({ agent: 'claude-code', model: 'claude-opus-5-5' }, env('ANTHROPIC_API_KEY'))).toEqual(['claude-code', 'claude-opus-5-5']);
+    // A key for another agent is not one Claude Code is pointed at.
+    expect(() => of({ agent: 'claude-code' }, env('MOONSHOT_API_KEY'))).toThrow('ANTHROPIC_AUTH_TOKEN');
+    for (const key of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'CHATGPT_PLAN_TOKEN', 'CHATGPT_ACCESS_TOKEN']) {
+      expect(of({ agent: 'codex', model: 'gpt-5.2-codex' }, env(key), { codex: { provider: 'openai' } })).toEqual(['codex', 'gpt-5.2-codex']);
+    }
+  });
+  test('OpenCode on a ChatGPT login names its models openai/', () => {
+    const plan = env('CHATGPT_PLAN_TOKEN');
+    expect(of({ agent: 'opencode' }, plan, { opencode: { provider: 'chatgpt', model: 'gpt-5.2' } })).toEqual(['opencode', 'openai/gpt-5.2']);
+    expect(of({ agent: 'opencode', model: 'openai/gpt-5.2' }, plan)).toEqual(['opencode', 'openai/gpt-5.2']);
+    expect(() => of({ agent: 'pi', model: 'openai/gpt-5.2' }, plan)).toThrow('OPENAI_API_KEY');
   });
   test('a model whose provider has no key here, or that names none, is refused', () => {
     expect(() => of({ agent: 'opencode', model: 'openai/gpt-5.2' }, env('ANTHROPIC_API_KEY'))).toThrow('OPENAI_API_KEY');
