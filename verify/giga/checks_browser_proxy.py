@@ -105,6 +105,31 @@ def _put(path, src):
     return f"echo {base64.b64encode(src.encode()).decode()} | base64 -d > {path}"
 
 
+# A create whose in-guest check could not resolve the exposure's name for the moment (EAI_AGAIN: the
+# guest's resolver had no answer) is asked once more, and noted. Release gates 8a5a7d584 (12-17, the wrong
+# password create) and c0079be91 (12-18, the good one) each failed on that one lookup alone, the same
+# create passing on every other gate; any other answer, or a second EAI_AGAIN, is judged as before.
+DNS_AGAIN_WAIT_S = 5
+
+
+def dns_again(code, body):
+    """True when a create failed only because the guest's lookup of the proxy's name had no answer yet."""
+    return (code == 500 and isinstance(body, dict) and body.get("code") == "proxy_unreachable"
+            and "EAI_AGAIN" in str(body.get("error") or ""))
+
+
+def _create_once_more_on_dns_again(ctx, body):
+    """POST /v1/browsers, asked once more after DNS_AGAIN_WAIT_S when the first answer is dns_again."""
+    code, b, ms = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False)
+    if dns_again(code, b):
+        ctx.note(f"{body.get('name')}: the guest's lookup of the proxy's name answered EAI_AGAIN; asked once more "
+                 f"after {DNS_AGAIN_WAIT_S} s")
+        ctx.metric("proxy_dns_again", True)
+        time.sleep(DNS_AGAIN_WAIT_S)
+        code, b, ms = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False)
+    return code, b, ms
+
+
 def _no_secret(where, body, secret):
     if secret in json.dumps(body):
         raise Fail(f"{where} carries the proxy password")
@@ -158,17 +183,15 @@ def _proxy(ctx):
     bid = None
     try:
         # A wrong password fails the create with its own code and leaves nothing running.
-        code, b, _ = ctx.req("POST", "/v1/browsers",
-                             {"name": "giga-proxy-bad", "proxy": {"server": server, "username": "alice", "password": secret + "x"}},
-                             timeout=240, retry_503=False)
+        code, b, _ = _create_once_more_on_dns_again(
+            ctx, {"name": "giga-proxy-bad", "proxy": {"server": server, "username": "alice", "password": secret + "x"}})
         if code != 400 or b.get("code") != "proxy_auth_failed":
             raise Fail(f"wrong proxy password -> {code}: {str(b)[:200]}")
         _no_secret("the proxy_auth_failed answer", b, secret)
 
         ctx.reserve()
-        code, made, ms = ctx.req("POST", "/v1/browsers",
-                                 {"name": "giga-proxy", "proxy": {"server": server, "username": "alice", "password": secret, "country": "DE"}},
-                                 timeout=240, retry_503=False)
+        code, made, ms = _create_once_more_on_dns_again(
+            ctx, {"name": "giga-proxy", "proxy": {"server": server, "username": "alice", "password": secret, "country": "DE"}})
         if code != 201 or not isinstance(made, dict) or made.get("status") != "running":
             raise Fail(f"create with proxy -> {code}: {str(made)[:200]}")
         ctx.time("browser_create_with_proxy", ms)
