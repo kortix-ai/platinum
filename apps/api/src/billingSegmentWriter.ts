@@ -84,6 +84,9 @@ function rowsFor(op: OpenOp): string {
     `${lit(iso(op.settledThroughMs))}::timestamptz`,
     op.closeReason == null ? 'NULL::text' : lit(op.closeReason),
     numLit(op.segmentVersion, 'segment_version'),
+    // A sandbox's GPU count never changes, so it is stamped, not planned: its
+    // GPU-seconds are billed_secs * gpus, at no price (usageSource.ts).
+    op.kind === 'compute' ? `COALESCE((SELECT s.gpus FROM sandboxes s WHERE s.id = ${lit(op.sandboxId)}), 0)` : '0',
   ].join(',') + ')';
 }
 
@@ -156,7 +159,7 @@ function segmentStatements(plans: readonly SegmentPlan[]): { query: SQL; op: str
         (id, sandbox_id, org_id, user_id, started_at, ended_at, period_start, bill_state,
          cpu, ram_mb, disk_gb, cpu_price_micros, ram_price_micros, storage_price_micros,
          cpu_secs, ram_gib_secs, storage_gib_secs, accrued_micros, billed_secs,
-         settle_count, settled_through, close_reason, segment_version)
+         settle_count, settled_through, close_reason, segment_version, gpus)
       VALUES ${sql.raw(values)}
       RETURNING id`;
     statements.push({ query, op: 'open', expected: open.length });

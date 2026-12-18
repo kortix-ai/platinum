@@ -814,6 +814,11 @@ class _Sandboxes:
         the pool has no room; ``"none"`` fails with the no-capacity 503
         instead. The sandbox's ``placedPool`` says where it actually landed.
 
+        ``gpus``: whole GPUs to attach. Only for organizations with GPU access
+        (403 ``gpu_not_enabled`` otherwise); not generally available. Such a
+        sandbox stops without its memory, and snapshot, fork, clone and restore
+        answer 409 ``gpu_unsupported``.
+
         ``volumes``: volumes to mount before first boot, keyed by guest mount
         path (max 8). A value is a :class:`Volume`, a
         ``vol.subdir("/users/42").read_only()`` spec, or a volume name or id::

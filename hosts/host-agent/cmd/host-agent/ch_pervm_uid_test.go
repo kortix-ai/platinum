@@ -832,7 +832,7 @@ func TestCHPerVMVFIOLaunchOwnsItsJailAsRoot(t *testing.T) {
 	for _, p := range h.tree(j) {
 		h.owners[p] = [2]int{997, 987}
 	}
-	chownJailForCH(j)
+	chownJailForCH(j, gpuDeviceArgs([]string{gpuA}))
 	for _, p := range h.tree(j) {
 		if o := h.owner(p); o != [2]int{0, 0} {
 			t.Fatalf("VFIO jail %s owned by %v, want root (the uid it runs as)", p, o)

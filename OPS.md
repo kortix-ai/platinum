@@ -12,7 +12,7 @@ Everything else is in the code; read this when you're paged or planning a change
 | **CPU** | **5×** (env `PT_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 5` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
 | **RAM** | **1× hard cap** | not overcommitted | per-VM cgroup `MemoryMax = ram_mb + max(256 MiB, ram_mb/16)`. Slack absorbs CH RSS + page tables + snapshot writeback |
 | **Disk** | **1× tracked** | `disk_allocated_gb = SUM(sandboxes.disk_gb)` | not enforced. Rootfs is sparse + reflinked, so apparent ≫ physical (live h2: 43 GiB logical / 493 GiB physical of 1 TiB) |
-| **GPU** | **1×** (exclusive) | VFIO passthrough; one BDF per VM | hard count in `vmGpuAssignments` |
+| **GPU** | **1×** (exclusive) | VFIO passthrough of whole devices (DEPLOY.md, GPU support) | `hosts.gpu_total - gpu_allocated` at placement; one owner per device on the host (host-agent `gpu.go`) |
 
 **The "we overcommit CPU but not RAM" rule** is correct *as a guarantee to the user*:
 - A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
