@@ -421,80 +421,123 @@ The **sandbox preview edge** (`*.<PT_SBX_DOMAIN>`, `*.<region>.<PT_SBX_DOMAIN>`)
 
 (Previously listed gaps for `/files GET` and mTLS were closed in wave 8 — readFile now streams through `/v1/vsock-rpc-stream/<sbx>` and the proxy enforces client-cert auth.)
 
-## GPU support (VFIO passthrough)
+## GPU support (whole-GPU passthrough)
 
-Platinum supports per-sandbox GPU passthrough via Cloud Hypervisor's `--device` flag.
-Mechanism is wired (scheduler accounts for `gpu_total/gpu_allocated`, `host-agent`
-detects + assigns), but requires host prep.
+A sandbox created with `gpus: N` gets N whole GPUs of its host, passed through
+with VFIO. There is no sharing (no MIG, no vGPU). GPU sandboxes are not
+generally available: an organization needs GPU access, and no price is set.
 
-### Host prep
+### 1. Prepare the host
 
-1. Enable IOMMU in the kernel cmdline (already on for Intel: `intel_iommu=on iommu=pt`;
-   AMD: `amd_iommu=on iommu=pt`).
-2. Identify GPU PCI BDFs:
+It must be bare metal with an IOMMU. A cloud GPU instance that is itself a VM
+usually exposes none, and the host agent then offers no GPU.
+
+1. Kernel command line: `intel_iommu=on iommu=pt` (Intel) or `iommu=pt` (AMD),
+   "Above 4G decoding" on in the firmware, then reboot.
+2. Remove the host's NVIDIA driver, or keep it off the cards. The host never
+   uses them.
+3. Bind each GPU to `vfio-pci` at every boot. By device id, before any other
+   driver can take it:
+
    ```
-   lspci -nn | grep -E 'VGA|3D|NVIDIA'
-   # e.g. 0000:01:00.0 NVIDIA Corporation
-   ```
-3. Bind to vfio-pci (replace `10de:2230` with your vendor:device):
-   ```
-   echo "vfio-pci" | sudo tee /sys/bus/pci/drivers_probe
-   echo "10de 2230" | sudo tee /sys/bus/pci/drivers/vfio-pci/new_id
-   echo "0000:01:00.0" | sudo tee /sys/bus/pci/drivers/vfio-pci/bind
-   ```
-4. host-agent auto-detects vfio-bound GPUs at register. Override with env if needed:
-   ```
-   GPU_PCIS=0000:01:00.0,0000:02:00.0
+   lspci -Dnn | grep -iE '3d|vga|display'      # 0000:01:00.0 ... [10de:26b9]
+   echo 'options vfio-pci ids=10de:26b9' > /etc/modprobe.d/vfio.conf
+   echo vfio-pci > /etc/modules-load.d/vfio.conf
+   update-initramfs -u && reboot
    ```
 
-### Org-level feature flag
+4. Install the host agent as usual. At start it logs every device it offers,
+   and why it left one out:
 
-`gpus > 0` is gated per-org. Default is off — a user calling `POST /v1/sandboxes`
-with `gpus: 1` against an org that doesn't have it enabled gets `403
-{"code":"gpu_not_enabled"}`. Admin tokens always bypass the flag.
+   ```
+   journalctl -u platinum-host-agent | grep '\[gpu\]'
+   ```
 
-Enable for an org (admin only):
+The agent offers the display-class devices bound to `vfio-pci`.
+`GPU_PCIS=0000:01:00.0,0000:02:00.0` in `/etc/platinum/host.env` names them
+instead. A device is left out when:
+
+| Reason in the log | What to do |
+|---|---|
+| bound to another driver | step 3 |
+| no VFIO group: the IOMMU is off | step 1 |
+| shares its IOMMU group with a host device, or with another GPU | another slot, or ACS in the firmware |
+| has no function or bus reset | the card cannot be reset between tenants; use one that can (data-center cards) |
+
+Cards joined by an NVSwitch (SXM boards) need NVIDIA's fabric manager on the
+host, which this does not manage. Use PCIe cards.
+
+### 2. Clear GPU memory between tenants
+
+When a sandbox stops, its GPU is reset by the kernel before anyone else can get
+it. A PCI reset does not promise to clear the card's memory. Set a command that
+does, and the agent runs it after every reset with the PCI address as its only
+argument. If it fails, the GPU is quarantined:
+
+```
+PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env
+```
+
+Whether a card needs it is measured, not assumed: step 5 plants a pattern as one
+tenant and looks for it as the next. Do not serve more than one tenant before it
+passes.
+
+### 3. Build the template
+
+`infra/templates/cuda` is a Dockerfile with the driver for the guest kernel:
+
+```
+pt template build cuda --repo https://github.com/kortix-ai/platinum \
+  --subdir infra/templates/cuda --cpu 4 --ram 16384 --disk 40 --size-mb 12288 --wait
+```
+
+### 4. Give an organization access
+
+The one switch. Off by default; `POST /v1/sandboxes` with `gpus` answers
+`403 gpu_not_enabled`, and so does starting a stopped GPU sandbox once access is
+taken away. What is running keeps running. The admin token can create anywhere.
 
 ```sh
-curl -X POST $API/internal/admin/orgs/$ORG_ID/gpu-enabled \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
+curl -X POST "$API/internal/admin/orgs/$ORG_ID/gpu-enabled" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"enabled": true}'
 ```
 
-Inspect: `GET /internal/admin/orgs.json` returns each org's `gpuEnabled` flag
-and current `gpusInUse`. Authenticated users see their active-org flag at
-`GET /v1/auth/me`'s `features.gpuEnabled` — the SDK uses this to hide the GPU
-knob in the dashboard until it's available.
+`GET /internal/admin/orgs.json` shows each organization's access and its GPUs in
+use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
-### Usage
+### 5. Prove the host
 
-```sh
-curl -X POST $API/v1/sandboxes \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"template":"aec-cuda","ram_mb":8192,"cpu":4,"gpus":1}'
+```
+PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
+  bash verify/p1-wave11-gpu-sandbox-e2e.sh
 ```
 
-Scheduler picks a host with `gpu_total - gpu_allocated >= gpus`. host-agent claims
-specific BDFs from its pool, passes them to CH as `--device path=/sys/bus/pci/devices/<bdf>,iommu=on`,
-and releases on stopVM/delete.
+It needs every GPU idle. It runs `nvidia-smi` and a CUDA job, stop and start,
+the memory check above, an agent restart under a live GPU sandbox and a
+`kill -9` of the hypervisor. A skipped step is printed and is not a pass.
 
-### Scaleway H100/L40S instances
+### What a GPU sandbox can do
 
-On Scaleway, the GPU-capable bare-metal SKUs (e.g. `H100-1-80G`, `L40S-1-48G`)
-arrive with the NVIDIA driver pre-installed. Strip it and bind to vfio-pci
-before the standard `infra/01-bootstrap.sh` run:
+| | |
+|---|---|
+| create, exec, files, ports, volumes, env | as any sandbox |
+| stop, pause, auto-stop | keeps the disk, not the memory, and gives the GPU back |
+| start, resume | cold boot on the same host, with a GPU claimed again; `503 capacity` while that host has none free |
+| backup, restore-from-backup, archive | as any sandbox; an archived one starts on any host with a free GPU |
+| resize | `cpu`/`ram_mb` while stopped; `disk_gb` also while running |
+| fork of a `root_volume` sandbox | a new sandbox with its own GPUs |
+| snapshot, fork, clone, restore, migrate, stop with `"memory": "keep"`, live `cpu`/`ram_mb` resize | `409 gpu_unsupported`, and nothing changes |
 
-```sh
-sudo systemctl disable --now nvidia-persistenced
-sudo apt purge -y 'nvidia-*' && sudo reboot
-# After reboot, follow steps 1-4 above. The H100 vendor:device on PCIe is
-# `10de:2330` (H100 80G PCIe) — confirm with `lspci -nn -d 10de:`.
-```
+### Operating it
 
-No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
-`host-agent` registers, the scheduler treats it like any other GPU host.
+- `hosts.metadata.gpus` lists each device with its PCI id and state: `free`,
+  `assigned`, `resetting` or `quarantined` with the reason.
+- A GPU that could not be reset is quarantined and leaves `gpu_total` with the
+  next heartbeat. Restarting the host agent tries it again; a running sandbox
+  is not affected by that restart.
+- `gpu_seconds` is in `GET /v1/sandboxes/:id/usage` and in the organization's
+  usage, at price 0.
 
 ## Add a regional cache node
 
