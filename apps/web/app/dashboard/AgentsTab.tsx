@@ -11,6 +11,7 @@ import { ArrowSquareOut, CaretDown, CaretRight, Plus, Star, PencilSimple, Trash,
 import { Button, Dialog, DialogContent, Field, Input, Select, Status, Tooltip, Alert, CodeBlock } from '@/components/ui';
 import { reportPageError } from '@/lib/page-error';
 import { ProviderLogo, RegionSelect, fits, hostsOf, moveRegion, regionOf, type CatalogProvider, type CatalogVia } from './AgentsProviders';
+import { AgentKeyList, type ProfileKey } from './AgentKeyList';
 
 const AGENT_LOGO: Record<string, string> = {
   'claude-code': '/landing/agents/claude.svg',
@@ -128,6 +129,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
   const providerById = (id: string) => catalog.providers.find(p => p.id === id);
   const keyOf = (provider: string) => profile?.keys?.[provider];
   const hasKey = (provider: string) => !!keyOf(provider)?.secret_name;
+  const liveKeys = (provider: string): ProfileKey[] => (keyOf(provider)?.list ?? []).filter((k: ProfileKey) => k.secret_name);
 
   return (
     <div className="max-w-[920px]">
@@ -202,8 +204,10 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                         const k = keyOf(pid);
                         const live = hasKey(pid);
                         const chosen = using === pid;
+                        const many = liveKeys(pid).length > 1;
                         return (
-                          <div key={pid} className="flex items-center gap-3 px-4 py-2.5 border-t border-zinc-900 first-of-type:border-t-0">
+                          <React.Fragment key={pid}>
+                          <div className="flex items-center gap-3 px-4 py-2.5 border-t border-zinc-900 first-of-type:border-t-0">
                             {agent.providers.length > 1 && (
                               <input type="radio" name={`${agent.id}-provider`} checked={chosen} disabled={!live || !canManage}
                                 aria-label={`Use ${p.label}`}
@@ -222,8 +226,9 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                                         onChange={region => changeRegion(p, region)} />
                                     </span>
                                   )}
-                                  <span className="text-[12px] text-zinc-400 font-mono">{k.secret_name}</span>
-                                  {canManage && <Icon label="Disconnect" onClick={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)}><X size={14} /></Icon>}
+                                  {!many && <span className="text-[12px] text-zinc-400 font-mono">{k.secret_name}</span>}
+                                  {canManage && <Icon label="Add another key, used when this one runs out" onClick={() => setKeyDlg({ provider: pid })}><Plus size={14} /></Icon>}
+                                  {canManage && !many && <Icon label="Disconnect" onClick={() => patch({ keys: { [pid]: null } }, `${p.label} disconnected`)}><X size={14} /></Icon>}
                                 </>
                               ) : (
                                 <>
@@ -236,6 +241,9 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
                               )}
                             </span>
                           </div>
+                          {many && <AgentKeyList keys={liveKeys(pid)} canManage={canManage}
+                            onChange={ids => patch({ keys: { [pid]: ids } })} />}
+                          </React.Fragment>
                         );
                       })}
                       <div className="px-4 py-3 border-t border-zinc-900">
@@ -280,6 +288,7 @@ export function AgentsTab({ api, me, authedAt, ui }: any) {
 
       {keyDlg && profile && (
         <AddKey api={api} toast={toast} profile={profile} provider={providerById(keyDlg.provider)!}
+          current={liveKeys(keyDlg.provider).map(k => k.secret_id)}
           secrets={secrets} onClose={() => setKeyDlg(null)} onDone={async () => { setKeyDlg(null); await refresh(); }} />
       )}
     </div>
@@ -301,10 +310,15 @@ function ModelInput({ agent, value, fallback, disabled, onSave }: any) {
 }
 
 /** Paste a new key (stored as a placeholder-mode secret for the provider's host), or pick a secret that already fits. */
-function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any) {
+function AddKey({ api, toast, profile, provider, current, secrets, onClose, onDone }: any) {
+  // `current`: the provider's keys so far; a new one goes last. Its secret needs a name of its own.
+  const base = secretNameFor(profile.name, provider.id);
+  const taken = new Set(secrets.map((s: any) => s.name));
+  let newName = base;
+  for (let n = 2; taken.has(newName); n++) newName = `${base.slice(0, 60)}-${n}`;
   const [region, setRegion] = useState<string | undefined>(() => regionOf(provider, profile));
   const hosts = hostsOf(provider, region);
-  const fitting = secrets.filter((s: any) => fits(s, provider, region));
+  const fitting = secrets.filter((s: any) => !current.includes(s.id) && fits(s, provider, region));
   const [pick, setPick] = useState<string>('new');
   const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
@@ -314,13 +328,13 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
       let id = pick;
       if (pick === 'new') {
         const s = await api.post('/v1/secrets', {
-          name: secretNameFor(profile.name, provider.id), mode: 'placeholder', allow: hosts, headers: provider.headers, value: value.trim(),
+          name: newName, mode: 'placeholder', allow: hosts, headers: provider.headers, value: value.trim(),
           description: `${provider.label} for agent profile ${profile.name}`,
         });
         id = s.id;
       }
       await api.patch(`/v1/secrets/profiles/${profile.id}`, {
-        keys: { [provider.id]: id }, ...(region && { provider_settings: { [provider.id]: { region } } }),
+        keys: { [provider.id]: [...current, id] }, ...(region && { provider_settings: { [provider.id]: { region } } }),
       });
       toast.success(`${provider.label} connected to ${profile.name}`);
       await onDone();
@@ -329,13 +343,16 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
   return (
     <Dialog open onOpenChange={o => { if (!o) onClose(); }}>
       <DialogContent title={`Add ${provider.label}`}
-        description={`Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${hosts[0]}.`}
+        description={current.length
+          ? `Used when the account of the key before it runs out of credit. Sandboxes keep the same ${provider.env}.`
+          : `Sandboxes see ${provider.env} as a placeholder. The real key is only sent to ${hosts[0]}.`}
         actions={<>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="accent" loading={busy} disabled={pick === 'new' && !value.trim()} onClick={save}>Connect</Button>
         </>}>
         <div className="flex flex-col gap-4">
-          {provider.region && (
+          {/* A further key is for the region the others are on. */}
+          {provider.region && !current.length && (
             <Field label="Region">
               <RegionSelect provider={provider} value={region} onChange={r => { setRegion(r); setPick('new'); }} />
             </Field>
@@ -347,7 +364,7 @@ function AddKey({ api, toast, profile, provider, secrets, onClose, onDone }: any
             </Field>
           )}
           {pick === 'new' && (
-            <Field label="API key" help={<>Stored encrypted as the secret <code>{secretNameFor(profile.name, provider.id)}</code>. <a className="underline" href={provider.keyUrl} target="_blank" rel="noreferrer">Get a key</a></>}>
+            <Field label="API key" help={<>Stored encrypted as the secret <code>{newName}</code>. <a className="underline" href={provider.keyUrl} target="_blank" rel="noreferrer">Get a key</a></>}>
               <Input autoFocus type="password" autoComplete="off" value={value} onChange={e => setValue(e.target.value)} placeholder="Paste the key" />
             </Field>
           )}
