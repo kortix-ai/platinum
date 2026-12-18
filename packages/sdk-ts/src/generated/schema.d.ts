@@ -884,6 +884,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/agent-runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdAgentruns"];
+        put?: never;
+        post: operations["postV1SandboxesIdAgentruns"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/agent-runs/{run}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdAgentrunsRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/agent-runs/{run}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdAgentrunsRunEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/events": {
         parameters: {
             query?: never;
@@ -1758,6 +1806,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1SandboxesFromsnapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/agent-runs/{run}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdAgentrunsRunCancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/agent-runs/{run}/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdAgentrunsRunMessages"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3764,6 +3844,34 @@ export interface components {
             timed_out?: boolean;
             stdout_len?: number;
             stderr_len?: number;
+        };
+        /** @description EXPERIMENTAL. One coding agent working on one prompt in a sandbox. */
+        AgentRun: {
+            id: string;
+            sandbox_id: string;
+            /** @enum {string} */
+            agent: "claude-code" | "codex" | "opencode" | "pi";
+            model?: string | null;
+            cwd: string;
+            /**
+             * @description idle: the agent is done and waits for a message (idle_timeout_s).
+             * @enum {string}
+             */
+            status: "running" | "idle" | "completed" | "failed" | "cancelled";
+            /** @description The agent's own session id. */
+            session_id?: string | null;
+            usage?: {
+                input_tokens?: number;
+                output_tokens?: number;
+                cache_read_tokens?: number;
+                cache_write_tokens?: number;
+                /** @description As the agent reports it; null when it reports none. */
+                cost_usd?: number | null;
+            } | null;
+            error?: string | null;
+            created_at: string;
+            finished_at?: string | null;
+            last_seq?: number;
         };
         ProcLogs: {
             handle?: string;
@@ -8508,6 +8616,150 @@ export interface operations {
             };
         };
     };
+    getV1SandboxesIdAgentruns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["AgentRun"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdAgentruns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Default: the default agent of the sandbox's agent profile.
+                     * @enum {string}
+                     */
+                    agent?: "claude-code" | "codex" | "opencode" | "pi";
+                    prompt: string;
+                    /** @description Default: the profile's model, else the agent's own. provider/model for opencode and pi. */
+                    model?: string;
+                    /**
+                     * @description An absolute path that exists.
+                     * @default /workspace
+                     */
+                    cwd?: string;
+                    /**
+                     * @description Keep the run open this long after the agent finishes, for another message. 0: the run ends with the work.
+                     * @default 0
+                     */
+                    idle_timeout_s?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdAgentrunsRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdAgentrunsRunEvents: {
+        parameters: {
+            query?: {
+                after?: number;
+                follow?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesIdEvents: {
         parameters: {
             query?: {
@@ -11404,6 +11656,76 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdAgentrunsRunCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentRun"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdAgentrunsRunMessages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                run: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    text: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The id of the message event that says it was delivered. */
+                        id: string;
+                        run_id: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {

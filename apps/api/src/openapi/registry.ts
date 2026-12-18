@@ -1224,6 +1224,26 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['handle', 'pid', 'cmd', 'running', 'exit_code'],
   },
+  AgentRun: {
+    type: 'object',
+    description: 'EXPERIMENTAL. One coding agent working on one prompt in a sandbox.',
+    properties: {
+      id: { type: 'string' }, sandbox_id: { type: 'string' },
+      agent: { type: 'string', enum: ['claude-code', 'codex', 'opencode', 'pi'] },
+      model: { type: ['string', 'null'] }, cwd: { type: 'string' },
+      status: { type: 'string', enum: ['running', 'idle', 'completed', 'failed', 'cancelled'], description: 'idle: the agent is done and waits for a message (idle_timeout_s).' },
+      session_id: { type: ['string', 'null'], description: 'The agent\'s own session id.' },
+      usage: {
+        type: ['object', 'null'],
+        properties: {
+          input_tokens: { type: 'integer' }, output_tokens: { type: 'integer' }, cache_read_tokens: { type: 'integer' }, cache_write_tokens: { type: 'integer' },
+          cost_usd: { type: ['number', 'null'], description: 'As the agent reports it; null when it reports none.' },
+        },
+      },
+      error: { type: ['string', 'null'] }, created_at: { type: 'string' }, finished_at: { type: ['string', 'null'] }, last_seq: { type: 'integer' },
+    },
+    required: ['id', 'sandbox_id', 'agent', 'status', 'cwd', 'created_at'],
+  },
   ProcLogs: {
     type: 'object',
     properties: {
@@ -2775,6 +2795,26 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  'POST /v1/sandboxes/{id}/agent-runs': {
+    type: 'object',
+    description: 'EXPERIMENTAL; 404 unless the organization has agents. Start a coding agent on a prompt in a running sandbox that has the agent installed (template pt-agents) and a key for it (409 agent_not_installed, agent_key_missing).',
+    properties: {
+      agent: { type: 'string', enum: ['claude-code', 'codex', 'opencode', 'pi'], description: 'Default: the default agent of the sandbox\'s agent profile.' },
+      prompt: { type: 'string', minLength: 1, maxLength: 200000 },
+      model: { type: 'string', description: 'Default: the profile\'s model, else the agent\'s own. provider/model for opencode and pi.' },
+      cwd: { type: 'string', default: '/workspace', description: 'An absolute path that exists.' },
+      idle_timeout_s: { type: 'integer', minimum: 0, maximum: 86400, default: 0, description: 'Keep the run open this long after the agent finishes, for another message. 0: the run ends with the work.' },
+    },
+    required: ['prompt'],
+    additionalProperties: false,
+  },
+  'POST /v1/sandboxes/{id}/agent-runs/{run}/messages': {
+    type: 'object',
+    description: 'Steer the run: the agent takes the message up between two steps. 409 agent_run_finished once it has ended.',
+    properties: { text: { type: 'string', minLength: 1, maxLength: 200000 } },
+    required: ['text'],
+    additionalProperties: false,
+  },
   // Managed processes. `timeout_ms` defaults to 0 = NO timeout, the opposite of
   // /exec's 30s: a process you asked the guest to own must not vanish at 30s.
   'POST /v1/sandboxes/{id}/processes': {
@@ -3521,6 +3561,15 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
+  'POST /v1/sandboxes/{id}/agent-runs': { '201': ref('AgentRun') },
+  'GET /v1/sandboxes/{id}/agent-runs': {
+    '200': { type: 'object', properties: { data: { type: 'array', items: ref('AgentRun') } }, required: ['data'] },
+  },
+  'GET /v1/sandboxes/{id}/agent-runs/{run}': { '200': ref('AgentRun') },
+  'POST /v1/sandboxes/{id}/agent-runs/{run}/messages': {
+    '202': { type: 'object', properties: { id: { type: 'string', description: 'The id of the message event that says it was delivered.' }, run_id: { type: 'string' } }, required: ['id', 'run_id'] },
+  },
+  'POST /v1/sandboxes/{id}/agent-runs/{run}/cancel': { '200': ref('AgentRun') },
   'POST /v1/sandboxes/{id}/processes': {
     '201': {
       type: 'object',
@@ -4106,6 +4155,10 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/logs': [q('source'), q('tail', 'integer')],
   'GET /v1/sandboxes/{id}/events': [q('limit', 'integer', false, { minimum: 1, maximum: 200, description: 'Default 50.' }), q('before', 'string', false, { description: 'An event id: only older events come back.' })],
+  'GET /v1/sandboxes/{id}/agent-runs/{run}/events': [
+    q('after', 'integer', false, { description: 'A cursor: only the events behind it. Last-Event-ID wins over it.' }),
+    q('follow', 'boolean', false, { description: 'false answers one JSON page {data, cursor, has_more} instead of the live stream.' }),
+  ],
   'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
   'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
     q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),

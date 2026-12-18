@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- EXPERIMENTAL: `sandbox.agents.start(...)`, `.list()` and `.get(id)` run a coding agent (Claude Code, Codex, OpenCode, PI)
+  in the sandbox; the run's `events()` streams what it does, `send()` steers it while it works, `cancel()` stops it.
+  The routes answer 404 for an organization without the feature.
+
 ### Deprecated
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
   volume of that type takes in other mounts' commits on its own.
