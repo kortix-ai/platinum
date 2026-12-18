@@ -226,13 +226,19 @@ func TestGPUClaimEndsWithTheVMEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	vmsMu.Lock()
-	vms["sbx_retry"] = &vmEntry{jailDir: g.root, epoch: 1}
+	vms["sbx_retry"] = &vmEntry{jailDir: g.root, epoch: 1, tapName: "pt-tap-none"}
 	vmsMu.Unlock()
 	setBootRetrying("sbx_retry", true)
 	t.Cleanup(func() { setBootRetrying("sbx_retry", false) })
 	done := make(chan struct{})
 	go func() { releaseDeadVM("sbx_retry", "test", 1); close(done) }()
-	waitGPU(t, "entry gone", func() bool { vmsMu.Lock(); defer vmsMu.Unlock(); return vms["sbx_retry"] == nil })
+	for gone := false; !gone; { // the instant the next attempt could start
+		vmsMu.Lock()
+		if gone = vms["sbx_retry"] == nil; gone && gpusOf("sbx_retry") != 0 {
+			t.Error("the entry is gone and its claim is not")
+		}
+		vmsMu.Unlock()
+	}
 	if _, err := claimGPUs("sbx_retry", 1); err != nil { // the next boot attempt
 		t.Fatal(err)
 	}

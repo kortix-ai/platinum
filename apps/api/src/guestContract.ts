@@ -114,7 +114,7 @@ export const GUEST_CONTRACT = 6;
  *  in name lookup). It reaches a guest, but it trims a rare tail, not a fix
  *  worth rebuilding every org's default template: named templates get it on
  *  their next build, default templates with the next real GUEST_CONTRACT bump. */
-export const GUEST_CONTRACT_SCRIPT_SHA256 = '17563052160d685e7859447763700dfbd8af217b8d071eb03e3aa9765ce32aa5';
+export const GUEST_CONTRACT_SCRIPT_SHA256 = 'e4c856ea46a6e3087bbf6f0156106e16ae1054884a16c7a91d735b1b2b1eaeea';
 
 /** The cache-key component a contract adds to an inline template's spec hash. */
 export function contractedSpecHash(specHash: string, contract: number): string {
