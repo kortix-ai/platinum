@@ -496,6 +496,7 @@ func proxyUnregister(ip string) {
 	if sandboxID != "" {
 		zeroizeSandbox(sandboxID, "egress proxy registry entry removed")
 		finalizeResidential(sandboxID)
+		keyFailoverForget(sandboxID)
 		proxyNoisyLogForget(sandboxID)
 	}
 }
@@ -947,7 +948,11 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// this connection (substituteGuestRequest), so a verbatim echo of the
 		// Authorization header is redacted like a raw value would be.
 		basicScrub []scrubExtra
+		// replay is the copy of the current request's body kept for a second
+		// key (egressfailover.go). nil when the request has only one.
+		replay *replayBody
 	)
+	defer func() { replay.release() }()
 	closeUp := func() {
 		if up != nil {
 			up.Close()
@@ -1207,17 +1212,23 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			wantsContinue = sanitizeArmedRequest(req)
 		}
 		substituted, unresolved := cur.substituteRequest(req, headers, host, port, pinnedHost)
-		guestSubstituted, extra := cur.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
-		substituted += guestSubstituted
-		if len(extra) > 0 {
+		noteBasic := func(extra []scrubExtra) {
+			if len(extra) == 0 {
+				return
+			}
 			if room := maxBasicScrubPerConn - len(basicScrub); room > 0 {
-				if len(extra) > room {
-					extra = extra[:room]
-				}
-				basicScrub = append(basicScrub, extra...)
+				basicScrub = append(basicScrub, extra[:min(room, len(extra))]...)
 			}
 			sticky = sticky.withExtra(extra)
 		}
+		// The headers as the guest wrote them, for a second key to start from.
+		var guestHeader http.Header
+		if cur.hasFallbacks() {
+			guestHeader = req.Header.Clone()
+		}
+		guestSubstituted, extra := cur.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
+		substituted += guestSubstituted
+		noteBasic(extra)
 		if guestCarries && guestSubstituted == 0 {
 			// Forwarded verbatim (see substituteGuestRequest for why it is not
 			// refused). Logged on the HOST only, by shape: the most common cause
@@ -1277,20 +1288,23 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// the response, and so never passes the scrubber. The host log keeps
 		// the detail, run through the armed set first for the same reason.
 		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, reqDst)
-		if upKey != key {
+		// connect makes `up` the connection for key, and returns the status and
+		// text to refuse the guest with when it cannot (0 when it did).
+		connect := func() (int, string) {
+			if upKey == key {
+				return 0, ""
+			}
 			closeUp()
 			nc, err := dialForEntry(ent, dialVerdict, host, reqDst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
 				if errors.Is(err, errEgressPolicyBlocked) {
 					proxyLog(ent, "deny-resolved", label, dst, detail)
-					writeProxyError(bw, http.StatusForbidden,
-						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label))
-					return
+					return http.StatusForbidden,
+						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", label)
 				}
 				proxyLog(ent, "dial-fail", label, reqDst, detail)
-				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed")
-				return
+				return http.StatusBadGateway, "upstream connect failed"
 			}
 			dl := &deadlineConn{Conn: nc, idle: upstreamIdleTimeout}
 			nc = dl
@@ -1302,13 +1316,17 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 					// ORIGIN served, which is the origin's choice of bytes.
 					detail, _, _ := sticky.scrubString(err.Error())
 					proxyLog(ent, "upstream-tls-fail", host, dst, detail)
-					writeProxyError(bw, http.StatusBadGateway, "upstream TLS failed")
-					return
+					return http.StatusBadGateway, "upstream TLS failed"
 				}
 				nc = tc
 			}
 			hc := newHeadCapReader(nc)
 			up, upDL, upBr, upHead, upKey = nc, dl, bufio.NewReader(hc), hc, key
+			return 0, ""
+		}
+		if code, msg := connect(); code != 0 {
+			writeProxyError(bw, code, msg)
+			return
 		}
 		// Re-armed for every exchange, on a fresh connection and a reused one
 		// alike: the ceiling is per request/response, not per connection, so a
@@ -1334,6 +1352,10 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 				closeUp()
 				return
 			}
+		}
+		spent, canSwitch := cur.failoverKey()
+		if canSwitch {
+			replay = keepForReplay(req)
 		}
 		if err := req.Write(up); err != nil {
 			closeUp()
@@ -1369,6 +1391,54 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			}
 			writeProxyError(bw, http.StatusBadGateway, msg)
 			return
+		}
+		if canSwitch {
+			// The key's account is out: the same request again, with the next key.
+			resp = failOver(ent, host, resp, spent, func(tried map[string]bool) (*http.Response, spentKey, error) {
+				// The lease is read again, as for any request: a key revoked
+				// since the first attempt must not be spent by the second.
+				if blocked, why := secretsBlocked(ent.sandboxID, true); blocked {
+					return nil, spentKey{}, noReplay(why)
+				}
+				next := armedFor(ent.sandboxID)
+				if next == nil {
+					return nil, spentKey{}, noReplay("nothing is armed any more")
+				}
+				next.tried = tried
+				req.Header = guestHeader.Clone()
+				req.Header.Del("Proxy-Connection")
+				_, extra := next.substituteGuestRequest(req, substitute, headers, host, port, pinnedHost)
+				key, ok := next.failoverKey()
+				if !ok {
+					return nil, spentKey{}, noReplay("no other key is available")
+				}
+				if !replay.rewind(req) {
+					return nil, spentKey{}, noReplay("the request body was too large to keep; the next request uses the next key")
+				}
+				sticky = next.withExtra(basicScrub).keepScrubbing(sticky)
+				noteBasic(extra)
+				// Always a new connection: the old one may be closing, and its
+				// answer is already in memory.
+				closeUp()
+				if code, msg := connect(); code != 0 {
+					return nil, spentKey{}, errors.New(msg)
+				}
+				upDL.renew(exchangeTimeout)
+				if err := req.Write(up); err != nil {
+					closeUp()
+					return nil, spentKey{}, err
+				}
+				upHead.arm(maxProxyResponseHead)
+				r, err := readFinalResponse(bw, upBr, req, hygiene)
+				upHead.disarm()
+				if err != nil {
+					closeUp()
+					return nil, spentKey{}, err
+				}
+				return r, key, nil
+			})
+			replay.release()
+			replay = nil
 		}
 		if hygiene {
 			if gerr := armedResponseGuard(resp); gerr != nil {

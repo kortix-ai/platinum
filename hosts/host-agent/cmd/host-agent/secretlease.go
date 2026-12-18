@@ -500,6 +500,10 @@ type SecretBindingView struct {
 	// Normalized: an absent wire field is secretModeHeader, which is what
 	// every CP before placeholder mode meant.
 	Mode string
+	// FallbackFor — set on a further key of another binding: that binding's
+	// placeholder. Used in FallbackRank order (egressfailover.go).
+	FallbackFor  string
+	FallbackRank int
 }
 
 const (
@@ -962,6 +966,8 @@ type leasePayloadBind struct {
 	Headers     []string        `json:"headers"`
 	OnEcho      string          `json:"onEcho"`
 	Mode        string          `json:"mode,omitempty"`
+	FallbackFor string          `json:"fallbackFor,omitempty"`
+	Rank        int             `json:"fallbackRank,omitempty"`
 	Value       json.RawMessage `json:"value"`
 }
 
@@ -1157,6 +1163,9 @@ func viewFromPayload(pb *leasePayloadBind) (SecretBindingView, error) {
 		SecretID:    pb.SecretID,
 		Gen:         pb.Gen,
 		OnEcho:      pb.OnEcho,
+
+		FallbackFor:  pb.FallbackFor,
+		FallbackRank: pb.Rank,
 	}
 	if v.BindingID == "" || v.Placeholder == "" {
 		return v, errors.New("binding is missing an id or placeholder")
@@ -1316,6 +1325,9 @@ func jsonUnescapeRune(s []byte) (rune, int, error) {
 type leaseRequest struct {
 	SandboxIDs []string         `json:"sandboxIds"`
 	Have       map[string]int64 `json:"have"`
+	// KeyEvents: keys of these sandboxes that ran out or were switched since the
+	// last request (egressfailover.go). A CP that predates it ignores it.
+	KeyEvents []keyEvent `json:"keyEvents,omitempty"`
 }
 
 type leaseItem struct {
@@ -1812,7 +1824,7 @@ func leaseOnce(ctx context.Context, ids []string) error {
 			end = len(ids)
 		}
 		batch := ids[start:end]
-		req := leaseRequest{SandboxIDs: batch, Have: map[string]int64{}}
+		req := leaseRequest{SandboxIDs: batch, Have: map[string]int64{}, KeyEvents: takeKeyEvents(batch)}
 		for _, id := range batch {
 			if e, ok := have[id]; ok {
 				req.Have[id] = e
@@ -1820,6 +1832,9 @@ func leaseOnce(ctx context.Context, ids []string) error {
 		}
 		var resp leaseResponse
 		code, err := cpPostStatusCtx(ctx, "/internal/hosts/"+hostID+"/secrets/lease", req, &resp, 20*time.Second)
+		if err != nil {
+			returnKeyEvents(req.KeyEvents)
+		}
 		switch {
 		case err == nil:
 			applyLeaseItems(resp.normalize(), now)
