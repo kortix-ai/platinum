@@ -16,7 +16,7 @@ import os
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, check, request_pause
 from checks_browsers import browsers_on, failure_metric, _chromium_pid_cmd
 
 # The helper's proxy: CONNECT only (Chromium tunnels every https request), Basic auth, one line per
@@ -112,10 +112,13 @@ def _put(path, src):
 DNS_AGAIN_WAIT_S = 5
 
 
+DNS_AGAIN_ERROR = "cannot reach the proxy (EAI_AGAIN)"  # the forwarder's dial() (proxyGuest.ts)
+
+
 def dns_again(code, body):
     """True when a create failed only because the guest's lookup of the proxy's name had no answer yet."""
     return (code == 500 and isinstance(body, dict) and body.get("code") == "proxy_unreachable"
-            and "EAI_AGAIN" in str(body.get("error") or ""))
+            and DNS_AGAIN_ERROR in str(body.get("error") or ""))
 
 
 def _create_once_more_on_dns_again(ctx, body):
@@ -124,8 +127,8 @@ def _create_once_more_on_dns_again(ctx, body):
     if dns_again(code, b):
         ctx.note(f"{body.get('name')}: the guest's lookup of the proxy's name answered EAI_AGAIN; asked once more "
                  f"after {DNS_AGAIN_WAIT_S} s")
-        ctx.metric("proxy_dns_again", True)
-        time.sleep(DNS_AGAIN_WAIT_S)
+        ctx.metric("proxy_dns_again", body.get("name"))
+        request_pause(ctx, DNS_AGAIN_WAIT_S)
         code, b, ms = ctx.req("POST", "/v1/browsers", body, timeout=240, retry_503=False)
     return code, b, ms
 
