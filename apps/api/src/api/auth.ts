@@ -37,7 +37,7 @@ import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNVERIFIED, inviterEmailVerified } from '../invites';
 import { getOrgSuspension } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
-import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
@@ -283,6 +283,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // override). The one answer the web's /ptxp pages, installer and releases
       // routes, `ptxp` and `pt box` all check before showing or doing anything.
       ptxpEnabled: ptxpEnabled(auth.orgId),
+      // Agent profiles (flags.agent_profiles / the org's `agentProfiles` override): gates the dashboard
+      // Agents page. The same predicate /v1/secrets/profiles answers 404 behind.
+      agentProfilesEnabled: agentProfilesEnabled(auth.orgId),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.

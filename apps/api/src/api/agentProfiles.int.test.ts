@@ -9,7 +9,7 @@ process.env.PT_SECRETS_KEY_TESTPROFILEKEYS = '44'.repeat(32);
 const { Hono } = await import('hono');
 const { DB_READY, dbTest, intPg } = await import('../test/integration');
 const { makeOrg, makeHost, makeTemplate, cleanupOrg } = await import('../test/factories');
-const { K, setConfig } = await import('../config');
+const { agentProfilesEnabled, K, patchOrgOverride, setConfig } = await import('../config');
 const { sandboxesRoute } = await import('./sandboxes');
 const { secretsRoute } = await import('./secrets');
 const { agentProfilesRoute } = await import('./agentProfiles');
@@ -25,6 +25,7 @@ app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRo
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
+app.notFound((c) => c.json({ error: 'no such route', code: 'not_found' }, 404));   // as server.ts
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 
 const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> => {
@@ -68,7 +69,7 @@ beforeAll(async () => {
     secret_policy_v = 3, proxy_reachable = true, last_heartbeat = now(),
     metadata = ${pg.json({ s3Configured: true, netPolicyV: 2, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   saved = await pg`SELECT key, value FROM app_config WHERE key = ANY(${flags})`;
-  await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000 } }, 'profile-keys-test');
+  await setConfig(K.ORG_OVERRIDES, { ...(saved.find(r => r.key === K.ORG_OVERRIDES)?.value ?? {}), [org]: { tier: 'enterprise', inflight: 1000, agentProfiles: true } }, 'profile-keys-test');
   for (const key of flags.filter(k => k !== K.ORG_OVERRIDES)) await setConfig(key, key !== K.BILLING_ENFORCED, 'profile-keys-test');
 });
 afterAll(async () => {
@@ -102,4 +103,44 @@ dbTest('Codex gets the OpenAI key under the name it reads, beside the one the ot
 
   await profile({ name: 'claude', keys: { anthropic: await secret('anthropic', ['api.anthropic.com']) }, agents: { 'claude-code': { model: 'claude-opus-5-5' } } });
   expect(await sandboxWith('claude')).toMatchObject({ keys: ['ANTHROPIC_API_KEY'], plain: { ANTHROPIC_MODEL: 'claude-opus-5-5' } });
+});
+
+dbTest('with profiles off for the org, nothing shows they exist; on again, everything is as it was', async () => {
+  const key = await secret('off-openai', ['api.openai.com']);
+  const name = await profile({ name: 'off', keys: { openai: key } });
+  const create = (extra: Record<string, unknown>) => call('POST', '/v1/sandboxes', {
+    template: tpl, name: `apk-${process.pid}-${++seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, ...extra,
+  });
+  const twice = { secrets: [{ secret: key, alias: 'ONE_KEY' }, { secret: key, alias: 'TWO_KEY' }] };
+  expect((await create(twice)).status).toBe(201);
+
+  await patchOrgOverride(org, { set: { agentProfiles: false }, unset: [] }, 'profile-keys-test');
+  try {
+    expect(agentProfilesEnabled(org)).toBe(false);
+    const P = '/v1/secrets/profiles';
+    for (const [method, path] of [
+      ['GET', P], ['POST', P], ['GET', `${P}/catalog`], ['GET', `${P}/${name}`], ['PATCH', `${P}/${name}`], ['DELETE', `${P}/${name}`],
+    ] as const) {
+      const r = await call(method, path, method === 'GET' ? undefined : { name: 'x' });
+      expect({ path, method, status: r.status, code: r.body.code }).toEqual({ path, method, status: 404, code: 'not_found' });
+      expect(JSON.stringify(r.body)).not.toMatch(/profile/i);
+    }
+    // A field the API does not know is dropped, whatever it holds: a real profile, a missing one, not even a string.
+    for (const value of [name, 'no-such-profile', 7, 'x'.repeat(65)]) {
+      const r = await create({ profile: value });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const [row] = await pg`SELECT env_vars, metadata FROM sandboxes WHERE id = ${r.body.id}`;
+      expect(row!.env_vars ?? {}).toEqual({});
+      expect(row!.metadata ?? {}).not.toHaveProperty('agent_profile');
+      expect(await pg`SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${r.body.id}`).toHaveLength(0);
+    }
+    // One secret under two names is refused, as before profiles.
+    expect((await create(twice)).body.code).toBe('duplicate_secret');
+  } finally {
+    await patchOrgOverride(org, { set: { agentProfiles: true }, unset: [] }, 'profile-keys-test');
+  }
+  expect((await sandboxWith(name)).keys).toEqual(['CODEX_API_KEY', 'OPENAI_API_KEY']);
+  expect((await call('GET', '/v1/secrets/profiles/catalog')).status).toBe(200);
+  expect((await create({ profile: 'no-such-profile' })).body.code).toBe('profile_not_found');
+  expect((await create({ profile: 7 })).status).not.toBe(201);
 });

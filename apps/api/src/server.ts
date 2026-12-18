@@ -170,7 +170,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere } from './config';
+import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -3606,6 +3606,9 @@ const hiddenApiPrefixes = (): string[] => [
   // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
   // on for everyone.
   ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // Agent profiles (api/agentProfiles.ts): per org at runtime, so out of the
+  // public spec unless they are on for everyone.
+  ...(cfgBool(AGENT_PROFILES) ? [] : ['/v1/secrets/profiles']),
   // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
   // names PTXP, so never in the public spec, whatever the flag says.
   PTXP_ADMIN_PATH,

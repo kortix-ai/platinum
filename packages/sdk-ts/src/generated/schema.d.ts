@@ -8486,8 +8486,6 @@ export interface operations {
                     };
                     /** @description Org secrets this sandbox may spend. Nothing lands in the guest: no env var, no file, no placeholder. Read back with GET /v1/sandboxes/{id}/secrets. */
                     secrets?: components["schemas"]["SecretAttach"][];
-                    /** @description An agent profile, by name or id. Its keys are attached as placeholder-mode `secrets` and its model settings join the environment; a variable set in envVars wins over the profile’s. 404 profile_not_found if the organization has none by that name. */
-                    profile?: string;
                 };
             };
         };

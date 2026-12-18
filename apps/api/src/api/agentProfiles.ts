@@ -9,7 +9,8 @@
 import { Hono } from 'hono';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
-import { denyUnlessManager, handle, jsonBody, SecretInputError } from './secrets';
+import { denyUnlessManager, handle as handleSecrets, jsonBody, SecretInputError } from './secrets';
+import { agentProfilesEnabled } from '../config';
 import { AGENTS, PROVIDERS } from '../agentProfiles/catalog';
 import {
   createProfile, deleteProfile, findProfile, listProfiles, publicProfile, secretsNamed, updateProfile,
@@ -17,10 +18,17 @@ import {
 
 const notFound = () => new SecretInputError('agent profile not found', 'not_found', 404);
 
+/**
+ * A profile route's handler. With profiles off for the org it passes the request on, so the routes
+ * mounted behind it (secretsRoute, then the app's 404) answer exactly as if profiles did not exist.
+ */
+export const handle = (fn: (c: any) => Promise<Response>) => async (c: any, next: () => Promise<void>) =>
+  agentProfilesEnabled((c.get('auth') as AuthCtx).orgId) ? handleSecrets(fn)(c) : next();
+
 export const agentProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // The agents and providers a profile can hold, for the dashboard.
-  .get('/catalog', (c) => c.json({ agents: AGENTS, providers: PROVIDERS }))
+  .get('/catalog', handle(async (c) => c.json({ agents: AGENTS, providers: PROVIDERS })))
 
   .get('/', handle(async (c) => {
     const auth = c.get('auth');

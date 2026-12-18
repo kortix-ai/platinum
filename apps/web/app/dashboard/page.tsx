@@ -2003,7 +2003,7 @@ function navGroups(me) {
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
     // Agents: the AI keys and settings sandboxes get from an agent profile (AgentsTab.tsx).
-    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference'], ['agents', 'Agents', 'agents']]]] : []),
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference'], ...(me?.features?.agentProfilesEnabled ? [['agents', 'Agents', 'agents']] : [])]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -9796,7 +9796,17 @@ function App() {
   // the deployment state it is. Reads are open to members; every mutation is
   // owner/admin, and the panel hides what would 403 rather than faking it.
   else if (tab === 'secrets')   body = h(Secrets,  { api, me, authedAt });
-  else if (tab === 'agents')    body = h(AgentsTab, { api, me, authedAt, ui: { confirm, toast } });
+  else if (tab === 'agents')    {
+    // Granted per org, with the same pre-probe `!me` guard as #workers. Off, the page does not exist.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.agentProfilesEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = null;
+    } else {
+      body = h(AgentsTab, { api, me, authedAt, ui: { confirm, toast } });
+    }
+  }
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan
