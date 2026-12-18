@@ -1100,6 +1100,22 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 
 // ── request hygiene on an armed connection ──────────────────────────────────
 
+// isWebsocketHandshake reports whether req opens a WebSocket: both the Upgrade
+// token and the Connection option that makes it apply (RFC 6455 §4.1).
+func isWebsocketHandshake(req *http.Request) bool {
+	if !strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range req.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // sanitizeArmedRequest strips everything that would let a response escape the
 // scrubber, and reports whether the guest asked for a 100-continue (which the
 // caller must answer itself, since the Expect is not forwarded).

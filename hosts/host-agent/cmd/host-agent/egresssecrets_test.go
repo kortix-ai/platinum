@@ -1593,7 +1593,8 @@ func TestArmedResponseRefusals(t *testing.T) {
 // use to get a response the scrubber cannot see: a Range splits the credential
 // across two bodies, an If-None-Match turns a guessed ETag into a one-bit
 // oracle without the guest ever being shown one, and an Upgrade replaces HTTP
-// framing with opaque bytes.
+// framing with opaque bytes. (A WebSocket handshake is not forwarded at all:
+// TestPlaceholderModeWebsocketHandshakeIsAnswered426.)
 func TestArmedRequestIsSanitized(t *testing.T) {
 	ph := secPlaceholder("sanitize")
 	ent := secArmedSandbox(t, "sbx_sanitize", "10.42.7.12",
@@ -1609,7 +1610,7 @@ func TestArmedRequestIsSanitized(t *testing.T) {
 		"If-Range":        []string{"\"guessed\""},
 		"Range":           []string{"bytes=0-3"},
 		"Accept-Encoding": []string{"gzip, br"},
-		"Upgrade":         []string{"websocket"},
+		"Upgrade":         []string{"h2c"},
 		"Connection":      []string{"keep-alive, Upgrade"},
 	})
 	resp := rig.read(t, req)

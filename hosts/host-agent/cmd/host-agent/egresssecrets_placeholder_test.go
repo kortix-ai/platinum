@@ -688,3 +688,42 @@ func TestPlaceholderModeBasicBounds(t *testing.T) {
 		t.Fatalf("the large binding did not resolve as a raw value")
 	}
 }
+
+// A WebSocket handshake to a credential host is answered 426 by the proxy and
+// never reaches the origin; the next plain request on the same connection is
+// substituted as usual. This is what lets Codex drop to HTTPS on its first try.
+func TestPlaceholderModeWebsocketHandshakeIsAnswered426(t *testing.T) {
+	ph := secPlaceholder("pm-ws")
+	ent := secPlaceholderSandbox(t, "sbx_pm_ws", "10.42.9.41",
+		[]SecretBindingView{secPlaceholderView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
+
+	req := rig.send(t, http.MethodGet, "/backend-api/codex/responses", secHostA, http.Header{
+		secAuthHeader: []string{"Bearer " + ph},
+		"Upgrade":     []string{"websocket"},
+		"Connection":  []string{"keep-alive, Upgrade"},
+	})
+	resp := rig.read(t, req)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("status = %d, want 426", resp.StatusCode)
+	}
+	if strings.Contains(body, secCred) || strings.Contains(body, ph) {
+		t.Fatalf("the refusal quotes the credential or its placeholder: %q", body)
+	}
+	if n := len(origin.requests()); n != 0 {
+		t.Fatalf("the origin saw %d request(s), want 0", n)
+	}
+
+	req = rig.send(t, http.MethodPost, "/backend-api/codex/responses", secHostA, http.Header{
+		secAuthHeader: []string{"Bearer " + ph},
+	})
+	if resp := rig.read(t, req); resp.StatusCode != http.StatusOK {
+		t.Fatalf("plain request after the refusal: status = %d, want 200", resp.StatusCode)
+	}
+	if got := origin.lastAuth(); got != "Bearer "+secCred {
+		t.Fatalf("origin saw Authorization = %q, want the credential", got)
+	}
+}
