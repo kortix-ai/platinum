@@ -46,6 +46,24 @@ class Parse(unittest.TestCase):
         quick = s.parse_host(TOTAL + "\n" + FAST.replace("probes=9", "probes=0").replace("verify=88ms", "verify=3ms"), SID)
         self.assertIsNone(s.verdict(quick, "10.42.31.155", s.parse_probe(UP)))
 
+    def test_verdict_reads_every_address_the_guest_holds(self):
+        # ADDR's fallback (no iproute2) lists every local address but loopback, docker's bridge included.
+        host = s.parse_host(TOTAL + "\n" + FAST, SID)
+        self.assertIsNone(s.verdict(host, "172.17.0.1\n10.42.31.155\n", s.parse_probe(UP)))
+        self.assertIn("eth0 holds 172.17.0.1, 10.42.220.50 but the host routes 10.42.31.155",
+                      s.verdict(host, ["172.17.0.1", "10.42.220.50"], s.parse_probe(UP)))
+        self.assertIn("no IPv4 address", s.verdict(host, "", s.parse_probe(UP)))
+
+    def test_journal_read_starts_at_since(self):
+        got = []
+        old = s.g.host_ssh
+        s.g.host_ssh = lambda cmd, **kw: got.append(cmd) or s.READ_OK + "\n"
+        try:
+            s._host_lines(None, SID, 1766065000.7)
+        finally:
+            s.g.host_ssh = old
+        self.assertIn("--since @1766065000 ", got[0])
+
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 
@@ -72,11 +90,12 @@ class FakeCtx:
 
     def __init__(self, admin_file, agent, old=None):
         """agent: "fast", "fast-after" (every settle fell back), "classic", "cold" (no restore at all) or
-        "cold-sandboxes" (sandbox creates boot cold, browsers are warm forks with the fast move)."""
+        "cold-sandboxes" (sandbox creates boot cold, browsers are warm forks with the fast move), or
+        "cold-sandboxes-classic" (the same, but the browsers' agent has no fast move)."""
         self.t = type("T", (), {"meta": {"admin_key_file": admin_file}, "template": "kortix-twin"})()
         self.agent, self.old, self.flag = agent, old, bool(old)
         self.puts, self.reverted, self.sandboxes, self.deleted, self.notes, self.times = [], 0, [], [], [], {}
-        self.browsers, self.browsers_deleted, self.metrics = 0, [], {}
+        self.browsers, self.browsers_deleted, self.metrics, self.cold_alive_at_browser = 0, [], {}, []
 
     def req(self, method, path, body=None, **kw):
         if method == "PUT" and path == f"/internal/admin/config/{s.FLAG}":
@@ -94,6 +113,7 @@ class FakeCtx:
 
     def browser(self):
         """A browser create, as checks_browsers._create_running answers it: (id, sandbox id, cdp url)."""
+        self.cold_alive_at_browser.append(sum(x.startswith("sbx_T") for x in self.sandboxes))
         self.browsers += 1
         sid = f"sbx_B{self.browsers}"
         self.sandboxes.append(sid)
@@ -110,10 +130,10 @@ class FakeCtx:
         return "10.42.31.155\n", 0, 5.0
 
     def journal(self, sid):
-        if self.agent == "cold" or (self.agent == "cold-sandboxes" and not sid.startswith("sbx_B")):
+        if self.agent == "cold" or (self.agent.startswith("cold-sandboxes") and not sid.startswith("sbx_B")):
             return s.READ_OK + "\n"
         lines = [TOTAL.replace(SID, sid)]
-        if (self.agent.startswith("fast") or self.agent == "cold-sandboxes") and self.flag:
+        if (self.agent.startswith("fast") or self.agent == "cold-sandboxes") and self.flag:  # cold-sandboxes-classic: none
             line = FAST.replace(SID, sid)
             if self.agent == "fast-after":
                 line = line.replace("settle=early(saw=true wait=7", "settle=after(saw=false wait=200")
@@ -143,15 +163,24 @@ class EndToEnd(unittest.TestCase):
         os.write(fd, b"k")
         os.close(fd)
         self.addCleanup(os.remove, self.key)
-        for name in ("request_pause", "_host_lines", "_create_running", "browsers_on"):
+        for name in ("request_pause", "_host_lines", "_create_running", "browsers_on", "time"):
             self.addCleanup(setattr, s, name, getattr(s, name))
-        s.request_pause = lambda ctx, secs: None
+        # A clock the settle moves on by SETTLE_S, so `since` read before it would show.
+        self.clock = [1766065000.0]
+        s.time = type("Clock", (), {"time": staticmethod(lambda: self.clock[0])})
+        self.paused_at = []
+
+        def pause(ctx, secs):
+            self.clock[0] += secs
+            self.paused_at.append(self.clock[0])
+        s.request_pause = pause
         s._create_running = lambda c: c.browser()
         s.browsers_on = lambda c: contextlib.nullcontext()
 
     def run_check(self, agent, old=None):
         ctx = self._ctx = FakeCtx(self.key, agent, old)
-        s._host_lines = lambda c, sid, since: c.journal(sid)
+        self.since = []
+        s._host_lines = lambda c, sid, since: self.since.append(since) or c.journal(sid)
         return ctx, s.sandbox_restore_net_fast_verify(ctx)
 
     def test_fast_agent_passes_and_the_flag_is_put_back(self):
@@ -184,6 +213,19 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(ctx.browsers_deleted, [f"brw_{i}" for i in range(1, s.ROUNDS + 1)])
         self.assertEqual(ctx.times["restore_net_verify"], [88] * s.ROUNDS)
         self.assertEqual((ctx.puts, ctx.reverted, ctx.sandboxes), ([True], 1, []))
+        self.assertEqual(ctx.cold_alive_at_browser, [0] * s.ROUNDS)  # the cold sandboxes went before the browsers
+
+    def test_journal_is_read_from_after_the_settle(self):
+        self.run_check("cold-sandboxes")
+        self.assertEqual(len(self.since), 2 * s.ROUNDS)
+        self.assertTrue(all(x >= self.paused_at[0] - 2 for x in self.since), (self.since, self.paused_at))
+
+    def test_a_browser_that_fails_is_deleted_and_the_flag_put_back(self):
+        with self.assertRaises(Fail) as e:
+            self.run_check("cold-sandboxes-classic")
+        self.assertIn("no net-fast line", str(e.exception))
+        ctx = self._ctx
+        self.assertEqual((ctx.browsers_deleted, ctx.reverted, ctx.sandboxes), (["brw_1"], 1, []))
 
     def test_no_warm_fork_skips(self):
         with self.assertRaises(Skip):

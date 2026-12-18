@@ -43,10 +43,10 @@ FAST = re.compile(r"(sbx_[0-9A-Za-z]+) restoreClone net-fast verify=(\d+)ms how=
 PROBE = ("s=$(cat /sys/class/net/eth0/operstate 2>/dev/null); d=$(cat /proc/sys/net/ipv6/conf/eth0/disable_ipv6 "
          "2>/dev/null || echo 1); l=0; grep -qE '^fe80[0-9a-f]* .* eth0$' /proc/net/if_inet6 2>/dev/null && l=1; "
          "echo \"oper=$s v6off=$d ll=$l\"")
-# eth0's IPv4 address: `ip` where the image has it, else the kernel's local-address table (a browser image may ship
-# without iproute2), loopback left out.
-ADDR = ("{ ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1; "
-        "awk '/32 host LOCAL/ {print a} {a=$2}' /proc/net/fib_trie 2>/dev/null | grep -v '^127\\.'; } | head -1")
+# The IPv4 addresses the guest holds, one per line: eth0's from `ip` where the image has it, else every local address
+# in the kernel's table but loopback (a browser image may ship without iproute2; its guest has eth0 and lo only).
+ADDR = ("if command -v ip >/dev/null 2>&1; then ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1; "
+        "else awk '/32 host LOCAL/ {print a} {a=$2}' /proc/net/fib_trie | grep -v '^127\\.' | sort -u; fi")
 
 
 def parse_host(out, sid):
@@ -70,8 +70,10 @@ def parse_probe(out):
     return {"oper": d.get("oper", ""), "v6off": d.get("v6off", "1"), "ll": d.get("ll", "0")}
 
 
-def verdict(host, eth0_ip, link):
-    """What is wrong with one warm fork's move, or None."""
+def verdict(host, eth0_ips, link):
+    """What is wrong with one warm fork's move, or None. eth0_ips: the IPv4 addresses ADDR read (a str, one per
+    line, or a list)."""
+    ips = eth0_ips.split() if isinstance(eth0_ips, str) else list(eth0_ips)
     if host["fast"] is None:
         return "its host-agent logged no net-fast line (the flag off on its host, or an agent without restore_net_fast.go?)"
     if host["fast"]["how"] not in ("dial", "neigh"):
@@ -79,8 +81,8 @@ def verdict(host, eth0_ip, link):
     if host["fast"]["verify_ms"] >= PROBE_AFTER_MS and host["fast"]["probes"] == 0:
         return f"its verify waited {host['fast']['verify_ms']} ms without one ARP probe (no packet socket on its host?)"
     net_ms, routed = host["restore"]
-    if eth0_ip != routed:
-        return f"eth0 holds {eth0_ip or 'no IPv4 address'} but the host routes {routed}"
+    if routed not in ips:
+        return f"eth0 holds {', '.join(ips) or 'no IPv4 address'} but the host routes {routed}"
     if link["oper"] not in ("up", "unknown"):
         return f"eth0 was {link['oper'] or 'unreadable'} at its first command (the settle should have waited)"
     if link["v6off"] == "0" and link["ll"] != "1":
@@ -136,7 +138,7 @@ def _judge(ctx, sid, since, seen):
     if host["restore"] is None:
         ctx.note(f"{sid} was not a warm fork (no restoreClone TOTAL line since the flag's settle)")
         return 0
-    bad = verdict(host, ip.strip(), link)
+    bad = verdict(host, ip, link)
     if bad:
         raise Fail(f"{sid}: {bad}")
     ctx.time("restore_net", host["restore"][0])
@@ -166,6 +168,8 @@ def sandbox_restore_net_fast_verify(ctx):
             via = "browser"
             ctx.note(f"none of the {ROUNDS} creates of {ctx.t.template} was a warm fork: {ROUNDS} browsers instead "
                      "(each a warm fork of the browser template's capture)")
+            for s in list(ctx.sandboxes):  # the cold ones prove nothing; their room is the browsers'
+                ctx.delete(s)
             with browsers_on(ctx):
                 for _ in range(ROUNDS):
                     bid, sid, _ = _create_running(ctx)
@@ -175,12 +179,12 @@ def sandbox_restore_net_fast_verify(ctx):
                         ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
     finally:
         with ctx.cleanup_phase():
+            try:  # first: a teardown past the cleanup budget must not leave a global flag on
+                _put_back(ctx, key, old)
+            except Exception as e:  # noqa: BLE001 - Fail, or the cleanup budget's Incomplete
+                ctx.note(f"{FLAG} was not put back ({e}); set it by hand")
             for s in list(ctx.sandboxes):
                 ctx.delete(s)
-            try:
-                _put_back(ctx, key, old)
-            except Fail as e:
-                ctx.note(f"{FLAG} was not put back ({e}); set it by hand")
     ctx.metric("via", via)
     if not restores:
         raise Skip(f"none of the {ROUNDS} creates and none of the {ROUNDS} browsers was a warm fork (no restoreClone "
