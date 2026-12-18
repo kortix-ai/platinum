@@ -418,6 +418,7 @@ class MigrationAbortedByDelete extends Error {
 export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Promise<{ ok: true; targetHostId: string; finalState: string }> {
   const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
+  if (sbx.gpus) throw new Error("a sandbox with a GPU cannot be migrated: a GPU's state cannot be saved or copied");
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
   if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 

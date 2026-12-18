@@ -669,6 +669,9 @@ type stopSnapMeta struct {
 	// a memory resume or clone is weighted and capped as the VM it was. Absent
 	// for every other VM, and in a meta written before it: capped at Cpu.
 	CpuMax int `json:"cpu_max,omitempty"`
+	// Gpus: how many GPUs the VM had. Always with DiskOnly; the cold boot of
+	// the next start claims as many again, not necessarily the same ones.
+	Gpus int `json:"gpus,omitempty"`
 	// Cid: the box's assigned vsock CID, persisted so a DISK-ONLY resume can
 	// cold-boot at the SAME cid — a stable, ≤7-digit tap name that fits the
 	// 15-char IFNAMSIZ. Older meta without it falls back to a bounded random cid.
@@ -843,7 +846,7 @@ func writeDiskOnlyStopMeta(sandboxID string, v *vmEntry, snapDir string, cpu, ra
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return err
 	}
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Cid: v.vsockCid, DiskOnly: true}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, CpuMax: stopMetaCPUMax(sandboxID, cpu), Gpus: gpusOf(sandboxID), Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		return err
@@ -957,11 +960,11 @@ func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill
 // older agent stays unstartable after the fix ships, and its only way back is
 // a backup restore that discards everything since.
 //
-// cpu and ramMb come from the control plane's start payload; the VM entry that
+// cpu, ramMb and gpus come from the control plane's start payload; the VM entry that
 // held them is gone. Returns false, touching nothing, when the meta exists,
 // when there is no disk to boot, or when the shape is unknown (an older CP):
 // the caller then fails exactly as before. Requires the snapshot lifecycle lock.
-func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb int, cid uint32) (bool, error) {
+func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb, gpus int, cid uint32) (bool, error) {
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	if _, err := os.Stat(filepath.Join(snapDir, "stop-meta.json")); !os.IsNotExist(err) {
 		return false, nil
@@ -983,7 +986,7 @@ func recoverMissingStopMeta(sandboxID, jailDir string, cpu, ramMb int, cid uint3
 	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return false, err
 	}
-	meta := stopSnapMeta{Rootfs: rootfs, Cpu: cpu, RamMb: ramMb, Cid: cid, DiskOnly: true}
+	meta := stopSnapMeta{Rootfs: rootfs, Cpu: cpu, RamMb: ramMb, Gpus: gpus, Cid: cid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
 		return false, err
@@ -1211,6 +1214,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if stopDiscardsMemory(sandboxID) {
 		timing.mode = "disk_only"
 		return stopDiskOnly(sandboxID, v, "the caller asked for a stop without memory; the next start cold-boots the kept disk", token)
+	}
+
+	// A passed-through GPU's state is in the device, which no memory image can
+	// hold: the next start cold-boots the kept disk and claims a GPU again.
+	if gpusOf(sandboxID) > 0 {
+		timing.mode = "disk_only"
+		return stopDiskOnly(sandboxID, v, "the sandbox has a GPU; the next start cold-boots the kept disk", token)
 	}
 
 	// A rootfs the backup integrity gate called DAMAGED (rootfs_repair.go):
@@ -1827,6 +1837,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
 			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
 	}
+	releaseGPUs(sandboxID)
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {
 		teardownTAP(tap)
@@ -2262,13 +2273,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		noteBurstAsk(sandboxID, meta.CpuMax)
 		defer noteBurstAsk(sandboxID, 0)
 		bootOnce := func() (string, error) {
-			ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, ipIdx, egress)
+			ip, err := startVMAt(sandboxID, meta.Cpu, meta.RamMb, meta.Gpus, 0, kernel, src, cid, ipIdx, egress)
 			if err != nil {
 				return "", fmt.Errorf("disk-only resume boot: %w", err)
 			}
 			volReportRootWhileBooting(sandboxID) // as in sandbox.create
 			timing.begin("guest_ready")
-			if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
+			if !waitForGuestReady(sandboxID, gpuReadyTimeout(meta.Gpus, meta.RamMb)) {
 				stopVMKeepDisk(sandboxID)
 				return "", errGuestNotReadyDiskOnly
 			}
