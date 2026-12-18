@@ -770,6 +770,15 @@ export function parseOpenSegments(raw: unknown): OpenSegment[] {
   return out;
 }
 
+/** The GPUs of every sandbox on a GPU host. Its own read, so the sampler's candidate walk stays
+ *  an index-only scan, and nothing but a look at `hosts` on a fleet without GPUs. */
+async function gpuCounts(): Promise<Map<string, number>> {
+  const rows = (await billingReadDb().execute(sql`
+    SELECT s.id, s.gpus FROM ${sandboxes} s
+     WHERE s.host_id IN (SELECT id FROM hosts WHERE gpu_total > 0 OR gpu_allocated > 0) AND s.gpus > 0`)) as any[];
+  return new Map(rows.map((r) => [r.id, Number(r.gpus)]));
+}
+
 // Exported for tests only. Nothing else may call it: it runs under
 // globalLeader.runAsLeader, so there is exactly one sampler fleet-wide, and a
 // second concurrent caller would split intervals (harmless for totals) but
@@ -944,7 +953,7 @@ export async function sampleUptime(
     //   - open segments are positional (see segJoin).
     const found = await billingReadDb().execute(sql`
       WITH c AS (
-      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.gpus,
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
              CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
              ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
@@ -1065,6 +1074,8 @@ export async function sampleUptime(
     const rowsBySandbox = new Map<string, SampleRow[]>();
     // Everything the segment planner needs about this settlement, kept per
     // sandbox so it can be replayed for the WINNERS only, after the claim.
+    // Only the per-minute rows need it here: a segment is stamped by its writer.
+    const gpus = sinks.rows ? await gpuCounts() : new Map<string, number>();
     const segCtx = new Map<string, {
       open: OpenSegment[];
       built: ReturnType<typeof buildSampleRows>;
@@ -1091,7 +1102,7 @@ export async function sampleUptime(
         orgId: r.org_id,
         userId: r.created_by ?? null,
         state: r.state,
-        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: r.gpus,
+        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: gpus.get(r.id) ?? 0,
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
