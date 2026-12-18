@@ -1,7 +1,7 @@
 // A sync deletes or re-copies on every key out of order, so the walk's order
 // and its resume points are checked against a plain sort of every key.
 import { expect, test } from 'bun:test';
-import { keyCmp, LIST_CALLS_MAX, listKeys, type Lister } from './s3Listing';
+import { keyCmp, LIST_AHEAD, LIST_CALLS_MAX, listKeys, readAhead, type Lister } from './s3Listing';
 
 /** A volume of these files (and, ending in "/", empty folders); `calls` counts what the walk asks; a folder lists `pageSize` names a call at most. */
 function tree(keys: string[], pageSize = Infinity): Lister & { calls: { list: number; isDir: number } } {
@@ -144,4 +144,66 @@ test('a resume key asks about at most 255 bytes of folder names in its first seg
   // Every prefix of the key that ends before a byte below "/" could be a folder; none longer than a name can.
   await listKeys(l, { prefix: '', delimiter: false, after: '!'.repeat(10_000), max: 10 });
   expect(l.calls.isDir).toBeLessThanOrEqual(255);
+});
+
+/** `l` answering each listing after a few random turns, as a network does; `peak` is the most at once. */
+function slow(l: Lister): Lister & { peak: number; calls: number } {
+  let now = 0;
+  const out = {
+    peak: 0, calls: 0,
+    isDir: (p: string) => l.isDir(p),
+    async list(dir: string, after: string | undefined, limit: number) {
+      out.calls++;
+      out.peak = Math.max(out.peak, ++now);
+      for (let i = Math.floor(Math.random() * 6); i >= 0; i--) await Bun.sleep(0);
+      now--;
+      return l.list(dir, after, limit);
+    },
+  };
+  return out;
+}
+
+test('reading folders ahead gives the same pages, in the same order, at every prefix, page size and cap', async () => {
+  const nested = Array.from({ length: 12 }, (_, i) => Array.from({ length: 12 }, (_, j) => [`n${i}/m${j}/f`, `n${i}.x`, `n${i}/m${j}-2/g`])).flat(2);
+  for (const keys of [KEYS, nested]) {
+    for (const pageSize of [3, Infinity]) {
+      const l = tree(keys, pageSize);
+      for (const prefix of ['', 'a', 'a/b', 'build', 'n1', 'n1/m', 'zz']) {
+        for (const delimiter of [false, true]) {
+          const want = expected(keys, prefix, delimiter);
+          for (const [max, calls] of [[1000, undefined], [7, undefined], [1000, 2]] as const) {
+            let after: string | undefined;
+            const got: string[] = [];
+            for (;;) {   // each page its own read-ahead, as each request has
+              const r = await listKeys(readAhead(slow(l)), { prefix, delimiter, after, max, calls });
+              got.push(...r.items.map((i) => i.key));
+              if (!r.truncated) break;
+              after = r.next;
+            }
+            expect(got).toEqual(want);
+          }
+        }
+      }
+    }
+  }
+});
+
+test('folders are read ahead side by side, nested ones too, within the cap, and a one-key page reads little for nothing', async () => {
+  const keys = Array.from({ length: 10 }, (_, i) => Array.from({ length: 20 }, (_, j) => `p${i}/q${String(j).padStart(2, '0')}/f`)).flat();
+  const l = slow(tree(keys));
+  expect((await listKeys(readAhead(l), { prefix: '', delimiter: false, max: 1000 })).items.length).toBe(200);
+  expect(l.calls).toBe(211);   // the root, 10 folders, 200 folders: each once
+  expect(l.peak).toBeGreaterThanOrEqual(LIST_AHEAD - 1);
+  expect(l.peak).toBeLessThanOrEqual(LIST_AHEAD + 1);
+  const one = slow(tree(keys));
+  expect((await listKeys(readAhead(one), { prefix: '', delimiter: false, max: 1 })).items.length).toBe(1);
+  await Bun.sleep(20);
+  expect(one.calls).toBeLessThanOrEqual(4 + 3 * LIST_AHEAD);
+});
+
+test('a folder that cannot be listed fails the page only when the walk comes to it', async () => {
+  const base = tree(['a/1', 'b/1', 'c/1', 'd/1']);
+  const l: Lister = { isDir: base.isDir, list: async (dir, after, n) => { if (dir === 'c/') throw new Error('no c'); return base.list(dir, after, n); } };
+  expect((await listKeys(readAhead(l), { prefix: '', delimiter: false, max: 1 })).items.map((i) => i.key)).toEqual(['a/1']);
+  expect(listKeys(readAhead(l), { prefix: '', delimiter: false, max: 1000 })).rejects.toThrow('no c');
 });

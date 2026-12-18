@@ -70,7 +70,7 @@ test('POST and PUT /v1/volumes publish sync_mode (deprecated, accepted and ignor
   expect(src('vol/sharedfs.ts')).toContain('body?.sync_mode');
   expect(volumes.match(/parseRetention\(body\.retention\)/g)?.length).toBe(2);
   expect(published('POST /v1/volumes').fields).toEqual(['if_exists', 'name', 'region', 'retention', 'source', 'sync_mode', 'temporary', 'type']);
-  expect(volumes).toContain("body.if_exists === 'open'");
+  expect(volumes).toContain("early.if_exists === 'open'");
   expect(published('PUT /v1/volumes/{v}').fields).toEqual(['retention', 'sync_mode']);
 });
 

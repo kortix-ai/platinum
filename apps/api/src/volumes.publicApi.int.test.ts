@@ -189,3 +189,26 @@ dbTest('a deprecated call is counted; a public one is not', async () => {
   expect(count(after, 'GET /v1/volumes/{v}/usage') - count(before, 'GET /v1/volumes/{v}/usage')).toBe(1);
   expect(after).not.toContain('GET /v1/volumes/{v}"');
 });
+
+dbTest('calls made before these fields answer as they did', async () => {
+  // A create without if_exists: the same checks in the same order, no deprecation mark.
+  const bad = await fetch(url('/v1/volumes'), { method: 'POST', headers: { authorization: `Bearer ${full}`, 'content-type': 'application/json' }, body: '{not json' });
+  expect(bad.status).toBe(400);
+  expect(JSON.stringify(await bad.json())).toContain('the request body is not valid JSON');
+  expect(bad.headers.get('deprecation')).toBeNull();
+  const taken = await json(await call(full, 'POST', '/v1/volumes', { name: A }));
+  expect([409, 503]).toContain(taken.status);
+  expect(taken.r.headers.get('deprecation')).toBeNull();
+  // Connecting a bucket: an empty body is the same 400 as before.
+  const empty = await fetch(url(`/v1/volumes/${A}/source`), { method: 'POST', headers: { authorization: `Bearer ${full}` } });
+  expect(empty.status).toBe(400);
+  expect(JSON.stringify(await empty.json())).toContain('a JSON object body is required');
+  // PATCH of an earlier field alone still needs no s3_config and returns no s3_config.
+  const renamed = await json(await call(full, 'PATCH', `/v1/volumes/${B}`, { sync_mode: 'block' }));
+  expect(renamed.status).toBe(200);
+  expect(renamed.body.s3_config).toBeUndefined();
+  // Every deprecated route still answers from its handler, not a 404 for a missing route.
+  const limits = await call(full, 'GET', '/v1/volumes/limits');
+  expect(limits.status).toBe(200);
+  expect(limits.headers.get('deprecation')).toBe('true');
+});

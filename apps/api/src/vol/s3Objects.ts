@@ -64,10 +64,16 @@ const rowMeta = (r: typeof volumeS3Objects.$inferSelect): S3ObjectMeta => ({
   checksum: r.checksumAlgo && r.checksum ? { algo: r.checksumAlgo as ChecksumAlgo, value: r.checksum, type: /-\d+$/.test(r.checksum) ? 'COMPOSITE' : 'FULL_OBJECT' } : null,
 });
 
+/** The path's record, and the file version it describes; null when there is none. */
+export async function objectRecord(volumeId: string, path: string): Promise<{ version: string; meta: S3ObjectMeta } | null> {
+  const [r] = await db.select().from(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), eq(volumeS3Objects.path, path))).limit(1);
+  return r ? { version: r.version, meta: rowMeta(r) } : null;
+}
+
 /** The object's record when it describes the file at `version`; null otherwise. */
 export async function objectMeta(volumeId: string, path: string, version: string): Promise<S3ObjectMeta | null> {
-  const [r] = await db.select().from(volumeS3Objects).where(and(eq(volumeS3Objects.volumeId, volumeId), eq(volumeS3Objects.path, path))).limit(1);
-  return r && r.version === version ? rowMeta(r) : null;
+  const r = await objectRecord(volumeId, path);
+  return r && r.version === version ? r.meta : null;
 }
 
 /** Record what an object was written as, at the version the write made, and when (now). */

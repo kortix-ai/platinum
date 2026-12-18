@@ -30,7 +30,24 @@ def _chrome():
     raise Fail("native clipboard verification requires Chromium on the runner (GIGA_CHROMIUM or Playwright cache)")
 
 
-def drive_clipboard(origin, upstream, granted, override):
+class ViewerNotReady(Fail):
+    """The /live viewer never enabled Take control: nothing was clicked or typed yet."""
+
+
+def drive_clipboard(origin, upstream, granted, override, note=None):
+    """One drive through the /live UI. A viewer that never became ready (release gates 449daf4ae and 8b98a0f98,
+    12-17/18, 2 of 20 gates; the same drive passed on the other 18) is started once more from a fresh relay and
+    Chromium, and noted: it fails before any input reaches the remote page, so the second drive starts as clean
+    as the first. A second ViewerNotReady, or any other failure, is the answer."""
+    try:
+        _drive_once(origin, upstream, granted, override)
+    except ViewerNotReady as e:
+        if note:
+            note(f"clipboard drive (granted={granted}): {e}; started once more from a fresh relay and Chromium")
+        _drive_once(origin, upstream, granted, override)
+
+
+def _drive_once(origin, upstream, granted, override):
     relay = subprocess.Popen([_bun(), str(pathlib.Path(__file__).with_name('browser_clipboard_relay.ts'))],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     try:
@@ -44,7 +61,11 @@ def drive_clipboard(origin, upstream, granted, override):
         _drive_clipboard(origin, f"{origin}/live#ws://127.0.0.1:{port}/?t=lv1.test.fixture", granted)
     finally:
         relay.terminate()
-        relay.wait(timeout=10)
+        try:
+            relay.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # a relay that ignores the terminate must not outlive the drive
+            relay.kill()
+            relay.wait()
         relay.stdout.close()
 
 
@@ -73,13 +94,13 @@ def _drive_clipboard(origin, live_url, granted):
                 r = chrome.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": wait}, session=sid) or {}
                 return (r.get("result") or {}).get("value")
 
-            def until(expression, message):
+            def until(expression, message, error=Fail):
                 end = time.monotonic() + 25
                 while time.monotonic() < end:
                     if js(expression) is True:
                         return
                     time.sleep(0.1)
-                raise Fail(message)
+                raise error(message)
 
             def key(key, code, number, modifiers=0):
                 for kind in ("rawKeyDown", "keyUp"):
@@ -98,7 +119,7 @@ def _drive_clipboard(origin, live_url, granted):
                 raise Fail("could not seed the isolated local clipboard")
             chrome.call("Browser.setPermission", {**permission, "setting": "denied"})
             chrome.call("Page.navigate", {"url": live_url}, session=sid)
-            until("document.querySelector('.lv-take')?.disabled === false", "live viewer never became ready")
+            until("document.querySelector('.lv-take')?.disabled === false", "live viewer never became ready", ViewerNotReady)
             js("window.pasteCount = 0; document.addEventListener('paste', e => { if(e.isTrusted) window.pasteCount++; }); true")
             js("document.querySelector('.lv-take').click(); true")
             until("Boolean(document.querySelector('.lv-canvas:focus, [aria-label=\"drive the page\"]:focus'))" if granted else

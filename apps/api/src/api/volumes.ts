@@ -44,7 +44,7 @@ import { templateVolumeSupport, type MountRow } from '../vol/mounts';
 import { parseShare, parseShareFallback, requestedShare, shareColumns, type ShareMode } from '../vol/nodeShare';
 import { hostVolV } from '../vol/fastack';
 import {
-  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
+  awaitMerge, BLOCK_CODECS, cancelUpload, commitUpload, diffCommits, listFiles, listUploads, mutateFiles, removeFiles, removeIfVersion, normalizePlan, planUpload, putUploadBlock, readFile, refForRead, statFile, writeFile,
   type CommitResultApi,
 } from '../vol/files';
 import { contentResponse } from '../vol/files';
@@ -92,7 +92,7 @@ import { SCOPED_TTL_DEFAULT_S, SCOPED_TTL_MAX_S, mintVolumeS3Credential, validRe
 import { forgetVolumeObjects } from '../vol/s3Objects';
 import { scopeAllows } from '../scopes';
 import { scopedVolumeIds } from '../volumeScope';
-import { internalAuth, internalVolume } from '../internalRequest';
+import { internalAuth, internalRemovals, internalVolume } from '../internalRequest';
 import { DEPRECATED_VOLUME_OPERATIONS, noteDeprecatedVolumeCall, operationKey } from '../vol/publicApi';
 import { publicApiUrl } from '../publicUrl';
 
@@ -661,18 +661,21 @@ export const volumesRoute = new Hono<Env>()
 
   .post('/', wrap(async (c) => {
     const auth = c.get('auth');
-    const body = await jsonObjectBody(c.req);
     // if_exists "open": the volume of that name, made when there is none (the
     // earlier PUT /v1/volumes/{name}, the same code). "error", the default: a
-    // taken name is a 409.
-    if (body.if_exists !== undefined && body.if_exists !== 'open' && body.if_exists !== 'error') {
-      return err(c, 400, 'bad_request', 'if_exists must be "open" or "error"');
-    }
-    if (body.if_exists === 'open') {
-      if (body.temporary === true) return err(c, 400, 'bad_request', 'a temporary volume has no name to open: leave out if_exists');
-      const nameProblem = volumeNameProblem(body.name);
-      if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
-      return openVolume(c, body.name, body);
+    // taken name is a 409. Only a body naming if_exists is read before the
+    // spend gate, so a create without it answers exactly as before.
+    const early = await jsonObjectBody(c.req).catch(() => null);
+    if (early && early.if_exists !== undefined) {
+      if (early.if_exists !== 'open' && early.if_exists !== 'error') {
+        return err(c, 400, 'bad_request', 'if_exists must be "open" or "error"');
+      }
+      if (early.if_exists === 'open') {
+        if (early.temporary === true) return err(c, 400, 'bad_request', 'a temporary volume has no name to open: leave out if_exists');
+        const nameProblem = volumeNameProblem(early.name);
+        if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
+        return openVolume(c, early.name, early);
+      }
     }
     // Read beside the spend gate (one round trip, not two); asked only when
     // the create turns out to want a shared volume (createFsType).
@@ -680,6 +683,7 @@ export const volumesRoute = new Hono<Env>()
     servedP.catch(() => {});
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
+    const body = await jsonObjectBody(c.req);
     const temporary = boolField(body.temporary, 'temporary');
     const nameProblem = temporary ? null : volumeNameProblem(body?.name);
     if (nameProblem) return err(c, 400, 'bad_request', nameProblem);
@@ -1035,7 +1039,10 @@ export const volumesRoute = new Hono<Env>()
   .post('/:v/source', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
-    const { dry_run: dryRaw, ...raw } = await jsonObjectBody(c.req);
+    // A body without dry_run takes the earlier path unchanged: the spend gate,
+    // then the same body checks and messages.
+    const early = await jsonObjectBody(c.req).catch(() => null);
+    const { dry_run: dryRaw, ...raw } = early ?? {};
     // dry_run: test a bucket and save nothing. With no bucket named, the
     // connected one's stored keys (the earlier POST /source/test).
     if (boolField(dryRaw, 'dry_run')) {
@@ -1052,10 +1059,10 @@ export const volumesRoute = new Hono<Env>()
         throw e;
       }
     }
-    if (!Object.keys(raw).length) return err(c, 400, 'bad_request', 'a JSON object body is required');
     const blocked = await volumeSpendGate(c);
     if (blocked) return blocked;
-    const input = normalizeSourceInput(raw);
+    const { dry_run: _ignored, ...body } = await jsonObjectBody(c.req, { allowEmpty: false });
+    const input = normalizeSourceInput(body);
     const limited = sourceProbeLimited(c);
     if (limited) return limited;
     const view = await connectSource(auth.orgId, vol.id, input, actorId(auth));
@@ -1825,6 +1832,21 @@ export const volumesRoute = new Hono<Env>()
   .delete('/:v/files', wrap(async (c) => {
     const auth = c.get('auth');
     const vol = await loadVolume(c);
+    // Many paths of a block volume, removed in one commit: only a sender in
+    // this process names them (internalRequest.ts; the S3 API's DeleteObjects).
+    const together = internalRemovals(c.req.raw);
+    if (together) {
+      if (isSharedfs(vol)) return err(c, 422, 'sharedfs_unsupported', SHAREDFS_BLOCK_ONLY);
+      const paths = together.map((p) => {
+        const path = normalizeVolPath(p);
+        if (!path) throw new VolConflict(400, 'bad_request', 'the volume root cannot be removed');
+        assertNotLostFound(path);
+        return path;
+      });
+      const r = await withVolumeWriteSlot(vol.id, () => removeFiles(vol, authorOf(auth, attributionFromQuery(() => undefined)), paths));
+      await audit(c, 'volume.file.remove', { resourceType: 'volume', resourceId: vol.id, metadata: { paths: paths.length, commit_id: r.commitId } });
+      return c.json({ outcome: 'removed', commit_id: r.commitId, kept: r.kept.map(apiPath) });
+    }
     const path = normalizeVolPath(c.req.query('path'));
     const expected = c.req.header('x-pt-if-version');
     if (expected !== undefined && (!expected || boolQ(c.req.query('recursive')))) return err(c, 400, 'bad_request', 'expected a file version');
