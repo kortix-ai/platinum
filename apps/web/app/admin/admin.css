@@ -1,0 +1,124 @@
+/* The operator panel on the dashboard's design language (app/dashboard/shell.css): the same rail, top bar, ink
+ * tokens, Inter for interface text and Obel Mono for ids and code. App sets html.pt-dash-dark or html.pt-boot-light
+ * while signed in, which re-cuts the legacy zinc ramp, tables, badges and fields; html.pt-admin-ui scopes the rest.
+ *
+ * Readability: the panel was written at 8-11 px in uppercase mono. Here nothing is under 11 px, the old sizes step up
+ * one notch on the dashboard's scale, and uppercase tracked labels read in sentence case. Dialogs portal to <body>,
+ * so every rule hangs off the html class, not the app root. */
+
+/* ── type scale ───────────────────────────────────────────────────────────── */
+html.pt-admin-ui :is(.text-\[8px\], .text-\[9px\], .text-\[10px\]) { font-size: 11px; line-height: 16px; }
+html.pt-admin-ui .text-\[11px\] { font-size: 12px; line-height: 18px; }
+html.pt-admin-ui .text-xs { font-size: 13px; line-height: 20px; }
+
+/* Uppercase tracked labels → sentence-case labels. Short all-caps strings (CPU, RAM, p99) are written that way. */
+html.pt-admin-ui .uppercase { text-transform: none; }
+html.pt-admin-ui :is(.tracking-wider, .tracking-wide, .tracking-widest) { letter-spacing: 0; }
+
+html.pt-admin-ui .label {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dx-muted);
+  text-transform: none;
+  letter-spacing: 0;
+  margin-bottom: 6px;
+}
+html.pt-admin-ui .label::first-letter { text-transform: uppercase; }
+
+/* Old modal chrome (Modal, terminal, spawn): the dashboard's floating layer. */
+html.pt-admin-ui .modal-shell {
+  background: var(--dx-page);
+  border: 0;
+  box-shadow: var(--shadow-xl, 0 16px 48px rgb(0 0 0 / .4)), 0 0 0 1px var(--dx-line-strong);
+}
+html.pt-admin-ui .modal-head { border-bottom-color: var(--dx-line); align-items: center; }
+html.pt-admin-ui .modal-head > span:first-child { font-size: 15px; font-weight: 500; color: var(--dx-text); }
+html.pt-admin-ui .modal-head > span:first-child::first-letter { text-transform: uppercase; }
+html.pt-admin-ui .modal-foot { border-top-color: var(--dx-line); }
+
+/* Tables: roomier rows so dense numbers can be scanned. */
+html.pt-admin-ui .dx-app td { border-color: var(--dx-line); }
+html.pt-admin-ui .dx-app :is(th, td) { padding-top: 8px; padding-bottom: 8px; }
+
+/* ── page ─────────────────────────────────────────────────────────────────── */
+.ax-body { padding: 20px 24px 32px; max-width: 1600px; }
+@media (max-width: 767px) { .ax-body { padding: 16px 12px; } }
+
+
+/* Sub-pages as underline tabs on wide screens (the rail lists them too). */
+.ax-tabs { display: flex; gap: 4px; margin: 0 0 20px; border-bottom: 1px solid var(--dx-line); overflow-x: auto; scrollbar-width: none; }
+.ax-tabs::-webkit-scrollbar { display: none; }
+.ax-tab {
+  position: relative; flex: none; height: 36px; padding: 0 10px; font-size: 13px; color: var(--dx-muted); white-space: nowrap;
+  transition: color 150ms ease;
+}
+.ax-tab::first-letter { text-transform: uppercase; }
+@media (hover: hover) and (pointer: fine) { .ax-tab:hover { color: var(--dx-text); } }
+.ax-tab[aria-current='page'] { color: var(--dx-text); }
+.ax-tab[aria-current='page']::after { content: ''; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--dx-text); }
+.ax-tab:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+
+/* Card: the dashboard's settings card head (15 px title, muted subtitle) over the view. */
+.ax-card { border: 1px solid var(--dx-line); background: var(--dx-page); }
+.ax-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--dx-line); }
+.ax-card-title { font-size: 15px; line-height: 22px; font-weight: 500; color: var(--dx-text); }
+.ax-card-sub { font-size: 13px; line-height: 20px; color: var(--dx-muted); }
+.ax-card-title::first-letter, .ax-card-sub::first-letter { text-transform: uppercase; }
+
+/* Stat tile: the Billing page's KPI tile. */
+.ax-stat { min-width: 0; padding: 14px 16px 16px; border: 1px solid var(--dx-line); background: var(--dx-raised); }
+.ax-stat-label { font-size: 13px; color: var(--dx-muted); }
+.ax-stat-label::first-letter { text-transform: uppercase; }
+.ax-stat-value { margin-top: 8px; font-size: 26px; line-height: 32px; letter-spacing: -0.01em; color: var(--dx-text); font-variant-numeric: tabular-nums; }
+.ax-stat-sub { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dx-muted); }
+
+/* ── rail extras ──────────────────────────────────────────────────────────── */
+.dx-rail-item .dx-rail-label::first-letter,
+.dx-rail-subitem > span::first-letter { text-transform: uppercase; }
+.dx-rail-item .dx-rail-label, .dx-rail-subitem > span { display: inline-block; }
+.ax-rail-tag {
+  margin-left: 8px; padding: 1px 6px; font-size: 11px; line-height: 16px; color: var(--dx-muted);
+  border: 1px solid var(--dx-line-strong);
+}
+.ax-rail-status { display: flex; align-items: center; gap: 8px; padding: 6px 10px 2px; font-size: 12px; color: var(--dx-muted); font-variant-numeric: tabular-nums; }
+.ax-rail-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--dx-green); flex: none; }
+.ax-rail-who { padding: 6px 10px; border-top: 1px solid var(--dx-line); margin-top: 4px; }
+.ax-rail-who-k { font-size: 11px; color: var(--dx-muted); }
+.ax-rail-who-v { font-size: 13px; color: var(--dx-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Theme: three icon buttons as a radio group, the current one filled. */
+.ax-theme { display: inline-flex; border: 1px solid var(--dx-line-strong); }
+.ax-theme button { width: 32px; height: 30px; display: inline-flex; align-items: center; justify-content: center; color: var(--dx-muted); transition: color 150ms ease, background-color 150ms ease; }
+@media (hover: hover) and (pointer: fine) { .ax-theme button:hover { color: var(--dx-text); } }
+.ax-theme button[aria-pressed='true'] { color: var(--dx-text); background: var(--dx-select); }
+.ax-theme button:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+
+.ax-top-path { min-width: 0; display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--dx-muted); }
+.ax-top-path b { font-weight: 500; color: var(--dx-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ax-top-path span::first-letter, .ax-top-path b::first-letter { text-transform: uppercase; }
+.ax-top-path > * { display: inline-block; }
+.ax-top-end { margin-left: auto; display: flex; align-items: center; gap: 12px; flex: none; }
+.ax-top-email { font-size: 13px; color: var(--dx-muted); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1023px) { .ax-top-email { display: none; } }
+
+/* Sub-pages on phones: a scrolling chip strip under the top bar. */
+.ax-chips { display: none; }
+@media (max-width: 767px) {
+  .ax-tabs { display: none; }
+  .ax-chips {
+    display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto; scrollbar-width: none;
+    position: sticky; top: var(--dx-top); z-index: 15; background: var(--dx-page); border-bottom: 1px solid var(--dx-line);
+  }
+  .ax-chips::-webkit-scrollbar { display: none; }
+  .ax-chip { flex: none; height: 30px; padding: 0 10px; font-size: 13px; color: var(--dx-muted); border: 1px solid var(--dx-line-strong); white-space: nowrap; }
+  .ax-chip::first-letter { text-transform: uppercase; }
+  .ax-chip[aria-current='page'] { color: var(--dx-text); background: var(--dx-current); border-color: transparent; }
+}
+
+.ax-note { margin-bottom: 16px; }
+
+/* The page's body starts right under the top bar: the path there names the page. */
+.ax-body > .ax-tabs:first-child, .ax-body > h1.sr-only + .ax-tabs { margin-top: -4px; }
+@media (max-width: 767px) {
+  .ax-top-path > span:first-child, .ax-top-path > span:first-child + svg { display: none; }
+}

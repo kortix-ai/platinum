@@ -70,6 +70,8 @@ import {
   FlowArrow as Workflow,
 } from '@phosphor-icons/react';
 import './cache-statistics.css';
+import './admin.css';
+import '../dashboard/shell.css';
 import { DateTimePicker } from '@/components/date-picker';
 import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
 import {
@@ -542,15 +544,24 @@ const stateColour = (state) => ({
 }[state] || 'b-mut');
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
-const Card = ({ className = '', title, action, children }) => html`
-  <${Frame} className=${className}>
+// A titled section: the dashboard card head. "hosts · what each one runs" reads as a title and a muted subtitle.
+const Card = ({ className = '', title, action, children }) => {
+  const cut = typeof title === 'string' ? title.indexOf(' · ') : -1;
+  const head = cut > 0 ? title.slice(0, cut) : title;
+  const sub = cut > 0 ? title.slice(cut + 3) : null;
+  return html`
+  <section class=${`ax-card ${className}`}>
     ${title && html`
-      <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
-        <span class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</span>
+      <div class="ax-card-head">
+        <div class="min-w-0">
+          <div class="ax-card-title">${head}</div>
+          ${sub && html`<div class="ax-card-sub">${sub}</div>`}
+        </div>
         ${action}
       </div>`}
     ${children}
-  <//>`;
+  </section>`;
+};
 
 // Shared modal chrome (globals.css .modal-*). wide bumps the 640px shell to
 // 768px. TerminalModal + SpawnSandboxModal render their own chrome and do NOT
@@ -830,11 +841,11 @@ const Login = ({ hint }) => {
 
 // ── DASHBOARD STATS ──────────────────────────────────────────────────────
 const Stat = ({ label, value, sub }) => html`
-  <${Frame} className="px-3 py-3">
-    <div class="label">${label}</div>
-    <div class="text-2xl mt-1 tabular-nums">${value}</div>
-    <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
-  <//>`;
+  <div class="ax-stat">
+    <div class="ax-stat-label">${label}</div>
+    <div class="ax-stat-value">${value}</div>
+    ${sub && html`<div class="ax-stat-sub">${sub}</div>`}
+  </div>`;
 
 // ── HOSTS ────────────────────────────────────────────────────────────────
 // Host action buttons — enable / drain / quarantine / delete.
@@ -3412,7 +3423,7 @@ const MeteringSourceSwitch = ({ token }) => {
           <div class="text-[11px] uppercase tracking-wider text-zinc-500">metering + billing source</div>
           <div class="text-zinc-300 text-xs mt-0.5">Which system prices, debits and enforces.</div>
         </div>
-        <div class="relative inline-flex items-stretch border border-zinc-700 bg-zinc-900" role="radiogroup"
+        <div class="relative inline-grid grid-cols-2 items-stretch border border-zinc-700 bg-zinc-900" role="radiogroup"
              aria-label="Metering and billing source"
              style=${{ opacity: busy ? 0.6 : 1 }}>
           <!-- the knob: one element that slides, so the two positions read as
@@ -7642,18 +7653,14 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         // Keep this fallback aligned with SETTINGS_SUBS[0] and NAV.settings.subs[0],
         // or landing on #settings shows one tab while another reads as active.
         const current = SETTINGS_SUBS.find((s) => s.id === activeSub)?.id ?? SETTINGS_SUBS[0].id;
-        return html`<div class="space-y-4">
-          <div class="hidden md:flex tabs-scroll items-stretch gap-1 border-b border-zinc-800 pb-px">
+        return html`<div>
+          <nav class="ax-tabs" aria-label="Settings pages">
             ${SETTINGS_SUBS.map((s) => html`
-              <button key=${s.id} onClick=${() => navigate('settings', s.id)}
-                title=${s.hint}
-                class=${'px-3 py-2 text-xs whitespace-nowrap shrink-0 border-b-2 -mb-px transition-colors '
-                  + (current === s.id
-                    ? 'border-brand-500 text-brand-400'
-                    : 'border-transparent text-zinc-500 hover:text-zinc-200')}>
+              <button type="button" key=${s.id} onClick=${() => navigate('settings', s.id)}
+                title=${s.hint} class="ax-tab" aria-current=${current === s.id ? 'page' : undefined}>
                 ${s.label}
               </button>`)}
-          </div>
+          </nav>
           ${current === 'runtime'        && html`<${Card} title="runtime config · billing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`}
         </div>`;
       }
@@ -7661,138 +7668,130 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     }
   };
 
-  // One sidebar entry: a section button + (when active and sectioned) its inline
-  // sub-tab list. Active treatment mirrors the user dashboard (brand accent).
-  // Rows are taller below md (py-2.5 vs py-1.5) — the desktop rail is a dense
-  // pointer target, the drawer is a thumb target.
+  // One rail entry, on the dashboard's rail (shell.css dx-rail-*): the section row, and while it is the open
+  // section its pages as a nested list. Labels are the NAV labels; CSS sets them in sentence case.
   const navItem = (n) => {
     const active = tab === n.id;
+    const row = html`
+      <button type="button" key=${n.id} onClick=${() => navigate(n.id)} class="dx-rail-item"
+        aria-current=${active ? 'page' : undefined}>
+        <span class="dx-rail-icon" aria-hidden="true"><${n.icon} size=${18} strokeWidth=${1.5} /></span>
+        <span class="dx-rail-label">${n.label}</span>
+        ${n.id === 'observability' && html`<span class="ml-auto"><${StuckBadge} token=${token} /></span>`}
+      </button>`;
+    if (!n.subs) return row;
     return html`
-      <div key=${n.id}>
-        <button onClick=${() => navigate(n.id)}
-          class=${`w-full px-4 py-2.5 md:py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
-          <${n.icon} className="w-3.5 h-3.5 shrink-0" strokeWidth=${1.5} />
-          <span>${n.label}</span>
-          ${n.id === 'observability' && html`<${StuckBadge} token=${token} />`}
-        </button>
-        ${active && n.subs && html`
-          <div class="pb-1">
+      <div key=${n.id} class="dx-rail-group">
+        <div class="dx-rail-group-row">${row}</div>
+        ${active && html`
+          <ul class="dx-rail-sub">
             ${n.subs.map((s) => html`
-              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
-                class=${`w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
-                <span class=${`w-1 h-1 rounded-full shrink-0 ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
-                <span>${s.label}</span>
-              </button>`)}
-          </div>`}
+              <li key=${s.id}>
+                <button type="button" onClick=${() => navigate(tab, s.id)} class="dx-rail-subitem"
+                  aria-current=${activeSub === s.id ? 'page' : undefined}>
+                  <span>${s.label}</span>
+                </button>
+              </li>`)}
+          </ul>`}
       </div>`;
   };
 
-  return html`
-    <div class="h-screen flex overflow-hidden">
-      <!-- Mobile scrim. Always mounted so the drawer can fade rather than pop;
-           pointer-events-none while closed keeps it out of the way. -->
-      <div onClick=${() => setNavOpen(false)} aria-hidden="true"
-        class=${'fixed inset-0 z-40 bg-black/60 md:hidden transition-opacity duration-200 '
-          + (navOpen ? 'opacity-100' : 'opacity-0 pointer-events-none')}></div>
+  const subLabel = subs.find((s) => s.id === activeSub)?.label;
+  const crumb = subLabel ? section.label : 'admin';
+  const title = subLabel || section.label;
 
-      <!-- sidebar — a static rail at md+, an overlay drawer below it. Always
-           mounted (never conditionally rendered) so it can slide both ways and
-           so its poll clock / sign-out stay in the tree. -->
-      <aside class=${'w-64 md:w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto '
-          + 'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform '
-          + (navOpen ? 'translate-x-0 ' : '-translate-x-full ')
-          + 'md:static md:z-auto md:translate-x-0 md:transition-none'}>
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
-          <${PtLogo} />
-          <span class="text-zinc-600">·</span>
-          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · fleet</span>
-          <button onClick=${() => setNavOpen(false)} aria-label="Close navigation"
-            class="md:hidden ml-auto -mr-1 w-8 h-8 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
-            <${X} className="w-4 h-4" strokeWidth=${1.5} />
-          </button>
-        </div>
-        <nav class="flex-1 py-2 overflow-y-auto">
-          ${NAV.filter((n) => !n.bottom).map(navItem)}
-        </nav>
-        <div class="border-t border-zinc-900 py-1">
-          ${NAV.filter((n) => n.bottom).map(navItem)}
-        </div>
-        <div class="border-t border-zinc-800 p-3 space-y-1.5">
-          <!-- Identity lives here as well as in the header: below lg the header
-               has no room for an email address, and "who am I signed in as" is
-               not something an operator panel should ever hide. -->
-          ${identity?.email && html`
-            <div class="lg:hidden pb-1.5 mb-0.5 border-b border-zinc-900">
-              <div class="text-[9px] uppercase tracking-wider text-zinc-600">signed in as</div>
-              <div class="text-[10px] text-zinc-300 truncate" title=${identity.email}>${identity.email}</div>
-            </div>`}
-          <div class="flex items-center gap-2 text-[10px] text-zinc-600">
-            <span class="w-1.5 h-1.5 bg-emerald-500"></span>
-            <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
-            <span class="ml-auto">${needsHosts ? '5s poll' : 'current section'}</span>
+  return html`
+    <div class="dx-app">
+      <div class="dx-scrim" data-open=${navOpen ? '' : undefined} onClick=${() => setNavOpen(false)} aria-hidden="true"></div>
+
+      <!-- The rail: always mounted so its poll clock and sign-out stay in the tree; a drawer below 768px. -->
+      <aside class="dx-rail" aria-label="Admin" data-expanded="" data-open=${navOpen ? '' : undefined}>
+        <div class="dx-rail-panel">
+          <div class="dx-rail-head">
+            <a href="#overview" class="dx-rail-brand" aria-label="Admin overview"
+              onClick=${(e) => { e.preventDefault(); navigate('overview'); }}>
+              <${PtLogo} />
+              <span class="ax-rail-tag">Admin</span>
+            </a>
+            <button type="button" onClick=${() => setNavOpen(false)} aria-label="Close navigation" class="dx-icon-btn dx-only-mobile">
+              <${X} size=${16} strokeWidth=${1.5} />
+            </button>
           </div>
-          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
-            <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
-          </button>
-          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1 py-1 md:py-0">
-            <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
-          </button>
-          <div class="text-[9px] text-zinc-600 tracking-wider mt-2">${BUILD}</div>
+          <nav class="dx-rail-nav">
+            ${NAV.filter((n) => !n.bottom).map(navItem)}
+          </nav>
+          <div class="dx-rail-foot">
+            ${NAV.filter((n) => n.bottom).map(navItem)}
+            <button type="button" onClick=${reload} class="dx-rail-item">
+              <span class="dx-rail-icon" aria-hidden="true"><${RefreshCw} size=${18} strokeWidth=${1.5} /></span>
+              <span class="dx-rail-label">refresh</span>
+            </button>
+            ${identity?.email && html`
+              <div class="ax-rail-who lg:hidden">
+                <div class="ax-rail-who-k">Signed in as</div>
+                <div class="ax-rail-who-v" title=${identity.email}>${identity.email}</div>
+              </div>`}
+            <div class="ax-rail-status" title=${BUILD}>
+              <span class="ax-rail-dot" aria-hidden="true"></span>
+              <span>${data?.now?.slice(11, 19) || 'Live'}</span>
+              <span class="ml-auto">${needsHosts ? '5s poll' : 'Current section'}</span>
+            </div>
+          </div>
         </div>
       </aside>
 
-      <!-- main — the only thing that scrolls -->
-      <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
-          <button onClick=${() => setNavOpen(true)} aria-label="Open navigation"
-            class="md:hidden -ml-1 w-9 h-9 shrink-0 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <!-- main: the only thing that scrolls -->
+      <main class="dx-main">
+        <header class="dx-top">
+          <button type="button" onClick=${() => setNavOpen(true)} aria-label="Open navigation" class="dx-icon-btn dx-only-mobile">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
               <line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" />
             </svg>
           </button>
-          <span class="text-zinc-500 hidden sm:inline">$</span>
-          <span class="text-[13px] sm:text-sm text-zinc-200 truncate min-w-0">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
-          <span class="text-[10px] text-zinc-600 caret hidden sm:inline"></span>
-          <div class="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <${Frame} className="inline-flex overflow-hidden" role="group" aria-label="Color theme">
-              ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
-                <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
-                  class=${'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200')}>
-                  <${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-                </button>`)}
-            <//>
-            ${identity?.email && html`
-              <span key="identity-label" class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
-              <span key="identity-email" class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>
-            `}
-            <button onClick=${onLogout} title="sign out" aria-label="sign out"
-              class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
-              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /><span class="hidden sm:inline">sign out</span>
-            </button>
+          <div class="ax-top-path">
+            <span>admin</span>
+            <${ChevronRight} size=${12} strokeWidth=${2} aria-hidden="true" />
+            <span class=${subLabel ? '' : 'sr-only'}>${section.label}</span>
+            ${subLabel && html`<${ChevronRight} size=${12} strokeWidth=${2} aria-hidden="true" />`}
+            <b>${title}</b>
           </div>
-        </div>
+          <div class="ax-top-end">
+            ${identity?.email && html`<span class="ax-top-email" title=${identity.email}>${identity.email}</span>`}
+            <div class="ax-theme" role="group" aria-label="Color theme">
+              ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
+                <button type="button" key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}>
+                  <${Icon} size=${15} strokeWidth=${1.5} />
+                </button>`)}
+            </div>
+            <${Btn} variant="subtle" size="sm" onClick=${onLogout} title="Sign out" aria-label="Sign out">
+              <${LogOut} size=${14} strokeWidth=${1.5} /><span class="hidden sm:inline">Sign out</span>
+            <//>
+          </div>
+        </header>
 
         <${CapacityAlertBar} token=${token} onOpen=${() => navigate('overview')} />
 
-        <!-- Sub-tabs below md. They live in the drawer too, but a drawer
-             round-trip per sub-tab is not a workable way to move between
-             'billing' and 'credits'; this strip is thumb-reachable and scrolls
-             sideways when the labels overrun the width. -->
-        ${subs.length > 0 && html`
-          <div class="md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
+        <!-- Sub-pages below 768px: a strip of chips under the top bar (the drawer lists them too). -->
+        ${subs.length > 1 && html`
+          <div class="ax-chips">
             ${subs.map((s) => html`
-              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
-                class=${'px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
-                  + (activeSub === s.id ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500')}>
-                ${s.label}
-              </button>`)}
+              <button type="button" key=${s.id} onClick=${() => navigate(tab, s.id)} class="ax-chip"
+                aria-current=${activeSub === s.id ? 'page' : undefined}>${s.label}</button>`)}
           </div>`}
 
-        <div class="p-2 sm:p-3">
-          ${needsHosts && !!data?.unavailableRegions?.length && html`<div role="status" class="mb-3 border border-amber-700 p-3 text-xs text-amber-400">
+        <div class="ax-body">
+          <!-- The top bar's path names the page; the heading stays for assistive tech (the dashboard's rule). -->
+          <h1 class="sr-only">${crumb} · ${title}</h1>
+          ${subs.length > 1 && tab !== 'settings' && html`
+            <nav class="ax-tabs" aria-label=${section.label + ' pages'}>
+              ${subs.map((s) => html`
+                <button type="button" key=${s.id} onClick=${() => navigate(tab, s.id)} class="ax-tab"
+                  aria-current=${activeSub === s.id ? 'page' : undefined}>${s.label}</button>`)}
+            </nav>`}
+          ${needsHosts && !!data?.unavailableRegions?.length && html`<div role="status" class="ax-note"><${UiAlert} variant="warning">
             Regional inventory incomplete: ${data.unavailableRegions.map(r => r.region + ' (' + r.error + ')').join(', ')}. Showing responding regions.
-          </div>`}
-          ${err && data && needsHosts && html`<div role="alert" class="mb-3 text-xs text-amber-400">Inventory refresh failed: ${err}. Showing the last response.</div>`}
+          <//></div>`}
+          ${err && data && needsHosts && html`<div role="alert" class="ax-note"><${UiAlert} variant="warning">Inventory refresh failed: ${err}. Showing the last response.<//></div>`}
           ${Body()}
         </div>
       </main>
@@ -7858,6 +7857,15 @@ const App = () => {
     try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light' && (validating || authed)); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
   }, [resolvedTheme, validating, authed]);
+  // Signed in: the dashboard's design language (shell.css re-cuts the legacy ramp under html.pt-dash-dark in dark,
+  // html.pt-boot-light in light) plus the admin's own scope (admin.css). The sign-in card keeps its dark chrome.
+  useEffect(() => {
+    try {
+      document.documentElement.classList.toggle('pt-dash-dark', resolvedTheme === 'dark' && authed);
+      document.documentElement.classList.toggle('pt-admin-ui', authed);
+    } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-dash-dark', 'pt-admin-ui'); } catch {} };
+  }, [resolvedTheme, authed]);
   useEffect(() => {
     (async () => {
       // The auth probe only needs the admin gate's verdict (401 / 403 / 200), so
