@@ -212,6 +212,7 @@ import {
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
+import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -1023,6 +1024,8 @@ const CreateBody = z.object({
   // may not be written into Y — it permits Z"), and running them through zod
   // would collapse every one of them into a generic path error.
   secrets: z.unknown().optional(),
+  // An agent profile (agentProfiles/), by name or id: its keys join `secrets` and its model settings join the env.
+  profile: z.string().min(1).max(64).optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -5503,6 +5506,23 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
     const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
+    // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
+    // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
+    // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    if (raw.profile) {
+      let expanded: Awaited<ReturnType<typeof expandProfileForCreate>>;
+      try { expanded = await expandProfileForCreate(auth.orgId, raw.profile); }
+      catch (e: any) {
+        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        throw e;
+      }
+      const own = raw.secrets;
+      if (own === undefined || own === null || Array.isArray(own)) {
+        raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
+      }
+      raw.envVars = { ...expanded.env, ...raw.envVars };
+      raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
+    }
 
     timing.mark('p_request');
     // The credit gate depends on nothing but the org, so its one database round

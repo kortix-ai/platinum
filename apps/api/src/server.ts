@@ -92,6 +92,7 @@ import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor
 import { providersRoute } from './api/providers';
 import { adminImagePrebuildRoute } from './api/adminImagePrebuild';
 import { secretsRoute } from './api/secrets';
+import { agentProfilesRoute } from './api/agentProfiles';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
@@ -2416,6 +2417,8 @@ app.route('/v1/workers', workersRoute);
 // router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
 // PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
 // "off" than a 404 for a credential surface.
+// Ahead of secretsRoute, so `profiles` is never read as a secret id.
+app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —

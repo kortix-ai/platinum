@@ -31,6 +31,7 @@ import { AppsTab } from './AppsTab';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { AgentsTab } from './AgentsTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
 import { storedRefCode } from '@/lib/referral';
@@ -44,7 +45,7 @@ import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textare
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
   ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Eraser, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
-  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
+  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown, Robot,
 } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import '@/components/ui/ui.css';
@@ -1062,6 +1063,7 @@ const Ico = {
   user: _ph(UserCircle),   // Account
   scroll: _ph(Scroll),   // Audit log
   inference: _ph(Cpu),   // Inference
+  agents: _ph(Robot),   // Agents: agent profiles
   github: (size = 16) => h(GithubMark, { size }),   // the real GitHub mark, never the outline cat
   send: _ph(PaperPlaneTilt),   // send a test event
   drain: _ph(ArrowLineDown),   // drain a host
@@ -2000,7 +2002,8 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference']]]] : []),
+    // Agents: the AI keys and settings sandboxes get from an agent profile (AgentsTab.tsx).
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference'], ['agents', 'Agents', 'agents']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -9085,6 +9088,7 @@ const TAB_META = {
   inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
+  agents:       ['Agents',       'The AI keys your sandboxes use, grouped into profiles.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
@@ -9105,7 +9109,7 @@ const TAB_DOCS = {
 };
 const docsFor = (tab) => TAB_DOCS[tab] || '/docs';
 // Tabs that read as a document rather than a list: their body sits in one centred column.
-const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
+const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'agents', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
 // Tabs whose toolbar row shows the description inline.
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
@@ -9792,6 +9796,7 @@ function App() {
   // the deployment state it is. Reads are open to members; every mutation is
   // owner/admin, and the panel hides what would 403 rather than faking it.
   else if (tab === 'secrets')   body = h(Secrets,  { api, me, authedAt });
+  else if (tab === 'agents')    body = h(AgentsTab, { api, me, authedAt, ui: { confirm, toast } });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan
