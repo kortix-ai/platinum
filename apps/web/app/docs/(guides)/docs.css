@@ -281,22 +281,42 @@
   color: var(--color-fd-muted-foreground);
 }
 .pt-docs-root #nd-sidebar [data-radix-scroll-area-viewport] p::before { content: '//'; color: var(--pt-accent); margin-inline-end: 0.15rem; }
-/* links: quiet until hovered; the current page is full strength on a lighter row with its icon in the accent */
+/* links (owner call, 2026-12-05: the boxed row with Fumadocs' little bar read as a weird underline). One mark per
+   page, the dashboard rail's: the current page sits on a flat accent tint, full strength, icon in the accent, no bar
+   and no bold. A group's pages hang off ONE hairline at the group icon's centre; the current page lights its stretch
+   of that hairline in the accent. Fumadocs' own ::before bar and guide line are switched off. */
 .pt-docs-root #nd-sidebar a[data-active] {
   padding: 0.4rem 0.5rem;
   font-size: 0.875rem;
   color: var(--color-fd-muted-foreground);
   transition: color 120ms ease, background-color 120ms ease;
 }
+.pt-docs-root #nd-sidebar a[data-active]::before,
+.pt-docs-root #nd-sidebar [data-state]::before { content: none !important; display: none !important; }
 @media (hover: hover) and (pointer: fine) {
-  .pt-docs-root #nd-sidebar a[data-active='false']:hover { color: var(--color-fd-foreground); background: var(--pt-docs-cell-2); }
+  .pt-docs-root #nd-sidebar a[data-active='false']:hover { color: var(--color-fd-foreground); background: color-mix(in oklab, var(--color-fd-foreground) 5%, transparent); }
 }
 .pt-docs-root #nd-sidebar a[data-active='true'] {
   color: var(--color-fd-foreground);
-  background: color-mix(in oklab, var(--color-fd-foreground) 6%, transparent);
-  font-weight: 500;
+  background: color-mix(in oklab, var(--pt-accent) 14%, transparent);
+  font-weight: 400;
 }
+html:not(.dark) .pt-docs-root #nd-sidebar a[data-active='true'] { background: color-mix(in oklab, var(--pt-accent) 9%, transparent); }
 .pt-docs-root #nd-sidebar a[data-active='true'] svg { color: var(--pt-accent); }
+/* a group's pages: one hairline down their left, the rows quieter and a step smaller */
+.pt-docs-root #nd-sidebar [data-state='open'][id^='radix-'] {
+  margin-inline-start: 0.95rem; padding-inline-start: 0.4rem; border-inline-start: 1px solid var(--pt-docs-line);
+  display: flex; flex-direction: column; gap: 1px;
+}
+.pt-docs-root #nd-sidebar [data-state='open'][id^='radix-'] a[data-active] {
+  position: relative; padding-inline-start: 0.6rem !important; font-size: 0.8125rem; min-height: 30px;
+}
+.pt-docs-root #nd-sidebar [data-state='open'][id^='radix-'] a[data-active='true']::after {
+  content: ''; position: absolute; inset-block: 0; inset-inline-start: calc(-0.4rem - 1px); width: 1px; background: var(--pt-accent);
+}
+/* the folder whose page is open reads as the place you are: full strength, icon in the accent, no fill */
+.pt-docs-root #nd-sidebar [data-state='open'] > button[aria-expanded='true'] { color: var(--color-fd-foreground); }
+.pt-docs-root #nd-sidebar [data-state='open'] > button[aria-expanded='true'] > svg:first-child { color: var(--pt-accent); }
 /* the foot: a hairline, then the theme control */
 .pt-docs-root #nd-sidebar > div:last-child:not(:first-child) { border-top: 1px solid var(--pt-docs-line); padding-block: 0.5rem; gap: 0.25rem; }
 /* the automation policy, one quiet line at the foot of the sidebar */
@@ -570,27 +590,40 @@
 /* playground: the send button speaks the same face as every other button */
 .pt-docs-root button[type='submit'] { font-weight: 500; letter-spacing: 0; text-transform: none; }
 
-/* ── "On this page" (components/docs-toc.tsx): one rail that curves in under a sub-heading and back out ── */
-.pt-toc-title { margin: 0 0 0.25rem; font-size: 0.875rem; color: var(--color-fd-muted-foreground); }
+/* ── "On this page" (components/docs-toc.tsx, owner call 2026-12-05: the bending rail is gone) ──
+   A head with the share of the page read (a number, and a hairline that fills in the accent), then one row per
+   heading behind a small square: hollow and quiet out of view, filled in the accent on a tinted row in view.
+   Sub-headings step in with a smaller square. "Back to top" sits under the list once the reader has scrolled. */
+.pt-toc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; }
+.pt-toc-title { margin: 0; font-size: 0.8125rem; font-weight: 500; color: var(--color-fd-foreground); }
 .pt-toc-title::before { content: '// '; color: var(--pt-accent); }
-.pt-toc-items { position: relative; display: flex; flex-direction: column; }
-.pt-toc-rail { position: absolute; top: 0; inset-inline-start: 0; overflow: visible; pointer-events: none; }
-.pt-toc-rail path { fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.pt-toc-rail-base { stroke: var(--pt-docs-line); }
-.pt-toc-rail-on { stroke: var(--pt-accent); transition: clip-path 220ms cubic-bezier(0.23, 1, 0.32, 1); }
-@media (prefers-reduced-motion: reduce) { .pt-toc-rail-on { transition: none; } }
+.pt-toc-pct { font-family: var(--pt-docs-mono); font-size: 11px; line-height: 16px; color: var(--color-fd-muted-foreground); font-variant-numeric: tabular-nums; }
+.pt-toc-progress { position: relative; height: 1px; margin: 0.6rem 0 0.75rem; background: var(--pt-docs-line); overflow: hidden; }
+.pt-toc-progress > span { position: absolute; inset: 0; background: var(--pt-accent); transform-origin: left; transition: transform 120ms linear; }
+.pt-toc-items { display: flex; flex-direction: column; gap: 1px; }
 .pt-toc-link {
-  position: relative;
-  padding-block: 0.3rem;
-  font-size: 0.8125rem;
-  line-height: 1.45;
+  display: grid; grid-template-columns: 6px minmax(0, 1fr); align-items: baseline; column-gap: 0.6rem;
+  padding: 0.3rem 0.5rem; font-size: 0.8125rem; line-height: 1.45; text-decoration: none; overflow-wrap: anywhere;
   color: var(--color-fd-muted-foreground);
-  text-decoration: none;
-  overflow-wrap: anywhere;
-  transition: color 120ms ease;
+  transition: color 120ms ease, background-color 120ms ease;
 }
-.pt-toc-link:hover { color: var(--color-fd-foreground); }
-.pt-toc-link[data-active='true'] { color: var(--color-fd-foreground); }
+.pt-toc-link[data-depth='3'] { padding-inline-start: 1.25rem; font-size: 0.78rem; }
+.pt-toc-link[data-depth='4'] { padding-inline-start: 2rem; font-size: 0.78rem; }
+.pt-toc-mark { width: 6px; height: 6px; transform: translateY(-1px); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--color-fd-muted-foreground) 55%, transparent); transition: background-color 120ms ease, box-shadow 120ms ease; }
+.pt-toc-link[data-depth='3'] .pt-toc-mark, .pt-toc-link[data-depth='4'] .pt-toc-mark { width: 4px; height: 4px; margin-inline-start: 1px; }
+@media (hover: hover) and (pointer: fine) {
+  .pt-toc-link:hover { color: var(--color-fd-foreground); }
+  .pt-toc-link:hover .pt-toc-mark { box-shadow: inset 0 0 0 1px var(--color-fd-foreground); }
+}
+.pt-toc-link[data-active='true'] { color: var(--color-fd-foreground); background: color-mix(in oklab, var(--pt-accent) 10%, transparent); }
+.pt-toc-link[data-active='true'] .pt-toc-mark { background: var(--pt-accent); box-shadow: none; }
+.pt-toc-top {
+  margin-top: 0.75rem; padding: 0.3rem 0.5rem; font-size: 0.78rem; color: var(--color-fd-muted-foreground);
+  text-decoration: none; transition: color 120ms ease;
+}
+.pt-toc-top::before { content: '↑ '; }
+.pt-toc-top:hover { color: var(--color-fd-foreground); }
+@media (prefers-reduced-motion: reduce) { .pt-toc-progress > span, .pt-toc-link, .pt-toc-mark { transition: none; } }
 
 /* ── /docs and /docs/api: one card, like a guide page, with plain link cards inside ── */
 /* These two pages (index-page, api-index) are not DocsPage, so they must claim the layout's main cell themselves
@@ -1008,3 +1041,44 @@
   line-height: 1.6;
 }
 .pt-docs-root #nd-page div[style*='--callout-color'] > div > div code { font-size: 0.8125rem; }
+
+/* ── /docs hero: the copy on the left, the pixel morph on the right (owner call, 2026-12-05) ──
+   components/docs-hero-morph.tsx: squares on a 25 × 25 grid that keep re-forming into a launch, a sandbox, its
+   template, a volume, a fork and the Platinum mark, with the step named under it. Small on purpose: it sits beside
+   the copy and never takes the row; below 1024 px it is gone. */
+.pt-index-hero { display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; column-gap: 2.5rem; }
+.pt-index-hero-copy { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
+.pt-index-morph { display: none; margin: 0; }
+@media (min-width: 1024px) {
+  .pt-index-hero { grid-template-columns: minmax(0, 1fr) 232px; }
+  .pt-index-morph { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; }
+}
+.pt-index-morph canvas {
+  display: block; width: 100%; aspect-ratio: 1; color: var(--color-fd-foreground);
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--color-fd-foreground) 5%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--color-fd-foreground) 5%, transparent) 1px, transparent 1px);
+  background-size: calc(100% / 25) calc(100% / 25);
+  border: 1px solid var(--pt-docs-line);
+}
+.pt-index-morph figcaption {
+  font-family: var(--pt-docs-mono); font-size: 12px; line-height: 16px; color: var(--color-fd-muted-foreground);
+  min-width: 8ch; text-align: center;
+}
+.pt-index-morph figcaption i { font-style: normal; color: var(--pt-accent); }
+
+/* ── page head and section heads (owner call, 2026-12-05) ──
+   The date and the page actions share one row (date left, actions right), closed by a hairline, so the head reads
+   as one block before the prose. Each h2 sits on its own hairline, so a long page shows its sections at a glance. */
+.pt-docs-meta {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem;
+  margin-top: 0.75rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--pt-docs-line);
+}
+.pt-docs-meta > .pt-updated { margin: 0; display: inline-flex; align-items: center; white-space: pre; }
+.pt-docs-meta > .pt-updated::before {
+  content: ''; width: 14px; height: 14px; margin-inline-end: 0.4rem; background: currentColor; opacity: 0.8;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath d='M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Cpath d='M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.pt-docs-meta > .pt-actions { margin: 0; }
+.pt-docs-root .prose h2 { padding-bottom: 0.6rem; border-bottom: 1px solid var(--pt-docs-line); }
