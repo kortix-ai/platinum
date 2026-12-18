@@ -6377,6 +6377,33 @@
                   },
                   "file_count": {
                     "type": "integer"
+                  },
+                  "scan": {
+                    "type": "object",
+                    "description": "Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive.",
+                    "properties": {
+                      "used_bytes": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "file_count": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "last_change_at": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "too_large": {
+                        "type": "boolean"
+                      }
+                    }
                   }
                 },
                 "required": [
@@ -6385,6 +6412,18 @@
                   "stored_bytes",
                   "file_count"
                 ]
+              },
+              "conversion": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/VolumeConvertRun"
+                  }
+                ],
+                "description": "Only with include=conversion: the latest conversion between a Disk and a Drive (state \"none\" if there was none), and the volume's type now."
+              },
+              "s3_config": {
+                "type": "object",
+                "description": "Only with include=s3_config: the volume's settings as an S3 bucket ({} when none are set)."
               },
               "folders": {
                 "type": "array",
@@ -9196,6 +9235,8 @@
       },
       "get": {
         "operationId": "getV1SandboxesIdVolumesMount",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/sandboxes/{id}/volumes.",
         "parameters": [
           {
             "name": "id",
@@ -9651,6 +9692,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Comma-separated: usage (counted from the files), conversion (the latest Disk/Drive conversion), s3_config (the S3 bucket settings)."
+            }
           }
         ],
         "security": [
@@ -9731,6 +9781,11 @@
                       }
                     ],
                     "description": "The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise)."
+                  },
+                  "s3_config": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "description": "The volume's settings as an S3 bucket: only the sections named change (cors, lifecycle, upload, public_read, mapped_keys), and null removes one. Applied after the other fields; the answer carries the whole result."
                   }
                 }
               }
@@ -9780,6 +9835,8 @@
       },
       "put": {
         "operationId": "putV1VolumesV",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes with \"if_exists\": \"open\".",
         "parameters": [
           {
             "name": "v",
@@ -10069,6 +10126,8 @@
       },
       "patch": {
         "operationId": "patchV1VolumesVFiles",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: use a mount.",
         "parameters": [
           {
             "name": "v",
@@ -10303,6 +10362,24 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "runs: add the sync runs, newest first."
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "With include=runs: at most this many (default 20, at most 100)."
+            }
           }
         ],
         "security": [
@@ -10316,7 +10393,23 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeSource"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeSource"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "runs": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/VolumeSourceRun"
+                          },
+                          "description": "Only with include=runs: sync runs, newest first."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -10352,7 +10445,20 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/VolumeSourceInput"
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/VolumeSourceInput"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "dry_run": {
+                        "type": "boolean",
+                        "description": "Test the bucket and save nothing. With no other field, tests the connected bucket's stored keys."
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -14630,6 +14736,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "limits: add the organization's volume quotas and use."
+            }
           }
         ],
         "security": [
@@ -14663,6 +14778,10 @@
                         "$ref": "#/components/schemas/LegacyVolume"
                       },
                       "description": "Only with include_legacy=true."
+                    },
+                    "limits": {
+                      "type": "object",
+                      "description": "Only with include=limits: the organization's volume quotas and what it uses of them."
                     }
                   },
                   "required": [
@@ -14724,6 +14843,15 @@
                       }
                     ],
                     "description": "The volume's own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type \"sharedfs\" it is a 400."
+                  },
+                  "if_exists": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "error"
+                    ],
+                    "default": "error",
+                    "description": "What a taken name does. \"error\": a 409 volume_exists. \"open\": answers that volume (200) instead of making one (201). An open never changes retention: a different one is a 409 retention_mismatch. Not with temporary."
                   }
                 }
               }
@@ -14785,6 +14913,8 @@
     "/v1/volumes/limits": {
       "get": {
         "operationId": "getV1VolumesLimits",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes?include=limits.",
         "security": [
           {
             "bearerAuth": []
@@ -15050,6 +15180,8 @@
     "/v1/volumes/{v}/convert": {
       "get": {
         "operationId": "getV1VolumesVConvert",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=conversion.",
         "parameters": [
           {
             "name": "v",
@@ -15597,6 +15729,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "include",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "usage: add a folder's size against the folder-mount cap (Disks)."
+            }
           }
         ],
         "security": [
@@ -15610,7 +15751,24 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/VolumeStat"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/VolumeStat"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "usage": {
+                          "allOf": [
+                            {
+                              "$ref": "#/components/schemas/VolumeFolderUsage"
+                            }
+                          ],
+                          "description": "Only with include=usage (Disks): the folder's size against the folder-mount cap."
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -15627,6 +15785,16 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -15634,6 +15802,8 @@
     "/v1/volumes/{v}/files/upload": {
       "get": {
         "operationId": "getV1VolumesVFilesUpload",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -15923,6 +16093,8 @@
     "/v1/volumes/{v}/files/usage": {
       "get": {
         "operationId": "getV1VolumesVFilesUsage",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}/files/stat?include=usage.",
         "parameters": [
           {
             "name": "v",
@@ -16193,6 +16365,8 @@
     "/v1/volumes/{v}/mounts/{mount}/wait": {
       "get": {
         "operationId": "getV1VolumesVMountsMountWait",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -16304,6 +16478,8 @@
     "/v1/volumes/{v}/redactions/{id}": {
       "get": {
         "operationId": "getV1VolumesVRedactionsId",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: on request.",
         "parameters": [
           {
             "name": "v",
@@ -16357,6 +16533,8 @@
     "/v1/volumes/{v}/s3-config": {
       "get": {
         "operationId": "getV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=s3_config.",
         "parameters": [
           {
             "name": "v",
@@ -16417,6 +16595,8 @@
       },
       "patch": {
         "operationId": "patchV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: PATCH /v1/volumes/{v} with \"s3_config\".",
         "parameters": [
           {
             "name": "v",
@@ -16535,6 +16715,8 @@
       },
       "put": {
         "operationId": "putV1VolumesVS3config",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: PATCH /v1/volumes/{v} with \"s3_config\".",
         "parameters": [
           {
             "name": "v",
@@ -16634,6 +16816,8 @@
     "/v1/volumes/{v}/source/runs": {
       "get": {
         "operationId": "getV1VolumesVSourceRuns",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}/source?include=runs.",
         "parameters": [
           {
             "name": "v",
@@ -16726,6 +16910,8 @@
     "/v1/volumes/{v}/usage": {
       "get": {
         "operationId": "getV1VolumesVUsage",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: GET /v1/volumes/{v}?include=usage.",
         "parameters": [
           {
             "name": "v",
@@ -16792,6 +16978,8 @@
     "/v1/volumes/{v}/wait": {
       "get": {
         "operationId": "getV1VolumesVWait",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal.",
         "parameters": [
           {
             "name": "v",
@@ -19309,6 +19497,8 @@
     "/v1/sandboxes/{id}/volumes/{mount}/commit": {
       "post": {
         "operationId": "postV1SandboxesIdVolumesMountCommit",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes/{v}/commit with \"mount_id\".",
         "parameters": [
           {
             "name": "id",
@@ -20407,6 +20597,8 @@
     "/v1/volumes/sources/test": {
       "post": {
         "operationId": "postV1VolumesSourcesTest",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes with \"source\" (a create tests the bucket first).",
         "requestBody": {
           "content": {
             "application/json": {
@@ -20915,6 +21107,8 @@
     "/v1/volumes/{v}/files/symlink": {
       "post": {
         "operationId": "postV1VolumesVFilesSymlink",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: use a mount.",
         "parameters": [
           {
             "name": "v",
@@ -21175,6 +21369,8 @@
     "/v1/volumes/{v}/heartbeat": {
       "post": {
         "operationId": "postV1VolumesVHeartbeat",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: internal (temporary volumes).",
         "parameters": [
           {
             "name": "v",
@@ -21210,6 +21406,8 @@
     "/v1/volumes/{v}/redactions": {
       "post": {
         "operationId": "postV1VolumesVRedactions",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: none: on request.",
         "parameters": [
           {
             "name": "v",
@@ -21578,6 +21776,8 @@
     "/v1/volumes/{v}/source/test": {
       "post": {
         "operationId": "postV1VolumesVSourceTest",
+        "deprecated": true,
+        "description": "Deprecated. Use instead: POST /v1/volumes/{v}/source with \"dry_run\": true.",
         "parameters": [
           {
             "name": "v",

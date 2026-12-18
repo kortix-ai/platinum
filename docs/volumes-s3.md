@@ -156,14 +156,14 @@ pt vol s3 config models                  # show it
 pt vol s3 config models --clear          # remove it
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/volumes/models/s3-config" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{
+curl -X PATCH "$PT_API_URL/v1/volumes/models" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"s3_config": {
     "cors": [{"allowed_origins": ["https://app.example.com"], "allowed_methods": ["GET", "PUT"], "allowed_headers": ["*"]}],
     "lifecycle": [{"prefix": "tmp/", "expiration_days": 7}],
-    "upload": {"max_object_bytes": 10000000, "content_types": ["image/*"]}}'
+    "upload": {"max_object_bytes": 10000000, "content_types": ["image/*"]}}}'
 ```
 
-To change one section and keep the others, send it with `PATCH` to the same path. `null` removes a section. The S3 calls for bucket CORS and lifecycle work too.
+`s3_config` changes only the sections it names and keeps the others. `null` removes a section. The SDKs' `setS3Config` and `set_s3_config` replace every section. The S3 calls for bucket CORS and lifecycle work too.
 
 | Section | What it does |
 | --- | --- |
@@ -189,11 +189,11 @@ Set `public_read` to let anyone read the volume's objects without credentials.
 # set_s3_config replaces every section. To change only public_read, use PATCH (cURL tab).
 ```
 ```bash
-pt api PATCH /v1/volumes/assets/s3-config -d '{"public_read": true}'
+pt api PATCH /v1/volumes/assets -d '{"s3_config": {"public_read": true}}'
 ```
 ```curl
-curl -X PATCH "$PT_API_URL/v1/volumes/assets/s3-config" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"public_read": true}'
+curl -X PATCH "$PT_API_URL/v1/volumes/assets" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"s3_config": {"public_read": true}}'
 ```
 
 Anyone can then read an object by its URL:

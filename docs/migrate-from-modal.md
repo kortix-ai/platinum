@@ -295,12 +295,13 @@ sbx = client.sandboxes.create(template="pt-base", volumes={"/data": vol},
 ```
 
 ```bash
-pt api PUT /v1/volumes/data   # get or create
+pt api POST /v1/volumes -d '{"name": "data", "if_exists": "open"}'   # get or create
 SBX=$(pt sandbox create -t pt-base -v data:/data -q)
 ```
 
 ```curl
-curl -sS -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "data", "if_exists": "open"}'
 curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"template":"pt-base","volumes":{"/data":{"volume":"data"}}}'

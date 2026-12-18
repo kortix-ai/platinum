@@ -315,6 +315,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/sandboxes/{id}/volumes.
+         */
         get: operations["getV1SandboxesIdVolumesMount"];
         put?: never;
         post: operations["postV1SandboxesIdVolumesMount"];
@@ -364,6 +368,10 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1VolumesV"];
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: POST /v1/volumes with "if_exists": "open".
+         */
         put: operations["putV1VolumesV"];
         post?: never;
         delete: operations["deleteV1VolumesV"];
@@ -385,6 +393,10 @@ export interface paths {
         delete: operations["deleteV1VolumesVFiles"];
         options?: never;
         head?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: use a mount.
+         */
         patch: operations["patchV1VolumesVFiles"];
         trace?: never;
     };
@@ -1163,6 +1175,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes?include=limits.
+         */
         get: operations["getV1VolumesLimits"];
         put?: never;
         post?: never;
@@ -1211,6 +1227,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes/{v}?include=conversion.
+         */
         get: operations["getV1VolumesVConvert"];
         put?: never;
         post: operations["postV1VolumesVConvert"];
@@ -1275,6 +1295,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: internal.
+         */
         get: operations["getV1VolumesVFilesUpload"];
         put?: never;
         post: operations["postV1VolumesVFilesUpload"];
@@ -1291,6 +1315,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes/{v}/files/stat?include=usage.
+         */
         get: operations["getV1VolumesVFilesUsage"];
         put?: never;
         post?: never;
@@ -1339,6 +1367,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: internal.
+         */
         get: operations["getV1VolumesVMountsMountWait"];
         put?: never;
         post?: never;
@@ -1355,6 +1387,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: on request.
+         */
         get: operations["getV1VolumesVRedactionsId"];
         put?: never;
         post?: never;
@@ -1371,12 +1407,24 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes/{v}?include=s3_config.
+         */
         get: operations["getV1VolumesVS3config"];
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: PATCH /v1/volumes/{v} with "s3_config".
+         */
         put: operations["putV1VolumesVS3config"];
         post?: never;
         delete?: never;
         options?: never;
         head?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: PATCH /v1/volumes/{v} with "s3_config".
+         */
         patch: operations["patchV1VolumesVS3config"];
         trace?: never;
     };
@@ -1387,6 +1435,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes/{v}/source?include=runs.
+         */
         get: operations["getV1VolumesVSourceRuns"];
         put?: never;
         post?: never;
@@ -1419,6 +1471,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: GET /v1/volumes/{v}?include=usage.
+         */
         get: operations["getV1VolumesVUsage"];
         put?: never;
         post?: never;
@@ -1435,6 +1491,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: internal.
+         */
         get: operations["getV1VolumesVWait"];
         put?: never;
         post?: never;
@@ -2029,6 +2089,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: POST /v1/volumes/{v}/commit with "mount_id".
+         */
         post: operations["postV1SandboxesIdVolumesMountCommit"];
         delete?: never;
         options?: never;
@@ -2237,6 +2301,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: POST /v1/volumes with "source" (a create tests the bucket first).
+         */
         post: operations["postV1VolumesSourcesTest"];
         delete?: never;
         options?: never;
@@ -2317,6 +2385,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: use a mount.
+         */
         post: operations["postV1VolumesVFilesSymlink"];
         delete?: never;
         options?: never;
@@ -2365,6 +2437,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: internal (temporary volumes).
+         */
         post: operations["postV1VolumesVHeartbeat"];
         delete?: never;
         options?: never;
@@ -2381,6 +2457,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: none: on request.
+         */
         post: operations["postV1VolumesVRedactions"];
         delete?: never;
         options?: never;
@@ -2445,6 +2525,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @deprecated
+         * @description Deprecated. Use instead: POST /v1/volumes/{v}/source with "dry_run": true.
+         */
         post: operations["postV1VolumesVSourceTest"];
         delete?: never;
         options?: never;
@@ -4542,7 +4626,18 @@ export interface components {
                 /** @description Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from. */
                 stored_bytes: number;
                 file_count: number;
+                /** @description Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive. */
+                scan?: {
+                    used_bytes?: number | null;
+                    file_count?: number | null;
+                    last_change_at?: string | null;
+                    too_large?: boolean;
+                };
             };
+            /** @description Only with include=conversion: the latest conversion between a Disk and a Drive (state "none" if there was none), and the volume's type now. */
+            conversion?: components["schemas"]["VolumeConvertRun"];
+            /** @description Only with include=s3_config: the volume's settings as an S3 bucket ({} when none are set). */
+            s3_config?: Record<string, never>;
             /** @description Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet. */
             folders: {
                 path: string;
@@ -6254,7 +6349,9 @@ export interface operations {
     };
     getV1VolumesV: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+            };
             header?: never;
             path: {
                 v: string;
@@ -6432,6 +6529,8 @@ export interface operations {
                     durability?: "async" | "fsync";
                     /** @description The volume's own history retention; null goes back to the default policy. From never_expire to a window (or null), the next retention run deletes the history outside it. A Drive takes only null (400 otherwise). */
                     retention?: components["schemas"]["VolumeRetention"] | null;
+                    /** @description The volume's settings as an S3 bucket: only the sections named change (cors, lifecycle, upload, public_read, mapped_keys), and null removes one. Applied after the other fields; the answer carries the whole result. */
+                    s3_config?: Record<string, never>;
                 };
             };
         };
@@ -6646,7 +6745,10 @@ export interface operations {
     };
     getV1VolumesVSource: {
         parameters: {
-            query?: never;
+            query?: {
+                include?: string;
+                limit?: number;
+            };
             header?: never;
             path: {
                 v: string;
@@ -6661,7 +6763,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeSource"];
+                    "application/json": components["schemas"]["VolumeSource"] & {
+                        /** @description Only with include=runs: sync runs, newest first. */
+                        runs?: components["schemas"]["VolumeSourceRun"][];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -6693,7 +6798,10 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["VolumeSourceInput"];
+                "application/json": components["schemas"]["VolumeSourceInput"] & {
+                    /** @description Test the bucket and save nothing. With no other field, tests the connected bucket's stored keys. */
+                    dry_run?: boolean;
+                };
             };
         };
         responses: {
@@ -9295,6 +9403,7 @@ export interface operations {
                 before?: string;
                 include_temporary?: boolean;
                 include_legacy?: boolean;
+                include?: string;
             };
             header?: never;
             path?: never;
@@ -9313,6 +9422,8 @@ export interface operations {
                         next_cursor: string | null;
                         /** @description Only with include_legacy=true. */
                         legacy_volumes?: components["schemas"]["LegacyVolume"][];
+                        /** @description Only with include=limits: the organization's volume quotas and what it uses of them. */
+                        limits?: Record<string, never>;
                     };
                 };
             };
@@ -9352,6 +9463,12 @@ export interface operations {
                     source?: components["schemas"]["VolumeSourceInput"];
                     /** @description The volume's own history retention; absent or null: the default policy. Disks only: it asks for a Disk when no type is given, and with type "sharedfs" it is a 400. */
                     retention?: components["schemas"]["VolumeRetention"] | null;
+                    /**
+                     * @description What a taken name does. "error": a 409 volume_exists. "open": answers that volume (200) instead of making one (201). An open never changes retention: a different one is a 409 retention_mismatch. Not with temporary.
+                     * @default error
+                     * @enum {string}
+                     */
+                    if_exists?: "open" | "error";
                 };
             };
         };
@@ -9827,6 +9944,7 @@ export interface operations {
             query: {
                 path: string;
                 at?: string;
+                include?: string;
             };
             header?: never;
             path: {
@@ -9842,7 +9960,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["VolumeStat"];
+                    "application/json": components["schemas"]["VolumeStat"] & {
+                        /** @description Only with include=usage (Disks): the folder's size against the folder-mount cap. */
+                        usage?: components["schemas"]["VolumeFolderUsage"];
+                    };
                 };
             };
             /** @description Unauthorized */
@@ -9854,6 +9975,15 @@ export interface operations {
             };
             /** @description OK */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -94,18 +94,19 @@ const r = await client.volumes.testSource({
 await vol.testSource(); // the keys of a connected bucket
 ```
 ```python
-# POST /v1/volumes/sources/test (see the curl tab).
+# POST /v1/volumes/{name}/source with "dry_run": true (see the curl tab).
 ```
 ```bash
 pt vol source test --bucket my-bucket --region eu-west-1
 pt vol source test datasets    # the keys of a connected bucket
 ```
 ```curl
-curl -X POST "$PT_API_URL/v1/volumes/sources/test" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"source": {"provider": "aws", "bucket": "my-bucket", "region": "eu-west-1",
-       "access_key_id": "…", "secret_access_key": "…"}}'
+curl -X POST "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"dry_run": true, "provider": "aws", "bucket": "my-bucket", "region": "eu-west-1",
+       "access_key_id": "…", "secret_access_key": "…"}'
 # {"ok": true, "objects_found": 10, "more": true}
-curl -X POST "$PT_API_URL/v1/volumes/datasets/source/test" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"dry_run": true}'   # the keys of a connected bucket
 ```
 
 `objects_found` stops at 10. `more` says there are others.
@@ -161,7 +162,7 @@ pt vol source runs datasets
 ```
 ```curl
 curl "$PT_API_URL/v1/volumes/datasets/source" -H "Authorization: Bearer $PT_TOKEN"
-curl "$PT_API_URL/v1/volumes/datasets/source/runs?limit=20" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/datasets/source?include=runs&limit=20" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 The bucket's `state` is `importing`, `exporting`, `verifying`, `ready` or `error`. A run's `state` is `queued`, `running`, `done`, `failed` or `canceled`.

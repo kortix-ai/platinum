@@ -21,6 +21,7 @@ import {
   HEADER_PARAMS,
   WILDCARD_OPERATIONS,
 } from './registry';
+import { DEPRECATED_VOLUME_OPERATIONS } from '../vol/publicApi';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -436,6 +437,8 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       tags: [tagFor(path)],
       summary: SUMMARIES[key] ?? key,
       operationId: operationId(method, path),
+      // Volume operations that left the public reference (vol/publicApi.ts): still served, marked.
+      ...(DEPRECATED_VOLUME_OPERATIONS[key] ? { deprecated: true, description: `Deprecated. Use instead: ${DEPRECATED_VOLUME_OPERATIONS[key]}.` } : {}),
       ...(parameters.length ? { parameters } : {}),
       ...(reqBody ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: reqBody } } } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),

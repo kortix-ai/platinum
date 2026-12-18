@@ -123,8 +123,8 @@ curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "models"}'
 curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name": "builds", "type": "block"}'
-curl -X PUT "$PT_API_URL/v1/volumes/data" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{}'
+curl -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" -d '{"name": "data", "if_exists": "open"}'
 ```
 
 ## Mount a volume
@@ -321,7 +321,7 @@ pt vol convert data            # the latest conversion
 ```curl
 curl -X POST "$PT_API_URL/v1/volumes/data/convert" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" -d '{"to": "shared"}'
-curl "$PT_API_URL/v1/volumes/data/convert" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/volumes/data?include=conversion" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 When `state` is `done`, `result` says how it ended:

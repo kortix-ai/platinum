@@ -103,6 +103,12 @@ async function loadSpec() {
         delete ops[method];
         continue;
       }
+      // A volume operation the API marks deprecated still answers but left the
+      // reference: its replacement is a field on one that stays (apps/api/src/vol/publicApi.ts).
+      if (op?.deprecated && /\/volumes(\/|$)/.test(path)) {
+        delete ops[method];
+        continue;
+      }
       // Group the long tail of single-op platform tags under one heading.
       if (tag && TAG_TITLES[tag] === 'Platform') op.tags = ['platform'];
     }

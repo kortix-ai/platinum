@@ -3444,6 +3444,8 @@ app.get('/metrics', async (c) => {
     ``,
   ];
   const runnerText = reads.runners;
+  // Calls of volume operations that left the public reference (vol/publicApi.ts), by operation.
+  lines.push((await import('./vol/publicApi')).deprecatedVolumeCallMetrics());
   return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still
