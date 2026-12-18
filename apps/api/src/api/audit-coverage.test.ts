@@ -169,6 +169,9 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'sandboxes.ts:POST:/:id/processes/:handle/resize': 'auditProcIo → audit(sandbox.proc_resize), one row per process per 60 s with calls_since_last_row (procIoAuditFold.ts)',
   'ptxpAdmin.ts:PUT:/orgs/:ref': 'setPtxp() audits ptxp.org_enabled (sync) for every change; a no-op writes nothing and audits nothing',
   'ptxpAdmin.ts:DELETE:/orgs/:ref': 'setPtxp() audits ptxp.org_disabled (sync) for every change; a no-op writes nothing and audits nothing',
+  'volumes.ts:PUT:/:v': 'openVolume() audits volume.open or volume.create (shared with POST /v1/volumes if_exists "open")',
+  'volumes.ts:PATCH:/:v/s3-config': 'patchS3Config() audits volume.s3_config (shared with PATCH /v1/volumes/{v} s3_config)',
+  'volumes.ts:POST:/:v/source/test': 'testConnectedSource() audits volume.source.test (shared with POST /source dry_run)',
 };
 
 /** Reads that must stay reads: GET routes whose answer is a diagnosis, kept
