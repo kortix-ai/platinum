@@ -125,13 +125,13 @@
 .ap-log-box { position: relative; height: calc(100dvh - 400px); min-height: 320px; overflow: auto; padding: 10px 0; background: var(--dx-wash); font-family: var(--font-mono); font-size: 12px; line-height: 20px; color: var(--dx-text); overscroll-behavior: contain; }
 .ap-log-box:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 .ap-line { display: flex; padding: 0 12px 0 0; }
-.ap-line-n { flex: none; width: 52px; padding-right: 16px; text-align: right; color: var(--dx-muted); opacity: .7; user-select: none; font-variant-numeric: tabular-nums; }
+.ap-line-n { flex: none; width: 52px; padding-right: 16px; text-align: right; color: var(--dx-muted); user-select: none; font-variant-numeric: tabular-nums; }
 .ap-line-t { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .ap-line[data-tone='step'] .ap-line-t { font-weight: 600; color: var(--dx-strong); }
 .ap-line[data-tone='error'] { color: var(--dx-red); }
 .ap-line[data-tone='warn'] { color: var(--dx-orange); }
 .ap-line[data-current] { background: var(--dx-select); }
-.ap-line mark { background: color-mix(in srgb, var(--ui-accent) 35%, transparent); color: inherit; }
+.ap-line mark { background: color-mix(in srgb, var(--ui-accent) 35%, transparent); color: var(--dx-strong); }
 .ap-log-empty { padding: 2px 16px; color: var(--dx-muted); font-family: var(--font-sans); font-size: 13px; }
 .ap-log-more { display: block; margin: 0 0 8px 52px; color: var(--dx-muted); text-decoration: underline; text-underline-offset: 4px; }
 html.pt-boot-light .ap-line[data-tone='error'] { color: #c01f1e; }
