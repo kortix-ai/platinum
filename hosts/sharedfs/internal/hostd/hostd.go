@@ -435,7 +435,12 @@ type gconn struct {
 	seq     uint64 // next ring element to send
 	after   string // skip events with stamp <= after
 	catchup string // resume stamp older than the ring: read it from metad first
-	lag     atomic.Int64
+	// resume: the exact stream position (head of the last element passed)
+	// of a full-stream guest still sending the backlog it resumed into
+	// (join from a stamp, or a catch-up handoff, which lands at the ring's
+	// oldest element); "" once it reached the ring's end or resynced
+	resume string
+	lag    atomic.Int64
 
 	// filtering: interest guarded by ring.mu; the rest writer-only
 	interest    map[uint64]uint8
