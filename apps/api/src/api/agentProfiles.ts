@@ -9,7 +9,7 @@
 import { Hono } from 'hono';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
-import { denyUnlessManager, handle as handleSecrets, jsonBody, SecretInputError } from './secrets';
+import { denyIfSandboxConfined, denyUnlessManager, handle as handleSecrets, jsonBody, SecretInputError } from './secrets';
 import { agentProfilesEnabled } from '../config';
 import { AGENTS, PROVIDERS } from '../agentProfiles/catalog';
 import {
@@ -17,6 +17,9 @@ import {
 } from '../agentProfiles/service';
 
 const notFound = () => new SecretInputError('agent profile not found', 'not_found', 404);
+
+/** A profile decides which secrets later sandboxes spend, so a key confined to one sandbox is refused as it is there. */
+const denyWrite = (c: any, auth: AuthCtx) => denyUnlessManager(c, auth) ?? denyIfSandboxConfined(c, auth);
 
 /**
  * A profile route's handler. With profiles off for the org it passes the request on, so the routes
@@ -39,7 +42,7 @@ export const agentProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', handle(async (c) => {
     const auth = c.get('auth');
-    const deny = denyUnlessManager(c, auth);
+    const deny = denyWrite(c, auth);
     if (deny) return deny;
     const row = await createProfile(auth.orgId, auth.userId ?? null, await jsonBody(c));
     await audit(c, 'agent_profile.create', { resourceType: 'agent_profile', resourceId: row.id, metadata: { name: row.name } });
@@ -55,7 +58,7 @@ export const agentProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .patch('/:ref', handle(async (c) => {
     const auth = c.get('auth');
-    const deny = denyUnlessManager(c, auth);
+    const deny = denyWrite(c, auth);
     if (deny) return deny;
     const current = await findProfile(auth.orgId, c.req.param('ref'));
     if (!current) throw notFound();
@@ -69,7 +72,7 @@ export const agentProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:ref', handle(async (c) => {
     const auth = c.get('auth');
-    const deny = denyUnlessManager(c, auth);
+    const deny = denyWrite(c, auth);
     if (deny) return deny;
     const current = await findProfile(auth.orgId, c.req.param('ref'));
     if (!current) throw notFound();

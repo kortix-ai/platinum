@@ -284,8 +284,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // routes, `ptxp` and `pt box` all check before showing or doing anything.
       ptxpEnabled: ptxpEnabled(auth.orgId),
       // Agent profiles (flags.agent_profiles / the org's `agentProfiles` override): gates the dashboard
-      // Agents page. The same predicate /v1/secrets/profiles answers 404 behind.
-      agentProfilesEnabled: agentProfilesEnabled(auth.orgId),
+      // Agents page. The same predicate /v1/secrets/profiles answers 404 behind. Absent while off:
+      // the answer must not name a feature the org does not have.
+      ...(agentProfilesEnabled(auth.orgId) ? { agentProfilesEnabled: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.

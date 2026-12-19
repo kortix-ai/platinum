@@ -21,16 +21,17 @@ let org = '', host = '', tpl = '', seq = 0;
 const flags = [K.ORG_OVERRIDES, K.SPAWN_SKIP_LOCK_UNLIMITED_ORGS, K.SPAWN_RESERVE_BEFORE_TX, K.COLLAPSE_SPAWN_TX, K.BILLING_ENFORCED];
 let saved: any[] = [];
 const app = new Hono<{ Variables: { auth: any } }>();
-app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', userId: null, apiKeyId: 'profile-keys-test', scopes: ['*'] }); await next(); });
+let scopes = ['*'];
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: org, orgRole: 'owner', userId: null, apiKeyId: 'profile-keys-test', scopes }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
 app.notFound((c) => c.json({ error: 'no such route', code: 'not_found' }, 404));   // as server.ts
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 
-const call = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: any }> => {
+const call = async (method: string, path: string, body?: unknown, idem = `apk-${process.pid}-${++seq}`): Promise<{ status: number; body: any }> => {
   const r = await app.request(path, {
-    method, headers: { 'content-type': 'application/json', 'idempotency-key': `apk-${process.pid}-${++seq}` },
+    method, headers: { 'content-type': 'application/json', 'idempotency-key': idem },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return { status: r.status, body: await r.json() };
@@ -134,6 +135,10 @@ dbTest('with profiles off for the org, nothing shows they exist; on again, every
       expect(row!.metadata ?? {}).not.toHaveProperty('agent_profile');
       expect(await pg`SELECT 1 FROM sandbox_secret_bindings WHERE sandbox_id = ${r.body.id}`).toHaveLength(0);
     }
+    // Nor does it reach the idempotency check: the same create with and without it is the same create.
+    const same = { template: tpl, name: `apk-${process.pid}-${++seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false };
+    const first = await call('POST', '/v1/sandboxes', { ...same, profile: name }, `apk-off-${process.pid}`);
+    expect((await call('POST', '/v1/sandboxes', same, `apk-off-${process.pid}`)).body).toMatchObject({ id: first.body.id, replayed: true });
     // One secret under two names is refused, as before profiles.
     expect((await create(twice)).body.code).toBe('duplicate_secret');
   } finally {
@@ -143,4 +148,20 @@ dbTest('with profiles off for the org, nothing shows they exist; on again, every
   expect((await call('GET', '/v1/secrets/profiles/catalog')).status).toBe(200);
   expect((await create({ profile: 'no-such-profile' })).body.code).toBe('profile_not_found');
   expect((await create({ profile: 7 })).status).not.toBe(201);
+});
+
+dbTest('a retried create replays after its profile was edited, and a key confined to one sandbox cannot edit it', async () => {
+  const name = await profile({ name: 'retry', keys: { anthropic: await secret('retry-key', ['api.anthropic.com']) } });
+  const body = { template: tpl, name: `apk-${process.pid}-${++seq}`, cpu: 1, ram_mb: 512, disk_gb: 2, wait: false, profile: name };
+  const first = await call('POST', '/v1/sandboxes', body, `apk-retry-${process.pid}`);
+  expect(first.status, JSON.stringify(first.body)).toBe(201);
+  expect((await call('PATCH', `/v1/secrets/profiles/${name}`, { agents: { 'claude-code': { model: 'claude-haiku-5-5' } } })).status).toBe(200);
+  expect((await call('POST', '/v1/sandboxes', body, `apk-retry-${process.pid}`)).body).toMatchObject({ id: first.body.id, replayed: true });
+
+  scopes = [`sandbox:${first.body.id}`, 'secrets:write'];
+  try {
+    for (const [method, path] of [['POST', ''], ['PATCH', `/${name}`], ['DELETE', `/${name}`]] as const) {
+      expect((await call(method, `/v1/secrets/profiles${path}`, { name: 'x' })).body.code).toBe('sandbox_out_of_scope');
+    }
+  } finally { scopes = ['*']; }
 });

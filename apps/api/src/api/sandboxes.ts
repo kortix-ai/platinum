@@ -5512,6 +5512,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
     // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
     const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
+    // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
+    // a create and its retry changes nothing.
+    const asSent = profile ? { ...raw } : null;
+    if (!profile) delete raw.profile;
     if (profile) {
       let expanded: Awaited<ReturnType<typeof expandProfileForCreate>>;
       try { expanded = await expandProfileForCreate(auth.orgId, profile); }
@@ -5633,7 +5637,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: c.get('runnerCreate')?.hashBody ?? raw,
+          b: c.get('runnerCreate')?.hashBody ?? asSent ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';

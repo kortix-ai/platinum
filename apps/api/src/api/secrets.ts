@@ -1060,7 +1060,7 @@ function denyRoutingEditWithoutUse(c: any, auth: AuthCtx): Response | null {
  * plaintext there (review 2026-11-16). Reads, and bind/unbind on its own
  * sandboxes, are unchanged; unconfined sessions and keys are untouched.
  */
-function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
+export function denyIfSandboxConfined(c: any, auth: AuthCtx): Response | null {
   if (scopedSandboxIds(auth.scopes).length === 0) return null;
   return c.json({ error: 'a key confined to a sandbox cannot change org secrets', code: 'sandbox_out_of_scope' }, 403);
 }
