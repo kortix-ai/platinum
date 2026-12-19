@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "fair-attach-batch",
+  "pr": 4668,
+  "commit": "6c367ac68cf32df0222d35c978eec0e23abeb21a",
+  "claim": "With PT_NET_FAIR_BATCH=1, 80 restores reaching tapup= at once on a fair-shared host wait p50 73.5 ms, max 76.4 ms, not 182.0 / 329.7 ms: their attaches share 2-3 tc runs, not 80.",
+  "metrics": [
+    {
+      "name": "tapup= of 80 restores at once, real kernel (p50 of each burst, median of 3 bursts)",
+      "unit": "ms p50",
+      "before": 182.0,
+      "after": 73.5,
+      "n_before": 240,
+      "n_after": 240,
+      "where": "local",
+      "source": "sudo PT_FAIR_NETNS_TEST=1 [PT_NET_FAIR_BATCH=1] unshare -n -m sh -c 'mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestFairShareNetnsBurst$ -test.v' (go test -c of this branch and of gh/main 2ce7e3686, same test file), kernel 6.8.0-88: 80 goroutines call setupTAPDetached (tapup=: tuntap add + up, then the fair-share attach) at once, link 1000, floor 5 as on pt-us-east-fast-1; 3 rounds, idle 16 vCPU; per burst p50 before (main) 191.6/182.0/176.9, branch with the flag unset 168.4/172.1/185.7, after 73.5/72.3/74.1"
+    },
+    {
+      "name": "slowest tapup= of 80 restores at once, real kernel (median of 3 bursts)",
+      "unit": "ms max",
+      "before": 329.7,
+      "after": 76.4,
+      "n_before": 240,
+      "n_after": 240,
+      "where": "local",
+      "source": "sudo PT_FAIR_NETNS_TEST=1 [PT_NET_FAIR_BATCH=1] unshare -n -m sh -c 'mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestFairShareNetnsBurst$ -test.v' (go test -c of this branch and of gh/main 2ce7e3686, same test file), kernel 6.8.0-88: 80 goroutines call setupTAPDetached (tapup=: tuntap add + up, then the fair-share attach) at once, link 1000, floor 5 as on pt-us-east-fast-1; 3 rounds, idle 16 vCPU; per burst max before 349.9/329.7/323.2, after 76.4/88.9/76.4"
+    },
+    {
+      "name": "tc processes run for 80 attaches at once, real kernel",
+      "unit": "runs",
+      "before": 80,
+      "after": 3,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "local",
+      "source": "sudo PT_FAIR_NETNS_TEST=1 [PT_NET_FAIR_BATCH=1] unshare -n -m sh -c 'mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestFairShareNetnsBurst$ -test.v' (go test -c of this branch and of gh/main 2ce7e3686, same test file), kernel 6.8.0-88: 80 goroutines call setupTAPDetached (tapup=: tuntap add + up, then the fair-share attach) at once, link 1000, floor 5 as on pt-us-east-fast-1; 3 rounds, idle 16 vCPU; the test wraps tcRun and counts: before 80/80/80, after 3/3/2"
+    },
+    {
+      "name": "Prod tapup= of a 100-create burst on the fair-shared US host (80 landed there)",
+      "unit": "ms p50",
+      "before": 583,
+      "after": null,
+      "n_before": 80,
+      "where": "prod",
+      "source": "journalctl -u platinum-host-agent --since '2026-12-19 01:56:25' --until '2026-12-19 01:57:30' on pt-us-east-fast-1 (40.160.19.203), [perf] restoreClone TOTAL lines of the bench-lab c100 tti-fs1a-us (benchmarks/sandbox/tti.bench.ts --iterations 100 --concurrency 100): tapup p50 583 / p90 1182 / max 1458 ms, TOTAL p50 888 ms; 12-15 before fair sharing tapup p50 5 / p90 24 ms"
+    },
+    {
+      "name": "Prod time to interactive of a 100-create burst (bench-lab, us-east), before",
+      "unit": "ms p50",
+      "before": 1715,
+      "after": null,
+      "n_before": 200,
+      "where": "prod",
+      "source": "python3 -I bin/us_runner.py run tti-fs1{a,b}-us benchmarks/sandbox/tti.bench.ts --iterations 100 --concurrency 100 --provider platinum (runner in a us-east sandbox), 2026-12-19 01:56Z/01:57Z: ttiMs median 1719 / 1713 (scores 79.09 / 78.67); create step p50 1564 / 1479, exec p50 178 / 191 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_fairshare_batch_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=5 -run 'TestFair|TestPrepareTapNetwork' ./cmd/host-agent/ (5 new tests: burst is one batch, admission in queue order, failed batch one by one, lone attach one run, off by default)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "fairBatchOn() forced false: 'TestFairAttachBurstIsOneBatch: 31 attaches ran tc 31 times, want 2'. The fallback's redirect re-check removed: 'pt-tap-3: ... RTNETLINK answers: File exists'. Its batch-size floors removed: 'pt-fair-tx floors add up to 870 Mb/s, over the 850 Mb/s budget'. Queued when off: 'the second attach waited for the third's tc run'."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vm_fairshare_netns_burst_test.go",
+      "kind": "integration",
+      "command": "sudo PT_FAIR_NETNS_TEST=1 PT_NET_FAIR_BATCH=1 unshare -n -m sh -c 'mount -t sysfs sysfs /sys && ip link set lo up && ./host-agent.test -test.run TestFairShareNetnsBurst$ -test.v' (real tc, 80 TAPs; also TestFairShareNetns with and without the flag)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With PT_NET_FAIR_BATCH=1 on gh/main's code (no batching) the burst runs tc 80 times and the test's 'did not share runs' assertion fails; every run checks all 80 guests' TX class, RX class, RX filter and ingress redirect, and the floors' sum (405 of 850 Mb/s)."
+    },
+    {
+      "id": "verify/giga/checks_fair_attach_batch.py::network.fair_share_burst_boots",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=$SCRATCH/targets.json (Dev, bench org, pt-base 2/4096/10) python3 -I giga.py run --target dev-proxy --check network.fair_share_burst_boots: PASS (run 20261219T021128-7f340b, 8 of 8 booted at once and reached the network); python3 -m unittest test_fair_attach_batch, 10 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A burst with one create refused fails ('1 of 8 creates at once failed'), and so does a guest that cannot open a TCP connection on its retry; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6c367ac68cf32df0222d35c978eec0e23abeb21a",
+      "result": "pass",
+      "detail": "On this branch: the fair-share tests pass 5x under -race (go1.26.10), go vet and gofmt clean; the full cmd/host-agent package under -race fails only TestVolSQLiteSetKeepsAWholeDatabaseAtEveryStep and TestVolSQLiteSetIgnoresAnonymousDescriptorsButHoldsOpenFileInodes, which fail the same way on gh/main on this machine; 1812 giga unit tests pass; two rounds of independent review, findings applied.",
+      "source": "GOTOOLCHAIN=go1.26.10 go test -race -timeout 18m -count=1 ./cmd/host-agent/; cd verify/giga && python3 -m unittest discover -p 'test_*.py'"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod tapup= and burst time to interactive with PT_NET_FAIR_BATCH=1",
+      "why": "needs this release on the fair-shared US host and the env line there; this PR makes no Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    },
+    {
+      "what": "dynamic test of the batched path on the load lane",
+      "why": "the lane's hosts run without fair sharing (no PT_NET_FAIR_LINK_MBPS), so network.fair_share_burst_boots proves the same burst on the plain path there; the batched path is proven by the kernel test above"
+    }
+  ],
+  "rollback": "Remove PT_NET_FAIR_BATCH=1 from /etc/platinum/host.env and restart platinum-host-agent: every attach runs its own tc again, as before; or revert this change.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/vm_fairshare.go",
+    "hosts/host-agent/cmd/host-agent/vm_fairshare_batch_test.go",
+    "hosts/host-agent/cmd/host-agent/vm_fairshare_netns_burst_test.go",
+    "verify/giga/checks_fair_attach_batch.py"
+  ]
+}
