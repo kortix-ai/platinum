@@ -21,6 +21,7 @@ import { db, dbControl, sql, preflightDB, sqlControl, startPoolMonitor } from '.
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
+import { s3FallbackMetricsLines } from './s3';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
 import { generateOpenApi } from './openapi/generate';
@@ -3433,6 +3434,8 @@ app.get('/metrics', async (c) => {
     // The CAPTCHA solver's balance and refusals (browsers/captcha.ts).
     ...captchaMetricsLines(),
     ...conflictCopyMetricsLines(),
+    // Reads served by a bucket move's old store (s3.ts read fallback); absent unless PT_S3_FALLBACK_* is set.
+    ...s3FallbackMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
     ...userAgentMetricsLines(),

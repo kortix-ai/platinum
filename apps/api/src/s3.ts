@@ -86,13 +86,236 @@ export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 
   return signed.url.toString();
 }
 
-export function makeClient(cfg: S3Cfg): any {
+function bunClient(cfg: S3Cfg): any {
   return new (Bun as any).S3Client({
     bucket: cfg.bucket,
     endpoint: cfg.endpoint,
     region: cfg.region,
     accessKeyId: cfg.access,
     secretAccessKey: cfg.secret,
+  });
+}
+
+/**
+ * A Bun S3Client for `cfg`. On the configured store, with a read fallback
+ * set (below), a read that answers "no such key" is asked again of the store
+ * the bucket moved from; everything else is the plain client.
+ */
+export function makeClient(cfg: S3Cfg): any {
+  const client = bunClient(cfg);
+  const fb = readFallbackFor(cfg);
+  return fb ? withReadFallback(client, fb) : client;
+}
+
+/** S3 said the object (or the bucket) is not there, as opposed to failing to answer. */
+export function isNotFound(e: any): boolean {
+  const code = String(e?.code ?? e?.name ?? '');
+  const msg = String(e?.message ?? '');
+  return code === 'NoSuchKey' || code === 'ENOENT' || code === 'NotFound' || /404|NoSuchKey|not found/i.test(msg);
+}
+
+// ── read fallback: a bucket moving between providers ─────────────────────
+//
+// What it is for: moving a bucket to another provider under the same name and
+// key layout (US prod, 2026-12: copy everything, then point PT_S3_ENDPOINT at
+// the new store). An object written to the old store in the minutes before the
+// flip, or not copied yet, is not on the new one, and several readers here
+// take a 404 as final: proveBackupObject's 'missing' tells a tenant the backup
+// was purged. With PT_S3_FALLBACK_{ENDPOINT,ACCESS_KEY,SECRET_KEY} (and
+// optionally _REGION) set, an object read on the configured store that answers
+// "no such key" is asked again of the old store: same bucket name, same key.
+// Only clients on the configured endpoint are wrapped; the peer region's
+// (PT_S3_PEER_*) and any other store never are. A miss now costs a second
+// round trip, to the old store.
+//
+// Reads only: get, range get, stat/HEAD, exists, size, stream. A write, delete,
+// list, copy, multipart call or presigned URL goes to the configured store
+// alone. From the flip on it is the one store of record: a write or delete that
+// reached the old store would be lost, or resurrected by the final copy, and a
+// merged listing would hand a sweep keys it cannot delete. Only a not-found
+// answer falls back; a 503, 403 or timeout surfaces as it always did. When the
+// old store says not found too, the caller gets the configured store's answer;
+// when it fails any other way, that failure: absence is not proven.
+//
+// A "present" answer can now come from the old store. A reaper that deletes Y
+// because X exists (a backup behind its archive) may act on an X that is only
+// there, so the final copy pass must finish before the old store is retired.
+//
+// TEMPORARY. Remove this block, its use in makeClient and api/workerStorage.ts,
+// and the four env vars once platinum_s3_fallback_hits_total has not moved for
+// 72 h on every control plane that sets them. Unset the vars before the old
+// store goes away: with it unreachable, every miss would fail instead.
+
+const sameEndpoint = (a: string, b: string) =>
+  withScheme(a.trim()).replace(/\/+$/, '').toLowerCase() === withScheme(b.trim()).replace(/\/+$/, '').toLowerCase();
+
+/**
+ * The store the configured bucket moved from, or null when no fallback is set.
+ * Bucket and prefix are the configured store's: only the endpoint and the
+ * credentials differ. A fallback naming the configured endpoint is no fallback.
+ */
+export function fallbackS3Cfg(): S3Cfg | null {
+  const endpoint = process.env.PT_S3_FALLBACK_ENDPOINT?.trim();
+  const access = process.env.PT_S3_FALLBACK_ACCESS_KEY;
+  const secret = process.env.PT_S3_FALLBACK_SECRET_KEY;
+  if (!endpoint || !access || !secret) return null;
+  const primary = s3Cfg();
+  if (!primary || sameEndpoint(endpoint, primary.endpoint)) return null;
+  return {
+    bucket: primary.bucket,
+    endpoint: withScheme(endpoint).replace(/\/+$/, ''),
+    access, secret,
+    region: process.env.PT_S3_FALLBACK_REGION ?? 'us-east-1',
+    prefix: primary.prefix,
+  };
+}
+
+/**
+ * Where a not-found read of `cfg`'s bucket is asked again: the fallback store,
+ * same bucket name. Null unless a fallback is set, `cfg` is on the configured
+ * endpoint, and its bucket is not the peer region's.
+ */
+export function readFallbackFor(cfg: S3Cfg): S3Cfg | null {
+  const fb = fallbackS3Cfg();
+  const primary = s3Cfg();
+  if (!fb || !primary || !sameEndpoint(cfg.endpoint, primary.endpoint)) return null;
+  const peer = peerS3Cfg();
+  if (peer && peer.bucket === cfg.bucket && peer.bucket !== primary.bucket) return null;
+  return { ...fb, bucket: cfg.bucket, prefix: cfg.prefix };
+}
+
+let fallbackHits = 0;
+/** Reads the configured store did not have and the fallback did, since boot. */
+export function s3FallbackHits(): number { return fallbackHits; }
+/** Counts one; logs the first 50, then every 1000th, so a miss storm cannot flood the log. */
+export function noteS3FallbackHit(op: string, bucket: string, key: string): void {
+  fallbackHits++;
+  if (fallbackHits <= 50 || fallbackHits % 1000 === 0) console.warn(`[s3] fallback hit ${op} ${bucket}/${key} (${fallbackHits} since boot)`);
+}
+/** For /metrics: nothing unless a fallback is configured. */
+export function s3FallbackMetricsLines(): string[] {
+  if (!fallbackS3Cfg()) return [];
+  return [
+    `# HELP platinum_s3_fallback_hits_total Object reads the configured store answered not-found and the fallback store (PT_S3_FALLBACK_*) served, since boot. Flat for 72 h means the fallback can go.`,
+    `# TYPE platinum_s3_fallback_hits_total counter`,
+    `platinum_s3_fallback_hits_total ${fallbackHits}`,
+  ];
+}
+
+/**
+ * For code that signs its own GET/HEAD of one object (api/workerStorage.ts):
+ * `res` is the configured store's answer and `send(c)` repeats the request
+ * against store `c`. A 404 is asked of the fallback, whose answer replaces it
+ * unless that is a 404 too. A send that throws throws here, as the first would.
+ */
+export async function readFallbackResponse(cfg: S3Cfg, op: string, key: string, res: Response, send: (c: S3Cfg) => Promise<Response>): Promise<Response> {
+  if (res.status !== 404) return res;
+  const fb = readFallbackFor(cfg);
+  if (!fb) return res;
+  let alt: Response;
+  try { alt = await send(fb); } catch (e) { await res.body?.cancel().catch(() => {}); throw e; }
+  if (alt.status === 404) { await alt.body?.cancel().catch(() => {}); return res; }
+  await res.body?.cancel().catch(() => {});
+  if (alt.status < 400) noteS3FallbackHit(op, cfg.bucket, key);
+  return alt;
+}
+
+/** The fallback store has nothing under that name either. NoSuchBucket: it never had this bucket. */
+const fallbackAbsent = (e: any) => isNotFound(e) || /NoSuchBucket/.test(String(e?.code ?? ''));
+
+async function readOr<T>(op: string, bucket: string, key: string, primary: () => Promise<T>, fallback: () => Promise<T>): Promise<T> {
+  try {
+    return await primary();
+  } catch (e) {
+    if (!isNotFound(e)) throw e;
+    let v: T;
+    try { v = await fallback(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
+    noteS3FallbackHit(op, bucket, key);
+    return v;
+  }
+}
+
+async function existsOr(bucket: string, key: string, primary: () => Promise<boolean>, fallback: () => Promise<boolean>): Promise<boolean> {
+  if (await primary()) return true;
+  let found: boolean;
+  try { found = await fallback(); } catch (e2) { if (fallbackAbsent(e2)) return false; throw e2; }
+  if (found) noteS3FallbackHit('exists', bucket, key);
+  return found;
+}
+
+/**
+ * The primary's stream, or, when its first read says not found, the
+ * fallback's. A not-found comes before any byte, so nothing is sent twice.
+ */
+function streamOr(bucket: string, key: string, primary: any, fallback: () => any): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  return new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      let r: Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>;
+      if (reader) {
+        r = await reader.read();
+      } else {
+        reader = primary.stream().getReader();
+        try {
+          r = await reader!.read();
+        } catch (e) {
+          if (!isNotFound(e)) throw e;
+          reader = fallback().stream().getReader();
+          try { r = await reader!.read(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
+          noteS3FallbackHit('stream', bucket, key);
+        }
+      }
+      if (r.done) ctrl.close(); else ctrl.enqueue(r.value);
+    },
+    cancel(reason) { return reader?.cancel(reason); },
+  }, { highWaterMark: 0 });
+}
+
+const FILE_READS = new Set(['arrayBuffer', 'text', 'json', 'bytes', 'stat']);
+const CLIENT_READS = new Set(['stat', 'size']);
+/** Per-call options that name another store: such a call is not ours to redirect. */
+const pinsStore = (o: any) => !!(o && (o.endpoint || o.accessKeyId || o.secretAccessKey || o.sessionToken));
+const passThrough = (target: any, prop: string | symbol) => {
+  const v = Reflect.get(target, prop, target);
+  return typeof v === 'function' ? v.bind(target) : v;
+};
+
+/** An S3File (or a slice of one) whose reads fall back; every other member is the file's own. */
+function fileWithFallback(file: any, fallback: () => any, bucket: string, key: string): any {
+  return new Proxy(file, {
+    get(target, prop) {
+      if (prop === 'slice') return (...a: any[]) => fileWithFallback(target.slice(...a), () => fallback().slice(...a), bucket, key);
+      if (prop === 'exists') return () => existsOr(bucket, key, () => target.exists(), () => fallback().exists());
+      if (prop === 'stream') return () => streamOr(bucket, key, target, fallback);
+      if (typeof prop === 'string' && FILE_READS.has(prop)) return () => readOr(prop, bucket, key, () => target[prop](), () => fallback()[prop]());
+      return passThrough(target, prop);
+    },
+  });
+}
+
+/** `client` with its reads falling back to `fb` (see the block above). Writes, deletes, lists and presign are the client's own. */
+function withReadFallback(client: any, fb: S3Cfg): any {
+  let fbClient: any = null;
+  const fallback = () => (fbClient ??= bunClient(fb));
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'file') {
+        return (key: string, opts?: any) => pinsStore(opts)
+          ? target.file(key, opts)
+          : fileWithFallback(target.file(key, opts), () => fallback().file(key, opts), opts?.bucket ?? fb.bucket, key);
+      }
+      if (prop === 'exists') {
+        return (key: string, opts?: any) => pinsStore(opts)
+          ? target.exists(key, opts)
+          : existsOr(opts?.bucket ?? fb.bucket, key, () => target.exists(key, opts), () => fallback().exists(key, opts));
+      }
+      if (typeof prop === 'string' && CLIENT_READS.has(prop)) {
+        return (key: string, opts?: any) => pinsStore(opts)
+          ? target[prop](key, opts)
+          : readOr(prop, opts?.bucket ?? fb.bucket, key, () => target[prop](key, opts), () => fallback()[prop](key, opts));
+      }
+      return passThrough(target, prop);
+    },
   });
 }
 

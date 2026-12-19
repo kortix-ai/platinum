@@ -76,7 +76,11 @@
    "PT_S3_PEER_ENDPOINT": "multi-region wiring: the lane is one region",
    "PT_S3_PEER_PREFIX": "multi-region wiring: the lane is one region",
    "PT_S3_PEER_REGION": "multi-region wiring: the lane is one region",
-   "PT_S3_PEER_SECRET_KEY": "multi-region wiring: the lane is one region"
+   "PT_S3_PEER_SECRET_KEY": "multi-region wiring: the lane is one region",
+   "PT_S3_FALLBACK_ACCESS_KEY": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_ENDPOINT": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_REGION": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_SECRET_KEY": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)"
   }
  },
  "prod_only": {
@@ -126,7 +130,11 @@
    "PT_ACCESS_EMAIL": "signup and login email domain of the public site; the lane has no web front end",
    "PT_COOKIE_DOMAIN": "cookie domain of the public site; the lane has no web front end",
    "PT_SIGNUP_DOMAIN_ALLOWLIST": "public signups; the lane has no signups",
-   "PT_PTXP_LINK_SECRET": "ptxp share links, a prod-only surface"
+   "PT_PTXP_LINK_SECRET": "ptxp share links, a prod-only surface",
+   "PT_S3_FALLBACK_ACCESS_KEY": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_ENDPOINT": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_REGION": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)",
+   "PT_S3_FALLBACK_SECRET_KEY": "bucket move: the store the US bucket moved from, a read fallback on that region's control plane until it is retired (apps/api/src/s3.ts)"
   },
   "agent": {
    "PT_SENTRY_DSN": "credential for an external provider the lane never calls (payments, email, OAuth, inference vendors, error reporting)",

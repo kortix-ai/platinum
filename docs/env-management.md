@@ -173,6 +173,7 @@ unaffected. Keys that belong there, and only these:
 | `PT_DB_POOL_MIN`, `PT_DB_POOL_MAX`, `PT_DB_POOL_GLOBAL_MAX` | regional connection budget | sized for that database and CP count |
 | `PT_S3_ENDPOINT` `PT_S3_REGION` `PT_S3_BUCKET` `PT_S3_ACCESS_KEY` `PT_S3_SECRET_KEY` | the US object store | templates and snapshots must not cross the Atlantic |
 | `PT_S3_PREFIX`, `PT_S3_PEER_*` | regional namespace and home object store | regional objects and explicit template replication |
+| `PT_S3_FALLBACK_ENDPOINT` `PT_S3_FALLBACK_REGION` `PT_S3_FALLBACK_ACCESS_KEY` `PT_S3_FALLBACK_SECRET_KEY` | unset, except during a bucket move: the store the bucket moved from | an object read the new store answers not-found is asked there, same bucket and key; writes, deletes and listings never are (`apps/api/src/s3.ts`). Remove once `platinum_s3_fallback_hits_total` has not moved for 72 h, and before the old store is retired |
 | `PT_PUBLIC_API_URL` | `https://us-east.api.platinum.dev` | the origin hosts in this region are told to poll |
 | `PT_CP_PEER_ORIGINS` | `eu-west=https://api.platinum.dev,us-east=https://us-east.api.platinum.dev` | where a wake for a foreign host is sent |
 | `PT_VSOCK_PROXY_CA`, `PT_VSOCK_PROXY_TOKEN` | regional host trust configuration | preserve the local trust bundle and host RPC identity |
