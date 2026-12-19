@@ -198,7 +198,9 @@ function appUrl(slug: string): string {
   const domain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
   if (!domain) return '';
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
-  const scheme = publicPort === 80 ? 'http' : 'https';
+  // Browsers treat *.localhost as loopback and nothing terminates TLS there.
+  const loopback = domain === 'localhost' || domain.endsWith('.localhost');
+  const scheme = publicPort === 80 || loopback ? 'http' : 'https';
   const suffix = publicPort === 443 || publicPort === 80 ? '' : `:${publicPort}`;
   return `${scheme}://${slug}.apps.${domain}${suffix}/`;
 }
