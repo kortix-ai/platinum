@@ -14,6 +14,7 @@
 // control plane cannot reach says nothing about the app, so it changes nothing.
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { appHost } from '../appDomain';
+import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
@@ -186,5 +187,6 @@ let started = false;
 export function startAppsMonitor(isLeader: () => boolean): void {
   if (started) return;
   started = true;
-  setInterval(() => { if (isLeader()) void monitorPass().catch((e) => console.warn(`[apps] monitor: ${e?.message ?? e}`)); }, HEALTH.everyMs).unref?.();
+  // Off, an app's URL answers nothing (sandboxProxy.ts lookupAppRoute), so there is nothing to keep up.
+  setInterval(() => { if (isLeader() && cfgBool(K.APPS_ENABLED)) void monitorPass().catch((e) => console.warn(`[apps] monitor: ${e?.message ?? e}`)); }, HEALTH.everyMs).unref?.();
 }
