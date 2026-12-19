@@ -54,7 +54,7 @@ process.env.PT_CHATGPT_AUTH_URL = `http://127.0.0.1:${fake.port}`;
 const { Hono } = await import('hono');
 const { DB_READY, dbTest, intPg } = await import('../../test/integration');
 const { makeOrg, makeHost, makeTemplate, cleanupOrg } = await import('../../test/factories');
-const { K, __setConfigValueForTest } = await import('../../config');
+const { K, __setConfigValueForTest, chatgptSignInEnabled } = await import('../../config');
 const { chatgptLoginRoute } = await import('../../api/chatgptLogin');
 const { agentProfilesRoute } = await import('../../api/agentProfiles');
 const { secretsRoute } = await import('../../api/secrets');
@@ -76,6 +76,7 @@ app.route('/v1/secrets/profiles', chatgptLoginRoute);
 app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
+app.notFound((c) => c.json({ error: 'no such route', code: 'not_found' }, 404));   // as server.ts
 app.onError((e, c) => c.json({ error: String(e) }, 500));
 const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
   const r = await app.request(path, { method, headers: { 'content-type': 'application/json', ...headers }, ...(body ? { body: JSON.stringify(body) } : {}) });
@@ -112,10 +113,12 @@ beforeAll(async () => {
     metadata = ${pg.json({ s3Configured: true, netPolicyV: 2, cpu_used_pct: 1, mem_used_pct: 1, load1: 0 })} WHERE id = ${host}`;
   __setConfigValueForTest(K.BILLING_ENFORCED, false);
   __setConfigValueForTest('flags.chatgpt_sign_in', true);
+  __setConfigValueForTest('flags.agent_profiles', true);
   profile = (await call('POST', P, { name: 'team' })).body.id;
 });
 afterAll(async () => {
   fake.stop(true);
+  __setConfigValueForTest('flags.agent_profiles', false);
   __setConfigValueForTest('flags.chatgpt_sign_in', false);
   if (!DB_READY) return pg.end();
   await flushAudit();
@@ -308,4 +311,16 @@ dbTest('off, the providers are not listed, cannot be connected, and a create goe
   expect((await call('POST', `${P}/${profile}/chatgpt`)).body.code).toBe('chatgpt_sign_in_off');
   expect(await expandForCreate(org, 'team')).toMatchObject({ secrets: [], chatgpt: [] });
   __setConfigValueForTest('flags.chatgpt_sign_in', true);
+});
+
+dbTest('ChatGPT sign-in needs agent profiles too: without them its routes do not exist, whatever its own flag says', async () => {
+  __setConfigValueForTest('flags.agent_profiles', false);
+  try {
+    expect(chatgptSignInEnabled(org)).toBe(false);
+    for (const [method, path] of [['GET', `${P}/chatgpt-logins`], ['POST', `${P}/${profile}/chatgpt`], ['POST', `${P}/${profile}/chatgpt/x`]] as const) {
+      const r = await call(method, path);
+      expect({ path, ...r }).toEqual({ path, status: 404, body: { error: 'no such route', code: 'not_found' } });
+    }
+  } finally { __setConfigValueForTest('flags.agent_profiles', true); }
+  expect((await call('GET', `${P}/chatgpt-logins`)).status).toBe(200);
 });

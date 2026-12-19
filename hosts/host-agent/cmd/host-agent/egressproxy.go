@@ -1209,7 +1209,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		hygiene := credentialDest(credentialHost, sticky, host, port)
 		wantsContinue := false
 		// Read before sanitizeArmedRequest removes the headers that say so.
-		wantsWebsocket := hygiene && isWebsocketHandshake(req)
+		wantsWebsocket := hygiene && chatgptHosts[host] && isWebsocketHandshake(req)
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
@@ -1281,6 +1281,8 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			// instead of sending the origin a bare GET: its 404 or 405 reads as a
 			// fault worth retrying, and 426 reads as "use plain HTTP". Codex
 			// falls back at once on 426 and retries about 6 s on a 405.
+			// ChatGPT's hosts only: on any other, a handshake goes on as the bare
+			// GET it always was, and the guest sees the origin's answer.
 			proxyLog(ent, "websocket-refused", host, dst, "")
 			writeProxyError(bw, http.StatusUpgradeRequired,
 				fmt.Sprintf("websocket to %q is not available: this sandbox's policy sends a secret to this host, use HTTPS requests", host))

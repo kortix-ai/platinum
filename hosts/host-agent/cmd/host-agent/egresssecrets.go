@@ -1100,6 +1100,10 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 
 // ── request hygiene on an armed connection ──────────────────────────────────
 
+// chatgptHosts are the hosts a ChatGPT login is for (the control plane's
+// agentProfiles/catalog.ts), where Codex tries a WebSocket first.
+var chatgptHosts = map[string]bool{"chatgpt.com": true, "us.chatgpt.com": true}
+
 // isWebsocketHandshake reports whether req opens a WebSocket: both the Upgrade
 // token and the Connection option that makes it apply (RFC 6455 §4.1).
 func isWebsocketHandshake(req *http.Request) bool {

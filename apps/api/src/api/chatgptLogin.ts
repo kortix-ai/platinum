@@ -9,7 +9,8 @@ import { chatgptSignInEnabled } from '../config';
 import { findProfile, type ProfileRow } from '../agentProfiles/service';
 import { ChatgptAuthError } from '../agentProfiles/chatgpt/openai';
 import { loginsOf, pollSignIn, publicLogin, startSignIn } from '../agentProfiles/chatgpt/service';
-import { denyIfSandboxConfined, denyUnlessManager, handle, SecretInputError } from './secrets';
+import { handle } from './agentProfiles';
+import { denyIfSandboxConfined, denyUnlessManager, SecretInputError } from './secrets';
 
 async function target(c: any): Promise<{ deny: Response } | { deny: null; profile: ProfileRow }> {
   const auth = c.get('auth') as AuthCtx;
