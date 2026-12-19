@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/minio/minio-go/v7/pkg/signer"
 )
@@ -46,6 +47,14 @@ import (
 // fallback holds and the primary lacks, and the fallback stays configured
 // until FallbackHits stops moving. Remove the env then (one more host roll);
 // this is migration scaffolding, not a replication feature.
+//
+// A fallback that cannot answer (transport error, 403, 5xx) yields a synthetic
+// 424 ReadFallbackFailed: not retried by minio (no request storm against a
+// dead old store), no region header or body of the old store's (minio would
+// cache that region for the primary bucket when PT_S3_REGION is empty), and
+// no wording a caller reads as "absent". Five failures in a row open a 15 s
+// breaker that answers 424 without asking. Not covered: the cell storage
+// gateway (cell_s3_forward.go) signs its own requests; US runs no cells.
 
 // FallbackConfig is the store a 404 read retries against. The bucket is the
 // primary's: a move keeps the name.
@@ -68,12 +77,30 @@ func fallbackFromEnv() FallbackConfig {
 	}
 }
 
-// fallbackHits counts reads the fallback answered, process-wide.
-var fallbackHits atomic.Uint64
+// fallbackHits counts reads the fallback answered, process-wide;
+// fallbackFails the reads it could not answer.
+var (
+	fallbackHits  atomic.Uint64
+	fallbackFails atomic.Uint64
+)
 
 // FallbackHits is how many object reads the fallback store has answered since
 // the process started. While it still moves, the copy is not complete.
 func FallbackHits() uint64 { return fallbackHits.Load() }
+
+// FallbackFailures is how many reads the fallback could not answer.
+func FallbackFailures() uint64 { return fallbackFails.Load() }
+
+// fallbackSummaryEvery is how often a summary line is logged while the counts
+// move: the per-hit line goes quiet after fallbackLogFirst, so "no hits for
+// 72 h" is read from these lines (they stop when nothing moves).
+const fallbackSummaryEvery = 10 * time.Minute
+
+// breakerAfter consecutive failures open the breaker for breakerOpen.
+const (
+	breakerAfter = 5
+	breakerOpen  = 15 * time.Second
+)
 
 // fallbackLogFirst / fallbackLogEvery rate-limit the per-hit log line: a miss
 // storm (a prefix that was never copied) must not flood the journal.
@@ -95,6 +122,9 @@ type fallbackTransport struct {
 	fbHost      string
 	fbScheme    string
 	fb          FallbackConfig
+
+	consecFails atomic.Int32
+	openUntil   atomic.Int64 // unix nanos; the breaker answers 424 until then
 }
 
 func newFallbackTransport(base http.RoundTripper, cfg Config, primaryHost string) (*fallbackTransport, error) {
@@ -118,7 +148,27 @@ func newFallbackTransport(base http.RoundTripper, cfg Config, primaryHost string
 	}
 	fb := cfg.Fallback
 	fb.Region = region
-	return &fallbackTransport{base: base, bucket: cfg.Bucket, primaryHost: primaryHost, fbHost: fbHost, fbScheme: scheme, fb: fb}, nil
+	return &fallbackTransport{base: base, bucket: cfg.Bucket, primaryHost: stripDefaultPort(primaryHost), fbHost: fbHost, fbScheme: scheme, fb: fb}, nil
+}
+
+// stripDefaultPort drops :443 and :80: minio leaves them out of the request's
+// host, so "s3.example:443" in PT_S3_ENDPOINT must still match it.
+func stripDefaultPort(h string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(h, ":443"), ":80")
+}
+
+// startFallbackSummary logs the counts every fallbackSummaryEvery while they move.
+func startFallbackSummary() {
+	go func() {
+		var lastH, lastF uint64
+		for range time.Tick(fallbackSummaryEvery) {
+			h, f := FallbackHits(), FallbackFailures()
+			if h != lastH || f != lastF {
+				log.Printf("[s3] fallback summary: hits=%d (+%d) failures=%d (+%d) in the last %s", h, h-lastH, f, f-lastF, fallbackSummaryEvery)
+				lastH, lastF = h, f
+			}
+		}
+	}()
 }
 
 // objectPath returns the request's path in path-style form (/<bucket>/<key>)
@@ -130,7 +180,7 @@ func (t *fallbackTransport) objectPath(req *http.Request) (path, rawPath string,
 	if req.URL.RawQuery != "" {
 		return "", "", false
 	}
-	host := req.URL.Host
+	host := stripDefaultPort(req.URL.Host)
 	switch {
 	case strings.EqualFold(host, t.primaryHost):
 		pre := "/" + t.bucket + "/"
@@ -153,7 +203,37 @@ func (t *fallbackTransport) objectPath(req *http.Request) (path, rawPath string,
 // there (or is a definite answer about an existing object: a failed
 // precondition, a range past its end).
 func fallbackFound(status int) bool {
-	return (status >= 200 && status < 400) || status == http.StatusPreconditionFailed || status == http.StatusRequestedRangeNotSatisfiable
+	switch status {
+	case http.StatusOK, http.StatusPartialContent, http.StatusNotModified,
+		http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
+		return true
+	}
+	return false
+}
+
+// fallbackFailed is the answer for a read the fallback could not settle: a
+// status minio neither retries nor reads a region from, and a body with no
+// "absent" wording (hosts.ts PERMANENT_SNAPSHOT_FETCH_FAILURE).
+func (t *fallbackTransport) fallbackFailed(req *http.Request, path, why string) *http.Response {
+	n := fallbackFails.Add(1)
+	if n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
+		log.Printf("[s3] fallback failure #%d: %s %s on %s: %s (answered 424, not as absent)", n, req.Method, path, t.fbHost, why)
+	}
+	if t.consecFails.Add(1) >= breakerAfter {
+		t.openUntil.Store(time.Now().Add(breakerOpen).UnixNano())
+	}
+	body := []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ReadFallbackFailed</Code><Message>the object is absent from the primary store and the read fallback store could not answer: " + why + "</Message></Error>")
+	if req.Method == http.MethodHead {
+		body = nil
+	}
+	return &http.Response{
+		Status: "424 Failed Dependency", StatusCode: http.StatusFailedDependency,
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header:        http.Header{"Content-Type": {"application/xml"}},
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       req,
+	}
 }
 
 func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -169,6 +249,10 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		resp.ContentLength = int64(len(body))
 		return resp
+	}
+
+	if time.Now().UnixNano() < t.openUntil.Load() {
+		return t.fallbackFailed(req, path, "breaker open after repeated failures"), nil
 	}
 
 	freq := req.Clone(req.Context())
@@ -192,23 +276,27 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if ferr != nil {
 		// The fallback could not be asked. That is not "absent": a 404 here
 		// would become a permanent snapshot failure for an object the old
-		// store may well hold. Surface the transport error (minio retries it).
-		log.Printf("[s3] fallback %s %s: %v (returned as an error, not as the primary's 404)", req.Method, path, ferr)
-		return nil, fmt.Errorf("s3 read-fallback to %s: %w", t.fbHost, ferr)
+		// store may well hold.
+		if req.Context().Err() != nil {
+			return nil, ferr // the caller gave up; not the fallback's failure
+		}
+		return t.fallbackFailed(req, path, "transport error"), nil
 	}
 	if fresp.StatusCode == http.StatusNotFound {
 		// Absent from both: the primary's answer, exactly as without a fallback.
 		io.Copy(io.Discard, io.LimitReader(fresp.Body, maxErrorBody))
 		fresp.Body.Close()
+		t.consecFails.Store(0)
 		return primary404(), nil
 	}
 	if !fallbackFound(fresp.StatusCode) {
-		// 403, 5xx…: the fallback's own error, for the same reason as above
-		// (a 503 is retried by minio; nothing reads it as NoSuchKey).
-		log.Printf("[s3] fallback %s %s: status %d (returned as is)", req.Method, path, fresp.StatusCode)
-		fresp.Request = req
-		return fresp, nil
+		// 403, 5xx, 3xx…: never handed back as is (its region header or body
+		// would reach minio's region cache and the callers' error matching).
+		io.Copy(io.Discard, io.LimitReader(fresp.Body, maxErrorBody))
+		fresp.Body.Close()
+		return t.fallbackFailed(req, path, fmt.Sprintf("status %d", fresp.StatusCode)), nil
 	}
+	t.consecFails.Store(0)
 	n := fallbackHits.Add(1)
 	if n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
 		log.Printf("[s3] fallback hit #%d: %s %s answered %d by %s", n, req.Method, path, fresp.StatusCode, t.fbHost)

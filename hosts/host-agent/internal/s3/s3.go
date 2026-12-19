@@ -67,6 +67,10 @@ type Client struct {
 	mc  *minio.Client
 }
 
+// fallbackSummaryOnce starts the fallback summary logger for the first client
+// that turns a fallback on (several clients share the process counters).
+var fallbackSummaryOnce sync.Once
+
 func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
 		return nil, errors.New("s3: not configured (PT_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
@@ -92,6 +96,7 @@ func New(cfg Config) (*Client, error) {
 			log.Printf("[s3] read-fallback NOT active: %v", ferr)
 		} else {
 			log.Printf("[s3] read-fallback active: object reads that %s answers 404 retry on %s", endpoint, ft.fbHost)
+			fallbackSummaryOnce.Do(startFallbackSummary)
 			rt = ft
 		}
 	}

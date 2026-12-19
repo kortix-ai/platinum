@@ -29,6 +29,18 @@ import { db } from '../db/client';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
+/**
+ * A request the bucket move's read fallback (../s3.ts) may repeat on the old
+ * store: a plain GET/HEAD of one object. Not a listing, a multipart call, or a
+ * versionId read (version ids are the store's own: the old one would 400 or
+ * 404 on ours). Response-header overrides and partNumber are plain reads.
+ */
+export function readFallbackEligible(method: string, key: string | null | undefined, q: URLSearchParams): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (!key) return false;
+  return [...q.keys()].every((k) => k === 'partNumber' || k === 'x-id' || k.startsWith('response-'));
+}
+
 const XML_RESPONSE_MAX = 8 << 20;
 const SMALL_BODY_MAX = 1 << 20;
 // Object bodies up to this size are sent whole, with their exact length.
@@ -260,8 +272,7 @@ async function serveWorkerStorage(req: Request): Promise<Response> {
     };
     // A plain object GET/HEAD (no multipart or listing parameter): the one
     // request a bucket move's read fallback may repeat on the old store (../s3.ts).
-    const objectRead = (req.method === 'GET' || req.method === 'HEAD') && !!scopedKey
-      && [...outQ.keys()].every((k) => k === 'versionId' || k === 'partNumber' || k === 'x-id' || k.startsWith('response-'));
+    const objectRead = readFallbackEligible(req.method, scopedKey, outQ);
     const signed = await sign(cfg);
     let upstream: Response;
     try {

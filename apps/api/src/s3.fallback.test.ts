@@ -238,3 +238,41 @@ test('/metrics carries the hit counter only while a fallback is configured', () 
   unsetFallback();
   expect(s3.s3FallbackMetricsLines()).toEqual([]);
 });
+
+test('a primary error page that mentions "404 not found" is not a missing object: no fallback', async () => {
+  old.objects.set('err.json', enc('old copy'));
+  primary.fault = () => new Response('<html>404 not found page</html>', { status: 403 });
+  const before = hits();
+  let err: any = null;
+  try { await client().file('err.json').text(); } catch (e) { err = e; }
+  expect(err).not.toBeNull();
+  expect(hits()).toBe(before);
+  expect(old.requests.length).toBe(0);
+});
+
+test('readFallbackResponse: a fallback that fails (403, 5xx, redirect) is a 502, never the old store\'s answer, never a hit', async () => {
+  const cfg = s3.s3Cfg()!;
+  for (const status of [403, 503, 301]) {
+    const before = hits();
+    const res = await s3.readFallbackResponse(cfg, 'GET', 'k', new Response('nope', { status: 404 }),
+      async () => new Response('<Error><Code>AccessDenied</Code><Region>elsewhere</Region></Error>', { status, headers: { 'x-amz-bucket-region': 'elsewhere' } }));
+    expect(res.status).toBe(502);
+    expect(res.headers.get('x-amz-bucket-region')).toBeNull();
+    expect(await res.text()).toContain('ReadFallbackFailed');
+    expect(hits()).toBe(before);
+  }
+});
+
+test('worker storage repeats only plain object reads on the old store', async () => {
+  const { readFallbackEligible } = await import('./api/workerStorage');
+  const q = (s: string) => new URLSearchParams(s);
+  const yes: Array<[string, string, string]> = [
+    ['GET', 'w/a.json', ''], ['HEAD', 'w/a.json', ''], ['GET', 'w/a.json', 'response-content-type=text/plain'], ['GET', 'w/a.json', 'partNumber=1'],
+  ];
+  const no: Array<[string, string, string]> = [
+    ['PUT', 'w/a.json', ''], ['DELETE', 'w/a.json', ''], ['POST', 'w/a.json', 'uploads'],
+    ['GET', 'w/a.json', 'uploadId=1'], ['GET', 'w/a.json', 'versionId=abc'], ['GET', '', 'list-type=2&prefix=w/'], ['GET', 'w/a.json', 'acl'],
+  ];
+  for (const [m, k, qs] of yes) expect(`${m} ${k}?${qs} ${readFallbackEligible(m, k, q(qs))}`).toBe(`${m} ${k}?${qs} true`);
+  for (const [m, k, qs] of no) expect(`${m} ${k}?${qs} ${readFallbackEligible(m, k, q(qs))}`).toBe(`${m} ${k}?${qs} false`);
+});

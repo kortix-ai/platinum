@@ -216,18 +216,34 @@ export async function readFallbackResponse(cfg: S3Cfg, op: string, key: string, 
   try { alt = await send(fb); } catch (e) { await res.body?.cancel().catch(() => {}); throw e; }
   if (alt.status === 404) { await alt.body?.cancel().catch(() => {}); return res; }
   await res.body?.cancel().catch(() => {});
-  if (alt.status < 400) noteS3FallbackHit(op, cfg.bucket, key);
-  return alt;
+  if (fallbackFound(alt.status)) { noteS3FallbackHit(op, cfg.bucket, key); return alt; }
+  // 403, 5xx, a redirect: absence is not proven, and the old store's own error
+  // (its region, its wording) is not the caller's business. A plain 502.
+  await alt.body?.cancel().catch(() => {});
+  return new Response(
+    '<?xml version="1.0" encoding="UTF-8"?><Error><Code>ReadFallbackFailed</Code><Message>The object is absent from the primary store and the read fallback store could not answer.</Message></Error>',
+    { status: 502, headers: { 'content-type': 'application/xml' } },
+  );
 }
 
+/**
+ * What triggers a fallback read: the store's own "no such key" CODE. Not
+ * isNotFound's message match: Bun puts a non-XML error body into the message,
+ * so a 403 or 5xx page that mentions "404" or "not found" would be sent to the
+ * old store as if the object were missing (Bun maps a bare 404, a HEAD's, to
+ * NoSuchKey itself).
+ */
+const isNoSuchKey = (e: any) => ['NoSuchKey', 'NotFound', 'ENOENT'].includes(String(e?.code ?? ''));
 /** The fallback store has nothing under that name either. NoSuchBucket: it never had this bucket. */
-const fallbackAbsent = (e: any) => isNotFound(e) || /NoSuchBucket/.test(String(e?.code ?? ''));
+const fallbackAbsent = (e: any) => isNoSuchKey(e) || String(e?.code ?? '') === 'NoSuchBucket';
+/** A fallback answer that settles the read: the object, a range of it, or a definite precondition answer about it. */
+const fallbackFound = (status: number) => [200, 206, 304, 412, 416].includes(status);
 
 async function readOr<T>(op: string, bucket: string, key: string, primary: () => Promise<T>, fallback: () => Promise<T>): Promise<T> {
   try {
     return await primary();
   } catch (e) {
-    if (!isNotFound(e)) throw e;
+    if (!isNoSuchKey(e)) throw e;
     let v: T;
     try { v = await fallback(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
     noteS3FallbackHit(op, bucket, key);
@@ -259,7 +275,7 @@ function streamOr(bucket: string, key: string, primary: any, fallback: () => any
         try {
           r = await reader!.read();
         } catch (e) {
-          if (!isNotFound(e)) throw e;
+          if (!isNoSuchKey(e)) throw e;
           reader = fallback().stream().getReader();
           try { r = await reader!.read(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
           noteS3FallbackHit('stream', bucket, key);

@@ -322,6 +322,22 @@ func TestFallbackBadConfigIsNotFatal(t *testing.T) {
 	if _, err := New(cfg); err != nil {
 		t.Fatalf("fallback == primary turned S3 off: %v", err)
 	}
+	// And a refused fallback is really off: the read is today's NoSuchKey.
+	_, _, fb := pair(t, true)
+	prim, _, _ := pair(t, true)
+	bad := Config{Endpoint: prim.cfg.Endpoint, Region: "us-east-va", Bucket: fbBucket, AccessKey: "PRIMARYAK", SecretKey: "primary-secret",
+		Fallback: FallbackConfig{Endpoint: prim.cfg.Endpoint + "/with/a/path", AccessKey: fbAK, SecretKey: fbSK}}
+	c2, err := New(bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = readAll(t, c2, "prod/only-fb.json", minio.GetObjectOptions{})
+	if code := minio.ToErrorResponse(err).Code; code != "NoSuchKey" {
+		t.Fatalf("with a refused fallback: code %q (%v), want NoSuchKey", code, err)
+	}
+	if s := fb.seen(); len(s) != 0 {
+		t.Fatalf("a refused fallback was asked: %v", s)
+	}
 }
 
 func TestFallbackObjectPath(t *testing.T) {
@@ -406,5 +422,135 @@ func TestFallbackUnreachableIsNotReportedAsAbsent(t *testing.T) {
 	_, err = c2.Mc().StatObject(ctx, fbBucket, "prod/only-fb.json", minio.StatObjectOptions{})
 	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
 		t.Fatalf("HEAD with an unreachable fallback: %v (code %q); want an error that is not NoSuchKey", err, minio.ToErrorResponse(err).Code)
+	}
+}
+
+// Keys with reserved characters survive the re-signing (path escaping is
+// signed exactly as sent).
+func TestFallbackSpecialKeys(t *testing.T) {
+	c, _, fb := pair(t, false)
+	for _, k := range []string{"prod/a b+c=d", "prod/\u00fc/x;y", "prod/q?x", "prod/%41", "prod/a//b", "prod/~!*'()"} {
+		fb.objects[k] = "v"
+		got, err := readAll(t, c, k, minio.GetObjectOptions{})
+		if err != nil || got != "v" {
+			t.Errorf("key %q: %q %v", k, got, err)
+		}
+	}
+	if len(fb.badSigs) > 0 {
+		t.Fatalf("fallback rejected signatures: %v", fb.badSigs)
+	}
+}
+
+// With PT_S3_REGION empty minio learns the bucket's region from error
+// answers. A failing fallback (here in another region, saying so in a header
+// and in the body) must not teach it: every later PRIMARY request, writes
+// included, stays signed for the primary's region.
+func TestFallbackFailureDoesNotPoisonTheRegionCache(t *testing.T) {
+	var mu sync.Mutex
+	var scopes []string
+	prim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		scope := ""
+		if i := strings.Index(auth, "Credential="); i >= 0 {
+			scope = strings.SplitN(auth[i+len("Credential="):], ",", 2)[0]
+		}
+		mu.Lock()
+		scopes = append(scopes, r.Method+" "+scope)
+		mu.Unlock()
+		if r.URL.Query().Has("location") {
+			fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?><LocationConstraint>us-east-va</LocationConstraint>`)
+			return
+		}
+		if r.Method == http.MethodPut {
+			w.Header().Set("ETag", `"put"`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `<Error><Code>NoSuchKey</Code></Error>`)
+		}
+	}))
+	defer prim.Close()
+	fb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("x-amz-bucket-region", "us-west-or")
+		w.WriteHeader(http.StatusForbidden)
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>The specified key does not exist in this region</Message><Region>us-west-or</Region></Error>`)
+		}
+	}))
+	defer fb.Close()
+	c, err := New(Config{Endpoint: prim.URL, Region: "", Bucket: "bkt", AccessKey: "a", SecretKey: "b",
+		Fallback: FallbackConfig{Endpoint: fb.URL, AccessKey: "fa", SecretKey: "fb"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = c.Mc().StatObject(ctx, "bkt", "k", minio.StatObjectOptions{})
+	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		t.Fatalf("HEAD: %v; want a non-NoSuchKey failure", err)
+	}
+	o, err := c.Mc().GetObject(ctx, "bkt", "k2", minio.GetObjectOptions{})
+	if err == nil {
+		_, err = io.ReadAll(o)
+		o.Close()
+	}
+	er := minio.ToErrorResponse(err)
+	if err == nil || er.Code == "NoSuchKey" || strings.Contains(strings.ToLower(er.Message), "does not exist") {
+		t.Fatalf("GET: %v (code %q); want a failure that does not read as absent", err, er.Code)
+	}
+	if _, err := c.Mc().PutObject(ctx, "bkt", "after", strings.NewReader("x"), 1, minio.PutObjectOptions{}); err != nil {
+		t.Fatalf("PUT after the failed fallback reads: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, sc := range scopes {
+		if strings.Contains(sc, "us-west-or") {
+			t.Fatalf("a primary request was signed for the fallback's region: %v", scopes)
+		}
+	}
+}
+
+// Five failures in a row open the breaker: the next read is answered 424
+// without asking the dead fallback (no request storm), and not as absent.
+func TestFallbackBreakerStopsAskingADeadStore(t *testing.T) {
+	c, _, fb := pair(t, false)
+	for i := 0; i < 8; i++ {
+		fb.status[fmt.Sprintf("prod/dead%d", i)] = http.StatusServiceUnavailable
+	}
+	for i := 0; i < 8; i++ {
+		_, err := c.Mc().StatObject(context.Background(), fbBucket, fmt.Sprintf("prod/dead%d", i), minio.StatObjectOptions{})
+		if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
+			t.Fatalf("read %d with a dead fallback: %v; want a non-NoSuchKey failure", i, err)
+		}
+	}
+	if n := len(fb.seen()); n != breakerAfter {
+		t.Fatalf("dead fallback asked %d times for 8 reads; want %d (then the breaker answers)", n, breakerAfter)
+	}
+}
+
+// A redirect is not "found": it must not count as a hit (the counter decides
+// when the fallback can go) and must not be returned as the object.
+func TestFallbackRedirectIsNotAHit(t *testing.T) {
+	c, _, fb := pair(t, false)
+	fb.status["prod/moved"] = http.StatusMovedPermanently
+	before := FallbackHits()
+	_, err := c.Mc().StatObject(context.Background(), fbBucket, "prod/moved", minio.StatObjectOptions{})
+	if err == nil {
+		t.Fatal("a 301 from the fallback read as the object")
+	}
+	if d := FallbackHits() - before; d != 0 {
+		t.Fatalf("a 301 counted as %d hit(s)", d)
+	}
+}
+
+// PT_S3_ENDPOINT with an explicit default port still matches the requests
+// minio sends (it drops :443/:80 from the host).
+func TestFallbackDefaultPortStillMatches(t *testing.T) {
+	ft := &fallbackTransport{bucket: "bkt", primaryHost: stripDefaultPort("s3.new.example:443")}
+	u, _ := url.Parse("https://s3.new.example/bkt/prod/k")
+	if _, _, ok := ft.objectPath(&http.Request{Method: "GET", URL: u, Header: http.Header{}}); !ok {
+		t.Fatal("an explicit :443 endpoint never matched its own requests")
 	}
 }

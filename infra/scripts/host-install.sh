@@ -402,7 +402,7 @@ EDGE_CARRY=$(carry_keys /etc/platinum/edge-proxy.env EDGE_PEER_GATE EDGE_TRUSTED
 # The endpoint keeps its scheme: the host-agent accepts host[:port] or
 # http(s)://host[:port] and an explicit scheme decides TLS, so stripping it
 # would turn a plain-HTTP store into an HTTPS dial. A bare host is unchanged.
-S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX PT_S3_USE_SSL; do
+S3_CARRY=$(for _k in PT_S3_ENDPOINT PT_S3_REGION PT_S3_BUCKET PT_S3_ACCESS_KEY PT_S3_SECRET_KEY PT_S3_PREFIX PT_S3_USE_SSL PT_S3_FALLBACK_ENDPOINT PT_S3_FALLBACK_REGION PT_S3_FALLBACK_ACCESS_KEY PT_S3_FALLBACK_SECRET_KEY; do
   _v=$(printenv "$_k" || true)
   if [ -z "$_v" ] && [ -r /etc/platinum/host.env ]; then _v=$(sed -n "s/^$_k=//p" /etc/platinum/host.env | tail -1); fi
   [ "$_k" = PT_S3_ENDPOINT ] && _v=$(printf %s "$_v" | sed -e 's#/*$##')
