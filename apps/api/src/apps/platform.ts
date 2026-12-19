@@ -6,7 +6,12 @@
 // Every call is safe to repeat. A control plane can die between making a thing
 // and writing down its id, so each is made under a name the release already has
 // (the template's name, the create's Idempotency-Key) and found again by it.
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { createHmac } from 'node:crypto';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
+import { canonicalJson } from '../idempotency';
+import { resolveAppsRootSecret } from '../bootSecrets';
+import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { gitConnections } from './schema';
 import { sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
@@ -42,6 +47,13 @@ export class NotYet extends Error {
 export function releaseTemplateName(app: { id: string; slug: string }, seq: number): string {
   return `app-${app.slug.slice(0, 32)}-${app.id.slice(-10)}-${seq}`.toLowerCase();
 }
+/**
+ * Changes whenever a build variable does, and tells nothing about it: it ends up
+ * in the image's history, where a plain hash of a short secret could be guessed.
+ */
+export const buildEnvKey = (env: Record<string, string>): string =>
+  createHmac('sha256', resolveAppsRootSecret()).update('app-build-env:' + canonicalJson(env)).digest('hex').slice(0, 32);
+
 const createKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-${d.id}`;
 
 /** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
@@ -76,8 +88,10 @@ export const platform = {
     const name = releaseTemplateName(app, d.seq);
     const region = cfg.region ?? undefined;
     const src = d.source;
+    const env = decryptEnv(d.buildEnv);
+    const appBuild: AppBuild = { appId: app.id, commit: d.commit?.sha ?? null, env, envKey: buildEnvKey(env) };
     const send = (path: string, body: Record<string, unknown>) =>
-      loopback(templatesRoute, releaseAuth(d), 'POST', path, { body: { name, region, ...body }, vars: { appBuild: app.id } });
+      loopback(templatesRoute, releaseAuth(d), 'POST', path, { body: { name, region, ...body }, vars: { appBuild } });
     let r: LoopbackResult;
     if (src.kind === 'image') {
       if (!src.image) throw new Refused('build_failed', 'the app has nothing to deploy', 'Choose an image or a repository under Settings.');
@@ -86,10 +100,22 @@ export const platform = {
       r = await send('/from-build', { context_s3_key: src.context_s3_key, dockerfile: src.dockerfile ?? 'Dockerfile' });
     } else {
       const token = await sourceToken(d.orgId, src);
-      r = await send('/from-git', { repo: src.repo, ref: src.ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
+      // The branch is for a host agent that does not read `commit` yet. A commit named
+      // as the ref is not one: such a host would look for a branch of that name.
+      const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
+      r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
     }
     if (r.status >= 400) refuse(r, 'build_failed');
     return r.body.id as string;
+  },
+
+  /** An ended build's command keeps what it was sent; its secrets go. */
+  async forgetBuildSecrets(templateId: string): Promise<void> {
+    const gone = BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql` - ${f}::text`);
+    await db.execute(sql`
+      UPDATE host_commands SET payload = payload${sql.join(gone, sql``)}
+       WHERE op IN ${BUILD_GATED_OPS_LITERAL_SQL} AND payload->>'templateId' = ${templateId} AND finished_at IS NOT NULL
+         AND payload ?| ARRAY[${sql.join(BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql`${f}`), sql`, `)}]::text[]`);
   },
 
   async buildState(templateId: string): Promise<BuildState> {

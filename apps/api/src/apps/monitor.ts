@@ -13,7 +13,7 @@
 // acts. Being healthy for SETTLED_MS gives the allowance back. A host this
 // control plane cannot reach says nothing about the app, so it changes nothing.
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
-import { appHost } from '../appDomain';
+import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
@@ -71,7 +71,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   }
   if (vm.state === 'running') {
     const cfg = releaseConfig(d, app);
-    const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appHost(app.slug) });
+    const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
     await sample(app, rt, now);
     if (seen.kind === 'unreachable') return write(app.id, { health: 'unknown', detail: seen.detail, checkedAt: now });
     if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
@@ -141,6 +141,18 @@ export function keepPoints(points: AppMetricPoint[], now: number): AppMetricPoin
     const first = !quarters.has(quarter);
     quarters.add(quarter);
     return p.t > now - 3600 || first;
+  });
+}
+
+/** What a chart of `range` draws: the last hour as kept, or the day at one point a quarter hour. */
+export function metricPoints(points: AppMetricPoint[], range: '1h' | '24h', now: number): AppMetricPoint[] {
+  if (range === '1h') return points.filter((p) => p.t > now - 3600);
+  const quarters = new Set<number>();
+  return points.filter((p) => {
+    const quarter = Math.floor(p.t / (15 * MIN));
+    if (p.t <= now - 24 * 3600 || quarters.has(quarter)) return false;
+    quarters.add(quarter);
+    return true;
   });
 }
 

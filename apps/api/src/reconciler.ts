@@ -6246,7 +6246,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // terminalized command's payload below). A public build has no secret.
     const carriedSecret = BUILD_SECRET_PAYLOAD_FIELDS.some((f) => {
       const v = (row.payload as Record<string, unknown> | null)?.[f];
-      return typeof v === 'string' && v.length > 0;
+      return typeof v === 'string' ? v.length > 0 : !!v && Object.keys(v).length > 0;
     });
 
     // Region scope for the replacement pick (control-plane boundary). NEVER fall

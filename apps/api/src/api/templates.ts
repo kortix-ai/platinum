@@ -1008,7 +1008,16 @@ export function templateDirName(orgId: string | null, name: string): string {
   return orgId == null ? name : `${orgId}__${name}`.toLowerCase();
 }
 
-export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: string } }>()
+/**
+ * What an app's deploy adds to a build (apps/platform.ts), on the in-process
+ * request only: no request body can set it. `env` reaches the build's RUN steps
+ * and is never in the image; `envKey` changes whenever it does (host-agent
+ * build_env.go).
+ */
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string };
+const appBuildPayload = (b: AppBuild | undefined) => (b && Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey } : {});
+
+export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: AppBuild } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
@@ -1337,7 +1346,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       captureCondition: body.capture_condition ?? body.captureCondition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
-      appId: c.get('appBuild') ?? null,
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1600,7 +1609,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       captureCondition: body.capture_condition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
-      appId: c.get('appBuild') ?? null,
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1618,6 +1627,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         rootfsPath: expectedRootfs,
         // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
         cacheScope: buildCacheScope(scope.orgId),
+        ...appBuildPayload(c.get('appBuild')),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
@@ -1687,7 +1697,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       captureCondition: null,
       captureEnv: null,
       buildLogs: '',
-      appId: c.get('appBuild') ?? null,
+      appId: c.get('appBuild')?.appId ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1703,6 +1713,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         rootfsPath: expectedRootfs,
         // RUN --mount=type=cache sees only this org's caches (buildCacheScope.ts).
         cacheScope: buildCacheScope(scope.orgId),
+        commit: c.get('appBuild')?.commit ?? '',
+        ...appBuildPayload(c.get('appBuild')),
       },
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,

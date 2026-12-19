@@ -18,7 +18,7 @@
 // one after the drain) and, when nothing can roll back to it, its template.
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { appHost } from '../appDomain';
+import { appAuthority } from '../appDomain';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
@@ -188,6 +188,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }
   const b = await on.buildState(c.d.templateId);
   await followBuildLog(c.d.id, b.logs, b.state !== 'building');
+  if (b.state !== 'building') await on.forgetBuildSecrets(c.d.templateId);
   if (b.state === 'ready') {
     await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) });
     return 0;
@@ -247,7 +248,7 @@ export function healthHint(seen: { kind: string; status?: number }, cfg: { port:
 
 async function check(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
-  const seen = await on.probe(c.d.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appHost(app.slug) });
+  const seen = await on.probe(c.d.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
   await pause('health:probed', c.d);
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
     // From here a cancel is refused: the URL is about to move.

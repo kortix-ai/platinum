@@ -16,5 +16,11 @@ export function appsDomain(env: Record<string, string | undefined> = process.env
   return previews ? `apps.${previews}` : '';
 }
 
+/** The app's hostname as a visitor types it: with the port when it is not the scheme's own. */
+export function appAuthority(slug: string, env: Record<string, string | undefined> = process.env): string {
+  const port = parseInt(env.PT_SBX_PUBLIC_PORT ?? '443');
+  return port === 443 || port === 80 ? appHost(slug) : `${appHost(slug)}:${port}`;
+}
+
 /** The hostname of the app with this slug. */
 export const appHost = (slug: string): string => `${slug}.${appsDomain() || 'apps.invalid'}`;

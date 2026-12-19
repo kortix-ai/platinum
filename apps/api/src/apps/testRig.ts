@@ -16,6 +16,8 @@ import { intPg } from '../test/integration';
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 process.env.EDGE_HINT_SECRET ||= 'apps-rig-hint-secret';
 process.env.PT_SBX_DOMAIN ||= 'sbx.test';
+// The git server a test deploys from is on loopback (webhookEmitter.ts reads this at load).
+process.env.PT_WEBHOOK_ALLOW_PRIVATE ||= '1';
 
 type Pg = ReturnType<typeof intPg>;
 export type BuildPlan = { ms?: number; fail?: string; log?: string };
@@ -29,6 +31,8 @@ export class Rig {
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
+  /** What each build was sent, by template. */
+  built = new Map<string, any>();
   /** Requests the edge served to a guest, newest last. */
   seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
@@ -100,6 +104,7 @@ export class Rig {
         const at = this.buildsStarted.get(c.id);
         if (at === undefined) {
           this.buildsStarted.set(c.id, Date.now());
+          this.built.set(p.templateId, { op: c.op, ...p });
           await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId}`;
           continue;
         }

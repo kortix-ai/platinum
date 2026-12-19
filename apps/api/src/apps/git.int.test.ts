@@ -1,0 +1,115 @@
+// What commit a deploy builds, and what its build is given, over the real
+// routes, with a real git repository behind a real ref advertisement
+// (apps/testRig.ts for the rest). Run: bun test src/apps/git.int.test.ts
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { Rig } from './testRig';
+
+setDefaultTimeout(60_000);
+const pg = intPg(4);
+const rig = new Rig(pg);
+const dir = mkdtempSync(join(tmpdir(), 'apps-git-'));
+const git = (...args: string[]): string => {
+  const r = Bun.spawnSync(['git', '-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]);
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  return r.stdout.toString().trim();
+};
+const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', text); return git('rev-parse', 'HEAD'); };
+let server: ReturnType<typeof Bun.serve>;
+let repo = '';
+const TOKEN = 'tok3n';
+
+beforeAll(async () => {
+  git('init', '-q', '-b', 'trunk');
+  commit('first');
+  server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
+    if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
+    if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
+    if (u.pathname === '/page/info/refs') return new Response('<!doctype html><p>not git</p>');
+    if (!['/repo/info/refs', '/private/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
+    const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
+  } });
+  repo = `http://127.0.0.1:${server.port}`;
+  if (!DB_READY) return;
+  await rig.up();
+  const { TUNING } = await import('./worker');
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
+});
+afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); server.stop(true); rmSync(dir, { recursive: true, force: true }); });
+
+describe('reading a ref', () => {
+  dbTest('a branch, a tag (the commit it points at), the default branch, and a moved repository', async () => {
+    const { readRef } = await import('./git');
+    const head = git('rev-parse', 'trunk');
+    git('checkout', '-q', '-b', 'feature/x'); const feature = commit('on a branch');
+    git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
+    commit('after the tags'); git('checkout', '-q', 'trunk');
+    expect(await readRef(`${repo}/repo`, undefined)).toEqual({ sha: head, branch: 'trunk' });
+    expect((await readRef(`${repo}/repo`, 'feature/x')).branch).toBe('feature/x');
+    expect(await readRef(`${repo}/repo`, 'v1')).toEqual({ sha: feature, branch: null });
+    expect(await readRef(`${repo}/repo`, 'light')).toEqual({ sha: feature, branch: null });
+    expect((await readRef(`${repo}/old`, undefined)).sha).toBe(head);
+    expect((await readRef(`${repo}/private`, undefined, TOKEN)).sha).toBe(head);
+  });
+
+  dbTest('what cannot be read is refused before anything is created, and says what to do', async () => {
+    for (const [source, status, code, says] of [
+      [{ repo: `${repo}/repo`, ref: 'nope' }, 400, 'ref_not_found', 'no branch or tag named nope'],
+      [{ repo: `${repo}/private` }, 400, 'repo_not_found', 'connect GitHub or add a token'],
+      [{ repo: `${repo}/gone` }, 400, 'repo_not_found', 'does not exist'],
+      [{ repo: `${repo}/page` }, 400, 'repo_not_found', 'does not answer as a git repository'],
+      [{ repo: `${repo}/broken` }, 502, 'git_unreachable', '503'],
+    ] as const) {
+      const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', ...source } });
+      expect([r.status, r.body.code]).toEqual([status, code]);
+      expect(r.body.error).toContain(says);
+    }
+    expect(await pg`SELECT 1 FROM apps WHERE org_id = ${rig.org}`).toHaveLength(0);
+  });
+
+  dbTest('a stored token is kept for its own repository and never goes to another', async () => {
+    const { sealSource } = await import('../api/apps');
+    const stored = sealSource({ kind: 'git', repo: 'https://github.com/a/b', token: 't' });
+    expect(sealSource({ kind: 'git', repo: 'https://github.com/a/b', ref: 'dev' }, stored)).toEqual({ ...stored, ref: 'dev' } as any);
+    expect(sealSource({ kind: 'git', repo: 'https://github.com/a/b', token: null }, stored)).not.toHaveProperty('token_enc');
+    expect(sealSource({ kind: 'git', repo: 'https://evil.test/a/b' }, stored)).not.toHaveProperty('token_enc');
+  });
+});
+
+describe('what is built', () => {
+  dbTest('the commit the branch held when the deploy was queued, with the build variables, which are then forgotten', async () => {
+    const asked = git('rev-parse', 'trunk');
+    rig.builds.set('*', { ms: 400 });
+    const a = await rig.create('unused', 'g', { source: { kind: 'git', repo: `${repo}/repo` }, build_env: { NPM_TOKEN: { value: 'npm-s3cret', secret: true }, MODE: { value: 'prod' } } });
+    const moved = commit('pushed right after');
+    const d = await rig.ended(a.d);
+    expect([d.status, d.commit]).toEqual(['live', { sha: asked, branch: 'trunk', message: null, author: null }]);
+    const sent = rig.built.get(d.template_id);
+    expect(sent).toMatchObject({ op: 'template.build_from_git', commit: asked, buildEnv: { NPM_TOKEN: 'npm-s3cret', MODE: 'prod' } });
+    expect(sent.buildEnvKey).toMatch(/^[0-9a-f]{32}$/);
+    const [cmd] = await pg`SELECT payload FROM host_commands WHERE op LIKE 'template.build_from%' AND payload->>'templateId' = ${d.template_id}`;
+    expect(JSON.stringify(cmd!.payload)).not.toContain('npm-s3cret');
+    expect(cmd!.payload).toMatchObject({ commit: asked });
+    const shown = JSON.stringify((await rig.call('GET', `/${a.id}`)).body);
+    expect(shown).not.toContain('npm-s3cret');
+
+    // A runtime variable changes nothing that is built: same commit, same template.
+    const env = await rig.ended((await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'g2' } } })).body.deployment.id);
+    expect([env.commit.sha, env.template_id, env.steps[0].status]).toEqual([asked, d.template_id, 'skipped']);
+    // A build variable does: built again, still the same commit, under another fingerprint.
+    const be = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'dev' } } })).body.deployment.id);
+    expect([be.commit.sha, be.steps[0].status]).toEqual([asked, 'done']);
+    expect(rig.built.get(be.template_id).buildEnv).toEqual({ NPM_TOKEN: 'npm-s3cret', MODE: 'dev' });
+    expect(rig.built.get(be.template_id).buildEnvKey).not.toBe(sent.buildEnvKey);
+    // Deploying by hand takes what the branch holds now.
+    const now = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+    expect(now.commit.sha).toBe(moved);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+  });
+});

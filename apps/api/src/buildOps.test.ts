@@ -72,8 +72,8 @@ describe('producing-op allow-list', () => {
     }
   });
 
-  test('token is a scrubbed secret field', () => {
-    expect((BUILD_SECRET_PAYLOAD_FIELDS as readonly string[]).includes('token')).toBe(true);
+  test('the repo token and the build variables are scrubbed secret fields', () => {
+    expect([...BUILD_SECRET_PAYLOAD_FIELDS]).toEqual(['token', 'buildEnv']);
   });
 });
 
