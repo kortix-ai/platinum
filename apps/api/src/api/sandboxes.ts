@@ -213,7 +213,7 @@ import {
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
 import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
-import { deliverChatgptLogins, whenSandboxUp } from '../agentProfiles/chatgpt/deliver';
+import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
 import type { ChatgptDelivery } from '../agentProfiles/chatgpt/files';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
@@ -8621,13 +8621,24 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // cold-boot post-tx side effects
     const { sbxId, placement, useRestore, placedPool, hostRegion, exposures: insertedExposures } = outcome;
     if (body.ssh_keys.length > 0) {
-      whenSandboxUp(sbxId, 30_000, async () => {
-        const keys = body.ssh_keys.join('\n') + '\n';
-        await writeFile(sbxId, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
-          console.warn(`[ssh] inject failed for ${sbxId}: ${e.message}`));
-      }).then((how) => {
-        if (how === 'timeout') console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
-      }).catch(() => {});
+      (async () => {
+        const deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+          // Three columns, not the row: this runs every 50 ms for up to 30 s,
+          // and a full row carries env_vars and metadata, hundreds of KB on some.
+          const [s] = await db.select({ state: sandboxes.state, internalIp: sandboxes.internalIp, deletedAt: sandboxes.deletedAt })
+            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+          if (s?.state === 'running' && s.internalIp) {
+            const keys = body.ssh_keys.join('\n') + '\n';
+            await writeFile(sbxId, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
+              console.warn(`[ssh] inject failed for ${sbxId}: ${e.message}`));
+            return;
+          }
+          if (s?.state === 'failed-start' || s?.deletedAt) return;
+          await Bun.sleep(50);
+        }
+        console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
+      })().catch(() => {});
     }
     // The agents' ChatGPT login files; a create that waits answers once they are there.
     const chatgptDelivered = deliverChatgptLogins(sbxId, chatgptLogins, body.envVars as Record<string, string>);

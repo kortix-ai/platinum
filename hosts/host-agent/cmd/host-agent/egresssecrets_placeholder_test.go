@@ -695,9 +695,9 @@ func TestPlaceholderModeBasicBounds(t *testing.T) {
 func TestPlaceholderModeWebsocketHandshakeIsAnswered426(t *testing.T) {
 	const host = "chatgpt.com"
 	ph := secPlaceholder("pm-ws")
-	ent := secPlaceholderSandbox(t, "sbx_pm_ws", "10.42.9.41",
-		[]SecretBindingView{secPlaceholderView(ph, []string{host}, []string{"authorization"})},
-		[]string{secCred})
+	login := secPlaceholderView(ph, []string{host}, []string{"authorization"})
+	login.RefuseWebsocket = true
+	ent := secPlaceholderSandbox(t, "sbx_pm_ws", "10.42.9.41", []SecretBindingView{login}, []string{secCred})
 	origin := echoOrigin(t, nil, "ok")
 	rig := startArmedRig(t, ent, host, origin, egresspolicy.VerdictAllowByDomain)
 
@@ -729,16 +729,17 @@ func TestPlaceholderModeWebsocketHandshakeIsAnswered426(t *testing.T) {
 	}
 }
 
-// Any other credential host: the handshake reaches the origin as the plain GET
+// An ordinary secret, even for ChatGPT's own host: the handshake reaches the origin as the plain GET
 // it was before ChatGPT logins, and the guest gets the origin's own answer.
-func TestPlaceholderModeWebsocketHandshakeElsewhereReachesTheOrigin(t *testing.T) {
+func TestPlaceholderModeWebsocketHandshakeWithAnOrdinarySecretReachesTheOrigin(t *testing.T) {
+	const host = "chatgpt.com"
 	ph := secPlaceholder("pm-ws2")
 	ent := secPlaceholderSandbox(t, "sbx_pm_ws2", "10.42.9.42",
-		[]SecretBindingView{secPlaceholderView(ph, []string{secHostA}, []string{"authorization"})},
+		[]SecretBindingView{secPlaceholderView(ph, []string{host}, []string{"authorization"})},
 		[]string{secCred})
 	origin := echoOrigin(t, nil, "the origin's answer")
-	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByDomain)
-	resp := rig.read(t, rig.send(t, http.MethodGet, "/socket", secHostA, http.Header{
+	rig := startArmedRig(t, ent, host, origin, egresspolicy.VerdictAllowByDomain)
+	resp := rig.read(t, rig.send(t, http.MethodGet, "/socket", host, http.Header{
 		secAuthHeader: []string{"Bearer " + ph},
 		"Upgrade":     []string{"websocket"},
 		"Connection":  []string{"keep-alive, Upgrade"},
