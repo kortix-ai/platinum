@@ -8,7 +8,8 @@
 //
 // Under /v1/sandboxes, so scopes.ts grades reads as sandboxes:read and the rest
 // as sandboxes:write, and a `sandbox:<id>` key stays in its sandbox. Behind the
-// same switch as hosted agents (agentsEnabled): off, every route here is a 404.
+// switch of hosted agents and the one of agent profiles (agentRunsEnabled): either off,
+// every route here is a 404.
 // The hosted agents of /v1/agents run PI inside a sandbox of their own; these
 // routes drive the vendors' CLIs inside a sandbox the caller already has.
 
@@ -16,7 +17,7 @@ import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { and, eq } from 'drizzle-orm';
 import { ZodError } from 'zod';
-import { agentsEnabled } from '../config';
+import { agentRunsEnabled } from '../config';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { db } from '../db/client';
@@ -54,7 +55,7 @@ const view = (sandboxId: string, r: RunState) => ({ ...r, sandbox_id: sandboxId 
 
 const handle = (fn: (c: any, guest: Guest, sandboxId: string, auth: AuthCtx) => Promise<Response>) => async (c: any) => {
   const auth = c.get('auth') as AuthCtx;
-  if (!agentsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  if (!agentRunsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
   // It becomes part of the sandbox routes' paths.
   if (!/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);

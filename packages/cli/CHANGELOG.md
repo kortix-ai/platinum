@@ -3,8 +3,6 @@
 ## Unreleased
 
 ### Added
-- EXPERIMENTAL: `pt agent run <sandbox> "<prompt>" [--agent claude-code]` runs a coding agent in a sandbox and follows it;
-  `pt agent ls|logs|send|cancel` work on its runs.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and

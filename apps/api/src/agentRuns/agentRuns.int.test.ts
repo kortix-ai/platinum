@@ -94,6 +94,7 @@ beforeAll(async () => {
   app.route('/v1/sandboxes', agentRunsRoute);
   server = Bun.serve({ port: 0, idleTimeout: 0, fetch: app.fetch });
   __setConfigValueForTest('flags.agents_enabled', true);
+  __setConfigValueForTest('flags.agent_profiles', true);
   setAgentRunGuestForTests((_auth, id) => sandboxGuest((...a) => guests.get(id)!.request(...a)));
 });
 
@@ -104,6 +105,7 @@ afterAll(async () => {
     server.stop(true);
     setAgentRunGuestForTests(null);
     __setConfigValueForTest('flags.agents_enabled', false);
+    __setConfigValueForTest('flags.agent_profiles', false);
     for (const org of [orgId, otherOrg]) {
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${org})`;
       await pg`DELETE FROM sandboxes WHERE org_id = ${org}`;
@@ -178,9 +180,11 @@ describe('the lifecycle of a run', () => {
     expect(await call('GET', `${ok}/agent-runs/run_nope`)).toMatchObject({ status: 404, body: { code: 'agent_run_not_found' } });
     const theirs = await makeSandbox(pg, { orgId: otherOrg, templateId });
     expect(await ask(theirs, { agent: 'claude-code', prompt: 'x' })).toEqual([404, 'sandbox_not_found']);
-    __setConfigValueForTest('flags.agents_enabled', false);
-    try { expect(await ask(ok, { agent: 'claude-code', prompt: 'x' })).toEqual([404, 'not_found']); }
-    finally { __setConfigValueForTest('flags.agents_enabled', true); }
+    for (const flag of ['flags.agents_enabled', 'flags.agent_profiles']) {
+      __setConfigValueForTest(flag, false);
+      try { expect(await ask(ok, { agent: 'claude-code', prompt: 'x' })).toEqual([404, 'not_found']); }
+      finally { __setConfigValueForTest(flag, true); }
+    }
   }, 30_000);
 });
 

@@ -12,6 +12,7 @@ import time
 import urllib.request
 
 from core import Fail, check
+from checks_agent_profiles import granted
 from checks_agents import agents_on, _operator_key
 
 _FAKE_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "apps", "api", "src", "agentRuns", "fakeModel.fixture.mjs")
@@ -52,13 +53,13 @@ def _follow(ctx, run, after=0, on_event=None):
 @check("agents.run_steer", "agents", kind="correctness", cost="heavy", serial=True)
 def agents_run_steer(ctx):
     """Claude Code, Codex, OpenCode and PI each run in a pt-agents sandbox, take a message mid-run and stream every event once."""
-    if not _operator_key(ctx) and ctx.req("GET", "/v1/agents?limit=1", retry_503=False)[0] == 404:
+    if not _operator_key(ctx) and 404 in [ctx.req("GET", p, retry_503=False)[0] for p in ("/v1/agents?limit=1", "/v1/secrets/profiles/catalog")]:
         code, _, _ = ctx.req("GET", "/v1/sandboxes/sbx_none/agent-runs", retry_503=False)
         if code != 404:
-            raise Fail(f"agents are off (/v1/agents 404) but agent-runs answers {code}")
-        ctx.note("agents are off here: asserted the off contract")
+            raise Fail(f"agents or agent profiles are off (404) but agent-runs answers {code}")
+        ctx.note("agents or agent profiles are off here: asserted the off contract")
         return
-    with agents_on(ctx):
+    with agents_on(ctx), granted(ctx, agentProfiles=True):
         env = {"ANTHROPIC_API_KEY": "giga-not-a-key", "OPENAI_API_KEY": "giga-not-a-key",
                "ANTHROPIC_BASE_URL": _URL, "OPENAI_BASE_URL": f"{_URL}/v1"}
         end = time.monotonic() + IMAGE_S

@@ -1,12 +1,5 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
-
-### Added
-- EXPERIMENTAL: `sandbox.agents.start(...)`, `.list()` and `.get(id)` run a coding agent (Claude Code, Codex, OpenCode, PI)
-  in the sandbox; the run's `events()` streams what it does, `send()` steers it while it works, `cancel()` stops it.
-  The routes answer 404 for an organization without the feature.
-
 ## 0.13.7
 
 ### Changed

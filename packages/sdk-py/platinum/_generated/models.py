@@ -1265,50 +1265,6 @@ class ManagedProc(BaseModel):
     stderr_len: int | None = None
 
 
-class Agent(Enum):
-    claude_code = 'claude-code'
-    codex = 'codex'
-    opencode = 'opencode'
-    pi = 'pi'
-
-
-class Status3(Enum):
-    """
-    idle: the agent is done and waits for a message (idle_timeout_s).
-    """
-    running = 'running'
-    idle = 'idle'
-    completed = 'completed'
-    failed = 'failed'
-    cancelled = 'cancelled'
-
-
-class Usage(BaseModel):
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    cache_read_tokens: int | None = None
-    cache_write_tokens: int | None = None
-    cost_usd: float | None = Field(None, description='As the agent reports it; null when it reports none.')
-
-
-class AgentRun(BaseModel):
-    """
-    EXPERIMENTAL. One coding agent working on one prompt in a sandbox.
-    """
-    id: str
-    sandbox_id: str
-    agent: Agent
-    model: str | None = None
-    cwd: str
-    status: Status3 = Field(..., description='idle: the agent is done and waits for a message (idle_timeout_s).')
-    session_id: str | None = Field(None, description="The agent's own session id.")
-    usage: Usage | None = None
-    error: str | None = None
-    created_at: str
-    finished_at: str | None = None
-    last_seq: int | None = None
-
-
 class Encoding(Enum):
     """
     How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.
@@ -1624,7 +1580,7 @@ class VolumeDiffSide(BaseModel):
     mtime: int = Field(..., description='Unix milliseconds.')
 
 
-class Status4(Enum):
+class Status3(Enum):
     added = 'added'
     modified = 'modified'
     deleted = 'deleted'
@@ -1632,7 +1588,7 @@ class Status4(Enum):
 
 
 class VolumeDiffChange(BaseModel):
-    status: Status4
+    status: Status3
     path: str = Field(..., description='Path in `to` (in `from` for a delete).')
     old_path: str | None = Field(..., description='Path in `from`, for a rename.')
     type: Type6
@@ -2055,7 +2011,7 @@ class Branch(BaseModel):
     max_depth: int
 
 
-class Usage1(BaseModel):
+class Usage(BaseModel):
     logical_bytes: int
     free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
     stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.')
@@ -2109,7 +2065,7 @@ class State6(Enum):
     ready = 'ready'
 
 
-class Status5(Enum):
+class Status4(Enum):
     ready = 'ready'
 
 
@@ -2120,7 +2076,7 @@ class TemplatePreparationReady(BaseModel):
     template_id: str
     region: str
     state: State6
-    status: Status5
+    status: Status4
 
 
 class State7(Enum):
@@ -2129,7 +2085,7 @@ class State7(Enum):
     failed = 'failed'
 
 
-class Status6(Enum):
+class Status5(Enum):
     queued = 'queued'
     copying = 'copying'
     cooling_down = 'cooling_down'
@@ -2142,11 +2098,11 @@ class TemplatePreparationPending(BaseModel):
     template_id: str
     region: str
     state: State7
-    status: Status6
+    status: Status5
     retry_after_ms: conint(ge=1)
 
 
-class Status7(Enum):
+class Status6(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -2155,7 +2111,7 @@ class Status7(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status7
+    status: Status6
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -2553,7 +2509,7 @@ class Volume(BaseModel):
 class VolumeDetail(Volume):
     limits: VolumeLimitsOfVolume
     branch: Branch | None = Field(None, description='Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.')
-    usage: Usage1
+    usage: Usage
     folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
     transfer: VolumeTransfer
 

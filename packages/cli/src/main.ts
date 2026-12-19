@@ -22,7 +22,6 @@ import { sandboxCommand, shellCommand } from './commands/sandbox';
 import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
-import { agentCommand } from './commands/agent';
 import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
@@ -58,7 +57,6 @@ const main = defineCommand({
     volume: volumeCommand,
     template: templateCommand,
     worker: workerCommand,
-    agent: agentCommand,
     regions: regionsCommand,
     app: appCommand,
     key: keyCommand,

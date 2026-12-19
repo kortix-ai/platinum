@@ -4,7 +4,7 @@ title: Agent runs
 description: Start a coding agent in a sandbox, steer it while it works, and follow what it does.
 ---
 
-> **Experimental.** Off by default, behind the same switch as [hosted agents](hosted-agents.md): `limits.org_overrides[orgId].agents = true` for one organization, `flags.agents_enabled` for all. Off, every route below answers 404.
+> **Experimental.** Off by default, behind two switches that must both be on: the one of [hosted agents](hosted-agents.md) (`limits.org_overrides[orgId].agents = true` for one organization, `flags.agents_enabled` for all) and the one of agent profiles (`agentProfiles`, `flags.agent_profiles`). With either off, every route below answers 404. Not in the public API reference, the changelogs or the public CLI.
 
 An agent run is one coding agent working on one prompt in a sandbox you already have: Claude Code, Codex, OpenCode or PI, each driven through its own headless mode. [Hosted agents](hosted-agents.md) are the other shape: you define an agent and Platinum gives each session a sandbox and volumes of its own, with PI embedded in a worker.
 
@@ -25,7 +25,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/agent-runs/$RUN/messages" -H "Author
   -d '{"text": "Also update the changelog"}'
 ```
 
-The SDKs have the same as `sandbox.agents`, and the CLI as `pt agent run|ls|logs|send|cancel`.
+The SDKs have the same as `sandbox.agents`, and internal builds of the CLI as `pt agent run|ls|logs|send|cancel`; the public CLI leaves the command out.
 
 ## The template
 
