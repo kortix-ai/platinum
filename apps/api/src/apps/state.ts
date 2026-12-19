@@ -1,102 +1,121 @@
-// apps.state and app_deployments.status: the state sets, their transitions,
-// and the guarded writers. rollout.ts and its reaper write these columns only
-// through here.
+// apps.state and app_deployments.status: what each means, who may move a
+// release where, and the one statement that moves an app's URL.
 //
-//   deployment:  building ──▶ booting ──▶ live ──▶ superseded
-//                    └──────────┴──▶ failed
-//   app:         created | running | failed ──deploy──▶ deploying
-//                deploying ──flip──▶ running     (current_* = the new release)
-//                deploying ──settle──▶ running | failed  (the deploy failed or was abandoned)
-//                any ──delete──▶ stopped + deleted_at   (api/apps.ts; terminal)
+//   release:  queued ─▶ building ─▶ booting ─▶ checking ─▶ live ─▶ superseded
+//                │          └───────────┴─────────┴──▶ failed | cancelled
+//                └──▶ superseded (a newer one was queued) | cancelled
 //
-// `healthy` and `degraded` are declared in the schema comments and never
-// written. Every move is conditional on the from-state (and, for an app, on
-// not being deleted), so a delete during a rollout stays deleted and a late
-// writer cannot walk a row backwards.
+// A release skips the steps it does not need (a template it can reuse, a VM
+// still running). Every move is a compare-and-set on the status it leaves, so
+// a cancel and the worker can race and exactly one wins.
 //
-// apps is GLOBAL and app_deployments REGIONAL (db/ownership.ts): app writes go
-// through dbGlobal, deployment writes through db.
-import { and, eq, inArray, sql } from 'drizzle-orm';
+// apps is GLOBAL and app_deployments and app_runtime REGIONAL (db/ownership.ts):
+// app writes go through dbGlobal, the others through db.
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { apps, appDeployments } from './schema';
+import { sandboxes } from '../db/schema';
+import { apps, appDeployments, appRuntime } from './schema';
+import type { DeployStep, DeployStepName } from './schema';
 
-const DEPLOYMENT_STATES = ['building', 'booting', 'healthy', 'live', 'superseded', 'failed'] as const;
-type DeploymentState = (typeof DEPLOYMENT_STATES)[number];
+export type AppRow = typeof apps.$inferSelect;
+export type DeploymentRow = typeof appDeployments.$inferSelect;
+export type DeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
-/** A deployment in one of these is a rollout some process is still driving. */
-export const IN_FLIGHT_DEPLOYMENT_STATES: readonly DeploymentState[] = ['building', 'booting'];
+/** The worker is on it; at most one per app (app_deployments_one_active). */
+export const ACTIVE: readonly DeploymentStatus[] = ['building', 'booting', 'checking'];
+/** Not finished: active, or waiting its turn. */
+export const PENDING: readonly DeploymentStatus[] = ['queued', ...ACTIVE];
 
-/** to-state -> the states it may be entered from. superseded admits booting:
- *  a later deploy's flip can land between an earlier one's flip and its own
- *  booting -> live write. */
-export const DEPLOYMENT_TRANSITIONS: Readonly<Record<'booting' | 'live' | 'superseded' | 'failed', readonly DeploymentState[]>> = {
-  booting: ['building'],
-  live: ['booting'],
-  superseded: ['booting', 'live'],
-  failed: ['building', 'booting'],
-};
+const STEP_NAMES: readonly DeployStepName[] = ['build', 'boot', 'health', 'switch'];
+export const newSteps = (): DeployStep[] => STEP_NAMES.map((name) => ({ name, status: 'pending', started_at: null, finished_at: null }));
 
-/** Move deployment `id` to `to` if it is in an allowed from-state. True when it moved. */
-export async function moveDeployment(
-  id: string,
-  to: keyof typeof DEPLOYMENT_TRANSITIONS,
-  patch: Partial<typeof appDeployments.$inferInsert> = {},
-): Promise<boolean> {
-  const rows = await db.update(appDeployments).set({ ...patch, status: to }).where(and(
-    eq(appDeployments.id, id),
-    inArray(appDeployments.status, DEPLOYMENT_TRANSITIONS[to] as DeploymentState[]),
-  )).returning({ id: appDeployments.id });
-  return rows.length > 0;
-}
-
-/** Start a rollout: the app goes 'deploying' unless it was deleted. */
-export async function markAppDeploying(appId: string): Promise<boolean> {
-  const rows = await dbGlobal.update(apps).set({ state: 'deploying', updatedAt: new Date() })
-    .where(and(eq(apps.id, appId), sql`${apps.deletedAt} IS NULL`)).returning({ id: apps.id });
-  return rows.length > 0;
-}
-
-type FlipResult =
-  | { ok: true; oldSandboxId: string | null; oldDeploymentId: string | null }
-  | { ok: false; reason: 'deleted' };
-
-/**
- * The FLIP: point the app at the new release and hand back the one it replaced,
- * read under the row lock. Two concurrent deploys used to retire the VM each
- * had captured at its START, so the second flip retired nothing and the first
- * deploy's VM leaked; read here, each flip gets the release it actually
- * replaced. A deleted app is refused, so a delete during a rollout stays put.
- */
-export async function flipApp(appId: string, deploymentId: string, sandboxId: string): Promise<FlipResult> {
-  return dbGlobal.transaction(async (tx) => {
-    const [cur] = await tx.execute(sql`
-      SELECT current_sandbox_id, current_deployment_id, deleted_at FROM apps WHERE id = ${appId} FOR UPDATE`) as any[];
-    if (!cur || cur.deleted_at) return { ok: false as const, reason: 'deleted' as const };
-    await tx.update(apps).set({
-      currentDeploymentId: deploymentId, currentSandboxId: sandboxId,
-      state: 'running', updatedAt: new Date(),
-    }).where(eq(apps.id, appId));
-    return { ok: true as const, oldSandboxId: cur.current_sandbox_id ?? null, oldDeploymentId: cur.current_deployment_id ?? null };
+/** `steps` with the named ones moved to a status, stamped as they start and end. */
+export function withSteps(steps: DeployStep[], to: Partial<Record<DeployStepName, DeployStep['status']>>, now = new Date()): DeployStep[] {
+  const at = now.toISOString();
+  return (steps.length ? steps : newSteps()).map((s) => {
+    const status = to[s.name];
+    if (!status || status === s.status) return s;
+    if (status === 'running') return { ...s, status, started_at: at, finished_at: null };
+    if (status === 'done' || status === 'failed') return { ...s, status, started_at: s.started_at ?? at, finished_at: at };
+    return { ...s, status };
   });
 }
 
-/**
- * A rollout ended without a flip (failed, or abandoned): the app leaves
- * 'deploying' for 'running' if a previous release still serves, else 'failed'.
- * Only from 'deploying', never on a deleted app, and not while another of its
- * deployments is still in flight in this region.
- */
-export async function settleApp(appId: string): Promise<boolean> {
-  const [busy] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
-    eq(appDeployments.appId, appId),
-    inArray(appDeployments.status, IN_FLIGHT_DEPLOYMENT_STATES as DeploymentState[]),
-  )).limit(1);
-  if (busy) return false;
-  const rows = await dbGlobal.execute(sql`
-    UPDATE apps SET state = CASE WHEN current_sandbox_id IS NOT NULL THEN 'running' ELSE 'failed' END,
-                    updated_at = now()
-     WHERE id = ${appId} AND state = 'deploying' AND deleted_at IS NULL
-     RETURNING id`) as any[];
-  return rows.length > 0;
+/** How a release's steps read once it ended early: the running one took `as`, the rest never ran. */
+export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): DeployStep[] {
+  return withSteps(steps, Object.fromEntries((steps.length ? steps : newSteps())
+    .filter((s) => s.status === 'running' || s.status === 'pending')
+    .map((s) => [s.name, s.status === 'running' ? as : 'skipped'])));
 }
+
+export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
+
+export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'newer_live' };
+
+/**
+ * THE SWITCH: one statement points the app's URL at this release. Refused when
+ * the app was deleted, and when a release with a higher number is already live:
+ * whatever order deploys finish in, older code never replaces newer code.
+ * Idempotent, so a control plane that died right after it can run it again.
+ */
+export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string }): Promise<SwitchResult> {
+  const moved = await dbGlobal.update(apps).set({
+    currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
+  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`)).returning({ id: apps.id });
+  if (moved.length) return { ok: true };
+  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
+  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
+}
+
+export type AppState = 'created' | 'deploying' | 'running' | 'degraded' | 'stopped' | 'failed';
+
+/** What an app's state is, from the facts. The only place that decides it. */
+export function appStateOf(f: {
+  stopped: boolean;
+  /** Its newest release that ran or may run, or null when it never had one. */
+  latest: { status: string } | null;
+  pending: boolean;
+  /** The live VM's state; null = there is no live release, 'gone' = it had a VM that no longer exists. */
+  vm: string | null;
+  health: 'healthy' | 'unhealthy' | 'unknown';
+}): AppState {
+  if (f.pending) return 'deploying';
+  if (f.stopped) return 'stopped';
+  if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
+  return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
+}
+
+/** The live VM's state as appStateOf reads it. */
+export async function liveVmState(sandboxId: string | null): Promise<string | null> {
+  if (!sandboxId) return null;
+  const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+  return !s || s.deletedAt ? 'gone' : s.state;
+}
+
+/**
+ * Write the app's state from the facts as they are now. Called after anything
+ * that can change it; a refresh that raced another is put right by the next
+ * health pass (apps/monitor.ts), which calls it for every app.
+ */
+export async function refreshAppState(appId: string): Promise<AppState | null> {
+  const [a] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
+  if (!a) return null;
+  const [[pending], [latest], [rt], vm] = await Promise.all([
+    db.select({ id: appDeployments.id }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
+    db.select({ status: appDeployments.status }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
+    db.select({ health: appRuntime.health }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
+    liveVmState(a.currentSandboxId),
+  ]);
+  const state = appStateOf({ stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown' });
+  if (state !== a.state) {
+    await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
+  }
+  return state;
+}
+
+/** Whether an HTTP status passes the health check. */
+export const passes = (status: number, allowAuth: boolean): boolean =>
+  (status >= 200 && status < 400) || (allowAuth && (status === 401 || status === 403));

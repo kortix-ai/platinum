@@ -15,9 +15,11 @@ mock.module('../config', () => ({
   cfgBool: (k: string) => (k === actualConfig.K.APPS_ENABLED ? true : actualConfig.cfgBool(k as any)),
 }));
 const deploys: string[] = [];
-const actualRollout = await import('../apps/rollout');
-mock.module('../apps/rollout', () => ({ ...actualRollout, deploy: async (_a: any, id: string) => { deploys.push(id); return { id: 'dpl' }; } }));
-const appRow = { id: 'app_push', orgId: 'org_a', slug: 'push', source: { kind: 'git', repo: 'https://github.com/x/y', ref: 'main' }, port: 8080, deletedAt: null };
+const actualGit = await import('../apps/git');
+mock.module('../apps/git', () => ({ ...actualGit, resolveCommit: async () => null })); // it would ask the real repository
+const actualDeploys = await import('../apps/deploys');
+mock.module('../apps/deploys', () => ({ ...actualDeploys, enqueueDeploy: async (id: string) => { deploys.push(id); return { id: 'dpl', seq: 1, status: 'queued' }; } }));
+const appRow = { id: 'app_push', orgId: 'org_a', slug: 'push', source: { kind: 'git', repo: 'https://github.com/x/y', ref: 'main' }, port: 8080, deletedAt: null, stoppedAt: null, autoDeploy: true, autoDeployHold: null };
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit: async () => [appRow] };
   return { db: { select: () => chain, execute: async () => [] }, sql: {}, url: '' };

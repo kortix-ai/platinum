@@ -594,7 +594,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       count(sql`
         SELECT count(*)::int AS used FROM templates
          WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
-           AND build_spec->>'derived_from' IS NULL`),
+           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL`),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap

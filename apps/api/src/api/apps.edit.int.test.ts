@@ -9,7 +9,7 @@ process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 const { appsRoute, pushTarget } = await import('./apps');
 const { apiOnError } = await import('../apiOnError');
 const { decryptEnv } = await import('../apps/env');
-const { releaseTemplateName } = await import('../apps/rollout');
+const { releaseTemplateName } = await import('../apps/platform');
 const { K, resetConfig, setConfig } = await import('../config');
 
 const ACTOR = 'apps-edit-int-test';

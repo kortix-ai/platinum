@@ -225,7 +225,7 @@ dbTest('with one claimant the hostname resolves to its owner', async () => {
 // ── 4. end-to-end through the real CP entry point ─────────────────────────
 dbTest('the CP REFUSES to route a slug two orgs claim — no silent hijack', async () => {
   expect(matchProxyHost(`${SLUG}.apps.${DOMAIN}`)).toBe(true);
-  expect(matchAppHost(`${SLUG}.apps.${DOMAIN}`)).toEqual({ slug: SLUG, port: -1 });
+  expect(matchAppHost(`${SLUG}.apps.${DOMAIN}`)).toEqual({ slug: SLUG });
 
   const r = await resolveViaCP({ cookie: 'better-auth.session_token=VICTIM_USER_SESSION' });
 

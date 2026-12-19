@@ -1,0 +1,193 @@
+// What a deploy asks of the rest of Platinum, and nothing else does: build a
+// template, run a VM, reach the app in it. Each call drives the same
+// /v1/templates and /v1/sandboxes handlers a user calls (apps/loopback.ts), so
+// scheduling, quota, billing, backup and audit are theirs.
+//
+// Every call is safe to repeat. A control plane can die between making a thing
+// and writing down its id, so each is made under a name the release already has
+// (the template's name, the create's Idempotency-Key) and found again by it.
+import { and, desc, eq, isNull } from 'drizzle-orm';
+import { db } from '../db/client';
+import { gitConnections } from './schema';
+import { sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
+import type { AuthCtx } from '../auth';
+import { execInvm } from '../invmAgent';
+import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import { decrypt } from '../secrets';
+import { decryptEnv } from './env';
+import { connectionToken } from './github';
+import { loopback, refusalText, type LoopbackResult } from './loopback';
+import type { AppRow, DeploymentRow } from './state';
+import type { DeployErrorCode, ReleaseConfig } from './schema';
+
+/** The principal a release acts as: its org, never an operator, whoever queued it. */
+export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy'>): AuthCtx =>
+  ({ orgId: d.orgId, role: 'org', apiKeyId: null, userId: d.createdBy ?? undefined, orgRole: 'owner', scopes: ['*'] });
+
+/** Refused for good: the deploy fails with this. */
+export class Refused extends Error {
+  constructor(public code: DeployErrorCode, message: string, public hint: string | null = null) { super(message); }
+}
+/** Not now: ask again after this long. */
+export class NotYet extends Error {
+  constructor(message: string, public retryMs: number) { super(message); }
+}
+
+/**
+ * The name of a release's template: at most 64 characters whatever the slug
+ * (the templates API's cap). The slug is there to be read; the app id's random
+ * tail and the release number make it unique. The whole slug used to be in it,
+ * so a slug of 48 or more characters was accepted and then could never deploy.
+ */
+export function releaseTemplateName(app: { id: string; slug: string }, seq: number): string {
+  return `app-${app.slug.slice(0, 32)}-${app.id.slice(-10)}-${seq}`.toLowerCase();
+}
+const createKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-${d.id}`;
+
+/** Throw what a refused call means: wait and repeat, or fail the deploy as `code`. */
+function refuse(r: LoopbackResult, code: 'build_failed' | 'boot_failed'): never {
+  const why = refusalText(r);
+  const body = r.body?.code as string | undefined;
+  if (body === 'insufficient_credits') throw new Refused('quota', why, 'Add credits under Billing, then deploy again.');
+  if (body?.includes('quota') || body?.includes('limit_exceeded') || body === 'pool_exceeded') throw new Refused('quota', why, 'Free some of the organization\'s quota or raise its limit, then deploy again.');
+  // Paced, no capacity right now, the database or a host away: nothing is wrong with the app.
+  if (r.status === 429 || r.status >= 500) throw new NotYet(why, Math.min((r.retryAfterS ?? 5) * 1000, 60_000));
+  throw new Refused(code, why);
+}
+
+/** The token a private repository is read with, or undefined for a public one. */
+export async function sourceToken(orgId: string, source: AppRow['source']): Promise<string | undefined> {
+  if (source.kind !== 'git') return undefined;
+  if (source.token_enc) return decrypt(source.token_enc);
+  if (!source.connection_id) return undefined;
+  const [conn] = await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
+  if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
+  return connectionToken(conn);
+}
+
+export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
+export type VmState = { state: string; error: string | null };
+
+export const platform = {
+  /** Start this release's build, or find the one already started. Returns its template. */
+  async startBuild(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    const { templatesRoute } = await import('../api/templates');
+    const name = releaseTemplateName(app, d.seq);
+    const region = cfg.region ?? undefined;
+    const src = d.source;
+    const send = (path: string, body: Record<string, unknown>) =>
+      loopback(templatesRoute, releaseAuth(d), 'POST', path, { body: { name, region, ...body }, vars: { appBuild: app.id } });
+    let r: LoopbackResult;
+    if (src.kind === 'image') {
+      if (!src.image) throw new Refused('build_failed', 'the app has nothing to deploy', 'Choose an image or a repository under Settings.');
+      r = await send('/from-image', { image: src.image });
+    } else if (src.kind === 'source') {
+      r = await send('/from-build', { context_s3_key: src.context_s3_key, dockerfile: src.dockerfile ?? 'Dockerfile' });
+    } else {
+      const token = await sourceToken(d.orgId, src);
+      r = await send('/from-git', { repo: src.repo, ref: src.ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
+    }
+    if (r.status >= 400) refuse(r, 'build_failed');
+    return r.body.id as string;
+  },
+
+  async buildState(templateId: string): Promise<BuildState> {
+    const [t] = await db.select({ state: templates.state, logs: templates.buildLogs }).from(templates).where(eq(templates.id, templateId)).limit(1);
+    if (!t || t.state === 'deprecated') return { state: 'gone', logs: t?.logs ?? '' };
+    return { state: t.state as 'building' | 'ready' | 'failed', logs: t.logs ?? '' };
+  },
+
+  /** The template a release made, when its id was never written down. */
+  async findBuild(app: Pick<AppRow, 'id' | 'slug'>, d: DeploymentRow): Promise<string | null> {
+    const [t] = await db.select({ id: templates.id }).from(templates)
+      .where(and(eq(templates.name, releaseTemplateName(app, d.seq)), eq(templates.orgId, d.orgId))).orderBy(desc(templates.createdAt)).limit(1);
+    return t?.id ?? null;
+  },
+
+  /** Delete a release's template, stopping its build first. Throws until it is gone. */
+  async deleteTemplate(d: DeploymentRow, templateId: string): Promise<void> {
+    const { templatesRoute } = await import('../api/templates');
+    const auth = releaseAuth(d);
+    const { state } = await platform.buildState(templateId);
+    if (state === 'gone') return;
+    if (state === 'building') await loopback(templatesRoute, auth, 'POST', `/${templateId}/cancel`);
+    const r = await loopback(templatesRoute, auth, 'DELETE', `/${templateId}`);
+    // Another release of the app still runs on it, and is being retired too.
+    if (r.body?.code === 'template_in_use') throw new NotYet(refusalText(r), 3000);
+    if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
+  },
+
+  /** Boot this release's VM, or find the one already booted. Returns its sandbox. */
+  async createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'POST', '/', {
+      headers: { 'idempotency-key': createKey(d) },
+      body: {
+        template: d.templateId,
+        // It runs until the app is stopped or replaced, and only the app's owner
+        // starts it again: a visitor must not wake what they stopped.
+        type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
+        metadata: { persistent: true, app_id: app.id },
+        // PORT is the exposed port, so a framework that binds $PORT listens where
+        // it is checked and served. The user's own PORT wins.
+        envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
+        expose: [{ port: cfg.port, public: true }],
+        skipWarmPool: true,
+        ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
+        ...(cfg.region ? { region: cfg.region } : {}),
+      },
+    });
+    if (r.status >= 400) refuse(r, 'boot_failed');
+    return r.body.id as string;
+  },
+
+  async vmState(sandboxId: string): Promise<VmState> {
+    const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage })
+      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    return !s || s.deletedAt ? { state: 'gone', error: s?.error ?? null } : { state: s.state, error: s.error };
+  },
+
+  /** The VM a release made, when its id was never written down. */
+  async findVm(d: DeploymentRow): Promise<string | null> {
+    const [k] = await db.select({ id: sandboxIdempotencyKeys.sandboxId }).from(sandboxIdempotencyKeys)
+      .where(and(eq(sandboxIdempotencyKeys.orgId, d.orgId), eq(sandboxIdempotencyKeys.key, createKey(d)))).limit(1);
+    return k?.id ?? null;
+  },
+
+  /** Delete a release's VM. Throws until it is gone, so the caller tries again. */
+  async deleteVm(d: DeploymentRow, sandboxId: string): Promise<void> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
+    if (r.status >= 400 && r.status !== 404) throw new Error(`VM ${sandboxId}: ${refusalText(r)}`);
+  },
+
+  /** Stop without the memory image, so the next start is a fresh boot of the app. */
+  async stopVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/stop?memory=discard`);
+  },
+  async startVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/start`);
+  },
+  /** A VM from before apps turned it off could be woken by a visitor. */
+  async neverWakeOnVisit(d: DeploymentRow, sandboxId: string): Promise<void> {
+    await db.update(sandboxes).set({ autoResume: false }).where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.orgId, d.orgId)));
+  },
+
+  /** One request to the app, the way a visitor's arrives. */
+  probe(sandboxId: string, o: { port: number; path: string; host: string }): Promise<AppProbe> {
+    return probeAppVm(sandboxId, o);
+  },
+
+  /** The end of what the app itself printed; '' when the VM does not answer. */
+  async appLog(sandboxId: string, lines = 200): Promise<string> {
+    try {
+      const r = await execInvm(sandboxId, ['tail', '-n', String(lines), '/var/log/pt-app.log'], 8000);
+      return String((r as { stdout?: unknown }).stdout ?? '');
+    } catch { return ''; }
+  },
+};
+export type Platform = typeof platform;

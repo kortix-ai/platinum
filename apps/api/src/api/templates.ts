@@ -426,14 +426,17 @@ async function admitBaseTemplateBuild(
         .limit(1);
       if (collision) return { kind: 'existing', template: collision };
 
+      // An app's releases are not the org's templates: the app keeps a bounded
+      // number of them itself (apps/worker.ts). Counted, the cap stopped every
+      // app of an org after about ten deploys in all.
       const rows = await tx.execute(sqlExpr`
         SELECT count(*)::int AS count FROM templates
          WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
-           AND build_spec->>'derived_from' IS NULL
+           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL
       `) as any[];
       const used = Number(rows[0]?.count ?? 0);
       const cap = orgLimits(auth.orgId).templates;
-      if (used >= cap) return { kind: 'quota_exceeded', used, cap };
+      if (!values.appId && used >= cap) return { kind: 'quota_exceeded', used, cap };
       // Last, so a dedup or a quota refusal spends no build start (BUILD_START_PACE).
       const wait = takeBuildStart(auth);
       if (wait !== null) return { kind: 'paced', retryAfterS: wait };
@@ -1005,7 +1008,7 @@ export function templateDirName(orgId: string | null, name: string): string {
   return orgId == null ? name : `${orgId}__${name}`.toLowerCase();
 }
 
-export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: string } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     // finiteInt, not parseInt: `?limit=abc` was NaN, and drizzle drops a NaN
@@ -1334,6 +1337,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: body.capture_condition ?? body.captureCondition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
+      appId: c.get('appBuild') ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1596,6 +1600,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: body.capture_condition ?? null,
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
+      appId: c.get('appBuild') ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }
@@ -1682,6 +1687,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureCondition: null,
       captureEnv: null,
       buildLogs: '',
+      appId: c.get('appBuild') ?? null,
     });
     const admissionResponse = baseTemplateAdmissionResponse(admission);
     if (admissionResponse) { await auditTemplateAdmission(c, admission); return admissionResponse; }

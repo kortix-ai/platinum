@@ -4,15 +4,15 @@
 // POST /v1/apps/:id/git-push is registered BEFORE the /v1 authMiddleware
 // (server.ts, same pattern as the Stripe webhook), so the spend gate there —
 // tombstone 410, suspension 403, org hard limit 402, per-user cap 402 — never
-// runs for it. The handler then calls deploy() with a synthesized org
-// principal, and deploy() drives the template and sandbox routes through an
-// in-process loopback (apps/rollout.ts) that skips every middleware too. Only
+// runs for it. The handler then queues a release, and the worker drives the
+// template and sandbox routes through an in-process loopback (apps/loopback.ts)
+// that skips every middleware too. Only
 // the create handler's own credit gate remained, and it fires AFTER the
 // template build, which is compute in its own right.
 //
 // Real database, real gate state (usage limit + spend rows, user cap, tombstone,
-// suspension, balance). deploy() is replaced with a recorder: what is being
-// asserted is whether the push STARTS a rollout, not the rollout itself.
+// suspension, balance). The queue is replaced with a recorder: what is being
+// asserted is whether the push QUEUES a release, not the release itself.
 //
 // Run: bun test src/api/apps.gitpush.int.test.ts
 import { afterAll, beforeAll, beforeEach, expect, mock } from 'bun:test';
@@ -24,10 +24,11 @@ import { makeOrg, makeCreditAccount, cleanupOrg } from '../test/factories';
 process.env.EDGE_HINT_SECRET = 'gitpush-int-test-root';
 process.env.MAILTRAP_API_TOKEN = '';
 
-const deployCalls: Array<{ orgId: string; appId: string }> = [];
-mock.module('../apps/rollout', () => ({
-  deploy: async (auth: any, appId: string) => { deployCalls.push({ orgId: auth.orgId, appId }); return { id: 'dpl_fake' }; },
-  decryptEnv: () => ({}),
+const deployCalls: Array<{ appId: string }> = [];
+const actualDeploys = await import('../apps/deploys');
+mock.module('../apps/deploys', () => ({
+  ...actualDeploys,
+  enqueueDeploy: async (appId: string) => { deployCalls.push({ appId }); return { id: 'dpl_fake', seq: 1, status: 'queued' }; },
 }));
 
 const { Hono } = await import('hono');
@@ -58,7 +59,7 @@ async function orgWithApp(opts: { createdBy?: string } = {}): Promise<{ org: str
 }
 
 async function push(appId: string, event = 'push') {
-  const raw = JSON.stringify({ ref: 'refs/heads/main' });
+  const raw = JSON.stringify({ ref: 'refs/heads/main', after: 'a'.repeat(40) });
   const secret = createHmac('sha256', process.env.EDGE_HINT_SECRET!).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
   const sig = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
   const res = await app.request(`/v1/apps/${appId}/git-push`, {
@@ -99,7 +100,7 @@ dbTest('a healthy org: the push deploys (no regression for the legit path)', asy
   const r = await push(appId);
   expect(r.status).toBe(200);
   expect(r.body.deploying).toBe(true);
-  expect(deployCalls).toEqual([{ orgId: org, appId }]);
+  expect(deployCalls).toEqual([{ appId }]);
 });
 
 dbTest('a ping still answers for a gated org (setting the webhook up is not spend)', async () => {
@@ -167,7 +168,7 @@ dbTest('billing enforced and the wallet is empty: 402 insufficient_credits, no r
     await makeCreditAccount(pg!, funded.org, 10_000_000);
     const ok = await push(funded.appId);
     expect(ok.status).toBe(200);
-    expect(deployCalls).toEqual([{ orgId: funded.org, appId: funded.appId }]);
+    expect(deployCalls).toEqual([{ appId: funded.appId }]);
   } finally {
     await resetConfig(K.BILLING_ENFORCED, ACTOR);
   }

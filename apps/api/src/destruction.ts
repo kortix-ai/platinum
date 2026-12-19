@@ -264,15 +264,11 @@ export const DESTROY_SITES = {
        + 'its CDP URL out only after ready_at is set. The sandbox is the one the row records, else the one tagged '
        + 'with its browser_id, which only the browsers service can set.',
   },
-  'app-delete-vm': {
-    file: 'api/apps.ts', sites: 1, safety: 'user-requested',
-    why: 'DELETE /v1/apps/:id tears down the app\'s live VM through the sandbox route; the owner asked.',
-  },
   'app-retire-vm': {
-    file: 'apps/rollout.ts', sites: 1, safety: 'user-requested',
-    why: 'retireVm, inside the owner\'s deploy of their app: blue-green replaces the VM by design, the new one when '
-       + 'its health check fails and the old one after the flip. An app VM boots from its deployment\'s template; '
-       + 'the deploy keeps nothing written inside one (apps/rollout.ts).',
+    file: 'apps/platform.ts', sites: 1, safety: 'user-requested',
+    why: 'deleteVm, called by the deploy worker for a release that is over: replaced by the owner\'s newer deploy (after '
+       + 'the drain), failed or cancelled before it served, or its app deleted by the owner. Never the VM the app\'s URL '
+       + 'points at (apps/worker.ts giveBack). An app VM boots from its release\'s template; a deploy replaces its disk by design.',
   },
   'compat-delete-sandbox': {
     file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',

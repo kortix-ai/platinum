@@ -109,7 +109,7 @@ import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
 import { startCacheSweep as startRunnerCacheSweep } from './runners/apiCaches';
 import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
-import { startAppDeployReaper } from './apps/rollout';
+import { startAppsWorker } from './apps/worker';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
@@ -3860,10 +3860,9 @@ startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Mat
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
-// EXPERIMENTAL apps: fail rollouts a restart abandoned (deploy() runs in-process,
-// so nothing else ever moves them) and settle the apps they left 'deploying'.
-// Region leader: app_deployments is regional. Remove with the apps feature.
-startAppDeployReaper(() => regionLeader.isLeader());
+// EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
+// plane is driven there; what a dead one held is picked up here). Region leader: app_deployments is regional.
+startAppsWorker(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
 // Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).
@@ -4103,7 +4102,7 @@ const server = Bun.serve(scopeServe({
       // with the same matchers the routing below uses, so the gate and the
       // router can never disagree about what a preview host is.
       isPreviewHost = Boolean(
-        (!!sandboxDomainConfigured() && matchProxyHost(incomingHost)) ||
+        matchProxyHost(incomingHost) ||
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
       const limited = preAuthGate(reqWithPeer, req.method, url, isPreviewHost);
@@ -4199,8 +4198,9 @@ const server = Bun.serve(scopeServe({
     // Sandbox preview-URL gateway. When PT_SBX_DOMAIN is set and the Host
     // header matches `<port>-<shortid>.<PT_SBX_DOMAIN>`, fan out to the
     // sandbox host that currently owns the sandbox (lookup via Postgres).
-    // Falls through to the regular API on a non-matching Host.
-    if (sandboxDomainConfigured()) {
+    // Falls through to the regular API on a non-matching Host. App URLs have a
+    // domain of their own (appDomain.ts), so either setting alone turns this on.
+    {
       const incomingHost = req.headers.get('host') ?? '';
       if (matchProxyHost(incomingHost)) {
         // WebSocket upgrade — must be done from the Bun.serve fetch handler
