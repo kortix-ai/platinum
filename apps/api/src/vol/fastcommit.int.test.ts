@@ -345,6 +345,9 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
     const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id} AND status = 'pending'`;
     return rows.flatMap((r: any) => r.payload.jobs.map((j: any) => j.jobId));
   };
+  // Whichever host the gateway lands on reads the L2.
+  const l2 = (on: boolean) => pg`UPDATE hosts SET regional_cache_enabled = ${on} WHERE id IN (${hostId}, ${otherHost})`;
+  await l2(true);
   // The job ahead of it does not wait for it: it goes alone, at once.
   expect(await dispatchMerge(v.id)).toBeTruthy();
   expect(await sent()).toEqual([jobs[0]]);
@@ -359,6 +362,11 @@ dbTest('a job whose blocks are still in flight ends the batch; the jobs before i
   // Its wait over (or its blocks reported), it and everything behind it go together.
   await pg`UPDATE volume_commits SET created_at = now() - interval '6 seconds' WHERE id = (SELECT side_commit_id FROM volume_merge_jobs WHERE id = ${jobs[1]!})`;
   expect(await mergeWaitUntil(v.id)).toBeNull();
+  // A gateway without the L2 could read its block nowhere: past the cap it still waits.
+  await l2(false);
+  expect(await dispatchMerge(v.id)).toBeNull();
+  expect(await sent()).toEqual([]);
+  await l2(true);
   expect(await dispatchMerge(v.id)).toBeTruthy();
   expect(await sent()).toEqual([jobs[1], jobs[2]]);
   await pg`UPDATE volume_merge_jobs SET state = 'failed', superseded_at = now() WHERE volume_id = ${v.id} AND state <> 'done'`;
