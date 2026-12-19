@@ -300,11 +300,14 @@ describe('failures', () => {
     expect(d.error).toMatchObject({ code: 'build_failed', step: 'build', message: 'podman build: exit status 1' });
     expect(d.steps.map((s: any) => s.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped']);
     expect((await rig.app(a.id)).state).toBe('failed');
-    const { readLog, logText, logPage } = await import('./log');
-    const text = logText(await readLog(a.d));
-    expect(text).toContain('STEP 2/3');
-    expect(text.match(/STEP 1\/3/g)).toHaveLength(1);
-    expect(logPage(text, 5).text).toBe(text.slice(5));
+    const log = (cursor: number) => rig.call('GET', `/${a.id}/deployments/${a.d}/logs?cursor=${cursor}`).then((r) => r.body);
+    const all = await log(0);
+    expect(all.done).toBe(true);
+    expect(all.text).toContain('STEP 2/3');
+    expect(all.text).toContain('[build failed] podman build: exit status 1');
+    expect(all.text.match(/STEP 1\/3/g)).toHaveLength(1);
+    expect(await log(5)).toEqual({ text: all.text.slice(5), cursor: all.cursor, done: true });
+    expect((await log(all.cursor)).text).toBe('');
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
     expect(await rig.templates()).toEqual([]);
   });
@@ -314,11 +317,15 @@ describe('failures', () => {
     ['listens nowhere a visitor reaches', { down: true }, '0.0.0.0:8080'],
   ] as const) {
     dbTest(`a new release that ${what} never takes the URL, and leaves nothing behind`, async () => {
+      const { __setAppsPlatformForTests } = await import('./worker');
+      __setAppsPlatformForTests({ appLog: async () => 'the app said why\n' });
       const a = await rig.create('web:1', 'good');
       const v1 = await rig.ended(a.d);
       rig.answers.set('bad', plan);
       const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'bad' } } })).body.deployment.id;
       const bad = await rig.ended(d);
+      const log = (await rig.call('GET', `/${a.id}/deployments/${d}/logs`)).body;
+      expect(log.text).toContain('---- app log ----\nthe app said why');
       expect(bad.error).toMatchObject({ code: 'health_failed', step: 'health' });
       expect(bad.error.hint).toContain(hint);
       await rig.settled(a.id);

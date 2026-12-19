@@ -30,7 +30,7 @@ import {
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
-import { markRestarting, markUnknown } from '../apps/monitor';
+import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
@@ -39,6 +39,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
+import { liveUtil } from './sandboxes';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
@@ -767,6 +768,17 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ...deploymentView(d), build_logs: await buildLogOf(d) });
   })
 
+  // A release's log after ?cursor=: the build's output, then the app's own when
+  // its health check failed. Poll it with the cursor it returned until `done`.
+  .get('/:id/deployments/:d/logs', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { d } = await loadRelease(c);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    // `d` was read before the log: a release that was over then has written all of it.
+    const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
+    return c.json({ ...page, done: !(PENDING as string[]).includes(d.status) });
+  })
+
   // Stop a release that has not begun to switch.
   .post('/:id/deployments/:d/cancel', async (c) => {
     const g = gate(c); if (g) return g;
@@ -810,6 +822,24 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/start', (c) => refusals(c, () => startApp(c)))
   .post('/:id/restart', (c) => refusals(c, () => restartApp(c)))
 
+  // CPU and memory of the live VM: the samples its host already reports, kept by
+  // the minute for an hour and by the quarter hour for a day (apps/monitor.ts).
+  .get('/:id/metrics', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const range = c.req.query('range') ?? '1h';
+    if (range !== '1h' && range !== '24h') return c.json({ error: 'range must be 1h or 24h', code: 'bad_request' }, 400);
+    const [rt] = await db.select({ points: appRuntime.metrics }).from(appRuntime).where(eq(appRuntime.appId, app.id)).limit(1);
+    const [vm] = app.currentSandboxId
+      ? await db.select({ state: sandboxes.state, metadata: sandboxes.metadata, ramMb: sandboxes.ramMb }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1) : [];
+    return c.json({
+      points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)),
+      // The ceiling mem_mb is measured against, as the host reports it; the VM's size until it has.
+      mem_limit_mb: (vm ? liveUtil(vm)?.mem_limit_mb : null) ?? vm?.ramMb ?? null,
+    });
+  })
+
   // Best-effort log tail from inside the guest.
   .get('/:id/logs', async (c) => {
     const g = gate(c); if (g) return g;
@@ -821,7 +851,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
     const { execInvm } = await import('../invmAgent');
     try {
-      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `(cat /var/log/pt-app.log 2>/dev/null; dmesg 2>/dev/null) | tail -n ${lines}`], 15000);
+      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `tail -n ${lines} /var/log/pt-app.log 2>/dev/null || true`], 15000);
       return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);

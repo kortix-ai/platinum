@@ -29,7 +29,8 @@ export function newLogText(have: string, window: string, ended = false): string 
   if (at >= 0) return window.slice(at + tail.length);
   if (ended) {
     const why = window.lastIndexOf('[build failed]');
-    return why >= 0 ? `\n${window.slice(why)}\n` : '';
+    // Once: the step that reads an ended build can run again.
+    return why >= 0 && !have.includes(window.slice(why)) ? `\n${window.slice(why)}\n` : '';
   }
   // More than a window went by between two looks.
   return `\n…\n${window}`;
