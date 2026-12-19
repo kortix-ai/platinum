@@ -310,7 +310,14 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	timedOut := atomic.Bool{}
 	timer := time.AfterFunc(fallbackHeaderTimeout, func() { timedOut.Store(true); acancel() })
 	fresp, ferr := t.base.RoundTrip(signed.WithContext(actx))
-	timer.Stop()
+	if !timer.Stop() && ferr == nil {
+		// The headers came in just as the deadline fired: actx is already
+		// cancelled, and reading this body would fail with context.Canceled,
+		// which nothing retries. Treat it as the timeout it nearly was.
+		fresp.Body.Close()
+		acancel()
+		return t.fallbackFailed(req, path, fmt.Sprintf("no answer within %s", fallbackHeaderTimeout), true), nil
+	}
 	if ferr != nil {
 		acancel()
 		// The fallback could not be asked. That is not "absent": a 404 here
