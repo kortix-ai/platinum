@@ -159,8 +159,19 @@ test('when the old store fails instead of answering, absence is not claimed', as
   old.fault = s3Err(503, 'ServiceUnavailable');
   const c = client();
   expect(await s3.proveBackupObject(null, 'k')).toBe('unverifiable');
-  expect((await c.file('k').text().catch((e: any) => e)).code).toBe('ServiceUnavailable');
+  expect((await c.file('k').text().catch((e: any) => e)).code).toBe('ReadFallbackFailed');
   expect(old.requests.length).toBeGreaterThan(0);
+});
+
+test('an old-store error page that says "404 not found" never reaches a caller that reads absence from the message', async () => {
+  old.fault = () => new Response('<html>404 not found (gateway)</html>', { status: 403 });
+  const vs = s3.s3Cfg()!;
+  const vol: VolS3 = { cfg: vs, client: client() } as any;
+  // vol/s3.ts getObject maps isNotFound (message match) to null = absent.
+  const r = await getObject(vol, 'gone.bin').catch((e: any) => e);
+  expect(r).not.toBeNull();
+  expect(r?.code).toBe('ReadFallbackFailed');
+  expect(String(r?.message)).not.toMatch(/404|not found|does not exist/i);
 });
 
 test('with no fallback configured nothing changes: a miss is a miss and the old store is never asked', async () => {

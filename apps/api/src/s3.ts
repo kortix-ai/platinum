@@ -236,6 +236,15 @@ export async function readFallbackResponse(cfg: S3Cfg, op: string, key: string, 
 const isNoSuchKey = (e: any) => ['NoSuchKey', 'NotFound', 'ENOENT'].includes(String(e?.code ?? ''));
 /** The fallback store has nothing under that name either. NoSuchBucket: it never had this bucket. */
 const fallbackAbsent = (e: any) => isNoSuchKey(e) || String(e?.code ?? '') === 'NoSuchBucket';
+/**
+ * What a caller gets when the fallback store fails (403, 5xx, a timeout): never
+ * that store's own error, whose message callers would match (isNotFound reads
+ * "404" or "not found" in a Bun message as absent). A plain, retryable failure.
+ */
+const fallbackFailure = (cause: any) => Object.assign(
+  new Error('the object is absent from the configured store and the read fallback store could not answer'),
+  { name: 'S3Error', code: 'ReadFallbackFailed', cause },
+);
 /** A fallback answer that settles the read: the object, a range of it, or a definite precondition answer about it. */
 const fallbackFound = (status: number) => [200, 206, 304, 412, 416].includes(status);
 
@@ -245,7 +254,7 @@ async function readOr<T>(op: string, bucket: string, key: string, primary: () =>
   } catch (e) {
     if (!isNoSuchKey(e)) throw e;
     let v: T;
-    try { v = await fallback(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
+    try { v = await fallback(); } catch (e2) { throw fallbackAbsent(e2) ? e : fallbackFailure(e2); }
     noteS3FallbackHit(op, bucket, key);
     return v;
   }
@@ -254,7 +263,7 @@ async function readOr<T>(op: string, bucket: string, key: string, primary: () =>
 async function existsOr(bucket: string, key: string, primary: () => Promise<boolean>, fallback: () => Promise<boolean>): Promise<boolean> {
   if (await primary()) return true;
   let found: boolean;
-  try { found = await fallback(); } catch (e2) { if (fallbackAbsent(e2)) return false; throw e2; }
+  try { found = await fallback(); } catch (e2) { if (fallbackAbsent(e2)) return false; throw fallbackFailure(e2); }
   if (found) noteS3FallbackHit('exists', bucket, key);
   return found;
 }
@@ -277,7 +286,7 @@ function streamOr(bucket: string, key: string, primary: any, fallback: () => any
         } catch (e) {
           if (!isNoSuchKey(e)) throw e;
           reader = fallback().stream().getReader();
-          try { r = await reader!.read(); } catch (e2) { throw fallbackAbsent(e2) ? e : e2; }
+          try { r = await reader!.read(); } catch (e2) { throw fallbackAbsent(e2) ? e : fallbackFailure(e2); }
           noteS3FallbackHit('stream', bucket, key);
         }
       }

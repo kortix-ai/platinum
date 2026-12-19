@@ -525,7 +525,7 @@ func TestFallbackBreakerStopsAskingADeadStore(t *testing.T) {
 			t.Fatalf("read %d with a dead fallback: %v; want a non-NoSuchKey failure", i, err)
 		}
 	}
-	if n := len(fb.seen()); n != breakerAfter {
+	if n := len(fb.seen()); int32(n) != breakerAfter {
 		t.Fatalf("dead fallback asked %d times for 8 reads; want %d (then the breaker answers)", n, breakerAfter)
 	}
 }
@@ -552,5 +552,76 @@ func TestFallbackDefaultPortStillMatches(t *testing.T) {
 	u, _ := url.Parse("https://s3.new.example/bkt/prod/k")
 	if _, _, ok := ft.objectPath(&http.Request{Method: "GET", URL: u, Header: http.Header{}}); !ok {
 		t.Fatal("an explicit :443 endpoint never matched its own requests")
+	}
+}
+
+// The breaker must close again: misses while it is open are not attempts
+// (they neither count nor extend the window), so the first miss after the
+// window asks the fallback, and an answer closes the breaker.
+func TestFallbackBreakerReopensToAProbe(t *testing.T) {
+	old := breakerOpen
+	breakerOpen = 300 * time.Millisecond
+	t.Cleanup(func() { breakerOpen = old })
+	c, _, fb := pair(t, false)
+	fb.status["prod/blip"] = http.StatusForbidden // not retried: one attempt per read
+	for i := 0; i < int(breakerAfter); i++ {
+		_, _ = c.Mc().StatObject(context.Background(), fbBucket, "prod/blip", minio.StatObjectOptions{})
+	}
+	asked := len(fb.seen())
+	// Misses every 50 ms during the window: answered without asking.
+	deadline := time.Now().Add(breakerOpen + 200*time.Millisecond)
+	for time.Now().Before(deadline) {
+		_, _ = c.Mc().StatObject(context.Background(), fbBucket, "prod/blip", minio.StatObjectOptions{})
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := len(fb.seen()) - asked; n > 2 {
+		t.Fatalf("fallback asked %d times while the breaker should mostly have been open", n)
+	}
+	// The old store recovers: the next miss probes it and is served.
+	delete(fb.status, "prod/blip")
+	fb.objects["prod/blip"] = "back"
+	time.Sleep(breakerOpen)
+	got, err := readAll(t, c, "prod/blip", minio.GetObjectOptions{})
+	if err != nil || got != "back" {
+		t.Fatalf("after the window the fallback was not asked again: %q, %v", got, err)
+	}
+}
+
+// A fallback that accepts the connection but never answers counts as failing
+// within fallbackHeaderTimeout, instead of costing every caller its whole
+// deadline; the answer is a failure, not NoSuchKey.
+func TestFallbackThatHangsFailsFast(t *testing.T) {
+	old := fallbackHeaderTimeout
+	fallbackHeaderTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { fallbackHeaderTimeout = old })
+	release := make(chan struct{})
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(release); hang.Close() })
+	ps := httptest.NewServer(http.HandlerFunc((&fakeStore{t: t, name: "primary", objects: map[string]string{}, status: map[string]int{}}).serve))
+	t.Cleanup(ps.Close)
+	c, err := New(Config{Endpoint: ps.URL, Region: "us-east-va", Bucket: fbBucket, AccessKey: "PRIMARYAK", SecretKey: "primary-secret",
+		Fallback: FallbackConfig{Endpoint: hang.URL, Region: fbRegion, AccessKey: fbAK, SecretKey: fbSK}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := FallbackFailures()
+	t0 := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err = c.Mc().StatObject(ctx, fbBucket, "prod/x", minio.StatObjectOptions{})
+	took := time.Since(t0)
+	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		t.Fatalf("hanging fallback: %v; want a failure that is not NoSuchKey", err)
+	}
+	if FallbackFailures() == before {
+		t.Fatal("a hanging fallback was not counted as a failure")
+	}
+	if took > 10*time.Second {
+		t.Fatalf("a hanging fallback cost the caller %s", took)
 	}
 }

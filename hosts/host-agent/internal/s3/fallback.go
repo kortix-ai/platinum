@@ -2,6 +2,7 @@ package s3
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -48,12 +49,13 @@ import (
 // until FallbackHits stops moving. Remove the env then (one more host roll);
 // this is migration scaffolding, not a replication feature.
 //
-// A fallback that cannot answer (transport error, 403, 5xx) yields a synthetic
-// 424 ReadFallbackFailed: not retried by minio (no request storm against a
-// dead old store), no region header or body of the old store's (minio would
-// cache that region for the primary bucket when PT_S3_REGION is empty), and
-// no wording a caller reads as "absent". Five failures in a row open a 15 s
-// breaker that answers 424 without asking. Not covered: the cell storage
+// A fallback that cannot answer never hands back the old store's own response
+// (its region header or <Region> would reach minio's region cache for the
+// primary bucket when PT_S3_REGION is empty; its wording could read as
+// "absent"). Instead a synthetic ReadFallbackFailed: 503 for what may pass (a
+// 5xx, a 429, a transport error or a timeout: minio and pts3.Transient retry
+// it), 424 for what will not (403, a redirect) and while the breaker is open.
+// Five failures in a row open a 15 s breaker. Not covered: the cell storage
 // gateway (cell_s3_forward.go) signs its own requests; US runs no cells.
 
 // FallbackConfig is the store a 404 read retries against. The bucket is the
@@ -80,8 +82,9 @@ func fallbackFromEnv() FallbackConfig {
 // fallbackHits counts reads the fallback answered, process-wide;
 // fallbackFails the reads it could not answer.
 var (
-	fallbackHits  atomic.Uint64
-	fallbackFails atomic.Uint64
+	fallbackHits    atomic.Uint64
+	fallbackFails   atomic.Uint64
+	breakerRefusals atomic.Uint64
 )
 
 // FallbackHits is how many object reads the fallback store has answered since
@@ -96,10 +99,18 @@ func FallbackFailures() uint64 { return fallbackFails.Load() }
 // 72 h" is read from these lines (they stop when nothing moves).
 const fallbackSummaryEvery = 10 * time.Minute
 
-// breakerAfter consecutive failures open the breaker for breakerOpen.
-const (
-	breakerAfter = 5
-	breakerOpen  = 15 * time.Second
+// breakerAfter consecutive failures open the breaker for breakerOpen. While
+// it is open a miss is answered without asking; the first miss after the
+// window asks again (a failure reopens it, an answer closes it).
+//
+// fallbackHeaderTimeout bounds one fallback attempt until its response
+// headers: a store that drops packets must count as failing (and open the
+// breaker) rather than spend each caller's whole deadline (30 s dial
+// timeout, dial.go) without a trace.
+var (
+	breakerAfter          int32 = 5
+	breakerOpen                 = 15 * time.Second
+	fallbackHeaderTimeout       = 3 * time.Second
 )
 
 // fallbackLogFirst / fallbackLogEvery rate-limit the per-hit log line: a miss
@@ -211,23 +222,16 @@ func fallbackFound(status int) bool {
 	return false
 }
 
-// fallbackFailed is the answer for a read the fallback could not settle: a
-// status minio neither retries nor reads a region from, and a body with no
-// "absent" wording (hosts.ts PERMANENT_SNAPSHOT_FETCH_FAILURE).
-func (t *fallbackTransport) fallbackFailed(req *http.Request, path, why string) *http.Response {
-	n := fallbackFails.Add(1)
-	if n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
-		log.Printf("[s3] fallback failure #%d: %s %s on %s: %s (answered 424, not as absent)", n, req.Method, path, t.fbHost, why)
-	}
-	if t.consecFails.Add(1) >= breakerAfter {
-		t.openUntil.Store(time.Now().Add(breakerOpen).UnixNano())
-	}
+// failedResponse is the synthetic answer for a read the fallback could not
+// settle: no region header, no body of the old store's, no "absent" wording
+// (hosts.ts PERMANENT_SNAPSHOT_FETCH_FAILURE).
+func failedResponse(req *http.Request, status int, why string) *http.Response {
 	body := []byte("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>ReadFallbackFailed</Code><Message>the object is absent from the primary store and the read fallback store could not answer: " + why + "</Message></Error>")
 	if req.Method == http.MethodHead {
 		body = nil
 	}
 	return &http.Response{
-		Status: "424 Failed Dependency", StatusCode: http.StatusFailedDependency,
+		Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), StatusCode: status,
 		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		Header:        http.Header{"Content-Type": {"application/xml"}},
 		Body:          io.NopCloser(bytes.NewReader(body)),
@@ -235,6 +239,31 @@ func (t *fallbackTransport) fallbackFailed(req *http.Request, path, why string) 
 		Request:       req,
 	}
 }
+
+// fallbackFailed counts one failed attempt (it may open the breaker) and
+// answers it: 503 when retrying may help, 424 when it will not.
+func (t *fallbackTransport) fallbackFailed(req *http.Request, path, why string, retryable bool) *http.Response {
+	status := http.StatusFailedDependency
+	if retryable {
+		status = http.StatusServiceUnavailable
+	}
+	n := fallbackFails.Add(1)
+	if n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
+		log.Printf("[s3] fallback failure #%d: %s %s on %s: %s (answered %d, not as absent)", n, req.Method, path, t.fbHost, why, status)
+	}
+	if t.consecFails.Add(1) >= breakerAfter {
+		t.openUntil.Store(time.Now().Add(breakerOpen).UnixNano())
+	}
+	return failedResponse(req, status, why)
+}
+
+// cancelOnClose cancels the fallback attempt's context once its body is done.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error { err := c.ReadCloser.Close(); c.cancel(); return err }
 
 func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	path, rawPath, ok := t.objectPath(req)
@@ -252,7 +281,12 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 
 	if time.Now().UnixNano() < t.openUntil.Load() {
-		return t.fallbackFailed(req, path, "breaker open after repeated failures"), nil
+		// Not an attempt: neither counted nor extending the window, or a host
+		// that misses every few seconds would keep the breaker open for good.
+		if n := breakerRefusals.Add(1); n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
+			log.Printf("[s3] fallback breaker open: %s %s answered 424 without asking %s (#%d)", req.Method, path, t.fbHost, n)
+		}
+		return failedResponse(req, http.StatusFailedDependency, "breaker open after repeated failures"), nil
 	}
 
 	freq := req.Clone(req.Context())
@@ -272,16 +306,26 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	freq.ContentLength = 0
 	signed := signer.SignV4(*freq, t.fb.AccessKey, t.fb.SecretKey, "", t.fb.Region)
 
-	fresp, ferr := t.base.RoundTrip(signed)
+	actx, acancel := context.WithCancel(req.Context())
+	timedOut := atomic.Bool{}
+	timer := time.AfterFunc(fallbackHeaderTimeout, func() { timedOut.Store(true); acancel() })
+	fresp, ferr := t.base.RoundTrip(signed.WithContext(actx))
+	timer.Stop()
 	if ferr != nil {
+		acancel()
 		// The fallback could not be asked. That is not "absent": a 404 here
 		// would become a permanent snapshot failure for an object the old
 		// store may well hold.
-		if req.Context().Err() != nil {
+		if req.Context().Err() != nil && !timedOut.Load() {
 			return nil, ferr // the caller gave up; not the fallback's failure
 		}
-		return t.fallbackFailed(req, path, "transport error"), nil
+		why := "transport error"
+		if timedOut.Load() {
+			why = fmt.Sprintf("no answer within %s", fallbackHeaderTimeout)
+		}
+		return t.fallbackFailed(req, path, why, true), nil
 	}
+	fresp.Body = cancelOnClose{fresp.Body, acancel}
 	if fresp.StatusCode == http.StatusNotFound {
 		// Absent from both: the primary's answer, exactly as without a fallback.
 		io.Copy(io.Discard, io.LimitReader(fresp.Body, maxErrorBody))
@@ -294,7 +338,8 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		// would reach minio's region cache and the callers' error matching).
 		io.Copy(io.Discard, io.LimitReader(fresp.Body, maxErrorBody))
 		fresp.Body.Close()
-		return t.fallbackFailed(req, path, fmt.Sprintf("status %d", fresp.StatusCode)), nil
+		retryable := fresp.StatusCode >= 500 || fresp.StatusCode == http.StatusTooManyRequests
+		return t.fallbackFailed(req, path, fmt.Sprintf("status %d", fresp.StatusCode), retryable), nil
 	}
 	t.consecFails.Store(0)
 	n := fallbackHits.Add(1)
