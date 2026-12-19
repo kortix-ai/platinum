@@ -180,7 +180,7 @@ func pair(t *testing.T, off bool) (*Client, *fakeStore, *fakeStore) {
 		"prod/both.json":    "fallback-body",
 		"prod/only-fb.json": "only-on-the-old-store",
 		"prod/denied":       "fallback-has-it",
-	}, verifyAK: fbAK, verifySK: fbSK, verifyRegion: fbRegion}
+	}, status: map[string]int{}, verifyAK: fbAK, verifySK: fbSK, verifyRegion: fbRegion}
 	ps := httptest.NewServer(http.HandlerFunc(prim.serve))
 	fs := httptest.NewServer(http.HandlerFunc(fb.serve))
 	t.Cleanup(ps.Close)
@@ -371,5 +371,40 @@ func TestFallbackVerifierRejectsAWrongSecret(t *testing.T) {
 	bad.Host = bad.URL.Host
 	if err := verifySigV4(bad, fbAK, fbSK, fbRegion); err == nil {
 		t.Fatal("a signature made with the wrong secret was accepted")
+	}
+}
+
+// A fallback that fails (403 here; a 503 or a dead endpoint likewise) must not
+// read as NoSuchKey: snapshot fetch takes NoSuchKey as final, and the object
+// may well be on the old store.
+func TestFallbackFailureIsNotReportedAsAbsent(t *testing.T) {
+	c, _, fb := pair(t, false)
+	fb.status["prod/fb-broken"] = http.StatusForbidden
+	_, err := c.Mc().StatObject(context.Background(), fbBucket, "prod/fb-broken", minio.StatObjectOptions{})
+	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		t.Fatalf("HEAD with a failing fallback: %v (code %q); want an error that is not NoSuchKey", err, minio.ToErrorResponse(err).Code)
+	}
+	_, err = readAll(t, c, "prod/fb-broken", minio.GetObjectOptions{})
+	if code := minio.ToErrorResponse(err).Code; err == nil || code == "NoSuchKey" {
+		t.Fatalf("GET with a failing fallback: %v (code %q); want an error that is not NoSuchKey", err, code)
+	}
+}
+
+func TestFallbackUnreachableIsNotReportedAsAbsent(t *testing.T) {
+	c, _, _ := pair(t, false)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	cfg := Config{Endpoint: c.cfg.Endpoint, Region: c.cfg.Region, Bucket: fbBucket, AccessKey: "PRIMARYAK", SecretKey: "primary-secret",
+		Fallback: FallbackConfig{Endpoint: deadURL, Region: fbRegion, AccessKey: fbAK, SecretKey: fbSK}}
+	c2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = c2.Mc().StatObject(ctx, fbBucket, "prod/only-fb.json", minio.StatObjectOptions{})
+	if err == nil || minio.ToErrorResponse(err).Code == "NoSuchKey" {
+		t.Fatalf("HEAD with an unreachable fallback: %v (code %q); want an error that is not NoSuchKey", err, minio.ToErrorResponse(err).Code)
 	}
 }

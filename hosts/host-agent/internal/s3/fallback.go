@@ -27,9 +27,12 @@ import (
 // With PT_S3_FALLBACK_{ENDPOINT,REGION,ACCESS_KEY,SECRET_KEY} set, an object
 // GET or HEAD that the primary answers 404 is signed again for the fallback
 // store (same bucket, same key, same headers, Range and conditionals included)
-// and sent there. Its answer replaces the 404 when it found the object;
-// otherwise the primary's 404 stands, so "absent from both" reads exactly as
-// it does without a fallback.
+// and sent there. Its answer replaces the 404 when it found the object, and a
+// 404 from it too leaves the primary's 404, so "absent from both" reads exactly
+// as it does without a fallback. Any other failure of the fallback (a
+// transport error, 403, 5xx) is returned as that failure, never as a 404: a
+// reader that takes NoSuchKey as final must not get it for an object the old
+// store may hold. So the env must be removed before the old store goes away.
 //
 // Reads only. LIST, PUT, DELETE, COPY, multipart and every request with a
 // query string (a subresource) go to the primary alone: writes must land in
@@ -187,16 +190,24 @@ func (t *fallbackTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 	fresp, ferr := t.base.RoundTrip(signed)
 	if ferr != nil {
-		log.Printf("[s3] fallback %s %s: %v (primary's 404 stands)", req.Method, path, ferr)
-		return primary404(), nil
+		// The fallback could not be asked. That is not "absent": a 404 here
+		// would become a permanent snapshot failure for an object the old
+		// store may well hold. Surface the transport error (minio retries it).
+		log.Printf("[s3] fallback %s %s: %v (returned as an error, not as the primary's 404)", req.Method, path, ferr)
+		return nil, fmt.Errorf("s3 read-fallback to %s: %w", t.fbHost, ferr)
 	}
-	if !fallbackFound(fresp.StatusCode) {
-		if fresp.StatusCode != http.StatusNotFound {
-			log.Printf("[s3] fallback %s %s: status %d (primary's 404 stands)", req.Method, path, fresp.StatusCode)
-		}
+	if fresp.StatusCode == http.StatusNotFound {
+		// Absent from both: the primary's answer, exactly as without a fallback.
 		io.Copy(io.Discard, io.LimitReader(fresp.Body, maxErrorBody))
 		fresp.Body.Close()
 		return primary404(), nil
+	}
+	if !fallbackFound(fresp.StatusCode) {
+		// 403, 5xx…: the fallback's own error, for the same reason as above
+		// (a 503 is retried by minio; nothing reads it as NoSuchKey).
+		log.Printf("[s3] fallback %s %s: status %d (returned as is)", req.Method, path, fresp.StatusCode)
+		fresp.Request = req
+		return fresp, nil
 	}
 	n := fallbackHits.Add(1)
 	if n <= fallbackLogFirst || n%fallbackLogEvery == 0 {
