@@ -174,6 +174,7 @@ import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './a
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
+import { joinMetricsText } from './metricsText';
 import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
@@ -3445,8 +3446,9 @@ app.get('/metrics', async (c) => {
   ];
   const runnerText = reads.runners;
   // Calls of volume operations that left the public reference (vol/publicApi.ts), by operation.
-  lines.push((await import('./vol/publicApi')).deprecatedVolumeCallMetrics());
-  return c.text(lines.join('\n') + runnerText, 200, { 'content-type': 'text/plain; version=0.0.4' });
+  const deprecatedVolumeCalls = (await import('./vol/publicApi')).deprecatedVolumeCallMetrics();
+  // Each section on lines of its own (metricsText.ts): the runners' text never runs into a sample.
+  return c.text(joinMetricsText(lines.join('\n'), deprecatedVolumeCalls, runnerText), 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
 // CAS chunk-GC support: the global set of manifests whose chunks are still
 // LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
