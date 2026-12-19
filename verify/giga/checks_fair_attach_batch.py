@@ -27,7 +27,21 @@ REACH = ("for ip in 1.1.1.1 8.8.8.8 9.9.9.9; do "
          "&& { echo REACH $ip; exit 0; }; "
          "else echo NOTOOL; exit 0; fi; done; echo NONE")
 
-JOURNAL_OK = "__giga_fair_journal_read__"
+HOST_OK = "__giga_fair_host_read__"
+# The line vm_fairshare.go logs when a shared tc run fails and its attaches go back one by one.
+FALLBACK_LINE = "fair-share: a batch of"
+
+
+def host_cmd(since):
+    """What the host says about fair sharing: its RX root on pt-br0 (fair sharing installed), the agent process's
+    own environment (PT_NET_FAIR_BATCH as the running agent has it, not as a file says), and how many shared tc runs
+    fell back since `since` (epoch s)."""
+    return ("PID=$(systemctl show -p MainPID --value platinum-host-agent) && sudo -n true && "
+            f"echo {HOST_OK}; "
+            "sudo -n tc qdisc show dev pt-br0 root 2>/dev/null | grep -q 'htb 2:' && echo FAIR_ON; "
+            "sudo -n cat /proc/$PID/environ 2>/dev/null | tr '\\0' '\\n' | grep -qx 'PT_NET_FAIR_BATCH=1' && echo BATCH_ON; "
+            f"echo FALLBACKS=$(sudo -n journalctl -u platinum-host-agent --since @{int(since)} --no-pager -o cat "
+            f"| grep -cF '{FALLBACK_LINE}')")
 
 
 def reach_verdict(out):
@@ -39,27 +53,31 @@ def reach_verdict(out):
     return "none"
 
 
-def fair_state(journal):
-    """From the host-agent journal since the agent's start: whether fair sharing is on, and how many shared tc
-    runs failed and went back one by one."""
-    on = "fair-share ON:" in journal
-    return {"on": on, "fallbacks": journal.count("fair-share: a batch of")}
+def fair_state(out):
+    """host_cmd's answer: fair sharing on, batching on, and the number of fallbacks; None when it was not read."""
+    if HOST_OK not in out:
+        return None
+    fallbacks = 0
+    for line in out.splitlines():
+        if line.startswith("FALLBACKS="):
+            try:
+                fallbacks = int(line.split("=", 1)[1].strip() or 0)
+            except ValueError:
+                fallbacks = 0
+    return {"on": "FAIR_ON" in out.split(), "batch": "BATCH_ON" in out.split(), "fallbacks": fallbacks}
 
 
-def _host_fair(ctx, sid):
-    """fair_state of sid's host, or None when its journal could not be read (no host access: a metric only)."""
+def _host_fair(ctx, sid, since):
+    """fair_state of sid's host, or None when it could not be read (no host access: a metric only)."""
     try:
-        out = g.host_ssh("S=$(systemctl show -p ActiveEnterTimestamp --value platinum-host-agent) && "
-                         "J=$(sudo -n journalctl -u platinum-host-agent --since \"$S\" --no-pager -o cat) && "
-                         f"echo {JOURNAL_OK} && printf '%s\\n' \"$J\" | grep -E 'fair-share (ON:|: a batch of)' || true",
-                         timeout=60, ctx=ctx, sid=sid) or ""
+        out = g.host_ssh(host_cmd(since), timeout=60, ctx=ctx, sid=sid) or ""
     except Exception as e:  # Skip (no host access) or ssh trouble: the burst is still judged
-        ctx.note(f"{sid}'s host journal not read: {str(e)[:120]}")
+        ctx.note(f"{sid}'s host not read: {str(e)[:120]}")
         return None
-    if JOURNAL_OK not in out:
-        ctx.note(f"{sid}'s host journal not read: {out.strip()[:120]!r}")
-        return None
-    return fair_state(out)
+    st = fair_state(out)
+    if st is None:
+        ctx.note(f"{sid}'s host not read: {out.strip()[:120]!r}")
+    return st
 
 
 @check("network.fair_share_burst_boots", "network", kind="correctness", cost="heavy", serial=True)
@@ -67,7 +85,10 @@ def fair_share_burst_boots(ctx):
     """BURST sandboxes created at once all boot, and each guest opens a TCP connection to the internet (one
     retry each, noted). On a host with fair sharing every one of those boots went through a fair-share attach,
     batched with PT_NET_FAIR_BATCH=1. Records the burst's create times and, where the host journal can be read,
-    whether its hosts share fairly and how many shared tc runs fell back one by one."""
+    whether its hosts share fairly, whether their agents batch, and how many shared tc runs fell back one by
+    one."""
+    since = time.time() - 2
+
     def one(i):
         t0 = time.monotonic()
         try:
@@ -110,8 +131,9 @@ def fair_share_burst_boots(ctx):
         except Exception:
             continue
         if host not in hosts:
-            hosts[host] = _host_fair(ctx, sid)
+            hosts[host] = _host_fair(ctx, sid, since)
     read = [s for s in hosts.values() if s is not None]
     ctx.metric("fair_burst_hosts", len(hosts))
     ctx.metric("fair_burst_hosts_fair_on", sum(1 for s in read if s["on"]) if read else "unread")
+    ctx.metric("fair_burst_hosts_batch_on", sum(1 for s in read if s["on"] and s["batch"]) if read else "unread")
     ctx.metric("fair_batch_fallbacks", sum(s["fallbacks"] for s in read) if read else "unread")

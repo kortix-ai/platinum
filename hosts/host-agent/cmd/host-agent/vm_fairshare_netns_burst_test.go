@@ -60,6 +60,17 @@ func TestFairShareNetnsBurst(t *testing.T) {
 
 	name := func(i int) string { return fmt.Sprintf("pt-clo-%d", 100+i) }
 	mac := func(i int) string { return guestMAC(ipSliceMin + 300 + i) } // as allocIP mints them
+	// Count tc runs: with PT_NET_FAIR_BATCH=1 the burst must share them.
+	run := tcRun
+	var runs int64
+	var runsMu sync.Mutex
+	tcRun = func(lines []string) ([]byte, error) {
+		runsMu.Lock()
+		runs++
+		runsMu.Unlock()
+		return run(lines)
+	}
+	t.Cleanup(func() { tcRun = run })
 	waits := make([]time.Duration, n)
 	errs := make([]error, n)
 	start := make(chan struct{})
@@ -86,8 +97,11 @@ func TestFairShareNetnsBurst(t *testing.T) {
 	sorted := append([]time.Duration(nil), waits...)
 	sort.Slice(sorted, func(a, b int) bool { return sorted[a] < sorted[b] })
 	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-	t.Logf("BURST n=%d batch=%q tapup p50 %.1f ms p90 %.1f ms max %.1f ms, all done in %.1f ms",
-		n, os.Getenv("PT_NET_FAIR_BATCH"), ms(sorted[n/2]), ms(sorted[n*9/10]), ms(sorted[n-1]), ms(wall))
+	t.Logf("BURST n=%d batch=%q tapup p50 %.1f ms p90 %.1f ms max %.1f ms, all done in %.1f ms, %d tc runs",
+		n, os.Getenv("PT_NET_FAIR_BATCH"), ms(sorted[n/2]), ms(sorted[n*9/10]), ms(sorted[n-1]), ms(wall), runs)
+	if os.Getenv("PT_NET_FAIR_BATCH") == "1" && runs > int64(n/2) {
+		t.Errorf("%d attaches at once ran tc %d times with PT_NET_FAIR_BATCH=1: they did not share runs", n, runs)
+	}
 
 	txClasses := tcShow("class", "show", "dev", fairTxDev)
 	rxClasses := tcShow("class", "show", "dev", bridgeName)

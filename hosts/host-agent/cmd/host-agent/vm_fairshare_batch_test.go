@@ -81,7 +81,7 @@ func (k *batchKernel) nCalls() int { k.mu.Lock(); defer k.mu.Unlock(); return le
 // burst holds the first attach inside tc, queues the rest behind it, then lets
 // all of them go. It returns each attach's error by TAP and the order the rest
 // queued in (the order their goroutines got there, which no test can pick).
-func burst(t *testing.T, k *batchKernel, first string, rest []string) (map[string]error, []string) {
+func burst(t *testing.T, k *batchKernel, first string, rest []string, beforeRelease func(order []string)) (map[string]error, []string) {
 	t.Helper()
 	inTC, release := make(chan struct{}), make(chan struct{})
 	run := tcRun
@@ -132,6 +132,9 @@ func burst(t *testing.T, k *batchKernel, first string, rest []string) (map[strin
 		}
 		time.Sleep(time.Millisecond)
 	}
+	if beforeRelease != nil {
+		beforeRelease(order)
+	}
 	close(release)
 	wg.Wait()
 	return errs, order
@@ -164,7 +167,7 @@ func TestFairAttachBurstIsOneBatch(t *testing.T) {
 	c := fairShareFromEnv()
 	k := newBatchKernel(t, c)
 	rest := taps(1, 31)
-	errs, _ := burst(t, k, "pt-tap-0", rest)
+	errs, _ := burst(t, k, "pt-tap-0", rest, nil)
 	for tap, err := range errs {
 		if err != nil {
 			t.Errorf("%s: %v", tap, err)
@@ -239,7 +242,7 @@ func TestFairAttachBatchAdmitsInQueueOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	errs, order := burst(t, k, "pt-tap-2", taps(3, 7))
+	errs, order := burst(t, k, "pt-tap-2", taps(3, 7), nil)
 	if errs["pt-tap-2"] != nil {
 		t.Errorf("pt-tap-2 (guest 3 of 4): %v", errs["pt-tap-2"])
 	}
@@ -267,17 +270,30 @@ func TestFairAttachBatchAdmitsInQueueOrder(t *testing.T) {
 }
 
 // A batch that fails part way is attached again one TAP at a time: the good
-// ones succeed (keeping a redirect the batch already added: a second matchall
-// is EEXIST), the bad one gets its own error and leaves nothing behind.
+// ones succeed, keeping the redirect the batch already added (a second matchall
+// is EEXIST), the bad one gets its own error and leaves nothing behind, and no
+// floor goes past the budget between two lines (batchKernel checks each). The
+// bad TAP is the last queued, so the batch added every good TAP's redirect
+// before it stopped; 41 guests on 850 Mb/s lower every floor to 20.
 func TestFairAttachBatchFailureFallsBackOneByOne(t *testing.T) {
 	setFairEnv(t, "1000", "", "", "", "500")
 	t.Setenv(envSplitRxMbps, "")
 	t.Setenv(envSplitTxMbps, "")
 	c := fairShareFromEnv()
 	k := newBatchKernel(t, c)
-	k.failTap = "pt-tap-2"
-	errs, _ := burst(t, k, "pt-tap-0", taps(1, 4))
-	for _, tap := range []string{"pt-tap-0", "pt-tap-1", "pt-tap-3"} {
+	for _, tap := range taps(0, 10) {
+		if err := fairShareAttachTap(tap, macOf(tap)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var bad string
+	errs, order := burst(t, k, "pt-tap-10", taps(11, 41), func(order []string) {
+		bad = order[len(order)-1]
+		k.mu.Lock()
+		k.failTap = bad
+		k.mu.Unlock()
+	})
+	for _, tap := range append([]string{"pt-tap-10"}, order[:len(order)-1]...) {
 		if errs[tap] != nil {
 			t.Errorf("%s: %v", tap, errs[tap])
 		}
@@ -285,18 +301,26 @@ func TestFairAttachBatchFailureFallsBackOneByOne(t *testing.T) {
 			t.Errorf("%s: has %v, redirect %v", tap, got, k.redirect[tap])
 		}
 	}
-	if errs["pt-tap-2"] == nil {
-		t.Fatal("the bad TAP's attach succeeded")
+	if errs[bad] == nil {
+		t.Fatalf("the bad TAP %s's attach succeeded", bad)
 	}
-	if got := k.leftovers(mustID(t, "pt-tap-2")); len(got) != 0 {
-		t.Errorf("the failed attach left %v", got)
+	if got := k.leftovers(mustID(t, bad)); len(got) != 0 {
+		t.Errorf("the failed attach of %s left %v", bad, got)
 	}
 	fairMu.Lock()
-	_, tracked := fairTaps["pt-tap-2"]
-	n := len(fairTaps)
+	_, tracked := fairTaps[bad]
+	n, startup := len(fairTaps), fairStartupGuests
 	fairMu.Unlock()
-	if tracked || n != 3 {
-		t.Errorf("tracked %d TAPs (pt-tap-2 tracked: %v), want the 3 good ones", n, tracked)
+	if tracked || n != 40 {
+		t.Errorf("tracked %d TAPs (%s tracked: %v), want the 40 good ones", n, bad, tracked)
+	}
+	if startup != 0 {
+		t.Errorf("fairStartupGuests left at %d after the fallback", startup)
+	}
+	// One batch, then the fallback's one run per admitted TAP, and the bad
+	// one's undo.
+	if got := k.nCalls(); got != 10+1+1+30+1 {
+		t.Errorf("%d tc runs, want 43 (10 alone, the held one, the batch, 30 one by one, 1 undo)", got)
 	}
 }
 
@@ -322,8 +346,9 @@ func TestFairAttachAloneIsOneRun(t *testing.T) {
 	}
 }
 
-// Without PT_NET_FAIR_BATCH=1 nothing changes: the same burst runs tc once per
-// attach, each guest at the floor its own attach set, ending where batching ends.
+// Without PT_NET_FAIR_BATCH=1 nothing changes: nothing queues, each attach
+// runs its own tc and returns as soon as that run is done, not after the
+// attaches that waited with it.
 func TestFairAttachBatchOffByDefault(t *testing.T) {
 	setFairEnv(t, "1000", "", "", "", "500")
 	t.Setenv(envSplitRxMbps, "")
@@ -331,29 +356,70 @@ func TestFairAttachBatchOffByDefault(t *testing.T) {
 	c := fairShareFromEnv()
 	k := newBatchKernel(t, c)
 	t.Setenv(envNetFairBatch, "")
-	rest := taps(1, 31)
-	errs, _ := burst(t, k, "pt-tap-0", rest)
-	for tap, err := range errs {
-		if err != nil {
+	var gates, entered [3]chan struct{}
+	for i := range gates {
+		gates[i], entered[i] = make(chan struct{}), make(chan struct{})
+	}
+	run := tcRun
+	var mu sync.Mutex
+	call := 0
+	tcRun = func(lines []string) ([]byte, error) {
+		mu.Lock()
+		i := call
+		call++
+		mu.Unlock()
+		close(entered[i])
+		<-gates[i]
+		return run(lines)
+	}
+	// On a failure every gate opens, so no attach is left inside tc holding
+	// fairMu (fakeTC's cleanup takes it).
+	var opened [3]sync.Once
+	open := func(i int) { opened[i].Do(func() { close(gates[i]) }) }
+	t.Cleanup(func() {
+		for i := range gates {
+			open(i)
+		}
+		tcRun = run
+	})
+	done := make(chan string, 3)
+	attach := func(tap string) {
+		if err := fairShareAttachTap(tap, macOf(tap)); err != nil {
 			t.Errorf("%s: %v", tap, err)
 		}
+		done <- tap
 	}
-	if n := k.nCalls(); n != 31 {
-		t.Fatalf("31 attaches with batching off ran tc %d times, want 31", n)
+	go attach("pt-tap-0")
+	<-entered[0]
+	go attach("pt-tap-1")
+	go attach("pt-tap-2")
+	time.Sleep(50 * time.Millisecond) // both now wait for fairMu
+	fairQueueMu.Lock()
+	queued := len(fairQueue)
+	fairQueueMu.Unlock()
+	if queued != 0 {
+		t.Errorf("%d attaches queued with batching off", queued)
 	}
-	for _, call := range k.calls {
-		news := 0
-		for _, l := range call {
-			if strings.HasPrefix(l, "qdisc replace dev pt-tap-") {
-				news++
-			}
-		}
-		if news != 1 {
-			t.Errorf("a tc run with batching off added %d guests, want 1", news)
-		}
+	open(0)
+	if got := <-done; got != "pt-tap-0" {
+		t.Fatalf("%s returned first", got)
 	}
-	floor := fairFloorFor(c, 31)
-	for _, tap := range append([]string{"pt-tap-0"}, rest...) {
+	<-entered[1]
+	open(1)
+	select {
+	case <-done: // the second returned while the third is still in tc
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second attach waited for the third's tc run")
+	}
+	select {
+	case <-entered[2]:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the third attach never ran tc")
+	}
+	open(2)
+	<-done
+	floor := fairFloorFor(c, 3)
+	for _, tap := range taps(0, 3) {
 		if r := k.rate(fairTxDev, fmt.Sprintf("1:%x", mustID(t, tap))); r != floor {
 			t.Errorf("%s: TX floor %d, want %d", tap, r, floor)
 		}

@@ -382,9 +382,8 @@ var fairTapRedirects = func(tap string) bool {
 // restores landing at once queued for up to 1.2 s each in tapup= (Prod OVH
 // pt-us-east-fast-1, a c100, 2026-12-19: tapup p50 583 ms, p90 1,182 ms,
 // against 5 ms before fair sharing). A lone attach is a batch of one and runs
-// exactly as before. Only with PT_NET_FAIR_BATCH=1: otherwise whoever holds
-// fairMu attaches the queued TAPs one tc run each, in queue order, which is
-// what they did before batching.
+// exactly as before. Only with PT_NET_FAIR_BATCH=1: otherwise nothing queues,
+// and each attach takes fairMu and runs its own tc, as before batching.
 func fairAttach(tap, mac string, recovered bool) error {
 	c := fairActive.Load()
 	if c == nil {
@@ -395,6 +394,13 @@ func fairAttach(tap, mac string, recovered bool) error {
 		return err
 	}
 	r := &fairAttachReq{tap: tap, mac: mac, id: id, keepRedirect: recovered && fairTapRedirects(tap), done: make(chan error, 1)}
+	if !fairBatchOn() {
+		// The old path, unchanged: each attach its own tc run, and it returns as
+		// soon as that run is done, not after the ones queued with it.
+		fairMu.Lock()
+		defer fairMu.Unlock()
+		return fairAttachOneLocked(c, r)
+	}
 	fairQueueMu.Lock()
 	fairQueue = append(fairQueue, r)
 	fairQueueMu.Unlock()
@@ -412,6 +418,19 @@ func fairAttach(tap, mac string, recovered bool) error {
 	batch := fairQueue
 	fairQueue = nil
 	fairQueueMu.Unlock()
+	// Whatever happens in the batch (a panic a caller recovers included), every
+	// request in it is answered before fairMu goes: one left unanswered would
+	// hold its goroutine on <-done with fairMu, and every later attach and
+	// detach behind it. done is buffered and only its owner reads it, after it
+	// holds fairMu, so an empty done here is one the batch did not answer.
+	defer func() {
+		for _, q := range batch {
+			select {
+			case q.done <- fmt.Errorf("fair-share: attach %s: its batch stopped before answering it", q.tap):
+			default:
+			}
+		}
+	}()
 	fairAttachBatchLocked(c, batch)
 	return <-r.done
 }
@@ -441,10 +460,8 @@ var (
 // then attached again on its own (fairAttachOneLocked), which answers it with
 // its own error and undoes its own part, as before batching. fairMu held.
 func fairAttachBatchLocked(c *fairShareCfg, batch []*fairAttachReq) {
-	if len(batch) == 1 || !fairBatchOn() {
-		for _, r := range batch {
-			r.done <- fairAttachOneLocked(c, r)
-		}
+	if len(batch) == 1 {
+		batch[0].done <- fairAttachOneLocked(c, batch[0])
 		return
 	}
 	skip := make(map[string]bool, len(batch))
@@ -507,6 +524,16 @@ func fairAttachBatchLocked(c *fairShareCfg, batch []*fairAttachReq) {
 	}
 	fairFloorSet = 0 // the batch stopped part way: re-set every floor next time
 	log.Printf("[host-agent] fair-share: a batch of %d attaches failed, attaching them one by one: %v: %s", len(admitted), err, strings.TrimSpace(string(out)))
+	// The lines that did apply hold classes at the batch's floor, sized for
+	// all its guests. One by one, the first retries would count fewer guests
+	// and raise every class back up while those are still there, past the
+	// budget; so they are sized for the batch's count, as at an agent start
+	// (fairStartupGuests). Floors rise again with the next detach.
+	prev := fairStartupGuests
+	if guests > fairStartupGuests {
+		fairStartupGuests = guests
+	}
+	defer func() { fairStartupGuests = prev }()
 	for _, r := range admitted {
 		// The batch may have added this TAP's redirect before it stopped, and a
 		// matchall cannot be replaced: keep one that is there.

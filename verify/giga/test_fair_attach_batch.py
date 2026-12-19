@@ -2,6 +2,7 @@
 boots and reaches the network passes with or without host access, a failed create or a guest with no network
 fails, a guest that answers on its retry passes with a note, and the journal parse counts fair sharing and its
 fallbacks."""
+import os
 import threading
 import unittest
 
@@ -43,15 +44,17 @@ class Run(unittest.TestCase):
     def restore(self):
         s.g.host_ssh, s.g.sandbox_host = self.old
 
-    def host(self, journal=None, by_sid=lambda sid: "root@h1"):
+    def host(self, answer=None, by_sid=lambda sid: "root@h1"):
+        self.cmds = []
+
         def host_ssh(cmd, timeout=60, ctx=None, sid=None):
-            if journal is None:
+            if answer is None:
                 raise Skip("no host access (meta.hosts_ssh / meta.host_ssh / TWIN_HOST): host-side check")
-            assert "fair-share (ON:|: a batch of)" in cmd, cmd
-            return s.JOURNAL_OK + "\n" + journal
+            self.cmds.append(cmd)
+            return answer
 
         def sandbox_host(ctx, sid):
-            if journal is None:
+            if answer is None:
                 raise Skip("no host access")
             return by_sid(sid), "key"
         s.g.host_ssh, s.g.sandbox_host = host_ssh, sandbox_host
@@ -60,15 +63,17 @@ class Run(unittest.TestCase):
         self.assertIn("network.fair_share_burst_boots", REGISTRY)
 
     def test_burst_passes_and_reads_fair_sharing(self):
-        self.host("[host-agent] fair-share ON: link 1000 Mb/s ...\n"
-                  "[host-agent] fair-share: a batch of 7 attaches failed, attaching them one by one: x\n",
+        self.host(s.HOST_OK + "\nFAIR_ON\nBATCH_ON\nFALLBACKS=1\n",
                   by_sid=lambda sid: "root@h1" if sid < "sbx_04" else "root@h2")
         ctx = FakeCtx()
         s.fair_share_burst_boots(ctx)
         self.assertEqual(ctx.metrics["fair_burst_reached"], s.BURST)
         self.assertEqual(ctx.metrics["fair_burst_hosts"], 2)
         self.assertEqual(ctx.metrics["fair_burst_hosts_fair_on"], 2)
+        self.assertEqual(ctx.metrics["fair_burst_hosts_batch_on"], 2)
         self.assertEqual(ctx.metrics["fair_batch_fallbacks"], 2)
+        self.assertEqual(len(self.cmds), 2)  # one read per host, not per sandbox
+        self.assertIn("--since @", self.cmds[0])
         self.assertEqual(ctx.metrics["fair_burst_create_max_ms"] >= ctx.metrics["fair_burst_create_p50_ms"], True)
 
     def test_no_host_access_still_judges_the_burst(self):
@@ -111,9 +116,22 @@ class Parse(unittest.TestCase):
         self.assertEqual(s.reach_verdict(""), "none")
 
     def test_fair_state(self):
-        self.assertEqual(s.fair_state(""), {"on": False, "fallbacks": 0})
-        self.assertEqual(s.fair_state("fair-share ON: link\nfair-share: a batch of 3 attaches failed"),
-                         {"on": True, "fallbacks": 1})
+        self.assertIsNone(s.fair_state(""))
+        self.assertIsNone(s.fair_state("sudo: a password is required"))
+        self.assertEqual(s.fair_state(s.HOST_OK + "\nFALLBACKS=0\n"), {"on": False, "batch": False, "fallbacks": 0})
+        # The answer pt-us-east-fast-1 gave, 2026-12-19 (fair sharing on, this agent not batching yet).
+        self.assertEqual(s.fair_state(s.HOST_OK + "\nFAIR_ON\nFALLBACKS=0\n"), {"on": True, "batch": False, "fallbacks": 0})
+        self.assertEqual(s.fair_state(s.HOST_OK + "\nFAIR_ON\nBATCH_ON\nFALLBACKS=3\n"),
+                         {"on": True, "batch": True, "fallbacks": 3})
+
+    def test_fallback_line_is_the_one_the_agent_logs(self):
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "hosts", "host-agent", "cmd",
+                           "host-agent", "vm_fairshare.go")
+        go = open(src).read()
+        self.assertIn('"[host-agent] ' + s.FALLBACK_LINE + ' %d attaches failed', go)
+        self.assertIn(f"grep -cF '{s.FALLBACK_LINE}'", s.host_cmd(0))
+        self.assertIn('envNetFairBatch = "PT_NET_FAIR_BATCH"', go)
+        self.assertIn("grep -qx 'PT_NET_FAIR_BATCH=1'", s.host_cmd(0))
 
 
 if __name__ == "__main__":
