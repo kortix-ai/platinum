@@ -419,12 +419,16 @@ func fairAttach(tap, mac string, recovered bool) error {
 	fairQueue = nil
 	fairQueueMu.Unlock()
 	// Whatever happens in the batch (a panic a caller recovers included), every
-	// request in it is answered before fairMu goes: one left unanswered would
-	// hold its goroutine on <-done with fairMu, and every later attach and
+	// other request in it is answered before fairMu goes: one left unanswered
+	// would hold its goroutine on <-done with fairMu, and every later attach and
 	// detach behind it. done is buffered and only its owner reads it, after it
-	// holds fairMu, so an empty done here is one the batch did not answer.
+	// holds fairMu, so another request's empty done here is one the batch did
+	// not answer. Ours is read below, before this runs: it is skipped.
 	defer func() {
 		for _, q := range batch {
+			if q == r {
+				continue
+			}
 			select {
 			case q.done <- fmt.Errorf("fair-share: attach %s: its batch stopped before answering it", q.tap):
 			default:

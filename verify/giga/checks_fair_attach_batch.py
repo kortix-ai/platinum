@@ -87,7 +87,9 @@ def fair_share_burst_boots(ctx):
     batched with PT_NET_FAIR_BATCH=1. Records the burst's create times and, where the host journal can be read,
     whether its hosts share fairly, whether their agents batch, and how many shared tc runs fell back one by
     one."""
-    since = time.time() - 2
+    # The host's journal is read from here on, by the host's clock: a minute's margin for skew (a fallback a
+    # sibling check's burst caused in that minute is counted too; this is a metric only).
+    since = time.time() - 60
 
     def one(i):
         t0 = time.monotonic()
