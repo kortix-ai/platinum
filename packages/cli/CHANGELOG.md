@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- `pt app create --repo URL [--branch] [--dockerfile] [--subdir] [--connection]` deploys a git repository, and `--secret` and
+  `--build-env` set secrets and build variables. `pt app deploy` takes a new source (`--image`, `--repo`), `--wait` follows a
+  deploy until it is live and fails when it is not, `pt app env` changes single variables, `pt app cancel` stops a deployment
+  and `pt app logs --deployment ID` prints a build's log.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and
@@ -18,6 +22,7 @@
   the release's SHA256SUMS.
 
 ### Fixed
+- `pt app rollback`, `start` and `restart` said they were done when they had only been queued.
 - A global flag typed before the command (`pt --profile p runner run ID -- make`) is no longer moved after `--`, where it
   became part of the command.
 
