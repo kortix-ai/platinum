@@ -4,7 +4,7 @@ import { createBackpressuredWriter } from './socketWrite';
 import { acquireProxyResponse, acquireProxyWebSocket, ProxyAdmissionRefused } from './proxyAdmission';
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
-import { appsDomain } from './appDomain';
+import { appAuthority, appsDomain } from './appDomain';
 import { appsEnabled, cfgBool, K } from './config';
 // Sandbox-traffic gateway. Translates a public preview-URL request into a
 // forwarded HTTP call to whichever sandbox host currently owns the sandbox.
@@ -242,7 +242,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
-  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true } : null;
+  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug) } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
@@ -286,7 +286,7 @@ export async function probeAppVm(sbxId: string, o: { port: number; path: string;
     SELECT s.id AS sbx_id, h.public_ip, s.state, s.internal_ip, s.org_id, s.created_by AS user_id,
            s.deleted_at, h.metadata->'edgeTls' AS edge_tls
       FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}` as any[];
-  const route = rows[0] ? appRouteOf(rows[0], o.port) : null;
+  const route = rows[0] ? { ...appRouteOf(rows[0], o.port), publicHost: o.host } : null;
   if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists' };
   if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
   const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
@@ -359,6 +359,8 @@ type RouteRow = {
   autoResume: boolean;
   /** App routes: its owner stopped the app. */
   stopped?: boolean;
+  /** App routes: the hostname its visitors use, which the app is told is its own. */
+  publicHost?: string;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
   edgeTls?: EdgeTlsPin | null;
 };
@@ -709,6 +711,9 @@ async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: st
     id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
     orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
     autoResume: row.autoResume,
+    // Signed, so the host edge can tell the app its own name: the Host this CP has
+    // to send names the VM. An older edge ignores it.
+    ...(row.publicHost ? { publicHost: row.publicHost } : {}),
     // Issue time (seconds). The host edge refuses a hint older than its
     // EDGE_HINT_MAX_AGE_MS, which bounds how long a captured hint can be
     // replayed. An older edge ignores the field; a request is consumed in ms.
@@ -1023,7 +1028,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
   // the .apps. host would 404 'host-format' at the edge before the hint is read.
   fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
-  fwd['x-forwarded-host']  = incomingHost;
+  fwd['x-forwarded-host']  = route.publicHost ?? incomingHost;
   // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
   // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
   // is always 'http' — stamping it told every guest app that an HTTPS request
@@ -1678,7 +1683,7 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   const edgeHost = appHost ? edgeHostForApp(route) : incomingHost;
   fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
-  fwdHeaders.set('x-forwarded-host', incomingHost);
+  fwdHeaders.set('x-forwarded-host', route.publicHost ?? incomingHost);
   // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
   // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
   // is always 'http' — stamping it told every guest app that an HTTPS request

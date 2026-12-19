@@ -153,6 +153,8 @@ api.platinum.dev, eu-west.api.platinum.dev {
 
 # ── *.apps.platinum.dev — EXPERIMENTAL on-demand app URLs ───────────
 # Pattern: <slug>.apps.platinum.dev — Bun's sandboxProxy (matchAppHost)
+# answers it only when the control plane's app domain is this one:
+# PT_APPS_DOMAIN=apps.platinum.dev (unset it is apps.<PT_SBX_DOMAIN>). It
 # resolves the slug to the app's CURRENT live sandbox and forwards, so a
 # blue-green redeploy flips the VM without changing this URL. Identical
 # handling to *.sbx (both terminate here → Bun on :3000). Gated behind

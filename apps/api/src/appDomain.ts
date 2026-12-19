@@ -24,3 +24,9 @@ export function appAuthority(slug: string, env: Record<string, string | undefine
 
 /** The hostname of the app with this slug. */
 export const appHost = (slug: string): string => `${slug}.${appsDomain() || 'apps.invalid'}`;
+
+/** http on port 80, and on *.localhost, which browsers treat as loopback and nothing terminates TLS for. */
+export function appScheme(env: Record<string, string | undefined> = process.env): 'http' | 'https' {
+  const domain = appsDomain(env);
+  return env.PT_SBX_PUBLIC_PORT === '80' || domain === 'localhost' || domain.endsWith('.localhost') ? 'http' : 'https';
+}

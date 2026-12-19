@@ -143,7 +143,7 @@ export class Rig {
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
     if (plan.down) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
-    const fwd = buildForwardHeaders(req.headers, (hint as any).publicHost ?? host, parsed, '203.0.113.9');
+    const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host') });
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }

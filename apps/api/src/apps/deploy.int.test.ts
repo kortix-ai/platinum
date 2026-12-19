@@ -29,7 +29,26 @@ describe('a deploy', () => {
     expect(r.body).toMatchObject({ state: 'running', health: 'healthy', auto_deploy: true });
     expect(r.body.deployments[0]).toMatchObject({ status: 'live', trigger: 'create', commit: null, error: null });
     expect(r.body.deployments[0].duration_ms).toBeGreaterThan(0);
+    // The app is told its own public name, by the health check as by a visitor; Host names the VM.
+    const told = () => rig.seen.filter((x) => x.sandboxId === d.sandbox_id).map((x) => x.forwardedHost);
+    expect([...new Set(told())]).toEqual([`${a.slug}.apps.sbx.test`]);
     expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${d.sandbox_id}` });
+    expect(told().at(-1)).toBe(`${a.slug}.apps.sbx.test`);
+    expect(rig.seen.at(-1)!.host).toEndWith('.aec.local');
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('app URLs can live on a domain of their own, which is then the only one they answer on', async () => {
+    const a = await rig.create('nginx:1.27', 'one');
+    const d = await rig.ended(a.d);
+    process.env.PT_APPS_DOMAIN = 'apps.example.com';
+    try {
+      expect((await rig.call('GET', `/${a.id}`)).body.url).toBe(`https://${a.slug}.apps.example.com/`);
+      expect((await rig.visit(a.slug)).body).toBe(`sandbox ${d.sandbox_id}`);
+      expect(rig.seen.at(-1)!.forwardedHost).toBe(`${a.slug}.apps.example.com`);
+      const { matchAppHost } = await import('../sandboxProxy');
+      expect(matchAppHost(`${a.slug}.apps.sbx.test`)).toBeNull();
+    } finally { delete process.env.PT_APPS_DOMAIN; }
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 });

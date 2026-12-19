@@ -113,6 +113,8 @@ type Route = {
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
   autoResume?: boolean;
+  /** An app's public hostname (routeHint.ts HintPayload): only the CP's signed hint can name it. */
+  publicHost?: string;
   /** sandboxes.host_id: set on a route from this edge's own database only. */
   hostId?: string | null;
 };
@@ -158,6 +160,7 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null, exp
     deleted: !!j.deleted,
     exposures: j.exposures ?? {},
     autoResume: j.autoResume !== false,
+    publicHost: j.publicHost,
   };
 }
 
@@ -653,7 +656,7 @@ async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c
   let upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
   // Contract lives in forwardHeaders.ts so it is testable and cannot drift
   // from the HTTP path below — they disagreed before.
-  const fwHeaders = buildForwardHeadersWs(c.incoming, host, c.clientIp);
+  const fwHeaders = buildForwardHeadersWs(c.incoming, route.publicHost ?? host, c.clientIp);
   const admitted = admitUpgrade(parsed.shortId);
   if (admitted instanceof Response) { c.direct?.release?.(); return admitted; }
   // A direct socket's per-address slot (directListener.ts) goes back with its edge slot, once.
@@ -752,7 +755,7 @@ async function forwardToGuest(req: Request, srv: import('bun').Server<WSData>, c
   // inside forwardViaRawSocket.
   // Contract lives in forwardHeaders.ts — pinned by forwardHeaders.test.ts.
   const fwHeaders = buildForwardHeaders(
-    c.incoming, host, { port: parsed.port, shortId: parsed.shortId }, c.clientIp,
+    c.incoming, route.publicHost ?? host, { port: parsed.port, shortId: parsed.shortId }, c.clientIp,
   );
 
   try {

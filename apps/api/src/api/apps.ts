@@ -21,7 +21,7 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema';
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
-import { appsDomain } from '../appDomain';
+import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
@@ -185,16 +185,8 @@ export async function handleGithubCallback(c: any): Promise<Response> {
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
 
-function appUrl(slug: string): string {
-  const domain = appsDomain();
-  if (!domain) return '';
-  const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
-  // Browsers treat *.localhost as loopback and nothing terminates TLS there.
-  const loopback = domain === 'localhost' || domain.endsWith('.localhost');
-  const scheme = publicPort === 80 || loopback ? 'http' : 'https';
-  const suffix = publicPort === 443 || publicPort === 80 ? '' : `:${publicPort}`;
-  return `${scheme}://${slug}.${domain}${suffix}/`;
-}
+const appUrl = (slug: string): string =>
+  appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '';
 
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;

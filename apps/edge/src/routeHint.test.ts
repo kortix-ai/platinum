@@ -167,3 +167,10 @@ describe('resolveRouteHintSecret', () => {
     expect(await decodeRouteHint(b64, sig, SHORT, { secret: HMAC })).toBeNull();
   });
 });
+
+test('an app\'s public hostname travels in the signed payload, so only the CP can name it', async () => {
+  const [b, s] = await sign(base({ publicHost: 'shop.apps.example.com' }));
+  expect((await decode(b, s, SHORT))?.publicHost).toBe('shop.apps.example.com');
+  const forged = btoa(JSON.stringify({ ...JSON.parse(atob(b)), publicHost: 'evil.example.com' }));
+  expect(await decode(forged, s, SHORT)).toBeNull();
+});
