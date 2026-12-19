@@ -1,0 +1,349 @@
+// The Apps pages' pure logic: URLs, states, release steps, variables, sources and logs. No React, no fetch, so every
+// rule here is tested directly (test/apps.test.ts). The pages are app/dashboard/_apps/*.
+//
+// The API is /v1/apps (apps/api/src/api/apps.ts). Every reader here accepts an older control plane that does not send
+// the newer fields (steps, trigger, commit, error, health, auto_deploy, durations): what is missing is derived from
+// the status when that is honest, and left out otherwise.
+
+/* ── types ────────────────────────────────────────────────────────────────── */
+
+export type AppSource =
+  | { kind: 'image'; image: string }
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
+  | { kind: 'source'; context_s3_key: string; dockerfile?: string };
+
+export type StepName = 'build' | 'boot' | 'health' | 'switch';
+export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
+export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+
+export type Deployment = {
+  id: string; seq: number; status: string; source?: AppSource | null;
+  errorMessage?: string | null; createdAt?: string; templateId?: string | null; sandboxId?: string | null;
+  trigger?: string | null; commit?: Commit | null; steps?: Step[] | null; error?: DeployError | null;
+  started_at?: string | null; finished_at?: string | null; duration_ms?: number | null; build_logs?: string;
+};
+
+export type EnvMask = Record<string, { secret?: boolean; value?: string }>;
+
+export type App = {
+  id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
+  port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  buildEnv?: Record<string, string | { value?: string }>; runtime_env?: EnvMask;
+  currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
+  auto_deploy?: boolean; health?: string; deployments?: Deployment[];
+  git_webhook?: { path: string; secret: string | null } | null;
+};
+
+/* ── URLs: #apps, #apps/new, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+
+export const APP_TABS = ['overview', 'deployments', 'logs', 'variables', 'settings'] as const;
+export type AppTab = (typeof APP_TABS)[number];
+export type AppsRoute =
+  | { page: 'list' } | { page: 'new' }
+  | { page: 'app'; id: string; tab: AppTab }
+  | { page: 'deployment'; id: string; deployment: string };
+
+/** The dashboard tab a hash belongs to: `#apps/app_1/logs` is the Apps tab. */
+export const hashTab = (hash: string): string => hash.replace(/^#/, '').split('/')[0];
+
+export function parseAppsHash(hash: string): AppsRoute {
+  const [, id, tab, sub] = hash.replace(/^#/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+  if (!id) return { page: 'list' };
+  if (id === 'new') return { page: 'new' };
+  if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
+  return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
+}
+
+export function appsHref(r: AppsRoute): string {
+  if (r.page === 'list') return '#apps';
+  if (r.page === 'new') return '#apps/new';
+  const base = `#apps/${encodeURIComponent(r.id)}`;
+  if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
+  return r.tab === 'overview' ? base : `${base}/${r.tab}`;
+}
+
+/** Where a deploy, rollback or save goes: the deployment it answered with. An older API only says "queued", so the
+ *  list of deployments is the honest place to land. */
+export function afterDeployHref(appId: string, r: any): string {
+  const d = r?.deployment;
+  return d?.id ? appsHref({ page: 'deployment', id: appId, deployment: d.id }) : appsHref({ page: 'app', id: appId, tab: 'deployments' });
+}
+
+/* ── states ───────────────────────────────────────────────────────────────── */
+
+export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'neutral';
+
+export const isActive = (status?: string) => ['queued', 'building', 'booting', 'checking'].includes(status || '');
+
+/** An app's one state word. Unhealthy wins over running: the API may report either first. */
+export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
+  if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
+  const known: Record<string, { label: string; tone: Tone }> = {
+    running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
+    created: { label: 'Not deployed', tone: 'neutral' }, stopped: { label: 'Stopped', tone: 'neutral' }, failed: { label: 'Failed', tone: 'danger' },
+  };
+  return known[a.state] ?? { label: a.state ? a.state[0].toUpperCase() + a.state.slice(1) : 'Unknown', tone: 'neutral' };
+}
+
+/** A release that was live once: its switch ran (or an older API says nothing about steps, and it had a VM). */
+export function wasLive(d: Deployment): boolean {
+  if (d.status === 'live') return true;
+  if (d.status !== 'superseded') return false;
+  const sw = d.steps?.find((s) => s.name === 'switch');
+  return sw ? sw.status === 'done' : !!d.sandboxId;
+}
+
+/** A release's state word. `serving` false: its app is stopped, so the current release is not called live. */
+export function deploymentState(d: Deployment, serving = true): { label: string; tone: Tone } {
+  switch (d.status) {
+    case 'queued': return { label: 'Queued', tone: 'neutral' };
+    case 'building': return { label: 'Building', tone: 'info' };
+    case 'booting': return { label: 'Starting', tone: 'info' };
+    case 'checking': return { label: 'Checking', tone: 'info' };
+    case 'live': case 'healthy': return serving ? { label: 'Live', tone: 'ok' } : { label: 'Stopped', tone: 'neutral' };
+    // Superseded covers two different stories: it served and was replaced, or a newer deploy overtook it in the queue.
+    case 'superseded': return { label: wasLive(d) ? 'Replaced' : 'Skipped', tone: 'neutral' };
+    case 'failed': return { label: 'Failed', tone: 'danger' };
+    case 'cancelled': return { label: 'Cancelled', tone: 'neutral' };
+    default: return { label: d.status || 'Unknown', tone: 'neutral' };
+  }
+}
+
+/** Rolling back needs a release that was live and whose built template is still kept. */
+export const canRollBack = (d: Deployment) => d.status === 'superseded' && !!d.templateId && wasLive(d);
+
+/** A deploy can be cancelled until it starts switching traffic. */
+export function canCancel(d: Deployment): boolean {
+  if (!isActive(d.status) || !d.steps?.length) return false;   // an older API has no cancel route
+  const sw = d.steps.find((s) => s.name === 'switch');
+  return !sw || sw.status === 'pending';
+}
+
+export const TRIGGER_LABEL: Record<string, string> = {
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Variables', rollback: 'Rollback',
+};
+
+/* ── steps ────────────────────────────────────────────────────────────────── */
+
+const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'];
+export const STEP_LABEL: Record<StepName, string> = { build: 'Build', boot: 'Start', health: 'Health check', switch: 'Go live' };
+
+/** Which step an older API's failure belongs to, from its message, else from how far the release got. */
+function failedStep(d: Deployment): StepName {
+  const named = d.error?.step as StepName;
+  if (ORDER.includes(named)) return named;
+  const m = (d.error?.message || d.errorMessage || '').toLowerCase();
+  if (/health/.test(m)) return 'health';
+  if (/boot|sandbox/.test(m)) return 'boot';
+  if (/build|template/.test(m)) return 'build';
+  return !d.templateId ? 'build' : !d.sandboxId ? 'boot' : 'health';
+}
+
+/** The four steps in order, always all four. Without `steps` they are read off the status, with no timings. */
+export function stepsOf(d: Deployment): Step[] {
+  if (d.steps?.length) return ORDER.map((name) => d.steps!.find((s) => s.name === name) ?? { name, status: 'pending' as const });
+  const upTo = (at: number, here: StepStatus, after: StepStatus): Step[] =>
+    ORDER.map((name, i) => ({ name, status: i < at ? 'done' : i === at ? here : after }));
+  switch (d.status) {
+    case 'building': return upTo(0, 'running', 'pending');
+    case 'booting': return upTo(1, 'running', 'pending');
+    case 'checking': return upTo(2, 'running', 'pending');
+    case 'live': case 'healthy': return upTo(4, 'done', 'done');
+    case 'superseded': return wasLive(d) ? upTo(4, 'done', 'done') : upTo(0, 'skipped', 'skipped');
+    case 'failed': return upTo(ORDER.indexOf(failedStep(d)), 'failed', 'skipped');
+    case 'cancelled': return upTo(0, 'skipped', 'skipped');
+    default: return upTo(0, 'pending', 'pending');
+  }
+}
+
+export function errorOf(d: Deployment): DeployError | null {
+  if (d.error?.message) return d.error;
+  return d.errorMessage ? { message: d.errorMessage } : null;
+}
+export const ERROR_TITLE: Record<string, string> = {
+  build_failed: 'The build failed', boot_failed: 'The app did not start', health_failed: 'The health check failed',
+  quota: 'A limit was reached', cancelled: 'Cancelled', internal: 'Something went wrong on our side',
+};
+
+/* ── time ─────────────────────────────────────────────────────────────────── */
+
+const ms = (t?: string | null) => { const v = t ? Date.parse(t) : NaN; return Number.isFinite(v) ? v : null; };
+
+/** Elapsed time between two stamps, or until `now` while it is still going. Never negative (clock skew). */
+export function elapsed(from: string | null | undefined, to: string | null | undefined, now: number): number | null {
+  const a = ms(from);
+  return a == null ? null : Math.max(0, (ms(to) ?? now) - a);
+}
+
+export function durationOf(d: Deployment, now: number): number | null {
+  if (typeof d.duration_ms === 'number' && !isActive(d.status)) return d.duration_ms;
+  if (!d.started_at) return null;
+  if (!d.finished_at && !isActive(d.status)) return null;
+  return elapsed(d.started_at, d.finished_at, now);
+}
+
+export function fmtDuration(v: number | null | undefined): string {
+  if (v == null) return '';
+  const s = Math.floor(v / 1000);
+  if (s < 1) return '<1s';
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
+/* ── sources and names ────────────────────────────────────────────────────── */
+
+export const repoName = (repo = '') => repo.trim().replace(/^https?:\/\/(www\.)?(github\.com\/)?/i, '').replace(/\/+$/, '').replace(/\.git$/, '');
+
+export function sourceLabel(s?: AppSource | null): string {
+  if (!s) return '';
+  if (s.kind === 'image') return s.image;
+  if (s.kind === 'git') return repoName(s.repo);
+  return 'Uploaded build context';
+}
+
+/** `https://github.com/o/r/commit/<sha>` for a GitHub repo, else null (another host's layout is unknown). */
+export function commitUrl(s: AppSource | null | undefined, sha?: string | null): string | null {
+  if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
+  return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
+}
+export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
+
+/** What a release is, in one line: its commit message, else the image it runs, else the repo. */
+export function releaseTitle(d: Deployment): string {
+  if (d.commit?.message) return d.commit.message.split('\n')[0];
+  if (d.source?.kind === 'git') return d.source.ref ? `${repoName(d.source.repo)} at ${d.source.ref}` : repoName(d.source.repo);
+  return sourceLabel(d.source) || `Deployment #${d.seq}`;
+}
+
+/** Accepts what people paste for a repository: a URL, `github.com/o/r`, `o/r`, or the SSH form. */
+export function normalizeRepo(v: string): string {
+  const t = v.trim();
+  const ssh = /^(?:ssh:\/\/)?git@([^:/]+)[:/](.+)$/.exec(t);
+  if (ssh) return `https://${ssh[1]}/${ssh[2]}`;
+  if (/^https?:\/\//i.test(t)) return t;
+  if (/^[\w-]+(\.[\w-]+)+\/.+/.test(t)) return `https://${t}`;
+  return /^[\w.-]+\/[\w.-]+$/.test(t) ? `https://github.com/${t}` : t;
+}
+export const repoLooksValid = (v: string) => /^https?:\/\/[^/\s]+\/[^/\s]+\/[^\s]+$/i.test(normalizeRepo(v));
+
+export const SLUG_MAX = 40;
+export function slugFrom(source: string): string {
+  const last = source.trim().replace(/\/+$/, '').split('/').pop() || '';
+  return last.replace(/\.git$/, '').split('@')[0].split(':')[0].toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-').slice(0, SLUG_MAX).replace(/^-+|-+$/g, '');
+}
+export function slugProblem(slug: string): string | null {
+  if (!slug) return 'Enter a name.';
+  if (slug.length > SLUG_MAX) return `Use ${SLUG_MAX} characters or fewer.`;
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(slug)) return 'Use lowercase letters, numbers and hyphens, starting and ending with a letter or number.';
+  return null;
+}
+
+/** An image needs a version the next deploy can pull again: the API refuses floating tags. */
+export function imageProblem(image: string): string | null {
+  const v = image.trim();
+  if (!v) return null;
+  if (/\s/.test(v)) return 'An image name has no spaces.';
+  if (v.includes('@sha256:')) return null;
+  const tag = v.split('/').pop()!.split(':')[1];
+  if (!tag) return 'Add a version, like :1.2.3.';
+  return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
+}
+
+/* ── variables ────────────────────────────────────────────────────────────── */
+
+/** One editor row. `sealed`: a stored secret whose value the API never sends back; it stays as it is until replaced. */
+export type EnvRow = { key: string; value: string; secret: boolean; sealed?: boolean };
+const SECRET_KEY = /(SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE|CREDENTIAL|API_?KEY|ACCESS_?KEY|SIGNING_?KEY|DATABASE_URL|_DSN$)/i;
+/** Names that almost always hold a credential start as secret. Public build-time prefixes never do. */
+export const looksSecret = (key: string) => !/^(NEXT_PUBLIC|VITE|PUBLIC|REACT_APP)_/i.test(key) && SECRET_KEY.test(key);
+
+export const runtimeRows = (env?: EnvMask): EnvRow[] =>
+  Object.entries(env || {}).map(([key, v]) => v?.secret ? { key, value: '', secret: true, sealed: true } : { key, value: v?.value ?? '', secret: false });
+export const buildRows = (env?: App['buildEnv']): EnvRow[] =>
+  Object.entries(env || {}).map(([key, v]) => ({ key, value: typeof v === 'string' ? v : v?.value ?? '', secret: false }));
+
+/** Adds pasted pairs: a name that is already there takes the new value (a stored secret stays a secret). */
+export function addPairs(rows: EnvRow[], pairs: Array<{ key: string; value: string }>, runtime: boolean): EnvRow[] {
+  const next = rows.filter((r) => r.key.trim() || r.value || r.sealed).map((r) => ({ ...r }));
+  for (const p of pairs) {
+    const hit = next.find((r) => r.key.trim() === p.key);
+    if (hit) { hit.value = p.value; hit.sealed = false; }
+    else next.push({ key: p.key, value: p.value, secret: runtime && looksSecret(p.key) });
+  }
+  return next;
+}
+
+export function envProblem(rows: EnvRow[]): string | null {
+  const seen = new Set<string>();
+  for (const r of rows) {
+    const key = r.key.trim();
+    if (!key) { if (r.value) return 'A value has no name.'; continue; }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return `${key} is not a valid name. Use letters, numbers and underscores, and do not start with a number.`;
+    if (seen.has(key)) return `${key} is listed twice.`;
+    seen.add(key);
+  }
+  return null;
+}
+
+type EnvPatch = Record<string, { value: string; secret?: boolean } | { keep: true } | null>;
+/** The runtime_env body: every variable that stays, `keep` for a secret nobody touched, null for one that was removed.
+ *  Nothing is ever left for the API to guess, so a secret can not disappear by being absent. */
+export function runtimePatch(before: EnvMask | undefined, rows: EnvRow[]): EnvPatch {
+  const out: EnvPatch = {};
+  for (const r of rows) {
+    const key = r.key.trim();
+    if (!key) continue;
+    out[key] = r.sealed ? { keep: true } : r.secret ? { value: r.value, secret: true } : { value: r.value };
+  }
+  for (const key of Object.keys(before || {})) if (!(key in out)) out[key] = null;
+  return out;
+}
+export const envValues = (rows: EnvRow[]): Record<string, { value: string; secret?: boolean }> =>
+  Object.fromEntries(rows.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.secret ? { value: r.value, secret: true } : { value: r.value }]));
+
+const canon = (rows: EnvRow[]) => JSON.stringify(rows.filter((r) => r.key.trim() || r.value).map((r) => [r.key.trim(), r.value, r.secret, !!r.sealed]));
+export const envChanged = (a: EnvRow[], b: EnvRow[]) => canon(a) !== canon(b);
+
+/* ── logs ─────────────────────────────────────────────────────────────────── */
+
+// CSI/OSC escape sequences (colours, cursor moves), which a browser would print as noise.
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+/** Log text as lines: no colour codes, and a progress bar redrawn with \r shows only its last frame. */
+export function logLines(text: string): string[] {
+  if (!text) return [];
+  const lines = text.replace(ANSI, '').replace(/\r\n/g, '\n').split('\n').map((l) => l.includes('\r') ? l.replace(/\r+$/, '').split('\r').pop()! : l);
+  if (lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+export type LineTone = 'error' | 'warn' | 'step' | undefined;
+export function lineTone(line: string): LineTone {
+  if (/^\s*(==>|---)/.test(line)) return /fail|error/i.test(line) ? 'error' : 'step';
+  if (/\b(error|fatal|panic|exception|traceback|failed)\b/i.test(line) && !/\b(0|no) (errors?|failed)\b/i.test(line)) return 'error';
+  return /\b(warn|warning|deprecated)\b/i.test(line) ? 'warn' : undefined;
+}
+
+/* ── metrics ──────────────────────────────────────────────────────────────── */
+
+export type Point = { t: number; cpu: number | null; mem: number | null };
+/** Samples in time order. `t` may be ISO text, seconds or milliseconds. */
+export function metricPoints(raw: any): Point[] {
+  const at = (t: any) => typeof t === 'string' && !/^\d+$/.test(t) ? Date.parse(t) : Number(t) < 1e11 ? Number(t) * 1000 : Number(t);
+  const n = (v: any) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+  return (Array.isArray(raw?.points) ? raw.points : [])
+    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb) }))
+    .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
+}
+export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
+
+/** An API failure in words: the field problems when there are any, else its message. */
+export function errText(e: any): string {
+  const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
+  if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
+  if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  return String(e?.body?.error || e?.message || e || 'Something went wrong.');
+}

@@ -27,7 +27,8 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { stateBadgeClass, stateDotColour } from '@/lib/sandbox-state';
 import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
-import { AppsTab } from './AppsTab';
+import { AppsTab } from './_apps/AppsTab';
+import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
@@ -9422,7 +9423,8 @@ function App() {
     // relays them to the control plane.
     const q = new URLSearchParams(location.search);
     if (q.get('state') && (q.get('installation_id') || q.get('setup_action'))) return 'runners';
-    return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
+    // The tab is the hash's first part: #apps/<id>/logs is a page inside Apps (lib/apps.ts).
+    return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (hashTab(h) || 'sandboxes');
   });
   const [authedAt, setAuthedAt] = useState(0);
   const [bootMe, setBootMe] = useState(null);   // { at: authedAt, me } from the session probe, reused by useMe
@@ -9498,12 +9500,13 @@ function App() {
     const onHash = () => {
       const h = location.hash.replace('#', '');
       if (['login', 'signup', 'forgot'].includes(h)) return;
-      setTab(h || 'sandboxes');
+      setTab(hashTab(h) || 'sandboxes');
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  useEffect(() => { if (sessionAuthed) location.hash = tab; }, [tab, sessionAuthed]);
+  // Only when the tab differs: a page inside the tab (#apps/<id>) keeps its own address.
+  useEffect(() => { if (sessionAuthed && hashTab(location.hash) !== tab) location.hash = tab; }, [tab, sessionAuthed]);
 
   const logout = async () => {
     try {
@@ -9729,7 +9732,7 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate, SearchInput, Segmented } });
+      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput } });
     }
   }
   else if (tab === 'workers') {
@@ -9803,7 +9806,8 @@ function App() {
   else if (tab === 'referrals') body = h(ReferralsTab, { key: me?.user?.id || 'referrals', api, me, toast, ui: { Stat: BillingStat, Badge, CopyButton, EmptyState, EaArt, InlineError } });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  const goTab = (k) => { setTab(k); setNavOpen(false); };
+  // Picking the open tab again goes back to its first page (#apps/<id> → #apps).
+  const goTab = (k) => { if (k === tab && location.hash !== '#' + k) location.hash = k; setTab(k); setNavOpen(false); };
   // ⌘K: every place the rail and the account menu can take you, plus the few actions that live there.
   const commands = [
     ...navGroups(me).flatMap(([, items]) => items).map(([k, label, icon]) =>

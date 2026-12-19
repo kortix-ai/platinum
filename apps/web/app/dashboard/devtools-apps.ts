@@ -1,204 +1,315 @@
-// Dev tools fake data for the Apps page (AppsTab.tsx). LOCAL ONLY: devtools.tsx routes every GET under /v1/apps
-// here when the Apps source is in Mock mode. Bodies follow apps/api/src/api/apps.ts (appView: the drizzle row in
-// camelCase, plus `url` and a masked `runtime_env`) and the fields AppsTab.tsx reads. Everything is a pure function of
-// the row index, so the 4s poll on a deploying app never reshuffles the table.
-
-const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
-const pick = <T,>(xs: T[], i: number) => xs[i % xs.length];
-const DOMAIN = 'apps.platinum.dev';
-const DAY = 60 * 24;
+// Dev tools fake data for the Apps pages (_apps/*). LOCAL ONLY: devtools.tsx routes every call under /v1/apps here
+// when the Apps source is in Mock mode, reads and writes alike, so nothing done to a mock app reaches a real API.
+// A production build drops this module (DEVTOOLS_ON is false there), and the two entry points refuse as well.
+//
+// The bodies follow the v2 API contract (apps/api/src/api/apps.ts). Between them the apps cover every state. A deploy
+// is a small simulation: its steps, timings and log are read off the clock, so it plays forward while you watch, and
+// a deploy, rollback, cancel, save, stop or delete changes what the next read returns. A page reload starts over.
+// To watch a deploy fail, put `fail-build`, `fail-boot` or `fail-health` in the branch, the image or the repository.
 
 type Source =
   | { kind: 'image'; image: string }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token: boolean }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string };
-type Release = { status: 'live' | 'building' | 'booting' | 'superseded' | 'failed'; min: number; ref?: string; image?: string; error?: string };
 type Env = Record<string, { secret: true } | { secret: false; value: string }>;
-type Spec = {
-  slug: string; name: string | null; state: string; source: Source; port: number; healthPath: string;
-  cpu: number; ramMb: number; diskGb: number; region: string; createdMin: number; updatedMin: number;
-  buildEnv: Record<string, string>; env: Env; releases: Release[];   // releases newest first
+type Commit = { sha: string; branch: string; message: string; author: string };
+type Outcome = 'live' | 'build' | 'boot' | 'health';
+type StepName = 'build' | 'boot' | 'health' | 'switch';
+
+/** One release. The simulation runs from `start`; everything the API reports is computed from it and the clock. */
+type Dpl = {
+  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env;
+  created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
+  cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; reused?: number;
 };
+type MockApp = {
+  id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
+  cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Record<string, string>; env: Env;
+  autoDeploy: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
+};
+
+const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const DOMAIN = 'apps.platinum.dev';
+const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'];
+const FAST: Record<StepName, number> = { build: 26 * S, boot: 6 * S, health: 5 * S, switch: 3 * S };
+const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString());
+const pick = <T,>(xs: T[], i: number) => xs[i % xs.length];
+
+/* ── the apps ─────────────────────────────────────────────────────────────── */
 
 const plain = (value: string) => ({ secret: false as const, value });
 const sealed = { secret: true as const };
-const git = (repo: string, ref: string, subdir?: string): Source =>
-  ({ kind: 'git', repo: `https://github.com/acme/${repo}.git`, ref, ...(subdir ? { subdir } : {}), connection_id: 'gc_dev1', has_token: false });
+const git = (repo: string, ref?: string, subdir?: string): Source =>
+  ({ kind: 'git', repo: `https://github.com/acme/${repo}.git`, ...(ref ? { ref } : {}), ...(subdir ? { subdir } : {}), connection_id: 'gc_dev1', has_token: false });
+const image = (ref: string): Source => ({ kind: 'image', image: ref });
 
-const SPECS: Spec[] = [
-  {
-    slug: 'docs-site', name: 'Docs', state: 'running', source: git('docs', 'main', 'apps/docs'), port: 3000, healthPath: '/',
-    cpu: 1, ramMb: 1024, diskGb: 5, region: 'eu-west', createdMin: 24 * DAY, updatedMin: 95,
-    buildEnv: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
-    env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
-    releases: [
-      { status: 'live', min: 95 }, { status: 'failed', min: 140, error: 'build failed: next build exited 1 (Type error in app/guides/page.tsx)' },
-      { status: 'superseded', min: 3 * DAY }, { status: 'superseded', min: 9 * DAY }, { status: 'superseded', min: 24 * DAY },
-    ],
-  },
-  {
-    slug: 'api-gateway', name: 'Public API gateway', state: 'running', source: { kind: 'image', image: 'ghcr.io/acme/api-gateway:2.14.1' },
-    port: 8080, healthPath: '/healthz', cpu: 2, ramMb: 2048, diskGb: 10, region: 'us-east', createdMin: 31 * DAY, updatedMin: 6 * 60,
-    buildEnv: {},
-    env: { UPSTREAM_URL: plain('http://10.0.4.12:9000'), RATE_LIMIT_RPS: plain('500'), LOG_LEVEL: plain('info'), JWT_SIGNING_KEY: sealed, DATABASE_URL: sealed },
-    releases: [
-      { status: 'live', min: 6 * 60, image: 'ghcr.io/acme/api-gateway:2.14.1' },
-      { status: 'superseded', min: 4 * DAY, image: 'ghcr.io/acme/api-gateway:2.14.0' },
-      { status: 'superseded', min: 12 * DAY, image: 'ghcr.io/acme/api-gateway:2.13.2' },
-      { status: 'superseded', min: 31 * DAY, image: 'ghcr.io/acme/api-gateway:2.13.0' },
-    ],
-  },
-  {
-    slug: 'preview-pr-142', name: 'web · PR #142', state: 'deploying', source: git('web', 'feat/billing-v2'), port: 3000, healthPath: '/api/health',
-    cpu: 1, ramMb: 2048, diskGb: 5, region: 'eu-west', createdMin: 2 * DAY, updatedMin: 2,
-    buildEnv: { NODE_ENV: 'production', NEXT_PUBLIC_API_URL: 'https://api-dev.acme.dev' },
-    env: { NEXT_PUBLIC_API_URL: plain('https://api-dev.acme.dev'), STRIPE_SECRET_KEY: sealed, SESSION_SECRET: sealed },
-    releases: [{ status: 'building', min: 2 }, { status: 'live', min: 5 * 60 }, { status: 'superseded', min: 2 * DAY }],
-  },
-  {
-    slug: 'admin', name: 'Back office', state: 'degraded', source: git('admin', 'main'), port: 4000, healthPath: '/health',
-    cpu: 1, ramMb: 1024, diskGb: 5, region: 'us-east', createdMin: 18 * DAY, updatedMin: 50,
-    buildEnv: { NODE_ENV: 'production' },
-    env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
-    releases: [{ status: 'live', min: 2 * DAY }, { status: 'superseded', min: 7 * DAY }, { status: 'superseded', min: 18 * DAY }],
-  },
-  {
-    slug: 'status-page', name: 'Status', state: 'stopped', source: { kind: 'image', image: 'louislam/uptime-kuma:1.23.16' },
-    port: 3001, healthPath: '/', cpu: 1, ramMb: 512, diskGb: 2, region: 'eu-west', createdMin: 40 * DAY, updatedMin: 3 * DAY,
-    buildEnv: {}, env: { TZ: plain('UTC') },
-    releases: [{ status: 'live', min: 21 * DAY, image: 'louislam/uptime-kuma:1.23.16' }, { status: 'superseded', min: 40 * DAY, image: 'louislam/uptime-kuma:1.23.11' }],
-  },
-  {
-    slug: 'webhook-relay', name: null, state: 'failed', source: git('relay', 'main'), port: 8000, healthPath: '/ready',
-    cpu: 1, ramMb: 512, diskGb: 2, region: 'us-east', createdMin: 3 * 60, updatedMin: 2 * 60 + 40,
-    buildEnv: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
-    releases: [
-      { status: 'failed', min: 2 * 60 + 40, error: 'health check failed: GET :8000/ready did not answer 2xx within 120s' },
-      { status: 'failed', min: 3 * 60, error: 'build failed: pip install exited 1 (no matching distribution for uvloop==0.21.9)' },
-    ],
-  },
+const MESSAGES = [
+  'Guard the empty search index', 'Add usage table to billing', 'Bump dependencies', 'Split auth middleware', 'Cache the sidebar tree',
+  'Fix the date format in exports\n\nThe CSV used the server locale.', 'Show plan limits before checkout, and explain what happens to running jobs when a limit is reached',
 ];
+const AUTHORS = ['ada', 'grace', 'alan-turing', 'margaret-hamilton'];
+const shaOf = (n: number) => Array.from({ length: 5 }, (_, k) => ((n * 2654435761 + k * 40503 * (n + 7)) >>> 0).toString(16).padStart(8, '0')).join('').slice(0, 40);
+const commitFor = (branch: string, n: number): Commit => ({ sha: shaOf(n), branch, message: pick(MESSAGES, n), author: pick(AUTHORS, n) });
 
-const appId = (i: number) => `app_dev${String(i + 1).padStart(4, '0')}`;
-const dplId = (i: number, seq: number) => `dpl_dev${i + 1}_${String(seq).padStart(3, '0')}`;
-const SHAS = ['3f9c2a1', 'b71e04d', '9ad3c58', 'e02f6b7', '5c48d1e', 'a6b90f3', '1d7e2c4'];
+type Past = Partial<Omit<Dpl, 'seq' | 'created'>> & { at: number; end?: 'live' | 'replaced' | 'failed' | 'cancelled' | 'skipped' };
 
-function relSource(s: Spec, r: Release): Source {
-  if (s.source.kind === 'image') return r.image ? { kind: 'image', image: r.image } : s.source;
-  if (s.source.kind === 'git') return { ...s.source, ref: r.ref || s.source.ref };
-  return s.source;
-}
-
-function deployments(s: Spec, i: number) {
-  const n = s.releases.length;
-  return s.releases.map((r, k) => {
-    const seq = n - k;
-    const built = r.status !== 'building' && !(r.status === 'failed' && /^build failed/.test(r.error || ''));
+/** Builds an app; `past` is newest first, each `at` ms ago. */
+function seed(i: number, now: number, a: Partial<MockApp> & { slug: string; source: Source; age: number }, past: Past[]): MockApp {
+  const branch = a.source.kind === 'git' ? a.source.ref || 'main' : '';
+  const app: MockApp = {
+    id: `app_dev${String(i + 1).padStart(4, '0')}`, name: null, port: 3000, healthPath: '/', cpu: 2, ramMb: 2048, diskGb: 5, region: 'eu-west',
+    buildEnv: {}, env: {}, autoDeploy: a.source.kind === 'git', health: 'healthy', stopped: false, booted: now - (past.find((p) => p.end === 'live')?.at ?? 0), dpls: [],
+    created: now - a.age, ...a,
+  };
+  app.dpls = past.map((p, k): Dpl => {
+    const seq = past.length - k, created = now - p.at;
+    const { at, end, ...rest } = p;
+    const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
+    const next = past.slice(0, k).reverse().find((x) => x.end === 'replaced' || x.end === 'live');
     return {
-      id: dplId(i, seq), appId: appId(i), orgId: 'org_dev', seq, source: relSource(s, r),
-      templateId: built ? `tpl_app_dev${i + 1}_${seq}` : null,
-      sandboxId: r.status === 'live' || r.status === 'superseded' ? `sbx_app_dev${i + 1}_${seq}` : null,
-      env_snapshot: s.env, status: r.status, errorMessage: r.error ?? null,
-      createdAt: ago(r.min), createdBy: 'usr_dev',
+      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env,
+      trigger: seq === 1 ? 'create' : app.source.kind === 'git' ? 'push' : 'manual',
+      source: app.source, commit: app.source.kind === 'git' ? commitFor(branch, i * 7 + seq) : null,
+      ...(end === 'replaced' ? { replaced: next ? now - next.at + 60 * S : created + HOUR } : {}),
+      ...(end === 'skipped' ? { skipped: created + 30 * S } : {}),
+      ...(end === 'cancelled' ? { cancelled: created + 21 * S } : {}),
+      ...rest,
     };
-  });
+  }).reverse();
+  return app;
 }
 
-function appRow(i: number) {
-  const s = SPECS[i];
-  const dpls = deployments(s, i);
-  const current = dpls.find(d => d.status === 'live');
+function build(now: number): MockApp[] {
+  let i = 0;
+  const add = (a: Parameters<typeof seed>[2], past: Past[]) => seed(i++, now, a, past);
+  return [
+    add({
+      slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1,
+      buildEnv: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
+      env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
+    }, [
+      { at: 95 * MIN, end: 'live' }, { at: 140 * MIN, end: 'failed', outcome: 'build' }, { at: 26 * HOUR, end: 'skipped' },
+      { at: 26 * HOUR + 2 * MIN, end: 'cancelled' }, { at: 3 * DAY, end: 'replaced', trigger: 'env' }, { at: 9 * DAY, end: 'replaced' }, { at: 24 * DAY, end: 'replaced' },
+    ]),
+    // Deploying: the simulation starts when the page first asks, over a release that keeps serving.
+    add({
+      slug: 'web-preview', name: 'Web, billing branch', source: git('web', 'feat/billing-v2'), age: 2 * DAY, healthPath: '/api/health',
+      buildEnv: { NODE_ENV: 'production' }, env: { NEXT_PUBLIC_API_URL: plain('https://api-dev.acme.dev'), STRIPE_SECRET_KEY: sealed, SESSION_SECRET: sealed },
+    }, [{ at: 0, start: now + 2 * S, took: FAST }, { at: 5 * HOUR, end: 'live' }, { at: 2 * DAY, end: 'replaced' }]),
+    add({
+      slug: 'api-gateway', name: 'Public API gateway', source: image('ghcr.io/acme/api-gateway:2.14.1'), port: 8080, healthPath: '/healthz', diskGb: 10,
+      region: 'us-east', age: 31 * DAY,
+      env: { UPSTREAM_URL: plain('http://10.0.4.12:9000'), RATE_LIMIT_RPS: plain('500'), LOG_LEVEL: plain('info'), JWT_SIGNING_KEY: sealed, DATABASE_URL: sealed },
+    }, [
+      { at: 6 * HOUR, end: 'live' }, { at: 4 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.14.0') },
+      { at: 12 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.2') }, { at: 31 * DAY, end: 'replaced', source: image('ghcr.io/acme/api-gateway:2.13.0') },
+    ]),
+    add({
+      slug: 'admin', name: 'Back office', source: git('admin', 'main'), port: 4000, healthPath: '/health', region: 'us-east', age: 18 * DAY, health: 'unhealthy',
+      env: { DATABASE_URL: sealed, ADMIN_EMAILS: plain('ops@acme.dev,ada@acme.dev'), SENTRY_DSN: sealed },
+    }, [{ at: 2 * DAY, end: 'live' }, { at: 7 * DAY, end: 'replaced' }, { at: 18 * DAY, end: 'replaced' }]),
+    // First deploy failed its health check: no live release at all.
+    add({
+      slug: 'webhook-relay', source: git('relay', 'main'), port: 8000, healthPath: '/ready', cpu: 1, ramMb: 512, region: 'us-east', age: 3 * HOUR, health: 'unknown',
+      buildEnv: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
+    }, [{ at: 160 * MIN, end: 'failed', outcome: 'health' }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
+    add({
+      slug: 'status-page', name: 'Status', source: image('louislam/uptime-kuma:1.23.16'), port: 3001, cpu: 1, ramMb: 512, age: 40 * DAY, stopped: true, health: 'unknown',
+      env: { TZ: plain('UTC') },
+    }, [{ at: 21 * DAY, end: 'live' }, { at: 40 * DAY, end: 'replaced', source: image('louislam/uptime-kuma:1.23.11') }]),
+    // Rolled back: the release is pinned, pushes do not deploy.
+    add({
+      slug: 'pricing', name: 'Pricing calculator', source: git('pricing', 'main'), age: 12 * DAY, autoDeploy: false, cpu: 1, ramMb: 1024, env: { CURRENCY: plain('EUR') },
+    }, [
+      { at: 35 * MIN, end: 'live', trigger: 'rollback', reused: 2, commit: commitFor('main', 6 * 7 + 2), took: { build: 0, boot: 3 * S, health: 2 * S, switch: S } },
+      { at: 50 * MIN, end: 'replaced' }, { at: 4 * DAY, end: 'replaced' }, { at: 12 * DAY, end: 'replaced' },
+    ]),
+    // Created by the API with no source to deploy yet.
+    add({ slug: 'scratch', source: image(''), port: 8080, age: 12 * MIN, health: 'unknown' }, []),
+    add({ slug: 'trial', source: git('trial', 'main'), age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
+    add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown' }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
+  ];
+}
+
+let STORE: MockApp[] | null = null;
+const store = () => (STORE ??= build(Date.now()));
+
+/* ── the simulation ───────────────────────────────────────────────────────── */
+
+/** When a started release ends on its own, and how. */
+function plan(d: Dpl) {
+  let t = d.start!;
+  const at: Record<string, { from: number; to: number }> = {};
+  const steps = d.outcome === 'live' ? ORDER : ORDER.slice(0, ORDER.indexOf(d.outcome) + 1);
+  for (const s of steps) { at[s] = { from: t, to: t + d.took[s] }; t += d.took[s]; }
+  return { at, end: t };
+}
+const ended = (d: Dpl, now: number) => d.cancelled != null || d.skipped != null || (d.start != null && plan(d).end <= now);
+const succeeded = (d: Dpl, now: number) => d.start != null && d.cancelled == null && d.skipped == null && d.outcome === 'live' && plan(d).end <= now;
+const active = (a: MockApp, now: number) => a.dpls.find((d) => !ended(d, now)) ;
+const liveOf = (a: MockApp, now: number) => [...a.dpls].reverse().find((d) => succeeded(d, now) && d.replaced == null);
+
+/** One deploy at a time: when one ends the newest queued one starts, and the ones it overtook are skipped. */
+function advance(a: MockApp, now: number) {
+  for (let guard = 0; guard < 50; guard++) {
+    const done = a.dpls.filter((d) => succeeded(d, now) && d.replaced == null);
+    for (const d of done.slice(0, -1)) d.replaced = plan(done[done.length - 1]).end;
+    if (a.dpls.some((d) => d.start != null && !ended(d, now))) return;
+    const queued = a.dpls.filter((d) => d.start == null && d.skipped == null && d.cancelled == null);
+    const next = queued.pop();
+    if (!next) return;
+    for (const d of queued) d.skipped = now;
+    next.start = now + S;
+  }
+}
+
+function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
+  const seq = (a.dpls[a.dpls.length - 1]?.seq ?? 0) + 1, now = Date.now();
+  const text = JSON.stringify(over.source ?? a.source);
+  const outcome: Outcome = /fail-build/.test(text) ? 'build' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
+  const d: Dpl = {
+    seq, source: a.source, env: a.env, created: now, start: null, outcome, took: { ...FAST },
+    commit: a.source.kind === 'git' ? commitFor(a.source.ref || 'main', seq + a.slug.length) : null, ...over,
+  };
+  a.dpls.push(d);
+  if (a.dpls.length > 1) a.stopped = false;
+  advance(a, now);
+  return d;
+}
+
+const dplId = (a: MockApp, seq: number) => `dpl_${a.id.slice(4)}_${String(seq).padStart(3, '0')}`;
+
+function errorFor(a: MockApp, d: Dpl) {
+  if (d.quota) return { code: 'quota', step: 'boot', message: 'This organization is at its limit of 4 running vCPUs.', hint: 'Stop a sandbox or raise the limit under Billing, then redeploy.' };
+  if (d.outcome === 'build') return a.buildEnv.PYTHON_VERSION
+    ? { code: 'build_failed', step: 'build', message: 'pip install exited with code 1: no matching distribution for uvloop==0.21.9.', hint: 'The last lines of the build log show the command that failed.' }
+    : { code: 'build_failed', step: 'build', message: 'next build exited with code 1: type error in app/guides/page.tsx.', hint: 'Run the same build locally, fix the error and push again.' };
+  if (d.outcome === 'boot') return { code: 'boot_failed', step: 'boot', message: 'The app exited with code 127 right after it started.', hint: 'Check the start command in the Dockerfile. Code 127 means the command was not found.' };
+  return { code: 'health_failed', step: 'health', message: `GET ${a.healthPath} on port ${a.port} answered 401 for 120 seconds.`, hint: 'The health path must answer 2xx or 3xx without signing in. Point it at a public path in Settings.' };
+}
+
+function view(a: MockApp, d: Dpl, now: number) {
+  const p = d.start != null ? plan(d) : null;
+  const done = ended(d, now);
+  const stop = d.cancelled ?? now;
+  const failed = done && d.cancelled == null && d.outcome !== 'live' && d.skipped == null;
+  const steps = ORDER.map((name) => {
+    const r = p?.at[name];
+    if (d.reused && name === 'build') return { name, status: 'skipped', started_at: null, finished_at: null };
+    if (!r || r.from > stop) return { name, status: done ? 'skipped' : 'pending', started_at: null, finished_at: null };
+    if (r.to <= stop) return { name, status: failed && name === d.outcome ? 'failed' : 'done', started_at: iso(r.from), finished_at: iso(r.to) };
+    return { name, status: d.cancelled != null ? 'skipped' : 'running', started_at: iso(r.from), finished_at: iso(d.cancelled ?? null) };
+  });
+  const running = steps.find((s) => s.status === 'running')?.name;
+  const status = d.cancelled != null ? 'cancelled' : d.skipped != null ? 'superseded' : d.start == null || d.start > now ? 'queued'
+    : done ? (failed ? 'failed' : d.replaced != null ? 'superseded' : 'live')
+      : running === 'build' ? 'building' : running === 'boot' ? 'booting' : 'checking';
+  const begun = d.start != null && d.start <= now;
+  const finish = d.cancelled ?? d.skipped ?? (done ? p!.end : null);
+  const built = steps[0].status === 'done' || !!d.reused;
+  const error = failed ? errorFor(a, d) : null;
+  const old = a.dpls.filter((x) => x.seq > d.seq && succeeded(x, now)).length >= 10;   // retention: ten builds are kept
   return {
-    id: appId(i), orgId: 'org_dev', slug: s.slug, name: s.name, source: s.source,
-    buildEnv: s.buildEnv, port: s.port, healthPath: s.healthPath, cpu: s.cpu, ramMb: s.ramMb, diskGb: s.diskGb, region: s.region,
-    currentDeploymentId: current?.id ?? null, currentSandboxId: current?.sandboxId ?? null,
-    state: s.state, createdAt: ago(s.createdMin), createdBy: 'usr_dev', updatedAt: ago(s.updatedMin), deletedAt: null,
-    url: `https://${s.slug}.${DOMAIN}/`, runtime_env: s.env,
+    id: dplId(a, d.seq), appId: a.id, orgId: 'org_dev', seq: d.seq, status, trigger: d.trigger, commit: d.commit, source: d.source,
+    steps, error, errorMessage: error?.message ?? null, env_snapshot: d.env,
+    templateId: built && !old ? `tpl_${a.id.slice(4)}_${d.reused ?? d.seq}` : null, sandboxId: steps[1].status === 'done' ? `sbx_${a.id.slice(4)}_${d.seq}` : null,
+    createdAt: iso(d.created), createdBy: 'usr_dev', started_at: begun ? iso(d.start) : null, finished_at: iso(finish),
+    duration_ms: begun && finish ? finish - d.start! : null,
   };
 }
 
-function detail(i: number) {
-  const s = SPECS[i];
-  const hook = s.source.kind === 'git'
-    ? { path: `/v1/apps/${appId(i)}/git-push`, secret: pick(['8e1f0c3a9b7d4e2f6a5c1b0d9e8f7a6b', '2c4e6a8b0d1f3e5a7c9b1d3f5e7a9c0b'], i), content_type: 'application/json', events: ['push'] }
-    : undefined;
-  return { ...appRow(i), deployments: deployments(s, i), git_webhook: hook };
+function appView(a: MockApp, now: number) {
+  advance(a, now);
+  const live = liveOf(a, now), busy = active(a, now);
+  const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
+  return {
+    id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: a.buildEnv, port: a.port, healthPath: a.healthPath,
+    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, health: live && !a.stopped ? a.health : 'unknown',
+    currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
+    createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
+    url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
+  };
 }
 
-/* ── build + runtime logs ─────────────────────────────────────────────────── */
+/* ── logs ─────────────────────────────────────────────────────────────────── */
 
-// Clock for log lines, rounded to the minute so a live-tail poll shows the same text until a minute passes.
-const stamp = (minAgo: number, sec = 0) => {
-  const base = Math.floor(Date.now() / 60_000) * 60_000;
-  return new Date(base - minAgo * 60_000 + sec * 1000).toISOString().replace('T', ' ').slice(0, 19);
-};
-
-function buildLog(s: Spec, i: number, d: ReturnType<typeof deployments>[number]): string {
-  const src = d.source;
-  const sha = pick(SHAS, i + d.seq);
-  const head: string[] = [];
-  if (src.kind === 'image') {
-    head.push(`==> pulling ${src.image}`, 'Trying to pull ' + src.image + '...', 'Getting image source signatures',
-      'Copying blob sha256:7a3e…c1f0 done', 'Copying blob sha256:41d9…88ab done', 'Copying config sha256:e5b2…09d4 done',
-      'Writing manifest to image destination');
-  } else if (src.kind === 'git') {
-    head.push(`==> cloning ${src.repo} @ ${src.ref || 'main'}`, `Cloning into '/build/src'...`, `HEAD is now at ${sha} ${pick(['fix: guard empty search index', 'feat: billing usage table', 'chore: bump deps', 'refactor: split auth middleware'], i + d.seq)}`);
-    if (src.subdir) head.push(`==> using subdirectory ${src.subdir}`);
-    if (s.port === 3000) {
-      head.push('==> no Dockerfile found, detecting framework (nixpacks)', '  ╔══════ Nixpacks v1.29.1 ══════╗', '  ║ setup  │ nodejs_22, pnpm-9 ║', '  ║ install│ pnpm i --frozen-lockfile ║', '  ║ build  │ pnpm run build ║', '  ║ start  │ pnpm run start ║', '  ╚══════════════════════════════╝',
-        'Packages: +812', 'Progress: resolved 812, reused 790, downloaded 22, added 812, done', '> next build', '   ▲ Next.js 16.0.3', '   Creating an optimized production build ...');
-    } else if (s.buildEnv.PYTHON_VERSION) {
-      head.push('==> Dockerfile found at Dockerfile', 'STEP 1/6: FROM python:3.12-slim', 'STEP 2/6: WORKDIR /app', 'STEP 3/6: COPY requirements.txt .', 'STEP 4/6: RUN pip install -r requirements.txt',
-        'Collecting fastapi==0.115.6', 'Collecting uvicorn[standard]==0.34.0');
+/** The build's lines, each with the share of the build at which it is printed. */
+function buildLines(a: MockApp, d: Dpl): string[] {
+  const s = d.source, out: string[] = [];
+  if (s.kind === 'image') {
+    out.push(`==> Pulling ${s.image}`, `Trying to pull ${s.image}...`, 'Getting image source signatures', 'Copying blob sha256:7a3ec1f0b2d4 done', 'Copying blob sha256:41d988ab90ce done',
+      'Copying blob sha256:0be3517fd6a1 done', 'Copying config sha256:e5b209d4a7f3 done', 'Writing manifest to image destination');
+  } else if (s.kind === 'git') {
+    out.push(`==> Cloning ${s.repo.replace(/\.git$/, '')} at ${d.commit?.sha.slice(0, 7)}`, "Cloning into '/build/src'...", `HEAD is now at ${d.commit?.sha.slice(0, 7)} ${d.commit?.message.split('\n')[0]}`);
+    if (s.subdir) out.push(`==> Using subdirectory ${s.subdir}`);
+    if (a.buildEnv.PYTHON_VERSION) {
+      out.push('==> Dockerfile found', 'STEP 1/6: FROM python:3.12-slim', 'STEP 2/6: WORKDIR /app', 'STEP 3/6: COPY requirements.txt .', 'STEP 4/6: RUN pip install -r requirements.txt',
+        'Collecting fastapi==0.115.6', '  Downloading fastapi-0.115.6-py3-none-any.whl (94 kB)', 'Collecting uvicorn[standard]==0.34.0');
+      if (d.outcome === 'build') out.push('ERROR: Could not find a version that satisfies the requirement uvloop==0.21.9 (from versions: 0.19.0, 0.20.0, 0.21.0)', 'ERROR: No matching distribution found for uvloop==0.21.9');
+      else out.push('Successfully installed fastapi-0.115.6 uvicorn-0.34.0', 'STEP 5/6: COPY . .', 'STEP 6/6: CMD ["uvicorn", "relay:app", "--host", "0.0.0.0", "--port", "8000"]');
     } else {
-      head.push('==> Dockerfile found at Dockerfile', 'STEP 1/7: FROM node:22-alpine AS deps', 'STEP 2/7: RUN npm ci --omit=dev', 'added 418 packages in 21s', 'STEP 3/7: COPY . .', 'STEP 4/7: RUN npm run build');
+      out.push('==> Dockerfile found', 'STEP 1/9: FROM node:22-alpine AS build', 'STEP 2/9: WORKDIR /app', 'STEP 3/9: COPY package.json pnpm-lock.yaml ./', 'STEP 4/9: RUN pnpm install --frozen-lockfile',
+        'Lockfile is up to date, resolution step is skipped', 'Progress: resolved 812, reused 640, downloaded 101, added 412', 'Progress: resolved 812, reused 790, downloaded 22, added 812, done',
+        ' WARN  deprecated glob@7.2.3: Glob versions prior to v9 are no longer supported', 'Done in 14.2s', 'STEP 5/9: COPY . .', 'STEP 6/9: RUN pnpm run build', '> next build', '   ▲ Next.js 16.0.3', '   Creating an optimized production build ...');
+      if (d.outcome === 'build') out.push('Failed to compile.', '', './app/guides/page.tsx:41:17', "Type error: Property 'slug' does not exist on type 'Guide | undefined'.", '', '  39 |   const guide = guides.find((g) => g.id === id);', '  40 |', '> 41 |   return <Link href={guide.slug}>{guide.title}</Link>;', '     |                 ^', 'Next.js build worker exited with code: 1');
+      else out.push('   ✓ Compiled successfully in 18.4s', '   Linting and checking validity of types ...', '   ✓ Generating static pages (64/64)', '   Finalizing page optimization ...', '',
+        '   Route (app)                Size     First Load JS', '   ┌ ○ /                      5.1 kB          118 kB', '   ├ ○ /changelog             1.9 kB          109 kB', '   └ ● /guides/[slug]         2.4 kB          115 kB', '',
+        'STEP 7/9: FROM node:22-alpine', 'STEP 8/9: COPY --from=build /app/.next/standalone ./', 'STEP 9/9: CMD ["node", "server.js"]');
     }
-  } else {
-    head.push(`==> unpacking build context ${src.context_s3_key}`);
-  }
-  if (d.status === 'building') return [...head, '…'].join('\n');
-  if (d.status === 'failed' && d.errorMessage?.startsWith('build failed')) {
-    const tail = s.buildEnv.PYTHON_VERSION
-      ? ['ERROR: Could not find a version that satisfies the requirement uvloop==0.21.9 (from versions: 0.19.0, 0.20.0, 0.21.0)', 'ERROR: No matching distribution found for uvloop==0.21.9', 'Error: building at STEP "RUN pip install -r requirements.txt": exit status 1']
-      : ['Failed to compile.', '', './app/guides/page.tsx:41:17', "Type error: Property 'slug' does not exist on type 'Guide | undefined'.", '', 'Next.js build worker exited with code: 1', 'ELIFECYCLE  Command failed with exit code 1.'];
-    return [...head, ...tail, `==> ${d.errorMessage}`].join('\n');
-  }
-  return [...head,
-    ...(s.port === 3000 ? ['   ✓ Compiled successfully in 38.2s', '   ✓ Generating static pages (64/64)', '   Route (app)                Size  First Load JS', '   ┌ ○ /                    5.1 kB        118 kB', '   └ ○ /guides/[slug]       2.4 kB        115 kB'] : []),
-    '==> exporting rootfs', `rootfs: ${pick([412, 286, 538, 197], i)} MB, ${pick([18_204, 9_871, 22_416, 6_032], i)} files`,
-    `==> template tpl_app_dev${i + 1}_${d.seq} ready in ${pick([71, 44, 96, 58], i + d.seq)}s`,
-  ].join('\n');
+  } else out.push(`==> Unpacking build context ${s.context_s3_key}`);
+  return d.outcome === 'build' ? out : [...out, '==> Saving the image', `Image is ${pick([412, 286, 538, 197], d.seq)} MB`];
 }
 
-function runtimeLog(s: Spec, i: number): string {
-  const lines: string[] = [];
-  const boot = 50;
-  lines.push(`[${stamp(boot)}] pt-init: mounting rootfs, applying /etc/pt-env (${Object.keys(s.env).length} vars)`,
-    `[${stamp(boot, 1)}] pt-init: starting app on :${s.port}`);
-  const paths = s.slug === 'docs-site' ? ['/', '/guides/quickstart', '/guides/sandboxes', '/api/search?q=volumes', '/_next/static/chunks/main.js', '/reference/cli']
-    : s.slug === 'api-gateway' ? ['/v1/orders', '/v1/orders/ord_9f2', '/v1/customers', '/healthz', '/v1/webhooks/stripe', '/v1/products?limit=50']
-      : ['/', '/users', '/users/usr_31', '/health', '/reports/daily', '/api/flags'];
-  if (s.slug === 'api-gateway') lines.push(`[${stamp(boot, 2)}] INFO gateway v2.14.1 listening addr=0.0.0.0:8080 upstream=${(s.env.UPSTREAM_URL as { value: string }).value}`);
-  else if (s.slug === 'admin') lines.push(`[${stamp(boot, 2)}] server listening on http://0.0.0.0:4000`);
-  else lines.push(`[${stamp(boot, 2)}]    ▲ Next.js 16.0.3`, `[${stamp(boot, 2)}]    - Local: http://0.0.0.0:${s.port}`, `[${stamp(boot, 3)}]  ✓ Ready in 412ms`);
-  for (let k = 0; k < 44; k++) {
-    const minAgo = boot - 1 - k;
-    const path = pick(paths, k * 7 + i);
-    let status = pick([200, 200, 200, 304, 200, 200, 201, 200], k + i);
-    let ms = 4 + ((k * 37 + i * 11) % 90);
-    if (s.state === 'degraded' && k % 5 === 3) { status = 503; ms = 30_000; }
-    if (s.slug === 'api-gateway') lines.push(`[${stamp(minAgo, k % 60)}] INFO req method=${pick(['GET', 'GET', 'POST', 'GET'], k)} path=${path} status=${status} dur=${ms}ms`);
-    else lines.push(`[${stamp(minAgo, k % 60)}] ${pick(['GET', 'GET', 'GET', 'POST'], k)} ${path} ${status} ${ms}ms`);
-    if (s.state === 'degraded' && k % 5 === 3) lines.push(`[${stamp(minAgo, (k % 60) + 1)}] error: pg pool exhausted (max 10 clients), request timed out after 30000ms`);
+function dplLog(a: MockApp, d: Dpl, now: number): string {
+  if (d.start == null || d.start > now) return '';
+  const p = plan(d), stop = Math.min(d.cancelled ?? now, now), out: string[] = [];
+  if (d.reused) out.push(`==> Using the image built for #${d.reused}`);
+  else {
+    const lines = buildLines(a, d), span = p.at.build.to - p.at.build.from;
+    lines.forEach((l, k) => { if (p.at.build.from + (span * k) / lines.length <= stop) out.push(l); });
+  }
+  const say = (t: number | undefined, ...l: string[]) => { if (t != null && t <= stop) out.push(...l); };
+  if (d.outcome === 'build') say(p.end, '==> Build failed');
+  say(p.at.boot?.from, '==> Starting the app');
+  if (d.outcome === 'boot') say(p.end, d.quota ? '==> Start failed: vCPU limit reached' : '/bin/sh: pnpm: not found', ...(d.quota ? [] : ['==> The app exited with code 127']));
+  say(p.at.health?.from, `==> Checking GET ${a.healthPath} on port ${a.port}`);
+  if (d.outcome === 'health') say(p.end, '==> Health check failed: 401 for 120 seconds', '--- last lines from the app ---', `INFO:     Uvicorn running on http://0.0.0.0:${a.port}`, `INFO:     10.0.0.1:41022 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`, `INFO:     10.0.0.1:41030 - "GET ${a.healthPath} HTTP/1.1" 401 Unauthorized`);
+  say(p.at.switch?.from, 'Answered 200', '==> Switching traffic');
+  if (d.outcome === 'live') say(p.end, `==> Live at https://${a.slug}.${DOMAIN}/`);
+  if (d.cancelled != null) out.push('==> Cancelled');
+  return out.length ? out.join('\n') + '\n' : '';
+}
+
+/** The app's own output: a request line every few seconds since it started, the newest 500. */
+function runtimeLog(a: MockApp, now: number): string {
+  const every = 4 * S, first = a.booted, n = Math.max(0, Math.floor((now - first) / every)), lines: string[] = [];
+  const at = (t: number) => new Date(t).toISOString().replace('T', ' ').slice(0, 19);
+  if (n < 480) lines.push(`${at(first)} Listening on http://0.0.0.0:${a.port}`, `${at(first + S)} Ready in 412ms`);
+  const paths = ['/', '/guides/quickstart', '/api/search?q=volumes', a.healthPath, '/changelog', '/favicon.ico'];
+  for (let k = Math.max(0, n - 480); k < n; k++) {
+    const t = first + (k + 1) * every, bad = a.health === 'unhealthy' && k % 5 === 3;
+    lines.push(`${at(t)} GET ${pick(paths, k * 7)} ${bad ? 503 : pick([200, 200, 304, 200], k)} ${bad ? 30000 : 4 + ((k * 37) % 90)}ms`);
+    if (bad) lines.push(`${at(t)} error: connection pool exhausted (10 clients), request timed out after 30000ms`);
   }
   return lines.join('\n');
 }
 
-/* ── git connections ─────────────────────────────────────────────────────── */
+function metrics(a: MockApp, range: string, now: number) {
+  const span = range === '24h' ? DAY : HOUR, step = span / 60, end = Math.floor(now / step) * step, points = [];
+  for (let k = 60; k >= 0; k--) {
+    const t = end - k * step;
+    if (t < a.booted || a.stopped) continue;
+    const x = t / step, wave = (Math.sin(x / 5) + Math.sin(x / 2.3 + a.slug.length)) / 2, hot = a.health === 'unhealthy';
+    points.push({ t: iso(t), cpu_pct: Math.round((hot ? 78 + wave * 14 : 18 + wave * 9 + (x % 17 < 1 ? 31 : 0)) * 10) / 10, mem_mb: Math.round(a.ramMb * (hot ? 0.91 + wave * 0.03 : 0.42 + wave * 0.04)) });
+  }
+  return { points, mem_limit_mb: a.ramMb };
+}
 
-const CONNECTIONS = [
-  { id: 'gc_dev1', provider: 'github', kind: 'github_app_installation', name: 'acme · GitHub', account_login: 'acme', installation_id: 51_204_118, created_at: ago(45 * DAY) },
-  { id: 'gc_dev2', provider: 'github', kind: 'pat', name: 'ada-lovelace', account_login: 'ada-lovelace', installation_id: null, created_at: ago(12 * DAY) },
+/* ── git connections ──────────────────────────────────────────────────────── */
+
+const connections = (now: number) => [
+  { id: 'gc_dev1', provider: 'github', kind: 'github_app_installation', name: 'acme · GitHub', account_login: 'acme', installation_id: 51_204_118, created_at: iso(now - 45 * DAY) },
+  { id: 'gc_dev2', provider: 'github', kind: 'pat', name: 'ada-lovelace', account_login: 'ada-lovelace', installation_id: null, created_at: iso(now - 12 * DAY) },
 ];
 const REPOS: Record<string, Array<{ full_name: string; private: boolean; default_branch: string; clone_url: string }>> = {
   gc_dev1: ['docs', 'web', 'admin', 'relay', 'api-gateway', 'marketing-site', 'infra'].map((r, k) =>
@@ -207,30 +318,108 @@ const REPOS: Record<string, Array<{ full_name: string; private: boolean; default
     ({ full_name: `ada-lovelace/${r}`, private: r !== 'dotfiles', default_branch: 'main', clone_url: `https://github.com/ada-lovelace/${r}.git` })),
 };
 
-/* ── router ──────────────────────────────────────────────────────────────── */
+/* ── reads ────────────────────────────────────────────────────────────────── */
+
+/** A mock answer with a status of its own (devtools.tsx turns it into the response). */
+export class MockReply { constructor(readonly status: number, readonly body: any) {} }
+const refuse = (status: number, code: string, error: string) => new MockReply(status, { error, code });
+const PROD = process.env.NODE_ENV === 'production';
 
 export function mockApps(path: string, url: URL, live: any, count: number): any | undefined {
-  void url; void live;
-  const n = Math.max(1, Math.min(count, SPECS.length));
-  const idx = (id: string) => { const i = Array.from({ length: n }, (_, k) => appId(k)).indexOf(id); return i < 0 ? null : i; };
-  const p = path.replace(/\/+$/, '');
-
-  if (p === '/v1/apps') return Array.from({ length: n }, (_, i) => appRow(i));
-  if (p === '/v1/apps/connections') {
-    return { connections: CONNECTIONS, github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
-  }
+  void live;
+  if (PROD) return undefined;
+  const now = Date.now(), p = path.replace(/\/+$/, '');
+  const list = store().slice(0, Math.max(1, count));
+  if (p === '/v1/apps') return list.map((a) => appView(a, now));
+  if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
   const repos = p.match(/^\/v1\/apps\/connections\/([^/]+)\/repos$/);
   if (repos) return { repos: REPOS[repos[1]] ?? [] };
 
-  const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs)(?:\/([^/]+))?)?$/);
+  const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deployments|logs|metrics)(?:\/([^/]+)(\/logs)?)?)?$/);
   if (!m) return undefined;
-  const i = idx(m[1]);
-  if (i == null) return undefined;
-  const s = SPECS[i];
-  if (!m[2]) return detail(i);
-  if (m[2] === 'logs') return { logs: s.state === 'stopped' || s.state === 'failed' ? '' : runtimeLog(s, i), exit_code: 0 };
-  const dpls = deployments(s, i);
-  if (!m[3]) return dpls;
-  const d = dpls.find(x => x.id === m[3]);
-  return d ? { ...d, build_logs: buildLog(s, i, d) } : undefined;
+  const a = store().find((x) => x.id === m[1]);
+  if (!a) return refuse(404, 'not_found', 'app not found');
+  const base = appView(a, now);
+  const rows = [...a.dpls].reverse().map((d) => view(a, d, now));
+  if (!m[2]) {
+    const hook = a.source.kind === 'git' ? { path: `/v1/apps/${a.id}/git-push`, secret: 'mock-webhook-secret', content_type: 'application/json', events: ['push'] } : undefined;
+    return { ...base, deployments: rows, git_webhook: hook };
+  }
+  if (m[2] === 'metrics') return metrics(a, url.searchParams.get('range') || '1h', now);
+  if (m[2] === 'logs') return base.currentSandboxId ? { logs: runtimeLog(a, now), exit_code: 0 } : refuse(409, 'no_live_vm', 'app has no live VM');
+  if (!m[3]) return rows;
+  const d = a.dpls.find((x) => dplId(a, x.seq) === m[3]);
+  if (!d) return refuse(404, 'not_found', 'deployment not found');
+  const text = dplLog(a, d, now);
+  if (!m[4]) return { ...view(a, d, now), build_logs: text };
+  const cursor = Math.min(Math.max(0, Number(url.searchParams.get('cursor')) || 0), text.length);
+  return { text: text.slice(cursor), cursor: text.length, done: ended(d, now) };
 }
+
+/* ── writes ───────────────────────────────────────────────────────────────── */
+
+const toEnv = (body: any, before: Env): Env => {
+  // The contract: a value sets it, { keep: true } keeps a stored one, null removes it, and an absent secret is kept.
+  const out: Env = Object.fromEntries(Object.entries(before).filter(([, v]) => v.secret));
+  for (const [k, v] of Object.entries<any>(body ?? {})) {
+    if (v === null) delete out[k];
+    else if (v.keep) { if (before[k]) out[k] = before[k]; } else out[k] = v.secret ? sealed : plain(String(v.value));
+  }
+  return out;
+};
+const toBuild = (body: any) => Object.fromEntries(Object.entries<any>(body ?? {}).filter(([, v]) => v).map(([k, v]) => [k, String(v.value)]));
+const toSource = (s: any): Source => { if (s?.kind !== 'git') return s; const { token, ...rest } = s; return { ...rest, has_token: !!token }; };
+
+export function mockAppsWrite(method: string, path: string, body: any): any {
+  if (PROD) return undefined;
+  const now = Date.now(), p = path.replace(/\/+$/, '');
+  if (method === 'POST' && p === '/v1/apps') {
+    if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
+    const a = seed(store().length, now, {
+      slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', buildEnv: toBuild(body.build_env), env: toEnv(body.runtime_env, {}),
+    }, []);
+    store().unshift(a);
+    const d = enqueue(a, { trigger: 'create' });
+    return new MockReply(201, { ...appView(a, now), deployment: brief(a, d, now) });
+  }
+  const m = p.match(/^\/v1\/apps\/([^/]+)(?:\/(deploy|rollback|stop|start|restart)|\/deployments\/([^/]+)\/cancel)?$/);
+  if (!m) return refuse(404, 'not_found', 'The dev tools mock has no such action.');
+  const a = store().find((x) => x.id === m[1]);
+  if (!a) return refuse(404, 'not_found', 'app not found');
+  advance(a, now);
+  const answer = (d: Dpl, more = {}) => new MockReply(202, { queued: true, ...more, deployment: brief(a, d, now) });
+
+  if (m[3]) {
+    const d = a.dpls.find((x) => dplId(a, x.seq) === m[3]);
+    if (!d) return refuse(404, 'not_found', 'deployment not found');
+    if (ended(d, now) || (d.start != null && d.outcome === 'live' && plan(d).at.switch.from <= now)) return refuse(409, 'not_cancellable', 'This deployment is already switching traffic.');
+    d.cancelled = now; advance(a, now);
+    return new MockReply(202, { ok: true });
+  }
+  if (method === 'DELETE' && !m[2]) { STORE = store().filter((x) => x !== a); return { id: a.id, state: 'deleted' }; }
+  if (method === 'PATCH' && !m[2]) {
+    const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    if (body.name !== undefined) a.name = body.name;
+    if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
+    if (body.source) a.source = toSource(body.source);
+    for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
+    if (body.build_env) a.buildEnv = toBuild(body.build_env);
+    if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
+    const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
+    const d = changed && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
+    return { ...appView(a, now), redeploy_queued: !!d, ...(d ? { deployment: brief(a, d, now) } : {}) };
+  }
+  if (m[2] === 'deploy') { a.autoDeploy = a.source.kind === 'git'; return answer(enqueue(a, { trigger: 'manual' })); }
+  if (m[2] === 'rollback') {
+    const to = a.dpls.find((d) => dplId(a, d.seq) === body?.to_deployment_id || d.seq === body?.to_release);
+    if (!to) return refuse(409, 'no_rollback_target', 'no rollback target with a built template');
+    a.autoDeploy = false; a.source = to.source; a.env = to.env;
+    return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq });
+  }
+  a.stopped = m[2] === 'stop';
+  if (m[2] !== 'stop') { a.booted = now; a.health = 'healthy'; }
+  return { id: a.id, op: m[2] };
+}
+
+function brief(a: MockApp, d: Dpl, now: number) { const v = view(a, d, now); return { id: v.id, seq: v.seq, status: v.status }; }

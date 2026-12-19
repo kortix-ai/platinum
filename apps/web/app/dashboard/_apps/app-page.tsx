@@ -1,0 +1,209 @@
+'use client';
+
+// One app: its header, and its tabs (Overview, Deployments, Logs, Variables, Settings), each at its own address.
+// A deployment of this app (deployment-page.tsx) renders from here too, so moving between them keeps what is loaded
+// and any unsaved edits.
+
+import { useState } from 'react';
+import { ArrowClockwise, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Terminal } from '@phosphor-icons/react';
+import { Alert, Skeleton } from '@/components/ui/feedback';
+import { Button } from '@/components/ui/button';
+import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
+import {
+  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, isActive, releaseTitle, sourceLabel, STEP_LABEL, stepsOf, type App, type AppsRoute, type AppTab,
+} from '@/lib/apps';
+import {
+  Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useLive, type AppActions,
+} from './parts';
+import { DeploymentPage } from './deployment-page';
+import { LogView } from './log-view';
+import { Settings, type SettingsDraft } from './settings';
+import { UsageCharts } from './usage-charts';
+import { Variables, type EnvDraft } from './variables';
+
+const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', deployments: 'Deployments', logs: 'Logs', variables: 'Variables', settings: 'Settings' };
+
+export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
+  const { api } = useApps();
+  const { data: app, error, reload } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
+    (a) => (a && (a.state === 'deploying' || a.deployments?.some((d) => isActive(d.status))) ? 2500 : 10_000));
+  const actions = useAppActions(app, reload);
+  // Unsaved edits live here, so looking at the logs half way through does not lose them.
+  const [env, setEnv] = useState<EnvDraft | null>(null);
+  const [settings, setSettings] = useState<SettingsDraft | null>(null);
+
+  if (!app) {
+    if (!error) return <PageSkeleton />;
+    return error.status === 404
+      ? <Blank icon={<Rocket size={28} />} title="This app does not exist" action={<LinkButton href="#apps">All apps</LinkButton>}>It was deleted, or it belongs to another organization.</Blank>
+      : <LoadError what="this app" error={error} retry={reload} />;
+  }
+  const stale = error && <StaleNote error={error} retry={reload} />;
+  if (route.page === 'deployment') return <>{stale}<DeploymentPage key={route.deployment} app={app} id={route.deployment} actions={actions} /></>;
+
+  const tab = route.tab;
+  return (
+    <div className="ap-page">
+      {stale}
+      <Header app={app} actions={actions} />
+      <nav className="ap-tabs" aria-label="App pages">
+        {APP_TABS.map((t) => (
+          <a key={t} href={appsHref({ page: 'app', id: app.id, tab: t })} aria-current={t === tab ? 'page' : undefined}>
+            {TAB_LABEL[t]}{((t === 'variables' && env) || (t === 'settings' && settings)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
+          </a>
+        ))}
+      </nav>
+      {tab === 'overview' ? <Overview app={app} actions={actions} reload={reload} />
+        : tab === 'deployments' ? <Deployments app={app} actions={actions} />
+          : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
+            : tab === 'variables' ? <Variables app={app} draft={env} setDraft={setEnv} reload={reload} />
+              : <Settings app={app} draft={settings} setDraft={setSettings} reload={reload} />}
+    </div>
+  );
+}
+
+export function Crumbs({ items }: { items: Array<{ label: string; href?: string }> }) {
+  return (
+    <nav aria-label="Breadcrumb" className="ap-crumbs">
+      {items.map((it, i) => <span key={i}>{i > 0 && <span aria-hidden className="ap-crumb-sep">/</span>}{it.href ? <a href={it.href} className="hit-area-y-3">{it.label}</a> : <span aria-current="page">{it.label}</span>}</span>)}
+    </nav>
+  );
+}
+
+function Header({ app, actions }: { app: App; actions: AppActions }) {
+  const { busy } = actions;
+  const inFlight = app.deployments?.find((d) => isActive(d.status));
+  const up = !!app.currentDeploymentId && app.state !== 'stopped';
+  const canDeploy = !!sourceLabel(app.source);
+  return (
+    <header className="ap-head">
+      <div className="min-w-0">
+        <Crumbs items={[{ label: 'Apps', href: '#apps' }, { label: app.slug }]} />
+        <div className="ap-title"><h1>{app.name || app.slug}</h1><StateBadge app={app} /></div>
+        <AppUrl app={app} className="ap-url" />
+      </div>
+      <div className="ap-actions">
+        {app.state === 'stopped' && <Button variant="accent" loading={busy === 'start'} disabled={!!busy} onClick={actions.start}><Play aria-hidden />Start</Button>}
+        {inFlight
+          ? <LinkButton href={appsHref({ page: 'deployment', id: app.id, deployment: inFlight.id })}><Rocket aria-hidden />View deployment</LinkButton>
+          : canDeploy && <Button variant={up || app.state === 'stopped' ? 'secondary' : 'accent'} loading={busy === 'deploy'} disabled={!!busy} onClick={actions.deploy}><Rocket aria-hidden />{app.deployments?.length ? 'Redeploy' : 'Deploy'}</Button>}
+        {up && (
+          <Menu>
+            <MenuTrigger asChild><Button icon aria-label="More actions" disabled={!!busy}><DotsThree weight="bold" aria-hidden /></Button></MenuTrigger>
+            <MenuContent align="end">
+              <MenuItem icon={<ArrowClockwise size={15} />} onSelect={actions.restart}>Restart</MenuItem>
+              <MenuItem icon={<Stop size={15} />} onSelect={actions.stop}>Stop</MenuItem>
+            </MenuContent>
+          </Menu>
+        )}
+      </div>
+    </header>
+  );
+}
+
+/* ── overview ─────────────────────────────────────────────────────────────── */
+
+function Overview({ app, actions, reload }: { app: App; actions: AppActions; reload: () => void }) {
+  const all = app.deployments ?? [];
+  const live = all.find((d) => d.id === app.currentDeploymentId);
+  const last = all[0];
+  const running = !!live && app.state !== 'stopped';
+  return (
+    <div className="ap-stack">
+      <Notice app={app} actions={actions} reload={reload} />
+      {live ? (
+        <section className="ap-live">
+          <h2 className="ap-h">{app.state === 'stopped' ? 'Release' : 'Live release'}</h2>
+          <a className="ap-live-title" href={appsHref({ page: 'deployment', id: app.id, deployment: live.id })}>{releaseTitle(live)}</a>
+          <div className="ap-meta"><span className="tabular-nums">#{live.seq}</span><CommitMeta d={live} /><Trigger name={live.trigger} /><Ago at={live.finished_at || live.createdAt} /></div>
+        </section>
+      ) : !last && (
+        <Blank icon={<Rocket size={28} />} title="Nothing deployed yet" action={sourceLabel(app.source)
+          ? <Button variant="accent" loading={actions.busy === 'deploy'} onClick={actions.deploy}><Rocket aria-hidden />Deploy</Button>
+          : <LinkButton variant="accent" href={appsHref({ page: 'app', id: app.id, tab: 'settings' })}>Choose a source</LinkButton>}>
+          {sourceLabel(app.source) ? 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
+        </Blank>
+      )}
+      {(live || last) && <Facts app={app} />}
+      {running && <UsageCharts key={app.id} app={app} />}
+      {last && (
+        <section>
+          <div className="ap-hrow"><h2 className="ap-h">Recent deployments</h2>{all.length > 5 && <a className="ap-link" href={appsHref({ page: 'app', id: app.id, tab: 'deployments' })}>View all</a>}</div>
+          <DeployRows app={app} rows={all.slice(0, 5)} actions={actions} />
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Facts({ app }: { app: App }) {
+  const s = app.source;
+  const facts: Array<[string, React.ReactNode]> = [
+    ['Source', <span key="s" className="ap-meta-item min-w-0"><SourceMark source={s} size={15} /><span className="truncate" title={sourceLabel(s)}>{sourceLabel(s)}</span></span>],
+    ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
+    ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
+    ['Region', app.region || 'Any'],
+  ];
+  return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
+}
+
+/** The one thing worth knowing first: stopped, unhealthy, a failed deploy, or pushes that no longer deploy. */
+function Notice({ app, actions, reload }: { app: App; actions: AppActions; reload: () => void }) {
+  const { api, ui } = useApps();
+  const [busy, setBusy] = useState(false);
+  const all = app.deployments ?? [], last = all[0];
+  if (app.state === 'stopped') return <Alert title="This app is stopped">Its URL does not answer until you start it.</Alert>;
+  if (app.state === 'degraded' || app.health === 'unhealthy') {
+    return <Alert variant="warning" title="The health check is failing" actions={<LinkButton size="sm" href={appsHref({ page: 'app', id: app.id, tab: 'logs' })}>View logs</LinkButton>}>
+      <span><code>{app.healthPath || '/'}</code> on port {app.port} does not answer 2xx or 3xx.</span></Alert>;
+  }
+  if (last?.status === 'failed') {
+    const e = errorOf(last), step = stepsOf(last).find((s) => s.status === 'failed');
+    return <Alert variant="destructive" title={(e?.code && ERROR_TITLE[e.code]) || (step ? `${STEP_LABEL[step.name]} failed` : 'The last deployment failed')}
+      actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: last.id })}>View deployment</LinkButton>}>
+      {app.currentDeploymentId ? 'The previous release is still live.' : e?.message || 'Nothing is live yet.'}</Alert>;
+  }
+  if (app.source?.kind === 'git' && app.auto_deploy === false) {
+    const rolled = all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';
+    const on = async () => {
+      setBusy(true);
+      try { await api.patch(`/v1/apps/${app.id}`, { auto_deploy: true }, { quiet: true }); ui.toast.success('Auto-deploy is on'); } catch (e: any) { ui.toast.error(e?.message || 'Could not turn on auto-deploy'); }
+      setBusy(false); reload();
+    };
+    return <Alert title={rolled ? 'Rolled back, and auto-deploy is off' : 'Auto-deploy is off'} media={<GitBranch size={16} aria-hidden />}
+      actions={<Button size="sm" loading={busy} onClick={on}>Turn on</Button>}>A push does not change what is live.</Alert>;
+  }
+  return null;
+}
+
+/* ── deployments ──────────────────────────────────────────────────────────── */
+
+function Deployments({ app, actions }: { app: App; actions: AppActions }) {
+  const all = app.deployments ?? [];
+  if (!all.length) return <Blank icon={<Rocket size={28} />} title="No deployments yet">Each deploy shows up here with its steps and build log.</Blank>;
+  return <><DeployRows app={app} rows={all} actions={actions} />{all.length >= 50 && <p className="ap-foot">The latest {all.length} deployments.</p>}</>;
+}
+
+/* ── logs ─────────────────────────────────────────────────────────────────── */
+
+function RuntimeLogs({ app, actions }: { app: App; actions: AppActions }) {
+  const { api } = useApps();
+  const up = !!app.currentDeploymentId && app.state !== 'stopped';
+  const { data, error, reload } = useLive<string>(`logs:${app.id}:${up}`, async () => (up ? (await api.get(`/v1/apps/${app.id}/logs?lines=2000`, { quiet: true }))?.logs || '' : ''), () => (up ? 3000 : null));
+  if (app.state === 'stopped') return <Blank icon={<MoonStars size={28} />} title="The app is stopped" action={<Button variant="accent" loading={actions.busy === 'start'} onClick={actions.start}><Play aria-hidden />Start</Button>}>Start it to see its output.</Blank>;
+  if (!up) return <Blank icon={<Terminal size={28} />} title="Nothing is running yet">The app’s output shows up here once a deployment is live. Build output is on each deployment.</Blank>;
+  if (data === undefined && error) return error.status === 409
+    ? <Blank icon={<HeartBreak size={28} />} title="The app is not running right now" action={<Button onClick={reload}>Try again</Button>}>Its output comes back when it is up.</Blank>
+    : <LoadError what="the logs" error={error} retry={reload} />;
+  return <LogView label="App log" text={data ?? ''} streaming empty={data === undefined ? 'Loading…' : 'No output yet.'} note={error && <span className="ap-log-note">Reconnecting…</span>} />;
+}
+
+function PageSkeleton() {
+  return (
+    <div className="ap-page" role="status" aria-label="Loading">
+      <div className="ap-head"><div className="flex flex-col gap-3"><Skeleton width={90} height={14} /><Skeleton width={220} height={26} /><Skeleton width={260} height={14} /></div></div>
+      <div className="ap-tabs" />
+      <div className="ap-stack"><Skeleton height={72} /><Skeleton height={56} /><Skeleton height={160} /></div>
+    </div>
+  );
+}

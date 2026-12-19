@@ -1,0 +1,174 @@
+'use client';
+
+// An app's settings: source, runtime, auto-deploy, the push webhook, delete. Edits wait for Save, and the bar says
+// whether saving redeploys.
+
+import { useState, type ReactNode } from 'react';
+import { CopySimple, Eye, EyeSlash, Rocket } from '@phosphor-icons/react';
+import { InlineError } from '@/components/inline-error';
+import { PlatinumSelect } from '@/components/platinum-select';
+import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/choice';
+import { Field, Input } from '@/components/ui/field';
+import { NumberField } from '@/components/ui/number-input';
+import { afterDeployHref, errText, fmtMem, type App } from '@/lib/apps';
+import { go, useApps } from './parts';
+import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
+
+export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm };
+
+const draftOf = (a: App): SettingsDraft => ({
+  from: a, name: a.name ?? '', source: formOf(a.source),
+  run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
+});
+
+/** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release. */
+export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
+  const was = draftOf(a), body: Record<string, unknown> = {};
+  if (a.source?.kind !== 'source' && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
+  const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
+  num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
+  if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
+  const deploys = Object.keys(body).length > 0;
+  if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
+  return { body, deploys };
+}
+export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
+export const portProblem = (v: string) => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535 ? null : 'Enter a port from 1 to 65535.');
+
+export function Settings({ app, draft, setDraft, reload }: { app: App; draft: SettingsDraft | null; setDraft: (d: SettingsDraft | null) => void; reload: () => void }) {
+  const { api, ui } = useApps();
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const d = draft ?? draftOf(app);
+  const change = (p: Partial<SettingsDraft>) => { const next = { ...d, ...p }; setErr(''); setDraft(Object.keys(settingsPatch(next.from, next).body).length || next.source.kind !== formOf(next.from.source).kind ? next : null); };
+  const { body, deploys } = settingsPatch(d.from, d);
+  const isGit = app.source?.kind === 'git';
+
+  const save = async () => {
+    const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port);
+    if (problem) { setErr(problem); return; }
+    setBusy(true); setErr('');
+    try {
+      const r = await api.patch(`/v1/apps/${app.id}`, body, { quiet: true });
+      setDraft(null);
+      if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r)); else ui.toast.success('Saved');
+      reload();
+    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  const [auto, setAuto] = useState<boolean | null>(null);   // the switch while its save is on the way
+  const toggle = async (on: boolean) => {
+    setAuto(on);
+    try { await api.patch(`/v1/apps/${app.id}`, { auto_deploy: on }, { quiet: true }); ui.toast.success(on ? 'Auto-deploy is on' : 'Auto-deploy is off'); } catch (e) { ui.toast.error(errText(e)); }
+    reload(); setTimeout(() => setAuto(null), 1500);
+  };
+  const del = async () => {
+    if (!await ui.confirm({
+      title: `Delete ${app.slug}?`, body: 'The app stops, its URL goes away, and its deployments and variables are deleted. This cannot be undone.', confirmWord: app.slug, confirmLabel: 'Delete', danger: true,
+      action: () => api.del(`/v1/apps/${app.id}`, { quiet: true }),
+    })) return;
+    ui.toast.success(`${app.slug} was deleted`);
+    go('#apps');
+  };
+  return (
+    <div className="ap-form">
+      {app.source?.kind !== 'source' && <section><h2 className="ap-h">Source</h2>
+        <SourceKind value={d.source.kind} onChange={(kind) => change({ source: { ...d.source, kind } })} />
+        <SourceFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />
+        {d.source.kind === 'git' && <BuildFields form={d.source} onChange={(p) => change({ source: { ...d.source, ...p } })} />}
+      </section>}
+      {isGit && app.auto_deploy !== undefined && <section>
+        <Switch label={<span className="font-medium">Auto-deploy</span>} help={`Deploy every push to ${app.source?.kind === 'git' && app.source.ref ? app.source.ref : 'the default branch'}.`} checked={auto ?? app.auto_deploy} onChange={(e) => toggle(e.target.checked)} />
+        {app.git_webhook && <Webhook hook={app.git_webhook} />}
+      </section>}
+      {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
+      <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} /></section>
+      <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
+      <InlineError msg={err} busy={busy} alert className="" />
+      <SaveBar show={!!draft} busy={busy} deploys={deploys && !!app.currentDeploymentId} onSave={save} onReset={() => { setDraft(null); setErr(''); }} />
+      <section className="ap-delete"><div><h2 className="ap-h">Delete app</h2><p className="ap-sub">Removes the app, its URL and its history.</p></div><Button variant="danger-outline" onClick={del}>Delete</Button></section>
+    </div>
+  );
+}
+
+/** Stays in view while there is something to save, and says what saving does. */
+export function SaveBar({ show, busy, deploys, onSave, onReset }: { show: boolean; busy: boolean; deploys: boolean; onSave: () => void; onReset: () => void }) {
+  if (!show) return null;
+  return (
+    <div className="ap-save">
+      <p>{deploys ? 'Saving redeploys the app. The live release serves until the new one is healthy.' : 'You have unsaved changes.'}</p>
+      <div className="flex gap-2"><Button variant="ghost" disabled={busy} onClick={onReset}>Discard</Button>
+        <Button variant="accent" loading={busy} onClick={onSave}>{deploys && <Rocket aria-hidden />}{deploys ? 'Save and redeploy' : 'Save'}</Button></div>
+    </div>
+  );
+}
+
+export function BuildFields({ form, onChange }: { form: SourceForm; onChange: (p: Partial<SourceForm>) => void }) {
+  return (
+    <div className="ap-two ap-two-even">
+      <Field label="Subdirectory" optional><Input value={form.subdir} placeholder="apps/web" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ subdir: e.target.value })} /></Field>
+      <Field label="Dockerfile" optional><Input value={form.dockerfile} placeholder="Found automatically" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ dockerfile: e.target.value })} /></Field>
+    </div>
+  );
+}
+
+const CPUS = [1, 2, 4, 8, 16], RAMS = [512, 1024, 2048, 4096, 8192, 16384, 32768];
+/** The usual sizes, plus the app's own when it has another one. */
+const withOwn = (xs: number[], v: string) => (v && !xs.includes(+v) ? [...xs, +v].sort((a, b) => a - b) : xs);
+export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange: (p: Partial<RuntimeForm>) => void }) {
+  return (
+    <>
+      <div className="ap-two ap-two-even">
+        <Field label="Port" error={portProblem(form.port) ?? undefined} help="The app must listen on it. Also set as PORT."><Input value={form.port} inputMode="numeric" onChange={(e) => onChange({ port: e.target.value.replace(/\D/g, '') })} /></Field>
+        <Field label="Health path" help="Must answer 2xx or 3xx without signing in."><Input value={form.health} placeholder="/" spellCheck={false} autoCapitalize="none" onChange={(e) => onChange({ health: e.target.value })} /></Field>
+      </div>
+      <div className="ap-three">
+        <Field label="CPU"><PlatinumSelect className="input w-full" value={form.cpu} onChange={(e) => onChange({ cpu: e.target.value })}>
+          {!form.cpu && <option value="">Default</option>}{withOwn(CPUS, form.cpu).map((n) => <option key={n} value={n}>{`${n} vCPU`}</option>)}</PlatinumSelect></Field>
+        <Field label="Memory"><PlatinumSelect className="input w-full" value={form.ram} onChange={(e) => onChange({ ram: e.target.value })}>
+          {!form.ram && <option value="">Default</option>}{withOwn(RAMS, form.ram).map((n) => <option key={n} value={n}>{fmtMem(n)}</option>)}</PlatinumSelect></Field>
+        <DiskField value={form.disk} onChange={(disk) => onChange({ disk })} />
+      </div>
+    </>
+  );
+}
+const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={1} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+);
+
+export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {
+  const opts = [['git', 'Repository'], ['image', 'Docker image']] as const;
+  return (
+    <div className="ap-kind" role="radiogroup" aria-label="Deploy from">
+      {opts.map(([k, label]) => (
+        <button key={k} type="button" role="radio" aria-checked={value === k} tabIndex={value === k ? 0 : -1} data-k={k} onClick={() => onChange(k)}
+          onKeyDown={(e) => { if (!e.key.startsWith('Arrow')) return; e.preventDefault(); const n = k === 'git' ? 'image' : 'git'; onChange(n); (e.currentTarget.parentElement?.querySelector(`[data-k="${n}"]`) as HTMLElement | null)?.focus(); }}>
+          <KindMark kind={k} />{label}
+        </button>
+      ))}
+    </div>
+  );
+}
+function KindMark({ kind }: { kind: SourceForm['kind'] }) {
+  const mask = `url(https://cdn.simpleicons.org/${kind === 'git' ? 'github' : 'docker'}) center / contain no-repeat`;
+  return <span aria-hidden className="inline-block size-[18px] shrink-0 bg-current" style={{ mask, WebkitMask: mask }} />;
+}
+
+/** What to paste into the repository's webhook settings. A reader without write access gets no secret. */
+function Webhook({ hook }: { hook: NonNullable<App['git_webhook']> }) {
+  const { ui } = useApps();
+  const [show, setShow] = useState(false);
+  const url = window.location.origin + hook.path;
+  const copy = (v: string, what: string) => navigator.clipboard.writeText(v).then(() => ui.toast.success(`${what} copied`)).catch(() => {});
+  const row = (label: string, value: string, shown: ReactNode, more?: ReactNode) => (
+    <div className="ap-hook"><span>{label}</span><code>{shown}</code><span className="flex">{more}<Button variant="ghost" size="sm" icon aria-label={`Copy ${label.toLowerCase()}`} onClick={() => copy(value, label)}><CopySimple aria-hidden /></Button></span></div>
+  );
+  return (
+    <div className="ap-hooks">
+      <p className="ap-sub">Pushes reach Platinum through a webhook. Add one in the repository’s settings with these values, the JSON content type and the push event.</p>
+      {row('Payload URL', url, url)}
+      {hook.secret && row('Secret', hook.secret, show ? hook.secret : '••••••••••••••••', <Button variant="ghost" size="sm" icon aria-label={show ? 'Hide secret' : 'Show secret'} onClick={() => setShow(!show)}>{show ? <EyeSlash aria-hidden /> : <Eye aria-hidden />}</Button>)}
+    </div>
+  );
+}
