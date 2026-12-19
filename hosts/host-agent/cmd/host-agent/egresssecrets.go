@@ -333,6 +333,8 @@ type armedBinding struct {
 	// fallbacks are the keys to use, in order, when this one is exhausted
 	// (egressfailover.go). Only on the binding whose placeholder the guest holds.
 	fallbacks []*armedBinding
+	// refuseWebsocket: a ChatGPT login (SecretBindingView.RefuseWebsocket).
+	refuseWebsocket bool
 }
 
 // scrubExtra is an encoded form of a credential that THIS proxy wrote onto a
@@ -521,6 +523,8 @@ func armedFor(sandboxID string) *armedSet {
 			basicOK:     base64.StdEncoding.EncodedLen(maxBasicGuest-placeholderLen+len(value)) <= maxSecretValueLen,
 			bindingID:   v.BindingID,
 			keyID:       fmt.Sprintf("%s@%d", v.SecretID, v.Gen),
+
+			refuseWebsocket: v.RefuseWebsocket,
 		}
 		for _, h := range v.Headers {
 			ab.headers[textproto.CanonicalMIMEHeaderKey(h)] = true
@@ -1099,6 +1103,35 @@ func substitutePass(in string, resolve func(placeholder string) ([]byte, bool)) 
 }
 
 // ── request hygiene on an armed connection ──────────────────────────────────
+
+// refusesWebsocket reports whether a ChatGPT login armed here is for this host.
+func (a *armedSet) refusesWebsocket(host string) bool {
+	if a == nil {
+		return false
+	}
+	for _, b := range a.byPlaceholder {
+		if b.refuseWebsocket && b.matches(host) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWebsocketHandshake reports whether req opens a WebSocket: both the Upgrade
+// token and the Connection option that makes it apply (RFC 6455 §4.1).
+func isWebsocketHandshake(req *http.Request) bool {
+	if !strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range req.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // sanitizeArmedRequest strips everything that would let a response escape the
 // scrubber, and reports whether the guest asked for a 100-continue (which the

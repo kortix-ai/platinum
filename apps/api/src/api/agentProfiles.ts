@@ -10,8 +10,8 @@ import { Hono } from 'hono';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
 import { denyIfSandboxConfined, denyUnlessManager, handle as handleSecrets, jsonBody, SecretInputError } from './secrets';
-import { agentProfilesEnabled } from '../config';
-import { AGENTS, PROVIDERS } from '../agentProfiles/catalog';
+import { agentProfilesEnabled, chatgptSignInEnabled } from '../config';
+import { AGENTS, isChatgptProvider, PROVIDERS } from '../agentProfiles/catalog';
 import {
   createProfile, deleteProfile, findProfile, listProfiles, publicProfile, secretsNamed, updateProfile,
 } from '../agentProfiles/service';
@@ -31,7 +31,12 @@ export const handle = (fn: (c: any) => Promise<Response>) => async (c: any, next
 export const agentProfilesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // The agents and providers a profile can hold, for the dashboard.
-  .get('/catalog', handle(async (c) => c.json({ agents: AGENTS, providers: PROVIDERS })))
+  .get('/catalog', handle(async (c) => {
+    const shown = (id: string) => !isChatgptProvider(id) || chatgptSignInEnabled(c.get('auth').orgId);
+    return c.json({
+      agents: AGENTS.map((a) => ({ ...a, providers: a.providers.filter(shown) })), providers: PROVIDERS.filter((p) => shown(p.id)),
+    });
+  }))
 
   .get('/', handle(async (c) => {
     const auth = c.get('auth');

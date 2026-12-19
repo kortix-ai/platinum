@@ -11,10 +11,13 @@ import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { dbGlobal } from '../db/global';
 import { orgSecrets, SECRET_NAME_RE } from '../orgSecrets/schema';
 import { exhaustedSecrets } from '../orgSecrets/keyFailover';
-import { MAX_BINDINGS_PER_SANDBOX, SecretInputError } from '../api/secrets';
+import { SecretInputError } from '../api/secrets';
 import { agentProfiles, type ProfileAgents, type ProfileKeys, type ProfileProviderSettings } from './schema';
-import { AGENTS, agentById, providerById } from './catalog';
-import { expandProfile, hostOf, keyIds, onlyKeys, parseProviderSettings, type AttachEntry } from './expand';
+import { AGENTS, agentById, isChatgptProvider, providerById } from './catalog';
+import { assertFitsSandbox, expandProfile, keyIds, onlyKeys, parseProviderSettings, providerHosts, usingProvider, type AttachEntry } from './expand';
+import { chatgptSignInEnabled } from '../config';
+import { loginOfSecret } from './chatgpt/service';
+import type { ChatgptDelivery } from './chatgpt/files';
 
 export type ProfileRow = typeof agentProfiles.$inferSelect;
 
@@ -90,6 +93,13 @@ export async function resolveKeys(
     if (list.length > MAX_KEYS_PER_PROVIDER) {
       throw new SecretInputError(`keys.${provider} may hold at most ${MAX_KEYS_PER_PROVIDER} keys`, 'key_limit');
     }
+    if (isChatgptProvider(provider)) {
+      if (!chatgptSignInEnabled(orgId)) {
+        throw new SecretInputError('ChatGPT sign-in is not available for this organization', 'chatgpt_sign_in_off', 403);
+      }
+      // The login file in the sandbox names one account, so another account's token cannot stand in for it.
+      if (list.length > 1) throw new SecretInputError(`keys.${provider} holds one login, not a list`, 'key_limit');
+    }
     wanted.push([provider, list]);
   }
   if (!wanted.length) return out;
@@ -100,15 +110,16 @@ export async function resolveKeys(
   ));
   for (const [provider, list] of wanted) {
     const p = providerById(provider)!;
-    const host = hostOf(p, settings);
+    const hosts = providerHosts(p, settings).slice(0, p.needsEveryHost ? undefined : 1);
     const ids = list.map((ref) => {
       const s = rows.find((r) => r.id === ref || r.name === ref);
       if (!s) throw new SecretInputError(`no secret ${JSON.stringify(ref)} in this organization`, 'secret_not_found', 404);
       if (s.mode !== 'placeholder') {
         throw new SecretInputError(`secret ${s.name} must be in placeholder mode to act as ${p.env}`, 'secret_wrong_mode', 409);
       }
-      if (!s.allow.includes(host)) {
-        throw new SecretInputError(`secret ${s.name} does not allow ${host}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
+      const missing = hosts.filter((h) => !s.allow.includes(h));
+      if (missing.length) {
+        throw new SecretInputError(`secret ${s.name} does not allow ${missing.join(', ')}, the ${p.label.replace(/ API key$/, '')} API`, 'secret_wrong_host', 409);
       }
       if (p.headers && !s.headers.includes(p.headers[0]!)) {
         throw new SecretInputError(`secret ${s.name} does not allow the ${p.headers[0]} header, which carries ${p.env}`, 'secret_wrong_header', 409);
@@ -116,18 +127,13 @@ export async function resolveKeys(
       return s.id;
     });
     if (new Set(ids).size !== ids.length) throw new SecretInputError(`keys.${provider} names the same secret twice`, 'duplicate_secret');
+    if (p.signIn && !await loginOfSecret(orgId, ids[0]!)) {
+      throw new SecretInputError(`secret ${list[0]} is not a ChatGPT sign-in: sign in from the profile instead`, 'not_a_sign_in', 409);
+    }
     // One key stays a plain id, as every profile stored it before lists.
     out[provider] = ids.length === 1 ? ids[0]! : ids;
   }
   return out;
-}
-
-/** Every key takes a slot of the sandbox per env name it goes under, so the count is of what a create would attach. */
-function assertFitsSandbox(p: Parameters<typeof expandProfile>[0]): void {
-  const n = expandProfile(p).secrets.length;
-  if (n > MAX_BINDINGS_PER_SANDBOX) {
-    throw new SecretInputError(`this profile would attach ${n} secrets to a sandbox, which can carry ${MAX_BINDINGS_PER_SANDBOX}: remove a key`, 'key_limit');
-  }
 }
 
 export async function listProfiles(orgId: string): Promise<ProfileRow[]> {
@@ -259,10 +265,21 @@ export function publicProfile(r: ProfileRow, secrets: Map<string, NamedSecret>):
  * dashboard shows it.
  */
 export async function expandForCreate(orgId: string, ref: string): Promise<{
-  profile: ProfileRow; secrets: AttachEntry[]; env: Record<string, string>;
+  profile: ProfileRow; secrets: AttachEntry[]; env: Record<string, string>; chatgpt: ChatgptDelivery[];
 }> {
   const profile = await findProfile(orgId, ref);
   if (!profile) throw new SecretInputError(`no agent profile ${JSON.stringify(ref)} in this organization`, 'profile_not_found', 404);
   const live = await secretsNamed(orgId, [profile]);
-  return { profile, ...expandProfile({ ...profile, keys: onlyKeys(profile.keys, (id) => live.has(id)) }) };
+  const keys = onlyKeys(profile.keys, (id, p) => live.has(id) && (!isChatgptProvider(p) || chatgptSignInEnabled(orgId)));
+  // Codex and OpenCode read a ChatGPT login from a file, not from env: the create writes it (chatgpt/deliver.ts).
+  const chatgpt: ChatgptDelivery[] = [];
+  for (const id of ['codex', 'opencode'] as const) {
+    const using = usingProvider(agentById(id)!, { keys, agents: profile.agents });
+    if (!using || !isChatgptProvider(using)) continue;
+    const alias = providerById(using)!.env;
+    if (using === 'chatgpt-token') { chatgpt.push({ agent: id, env: alias, login: { kind: 'token' } }); continue; }
+    const account = (await loginOfSecret(orgId, keyIds(keys.chatgpt!)[0]!))?.account;
+    if (account) chatgpt.push({ agent: id, env: alias, login: { kind: 'plan', account } });
+  }
+  return { profile, ...expandProfile({ ...profile, keys }), chatgpt };
 }

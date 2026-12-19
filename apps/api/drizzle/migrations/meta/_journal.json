@@ -1779,6 +1779,13 @@
       "when": 1797632912692,
       "tag": "0265_key_failover",
       "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1797633343529,
+      "tag": "0266_chatgpt_logins",
+      "breakpoints": true
     }
   ]
 }
