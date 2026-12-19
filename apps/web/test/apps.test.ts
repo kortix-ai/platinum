@@ -110,8 +110,9 @@ test('a refusal reads as a sentence', () => {
 
 describe('the dev tools mock', () => {
   const get = (p: string) => mockApps(p.split('?')[0], new URL('http://x' + p), null, 25);
-  test('a deploy plays forward and its log only grows, read by cursor', (t) => {
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  test('a deploy plays forward and its log only grows, read by cursor', () => {
+    const real = Date.now; let now = real(); Date.now = () => now;
+    try {
     const r = mockAppsWrite('POST', '/v1/apps', { slug: 'clock', source: { kind: 'image', image: 'a/b:1' }, port: 80 }) as MockReply;
     const url = `/v1/apps/${r.body.id}/deployments/${r.body.deployment.id}`, seen: string[] = [];
     let cursor = 0, text = '';
@@ -119,10 +120,11 @@ describe('the dev tools mock', () => {
       const s = get(url).status; if (seen.at(-1) !== s) seen.push(s);
       const l = get(`${url}/logs?cursor=${cursor}`); text += l.text; assert.ok(l.cursor >= cursor); cursor = l.cursor;
       if (l.done) break;
-      t.mock.timers.tick(1000);
+      now += 1000;
     }
     assert.deepEqual(seen, ['queued', 'building', 'booting', 'checking', 'live']);
     assert.equal(text, get(url).build_logs); assert.match(text, /Live at/);
+    } finally { Date.now = real; }
   });
   test('it refuses to answer in a production build, and the bundle has no other way in', () => {
     const src = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools-apps.ts'), 'utf8');
