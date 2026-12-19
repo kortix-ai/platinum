@@ -18,8 +18,8 @@
 //                          vol_fast_ack_lost pages.
 //
 // Merges wait for a side commit's pending blocks (at most MERGE_PENDING_WAIT_MS,
-// then the gateway reads through L2). Only that job waits: the batch goes up
-// to it (pendingBlockWaits).
+// then the gateway reads through L2; a gateway without the L2 waits until they
+// are in S3). Only that job waits: the batch goes up to it (pendingBlockWaits).
 
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
@@ -33,8 +33,29 @@ import { VOL_V_INLINE_META } from './meta';
 
 /** A writer silent this long has its pending blocks copied from L2 by another host. */
 const FAST_ACK_SILENT_MS = 30_000;
-/** A merge waits at most this long for a side commit's blocks to reach S3. */
+/**
+ * A merge waits at most this long for a side commit's blocks to reach S3,
+ * when its gateway can read them through the L2. A gateway without one waits
+ * for them, looking again this often (blocksFlushed redispatches sooner).
+ */
 const MERGE_PENDING_WAIT_MS = 5_000;
+
+/**
+ * Whether host hostId reads the L2: the control plane hands it the regional
+ * cache only when hosts.regional_cache_enabled is on (hosts.ts heartbeat).
+ * A gateway without it reads a block not yet in S3 only from its own L1,
+ * which never holds another host's fast-acked blocks.
+ */
+export async function hostReadsL2(hostId: string, ex: Tx = db): Promise<boolean> {
+  const [h] = await ex.select({ on: hosts.regionalCacheEnabled }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  return h?.on === true;
+}
+
+/** When a job whose side commit (created at createdAt) has blocks in flight may merge. */
+function pendingUntil(createdAt: string | Date, throughL2: boolean, now: number): number {
+  const capped = new Date(createdAt).getTime() + MERGE_PENDING_WAIT_MS;
+  return throughL2 ? capped : Math.max(capped, now + MERGE_PENDING_WAIT_MS);
+}
 /** A text[] literal, sent as one parameter (each element quoted). */
 export const pgTextArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/[\\"]/g, '\\$&')}"`).join(',')}}`;
 
@@ -426,7 +447,7 @@ export async function blocksFlushedUnscoped(hostId: string, shas: string[], stat
  * first job that must still wait (selectMergeBatch stops there, as it stops
  * at a job backing off), so FIFO holds and the later commit still wins.
  */
-export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: Tx = db): Promise<Map<string, number>> {
+export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: Tx = db, throughL2 = true): Promise<Map<string, number>> {
   const rows = await ex.execute(sql`
     SELECT j.id, c.created_at FROM volume_merge_jobs j
       JOIN volume_commits c ON c.id = j.side_commit_id
@@ -435,7 +456,7 @@ export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: 
   `) as Array<{ id: string; created_at: string | Date }>;
   const out = new Map<string, number>();
   for (const r of rows) {
-    const until = new Date(r.created_at).getTime() + MERGE_PENDING_WAIT_MS;
+    const until = pendingUntil(r.created_at, throughL2, now);
     if (until > now) out.set(r.id, until);
   }
   return out;
@@ -447,7 +468,7 @@ export async function pendingBlockWaits(volumeId: string, now = Date.now(), ex: 
  * it merges anyway, else null. Nothing can be sent before then; the jobs
  * behind it never overtake it.
  */
-export async function mergeWaitUntil(volumeId: string, now = Date.now()): Promise<number | null> {
+export async function mergeWaitUntil(volumeId: string, now = Date.now(), throughL2 = true): Promise<number | null> {
   const [r] = await db.execute(sql`
     SELECT c.created_at FROM (
       SELECT side_commit_id FROM volume_merge_jobs WHERE volume_id = ${volumeId} AND state = 'pending' ORDER BY seq LIMIT 1) j
@@ -455,7 +476,7 @@ export async function mergeWaitUntil(volumeId: string, now = Date.now()): Promis
      WHERE ${commitHasPending(sql`j.side_commit_id`)}
   `) as Array<{ created_at: string | Date }>;
   if (!r) return null;
-  const until = new Date(r.created_at).getTime() + MERGE_PENDING_WAIT_MS;
+  const until = pendingUntil(r.created_at, throughL2, now);
   return until > now ? until : null;
 }
 

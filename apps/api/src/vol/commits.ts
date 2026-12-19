@@ -24,7 +24,7 @@ import { ensureGateway, GatewayError } from './gateway';
 import { classifyMergeFailure, planMergeFailure, selectMergeBatch, MERGE_BATCH_MAX } from './mergeQueue';
 import { captureMessage } from '../observability';
 import { commitMetaQueries, VOL_V_INLINE_META, type MetaEntry } from './meta';
-import { durableSeqOnAdvance, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
+import { durableSeqOnAdvance, hostReadsL2, hostVolV, mergeWaitUntil, pendingBlockQueries, pendingBlockWaits } from './fastack';
 
 const OVERWRITTEN_CAP = 1000;
 
@@ -1322,22 +1322,24 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
     scheduleRedispatch(volumeId, new Date(head.notBefore).getTime());
     return null;
   }
-  // A fast-acked side commit whose blocks are still only on its writer and
-  // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
-  // redispatches the moment they do), then merge anyway and let the gateway
-  // read through L2. Here only the FIFO's first job is asked: one behind it
-  // that must wait ends the batch below instead of holding all of it.
-  const waitUntil = await mergeWaitUntil(volumeId);
-  if (waitUntil !== null) {
-    scheduleRedispatch(volumeId, waitUntil);
-    return null;
-  }
   let gw: { id: string };
   // A merge is a host command the gateway polls for: a failed dial probe does not hold it.
   try { gw = await ensureGateway(volPeek, false); }
   catch (e) {
     if (e instanceof GatewayError) return null; // no gateway right now; the reaper loop retries
     throw e;
+  }
+  // A fast-acked side commit whose blocks are still only on its writer and
+  // L2: give them up to MERGE_PENDING_WAIT_MS to reach S3 (blocksFlushed
+  // redispatches the moment they do), then merge anyway and let the gateway
+  // read through L2. A gateway the L2 is off for cannot read them there: it
+  // waits until they are in S3. Here only the FIFO's first job is asked: one
+  // behind it that must wait ends the batch below instead of holding all of it.
+  const throughL2 = await hostReadsL2(gw.id);
+  const waitUntil = await mergeWaitUntil(volumeId, Date.now(), throughL2);
+  if (waitUntil !== null) {
+    scheduleRedispatch(volumeId, waitUntil);
+    return null;
   }
   if (await hostVolV(gw.id) < VOL_V_INLINE_META) {
     // A gateway from before inline metadata reads commit metadata from S3 only.
@@ -1359,7 +1361,7 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
         .where(and(eq(volumeMergeJobs.volumeId, volumeId), eq(volumeMergeJobs.state, 'pending')))
         .orderBy(asc(volumeMergeJobs.seq)).limit(MERGE_BATCH_MAX),
       commitById(vol.headCommitId, tx),
-      pendingBlockWaits(volumeId, Date.now(), tx),
+      pendingBlockWaits(volumeId, Date.now(), tx, throughL2),
       exclusiveHolder(tx, volumeId),
     ]);
     if (running.length) return null;
