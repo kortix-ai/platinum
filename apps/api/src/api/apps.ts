@@ -20,7 +20,9 @@ import { db } from '../db/client';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { apps, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes, templates } from '../db/schema';
-import type { AppSource, AppEnvValue } from '../apps/schema';
+import type { AppSource } from '../apps/schema';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { loopback, refusalText } from '../apps/loopback';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
@@ -166,33 +168,11 @@ export async function handleGithubCallback(c: any): Promise<Response> {
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
 
-// runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
-// values are encrypted at rest; build_env is plain (travels the build channel).
-const EnvInZ = z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() }));
-
 // The template build's own parser and 400 body (imageTag.ts): an untagged
 // image is :latest, a registry port is not a tag (`localhost:5000/img` is
 // untagged), and a digest pins.
 const unpinnedImage = (source: { kind: string; image?: string } | undefined) =>
   source?.kind === 'image' && source.image !== undefined ? floatingImageRefusal(source.image) : null;
-
-// Encrypt secret values for storage; plain values stay {value}.
-function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
-  const out: Record<string, AppEnvValue> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    out[k] = v.secret ? { secret: encrypt(v.value) } : { value: v.value };
-  }
-  return out;
-}
-
-// Mask env for GET — secret values are WRITE-ONLY (never echoed).
-function maskEnv(env: Record<string, AppEnvValue> | null | undefined): Record<string, { secret: boolean; value?: string }> {
-  const out: Record<string, { secret: boolean; value?: string }> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    out[k] = 'secret' in v ? { secret: true } : { secret: false, value: v.value };
-  }
-  return out;
-}
 
 function appUrl(slug: string): string {
   const domain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
@@ -206,9 +186,12 @@ function appUrl(slug: string): string {
 }
 
 function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployments.$inferSelect[]) {
-  const { runtimeEnv, ...rest } = a;
+  const { runtimeEnv, buildEnv, ...rest } = a;
   return {
     ...rest,
+    // Plain values only, as this field always was; build_env says which are secret.
+    buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
+    build_env: maskEnv(buildEnv),
     source: maskSource(a.source),
     url: appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
@@ -331,6 +314,22 @@ export function leadingPushRef(head: string): string | null {
   try { return JSON.parse(`"${m[1]}"`); } catch { return null; }
 }
 
+/**
+ * Whether a push deploys the app, and which branch it moved. `tracked` is the
+ * app's branch; blank means the repository's default branch, and only that one
+ * (it used to mean every branch, so a push to any feature branch, or deleting
+ * one, shipped).
+ */
+export function pushTarget(payload: any, tracked: string | undefined): { branch: string; ignored?: undefined } | { ignored: string; branch?: undefined } {
+  const ref = String(payload?.ref ?? '');
+  if (!ref.startsWith('refs/heads/')) return { ignored: ref ? `ref ${ref}` : 'no ref' };
+  const branch = ref.slice('refs/heads/'.length);
+  if (payload.deleted === true || /^0+$/.test(String(payload.after ?? ''))) return { ignored: `branch ${branch} was deleted` };
+  const want = tracked || payload.repository?.default_branch;
+  if (!want) return { ignored: `branch ${branch} (the delivery does not name the default branch; set the app's branch)` };
+  return branch === want ? { branch } : { ignored: `branch ${branch}` };
+}
+
 const gitPushTooLarge = (c: any) =>
   c.json({ error: 'request body too large', code: 'payload_too_large', max_bytes: GIT_PUSH_MAX_BYTES }, 413);
 
@@ -362,9 +361,9 @@ export async function handleGitPush(c: any): Promise<Response> {
     if (ref === null) return gitPushTooLarge(c);
     payload = { ref };
   }
-  const branch = String(payload.ref || '').replace('refs/heads/', '');
-  const wantRef = (app.source as any).ref || '';
-  if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
+  const push = pushTarget(payload, (app.source as { ref?: string }).ref);
+  if (push.ignored) return c.json({ ok: true, ignored: push.ignored });
+  const branch = push.branch;
   const refused = await gitPushSpendRefusal(app);
   if (refused) {
     console.warn(`[apps] webhook redeploy ${app.id} refused for org ${app.orgId}: ${refused.body.code}`);
@@ -384,15 +383,6 @@ function gate(c: any): Response | null {
   return null;
 }
 
-// Drive a mounted route in-process as `auth` (mirrors authMiddleware). Same
-// helper rollout.ts uses; kept local so nothing else depends on it.
-async function loopback(route: Hono<any>, auth: AuthCtx, method: string, path: string): Promise<Response> {
-  const w = new Hono();
-  w.use('*', async (cc: any, n: any) => { cc.set('auth', auth); await n(); });
-  w.route('/', route);
-  return Promise.resolve(w.request(path, { method }));
-}
-
 async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
   const auth = c.get('auth') as AuthCtx;
   const id = c.req.param('id');
@@ -403,7 +393,8 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
 }
 
 const CreateBody = z.object({
-  slug: z.string().min(1).max(63).regex(/^[a-z0-9][a-z0-9-]*$/, 'DNS label: lowercase alnum + hyphen, must start alnum'),
+  slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
+    .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
   port: z.number().int().min(1).max(65535),
@@ -415,10 +406,6 @@ const CreateBody = z.object({
   disk_gb: z.number().int().min(1).max(100).optional(),
   region: z.string().min(1).max(64).optional(),
 });
-
-// Plain build_env → string map for storage (build args are not secret at rest).
-const plainEnv = (env?: Record<string, { value: string; secret?: boolean }>): Record<string, string> =>
-  Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, v.value]));
 
 export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -471,8 +458,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.insert(apps).values({
         id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
         source: (sealSource(body.source) ?? { kind: 'image', image: '' }) as AppSource,
-        buildEnv: plainEnv(body.build_env),
-        runtimeEnv: encEnv(body.runtime_env),
+        buildEnv: sealEnv(body.build_env),
+        runtimeEnv: sealEnv(body.runtime_env),
         port: body.port, healthPath: body.health_path,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null,
@@ -605,8 +592,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const body = z.object({
       name: z.string().max(128).nullable().optional(),
-      runtime_env: EnvInZ.optional(),
-      build_env: EnvInZ.optional(),
+      runtime_env: EnvEditZ.optional(),
+      build_env: EnvEditZ.optional(),
       health_path: z.string().min(1).max(512).optional(),
       cpu: z.number().int().min(1).max(16).nullable().optional(),
       ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
@@ -619,8 +606,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.cpu !== undefined) { set.cpu = body.cpu; needsRedeploy = true; }
     if (body.ram_mb !== undefined) { set.ramMb = body.ram_mb; needsRedeploy = true; }
     if (body.disk_gb !== undefined) { set.diskGb = body.disk_gb; needsRedeploy = true; }
-    if (body.build_env !== undefined) { set.buildEnv = plainEnv(body.build_env); needsRedeploy = true; }
-    if (body.runtime_env !== undefined) { set.runtimeEnv = encEnv(body.runtime_env); needsRedeploy = true; }
+    try {
+      if (body.build_env !== undefined) { set.buildEnv = editEnv(app.buildEnv, body.build_env); needsRedeploy = true; }
+      if (body.runtime_env !== undefined) { set.runtimeEnv = editEnv(app.runtimeEnv, body.runtime_env); needsRedeploy = true; }
+    } catch (e) {
+      if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
+      throw e;
+    }
     await db.update(apps).set(set).where(eq(apps.id, app.id));
     await audit(auth, 'app.update', app.id, c);
     if (needsRedeploy && app.currentSandboxId) {
@@ -750,14 +742,17 @@ async function appSbxOp(c: any, op: 'stop' | 'start' | 'restart'): Promise<Respo
   if (!app) return c.json({ error: 'app not found' }, 404);
   if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
   const { sandboxesRoute } = await import('./sandboxes');
-  const call = (path: string) => loopback(sandboxesRoute, auth, 'POST', path);
+  const call = (path: string) => loopback(sandboxesRoute, auth, 'POST', `/${app.currentSandboxId}${path}`);
   await audit(auth, `app.${op}`, app.id, c);
   if (op === 'restart') {
-    await call(`/${app.currentSandboxId}/stop`);
-    const r = await call(`/${app.currentSandboxId}/start?wait_for_state=running`);
-    return c.json({ id: app.id, op, sandbox_status: r.status });
+    // Without its memory: a stop keeps it by default, and a start from that
+    // image brought a crashed or wedged process back exactly as it was.
+    const stopped = await call('/stop?memory=discard&wait_for_state=stopped');
+    if (stopped.status >= 400 && stopped.body?.code !== 'sandbox_not_running') {
+      return c.json({ error: `the app could not be stopped: ${refusalText(stopped)}`, code: stopped.body?.code ?? 'restart_failed' }, stopped.status);
+    }
   }
-  const r = await call(`/${app.currentSandboxId}/${op}${op === 'start' ? '?wait_for_state=running' : ''}`);
-  const j = await r.json().catch(() => ({}));
-  return c.json({ id: app.id, op, sandbox: j }, r.status);
+  const r = await call(op === 'stop' ? '/stop' : '/start?wait_for_state=running');
+  if (r.status >= 400) return c.json({ ...r.body, error: refusalText(r) }, r.status);
+  return c.json({ id: app.id, op, sandbox: r.body }, r.status as any);
 }

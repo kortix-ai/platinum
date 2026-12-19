@@ -7,7 +7,7 @@ import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { REGISTRY, K, appsEnabled, orgMaxApps } from '../config';
 import { encrypt } from '../secrets';
-import { decryptEnv } from './rollout';
+import { decryptEnv } from './env';
 
 // The exact mount gate server.ts uses (flag-off → 404 before appsRoute).
 function mountWithGate(flagOn: boolean) {

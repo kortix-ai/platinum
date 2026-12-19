@@ -15,58 +15,45 @@
 //
 // ISOLATED: nothing in the core imports this. Deleting the apps/ dir removes it.
 
-import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { apps, appDeployments, gitConnections } from './schema';
 import { templates, sandboxes } from '../db/schema';
 import { decrypt } from '../secrets';
+import { decryptEnv } from './env';
+import { loopback, refusalText, type LoopbackResult } from './loopback';
 import { connectionToken } from './github';
 import type { AuthCtx } from '../auth';
 import type { AppSource, AppEnvValue } from './schema';
 import { flipApp, IN_FLIGHT_DEPLOYMENT_STATES, markAppDeploying, moveDeployment, settleApp } from './state';
 
-// Drive a mounted route in-process AS a given auth principal. Mirrors the
-// authMiddleware contract (sets c.get('auth')) without going over the wire.
-async function loopback(
-  route: Hono<any>, auth: AuthCtx,
-  method: string, path: string, body?: unknown,
-): Promise<Response> {
-  const app = new Hono();
-  app.use('*', async (c, next) => { (c as any).set('auth', auth); await next(); });
-  app.route('/', route);
-  const init: RequestInit = { method };
-  if (body !== undefined) { init.headers = { 'content-type': 'application/json' }; init.body = JSON.stringify(body); }
-  return Promise.resolve(app.request(path, init));
-}
-
-// Decrypt an env snapshot to the plain KEY=VALUE map host-agent writes into
-// /etc/pt-env. Secret values are AES-GCM at rest (reuse secrets.ts).
-export function decryptEnv(env: Record<string, AppEnvValue> | null | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(env ?? {})) {
-    out[k] = 'secret' in v ? decrypt(v.secret) : v.value;
-  }
-  return out;
+/**
+ * The name of a release's template: at most 64 characters whatever the slug
+ * (the templates API's cap). The slug is there to be read; the app id's random
+ * tail and the release number make it unique. The whole slug used to be in it,
+ * so a slug of 48 or more characters was accepted and then could never deploy.
+ */
+export function releaseTemplateName(app: { id: string; slug: string }, seq: number): string {
+  return `app-${app.slug.slice(0, 32)}-${app.id.slice(-10)}-${seq}`.toLowerCase();
 }
 
 // Build a template for a source and wait until it's ready. Returns the
 // template_id or throws with a readable message. `name` is the per-deploy
 // template name (content of the deploy is what the template captures).
 async function buildTemplate(
-  auth: AuthCtx, name: string, source: AppSource, buildEnv: Record<string, string>, dplId?: string,
+  auth: AuthCtx, name: string, source: AppSource, dplId?: string,
 ): Promise<string> {
   const { templatesRoute } = await import('../api/templates');
-  let res: Response;
+  let res: LoopbackResult;
   if (source.kind === 'image') {
     if (!source.image) throw new Error('app has no deploy source — pass {source} on create or POST /deploy');
-    res = await loopback(templatesRoute, auth, 'POST', '/from-image', { name, image: source.image });
+    res = await loopback(templatesRoute, auth, 'POST', '/from-image', { body: { name, image: source.image } });
   } else if (source.kind === 'source') {
     // Declarative build-args → from-spec-style env steps travel the BUILD
     // channel; the Dockerfile context build itself uses /from-build.
     res = await loopback(templatesRoute, auth, 'POST', '/from-build', {
-      name, context_s3_key: source.context_s3_key, dockerfile: source.dockerfile ?? 'Dockerfile',
+      body: { name, context_s3_key: source.context_s3_key, dockerfile: source.dockerfile ?? 'Dockerfile' },
     });
   } else if (source.kind === 'git') {
     // Clone the repo on a build host → Dockerfile if present, else nixpacks
@@ -82,14 +69,13 @@ async function buildTemplate(
       token = await connectionToken(conn);
     }
     res = await loopback(templatesRoute, auth, 'POST', '/from-git', {
-      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile, token,
+      body: { name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile, token },
     });
   } else {
     throw new Error(`unsupported source kind: ${(source as any).kind}`);
   }
-  const j: any = await res.json().catch(() => ({}));
-  if (res.status >= 400) throw new Error(`build failed (${res.status}): ${j?.error ?? 'unknown'}`);
-  const tplId = j.id as string;
+  if (res.status >= 400) throw new Error(`the build could not start: ${refusalText(res)}`);
+  const tplId = res.body.id as string;
   if (!tplId) throw new Error('build returned no template id');
   // Link the template to the deployment NOW (before the ready wait) so a FAILED
   // build's logs are viewable via GET /deployments/:d → templates.build_logs
@@ -148,10 +134,9 @@ async function bootVm(
   if (app.ramMb) createBody.ram_mb = app.ramMb;
   if (app.diskGb) createBody.disk_gb = app.diskGb;
   if (app.region) createBody.region = app.region;
-  const res = await loopback(sandboxesRoute, auth, 'POST', '/?wait_for_state=running&wait_timeout_ms=60000', createBody);
-  const j: any = await res.json().catch(() => ({}));
-  if (res.status >= 400) return { error: `boot failed (${res.status}): ${j?.error ?? 'unknown'}` };
-  const sbxId = j.id as string;
+  const res = await loopback(sandboxesRoute, auth, 'POST', '/?wait_for_state=running&wait_timeout_ms=60000', { body: createBody });
+  if (res.status >= 400) return { error: `the app could not boot: ${refusalText(res)}` };
+  const sbxId = res.body.id as string;
   if (!sbxId) return { error: 'boot returned no sandbox id' };
   // Confirm running (wait_for_state may have returned early on timeout).
   const [row] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
@@ -292,7 +277,7 @@ export async function deploy(
     //    or two apps sharing a slug — never collide on the global template-name
     //    unique index. seq distinguishes redeploys within one app.
     const tplId = reuseTpl ?? (builtTpl = await buildTemplate(
-      auth, `app-${app.slug}-${app.id.slice(-10)}-${seq}`.toLowerCase(), source, app.buildEnv, dplId));
+      auth, releaseTemplateName(app, seq), source, dplId));
     // Lost only to the stale reaper (the deploy outlived DEPLOY_STALE_MS): stop.
     if (!await moveDeployment(dplId, 'booting', { templateId: tplId })) {
       await retireTemplate(auth, builtTpl);
