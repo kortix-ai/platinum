@@ -118,7 +118,10 @@ export function deprecatedVolumeCallMetrics(): string {
     '# TYPE platinum_volume_deprecated_calls_total counter',
   ];
   for (const op of Object.keys(DEPRECATED_VOLUME_OPERATIONS)) {
-    lines.push(`platinum_volume_deprecated_calls_total{operation="${op}"} ${calls.get(op) ?? 0}`);
+    // A path parameter as :name, not {name}: a brace inside the label set
+    // ends it for line-based readers of the exposition.
+    const label = op.replace(/\{([^}]*)\}/g, ':$1');
+    lines.push(`platinum_volume_deprecated_calls_total{operation="${label}"} ${calls.get(op) ?? 0}`);
   }
   return lines.join('\n');
 }

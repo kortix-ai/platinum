@@ -186,8 +186,12 @@ dbTest('a deprecated call is counted; a public one is not', async () => {
   await call(full, 'GET', `/v1/volumes/${A}/usage`);
   await call(full, 'GET', `/v1/volumes/${A}?include=usage`);
   const after = deprecatedVolumeCallMetrics();
-  expect(count(after, 'GET /v1/volumes/{v}/usage') - count(before, 'GET /v1/volumes/{v}/usage')).toBe(1);
-  expect(after).not.toContain('GET /v1/volumes/{v}"');
+  expect(count(after, 'GET /v1/volumes/:v/usage') - count(before, 'GET /v1/volumes/:v/usage')).toBe(1);
+  expect(after).not.toContain('GET /v1/volumes/:v"');
+  // Every sample reads as one line of exposition: no brace inside the label set.
+  for (const line of after.split('\n').filter((l) => !l.startsWith('#'))) {
+    expect(line).toMatch(/^[a-zA-Z_:][a-zA-Z0-9_:]*(\{[^}]*\})?\s+-?[0-9.eE+-]+$/);
+  }
 });
 
 dbTest('calls made before these fields answer as they did', async () => {
