@@ -53,9 +53,9 @@ async function runSandbox(auth: AuthCtx, id: string): Promise<RunSandbox> {
 
 const view = (sandboxId: string, r: RunState) => ({ ...r, sandbox_id: sandboxId });
 
-const handle = (fn: (c: any, guest: Guest, sandboxId: string, auth: AuthCtx) => Promise<Response>) => async (c: any) => {
+const handle = (fn: (c: any, guest: Guest, sandboxId: string, auth: AuthCtx) => Promise<Response>) => async (c: any, next: () => Promise<void>) => {
   const auth = c.get('auth') as AuthCtx;
-  if (!agentRunsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  if (!agentRunsEnabled(auth.orgId, auth.role === 'admin')) return next();   // off: the app's own 404, as for any unknown path
   const id = c.req.param('id');
   // It becomes part of the sandbox routes' paths.
   if (!/^[A-Za-z0-9_-]+$/.test(id)) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);

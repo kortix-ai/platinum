@@ -1,6 +1,7 @@
 // The normalized events, from native events captured off the CLI versions image.ts pins
 // (nativeEvents.fixture.json: one run of each against fakeModel.fixture.mjs).
 import { describe, expect, test } from 'bun:test';
+import { sandboxGuest } from './guest';
 import native from './nativeEvents.fixture.json';
 import { claudeEvents, codexEvents, opencodeEvents, piEvents } from './runner.mjs';
 
@@ -42,4 +43,16 @@ test('a retry is a status, not an error; the last failure is an error', () => {
   expect(codexEvents('error', { willRetry: true, error: { message: 'overloaded' } })).toEqual([{ type: 'status', status: 'running', reason: 'model_retry', message: 'overloaded' }]);
   expect(codexEvents('error', { willRetry: false, error: { message: 'overloaded' } })).toEqual([{ type: 'error', message: 'overloaded' }]);
   expect(claudeEvents({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'no credit' })).toContainEqual({ type: 'error', message: 'no credit' });
+});
+
+test('a process handle the sandbox made up never becomes another route', async () => {
+  const asked: string[] = [];
+  const guest = sandboxGuest(async (method, path) => { asked.push(`${method} ${path}`); return { status: 200, bytes: new Uint8Array() }; });
+  await guest.stdin('p_0a1b', 'x');
+  expect(asked).toEqual(['POST /processes/p_0a1b/stdin']);
+  for (const handle of ['../../sbx_other/stop?x=', '../../sbx_other', '..', '', 'a/b', '%2e%2e']) {
+    await expect(guest.stdin(handle, 'x')).rejects.toThrow('invalid process handle');
+    await expect(guest.kill(handle)).rejects.toThrow('invalid process handle');
+  }
+  expect(asked).toHaveLength(1);
 });

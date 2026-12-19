@@ -29,6 +29,16 @@ export interface Guest {
   list(path: string): Promise<string[]>;
 }
 
+/**
+ * A process handle as a path segment. The guest reports it and the caller's key is what calls the
+ * path, so a handle like `../../sbx_other/stop` from a sandbox whose agent was replaced must not
+ * reach another route: no character that could leave the segment is let through.
+ */
+const segment = (handle: string): string => {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(handle)) throw new GuestError(502, { error: 'the sandbox reported an invalid process handle', code: 'guest_invalid_reply' });
+  return handle;
+};
+
 export function sandboxGuest(request: SandboxRequest): Guest {
   const parse = (bytes: Uint8Array): any => {
     const text = new TextDecoder().decode(bytes);
@@ -44,8 +54,8 @@ export function sandboxGuest(request: SandboxRequest): Guest {
     async exec(cmd) { return parse(await ok('POST', '/exec', { json: { cmd, timeout_ms: 30_000 } })).result; },
     async start(cmd) { await ok('POST', '/processes', { json: { cmd } }); },
     async processes() { return parse(await ok('GET', '/processes')).procs ?? []; },
-    async stdin(handle, data) { await ok('POST', `/processes/${handle}/stdin`, { json: { data } }); },
-    async kill(handle) { await ok('DELETE', `/processes/${handle}`); },
+    async stdin(handle, data) { await ok('POST', `/processes/${segment(handle)}/stdin`, { json: { data } }); },
+    async kill(handle) { await ok('DELETE', `/processes/${segment(handle)}`); },
     async write(path, data) { await ok('PUT', '/files', { query: { path }, bytes: new TextEncoder().encode(data) }); },
     async read(path, offset, limit) {
       try { return await ok('GET', '/files', { query: { path, offset, limit } }); }

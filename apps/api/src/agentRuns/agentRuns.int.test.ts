@@ -92,6 +92,7 @@ beforeAll(async () => {
   const app = new Hono<any>();
   app.use('*', async (c, next) => { c.set('auth', { orgId, apiKeyId: null, userId: 'usr_runs_int', role: 'org' }); await next(); });
   app.route('/v1/sandboxes', agentRunsRoute);
+  app.notFound((c) => c.json({ error: 'no such route', code: 'not_found' }, 404));   // as server.ts
   server = Bun.serve({ port: 0, idleTimeout: 0, fetch: app.fetch });
   __setConfigValueForTest('flags.agents_enabled', true);
   __setConfigValueForTest('flags.agent_profiles', true);
