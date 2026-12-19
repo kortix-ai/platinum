@@ -117,7 +117,10 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
         ui.toast.info('Too late to cancel: this deployment is already going live.');
       }
     }),
-    start: () => run('start', () => api.post(`${base}/start`, {}, { quiet: true })),
+    start: () => run('start', async () => {
+      const r = await api.post(`${base}/start`, {}, { quiet: true });
+      if (r?.deployment?.id) go(afterDeployHref(app!.id, r));   // its VM was gone, or it was edited meanwhile: it starts through a deployment
+    }),
     stop: async () => {
       if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
       await run('stop', () => api.post(`${base}/stop`, {}, { quiet: true }));
@@ -192,7 +195,7 @@ export function CommitMeta({ d, link = true }: { d: Deployment; link?: boolean }
       {c?.sha && (link && href
         ? <a href={href} target="_blank" rel="noopener noreferrer" className="ap-link font-mono">{shortSha(c.sha)}<NewTab /></a>
         : <span className="font-mono">{shortSha(c.sha)}</span>)}
-      {c?.author && <span className="ap-meta-item"><User size={14} aria-hidden />{c.author}</span>}
+      {c?.author && <span className="ap-meta-item ap-author"><User size={14} aria-hidden />{c.author}</span>}
     </>
   );
 }

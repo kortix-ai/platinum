@@ -22,7 +22,7 @@ export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;
   errorMessage?: string | null; createdAt?: string; templateId?: string | null; sandboxId?: string | null;
   trigger?: string | null; commit?: Commit | null; steps?: Step[] | null; error?: DeployError | null;
-  started_at?: string | null; finished_at?: string | null; duration_ms?: number | null; build_logs?: string;
+  started_at?: string | null; finished_at?: string | null; duration_ms?: number | null; build_logs?: string; can_rollback?: boolean;
 };
 
 export type EnvMask = Record<string, { secret?: boolean; value?: string }>;
@@ -30,9 +30,9 @@ export type EnvMask = Record<string, { secret?: boolean; value?: string }>;
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
   port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
-  buildEnv?: Record<string, string | { value?: string }>; runtime_env?: EnvMask;
+  buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
-  auto_deploy?: boolean; health?: string; deployments?: Deployment[];
+  auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
   git_webhook?: { path: string; secret: string | null } | null;
 };
 
@@ -111,8 +111,8 @@ export function deploymentState(d: Deployment, serving = true): { label: string;
   }
 }
 
-/** Rolling back needs a release that was live and whose built template is still kept. */
-export const canRollBack = (d: Deployment) => d.status === 'superseded' && !!d.templateId && wasLive(d);
+/** Rolling back needs a release that was live and whose build is still kept (the API says so when it knows). */
+export const canRollBack = (d: Deployment) => d.status === 'superseded' && !!d.templateId && d.can_rollback !== false && wasLive(d);
 
 /** A deploy can be cancelled until it starts switching traffic. */
 export function canCancel(d: Deployment): boolean {
@@ -229,11 +229,13 @@ export function normalizeRepo(v: string): string {
 }
 export const repoLooksValid = (v: string) => /^https?:\/\/[^/\s]+\/[^/\s]+\/[^\s]+$/i.test(normalizeRepo(v));
 
-export const SLUG_MAX = 40;
+/** One DNS label. A name taken from the source is cut shorter, so the address stays readable. */
+export const SLUG_MAX = 63;
+const SLUG_FROM_SOURCE = 40;
 export function slugFrom(source: string): string {
   const last = source.trim().replace(/\/+$/, '').split('/').pop() || '';
   return last.replace(/\.git$/, '').split('@')[0].split(':')[0].toLowerCase()
-    .replace(/[^a-z0-9-]+/g, '-').slice(0, SLUG_MAX).replace(/^-+|-+$/g, '');
+    .replace(/[^a-z0-9-]+/g, '-').replace(/^-+/, '').slice(0, SLUG_FROM_SOURCE).replace(/^-+|-+$/g, '');
 }
 export function slugProblem(slug: string): string | null {
   if (!slug) return 'Enter a name.';
@@ -263,8 +265,9 @@ export const looksSecret = (key: string) => !/^(NEXT_PUBLIC|VITE|PUBLIC|REACT_AP
 
 export const runtimeRows = (env?: EnvMask): EnvRow[] =>
   Object.entries(env || {}).map(([key, v]) => v?.secret ? { key, value: '', secret: true, sealed: true } : { key, value: v?.value ?? '', secret: false });
-export const buildRows = (env?: App['buildEnv']): EnvRow[] =>
-  Object.entries(env || {}).map(([key, v]) => ({ key, value: typeof v === 'string' ? v : v?.value ?? '', secret: false }));
+/** Build variables. `build_env` says which are secret; an older API only has the plain `buildEnv` map. */
+export const buildRows = (app: Pick<App, 'build_env' | 'buildEnv'>): EnvRow[] => app.build_env ? runtimeRows(app.build_env)
+  : Object.entries(app.buildEnv || {}).map(([key, v]) => ({ key, value: typeof v === 'string' ? v : v?.value ?? '', secret: false }));
 
 /** Adds pasted pairs: a name that is already there takes the new value (a stored secret stays a secret). */
 export function addPairs(rows: EnvRow[], pairs: Array<{ key: string; value: string }>, runtime: boolean): EnvRow[] {
@@ -290,7 +293,7 @@ export function envProblem(rows: EnvRow[]): string | null {
 }
 
 type EnvPatch = Record<string, { value: string; secret?: boolean } | { keep: true } | null>;
-/** The runtime_env body: every variable that stays, `keep` for a secret nobody touched, null for one that was removed.
+/** The runtime_env body (and build_env's, where the API takes edits to it): every variable that stays, `keep` for a secret nobody touched, null for one that was removed.
  *  Nothing is ever left for the API to guess, so a secret can not disappear by being absent. */
 export function runtimePatch(before: EnvMask | undefined, rows: EnvRow[]): EnvPatch {
   const out: EnvPatch = {};

@@ -17,7 +17,7 @@ export function Variables({ app, draft, setDraft, reload }: { app: App; draft: E
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const from = draft?.from ?? app;
-  const base = { run: runtimeRows(from.runtime_env), build: buildRows(from.buildEnv) };
+  const base = { run: runtimeRows(from.runtime_env), build: buildRows(from) };
   const { run, build } = draft ?? base;
   const change = (p: Partial<Pick<EnvDraft, 'run' | 'build'>>) => {
     const next = { from, run, build, ...p };
@@ -31,7 +31,7 @@ export function Variables({ app, draft, setDraft, reload }: { app: App; draft: E
     try {
       const r = await api.patch(`/v1/apps/${app.id}`, {
         ...(envChanged(run, base.run) ? { runtime_env: runtimePatch(from.runtime_env, run) } : {}),
-        ...(envChanged(build, base.build) ? { build_env: envValues(build) } : {}),
+        ...(envChanged(build, base.build) ? { build_env: from.build_env ? runtimePatch(from.build_env, build) : envValues(build) } : {}),
       }, { quiet: true });
       setDraft(null);
       if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
@@ -39,16 +39,16 @@ export function Variables({ app, draft, setDraft, reload }: { app: App; draft: E
       reload();
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
-  const live = !!app.currentDeploymentId;
+  const live = app.state !== 'stopped' && !!app.deployments?.length;
   return (
     <div className="ap-form ap-form-wide">
       <section><h2 className="ap-h">App variables</h2><p className="ap-sub">The app reads these while it runs. The port to listen on is set as PORT.</p>
         <EnvEditor label="App variables" rows={run} runtime onChange={(rows) => change({ run: rows })} /></section>
-      <section><h2 className="ap-h">Build variables</h2><p className="ap-sub">Only the build sees these. They are not secret.</p>
-        <EnvEditor label="Build variables" rows={build} runtime={false} onChange={(rows) => change({ build: rows })} /></section>
+      <section><h2 className="ap-h">Build variables</h2><p className="ap-sub">Only the build sees these.</p>
+        <EnvEditor label="Build variables" rows={build} runtime={!!app.build_env} onChange={(rows) => change({ build: rows })} /></section>
       <InlineError msg={err} busy={busy} alert className="" />
       <SaveBar show={!!draft} busy={busy} deploys={live} onSave={save} onReset={() => { setDraft(null); setErr(''); }} />
-      {!draft && live && <p className="ap-sub">Saving a change redeploys the app. The live release keeps serving until the new one is healthy.</p>}
+      {!draft && <p className="ap-sub">{live ? 'Saving a change redeploys the app. The live release keeps serving until the new one is healthy.' : 'Changes apply the next time the app is deployed or started.'}</p>}
     </div>
   );
 }

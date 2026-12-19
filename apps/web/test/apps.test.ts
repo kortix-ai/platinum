@@ -1,0 +1,133 @@
+// The Apps pages' rules (lib/apps.ts) and their wiring into the dashboard. node:test like the other web tests.
+import test, { describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  addPairs, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
+  lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
+} from '../lib/apps';
+import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
+
+const d = (p: Partial<Deployment>): Deployment => ({ id: 'dpl', seq: 1, status: 'live', ...p });
+const states = (x: Deployment) => stepsOf(x).map((s) => s.status);
+
+describe('addresses', () => {
+  test('every page reads back from its own address', () => {
+    const routes: AppsRoute[] = [{ page: 'list' }, { page: 'new' }, { page: 'app', id: 'app_1', tab: 'overview' }, { page: 'app', id: 'app_1', tab: 'logs' }, { page: 'deployment', id: 'app_1', deployment: 'dpl_2' }];
+    for (const r of routes) { assert.deepEqual(parseAppsHash(appsHref(r)), r); assert.equal(hashTab(appsHref(r)), 'apps'); }
+    assert.deepEqual(parseAppsHash('#apps/app_1/nope'), { page: 'app', id: 'app_1', tab: 'overview' });
+  });
+  test('the dashboard keeps a page inside Apps instead of resetting the hash to its tab', () => {
+    const page = readFileSync(resolve(import.meta.dirname, '../app/dashboard/page.tsx'), 'utf8');
+    assert.ok(page.includes('if (sessionAuthed && hashTab(location.hash) !== tab) location.hash = tab;'));
+    assert.ok(page.includes("setTab(hashTab(h) || 'sandboxes');"));
+  });
+  test('a deploy opens its deployment; an older API that only says "queued" opens the list of them', () => {
+    assert.equal(afterDeployHref('a', { deployment: { id: 'dpl_9' } }), '#apps/a/deployments/dpl_9');
+    assert.equal(afterDeployHref('a', { queued: true }), '#apps/a/deployments');
+  });
+});
+
+describe('variables', () => {
+  const stored = { PLAIN: { secret: false, value: 'x' }, TOKEN: { secret: true }, OLD: { secret: true } };
+  test('an untouched secret is sent as keep, never as a blank and never left out', () => {
+    assert.deepEqual(runtimePatch(stored, runtimeRows(stored)), { PLAIN: { value: 'x' }, TOKEN: { keep: true }, OLD: { keep: true } });
+  });
+  test('a removed name is null, a replaced secret carries its value', () => {
+    const rows = runtimeRows(stored).filter((r) => r.key !== 'OLD').map((r) => (r.key === 'TOKEN' ? { ...r, sealed: false, value: 'new' } : r));
+    assert.deepEqual(runtimePatch(stored, rows), { PLAIN: { value: 'x' }, TOKEN: { value: 'new', secret: true }, OLD: null });
+  });
+  test('a pasted .env updates names in place, keeps a secret secret and marks new credentials', () => {
+    const rows = addPairs(runtimeRows(stored), [{ key: 'TOKEN', value: 'n' }, { key: 'STRIPE_SECRET_KEY', value: 's' }, { key: 'LOG_LEVEL', value: 'info' }], true);
+    const by = Object.fromEntries(rows.map((r) => [r.key, r]));
+    assert.deepEqual([by.TOKEN.secret, by.TOKEN.sealed, by.STRIPE_SECRET_KEY.secret, by.LOG_LEVEL.secret, by.OLD.sealed], [true, false, true, false, true]);
+    assert.equal(addPairs([], [{ key: 'A_TOKEN', value: 'x' }], false)[0].secret, false, 'build variables are never secret');
+  });
+  test('public prefixes are not secrets; twice the same name and bad names are refused', () => {
+    assert.equal(looksSecret('NEXT_PUBLIC_API_KEY'), false); assert.equal(looksSecret('DATABASE_URL'), true);
+    const row = (key: string) => ({ key, value: '1', secret: false });
+    assert.match(envProblem([row('A'), row('A')])!, /twice/); assert.match(envProblem([row('1A')])!, /valid name/); assert.equal(envProblem([row('A'), row('_B2')]), null);
+  });
+});
+
+describe('releases', () => {
+  test('without steps they follow the status, and a failure lands on the step it names', () => {
+    assert.deepEqual(states(d({ status: 'booting' })), ['done', 'running', 'pending', 'pending']);
+    assert.deepEqual(states(d({ status: 'failed', errorMessage: 'health check never returned 2xx', templateId: 't', sandboxId: 's' })), ['done', 'done', 'failed', 'skipped']);
+    assert.deepEqual(states(d({ status: 'failed', errorMessage: 'boom' })), ['failed', 'skipped', 'skipped', 'skipped']);
+  });
+  test('superseded reads Replaced when it served and Skipped when a newer deploy overtook it', () => {
+    const steps = (s: 'done' | 'skipped') => (['build', 'boot', 'health', 'switch'] as const).map((name) => ({ name, status: s }));
+    const served = d({ status: 'superseded', steps: steps('done'), templateId: 't' }), overtaken = d({ status: 'superseded', steps: steps('skipped'), templateId: 't' });
+    assert.equal(deploymentState(served).label, 'Replaced'); assert.equal(deploymentState(overtaken).label, 'Skipped');
+    assert.ok(canRollBack(served)); assert.ok(!canRollBack(overtaken)); assert.ok(!canRollBack({ ...served, templateId: null }), 'its build is gone'); assert.ok(!canRollBack({ ...served, can_rollback: false }));
+    assert.equal(deploymentState(d({ status: 'live' }), false).label, 'Stopped');
+  });
+  test('cancel is offered until the switch begins, and never on an API without steps', () => {
+    const at = (sw: 'pending' | 'running') => d({ status: 'checking', steps: [{ name: 'switch', status: sw }] });
+    assert.ok(canCancel(at('pending'))); assert.ok(!canCancel(at('running'))); assert.ok(!canCancel(d({ status: 'building' }))); assert.ok(!canCancel(d({ status: 'live' })));
+  });
+  test('unhealthy wins over running', () => {
+    assert.equal(appState({ state: 'running', health: 'unhealthy' }).label, 'Unhealthy'); assert.equal(appState({ state: 'running' }).label, 'Running');
+  });
+  test('time never runs backwards and an unfinished old release shows none', () => {
+    assert.equal(elapsed('2026-01-01T00:00:10Z', null, Date.parse('2026-01-01T00:00:05Z')), 0);
+    assert.equal(durationOf(d({ status: 'failed', started_at: '2026-01-01T00:00:00Z' }), Date.now()), null);
+    assert.deepEqual([fmtDuration(400), fmtDuration(59_900), fmtDuration(61_000), fmtDuration(3_720_000)], ['<1s', '59s', '1m 01s', '1h 02m']);
+  });
+});
+
+describe('sources', () => {
+  test('what people paste becomes a repository URL', () => {
+    for (const v of ['acme/web', 'github.com/acme/web', 'git@github.com:acme/web', 'https://github.com/acme/web']) { assert.equal(normalizeRepo(v), 'https://github.com/acme/web'); assert.ok(repoLooksValid(v)); }
+    assert.ok(!repoLooksValid('https://github.com/acme'));
+  });
+  test('a name comes from the source and always passes its own check', () => {
+    assert.equal(slugFrom('https://github.com/acme/My_App.git'), 'my-app'); assert.equal(slugFrom('ghcr.io/acme/api:2.1@sha256:ab'), 'api');
+    assert.equal(slugProblem(slugFrom(`x/${'a'.repeat(SLUG_MAX - 1)}-b`)), null); assert.ok(slugProblem('a-')); assert.ok(slugProblem('a'.repeat(SLUG_MAX + 1)));
+  });
+  test('floating images are refused, a registry port is not a tag', () => {
+    assert.equal(imageProblem('nginx:1.27'), null); assert.equal(imageProblem('r.io:5000/a@sha256:ab'), null);
+    assert.ok(imageProblem('nginx:latest')); assert.ok(imageProblem('localhost:5000/app'));
+  });
+  test('commits link only where the layout is known', () => {
+    assert.equal(commitUrl({ kind: 'git', repo: 'https://github.com/acme/web.git' }, 'abc'), 'https://github.com/acme/web/commit/abc'); assert.equal(commitUrl({ kind: 'git', repo: 'https://git.acme.dev/a/b' }, 'abc'), null);
+  });
+});
+
+test('log text: colours go, a redrawn progress line keeps its last frame, tones find errors', () => {
+  assert.deepEqual(logLines('\x1b[31mred\x1b[0m\r\n10%\r55%\r100%\nend\n'), ['red', '100%', 'end']);
+  assert.equal(lineTone('npm ERR! fatal: no'), 'error'); assert.equal(lineTone('0 errors'), undefined); assert.equal(lineTone('==> Starting'), 'step');
+});
+test('samples read ISO, seconds and milliseconds, in order', () => {
+  assert.deepEqual(metricPoints({ points: [{ t: 1_800_000_060, cpu_pct: 2, mem_mb: null }, { t: 1_800_000_000_000, cpu_pct: '1' }] }), [{ t: 1_800_000_000_000, cpu: 1, mem: null }, { t: 1_800_000_060_000, cpu: 2, mem: null }]);
+  assert.deepEqual(metricPoints(null), []);
+});
+test('a refusal reads as a sentence', () => {
+  assert.match(errText({ body: { code: 'slug_taken', error: "slug 'x'" } }), /taken/); assert.equal(errText({ body: { issues: [{ path: ['port'], message: 'Too big' }] } }), 'port: Too big');
+});
+
+describe('the dev tools mock', () => {
+  const get = (p: string) => mockApps(p.split('?')[0], new URL('http://x' + p), null, 25);
+  test('a deploy plays forward and its log only grows, read by cursor', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const r = mockAppsWrite('POST', '/v1/apps', { slug: 'clock', source: { kind: 'image', image: 'a/b:1' }, port: 80 }) as MockReply;
+    const url = `/v1/apps/${r.body.id}/deployments/${r.body.deployment.id}`, seen: string[] = [];
+    let cursor = 0, text = '';
+    for (let i = 0; i < 60; i++) {
+      const s = get(url).status; if (seen.at(-1) !== s) seen.push(s);
+      const l = get(`${url}/logs?cursor=${cursor}`); text += l.text; assert.ok(l.cursor >= cursor); cursor = l.cursor;
+      if (l.done) break;
+      t.mock.timers.tick(1000);
+    }
+    assert.deepEqual(seen, ['queued', 'building', 'booting', 'checking', 'live']);
+    assert.equal(text, get(url).build_logs); assert.match(text, /Live at/);
+  });
+  test('it refuses to answer in a production build, and the bundle has no other way in', () => {
+    const src = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools-apps.ts'), 'utf8');
+    assert.ok(src.includes("const PROD = process.env.NODE_ENV === 'production';")); assert.equal(src.match(/if \(PROD\) return undefined;/g)?.length, 2);
+    const tools = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools.tsx'), 'utf8');
+    assert.ok(tools.includes("export const DEVTOOLS_ON = process.env.NODE_ENV === 'development';")); assert.ok(tools.includes('if (!DEVTOOLS_ON || installed || !isLocal()) return;'));
+  });
+});

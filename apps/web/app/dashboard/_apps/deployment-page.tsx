@@ -32,7 +32,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
       : <LoadError what="this deployment" error={error} retry={reload} />;
   }
   const e = errorOf(d), took = fmtDuration(durationOf(d, now));
-  const ahead = d.status === 'queued' ? app.deployments?.find((x) => x.id !== d.id && isActive(x.status) && x.status !== 'queued') : undefined;
+  const ahead = d.status === 'queued' ? app.deployments?.find((x) => x.seq < d.seq && isActive(x.status)) : undefined;
   const isLive = d.id === app.currentDeploymentId;
   const newest = !app.deployments?.length || app.deployments[0].id === d.id;
   return (
@@ -58,6 +58,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
             <span className="block whitespace-pre-wrap break-words">{e.message}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
           </Alert>
         )}
+        {e && d.status === 'cancelled' && <p className="ap-sub">{e.message[0].toUpperCase() + e.message.slice(1)}.</p>}
         {ahead && <Alert title={`Waiting for #${ahead.seq} to finish`} actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: ahead.id })}>View #{ahead.seq}</LinkButton>}>An app deploys one release at a time. A newer deploy takes this one’s place.</Alert>}
         <ol className="ap-steps" aria-label="Steps">{stepsOf(d).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
         <LogView label="Build log" text={log.text} streaming={active}

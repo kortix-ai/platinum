@@ -115,7 +115,7 @@ function Overview({ app, actions, reload }: { app: App; actions: AppActions; rel
         <section className="ap-live">
           <h2 className="ap-h">{app.state === 'stopped' ? 'Release' : 'Live release'}</h2>
           <a className="ap-live-title" href={appsHref({ page: 'deployment', id: app.id, deployment: live.id })}>{releaseTitle(live)}</a>
-          <div className="ap-meta"><span className="tabular-nums">#{live.seq}</span><CommitMeta d={live} /><Trigger name={live.trigger} /><Ago at={live.finished_at || live.createdAt} /></div>
+          <div className="ap-meta"><span className="tabular-nums">#{live.seq}</span><CommitMeta d={live} /><Trigger name={live.trigger} /><Ago at={live.createdAt} /></div>
         </section>
       ) : !last && (
         <Blank icon={<Rocket size={28} />} title="Nothing deployed yet" action={sourceLabel(app.source)
@@ -164,7 +164,7 @@ function Notice({ app, actions, reload }: { app: App; actions: AppActions; reloa
       {app.currentDeploymentId ? 'The previous release is still live.' : e?.message || 'Nothing is live yet.'}</Alert>;
   }
   if (app.source?.kind === 'git' && app.auto_deploy === false) {
-    const rolled = all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';
+    const rolled = app.auto_deploy_paused_by === 'rollback' || all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';
     const on = async () => {
       setBusy(true);
       try { await api.patch(`/v1/apps/${app.id}`, { auto_deploy: true }, { quiet: true }); ui.toast.success('Auto-deploy is on'); } catch (e: any) { ui.toast.error(e?.message || 'Could not turn on auto-deploy'); }

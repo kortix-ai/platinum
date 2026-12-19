@@ -24,8 +24,8 @@ type Dpl = {
 };
 type MockApp = {
   id: string; slug: string; name: string | null; source: Source; port: number; healthPath: string;
-  cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Record<string, string>; env: Env;
-  autoDeploy: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
+  cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
+  autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
 };
 
 const S = 1000, MIN = 60 * S, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -54,11 +54,11 @@ const commitFor = (branch: string, n: number): Commit => ({ sha: shaOf(n), branc
 type Past = Partial<Omit<Dpl, 'seq' | 'created'>> & { at: number; end?: 'live' | 'replaced' | 'failed' | 'cancelled' | 'skipped' };
 
 /** Builds an app; `past` is newest first, each `at` ms ago. */
-function seed(i: number, now: number, a: Partial<MockApp> & { slug: string; source: Source; age: number }, past: Past[]): MockApp {
+function seed(i: number, now: number, { build: buildVars, ...a }: Partial<Omit<MockApp, 'buildEnv'>> & { slug: string; source: Source; age: number; build?: Record<string, string> }, past: Past[]): MockApp {
   const branch = a.source.kind === 'git' ? a.source.ref || 'main' : '';
   const app: MockApp = {
     id: `app_dev${String(i + 1).padStart(4, '0')}`, name: null, port: 3000, healthPath: '/', cpu: 2, ramMb: 2048, diskGb: 5, region: 'eu-west',
-    buildEnv: {}, env: {}, autoDeploy: a.source.kind === 'git', health: 'healthy', stopped: false, booted: now - (past.find((p) => p.end === 'live')?.at ?? 0), dpls: [],
+    buildEnv: Object.fromEntries(Object.entries(buildVars ?? {}).map(([k, v]) => [k, plain(v)])), env: {}, autoDeploy: a.source.kind === 'git', health: 'healthy', stopped: false, booted: now - (past.find((p) => p.end === 'live')?.at ?? 0), dpls: [],
     created: now - a.age, ...a,
   };
   app.dpls = past.map((p, k): Dpl => {
@@ -85,7 +85,7 @@ function build(now: number): MockApp[] {
   return [
     add({
       slug: 'docs-site', name: 'Docs', source: git('docs', 'main', 'apps/docs'), age: 24 * DAY, ramMb: 1024, cpu: 1,
-      buildEnv: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
+      build: { NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' },
       env: { NEXT_PUBLIC_SITE_URL: plain('https://docs.acme.dev'), ALGOLIA_APP_ID: plain('KX3D9QZ1'), ALGOLIA_ADMIN_KEY: sealed },
     }, [
       { at: 95 * MIN, end: 'live' }, { at: 140 * MIN, end: 'failed', outcome: 'build' }, { at: 26 * HOUR, end: 'skipped' },
@@ -94,7 +94,7 @@ function build(now: number): MockApp[] {
     // Deploying: the simulation starts when the page first asks, over a release that keeps serving.
     add({
       slug: 'web-preview', name: 'Web, billing branch', source: git('web', 'feat/billing-v2'), age: 2 * DAY, healthPath: '/api/health',
-      buildEnv: { NODE_ENV: 'production' }, env: { NEXT_PUBLIC_API_URL: plain('https://api-dev.acme.dev'), STRIPE_SECRET_KEY: sealed, SESSION_SECRET: sealed },
+      build: { NODE_ENV: 'production' }, env: { NEXT_PUBLIC_API_URL: plain('https://api-dev.acme.dev'), STRIPE_SECRET_KEY: sealed, SESSION_SECRET: sealed },
     }, [{ at: 0, start: now + 2 * S, took: FAST }, { at: 5 * HOUR, end: 'live' }, { at: 2 * DAY, end: 'replaced' }]),
     add({
       slug: 'api-gateway', name: 'Public API gateway', source: image('ghcr.io/acme/api-gateway:2.14.1'), port: 8080, healthPath: '/healthz', diskGb: 10,
@@ -111,7 +111,7 @@ function build(now: number): MockApp[] {
     // First deploy failed its health check: no live release at all.
     add({
       slug: 'webhook-relay', source: git('relay', 'main'), port: 8000, healthPath: '/ready', cpu: 1, ramMb: 512, region: 'us-east', age: 3 * HOUR, health: 'unknown',
-      buildEnv: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
+      build: { PYTHON_VERSION: '3.12' }, env: { RELAY_TARGET: plain('https://hooks.acme.dev/in'), RELAY_SIGNING_SECRET: sealed },
     }, [{ at: 160 * MIN, end: 'failed', outcome: 'health' }, { at: 3 * HOUR, end: 'failed', outcome: 'build' }]),
     add({
       slug: 'status-page', name: 'Status', source: image('louislam/uptime-kuma:1.23.16'), port: 3001, cpu: 1, ramMb: 512, age: 40 * DAY, stopped: true, health: 'unknown',
@@ -223,8 +223,9 @@ function appView(a: MockApp, now: number) {
   const live = liveOf(a, now), busy = active(a, now);
   const state = busy ? 'deploying' : a.stopped ? 'stopped' : live ? (a.health === 'unhealthy' ? 'degraded' : 'running') : a.dpls.length ? 'failed' : 'created';
   return {
-    id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: a.buildEnv, port: a.port, healthPath: a.healthPath,
-    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, health: live && !a.stopped ? a.health : 'unknown',
+    id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
+    cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
+    build_env: a.buildEnv, health: live && !a.stopped ? a.health : 'unknown',
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? `sbx_${a.id.slice(4)}_${live.seq}` : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -367,7 +368,6 @@ const toEnv = (body: any, before: Env): Env => {
   }
   return out;
 };
-const toBuild = (body: any) => Object.fromEntries(Object.entries<any>(body ?? {}).filter(([, v]) => v).map(([k, v]) => [k, String(v.value)]));
 const toSource = (s: any): Source => { if (s?.kind !== 'git') return s; const { token, ...rest } = s; return { ...rest, has_token: !!token }; };
 
 export function mockAppsWrite(method: string, path: string, body: any): any {
@@ -377,8 +377,9 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(store().length, now, {
       slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port, healthPath: body.health_path || '/', age: 0,
-      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', buildEnv: toBuild(body.build_env), env: toEnv(body.runtime_env, {}),
+      cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}),
     }, []);
+    a.buildEnv = toEnv(body.build_env, {});
     store().unshift(a);
     const d = enqueue(a, { trigger: 'create' });
     return new MockReply(201, { ...appView(a, now), deployment: brief(a, d, now) });
@@ -402,9 +403,10 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     const before = JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
     if (body.name !== undefined) a.name = body.name;
     if (body.auto_deploy !== undefined) a.autoDeploy = body.auto_deploy;
+    if (body.health_allow_auth !== undefined) a.allowAuth = body.health_allow_auth;
     if (body.source) a.source = toSource(body.source);
     for (const [k, f] of [['port', 'port'], ['health_path', 'healthPath'], ['cpu', 'cpu'], ['ram_mb', 'ramMb'], ['disk_gb', 'diskGb']] as const) if (body[k] != null) (a as any)[f] = body[k];
-    if (body.build_env) a.buildEnv = toBuild(body.build_env);
+    if (body.build_env) a.buildEnv = toEnv(body.build_env, a.buildEnv);
     if (body.runtime_env) a.env = toEnv(body.runtime_env, a.env);
     const changed = before !== JSON.stringify([a.source, a.port, a.healthPath, a.cpu, a.ramMb, a.diskGb, a.env, a.buildEnv]);
     const d = changed && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;

@@ -51,12 +51,16 @@ export function LogView({ text, label, streaming, empty, note }: {
     const row = box.current?.querySelector(`[data-n="${hit + 1}"]`) as HTMLElement | null;
     if (row && box.current) box.current.scrollTop = row.offsetTop - box.current.clientHeight / 2;
   }, [hit, needle]);
-  // Scrolling up to read stops following; reaching the end again resumes it.
+  // Scrolling up to read stops following; reaching the end again resumes it. Only a move up counts as reading: lines
+  // that arrive or wrap again also leave the end, with nobody having scrolled.
+  const top = useRef(0);
   const onScroll = () => {
     const b = box.current;
-    if (!b || needle) return;
-    const end = b.scrollHeight - b.scrollTop - b.clientHeight < 24;
-    if (end !== follow) { if (end) setFollow(true); else stop(); }
+    if (!b) return;
+    const up = b.scrollTop < top.current - 2;
+    top.current = b.scrollTop;
+    if (needle) return;
+    if (b.scrollHeight - b.scrollTop - b.clientHeight < 24) { if (!follow) setFollow(true); } else if (up && follow) stop();
   };
   const step = (by: number) => hits.length && setAt((Math.min(at, hits.length - 1) + by + hits.length) % hits.length);
   const copy = async () => {
@@ -82,7 +86,7 @@ export function LogView({ text, label, streaming, empty, note }: {
         </div>
         <div className="ml-auto flex items-center gap-1">
           {note}
-          {streaming && (
+          {streaming && lines.length > 0 && (
             <Button variant="ghost" size="sm" aria-pressed={follow} onClick={() => (follow ? stop() : (setQ(''), setFollow(true)))}>
               {follow ? <Pause aria-hidden /> : <Play aria-hidden />}{follow ? 'Pause' : fresh ? `${fresh} new` : 'Follow'}
             </Button>

@@ -8,7 +8,7 @@ import { CopySimple, Eye, EyeSlash, Rocket } from '@phosphor-icons/react';
 import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/choice';
+import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import { afterDeployHref, errText, fmtMem, type App } from '@/lib/apps';
@@ -16,10 +16,10 @@ import { go, useApps } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 export type RuntimeForm = { port: string; health: string; cpu: string; ram: string; disk: string };
-export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm };
+export type SettingsDraft = { from: App; name: string; source: SourceForm; run: RuntimeForm; allowAuth: boolean };
 
 const draftOf = (a: App): SettingsDraft => ({
-  from: a, name: a.name ?? '', source: formOf(a.source),
+  from: a, name: a.name ?? '', source: formOf(a.source), allowAuth: !!a.health_allow_auth,
   run: { port: String(a.port ?? ''), health: a.healthPath || '/', cpu: String(a.cpu ?? ''), ram: String(a.ramMb ?? ''), disk: String(a.diskGb ?? '') },
 });
 
@@ -30,6 +30,7 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
   num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
   if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
+  if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
   const deploys = Object.keys(body).length > 0;
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
   return { body, deploys };
@@ -83,10 +84,11 @@ export function Settings({ app, draft, setDraft, reload }: { app: App; draft: Se
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
-      <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} /></section>
+      <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+        {app.health_allow_auth !== undefined && <Checkbox label="Allow 401 and 403" help="For an app that asks for a login on every path." checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       <InlineError msg={err} busy={busy} alert className="" />
-      <SaveBar show={!!draft} busy={busy} deploys={deploys && !!app.currentDeploymentId} onSave={save} onReset={() => { setDraft(null); setErr(''); }} />
+      <SaveBar show={!!draft} busy={busy} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} onSave={save} onReset={() => { setDraft(null); setErr(''); }} />
       <section className="ap-delete"><div><h2 className="ap-h">Delete app</h2><p className="ap-sub">Removes the app, its URL and its history.</p></div><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );

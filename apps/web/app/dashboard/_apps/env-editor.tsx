@@ -24,7 +24,7 @@ export function EnvEditor({ rows, onChange, runtime, label }: { rows: EnvRow[]; 
   // KEY=value typed into the name splits when the field is left; a name that reads like a credential starts secret.
   const settle = (i: number) => {
     const pairs = envPairsFrom(rows[i].key, 'key');
-    if (pairs) spread(i, pairs); else if (runtime && !rows[i].secret && !rows[i].value && looksSecret(rows[i].key)) set(i, { secret: true });
+    if (pairs) spread(i, pairs); else if (runtime && !rows[i].secret && !rows[i].value && looksSecret(rows[i].key) && !rows[i].sealed) set(i, { secret: true });
   };
   const found = paste ? parseDotenv(paste) : null;
   return (
