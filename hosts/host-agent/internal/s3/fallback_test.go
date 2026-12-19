@@ -1,0 +1,375 @@
+package s3
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/signer"
+)
+
+const (
+	fbBucket = "move-bucket"
+	fbAK     = "FALLBACKAK"
+	fbSK     = "fallback-secret"
+	fbRegion = "us-east-1"
+)
+
+// fakeStore is one provider: objects by key, and every request it saw.
+type fakeStore struct {
+	t       *testing.T
+	name    string
+	objects map[string]string
+	status  map[string]int // forced status for a key (e.g. 403)
+	// verify, when set, checks the SigV4 signature against these credentials.
+	verifyAK, verifySK, verifyRegion string
+
+	mu       sync.Mutex
+	requests []string
+	badSigs  []string
+}
+
+func (f *fakeStore) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.requests...)
+}
+
+func (f *fakeStore) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.RequestURI())
+	f.mu.Unlock()
+	if f.verifyAK != "" {
+		if err := verifySigV4(r, f.verifyAK, f.verifySK, f.verifyRegion); err != nil {
+			f.mu.Lock()
+			f.badSigs = append(f.badSigs, err.Error())
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprintf(w, `<Error><Code>SignatureDoesNotMatch</Code><Message>%s</Message></Error>`, err)
+			return
+		}
+	}
+	q := r.URL.Query()
+	if r.Method == http.MethodGet && q.Get("list-type") == "2" {
+		if q.Get("prefix") == "gone/" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<Error><Code>NoSuchBucket</Code></Error>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>%s</Name><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>`, fbBucket)
+		return
+	}
+	key := strings.TrimPrefix(r.URL.Path, "/"+fbBucket+"/")
+	switch r.Method {
+	case http.MethodPut:
+		w.Header().Set("ETag", `"put"`)
+		return
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if st, ok := f.status[key]; ok {
+		w.WriteHeader(st)
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `<Error><Code>AccessDenied</Code><Key>%s</Key></Error>`, key)
+		}
+		return
+	}
+	body, ok := f.objects[key]
+	if !ok || q.Get("versionId") != "" {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>%s</Key><From>%s</From></Error>`, key, f.name)
+		}
+		return
+	}
+	w.Header().Set("ETag", `"`+f.name+`-etag"`)
+	w.Header().Set("Last-Modified", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if rg := r.Header.Get("Range"); rg != "" {
+		var a, b int
+		if _, err := fmt.Sscanf(rg, "bytes=%d-%d", &a, &b); err != nil || a > b || b >= len(body) {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", a, b, len(body)))
+		w.Header().Set("Content-Length", fmt.Sprint(b-a+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if r.Method == http.MethodGet {
+			io.WriteString(w, body[a:b+1])
+		}
+		return
+	}
+	w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+	if r.Method == http.MethodGet {
+		io.WriteString(w, body)
+	}
+}
+
+// verifySigV4 checks a header-signed request the way S3 does: rebuild the
+// canonical request from what arrived and compare signatures.
+func verifySigV4(r *http.Request, ak, sk, region string) error {
+	auth := r.Header.Get("Authorization")
+	const algo = "AWS4-HMAC-SHA256 "
+	if !strings.HasPrefix(auth, algo) {
+		return fmt.Errorf("not sigv4: %q", auth)
+	}
+	parts := map[string]string{}
+	for _, p := range strings.Split(strings.TrimPrefix(auth, algo), ",") {
+		k, v, _ := strings.Cut(strings.TrimSpace(p), "=")
+		parts[k] = v
+	}
+	cred := strings.Split(parts["Credential"], "/")
+	if len(cred) != 5 || cred[0] != ak || cred[2] != region || cred[3] != "s3" {
+		return fmt.Errorf("credential scope %q, want key %s region %s", parts["Credential"], ak, region)
+	}
+	date := r.Header.Get("X-Amz-Date")
+	if len(date) < 8 || date[:8] != cred[1] {
+		return fmt.Errorf("x-amz-date %q does not match scope %q", date, cred[1])
+	}
+	signed := strings.Split(parts["SignedHeaders"], ";")
+	if !sort.StringsAreSorted(signed) {
+		return fmt.Errorf("signed headers not sorted: %v", signed)
+	}
+	var ch strings.Builder
+	for _, h := range signed {
+		v := strings.Join(r.Header.Values(h), ",")
+		if h == "host" {
+			v = r.Host
+		}
+		ch.WriteString(h + ":" + strings.TrimSpace(v) + "\n")
+	}
+	canonical := strings.Join([]string{r.Method, r.URL.EscapedPath(), r.URL.RawQuery, ch.String(), parts["SignedHeaders"], r.Header.Get("X-Amz-Content-Sha256")}, "\n")
+	sum := sha256.Sum256([]byte(canonical))
+	scope := strings.Join(cred[1:], "/")
+	sts := "AWS4-HMAC-SHA256\n" + date + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
+	mac := func(key []byte, s string) []byte {
+		h := hmac.New(sha256.New, key)
+		h.Write([]byte(s))
+		return h.Sum(nil)
+	}
+	k := mac(mac(mac(mac([]byte("AWS4"+sk), cred[1]), region), "s3"), "aws4_request")
+	if want := hex.EncodeToString(mac(k, sts)); want != parts["Signature"] {
+		return fmt.Errorf("signature mismatch for %s %s", r.Method, r.URL.Path)
+	}
+	return nil
+}
+
+// pair starts a primary and a fallback store and a client on the primary
+// with the fallback configured (unless off).
+func pair(t *testing.T, off bool) (*Client, *fakeStore, *fakeStore) {
+	t.Helper()
+	prim := &fakeStore{t: t, name: "primary", objects: map[string]string{
+		"prod/both.json": "primary-body",
+	}, status: map[string]int{"prod/denied": http.StatusForbidden}}
+	fb := &fakeStore{t: t, name: "fallback", objects: map[string]string{
+		"prod/both.json":    "fallback-body",
+		"prod/only-fb.json": "only-on-the-old-store",
+		"prod/denied":       "fallback-has-it",
+	}, verifyAK: fbAK, verifySK: fbSK, verifyRegion: fbRegion}
+	ps := httptest.NewServer(http.HandlerFunc(prim.serve))
+	fs := httptest.NewServer(http.HandlerFunc(fb.serve))
+	t.Cleanup(ps.Close)
+	t.Cleanup(fs.Close)
+	cfg := Config{Endpoint: ps.URL, Region: "us-east-va", Bucket: fbBucket, AccessKey: "PRIMARYAK", SecretKey: "primary-secret"}
+	if !off {
+		cfg.Fallback = FallbackConfig{Endpoint: fs.URL, Region: fbRegion, AccessKey: fbAK, SecretKey: fbSK}
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, prim, fb
+}
+
+func readAll(t *testing.T, c *Client, key string, opts minio.GetObjectOptions) (string, error) {
+	t.Helper()
+	o, err := c.Mc().GetObject(context.Background(), fbBucket, key, opts)
+	if err != nil {
+		return "", err
+	}
+	defer o.Close()
+	b, err := io.ReadAll(o)
+	return string(b), err
+}
+
+func TestFallbackAnswersAReadThePrimary404s(t *testing.T) {
+	c, _, fb := pair(t, false)
+	before := FallbackHits()
+
+	got, err := readAll(t, c, "prod/only-fb.json", minio.GetObjectOptions{})
+	if err != nil || got != "only-on-the-old-store" {
+		t.Fatalf("GET of an object only the fallback holds = %q, %v; want its body", got, err)
+	}
+	st, err := c.Mc().StatObject(context.Background(), fbBucket, "prod/only-fb.json", minio.StatObjectOptions{})
+	if err != nil || st.ETag != "fallback-etag" || st.Size != int64(len("only-on-the-old-store")) {
+		t.Fatalf("HEAD = %+v, %v; want the fallback's ETag and size", st, err)
+	}
+	if d := FallbackHits() - before; d < 2 {
+		t.Fatalf("FallbackHits moved by %d, want >= 2", d)
+	}
+	if len(fb.badSigs) > 0 {
+		t.Fatalf("fallback rejected signatures: %v", fb.badSigs)
+	}
+}
+
+func TestFallbackForwardsRangeSigned(t *testing.T) {
+	c, _, fb := pair(t, false)
+	opts := minio.GetObjectOptions{}
+	if err := opts.SetRange(3, 6); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAll(t, c, "prod/only-fb.json", opts)
+	if err != nil || got != "y-on" {
+		t.Fatalf("ranged GET = %q, %v; want %q", got, err, "y-on")
+	}
+	if len(fb.badSigs) > 0 {
+		t.Fatalf("fallback rejected signatures: %v", fb.badSigs)
+	}
+}
+
+func TestFallbackNotAskedWhenThePrimaryHasIt(t *testing.T) {
+	c, _, fb := pair(t, false)
+	got, err := readAll(t, c, "prod/both.json", minio.GetObjectOptions{})
+	if err != nil || got != "primary-body" {
+		t.Fatalf("GET = %q, %v; want the primary's copy", got, err)
+	}
+	if s := fb.seen(); len(s) != 0 {
+		t.Fatalf("fallback was asked %v", s)
+	}
+}
+
+func TestFallbackMissKeepsThePrimary404(t *testing.T) {
+	c, _, fb := pair(t, false)
+	before := FallbackHits()
+	_, err := c.Mc().StatObject(context.Background(), fbBucket, "prod/nowhere", minio.StatObjectOptions{})
+	if code := minio.ToErrorResponse(err).Code; code != "NoSuchKey" {
+		t.Fatalf("HEAD absent from both: code %q (%v), want NoSuchKey", code, err)
+	}
+	_, err = readAll(t, c, "prod/nowhere", minio.GetObjectOptions{})
+	er := minio.ToErrorResponse(err)
+	if er.Code != "NoSuchKey" {
+		t.Fatalf("GET absent from both: code %q (%v), want NoSuchKey", er.Code, err)
+	}
+	if d := FallbackHits() - before; d != 0 {
+		t.Fatalf("FallbackHits moved by %d on a miss", d)
+	}
+	if n := len(fb.seen()); n != 2 {
+		t.Fatalf("fallback asked %d times, want 2 (one HEAD, one GET)", n)
+	}
+}
+
+func TestFallbackNeverForWritesListsSubresourcesOrErrors(t *testing.T) {
+	c, prim, fb := pair(t, false)
+	ctx := context.Background()
+	if _, err := c.Mc().PutObject(ctx, fbBucket, "prod/new", strings.NewReader("x"), 1, minio.PutObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Mc().RemoveObject(ctx, fbBucket, "prod/new", minio.RemoveObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for o := range c.Mc().ListObjects(ctx, fbBucket, minio.ListObjectsOptions{Prefix: "gone/", Recursive: true}) {
+		_ = o // the primary answers 404 NoSuchBucket: still not retried
+	}
+	// A query string (a subresource, here a version) is never retried.
+	_, _ = readAll(t, c, "prod/only-fb.json", minio.GetObjectOptions{VersionID: "v1"})
+	// A primary error other than 404 surfaces as it is.
+	_, err := readAll(t, c, "prod/denied", minio.GetObjectOptions{})
+	if code := minio.ToErrorResponse(err).Code; code != "AccessDenied" {
+		t.Fatalf("403 on the primary came back as %q (%v)", code, err)
+	}
+	if s := fb.seen(); len(s) != 0 {
+		t.Fatalf("fallback was asked %v; primary saw %v", s, prim.seen())
+	}
+}
+
+func TestFallbackOffWithoutEnv(t *testing.T) {
+	c, _, fb := pair(t, true)
+	_, err := readAll(t, c, "prod/only-fb.json", minio.GetObjectOptions{})
+	if code := minio.ToErrorResponse(err).Code; code != "NoSuchKey" {
+		t.Fatalf("without a fallback: code %q (%v), want NoSuchKey", code, err)
+	}
+	if s := fb.seen(); len(s) != 0 {
+		t.Fatalf("fallback was asked %v", s)
+	}
+}
+
+func TestFallbackBadConfigIsNotFatal(t *testing.T) {
+	cfg := Config{Endpoint: "s3.us-east-va.example", Bucket: "b", AccessKey: "ak", SecretKey: "sk",
+		Fallback: FallbackConfig{Endpoint: "https://s3.example/with/a/path", AccessKey: "a", SecretKey: "s"}}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatalf("a bad fallback turned S3 off: %v", err)
+	}
+	if c == nil || c.Mc() == nil {
+		t.Fatal("no client")
+	}
+	cfg.Fallback.Endpoint = "s3.us-east-va.example" // the primary itself
+	if _, err := New(cfg); err != nil {
+		t.Fatalf("fallback == primary turned S3 off: %v", err)
+	}
+}
+
+func TestFallbackObjectPath(t *testing.T) {
+	ft := &fallbackTransport{bucket: "bkt", primaryHost: "s3.new.example"}
+	mk := func(method, raw string) *http.Request {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &http.Request{Method: method, URL: u, Header: http.Header{}}
+	}
+	cases := []struct {
+		method, url string
+		want        string
+	}{
+		{"GET", "https://s3.new.example/bkt/prod/k.json", "/bkt/prod/k.json"},
+		{"HEAD", "https://s3.new.example/bkt/prod/k.json", "/bkt/prod/k.json"},
+		{"GET", "https://bkt.s3.new.example/prod/k.json", "/bkt/prod/k.json"},
+		{"GET", "https://s3.new.example/bkt/", ""},                       // the bucket itself
+		{"GET", "https://s3.new.example/bkt/?list-type=2&prefix=p/", ""}, // LIST
+		{"GET", "https://s3.new.example/bkt/k?uploadId=1", ""},           // multipart
+		{"GET", "https://s3.new.example/other/k", ""},                    // another bucket
+		{"GET", "https://elsewhere.example/bkt/k", ""},                   // another endpoint
+		{"PUT", "https://s3.new.example/bkt/k", ""},
+		{"DELETE", "https://s3.new.example/bkt/k", ""},
+		{"POST", "https://s3.new.example/bkt/?delete", ""},
+	}
+	for _, tc := range cases {
+		got, _, ok := ft.objectPath(mk(tc.method, tc.url))
+		if (tc.want != "") != ok || got != tc.want {
+			t.Errorf("%s %s: objectPath = %q, %v; want %q", tc.method, tc.url, got, ok, tc.want)
+		}
+	}
+}
+
+// The verifier the fake fallback uses must reject a wrong signature, or the
+// tests above prove nothing about the re-signing.
+func TestFallbackVerifierRejectsAWrongSecret(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:9/"+fbBucket+"/prod/k", nil)
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	good := signer.SignV4(*req, fbAK, fbSK, "", fbRegion)
+	good.Host = good.URL.Host
+	if err := verifySigV4(good, fbAK, fbSK, fbRegion); err != nil {
+		t.Fatalf("a correct signature was rejected: %v", err)
+	}
+	bad := signer.SignV4(*req.Clone(context.Background()), fbAK, "not-the-secret", "", fbRegion)
+	bad.Host = bad.URL.Host
+	if err := verifySigV4(bad, fbAK, fbSK, fbRegion); err == nil {
+		t.Fatal("a signature made with the wrong secret was accepted")
+	}
+}
