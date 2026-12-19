@@ -200,6 +200,9 @@ export type BindingRow = {
   envName: string;
   placeholder: string;
   revokedAt: Date | null;
+  /** Set on a fallback key: the env name it stands in for, and its order. */
+  fallbackFor?: string | null;
+  fallbackRank?: number | null;
 };
 
 export type SecretRow = {
@@ -229,6 +232,10 @@ type LeasePayload = {
     onEcho: SecretOnEcho;
     /** Sent only for placeholder mode; a host reads its absence as 'header'. */
     mode?: SecretMode;
+    /** A fallback key: the placeholder it stands in for, and its order. A host
+     *  that predates it arms the binding and never uses it. */
+    fallbackFor?: string;
+    fallbackRank?: number;
     value: string;
   }>;
 };
@@ -453,9 +460,15 @@ export function planLease(input: PlanInput): PlannedItem[] {
     }
 
     const payload: LeasePayload = { sandboxId: rawId, epoch, bindings: [] };
-    for (const b of input.bindings.get(rawId) ?? []) {
+    const rows = input.bindings.get(rawId) ?? [];
+    for (const b of rows) {
       const secret = input.secrets.get(b.secretId);
       if (!bindingEntitled(b, secret, sandbox)) continue;
+      // A fallback with nothing to stand in for is not worth handing out.
+      const first = b.fallbackFor
+        ? rows.find((r) => r.envName === b.fallbackFor && !r.fallbackFor && bindingEntitled(r, input.secrets.get(r.secretId), sandbox))
+        : undefined;
+      if (b.fallbackFor && !first) continue;
       const s = secret as SecretRow;
       const value = input.open(s, b);
       if (value === null) continue;
@@ -491,6 +504,7 @@ export function planLease(input: PlanInput): PlannedItem[] {
         // Omitted for header mode so a header-mode payload stays byte-identical
         // to what every host has always parsed.
         ...(s.mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
+        ...(first ? { fallbackFor: first.placeholder, fallbackRank: b.fallbackRank ?? 0 } : {}),
         value,
       });
     }
