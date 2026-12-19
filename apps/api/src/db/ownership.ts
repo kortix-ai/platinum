@@ -130,7 +130,7 @@ export const REGIONAL_TABLES: ReadonlySet<string> = new Set([
   'cell_states',
   // in-flight create admissions: counted with this region's sandboxes rows
   'sandbox_spawn_admissions',
-  'orphan_backups', 'sandbox_secret_bindings', 'app_deployments',
+  'orphan_backups', 'sandbox_secret_bindings', 'app_deployments', 'app_deployment_logs', 'app_runtime',
   // a browser is its sandbox plus a name: written where the sandbox is
   'browsers',
   // a browser's CAPTCHA solves: with the browser, and with the billing_events they charge

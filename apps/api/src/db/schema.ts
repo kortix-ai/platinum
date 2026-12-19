@@ -865,6 +865,10 @@ export const templates = pgTable('templates', {
   // build meter attributes the build's minutes to this member for per-member
   // caps; the org pays either way.
   createdBy:        text('created_by'),
+  // The app whose release this is (apps/). Not counted in the org's template
+  // quota: the app keeps and deletes its own (apps/worker.ts). Only the apps
+  // rollout can set it, never a request body.
+  appId:            text('app_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
@@ -5347,7 +5351,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime } from '../apps/schema';
 export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.

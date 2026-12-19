@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -31,6 +31,25 @@ export type AppSource =
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
 export type AppEnvValue = { value: string } | { secret: { n: string; c: string } };
 
+export type DeployTrigger = 'create' | 'manual' | 'push' | 'env' | 'rollback';
+export type DeployStepName = 'build' | 'boot' | 'health' | 'switch';
+export type DeployStep = {
+  name: DeployStepName;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'skipped';
+  started_at: string | null;
+  finished_at: string | null;
+};
+export type DeployErrorCode = 'build_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
+export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
+export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+/** The app's shape as a release runs it: editing the app changes the next release, never the live one. */
+export type ReleaseConfig = {
+  port: number; health_path: string; health_allow_auth: boolean;
+  cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
+};
+/** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
+
 // An App = stable identity (app_<ulid>, org-unique slug) + source + env +
 // pointers to the CURRENT live deployment/VM + a stable name-based URL.
 export const apps = pgTable('apps', {
@@ -46,6 +65,9 @@ export const apps = pgTable('apps', {
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
   healthPath: text('health_path').notNull().default('/'),
+  // The health path may answer 401 or 403 and still pass: for an app whose every
+  // path asks for a login. Off, only 2xx and 3xx pass.
+  healthAllowAuth: boolean('health_allow_auth').notNull().default(false),
   cpu: integer('cpu'),
   ramMb: integer('ram_mb'),
   diskGb: integer('disk_gb'),
@@ -55,6 +77,15 @@ export const apps = pgTable('apps', {
   // reaches healthy.
   currentDeploymentId: text('current_deployment_id'),
   currentSandboxId: text('current_sandbox_id'),
+  // The live release's number. The switch moves it forward only, in the same
+  // statement as current_*, so an older deploy can never replace a newer one.
+  currentSeq: integer('current_seq'),
+  // Deploy on push. auto_deploy_hold is why it is paused without the user having
+  // turned it off ('rollback'): the next manual deploy lifts it.
+  autoDeploy: boolean('auto_deploy').notNull().default(true),
+  autoDeployHold: text('auto_deploy_hold'),
+  // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
+  stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   // created | deploying | running | degraded | stopped | failed
   state: text('state').notNull().default('created'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -66,8 +97,9 @@ export const apps = pgTable('apps', {
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 
-// A Deployment = one immutable release. env_snapshot freezes the (decryptable)
-// env at deploy so a rollback restores the exact image+env of that release.
+// A Deployment = one immutable release, and its place in the deploy queue
+// (apps/worker.ts). env_snapshot, build_env and config freeze what it was made
+// from, so a rollback restores that release.
 export const appDeployments = pgTable('app_deployments', {
   id: text('id').primaryKey(),                    // dpl_<ulid>
   appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
@@ -77,14 +109,63 @@ export const appDeployments = pgTable('app_deployments', {
   templateId: text('template_id'),                // built rootfs (null while building)
   sandboxId: text('sandbox_id'),                  // booted VM (null until boot)
   envSnapshot: jsonb('env_snapshot').$type<Record<string, AppEnvValue>>(),
-  // building | booting | healthy | live | superseded | failed
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>(),
+  config: jsonb('config').$type<ReleaseConfig>(), // null on releases from before the column
+  // Fingerprint of everything the build reads. Two releases with the same one
+  // can share a template (an environment change needs no rebuild).
+  buildKey: text('build_key'),
+  // queued | building | booting | checking | live | superseded | failed | cancelled (apps/state.ts)
   status: text('status').notNull().default('building'),
+  trigger: text('trigger').$type<DeployTrigger>().notNull().default('manual'),
+  commit: jsonb('commit').$type<DeployCommit>(),
+  rollbackOf: text('rollback_of'),                // the release this one restores
+  steps: jsonb('steps').$type<DeployStep[]>().notNull().default([]),
+  error: jsonb('error').$type<DeployError>(),
   errorMessage: text('error_message'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   createdBy: text('created_by'),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+  // Set just before the URL moves: from here the deploy cannot be cancelled.
+  switchingAt: timestamp('switching_at', { withTimezone: true }),
+  // When this row next needs work; null = none. A finished release keeps one
+  // until its VM (after the drain) and any template it must give up are deleted.
+  runAt: timestamp('run_at', { withTimezone: true }),
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  attempts: integer('attempts').notNull().default(0),
+  vmRetiredAt: timestamp('vm_retired_at', { withTimezone: true }),
+  templateDeletedAt: timestamp('template_deleted_at', { withTimezone: true }),
 }, (t) => ({
   seqUniq: uniqueIndex('app_deployments_app_seq_uniq').on(t.appId, t.seq),
+  // One deploy of an app at a time, in the database, not in a process.
+  oneActive: uniqueIndex('app_deployments_one_active').on(t.appId).where(sql`${t.status} in ('building', 'booting', 'checking')`),
+  dueIdx: index('app_deployments_due_idx').on(t.runAt).where(sql`${t.runAt} is not null`),
 }));
+
+// What a release printed: its build's output and, when its health check failed,
+// the app's own log. Apart from app_deployments so listing releases never reads
+// it. Bounded per release (apps/log.ts) and dropped with old releases.
+export const appDeploymentLogs = pgTable('app_deployment_logs', {
+  deploymentId: text('deployment_id').primaryKey().references(() => appDeployments.id, { onDelete: 'cascade' }),
+  buildLog: text('build_log').notNull().default(''),
+  appLog: text('app_log'),
+});
+
+// The live VM of an app as last checked (apps/monitor.ts). One row per app,
+// deleted with it; `metrics` is a ring of bounded length, never a growing log.
+export const appRuntime = pgTable('app_runtime', {
+  appId: text('app_id').primaryKey().references(() => apps.id, { onDelete: 'cascade' }),
+  health: text('health').$type<'healthy' | 'unhealthy' | 'unknown'>().notNull().default('unknown'),
+  detail: text('detail'),
+  checkedAt: timestamp('checked_at', { withTimezone: true }),
+  healthySince: timestamp('healthy_since', { withTimezone: true }),
+  unhealthySince: timestamp('unhealthy_since', { withTimezone: true }),
+  // Automatic recoveries since it was last healthy for long, and when the next may run.
+  restarts: integer('restarts').notNull().default(0),
+  nextRestartAt: timestamp('next_restart_at', { withTimezone: true }),
+  metrics: jsonb('metrics').$type<AppMetricPoint[]>().notNull().default([]),
+});
 
 // A reusable git provider connection, per org. Two kinds:
 //   'pat'                      — token_enc = encrypted {pat}
