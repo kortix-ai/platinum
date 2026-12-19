@@ -82,6 +82,9 @@ const (
 	envNetFairGuestPct  = "PT_NET_FAIR_GUEST_PCT"
 	envNetFairFloorMbps = "PT_NET_FAIR_FLOOR_MBPS"
 	envNetFairTxMbps    = "PT_NET_FAIR_TX_MBPS"
+	// envNetFairBatch=1 lets attaches that queue together share one tc run
+	// (fairAttach). Unset, every attach runs tc on its own, as before.
+	envNetFairBatch = "PT_NET_FAIR_BATCH"
 
 	fairTxDev = "pt-fair-tx" // the IFB guest TX is shaped on
 
@@ -330,10 +333,16 @@ var (
 // skip whose link still exists, and drops entries whose link is gone (the
 // orphan-TAP reaper deletes links without teardownTAP). fairMu held.
 func fairLiveIDsLocked(skip string) []uint16 {
+	return fairLiveIDsExceptLocked(map[string]bool{skip: true})
+}
+
+// fairLiveIDsExceptLocked is fairLiveIDsLocked for a set of TAPs to skip: the
+// TAPs of one attach batch. fairMu held.
+func fairLiveIDsExceptLocked(skip map[string]bool) []uint16 {
 	seen := map[uint16]bool{}
 	var ids []uint16
 	for tap, id := range fairTaps {
-		if tap == skip {
+		if skip[tap] {
 			continue
 		}
 		if !fairLinkExists(tap) {
@@ -363,7 +372,19 @@ var fairTapRedirects = func(tap string) bool {
 // RX filter are re-set. A fresh TAP (createTapLink, setupTAPDetached) never has
 // one. fairMu is held across tc so a detach of the same class id (a guest
 // address reused before the old TAP's teardown) cannot delete the classes
-// between this tc run and the bookkeeping below.
+// between a tc run and the bookkeeping after it.
+//
+// Attaches that arrive together go to tc together (group commit). Every attach
+// queues itself, then takes fairMu; whoever holds it runs every queued attach
+// in ONE tc batch, and the others find their answer waiting when they get the
+// lock. One tc process per attach, all serialized on fairMu, is what a burst
+// used to wait for: tc is a fork and exec, ~15 ms on a busy host, so 80
+// restores landing at once queued for up to 1.2 s each in tapup= (Prod OVH
+// pt-us-east-fast-1, a c100, 2026-12-19: tapup p50 583 ms, p90 1,182 ms,
+// against 5 ms before fair sharing). A lone attach is a batch of one and runs
+// exactly as before. Only with PT_NET_FAIR_BATCH=1: otherwise whoever holds
+// fairMu attaches the queued TAPs one tc run each, in queue order, which is
+// what they did before batching.
 func fairAttach(tap, mac string, recovered bool) error {
 	c := fairActive.Load()
 	if c == nil {
@@ -373,12 +394,138 @@ func fairAttach(tap, mac string, recovered bool) error {
 	if err != nil {
 		return err
 	}
-	keepRedirect := recovered && fairTapRedirects(tap)
+	r := &fairAttachReq{tap: tap, mac: mac, id: id, keepRedirect: recovered && fairTapRedirects(tap), done: make(chan error, 1)}
+	fairQueueMu.Lock()
+	fairQueue = append(fairQueue, r)
+	fairQueueMu.Unlock()
 	fairMu.Lock()
 	defer fairMu.Unlock()
+	// A holder of fairMu before us may have taken this attach in its batch: it
+	// answers before it lets go of fairMu, so the answer is here now or never
+	// will be without us.
+	select {
+	case err := <-r.done:
+		return err
+	default:
+	}
+	fairQueueMu.Lock()
+	batch := fairQueue
+	fairQueue = nil
+	fairQueueMu.Unlock()
+	fairAttachBatchLocked(c, batch)
+	return <-r.done
+}
+
+// fairAttachReq is one attach waiting in fairQueue.
+type fairAttachReq struct {
+	tap, mac     string
+	id           uint16
+	keepRedirect bool
+	done         chan error // buffered: the batch answers without waiting
+}
+
+var (
+	// fairQueueMu guards fairQueue, the attaches waiting for fairMu. It is held
+	// only to append or to take the whole queue, never across tc.
+	fairQueueMu sync.Mutex
+	fairQueue   []*fairAttachReq
+)
+
+// fairAttachBatchLocked attaches every request of batch and answers each on its
+// done channel. Admission is per request, in queue order, exactly as one
+// attach after another would decide it; the floor is the one the last admitted
+// guest sets, which is where one-by-one attaches would leave every class. The
+// others are lowered first, then each new guest is added at that floor, so
+// the floors never add up past the budget, not even between two lines. If the
+// batch fails, tc does not say whose line it was: every admitted request is
+// then attached again on its own (fairAttachOneLocked), which answers it with
+// its own error and undoes its own part, as before batching. fairMu held.
+func fairAttachBatchLocked(c *fairShareCfg, batch []*fairAttachReq) {
+	if len(batch) == 1 || !fairBatchOn() {
+		for _, r := range batch {
+			r.done <- fairAttachOneLocked(c, r)
+		}
+		return
+	}
+	skip := make(map[string]bool, len(batch))
+	for _, r := range batch {
+		skip[r.tap] = true
+	}
+	others := fairLiveIDsExceptLocked(skip)
+	ids := make(map[uint16]bool, len(others)+len(batch))
+	for _, o := range others {
+		ids[o] = true
+	}
+	var admitted []*fairAttachReq
+	var floor uint64
+	guests := 0 // n of the last admitted request
+	for _, r := range batch {
+		n := len(ids)
+		if !ids[r.id] {
+			n++
+		}
+		if fairStartupGuests > n {
+			n = fairStartupGuests
+		}
+		f := fairFloorFor(c, n)
+		if f == 0 {
+			r.done <- fmt.Errorf("fair-share: attach %s refused: %d guests cannot each get 1 Mb/s of the %d Mb/s guest budget", r.tap, n, c.GuestMbps)
+			continue
+		}
+		ids[r.id] = true
+		admitted = append(admitted, r)
+		floor, guests = f, n
+	}
+	if len(admitted) == 0 {
+		return
+	}
+	var cmds []string
+	if floor != fairFloorSet {
+		cmds = fairRescaleCmds(c, others, floor)
+		if floor < c.FloorMbps {
+			log.Printf("[host-agent] fair-share: %d guests: floor lowered from %d to %d Mb/s each so all floors fit the %d Mb/s guest budget",
+				guests, c.FloorMbps, floor, c.GuestMbps)
+		}
+	}
+	for _, r := range admitted {
+		tapCmds := fairTapCmds(c, r.tap, r.mac, r.id, floor)
+		if r.keepRedirect {
+			tapCmds = tapCmds[:len(tapCmds)-2]
+		}
+		cmds = append(cmds, tapCmds...)
+	}
+	out, err := tcRun(cmds)
+	if err == nil {
+		for _, r := range admitted {
+			fairTaps[r.tap] = r.id
+		}
+		fairFloorSet = floor
+		for _, r := range admitted {
+			r.done <- nil
+		}
+		return
+	}
+	fairFloorSet = 0 // the batch stopped part way: re-set every floor next time
+	log.Printf("[host-agent] fair-share: a batch of %d attaches failed, attaching them one by one: %v: %s", len(admitted), err, strings.TrimSpace(string(out)))
+	for _, r := range admitted {
+		// The batch may have added this TAP's redirect before it stopped, and a
+		// matchall cannot be replaced: keep one that is there.
+		r.keepRedirect = r.keepRedirect || fairTapRedirects(r.tap)
+		r.done <- fairAttachOneLocked(c, r)
+	}
+}
+
+// fairBatchOn reports PT_NET_FAIR_BATCH=1, read at each batch so a test or an
+// agent restart with the line removed turns it off.
+func fairBatchOn() bool { return strings.TrimSpace(os.Getenv(envNetFairBatch)) == "1" }
+
+// fairAttachOneLocked attaches one TAP on its own: one tc batch for it alone.
+// fairMu held.
+func fairAttachOneLocked(c *fairShareCfg, r *fairAttachReq) error {
 	// Admission. This guest's id joins the others' (a reused id adds none),
 	// and every floor is sized so all of them plus the default class fit the
 	// budget.
+	tap, mac, id := r.tap, r.mac, r.id
 	others := fairLiveIDsLocked(tap)
 	held := false
 	for _, o := range others {
@@ -406,7 +553,7 @@ func fairAttach(tap, mac string, recovered bool) error {
 		}
 	}
 	tapCmds := fairTapCmds(c, tap, mac, id, floor)
-	if keepRedirect {
+	if r.keepRedirect {
 		tapCmds = tapCmds[:len(tapCmds)-2] // the TAP's clsact and redirect are there
 	}
 	if out, err := tcRun(append(cmds, tapCmds...)); err != nil {
