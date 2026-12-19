@@ -116,3 +116,25 @@ def profiles_create_env(ctx):
         code, b, _ = ctx.req("POST", "/v1/sandboxes", {"profile": "no-such-profile"}, retry_503=False)
         if code != 404 or b.get("code") != "profile_not_found":
             raise Fail(f"a create naming a missing profile -> {code}: {str(b)[:160]}")
+
+
+@check("profiles.providers_env", "secrets", kind="correctness", cost="heavy", serial=True)
+def profiles_providers_env(ctx):
+    """A profile's region decides the host its key must reach and the guest's AWS_REGION, and Claude Code on another provider gets that provider's endpoint and no Anthropic key."""
+    mutating(ctx)
+    with granted(ctx, agentProfiles=True), Undo(ctx) as undo:
+        hosts = [f"{s}.eu-west-1.amazonaws.com" for s in ("bedrock-runtime", "bedrock")]
+        regional, v1 = store_key(ctx, undo, "regional", hosts)
+        router, v2 = store_key(ctx, undo, "router", ["openrouter.ai"])
+        gemini, v3 = store_key(ctx, undo, "gemini", ["generativelanguage.googleapis.com"], ["x-goog-api-key", "authorization"])
+        keys = {"amazon-bedrock": regional, "openrouter": router, "google": gemini}
+        code, b, _ = ctx.req("POST", P, {"name": "giga-wrong-region", "keys": keys}, retry_503=False)
+        if code != 409 or b.get("code") != "secret_wrong_host":
+            raise Fail(f"a key that does not reach the default region was taken: {code} {str(b)[:160]}")
+        prof = store_profile(ctx, undo, "providers", keys=keys, provider_settings={"amazon-bedrock": {"region": "eu-west-1"}},
+                             agents={"claude-code": {"provider": "openrouter"}})
+        sid, _ = ctx.create(profile=prof["id"])
+        env = guest_env(ctx, sid, ["AWS_BEARER_TOKEN_BEDROCK", "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"],
+                        {"AWS_REGION": "eu-west-1", "ANTHROPIC_BASE_URL": "https://openrouter.ai/api"}, [v1, v2, v3])
+        if "ANTHROPIC_API_KEY" in env:
+            raise Fail("Claude Code on another provider's endpoint must not be given ANTHROPIC_API_KEY")
