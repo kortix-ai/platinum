@@ -41,7 +41,9 @@ test('the /metrics handler joins its sections with joinMetricsText', async () =>
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
   const handler = src.slice(start, end);
-  expect(handler).toContain('joinMetricsText(');
+  // The three sections go in as separate arguments: one string concatenated
+  // before the join would glue them again.
+  expect(handler).toMatch(/joinMetricsText\(\s*lines\.join\('\\n'\),\s*deprecatedVolumeCalls,\s*runnerText\s*\)/);
   // The concatenation that glued the runners' first line onto a sample.
   expect(handler).not.toMatch(/\.join\('\\n'\)\s*\+\s*runnerText/);
 });
