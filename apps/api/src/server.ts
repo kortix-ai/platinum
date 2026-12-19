@@ -95,6 +95,7 @@ import { secretsRoute } from './api/secrets';
 import { agentProfilesRoute } from './api/agentProfiles';
 import { chatgptLoginRoute } from './api/chatgptLogin';
 import { startChatgptLoginLoops } from './agentProfiles/chatgpt/service';
+import { agentRunsRoute } from './api/agentRuns';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
@@ -2390,6 +2391,8 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 // Volume mounts of a sandbox live in api/volumes.ts; registered first so the
 // /:id/volumes* paths never reach the sandbox catch-alls.
 app.route('/v1/sandboxes', sandboxVolumesRoute);
+// EXPERIMENTAL agent runs (api/agentRuns.ts): 404 unless Platinum Agents and agent profiles are on for the caller.
+app.route('/v1/sandboxes', agentRunsRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 // A volume another region holds, addressed by its id, is forwarded there when the
 // org follows placement (flags.volumes_follow_placement; volumeRegionRouter in
@@ -3628,6 +3631,8 @@ const hiddenApiPrefixes = (): string[] => [
   // or the SDKs yet; /agent-worker is the session sandboxes' machine channel.
   '/v1/agents',
   '/v1/sessions',
+  // Agent runs (api/agentRuns.ts): behind the same grant plus flags.agent_profiles.
+  '/v1/sandboxes/{id}/agent-runs',
   '/agent-worker',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.

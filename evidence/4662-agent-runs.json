@@ -1,0 +1,128 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "agent-runs",
+  "pr": 4662,
+  "commit": "700b2f764b0bc6e12a8afb3b466c62ecdc0f1fbe",
+  "claim": "Claude Code, Codex, OpenCode and PI run in a sandbox over the API, off by default: a run starts in 103 to 135 ms and takes a message while it works.",
+  "metrics": [
+    {
+      "name": "coding agents whose run completes over the sandbox API",
+      "unit": "agents",
+      "before": 0,
+      "after": 4,
+      "n_before": 4,
+      "n_after": 4,
+      "where": "dev",
+      "source": "before: POST /v1/sandboxes/:id/agent-runs for each of the four agents on https://api-dev.platinum.dev, which does not have this change: 404 each time. after: cd apps/api && bun test src/agentRuns/agentRuns.live.test.ts against Dev sandboxes: claude-code, codex, opencode and pi each ended 'completed'"
+    },
+    {
+      "name": "agent run start call, Claude Code",
+      "unit": "ms",
+      "after": 135,
+      "n_after": 1,
+      "where": "dev",
+      "source": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts: '[live] claude-code: start 135 ms, first tool call 1915 ms, done 6421 ms'"
+    },
+    {
+      "name": "agent run start call, Codex",
+      "unit": "ms",
+      "after": 112,
+      "n_after": 1,
+      "where": "dev",
+      "source": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts: '[live] codex: start 112 ms, first tool call 2561 ms, done 6616 ms'"
+    },
+    {
+      "name": "agent run start call, OpenCode",
+      "unit": "ms",
+      "after": 105,
+      "n_after": 1,
+      "where": "dev",
+      "source": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts: '[live] opencode: start 105 ms, first tool call 7186 ms, done 17458 ms'"
+    },
+    {
+      "name": "agent run start call, PI",
+      "unit": "ms",
+      "after": 103,
+      "n_after": 1,
+      "where": "dev",
+      "source": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts: '[live] pi: start 103 ms, first tool call 1251 ms, done 5568 ms'"
+    },
+    {
+      "name": "env names of a sandbox created with a profile that reach the provider as the stored key",
+      "unit": "env names",
+      "after": 3,
+      "n_after": 3,
+      "where": "local",
+      "source": "a private control plane and KVM host built from this commit (infra/compose/setup.sh --build, the served /install.sh) in a throwaway Dev sandbox: POST /v1/sandboxes {template: pt-agents, profile: default}, then env and curl in the guest. ANTHROPIC_API_KEY, OPENAI_API_KEY and CODEX_API_KEY each held a pt_secret_ value; OpenAI's 401 named the stored key's last 4 characters"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_agent_runs.py::agents.run_steer",
+      "kind": "giga",
+      "command": "python3 -I verify/giga/giga.py run --target rig --check agents.run_steer; target: a private control plane and KVM host built from this commit in a throwaway Dev sandbox, pt-agents resolved by name. PASS 62.8 s, run 20261219T001656-870bd1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/agentRuns/agentRuns.int.test.ts::a run whose process is killed is reported failed, and its stream ends",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/agentRuns/agentRuns.int.test.ts (DATABASE_URL: a scratch Postgres migrated with bun run db:migrate); 14 pass, 0 fail, the four real CLIs on the PATH",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with getRun returning the stored state without looking for the run's process, the stream of the killed run never ended: the test timed out after 30000 ms (0 pass, 1 fail). Re-run at 700b2f764b0b"
+    },
+    {
+      "id": "apps/api/src/agentRuns/agentRuns.live.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/agent-runs.test.ts and packages/sdk-py/tests/test_agent_runs.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/agent-runs.test.ts; cd packages/sdk-py && python -m pytest tests/test_agent_runs.py; ./verify/sdk-parity.sh",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "700b2f764b0bc6e12a8afb3b466c62ecdc0f1fbe",
+      "result": "pass",
+      "detail": "5 of 5 on one Dev sandbox built from the pt-agents image: each of the four agents took a message mid-run and completed with every event numbered without a gap; a cancel left none of the agent's commands running.",
+      "source": "cd apps/api && PT_AGENTS_LIVE_API=https://api-dev.platinum.dev PT_AGENTS_LIVE_KEY_FILE=... bun test src/agentRuns/agentRuns.live.test.ts"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "700b2f764b0bc6e12a8afb3b466c62ecdc0f1fbe",
+      "result": "pass",
+      "detail": "Secrets attached under the 3 env names a profile uses: the guest held 3 pt_secret_ values and 0 stored keys. OpenAI's 401 named the stored key (***CDX7); an unattached pt_secret_ value came back as pt_secre***0000. Anthropic answers both alike, so an endpoint of ours compared hashes: the stored key arrived for all 3. Claude Code and Codex ran through the proxy on a scripted model: start, steer, exact resume, cancel.",
+      "source": "this commit's agent-runs routes on a dev box over https://api-dev.platinum.dev sandboxes; curl and the agent CLIs in the guest"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate",
+      "why": "a draft PR on an unmerged feature branch; the gate runs on the release that carries it"
+    },
+    {
+      "what": "a run answered by a real model",
+      "why": "every model answer came from the scripted endpoint of fakeModel.fixture.mjs; no working provider key was used"
+    },
+    {
+      "what": "agent profiles and agent runs on the shared Dev deployment",
+      "why": "its control plane runs main, which has neither; the private rig ran both from this commit instead"
+    },
+    {
+      "what": "a ChatGPT login and the switch to a provider's next key on a real host",
+      "why": "no ChatGPT account and no exhausted provider key was available; both have integration and host-agent tests in PR 4660 and PR 4661"
+    }
+  ],
+  "rollback": "Turn the agents switch off for the organization (PATCH /internal/admin/org-overrides/:org_id with {\"unset\": [\"agents\"]}): every agent-runs route answers 404. Or revert the commit; there is no migration.",
+  "links": [
+    "docs/internal/agent-runs.md"
+  ]
+}
