@@ -13,6 +13,7 @@ const actualConfig = await import('../config');
 mock.module('../config', () => ({
   ...actualConfig,
   cfgBool: (k: string) => (k === actualConfig.K.APPS_ENABLED ? true : actualConfig.cfgBool(k as any)),
+  appsEnabled: () => true,
 }));
 const deploys: string[] = [];
 const actualRollout = await import('../apps/rollout');
