@@ -338,7 +338,7 @@ def serial_pool(checks, target, run_id, width, walls_path=None):
 # and bulk_writes_read_back's writers, template.delete_during_materialize's aimed window, capacity.org_ram_overcommit,
 # startkind.*under_host_load, placement.*burst*, template.stateful_burst_restore); browser templates recaptured under
 # every browser (proxy_prestart, dense_template_clone); two creates restored from one host's image (humanoid_day);
-# what every create of the org reads (browsers.vcpu4's caps, sandbox.org_default_pool, sandbox.warm_pool_claim,
+# what every create of the org reads (browsers.vcpu4's caps, sandbox.org_default_pool, sandbox.warm_pool_claim, sandbox.warm_pool_batch_claim,
 # browsers.region_default's placement.regions); the org's exact totals (sandbox.delete_answer_frees_pool); the org
 # write limiter (sandbox.delete_*_tail_burst, compat.own_clients_core_flow, workers.*); compat's own browser flags.
 # Gates of 2026-12-13 (six): the heavy run took 60-63 min, 40 of them one check at a time, 59 checks in no list.

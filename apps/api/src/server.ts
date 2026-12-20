@@ -2888,6 +2888,8 @@ app.get('/metrics', async (c) => {
   const gateBatches = {
     admit: (await import('./spawnInflightGate')).admitBatchCounters(),
     reserve: (await import('./scheduler')).reservationBatchCounters(),
+    // flags.sandbox_pool_batch_claim (sandboxPool.ts claimBatch): the warm pool's claims, same families.
+    pool_claim: (await import('./sandboxPool')).claimBatchCounters(),
   };
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
@@ -3244,18 +3246,22 @@ app.get('/metrics', async (c) => {
     `# TYPE platinum_create_gate_batches_total counter`,
     `platinum_create_gate_batches_total{gate="admit"} ${gateBatches.admit.batches}`,
     `platinum_create_gate_batches_total{gate="reserve"} ${gateBatches.reserve.batches}`,
+    `platinum_create_gate_batches_total{gate="pool_claim"} ${gateBatches.pool_claim.batches}`,
     `# HELP platinum_create_gate_batched_total Gates those batches carried, one per create, by gate.`,
     `# TYPE platinum_create_gate_batched_total counter`,
     `platinum_create_gate_batched_total{gate="admit"} ${gateBatches.admit.items}`,
     `platinum_create_gate_batched_total{gate="reserve"} ${gateBatches.reserve.items}`,
+    `platinum_create_gate_batched_total{gate="pool_claim"} ${gateBatches.pool_claim.items}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
     `platinum_create_gate_batch_failures_total{gate="reserve"} ${gateBatches.reserve.failures}`,
+    `platinum_create_gate_batch_failures_total{gate="pool_claim"} ${gateBatches.pool_claim.failures}`,
     `# HELP platinum_create_gate_batch_stalls_total Batches still unanswered after 3 s, which then stopped holding their org's or host's in-flight slot, by gate.`,
     `# TYPE platinum_create_gate_batch_stalls_total counter`,
     `platinum_create_gate_batch_stalls_total{gate="admit"} ${gateBatches.admit.stalls}`,
     `platinum_create_gate_batch_stalls_total{gate="reserve"} ${gateBatches.reserve.stalls}`,
+    `platinum_create_gate_batch_stalls_total{gate="pool_claim"} ${gateBatches.pool_claim.stalls}`,
     // The refusal brake. `unbraked` climbing means the delayed set hit its bound
     // and refusals are being answered at full speed again — the condition under
     // which the shed was measured to amplify into an OOM.
