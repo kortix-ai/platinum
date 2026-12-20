@@ -665,6 +665,18 @@ func fairShareStartup() {
 		}
 		return
 	}
+	// Start from fresh host qdiscs. The ones an earlier run left hold a class,
+	// a fq_codel and a filter for every guest that went away without a detach
+	// this agent could see (one gone while it was down, a TAP replaced under a
+	// name the map still held): fairShareDetachTap only deletes what fairTaps
+	// knows. Nothing ever removed them, and every tc change on those devices
+	// pays for them: prod pt-us-east-fast-1 on 2026-12-20 held 5,292 RX and
+	// 4,786 TX classes for 3 live guests, and a 100-create burst's tapup= was
+	// p50 461 / p90 646 ms there against 3 ms on a host without sharing. The
+	// recovered guests are attached again just below.
+	if rx, tx := fairResetHostQdiscs(); rx+tx > 0 {
+		log.Printf("[host-agent] fair-share: started from fresh host qdiscs (dropped %d RX and %d TX classes an earlier run left)", rx, tx)
+	}
 	if err := fairShareInstallHost(c); err != nil {
 		log.Printf("[host-agent] WARN fair-share: %v: sharing stays OFF, guests keep %s", err, envVMNetMbps)
 		return
@@ -829,6 +841,29 @@ var fairRemoveRxRoot = func() {
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), fmt.Sprintf("htb %d:", fairRxMajor)) {
 		exec.Command("tc", "qdisc", "del", "dev", bridgeName, "root").Run()
 	}
+}
+
+// fairResetHostQdiscs deletes both fair-share roots, each only if it is ours,
+// and reports how many classes each held. It keeps the IFB: a live guest's TAP
+// redirects into it, and its root comes back with fairShareInstallHost. A var
+// for tests.
+var fairResetHostQdiscs = func() (rx, tx int) {
+	del := func(dev string, major int) int {
+		if !strings.Contains(tcShow("qdisc", "show", "dev", dev, "root"), fmt.Sprintf("htb %d:", major)) {
+			return 0
+		}
+		n := strings.Count(tcShow("class", "show", "dev", dev), "class htb ")
+		if out, err := exec.Command("tc", "qdisc", "del", "dev", dev, "root").CombinedOutput(); err != nil {
+			log.Printf("[host-agent] WARN fair-share: tc qdisc del dev %s root: %v: %s", dev, err, strings.TrimSpace(string(out)))
+			return 0
+		}
+		return n
+	}
+	rx = del(bridgeName, fairRxMajor)
+	if fairLinkExists(fairTxDev) {
+		tx = del(fairTxDev, fairTxMajor)
+	}
+	return rx, tx
 }
 
 // fairRemoveHost deletes the RX root and the IFB. A var for tests.
