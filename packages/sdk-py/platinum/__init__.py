@@ -547,6 +547,8 @@ class Platinum:
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
         self.volumes = _Volumes(self)
+        #: Apps: long-running services built from a repository or an image. See :class:`AppsAPI`.
+        self.apps = AppsAPI(self)
 
     def __enter__(self) -> "Platinum":
         return self
@@ -4402,6 +4404,11 @@ from ._volumes import (  # noqa: E402
     SandboxVolume, Volume, VolumeListing, VolumeMountSpec, VolumeUploader,
     _SandboxVolumes, _Volumes, serialize_volume_mounts,
 )
+
+# ── apps ────────────────────────────────────────────────────────────────────
+from ._apps import AppConnectionsAPI, AppDomainsAPI, AppsAPI, AppVolumes  # noqa: E402
+
+__all__ += ["AppsAPI", "AppDomainsAPI", "AppConnectionsAPI", "AppVolumes"]
 
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this

@@ -120,8 +120,10 @@ from ._volumes import (
     _AsyncVolumes,
     serialize_volume_mounts,
 )
+from ._apps import AsyncAppConnectionsAPI, AsyncAppDomainsAPI, AsyncAppsAPI
 
-__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncSandboxVolume"]
+__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncSandboxVolume",
+           "AsyncAppsAPI", "AsyncAppDomainsAPI", "AsyncAppConnectionsAPI"]
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -203,6 +205,7 @@ class AsyncPlatinum:
         self.runners = _AsyncRunners(self)
         self.auth = _AsyncAuth(self)
         self.volumes = _AsyncVolumes(self)
+        self.apps = AsyncAppsAPI(self)
 
     async def __aenter__(self) -> "AsyncPlatinum":
         return self
