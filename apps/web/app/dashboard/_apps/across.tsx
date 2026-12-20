@@ -11,14 +11,14 @@ import { appsHref, deploymentState, durationOf, errText, fmtDuration, isActive, 
 import { Ago, Blank, CommitMeta, go, LoadError, StaleNote, StatusIcon, Trigger, useApps, useAppsRoute, useConnectGithub, useLive, useNow } from './parts';
 import { RowsSkeleton } from './AppsTab';
 
-const PAGES: Array<[Extract<AppsRoute, { page: 'list' | 'deployments' | 'github' }>, string]> = [
-  [{ page: 'list' }, 'All apps'], [{ page: 'deployments' }, 'Deployments'], [{ page: 'github' }, 'GitHub'],
+const PAGES: Array<[Extract<AppsRoute, { page: 'list' | 'deployments' }>, string]> = [
+  [{ page: 'list' }, 'All apps'], [{ page: 'deployments' }, 'Deployments'],
 ];
 
 /** The rows under Apps in the sidebar (shell.tsx). The address is the state, so they cannot disagree with the page. */
 export function AppsSubnav({ active }: { active: boolean }) {
   const { page } = useAppsRoute();
-  const here = page === 'deployments' || page === 'github' ? page : 'list';
+  const here = page === 'deployments' ? page : 'list';
   return (
     <ul className="dx-rail-sub" aria-label="Apps">
       {PAGES.map(([r, label]) => (
@@ -66,6 +66,7 @@ export function AllDeployments() {
   );
 }
 
+/** Opened from the source fields (source-fields.tsx): set up once, so it has no row in the sidebar. */
 export function GithubAccounts() {
   const { api, ui } = useApps();
   const { conns, installable, error, load, connect } = useConnectGithub();

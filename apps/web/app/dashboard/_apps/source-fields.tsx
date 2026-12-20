@@ -9,8 +9,8 @@ import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Combobox } from '@/components/ui/combobox';
 import { Field, Input } from '@/components/ui/field';
-import { errText, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
-import { useApps, useConnectGithub } from './parts';
+import { appsHref, errText, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
+import { LinkButton, useApps, useConnectGithub } from './parts';
 
 export type SourceForm = { kind: 'git' | 'image'; repo: string; ref: string; subdir: string; dockerfile: string; connection: string; token: string; hasToken: boolean; image: string };
 
@@ -90,10 +90,11 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
       </div>
       {!form.connection && priv && <Field label="Access token" help="Needs read access to the repository’s contents. Stored encrypted and used only to clone.">
         <Input type="password" value={form.token} placeholder={form.hasToken ? 'Stored. Leave empty to keep it.' : 'github_pat_…'} autoComplete="off" onChange={(e) => onChange({ token: e.target.value })} /></Field>}
-      {(!form.connection && !priv || installable) && (
+      {(!form.connection && !priv || installable || !!conns?.length) && (
         <div className="flex flex-wrap items-center gap-2">
           {installable && <Button size="sm" onClick={connect}><GithubMark size={14} />{conns?.length ? 'Connect another account' : 'Connect GitHub'}</Button>}
           {!form.connection && !priv && <Button size="sm" variant="ghost" onClick={() => setPriv(true)}>Private repository</Button>}
+          {!!conns?.length && <LinkButton size="sm" variant="ghost" href={appsHref({ page: 'github' })}>Manage accounts</LinkButton>}
         </div>
       )}
     </>

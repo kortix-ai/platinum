@@ -3,7 +3,7 @@
   "feature": "apps-sidebar",
   "pr": 4692,
   "commit": "f702bb269223343cf7ac89ba51d83afbe3bf6be1",
-  "claim": "Apps has its own pages in the sidebar: every app's deployments in 1 list, and the connected GitHub accounts.",
+  "claim": "Every app's deployments are in 1 list, under Apps in the sidebar, and the connected GitHub accounts have a page, opened from the repository fields.",
   "metrics": [
     {
       "name": "apps whose deployments one request lists",
