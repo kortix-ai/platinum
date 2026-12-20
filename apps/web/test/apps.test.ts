@@ -14,7 +14,7 @@ const states = (x: Deployment) => stepsOf(x).map((s) => s.status);
 
 describe('addresses', () => {
   test('every page reads back from its own address', () => {
-    const routes: AppsRoute[] = [{ page: 'list' }, { page: 'new' }, { page: 'app', id: 'app_1', tab: 'overview' }, { page: 'app', id: 'app_1', tab: 'logs' }, { page: 'deployment', id: 'app_1', deployment: 'dpl_2' }];
+    const routes: AppsRoute[] = [{ page: 'list' }, { page: 'new' }, { page: 'deployments' }, { page: 'github' }, { page: 'app', id: 'app_1', tab: 'overview' }, { page: 'app', id: 'app_1', tab: 'logs' }, { page: 'deployment', id: 'app_1', deployment: 'dpl_2' }];
     for (const r of routes) { assert.deepEqual(parseAppsHash(appsHref(r)), r); assert.equal(hashTab(appsHref(r)), 'apps'); }
     assert.deepEqual(parseAppsHash('#apps/app_1/nope'), { page: 'app', id: 'app_1', tab: 'overview' });
   });

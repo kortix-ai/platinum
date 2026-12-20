@@ -10,6 +10,7 @@ import { Skeleton } from '@/components/ui/feedback';
 import { appsHref, sourceLabel, type App } from '@/lib/apps';
 import { Ago, AppsProvider, AppUrl, Blank, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, useApps, useAppsRoute, useLive, type Ctx } from './parts';
 import { AppPage } from './app-page';
+import { AllDeployments, GithubAccounts } from './across';
 import { FirstRun } from './first-run';
 import { NewApp } from './new-app';
 import './apps.css';
@@ -22,7 +23,7 @@ export function AppsTab({ api, ui, login }: Ctx & { login: string }) {
   useEffect(() => { document.querySelector('.dx-main')?.scrollTo(0, 0); }, [where]);
   return (
     <AppsProvider value={{ api, ui }}>
-      {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : <AppPage key={route.id} route={route} />}
+      {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : route.page === 'deployments' ? <AllDeployments /> : route.page === 'github' ? <GithubAccounts /> : <AppPage key={route.id} route={route} />}
     </AppsProvider>
   );
 }

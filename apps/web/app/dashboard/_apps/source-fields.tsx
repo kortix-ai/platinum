@@ -3,14 +3,14 @@
 // Where an app's code comes from: a repository (from a connected GitHub account, or by URL) or a Docker image. New app
 // and Settings share these fields.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { GithubMark } from '@/components/github-mark';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Combobox } from '@/components/ui/combobox';
 import { Field, Input } from '@/components/ui/field';
 import { errText, imageProblem, normalizeRepo, repoLooksValid, type AppSource } from '@/lib/apps';
-import { useApps } from './parts';
+import { useApps, useConnectGithub } from './parts';
 
 export type SourceForm = { kind: 'git' | 'image'; repo: string; ref: string; subdir: string; dockerfile: string; connection: string; token: string; hasToken: boolean; image: string };
 
@@ -31,22 +31,20 @@ export function sourceProblem(f: SourceForm): string | null {
   return !f.repo.trim() ? 'Choose a repository.' : repoLooksValid(f.repo) ? null : 'Enter a repository like https://github.com/owner/repo.';
 }
 
-type Connection = { id: string; kind: string; name?: string; account_login?: string };
 type Repo = { full_name: string; private: boolean; default_branch?: string; clone_url?: string };
 const sameRepo = (a: string, b: string) => a.replace(/\.git$/, '').toLowerCase() === b.replace(/\.git$/, '').toLowerCase();
 
 export function SourceFields({ form, onChange, showErrors }: { form: SourceForm; onChange: (patch: Partial<SourceForm>) => void; showErrors?: boolean }) {
-  const { api, ui } = useApps();
-  const [conns, setConns] = useState<Connection[] | null>(null);
-  const [installable, setInstallable] = useState(false);
+  const { api } = useApps();
+  const { conns, installable, connect: openGithub } = useConnectGithub(form.kind === 'git');
   const [repos, setRepos] = useState<{ of: string; rows: Repo[]; error?: string } | null>(null);
   const [priv, setPriv] = useState(form.hasToken);
   const latest = useRef({ form, onChange });
   latest.current = { form, onChange };
+  const defaulted = useRef(false);
 
-  const load = useCallback(() => api.get('/v1/apps/connections', { quiet: true }).then((r: any) => { setInstallable(!!r?.github_app?.configured); setConns(r?.connections ?? []); return r?.connections ?? []; }).catch(() => { setConns([]); return []; }), [api]);
   // A connected account is the better default than typing a URL, so a blank form starts on the first one.
-  useEffect(() => { if (form.kind === 'git' && !conns) load().then((c: Connection[]) => { const l = latest.current; if (c.length && !l.form.repo && !l.form.connection) l.onChange({ connection: c[0].id }); }); }, [form.kind]);
+  useEffect(() => { const l = latest.current; if (conns?.length && !l.form.repo && !l.form.connection && !defaulted.current) { defaulted.current = true; l.onChange({ connection: conns[0].id }); } }, [conns]);
   useEffect(() => {
     const of = form.connection;
     if (form.kind !== 'git' || !of) return;
@@ -55,22 +53,7 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
     return () => { dead = true; };
   }, [form.kind, form.connection]);
 
-  const poll = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
-  useEffect(() => () => clearInterval(poll.current), []);
-  const connect = async () => {
-    try {
-      const r = await api.get('/v1/apps/github/install', { quiet: true });
-      if (!r?.url) return;
-      window.open(r.url, 'gh-connect', 'width=1020,height=720');
-      const had = conns?.length ?? 0, until = Date.now() + 3 * 60_000;
-      clearInterval(poll.current);
-      poll.current = setInterval(async () => {   // the popup finishes on GitHub: the new account shows up here
-        const c: Connection[] = await load();
-        if (c.length > had) onChange({ connection: c[0].id, repo: '', ref: '' });
-        if (c.length > had || Date.now() > until) clearInterval(poll.current);
-      }, 2000);
-    } catch (e) { ui.toast.error(errText(e)); }
-  };
+  const connect = () => openGithub((c) => onChange({ connection: c.id, repo: '', ref: '' }));
 
   if (form.kind === 'image') {
     const bad = imageProblem(form.image);

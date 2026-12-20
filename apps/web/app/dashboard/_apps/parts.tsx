@@ -133,6 +133,44 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
 }
 export type AppActions = ReturnType<typeof useAppActions>;
 
+/* ── GitHub accounts ──────────────────────────────────────────────────────── */
+
+export type Connection = { id: string; kind: string; name?: string; account_login?: string };
+
+/** The connected GitHub accounts (null until loaded, or while `on` is false), and the way to connect one more. */
+export function useConnectGithub(on = true) {
+  const { api, ui } = useApps();
+  const [conns, setConns] = useState<Connection[] | null>(null);
+  const [installable, setInstallable] = useState(false);
+  const [error, setError] = useState<any>(null);
+  const poll = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  const load = useCallback(async (): Promise<Connection[]> => {
+    try {
+      const r = await api.get('/v1/apps/connections', { quiet: true });
+      setInstallable(!!r?.github_app?.configured); setConns(r?.connections ?? []); setError(null);
+      return r?.connections ?? [];
+    } catch (e) { setError(e); return []; }
+  }, [api]);
+  useEffect(() => { if (on) load(); }, [on, load]);
+  useEffect(() => () => clearInterval(poll.current), []);
+  /** Opens GitHub in a popup; `then` gets the new account, which shows up here when the popup finishes. */
+  const connect = async (then?: (c: Connection) => void) => {
+    try {
+      const r = await api.get('/v1/apps/github/install', { quiet: true });
+      if (!r?.url) return;
+      window.open(r.url, 'gh-connect', 'width=1020,height=720');
+      const had = new Set((conns ?? []).map((c) => c.id)), until = Date.now() + 3 * 60_000;
+      clearInterval(poll.current);
+      poll.current = setInterval(async () => {
+        const fresh = (await load()).find((c) => !had.has(c.id));
+        if (fresh) then?.(fresh);
+        if (fresh || Date.now() > until) clearInterval(poll.current);
+      }, 2000);
+    } catch (e) { ui.toast.error(errText(e)); }
+  };
+  return { conns, installable, error, load, connect };
+}
+
 /* ── small pieces ─────────────────────────────────────────────────────────── */
 
 /** A link that looks like a button. */

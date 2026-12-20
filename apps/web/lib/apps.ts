@@ -36,12 +36,15 @@ export type App = {
   git_webhook?: { path: string; secret: string | null } | null;
 };
 
-/* ── URLs: #apps, #apps/new, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+/** A release in the list of every app's: the API says which app it is of. */
+export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name' | 'state'> };
+
+/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
 export const APP_TABS = ['overview', 'deployments', 'logs', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
 export type AppsRoute =
-  | { page: 'list' } | { page: 'new' }
+  | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
   | { page: 'app'; id: string; tab: AppTab }
   | { page: 'deployment'; id: string; deployment: string };
 
@@ -51,14 +54,14 @@ export const hashTab = (hash: string): string => hash.replace(/^#/, '').split('/
 export function parseAppsHash(hash: string): AppsRoute {
   const [, id, tab, sub] = hash.replace(/^#/, '').split('/').map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
   if (!id) return { page: 'list' };
-  if (id === 'new') return { page: 'new' };
+  if (id === 'new' || id === 'deployments' || id === 'github') return { page: id };
   if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
   return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
 }
 
 export function appsHref(r: AppsRoute): string {
   if (r.page === 'list') return '#apps';
-  if (r.page === 'new') return '#apps/new';
+  if (r.page === 'new' || r.page === 'deployments' || r.page === 'github') return `#apps/${r.page}`;
   const base = `#apps/${encodeURIComponent(r.id)}`;
   if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
   return r.tab === 'overview' ? base : `${base}/${r.tab}`;

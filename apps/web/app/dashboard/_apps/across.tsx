@@ -1,0 +1,104 @@
+'use client';
+
+// What is about every app rather than one of them: the pages under Apps in the sidebar. What belongs to one app
+// (its logs, variables, settings) stays in that app's tabs.
+
+import { useState } from 'react';
+import { GitCommit } from '@phosphor-icons/react';
+import { GithubMark } from '@/components/github-mark';
+import { Button } from '@/components/ui/button';
+import { appsHref, deploymentState, durationOf, errText, fmtDuration, isActive, releaseTitle, type AppDeployment, type AppsRoute } from '@/lib/apps';
+import { Ago, Blank, CommitMeta, go, LoadError, StaleNote, StatusIcon, Trigger, useApps, useAppsRoute, useConnectGithub, useLive, useNow } from './parts';
+import { RowsSkeleton } from './AppsTab';
+
+const PAGES: Array<[Extract<AppsRoute, { page: 'list' | 'deployments' | 'github' }>, string]> = [
+  [{ page: 'list' }, 'All apps'], [{ page: 'deployments' }, 'Deployments'], [{ page: 'github' }, 'GitHub'],
+];
+
+/** The rows under Apps in the sidebar (shell.tsx). The address is the state, so they cannot disagree with the page. */
+export function AppsSubnav({ active }: { active: boolean }) {
+  const { page } = useAppsRoute();
+  const here = page === 'deployments' || page === 'github' ? page : 'list';
+  return (
+    <ul className="dx-rail-sub" aria-label="Apps">
+      {PAGES.map(([r, label]) => (
+        <li key={r.page}>
+          <button type="button" className="dx-rail-subitem" aria-current={active && here === r.page ? 'page' : undefined} onClick={() => go(appsHref(r))}>
+            <span className="dx-rail-label">{label}</span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function AllDeployments() {
+  const { api } = useApps();
+  const { data, error, reload } = useLive<AppDeployment[]>('all-deployments', async () => { const r = await api.get('/v1/apps/deployments', { quiet: true }); return Array.isArray(r) ? r : []; },
+    (rows) => rows?.some((d) => isActive(d.status)) ? 4000 : 20_000);
+  const now = useNow(!!data?.some((d) => isActive(d.status)));
+  if (!data) return error ? <LoadError what="the deployments" error={error} retry={reload} /> : <RowsSkeleton />;
+  return (
+    <>
+      {error && <StaleNote error={error} retry={reload} />}
+      {!data.length ? <Blank icon={<GitCommit size={28} />} title="No deployments yet" /> : (
+        <ul className="ap-rows" aria-label="Deployments">
+          {data.map((d) => {
+            const serving = d.app.state !== 'stopped';
+            return (
+              <li key={d.id} className="ap-row ap-row-dpl">
+                <StatusIcon d={d} serving={serving} />
+                <span className="ap-row-main">
+                  <a className="ap-row-link" href={appsHref({ page: 'deployment', id: d.app.id, deployment: d.id })}>{d.app.name || d.app.slug}</a>
+                  <span className="ap-meta"><span className="tabular-nums">#{d.seq}</span><span className="truncate">{releaseTitle(d)}</span><CommitMeta d={d} link={false} /></span>
+                </span>
+                <span className="ap-row-state">{deploymentState(d, serving).label}</span>
+                <span className="ap-row-trigger ap-meta"><Trigger name={d.trigger} /></span>
+                <span className="ap-row-time tabular-nums">{fmtDuration(durationOf(d, now))}</span>
+                <span className="ap-row-age"><Ago at={d.createdAt} /></span>
+                <span className="ap-row-act" />
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </>
+  );
+}
+
+export function GithubAccounts() {
+  const { api, ui } = useApps();
+  const { conns, installable, error, load, connect } = useConnectGithub();
+  const [busy, setBusy] = useState('');
+  const remove = async (id: string, name: string) => {
+    if (!await ui.confirm({ title: `Remove ${name}?`, body: 'Apps that deploy from its private repositories stay up but cannot deploy again until you choose another account.', confirmLabel: 'Remove' })) return;
+    setBusy(id);
+    try { await api.del(`/v1/apps/connections/${id}`, { quiet: true }); } catch (e) { ui.toast.error(errText(e)); }
+    await load();
+    setBusy('');
+  };
+  if (!conns) return error ? <LoadError what="your GitHub accounts" error={error} retry={load} /> : <RowsSkeleton rows={2} />;
+  const button = installable && <Button variant="accent" onClick={() => connect()}><GithubMark size={14} />{conns.length ? 'Connect another account' : 'Connect GitHub'}</Button>;
+  if (!conns.length) {
+    return <Blank icon={<GithubMark size={28} />} title="No GitHub account connected" action={button}>
+      {installable ? 'Connect one to pick from your repositories, private ones too.' : 'Public repositories deploy by URL. For a private one, add an access token when you create the app.'}</Blank>;
+  }
+  return (
+    <>
+      {button && <div className="mb-4 flex justify-end">{button}</div>}
+      <ul className="ap-rows" aria-label="GitHub accounts">
+        {conns.map((c) => {
+          const name = c.account_login || c.name || 'GitHub';
+          return (
+            <li key={c.id} className="ap-row flex items-center gap-3">
+              <GithubMark size={18} />
+              <span className="ap-row-main flex-1">{name}</span>
+              <span className="ap-meta">{c.kind === 'pat' ? 'Access token' : 'GitHub App'}</span>
+              <Button size="sm" variant="ghost" disabled={busy === c.id} aria-label={`Remove ${name}`} onClick={() => remove(c.id, name)}>Remove</Button>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
