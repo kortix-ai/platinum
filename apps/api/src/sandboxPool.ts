@@ -27,7 +27,8 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { regionState } from './db/schema';
-import { cfgJson, K, orgDefaultPool, orgPoolLimits, sandboxPoolWindowsError } from './config';
+import { cfgJson, K, orgDefaultPool, orgPoolLimits, sandboxPoolBatchClaimEnabled, sandboxPoolWindowsError } from './config';
+import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected } from './gateBatch';
 import type { RegionRoom } from './browsers/poolCapacity';
 import { PT_REGION } from './cpRegion';
 import { refuseWhen, refusalDetail, pipelinedTransaction } from './db/pipeline';
@@ -374,6 +375,15 @@ export type ClaimedRoute = {
  * sandbox and neither waits.
  */
 export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFields): Promise<Claimed | null> {
+  // flags.sandbox_pool_batch_claim: an unnamed claim goes through the org's bucket batcher, so a burst's claims
+  // share transactions instead of queueing one by one on the admission lock (claimBatch). A named claim takes
+  // the lock first (see claimOne), so it never batches.
+  if (!f.name && sandboxPoolBatchClaimEnabled(orgId)) return claimBatcher.submit(`${orgId} ${key}`, { orgId, key, f });
+  return claimOne(orgId, key, f);
+}
+
+/** One claim in its own transaction (claimPooledSandbox, as it was before batching). */
+async function claimOne(orgId: string, key: string, f: ClaimFields): Promise<Claimed | null> {
   const now = new Date().toISOString();
   const lock = sql`SELECT pg_advisory_xact_lock(hashtext(${'sbx-admit:' + orgId}))`;
   // The caller's metadata over the fill's own (its reserved keys stay), the pool marks off. A name another
@@ -452,6 +462,116 @@ export async function claimPooledSandbox(orgId: string, key: string, f: ClaimFie
   }
 }
 type SQL = ReturnType<typeof sql>;
+
+/** The most claims one batch transaction carries. */
+export const CLAIM_BATCH_MAX = 32;
+type ClaimReq = { orgId: string; key: string; f: ClaimFields };
+
+/**
+ * flags.sandbox_pool_batch_claim. A claim's room check takes the org's admission lock and holds it through its
+ * COMMIT, so the claims of a burst ran one after another at the database's commit latency: prod us-east
+ * 2026-12-20, 100 creates at once all served from a ready window, pool_claim= p50 707 / p90 895 ms against
+ * ~165 ms alone. Claims of one org and bucket fly at most 2 at a time (gateBatch.ts KeyedBatcher); one that
+ * arrives while 2 are in flight waits for one, then goes out with every claim queued meanwhile, at most
+ * CLAIM_BATCH_MAX, as ONE transaction (claimBatch). A batch of one is claimOne.
+ */
+const claimBatcher = new KeyedBatcher<ClaimReq, Claimed | null>(async (_k, items) => {
+  if (items.length === 1) return Promise.allSettled([claimOne(items[0]!.orgId, items[0]!.key, items[0]!.f)]);
+  const { orgId, key } = items[0]!;
+  try {
+    return fulfilled(await claimBatch(orgId, key, items.map((i) => i.f)));
+  } catch (e) {
+    claimBatcher.noteFailure();
+    // The room check refused the batch, or it never got a connection: nothing committed, so each claim runs
+    // alone and answers for itself (a refusal there is its own null). Anything else may have followed a COMMIT
+    // that ran: each claim then fails as a lone claim whose answer was lost (the create's claimFailed path).
+    if (refusalDetail(e) !== null || provenRolledBack(e)) {
+      logBatchFailure('pool-claim', items.length, e, true);
+      return Promise.allSettled(items.map((i) => claimOne(i.orgId, i.key, i.f)));
+    }
+    logBatchFailure('pool-claim', items.length, e, false);
+    return rejected(items.length, e);
+  }
+}, CLAIM_BATCH_MAX);
+
+/** Batches sent, claims they carried, the largest, failures and stalls (for /metrics and tests). */
+export const claimBatchCounters = () => claimBatcher.counters();
+
+/**
+ * Claims up to fs.length of the bucket's oldest ready pooled sandboxes in ONE transaction: claim i (in fs
+ * order) takes the i-th oldest and gets its own create's fields; one room check, under the org's admission
+ * lock, counts every one of them; one COMMIT. Fewer ready than asked: the later claims answer null (they take
+ * the regular path). Unnamed claims only (the name stays NULL, outside the org's name index). Throws on a
+ * refusal (no room for all of them) or any database error; claimBatcher decides what each claim then answers.
+ */
+async function claimBatch(orgId: string, key: string, fs: ClaimFields[]): Promise<Array<Claimed | null>> {
+  const now = new Date().toISOString();
+  const reqs = fs.map((f, i) => ({
+    rn: i + 1, metadata: f.metadata ?? {}, created_by: f.createdBy, auto_stop: f.autoStopMinutes,
+    auto_archive: f.autoArchiveDays, auto_delete: f.autoDeleteDays, auto_resume: f.autoResume,
+    expires_at: f.expiresAt ? f.expiresAt.toISOString() : null,
+  }));
+  // The tightest caps any of them read (each create read its own a moment apart).
+  const caps = {
+    maxTotalCpu: Math.min(...fs.map((f) => f.caps.maxTotalCpu)),
+    maxTotalRamMb: Math.min(...fs.map((f) => f.caps.maxTotalRamMb)),
+    maxTotalDiskGb: Math.min(...fs.map((f) => f.caps.maxTotalDiskGb)),
+  };
+  const claim = sql`
+    WITH pick0 AS (
+      SELECT s.id, s.created_at FROM sandboxes s
+       WHERE s.org_id = ${orgId} AND s.metadata->>'pool' = 'true' AND s.metadata->>'pool_key' = ${key}
+         AND s.deleted_at IS NULL AND s.state = 'running' AND NOT (s.metadata ? 'pool_retiring')
+         AND s.pool IS NOT DISTINCT FROM ${orgDefaultPool(orgId)}
+       ORDER BY s.created_at, s.id LIMIT ${fs.length} FOR UPDATE SKIP LOCKED
+    ), pick AS (
+      SELECT id, (row_number() OVER (ORDER BY created_at, id))::int AS rn FROM pick0
+    ), req AS (
+      SELECT * FROM jsonb_to_recordset(${JSON.stringify(reqs)}::jsonb) AS r(rn int, metadata jsonb, created_by text,
+        auto_stop int, auto_archive int, auto_delete int, auto_resume boolean, expires_at timestamptz)
+    ), s AS (
+      UPDATE sandboxes x SET
+             metadata = ((x.metadata - 'pool') - 'pool_key') || req.metadata,
+             name = NULL, created_by = req.created_by, created_at = ${now}::timestamptz,
+             auto_stop_minutes = COALESCE(req.auto_stop, 0),
+             auto_archive_days = COALESCE(req.auto_archive, 0),
+             auto_delete_days = COALESCE(req.auto_delete, 0),
+             auto_resume = req.auto_resume,
+             expires_at = req.expires_at,
+             last_activity_at = ${now}::timestamptz
+        FROM pick JOIN req ON req.rn = pick.rn
+       WHERE x.id = pick.id AND x.org_id = ${orgId} AND x.metadata->>'pool' = 'true' AND NOT (x.metadata ? 'pool_retiring')
+      RETURNING req.rn, x.id, x.host_id, x.region, x.placed_pool, x.pool, x.pool_fallback
+    ), w AS (
+      UPDATE sandbox_billing_watermark SET billed_through = ${now}::timestamptz,
+             storage_billed_through = ${now}::timestamptz, updated_at = now()
+        FROM s WHERE sandbox_billing_watermark.sandbox_id = s.id
+      RETURNING 1
+    )
+    SELECT s.rn, s.id, s.host_id, s.region, s.placed_pool, s.pool, s.pool_fallback${fs.some((f) => f.withRoute)
+      // As claimOne's route: only when a claim of the batch asked for it.
+      ? sql`, (SELECT json_build_object('public_ip', h.public_ip, 'internal_ip', h.internal_ip, 'region', h.region,
+               'proxy_via', h.proxy_via, 'host_alive', h.last_heartbeat > now() - interval '60 seconds',
+               'host_region', COALESCE(h.region, s.region)) FROM hosts h WHERE h.id = s.host_id) AS route`
+      : sql``}
+      FROM s ORDER BY s.rn`;
+  // As claimOne's: the lock is taken here, after the claims' writes, and held for the check and the COMMIT.
+  const room = sql`SELECT ${refuseWhen(sql`r.admitted IS NOT TRUE`, sql`'no_room ' || coalesce(r.admitted::text, 'none')`)} AS refused
+    FROM (SELECT (SELECT admitted FROM sandbox_spawn_check_pool(${orgId}, 2147483647, 0, 0, 0,
+      ${caps.maxTotalCpu}::bigint, ${caps.maxTotalRamMb}::bigint, ${caps.maxTotalDiskGb}::bigint) LIMIT 1) AS admitted) r`;
+  const rows = await pipelinedTransaction(db, async (tx) => {
+    const answers = await tx.send([claim, room], { commit: true });
+    return answers[0] as Array<{ rn: number; id: string; host_id: string | null; region: string | null; placed_pool: string | null; pool: string | null; pool_fallback: string | null; route: ClaimedRoute | null }>;
+  });
+  const byRn = new Map(rows.map((r) => [Number(r.rn), r]));
+  return fs.map((f, i) => {
+    const row = byRn.get(i + 1);
+    return row?.id ? {
+      id: row.id, hostId: row.host_id, region: row.region, placedPool: row.placed_pool, pool: row.pool ?? null, poolFallback: row.pool_fallback ?? null,
+      ...(f.withRoute ? { route: row.route ?? null } : {}),
+    } : null;
+  });
+}
 
 // ── the keeper ──────────────────────────────────────────────────────────────
 
