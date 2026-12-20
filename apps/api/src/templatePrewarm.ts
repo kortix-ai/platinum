@@ -74,6 +74,7 @@ type Row = {
 };
 
 type ExactRow = Row & {
+  gpu_host: boolean;
   has_rootfs: boolean;
   host_inflight: boolean;
   s3_configured: boolean;
@@ -187,11 +188,12 @@ export async function requestTemplateMaterialization(
     const residency = residencySql(sql`t`);
     const rows = await tx.execute(sql`
       WITH ready_hosts AS MATERIALIZED (
-        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel
+        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
+               ${hosts.gpuTotal} AS gpu_total
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
            AND (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) >= ${cpu}
-           AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
+           AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
            AND ${hostHealthGate()}
@@ -240,7 +242,8 @@ export async function requestTemplateMaterialization(
                   AND c.op = 'template.materialize'
                   AND c.status IN ('pending', 'running', 'in_progress')
              ) AS host_inflight,
-             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured
+             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured,
+             (rh.gpu_total > 0) AS gpu_host
         FROM ready_hosts rh
         CROSS JOIN target
        WHERE target.dir IS NOT NULL
@@ -259,11 +262,17 @@ export async function requestTemplateMaterialization(
                     AND depth.status IN ('pending', 'in_progress')) ASC
     `) as ExactRow[];
 
-    const present = rows.find((row) => row.has_rootfs);
+    // The create this prepares asks for no GPU, and it goes to a host without
+    // one whenever one has room (scheduler.ts noGpuRank). So while any such host
+    // is a candidate, a rootfs on a GPU host is not "ready" for it, and a GPU
+    // host is never the one to fill.
+    const cpuRows = rows.filter((row) => !row.gpu_host);
+    const usable = cpuRows.length ? cpuRows : rows;
+    const present = usable.find((row) => row.has_rootfs);
     if (present) {
       return { kind: 'ready', hostId: present.host_id } as const;
     }
-    const candidate = rows.find((row) => !row.host_inflight && row.s3_configured);
+    const candidate = usable.find((row) => !row.host_inflight && row.s3_configured);
     if (!candidate) return { kind: 'unavailable' } as const;
 
     const commandId = await enqueueHostCommand({
@@ -811,7 +820,7 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
     ready_hosts AS MATERIALIZED (
       SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
              (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) AS cpu_free,
-             (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
+             (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
              (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
         FROM ${hosts}
        WHERE ${hosts.state} = 'ready'

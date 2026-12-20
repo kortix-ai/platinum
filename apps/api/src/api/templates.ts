@@ -190,6 +190,10 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
+  // A GPU host (gpu_total > 0) comes after every host without one, right below
+  // the cordon: a build needs no GPU, and the vCPUs and RAM it holds for
+  // minutes there are a GPU create's (scheduler.ts noGpuRank). A preference, so
+  // a fleet of GPU hosts only still builds.
   // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
   // while others sat idle; one waited 73 min for a slot):
   //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
@@ -218,6 +222,7 @@ export async function pickHealthyBuildHost(
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
+                (hosts.gpu_total > 0) ASC,
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
                 load.open ASC,

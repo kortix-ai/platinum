@@ -36,7 +36,7 @@ import { GENERAL_POOL } from '../hostPools';
 import { PT_REGION } from '../cpRegion';
 import { servedHere } from '../crossRegionProxy';
 import { requestResidency, residencyFor } from '../templateResidency';
-import { cpuAllocRatio, hostHealthGate, ramAllocRatioFor } from '../scheduler';
+import { cpuAllocRatio, hostHealthGate, ramAllocRatioSql } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { announceBrowserEvents, browserEventInsert, recordBrowserEvent, type RawBrowserEvent } from './events';
@@ -2516,7 +2516,7 @@ export async function evictPooledFor(req: { cpu: number; ramMb: number; pool: st
   const rows = await db.execute(sql`
     SELECT b.id, b.org_id, s.host_id, s.cpu, s.ram_mb,
            FLOOR(h.cpu_total * ${cpuAllocRatio()}::float8) - h.cpu_allocated AS cpu_free,
-           FLOOR(h.ram_total_mb * ${ramAllocRatioFor(pool)}::float8) - h.ram_allocated_mb AS ram_free
+           FLOOR(h.ram_total_mb * ${ramAllocRatioSql(sql`h.pool`, sql`h.gpu_total`)}) - h.ram_allocated_mb AS ram_free
       FROM ${browsers} b JOIN ${sandboxes} s ON s.id = b.sandbox_id JOIN ${hosts} h ON h.id = s.host_id
      WHERE b.pool_key IS NOT NULL AND b.deleted_at IS NULL AND s.deleted_at IS NULL AND s.metadata->>'pool' = 'true'
        AND s.host_id IN (SELECT id FROM ${hosts}
