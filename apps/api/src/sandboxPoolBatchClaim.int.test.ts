@@ -101,11 +101,12 @@ dbTest('more claims than ready sandboxes: the ready ones are taken once, the res
 
 dbTest("a batch the room check refuses runs its claims one by one: the org's cap holds exactly", async () => {
   await pooled(10);
+  const before = claimBatchCounters();
   // Room for 4 one-vCPU sandboxes: the batch of 8 is refused whole, then each of its claims runs alone.
   const got = await claimAll(10, { caps: { ...BIG, maxTotalCpu: 4 } });
   expect(got.filter((c) => c !== null).length).toBe(4);
   expect(Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${org} AND deleted_at IS NULL AND NOT (metadata ? 'pool')`)[0]!.n)).toBe(4);
-  expect(claimBatchCounters().failures).toBeGreaterThan(0);
+  expect(delta(before, claimBatchCounters()).failures).toBe(1);
 });
 
 dbTest('off (the default, or the org set false), claims never batch', async () => {

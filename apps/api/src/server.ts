@@ -3242,7 +3242,7 @@ app.get('/metrics', async (c) => {
     `platinum_spawn_tx_waiting ${spawnAdmissionCounters().waiting}`,
     // flags.create_gate_batch (gateBatch.ts): items/batches is how many creates one
     // round trip carried; 1 = nothing batched (each create alone, as with it off).
-    `# HELP platinum_create_gate_batches_total Batches the create gates sent (flags.create_gate_batch), by gate.`,
+    `# HELP platinum_create_gate_batches_total Batches the create gates sent (flags.create_gate_batch; gate="pool_claim": flags.sandbox_pool_batch_claim), by gate.`,
     `# TYPE platinum_create_gate_batches_total counter`,
     `platinum_create_gate_batches_total{gate="admit"} ${gateBatches.admit.batches}`,
     `platinum_create_gate_batches_total{gate="reserve"} ${gateBatches.reserve.batches}`,
