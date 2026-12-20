@@ -5,7 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 import pytest
 
-from platinum import NotFoundError, Platinum, ServerError, ValidationError
+from platinum import NotFoundError, Platinum, PlatinumError, ServerError, ValidationError
 from platinum.aio import AsyncPlatinum
 
 Seen = List[Tuple[str, str, Dict[str, str], Optional[Any]]]
@@ -91,16 +91,20 @@ def test_null_is_sent_only_when_given() -> None:
         pt.apps.update("app_1")
 
 
-def test_wait_for_live_outlasts_the_default_timeout() -> None:
-    timeouts: List[Any] = []
+def test_wait_for_live_extends_only_the_read_timeout_and_never_shortens_it() -> None:
+    timeouts: List[Dict[str, Any]] = []
 
     def h(r: httpx.Request) -> httpx.Response:
-        timeouts.append(r.extensions["timeout"]["read"])
+        timeouts.append(r.extensions["timeout"])
         return httpx.Response(200, json={})
-    pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
-    pt.apps.deploy("app_1")
-    pt.apps.deploy("app_1", wait_for_live=True)
-    assert timeouts[0] < 20 * 60 < timeouts[1]
+    Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)).apps.deploy("app_1")
+    Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)).apps.deploy("app_1", wait_for_live=True)
+    Platinum(token="t", api_url="http://t", timeout=1800.0,
+             transport=httpx.MockTransport(h)).apps.deploy("app_1", wait_for_live=True)
+    plain, waited, long_client = timeouts
+    assert plain["read"] < 20 * 60 < waited["read"]
+    assert waited["connect"] == waited["write"] == waited["pool"] == plain["connect"]
+    assert long_client["read"] == 1800.0
 
 
 @pytest.mark.parametrize("call", [
@@ -141,3 +145,114 @@ def test_errors_raise_typed_and_a_failed_release_is_not_sent_again() -> None:
     with pytest.raises(ServerError):
         asyncio.run(go())
     assert len(seen) == 1
+
+
+def test_volumes_on_update_omitted_empty_or_cleared() -> None:
+    seen: Seen = []
+    pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
+    pt.apps.update("app_1", port=3000)
+    pt.apps.update("app_1", volumes={})
+    pt.apps.update("app_1", port=3000, volumes=None)
+    pt.apps.update("app_1", volumes={"/data": "cache"})
+    assert [b for *_, b in seen] == [{"port": 3000}, {"volumes": {}}, {"port": 3000, "volumes": None},
+                                     {"volumes": {"/data": "cache"}}]
+
+
+def test_rollback_refuses_an_empty_deployment_id_before_any_request() -> None:
+    seen: Seen = []
+    pt = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(_recorder(seen)))
+    with pytest.raises(ValidationError):
+        pt.apps.rollback("app_1", to_deployment_id="")
+    assert seen == []
+
+
+def _both(call: Callable[[Any], Any], handler: Callable[[httpx.Request], httpx.Response],
+          **client: Any) -> List[Any]:
+    """Runs ``call`` on the sync and the async ``client.apps``: what each returned or raised."""
+    out: List[Any] = []
+    try:
+        out.append(call(Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(handler), **client).apps))
+    except PlatinumError as e:
+        out.append(e)
+
+    async def go() -> Any:
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(handler), **client) as apt:
+            return await call(apt.apps)
+    try:
+        out.append(asyncio.run(go()))
+    except PlatinumError as e:
+        out.append(e)
+    return out
+
+
+def test_a_waited_update_whose_release_failed_raises() -> None:
+    failed = {"id": "app_1", "redeployed": True, "redeploy_queued": True,
+              "deployment": {"id": "dep_9", "seq": 9, "status": "failed", "error": "health check failed"}}
+    for r in _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
+                   lambda req: httpx.Response(200, json=failed)):
+        assert isinstance(r, PlatinumError) and r.code == "release_not_live" and r.body == failed
+        assert "health check failed" in str(r)
+
+    nothing_queued = {"id": "app_1", "redeploy_queued": False}
+    assert _both(lambda a: a.update("app_1", name="x", wait_for_live=True),
+                 lambda req: httpx.Response(200, json=nothing_queued)) == [nothing_queued] * 2
+    live = {"id": "app_1", "redeploy_queued": True, "deployment": {"id": "dep_9", "seq": 9, "status": "live"}}
+    assert _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
+                 lambda req: httpx.Response(200, json=live)) == [live] * 2
+
+
+def test_a_redirect_to_another_origin_is_refused_and_the_body_never_sent_there() -> None:
+    seen: List[Tuple[str, str]] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append((r.url.host, r.content.decode()))
+        if r.url.host == "t":
+            return httpx.Response(307, headers={"location": "http://elsewhere/v1/apps/connections"})
+        return httpx.Response(201, json={"id": "gc_1"})
+    for r in _both(lambda a: a.connections.create("ghp_dummy_credential"), h):
+        assert isinstance(r, PlatinumError) and r.code == "cross_origin_redirect" and r.status == 0
+    assert [host for host, _ in seen] == ["t", "t"]
+    assert all("ghp_dummy_credential" not in body for host, body in seen if host != "t")
+
+
+def test_a_redirect_within_the_origin_is_followed_with_its_body() -> None:
+    seen: List[Tuple[str, Optional[Any]]] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append((r.url.path, json.loads(r.content) if r.content else None))
+        if r.url.path == "/v1/apps":
+            return httpx.Response(307, headers={"location": "http://t/v1/apps/"})
+        return httpx.Response(201, json={"id": "app_1"})
+    assert _both(lambda a: a.create(slug="web", port=80), h) == [{"id": "app_1"}] * 2
+    assert seen == [("/v1/apps", {"slug": "web", "port": 80}), ("/v1/apps/", {"slug": "web", "port": 80})] * 2
+
+
+MUTATIONS: List[Callable[[Any], Any]] = [
+    lambda a: a.create(slug="web", port=80),
+    lambda a: a.update("app_1", port=3000),
+    lambda a: a.deploy("app_1"),
+    lambda a: a.rollback("app_1"),
+    lambda a: a.stop("app_1"),
+    lambda a: a.start("app_1"),
+    lambda a: a.restart("app_1"),
+    lambda a: a.cancel_deployment("app_1", "dep_1"),
+    lambda a: a.domains.add("app_1", "api.example.com"),
+    lambda a: a.connections.create("ghp_x"),
+]
+
+
+@pytest.mark.parametrize("call", MUTATIONS)
+def test_a_change_is_not_sent_again_after_an_unmarked_503(call: Callable[[Any], Any]) -> None:
+    seen: Seen = []
+    for r in _both(call, _recorder(seen, 503, {"error": "upstream unavailable"})):
+        assert isinstance(r, ServerError) and r.status == 503
+    assert len(seen) == 2  # one request each, sync and async
+
+
+def test_a_read_or_a_503_marked_retryable_is_sent_again() -> None:
+    seen: Seen = []
+    _both(lambda a: a.get("app_1"), _recorder(seen, 503, {"error": "upstream unavailable"}), retries=1)
+    assert len(seen) == 4
+    seen.clear()
+    _both(lambda a: a.deploy("app_1"), _recorder(seen, 503, {"error": "busy", "retryable": True}), retries=1)
+    assert len(seen) == 4

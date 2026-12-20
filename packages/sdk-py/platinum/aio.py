@@ -49,6 +49,10 @@ from . import (
     Template,
     _atomic_route_missing,
     _attach_idempotency_key,
+    _MAX_REDIRECTS,
+    _cross_origin_redirect,
+    _maybe_made,
+    _same_origin,
     _compact,
     _run_code_body,
     _run_code_result,
@@ -253,6 +257,24 @@ class AsyncPlatinum:
         goes there."""
         return await self._call(0, method, path, single=True, **kw)
 
+    async def _request_strict(self, method: str, path: str, **kw: Any) -> Any:
+        """As the sync client's: redirects only within the origin, and a change
+        is not sent again after a 503 the server did not mark retryable."""
+        return await self._call(self._retries, method, path, strict=True, **kw)
+
+    async def _send_same_origin(self, method: str, path: str, url: str, kwargs: Dict[str, Any]) -> httpx.Response:
+        req = self._http.build_request(method, url, **kwargs)
+        for _ in range(_MAX_REDIRECTS):
+            r = await self._http.send(req, follow_redirects=False)
+            nxt = r.next_request
+            if nxt is None:
+                return r
+            await r.aclose()
+            if not _same_origin(req.url, nxt.url):
+                raise _cross_origin_redirect(method, path, r.status_code, nxt.url)
+            req = nxt
+        raise PlatinumError(0, None, f"{method} {path}: more than {_MAX_REDIRECTS} redirects", "too_many_redirects")
+
     async def _call(self, tries: int, method: str, path: str, *,
                           json: Optional[dict[str, Any]] = None,
                           query: Optional[Dict[str, Any]] = None,
@@ -262,9 +284,10 @@ class AsyncPlatinum:
                           headers: Optional[Dict[str, str]] = None,
                           raw: bool = False,
                           raw_response: bool = False,
-                          timeout: Optional[float] = None,
+                          timeout: Union[float, httpx.Timeout, None] = None,
                           anonymous: bool = False,
-                          single: bool = False) -> Any:
+                          single: bool = False,
+                          strict: bool = False) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -298,6 +321,8 @@ class AsyncPlatinum:
                         req = self._http.build_request(method, origin + path, **kwargs)
                         req.headers.pop("authorization", None)
                         r = await self._http.send(req)
+                    elif strict:
+                        r = await self._send_same_origin(method, path, origin + path, kwargs)
                     else:
                         r = await self._http.request(method, origin + path, **kwargs)
                 except httpx.TimeoutException as e:
@@ -326,7 +351,7 @@ class AsyncPlatinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method, path):
+                if attempt < tries and should_retry(e, method, path) and not (strict and _maybe_made(e, method)):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         await runtime.asleep(wait)
