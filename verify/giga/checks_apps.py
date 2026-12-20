@@ -11,11 +11,15 @@ is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain 
 """
 import contextlib
 import io
+import os
+import shutil
+import subprocess
 import tarfile
 import time
 from urllib.parse import urlsplit
 
 from checks_agents import _grant, _operator_key, _set
+from checks_cli_volume_labels import _cli
 from checks_deep_template import presign, upload_presigned
 from core import Fail, Skip, check
 
@@ -220,3 +224,37 @@ def deploy_log(ctx):
             raise Fail("the pieces put together are not the deployment's log")
         if not isinstance(apps.call("GET", f"/{a['id']}/metrics"), dict):
             raise Fail("GET /metrics is not the app's CPU and memory")
+
+
+def _pt(ctx, cli, *args):
+    """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
+    bun = shutil.which("bun")
+    if not bun:
+        raise Skip("requires Bun")
+    p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
+                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1"))
+    return p.returncode, p.stderr + p.stdout
+
+
+def _named(apps, slug):
+    """The app with this slug, deleted with the others at the end."""
+    a = next((a for a in apps.call("GET", "") if a["slug"] == slug), None)
+    if a and a["id"] not in apps.made:
+        apps.made.append(a["id"])
+    return a
+
+
+@check("apps.cli", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_deploys(ctx):
+    """pt app create --wait comes back when the app is live; pt app env changes one variable and keeps the others."""
+    slug = f"giga-cli-{int(time.time())}"
+    with _cli() as cli, apps_on(ctx) as apps:
+        code, said = _pt(ctx, cli, "create", slug, "--image", IMAGE, "--port", "80", "--secret", "TOKEN=s", "--env", "MODE=a", "--wait")
+        a = _named(apps, slug)
+        ctx.metric("apps_cli_live_when_it_returns", int(code == 0 and bool(a) and apps.visit(a)[0] == 200))
+        if code or not a or apps.visit(a)[0] != 200:
+            raise Fail(f"pt app create --wait exited {code} and the app is {a and a['state']}: {said[-300:]}")
+        code, said = _pt(ctx, cli, "env", a["id"], "--set", "MODE=b", "--wait")
+        env = apps.call("GET", f"/{a['id']}")["runtime_env"]
+        if code or env.get("MODE", {}).get("value") != "b" or not env.get("TOKEN", {}).get("secret"):
+            raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
