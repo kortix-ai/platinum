@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-dashboard",
   "pr": 4682,
-  "commit": "709db4081b2db5979e0f2a0f22592aba9e227f4b",
+  "commit": "030cb87d5423ec18d4dd925ec7a5744cc5830f42",
   "claim": "The dashboard has full Apps pages: live deploy steps, logs, variables and rollback, shown only to an organization that was granted Apps.",
   "metrics": [
     {
@@ -42,7 +42,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "709db4081b2db5979e0f2a0f22592aba9e227f4b",
+      "commit": "030cb87d5423ec18d4dd925ec7a5744cc5830f42",
       "result": "pass",
       "detail": "web.apps_pages passed on a production build of this commit; 808 web tests pass.",
       "source": "the commands in tests[]"
