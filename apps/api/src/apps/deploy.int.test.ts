@@ -179,6 +179,22 @@ describe('cancel and delete', () => {
     });
   }
 
+  dbTest('an app deleted while a step cleans up its old release leaves no template', async () => {
+    const { __setAppsPauseForTests } = await import('./worker');
+    let reached!: () => void, go!: () => void;
+    const there = new Promise<void>((r) => { reached = r; }), held = new Promise<void>((r) => { go = r; });
+    const a = await rig.create('nginx:1.27-delete-race', 'one');
+    await rig.ended(a.d);
+    __setAppsPauseForTests(async (point, d) => { if (point === 'release:vm-gone' && d.id === a.d) { reached(); await held; } });
+    try {
+      await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'nginx:1.27-delete-race-2' } })).body.deployment.id);
+      await there;
+      await rig.call('DELETE', `/${a.id}`);
+    } finally { go(); __setAppsPauseForTests(null); }
+    await rig.settled(a.id);
+    expect(await pg`SELECT id FROM templates WHERE app_id = ${a.id} AND state <> 'deprecated'`).toHaveLength(0);
+  });
+
   dbTest('a delete that died after marking the app is finished by the sweep', async () => {
     const a = await rig.create('web:1', 'half');
     await rig.ended(a.d);
