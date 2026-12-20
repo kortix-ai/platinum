@@ -79,8 +79,8 @@ beforeAll(async () => {
   [org, other, off] = [await makeOrg(pg), await makeOrg(pg), await makeOrg(pg)];
   tpl = await makeTemplate(pg);
   await setConfig(K.APPS_ENABLED, true, ACTOR);
-  await patchOrgOverride(org, { set: { apps: true } }, ACTOR);
-  await patchOrgOverride(other, { set: { apps: true } }, ACTOR);
+  await patchOrgOverride(org, { set: { apps: 20 } }, ACTOR);
+  await patchOrgOverride(other, { set: { apps: 20 } }, ACTOR);
 });
 afterAll(async () => {
   guest = null;
@@ -162,6 +162,9 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
       return r.body;
     };
 
+    // The shell that runs a cwd's `cd` is the one named: busybox's ash says so.
+    const ash = (await run({ cmd: ['sh', '-c', 'echo "${BB_ASH_VERSION:-none}"'] })).stdout;
+    expect(ash === 'none\n').toBe(userland === 'system');
     const pwd = await run({ cmd: ['pwd'], cwd: NASTY });
     expect([pwd.exit_code, pwd.stdout]).toEqual([0, `${join(root, NASTY)}\n`]);
     expect((await run({ cmd: ['pwd'], cwd: join(root, NASTY) })).stdout).toBe(`${join(root, NASTY)}\n`);
