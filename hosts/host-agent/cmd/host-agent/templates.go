@@ -880,7 +880,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 
 	repoDir := filepath.Join(work, "repo")
 	sink := buildLogSink(templateID)
-	logs := "---- git clone (" + repo + ") ----\n"
+	logs := redact("---- git clone (" + repo + ") ----\n") // a token can be in the URL itself
 	for _, args := range gitSourceCommands(repo, ref, commit, repoDir) {
 		ccmd := lowPrioBuildCommand(args...)
 		ccmd.Env = append(ccmd.Env, cloneEnv...)
