@@ -1,19 +1,27 @@
 // `pt app`: what each command asks of the API and what it tells the user.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseEnv, sourceOf } from '../src/commands/app';
+import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 let server: ReturnType<typeof Bun.serve>;
 let calls: { method: string; path: string; body: any }[] = [];
 let end: Record<string, unknown> = {};
+let mine: Record<string, unknown>[] = [];
+let uploaded: Buffer | null = null;
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
     const u = new URL(req.url);
+    if (u.pathname === '/upload') { uploaded = Buffer.from(await req.arrayBuffer()); calls.push({ method: 'PUT', path: '/upload', body: req.headers.get('authorization') }); return new Response(''); }
     const body = req.method === 'GET' ? null : await req.json().catch(() => null);
     calls.push({ method: req.method, path: u.pathname + u.search, body });
     const d = { id: 'dpl_1', seq: 4, status: 'queued' };
+    if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (u.pathname.endsWith('/presign')) return Response.json({ context_s3_key: 'build-contexts/k.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload` });
     if (u.pathname.endsWith('/logs')) {
       const n = Number(u.searchParams.get('cursor'));
       return Response.json(n === 0 ? { text: 'STEP 1\n', cursor: 7, done: false } : { text: 'STEP 2\n', cursor: 14, done: true });
@@ -27,7 +35,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; });
 
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
@@ -84,4 +92,69 @@ test('flags that contradict or say nothing are refused', () => {
   expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
   expect(sourceOf({})).toBeUndefined();
   expect(() => parseEnv('A', 'env')).toThrow('not KEY=value');
+});
+
+describe('pt app deploy <folder>', () => {
+  let root = '';
+  beforeAll(() => { root = mkdtempSync(join(tmpdir(), 'pt-app-test-')); });
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  /** A folder of these files; `git` makes it a checkout. */
+  const folder = (name: string, files: Record<string, string>, git = false): string => {
+    const dir = join(root, name);
+    for (const [f, text] of Object.entries(files)) { mkdirSync(join(dir, f, '..'), { recursive: true }); writeFileSync(join(dir, f), text); }
+    if (git) Bun.spawnSync(['git', 'init', '-q'], { cwd: dir });
+    return dir;
+  };
+  const sent = (): string[] => {
+    const at = join(root, 'sent.tar.gz');
+    require('node:fs').writeFileSync(at, uploaded!);
+    return Bun.spawnSync(['tar', '-tzf', at]).stdout.toString().trim().split('\n').map((f) => f.replace(/^\.\//, '')).sort();
+  };
+  const APP = { Dockerfile: 'FROM nginx:1.27\nEXPOSE 8080/tcp\n', 'src/index.html': 'hi', '-rf': 'a name tar could take for an option', '.env': 'KEY=secret', '.env.example': 'KEY=' };
+
+  test('the first deploy creates an app named after the folder, on the Dockerfile\'s port', async () => {
+    const r = await pt('deploy', `${folder('My Shop', { ...APP, 'node_modules/x/index.js': '' })}/`, '--secret', 'KEY=v');
+    expect(r.err).toContain('created my-shop');
+    expect(r.code).toBe(0);
+    expect(sent()).toEqual(['-rf', '.env.example', 'Dockerfile', 'src/index.html']);
+    expect(r.err).toContain('left out .env');
+    // The upload goes to object storage: the API key is not for it.
+    expect(calls.find((c) => c.path === '/upload')!.body).toBeNull();
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
+      slug: 'my-shop', port: 8080, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, runtime_env: { KEY: { value: 'v', secret: true } } } });
+  });
+
+  test('in a git checkout, what .gitignore names is not sent', async () => {
+    await pt('deploy', folder('repo', { ...APP, '.gitignore': 'dist\n', 'dist/big.js': 'x' }, true));
+    expect(sent()).toEqual(['-rf', '.env.example', '.gitignore', 'Dockerfile', 'src/index.html']);
+  });
+
+  test('an app with that name is deployed again, unless it deploys from somewhere else', async () => {
+    const dir = folder('again', APP);
+    mine = [{ id: 'app_9', slug: 'again', url: 'https://again.apps.test/', source: { kind: 'source' } }];
+    const r = await pt('deploy', dir);
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' } } });
+    expect(r.err).toContain('https://again.apps.test/');
+    mine = [{ id: 'app_9', slug: 'again', source: { kind: 'git' } }];
+    calls = [];
+    const no = await pt('deploy', dir);
+    expect(no.code).not.toBe(0);
+    expect(no.err).toContain('deploys from a repository');
+    expect(calls.map((c) => c.method)).toEqual(['GET']);
+    expect((await pt('deploy', dir, '--app', 'again')).code).toBe(0);
+  });
+
+  test('no Dockerfile, or no port, is said before anything is uploaded', async () => {
+    expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
+    expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
+    expect(uploaded).toBeNull();
+  });
+
+  test('a folder is told from an app id; names and ports are read', () => {
+    expect(['.', '..', './x', '../x', '/srv/x', 'a/b', 'C:\\x'].every(isFolder)).toBe(true);
+    expect(['app_01ABC', 'shop'].some(isFolder)).toBe(false);
+    expect(slugOf('/x/My App (2)')).toBe('my-app-2');
+    expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
+    expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
+  });
 });

@@ -63,7 +63,7 @@ export function fail(e: unknown): never {
     const gated = e.status === 404 && /no such route/i.test(e.message) && /^\/v1\/(apps)\b/.exec(e.path || '');
     if (gated) {
       process.stderr.write(paint.red('✗ ') + `the ${gated[1]} feature isn't enabled for this organization\n`);
-      process.stderr.write('  ' + paint.dim('→ enable it in the dashboard (it can be gated per-org), then retry — the CLI reflects it live') + '\n');
+      process.stderr.write('  ' + paint.dim('→ it is turned on per organization: ask for it to be turned on for yours') + '\n');
       process.exit(1);
     }
     process.stderr.write(paint.red(`✗ (${e.status}) `) + e.message + (e.code ? ' ' + paint.dim(`[${e.code}]`) : '') + '\n');

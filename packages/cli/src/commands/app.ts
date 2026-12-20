@@ -1,8 +1,9 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 
 const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
@@ -77,6 +78,24 @@ async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: D
 }
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
+const RUNTIME_ARGS = {
+  'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
+  env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
+  secret: { type: 'string', description: 'Runtime secrets "K=V,K2=V2" (never shown again)' },
+  'build-env': { type: 'string', description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image)' },
+  cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+} as const;
+/** How a new app runs, from the flags `create` and a folder's first deploy share. */
+function firstBody(args: Record<string, any>): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (args['health-path']) body.health_path = args['health-path'];
+  if (args.cpu) body.cpu = Number(args.cpu);
+  if (args.ram) body.ram_mb = Number(args.ram);
+  if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
+  if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
+  return body;
+}
+
 const create = defineCommand({
   meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
@@ -84,37 +103,68 @@ const create = defineCommand({
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
     port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
-    'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
-    env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
-    secret: { type: 'string', description: 'Runtime secrets "K=V,K2=V2" (never shown again)' },
-    'build-env': { type: 'string', description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image)' },
-    cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, region: { type: 'string' },
+    ...RUNTIME_ARGS, region: { type: 'string' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
-    const body: Record<string, unknown> = { slug: args.slug, source, port: Number(args.port) };
-    if (args['health-path']) body.health_path = args['health-path'];
-    if (args.cpu) body.cpu = Number(args.cpu);
-    if (args.ram) body.ram_mb = Number(args.ram);
+    const body: Record<string, unknown> = { ...firstBody(args), slug: args.slug, source, port: Number(args.port) };
     if (args.region) body.region = args.region;
-    if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
-    if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
     const r = await ctx.client.post('/v1/apps', body);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
+const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+
+/** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
+async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
+  if (args.image || args.repo || args.branch || args.subdir || args.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  const slug = args.app ?? slugOf(dir);
+  const dockerfile = dockerfileOf(dir, args.dockerfile);
+  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));
+  const port = args.port ? Number(portSegment(args.port)) : exposedPort(dockerfile);
+  if (app) {
+    // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident.
+    if (!args.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    const given = FIRST_ONLY.filter((k) => args[k] !== undefined);
+    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and ${slug} exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
+  } else if (!port) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+
+  const packed = await pack(dir);
+  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
+  const up = await ctx.client.post('/v1/templates/from-build/presign', {});
+  const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
+  if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
+  note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
+
+  const source = { kind: 'source', context_s3_key: up.context_s3_key, ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
+  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source }) : await ctx.client.post('/v1/apps', { ...firstBody(args), slug, port, source });
+  const now = app ?? r;
+  await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
+  if (now.url) note(ctx, `  ${now.url}`);
+  render(r, ctx.output);
+}
+
 const deploy = defineCommand({
-  meta: { name: 'deploy', description: 'Deploy: the app\'s source as it is now, or a new one.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SOURCE_ARGS, ...WAIT_ARG },
+  meta: { name: 'deploy', description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one.' },
+  args: {
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder with a Dockerfile, or an app id' }, ...SOURCE_ARGS,
+    app: { type: 'string', description: 'Folder only: the app to deploy to (default: the folder\'s name); created if there is none' },
+    port: { type: 'string', description: 'Folder, first deploy: port the app listens on (default: the Dockerfile\'s EXPOSE)' },
+    ...RUNTIME_ARGS, ...WAIT_ARG,
+  },
   run: handler(async (ctx, args) => {
+    if (isFolder(args.id)) return deployFolder(ctx, args.id, args);
+    const id = resourceIdSegment(args.id);
     const source = sourceOf(args);
-    const r = await ctx.client.post(`/v1/apps/${args.id}/deploy`, source ? { source } : {});
-    await queued(ctx, args, args.id, r.deployment, 'queued');
-  }),
+    const only = ['app', ...FIRST_ONLY].filter((k) => args[k] !== undefined);
+    if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
+    const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
+    await queued(ctx, args, id, r.deployment, 'queued');
+  }, { resourceIds: false }),
 });
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
