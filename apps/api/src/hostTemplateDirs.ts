@@ -13,6 +13,7 @@
 // the rows that cannot change the answer stay in the database.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from './db/global';
 import { pgTextArray } from './scheduler';
 
 type Exec = Pick<typeof db, 'execute'>;
@@ -41,8 +42,22 @@ const templateDirFromName = sql`CASE WHEN org_id IS NULL THEN name ELSE lower(or
  * Fail-closed: when the keep-set is empty (no template rows at all) nothing is
  * an orphan, so a broken or emptied table can never tell a host to wipe its
  * templates. That guard is evaluated in the same statement as the keep-set.
+ *
+ * Outside the home region `templates` is a replicated copy, and a copy that
+ * lags reads as "no row". So there it only nominates: the host deletes a
+ * directory once the home database has no row for it either. Prod 2026-12-20:
+ * us-east's copy had been frozen for 27 h, and each heartbeat deleted the
+ * output directory of the template being built (`truncate: cannot open
+ * …/rootfs.ext4`), on every retry. The home database is asked only about the
+ * nominees, so a beat without one costs no cross-region read; when it cannot
+ * answer this throws, and the caller reaps nothing.
  */
 export async function orphanTemplateDirs(present: readonly string[], exec: Exec = db): Promise<string[]> {
+  const orphans = await dirsWithoutRow(present, exec);
+  return GLOBAL_DB_IS_SEPARATE ? dirsWithoutRow(orphans, dbGlobal) : orphans;
+}
+
+async function dirsWithoutRow(present: readonly string[], exec: Exec): Promise<string[]> {
   if (present.length === 0) return [];
   const rows = await exec.execute(sql`
     WITH keep AS (
