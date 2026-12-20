@@ -167,8 +167,8 @@ describe('turning it on and off', () => {
     // A start that failed is a recovery, not sleep.
     await pg`UPDATE sandboxes SET state = 'failed-start' WHERE id = ${a.vm}`;
     await monitorPass();
-    expect(await runtime(a.id)).toMatchObject({ health: 'unhealthy' });
-    expect((await runtime(a.id)).restarts).toBeGreaterThan(0);
+    expect(await runtime(a.id)).toMatchObject({ detail: 'the VM is failed-start', restarts: 1 });
+    await rig.until('the VM to run', async () => (await rig.vms()).some((v) => v.state === 'running'));
 
     // Gone: booted again from the live release, and the new VM sleeps too.
     const now = await rig.app(a.id);
