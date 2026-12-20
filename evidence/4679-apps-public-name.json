@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-public-name",
   "pr": 4679,
-  "commit": "2870b31f71a75f51e2a2d2bab4b752b9c23d4c51",
+  "commit": "3aebd02d9488c714eded09583d874be8380fe8d5",
   "claim": "An app is told the hostname its visitors use in X-Forwarded-Host: 1 of 1 requests, where before it was told its VM's.",
   "metrics": [
     {
@@ -35,7 +35,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "2870b31f71a75f51e2a2d2bab4b752b9c23d4c51",
+      "commit": "3aebd02d9488c714eded09583d874be8380fe8d5",
       "result": "pass",
       "detail": "apps.own_address passed on a local stack of this repository with a real host agent in a KVM VM.",
       "source": "the commands in tests[]"
