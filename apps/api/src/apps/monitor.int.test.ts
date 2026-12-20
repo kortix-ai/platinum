@@ -29,6 +29,21 @@ const stops = async (vm: string) => pg`SELECT payload FROM host_commands WHERE s
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); };
 const at = (ms: number) => new Date(Date.now() + ms);
 
+dbTest('an organization that lost the Apps grant: its VM is left as it is, until it has the grant again', async () => {
+  const { patchOrgOverride } = await import('../config');
+  const a = await live('x');
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vm}`;
+  const { old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig');
+  try {
+    await monitorPass(at(3600_000));
+    await Bun.sleep(300);
+    expect((await vmState(a.vm)).state).toBe('stopped');
+  } finally { await patchOrgOverride(rig.org, { set: { apps: old.apps as number } }, 'apps-rig'); }
+  await monitorPass(at(3600_000));
+  await rig.until('the VM to run', async () => (await vmState(a.vm)).state === 'running');
+  await remove(a.id);
+});
+
 describe('stop, start, restart', () => {
   dbTest('a stopped app says so, is not woken by a visitor or by the monitor, and starts again', async () => {
     const a = await live('x');
