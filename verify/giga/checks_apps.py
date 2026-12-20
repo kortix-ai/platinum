@@ -163,6 +163,22 @@ def recovers(ctx):
         ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
 
 
+@check("apps.exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def exec_in_app(ctx):
+    """A command runs in the live app's VM with the cwd and env it was given, each a word, never shell text."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        v = "two words 'q' \"dq\" $(touch /tmp/giga-hit); touch /tmp/giga-hit"
+        r = apps.call("POST", f"/{a['id']}/exec", {"cmd": ["sh", "-c", 'pwd; printenv V; [ -e /tmp/giga-hit ] && echo HIT; exit 7'],
+                                                   "cwd": "/tmp", "env": {"V": v}})
+        if (r.get("exit_code"), r.get("stdout"), r.get("truncated")) != (7, f"/tmp\n{v}\n", False):
+            raise Fail(f"exec answered {str(r)[:300]}")
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": []}, retry_503=False)
+        if code != 400:
+            raise Fail(f"an empty cmd -> HTTP {code}: {str(b)[:160]}")
+
+
 def _folder(ctx, files):
     """These files, uploaded as a build context; the source an app deploys them from."""
     raw = io.BytesIO()

@@ -12,6 +12,7 @@ let calls: { method: string; path: string; body: any }[] = [];
 let end: Record<string, unknown> = {};
 let mine: Record<string, unknown>[] = [];
 let uploaded: Buffer | null = null;
+let execReply: Record<string, unknown> = {};
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -29,6 +30,7 @@ beforeAll(() => {
     if (u.pathname.endsWith('/deployments')) return Response.json([{ ...d, status: 'building' }, { ...d, id: 'dpl_0', status: 'live' }]);
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
+    if (u.pathname.endsWith('/exec')) return Response.json(execReply);
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
@@ -38,9 +40,14 @@ afterAll(() => server?.stop(true));
 beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; });
 
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
-  const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
+  return ptAs('json', ...args);
+}
+/** The CLI's flags go before a `--`: what follows it is the command. */
+async function ptAs(output: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const at = args.includes('--') ? args.indexOf('--') : args.length;
+  const p = Bun.spawn([process.execPath, MAIN, 'app', ...args.slice(0, at), '--api-url', `http://127.0.0.1:${server.port}`, ...args.slice(at)], {
     stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: output },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -156,5 +163,20 @@ describe('pt app deploy <folder>', () => {
     expect(slugOf('/x/My App (2)')).toBe('my-app-2');
     expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
+  });
+
+  test('exec sends the argv as given, prints both streams and exits with the command\'s status', async () => {
+    execReply = { exit_code: 3, stdout: 'out\n', stderr: 'err\n', duration_ms: 5, truncated: true };
+    const r = await ptAs('table', 'exec', 'app_1', '--cwd', '/srv/my app', '--env', 'A=1,B=x=y', '--timeout', '12', '--', 'ls', '-la', "it's");
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_1/exec', body: { cmd: ['ls', '-la', "it's"], cwd: '/srv/my app', env: { A: '1', B: 'x=y' }, timeout_ms: 12_000 } });
+    expect([r.code, r.out]).toEqual([3, 'out\n']);
+    expect(r.err).toContain('err\n');
+    expect(r.err).toContain('cut at 1 MiB');
+    // One quoted operand is a shell command line.
+    execReply = { exit_code: -1, stdout: '', stderr: '', duration_ms: 100, truncated: false, timed_out: true, error: 'timeout' };
+    const t = await pt('exec', 'app_1', 'sleep 99 | cat');
+    expect(calls.at(-1)!.body).toEqual({ cmd: ['sh', '-c', 'sleep 99 | cat'] });
+    expect(t.code).toBe(124);
+    expect(JSON.parse(t.out).timed_out).toBe(true);
   });
 });

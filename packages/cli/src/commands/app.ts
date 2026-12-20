@@ -4,6 +4,7 @@ import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
+import { execOutcome } from './sandbox';
 
 const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
@@ -222,6 +223,62 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+/** The argv `pt app exec` sends: one operand is a shell command line, run as
+ *  written; several are a program and its arguments, sent as they are. */
+export function appExecCmd(args: { _?: unknown[]; command?: unknown }): string[] {
+  const words = (Array.isArray(args._) ? args._ : []).slice(1).map(String);
+  return words.length <= 1 ? ['sh', '-c', String(args.command)] : words;
+}
+
+/** `--env "K=V,K2=V2"` as the plain map /exec takes. */
+export function execEnv(raw: unknown): Record<string, string> {
+  return Object.fromEntries(Object.entries(parseEnv(raw, 'env')).map(([k, v]) => [k, v.value]));
+}
+
+/** `--timeout` seconds as the API's `timeout_ms` (undefined = its default, 30 s). */
+export function execTimeout(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const secs = Number(raw);
+  if (!Number.isFinite(secs) || secs <= 0) throw new CliError('--timeout must be a positive number of seconds');
+  return Math.max(Math.round(secs * 1000), 100);
+}
+
+const exec = defineCommand({
+  meta: {
+    name: 'exec',
+    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
+      + 'Waits for it (default deadline 30s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.',
+  },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'App id' },
+    command: { type: 'positional', required: true, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
+    cwd: { type: 'string', description: 'Directory to run it in' },
+    env: { type: 'string', description: 'Variables for this command only "K=V,K2=V2"' },
+    timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
+  },
+  run: handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id);
+    const body: Record<string, unknown> = { cmd: appExecCmd(args) };
+    if (args.cwd) body.cwd = args.cwd;
+    if (args.env) body.env = execEnv(args.env);
+    const timeoutMs = execTimeout(args.timeout);
+    if (timeoutMs !== undefined) body.timeout_ms = timeoutMs;
+    const raw = await ctx.client.post(`/v1/apps/${id}/exec`, body);
+    const r = execOutcome(raw);
+    if (ctx.output !== 'table') {
+      render(raw, ctx.output);
+      process.exit(r.exit_code);
+    }
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    if (raw?.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
+    if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round((timeoutMs ?? 30_000) / 1000)}s\n`);
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+    process.exit(r.exit_code);
+  }, { resourceIds: false }),
+});
+
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -252,7 +309,7 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, open,
+    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     rm, delete: rm,
   },

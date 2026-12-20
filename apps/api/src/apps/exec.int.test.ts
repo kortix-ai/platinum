@@ -1,0 +1,219 @@
+// POST /v1/apps/:id/exec against a real Postgres. The guest is stood in for by
+// running the argv the route sends on this machine, so what a cwd or env does
+// to a command is proven by a real sh and env(1): with busybox's too where the
+// machine has one, the userland of small images.
+// Run: bun test src/apps/exec.int.test.ts
+import { afterAll, beforeAll, expect, mock } from 'bun:test';
+import { mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { Hono } from 'hono';
+import { DB_READY, dbTest, intPg } from '../test/integration';
+import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+
+process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
+
+type Exec = (id: string, cmd: string[], timeoutMs?: number) => Promise<any>;
+const realInvm = { ...(await import('../invmAgent')) };
+let guest: Exec | null = null;
+const sent: string[][] = [];
+mock.module('../invmAgent', () => ({
+  ...realInvm,
+  execInvm: (id: string, cmd: string[], t?: number) => (guest ? guest(id, cmd, t) : realInvm.execInvm(id, cmd, t)),
+}));
+
+const { appsRoute } = await import('../api/apps');
+const { apiOnError } = await import('../apiOnError');
+const { K, patchOrgOverride, resetConfig, setConfig } = await import('../config');
+const { flushAudit } = await import('../audit');
+const { MAX_EXEC_TIMEOUT_MS } = await import('../api/sandboxes');
+
+const ACTOR = 'apps-exec-int-test';
+const pg = intPg(2);
+let org = '', other = '', off = '', tpl = '';
+let auth: Record<string, unknown> = {};
+const api = new Hono<{ Variables: { auth: any } }>();
+api.use('*', async (c, next) => { c.set('auth', auth); await next(); });
+api.route('/', appsRoute);
+api.onError(apiOnError);
+const as = (orgId: string, extra: Record<string, unknown> = {}) => { auth = { orgId, role: 'org', userId: null, apiKeyId: null, ...extra }; };
+const call = async (method: string, path: string, body?: unknown) => {
+  const r = await api.request(path, { method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: r.status, body: await r.json() as any };
+};
+
+// The guest: run the argv here, in `root`, with PATH as `bin` puts it.
+const root = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
+let bin = '';
+function runHere(): Exec {
+  return async (_id, cmd) => {
+    sent.push(cmd);
+    try {
+      const PATH = `${bin ? `${bin}:` : ''}${process.env.PATH}`;
+      const file = Bun.which(cmd[0]!, { PATH });
+      if (!file) return { ok: false, exit_code: 127, error: `exec: "${cmd[0]}": executable file not found in $PATH` };
+      const p = Bun.spawn([file, ...cmd.slice(1)], { cwd: root, stdout: 'pipe', stderr: 'pipe', env: { PATH } });
+      const [stdout, stderr, exit_code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+      return { ok: true, exit_code, stdout, stderr };
+    } catch (e: any) {
+      return { ok: false, exit_code: 127, error: String(e?.message ?? e) };
+    }
+  };
+}
+// busybox's sh and env ahead of the system's, when the machine has busybox.
+const busybox = Bun.which('busybox');
+const bbBin = join(root, '.bb');
+if (busybox) { mkdirSync(bbBin); for (const a of ['sh', 'env', 'printenv', 'pwd']) symlinkSync(busybox, join(bbBin, a)); }
+
+async function liveApp(): Promise<string> {
+  as(org);
+  const a = await call('POST', '/', { slug: `exec-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, port: 80 });
+  expect(a.status).toBe(201);
+  const sbx = await makeSandbox(pg, { orgId: org, templateId: tpl });
+  await pg`UPDATE apps SET current_sandbox_id = ${sbx} WHERE id = ${a.body.id}`;
+  return a.body.id;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  [org, other, off] = [await makeOrg(pg), await makeOrg(pg), await makeOrg(pg)];
+  tpl = await makeTemplate(pg);
+  await setConfig(K.APPS_ENABLED, true, ACTOR);
+  await patchOrgOverride(org, { set: { apps: true } }, ACTOR);
+  await patchOrgOverride(other, { set: { apps: true } }, ACTOR);
+});
+afterAll(async () => {
+  guest = null;
+  rmSync(root, { recursive: true, force: true });
+  if (DB_READY) {
+    await resetConfig(K.APPS_ENABLED, ACTOR).catch(() => {});
+    for (const o of [org, other]) await patchOrgOverride(o, { unset: ['apps'] }, ACTOR).catch(() => {});
+    await flushAudit();
+    for (const o of [org, other, off]) {
+      await pg`DELETE FROM apps WHERE org_id = ${o}`;
+      await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
+      await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
+      await cleanupOrg(pg, o);
+    }
+    await pg`DELETE FROM templates WHERE id = ${tpl}`;
+  }
+  await pg.end();
+});
+
+dbTest('only an org that has apps, owns the app and may write apps reaches the VM', async () => {
+  const id = await liveApp();
+  guest = runHere();
+  sent.length = 0;
+  as(off);
+  expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).status).toBe(404);
+  as(other);
+  expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).status).toBe(404);
+  as(org, { scopes: ['apps:read'] });
+  const ro = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect([ro.status, ro.body.code, ro.body.required]).toEqual([403, 'insufficient_scope', 'apps:write']);
+  expect(sent).toEqual([]);
+  as(org, { scopes: ['apps:write'] });
+  expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).body.exit_code).toBe(0);
+});
+
+dbTest('an app with no live VM answers 409 not_running and runs nothing', async () => {
+  const id = await liveApp();
+  guest = runHere();
+  sent.length = 0;
+  as(org);
+  const [{ current_sandbox_id: sbx }] = await pg`SELECT current_sandbox_id FROM apps WHERE id = ${id}`;
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+  await pg`UPDATE apps SET stopped_at = now() WHERE id = ${id}`;
+  const stopped = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect([stopped.status, stopped.body.code, stopped.body.state, stopped.body.error]).toEqual([409, 'not_running', 'stopped', 'the app is stopped']);
+  await pg`UPDATE apps SET current_sandbox_id = NULL WHERE id = ${id}`;
+  const none = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect([none.status, none.body.code]).toEqual([409, 'not_running']);
+  expect(sent).toEqual([]);
+});
+
+dbTest('a bad body is a 400', async () => {
+  const id = await liveApp();
+  as(org);
+  for (const body of [
+    { cmd: [] },
+    { cmd: ['true'], env: { '1BAD': 'x' } },
+    { cmd: ['true'], env: { 'A-B': 'x' } },
+    { cmd: ['true'], timeout_ms: MAX_EXEC_TIMEOUT_MS + 1 },
+    { cmd: ['true'], cwd: 'a\0b' },
+    { cmd: 'true' },
+  ]) expect([JSON.stringify(body), (await call('POST', `/${id}/exec`, body)).status]).toEqual([JSON.stringify(body), 400]);
+});
+
+// Every string below is data. Were any spliced into shell text, a file would appear in root.
+const NASTY = `we ird'"; touch HIT1; $(touch HIT2) \`touch HIT3\` & touch HIT4 #`;
+for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
+  dbTest(`cwd, env and argv reach the command as given, never as shell text (${userland} sh and env)`, async () => {
+    const id = await liveApp();
+    bin = userland === 'busybox' ? bbBin : '';
+    guest = runHere();
+    as(org);
+    mkdirSync(join(root, NASTY), { recursive: true });
+    mkdirSync(join(root, '-n'), { recursive: true });
+    const env = { V: `two words 'q' "dq" $(touch HIT5) ; touch HIT6`, DASH: '-i', SEP: '--' };
+    const run = async (body: Record<string, unknown>) => {
+      const r = await call('POST', `/${id}/exec`, body);
+      expect(r.status).toBe(200);
+      return r.body;
+    };
+
+    const pwd = await run({ cmd: ['pwd'], cwd: NASTY });
+    expect([pwd.exit_code, pwd.stdout]).toEqual([0, `${join(root, NASTY)}\n`]);
+    expect((await run({ cmd: ['pwd'], cwd: join(root, NASTY) })).stdout).toBe(`${join(root, NASTY)}\n`);
+    // A cwd starting with `-` is a directory, not an option of cd.
+    expect((await run({ cmd: ['pwd'], cwd: '-n' })).stdout).toBe(`${join(root, '-n')}\n`);
+
+    for (const cwd of [undefined, NASTY]) {
+      const pe = await run({ cmd: ['printenv', 'V', 'DASH', 'SEP'], env, ...(cwd ? { cwd } : {}) });
+      expect([pe.exit_code, pe.stdout]).toEqual([0, `${env.V}\n-i\n--\n`]);
+      // Arguments are words, a leading `-` included: printf prints them one per line.
+      const args = ['-x', '--', NASTY, '$V', ''];
+      const pf = await run({ cmd: ['printf', '[%s]\\n', ...args], env, ...(cwd ? { cwd } : {}) });
+      expect(pf.stdout).toBe(args.map((a) => `[${a}]\n`).join(''));
+    }
+    // A first word starting with `-` is a program name, under cd too: not found, nothing else.
+    const dash = await run({ cmd: ['-x'], cwd: NASTY });
+    expect(dash.exit_code).toBe(127);
+    // A cwd that is not there ends the command with cd's failure, before it runs.
+    const gone = await run({ cmd: ['touch', 'HIT7'], cwd: 'no such dir' });
+    expect(gone.exit_code).not.toBe(0);
+
+    for (const f of ['HIT1', 'HIT2', 'HIT3', 'HIT4', 'HIT5', 'HIT6', 'HIT7']) {
+      expect([f, existsSync(join(root, f)) || existsSync(join(root, NASTY, f))]).toEqual([f, false]);
+    }
+    // The audit row names the app and nothing the caller sent.
+    await flushAudit();
+    const rows = await pg`SELECT * FROM audit_events WHERE org_id = ${org} AND action = 'app.exec' AND resource_id = ${id}`;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(JSON.stringify(rows)).not.toContain('two words');
+    expect(JSON.stringify(rows)).not.toContain('printenv');
+    bin = '';
+  });
+}
+
+dbTest('each stream is held to 1 MiB without cutting a character, and says so', async () => {
+  const id = await liveApp();
+  const big = '€'.repeat(400_000); // 3 bytes each: 1.2 MB
+  guest = async () => ({ ok: true, exit_code: 3, stdout: big, stderr: 'small' });
+  as(org);
+  const r = await call('POST', `/${id}/exec`, { cmd: ['x'] });
+  expect([r.status, r.body.exit_code, r.body.truncated, r.body.stderr]).toEqual([200, 3, true, 'small']);
+  // 1 MiB is not a multiple of 3: the last whole euro sign ends a byte short of it.
+  expect(Buffer.byteLength(r.body.stdout)).toBe(1024 * 1024 - 1);
+  expect(r.body.stdout).toBe('€'.repeat(349_525));
+  expect(typeof r.body.duration_ms).toBe('number');
+
+  guest = async () => ({ ok: false, exit_code: -1, stdout: 'part', stderr: '', error: 'timeout', timed_out: true });
+  const t = await call('POST', `/${id}/exec`, { cmd: ['sleep', '99'], timeout_ms: 100 });
+  expect([t.body.exit_code, t.body.timed_out, t.body.truncated, t.body.stdout]).toEqual([-1, true, false, 'part']);
+
+  guest = async () => { throw new Error('vsock dial: connection refused'); };
+  const down = await call('POST', `/${id}/exec`, { cmd: ['true'], env: { TOKEN: 'sekret' } });
+  expect([down.status, down.body.code]).toEqual([502, 'guest_unreachable']);
+  expect(JSON.stringify(down.body)).not.toContain('sekret');
+});

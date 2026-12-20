@@ -24,6 +24,8 @@ import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
 import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
+import { capUtf8, execArgv } from '../apps/exec';
+import { ENV_KEY_RE } from '../sandboxEnvExec';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
   liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd,
@@ -39,7 +41,7 @@ import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
-import { liveUtil } from './sandboxes';
+import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
@@ -424,6 +426,14 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   )).limit(1);
   return { app, auth, id };
 }
+
+const ExecBody = z.object({
+  cmd: z.array(z.string().max(4096)).min(1).max(64),
+  cwd: z.string().min(1).max(1024).refine((s) => !s.includes('\0'), 'cwd must not contain null bytes').optional(),
+  env: z.record(z.string().regex(ENV_KEY_RE), z.string().max(8192))
+    .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars').optional(),
+  timeout_ms: z.number().int().min(100).max(MAX_EXEC_TIMEOUT_MS).default(30_000),
+});
 
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
@@ -856,7 +866,41 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       return c.json({ error: 'log fetch failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
+  })
+
+  // One command in the live VM, answered when it ends. Not retried: the command
+  // may have run. The audit row names the app only, never the command or env.
+  .post('/:id/exec', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    if (Array.isArray(auth.scopes) && !scopeAllows(auth.scopes, 'apps', 'write')) {
+      return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
+    }
+    const body = ExecBody.parse(await c.req.json());
+    if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
+    const state = await liveVmState(app.currentSandboxId);
+    if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    await audit(auth, 'app.exec', app.id, c);
+    const { execInvm } = await import('../invmAgent');
+    const start = Date.now();
+    let r: Awaited<ReturnType<typeof execInvm>>;
+    try {
+      r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
+    } catch (e: any) {
+      return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
+    }
+    const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
+    return c.json({
+      exit_code: typeof r.exit_code === 'number' ? r.exit_code : -1,
+      stdout: out.text, stderr: err.text,
+      duration_ms: Date.now() - start,
+      truncated: out.cut || err.cut,
+      // The guest's own word when the command did not run or did not end: "timeout", or why it could not start.
+      ...(r.ok === false ? { timed_out: r.error === 'timeout', error: r.error ?? 'the command failed' } : {}),
+    });
   });
+
 
 /** Everything a release is made from. A kept secret is the same ciphertext, so an edit that changes nothing is equal. */
 const recipe = (a: AppRow) => [a.source, a.buildEnv, a.runtimeEnv, configOf(a)];
