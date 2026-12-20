@@ -5,7 +5,7 @@
 
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
-import { REGISTRY, K, appsEnabled, orgMaxApps } from '../config';
+import { REGISTRY, K, __setConfigValueForTest, appsEnabled, orgMaxApps } from '../config';
 import { encrypt } from '../secrets';
 import { decryptEnv } from './env';
 
@@ -42,10 +42,25 @@ test('flag is registered off-by-default in the config REGISTRY', () => {
   expect(REGISTRY[K.APPS_ENABLED].category).toBe('flags');
 });
 
+test('Apps reaches only the orgs granted it, and nobody while the flag is off', () => {
+  const grants = { org_yes: { apps: true }, org_three: { apps: 3 }, org_no: { apps: false }, org_zero: { apps: 0 }, org_other: { tier: 'pro' } };
+  const has = () => ['org_yes', 'org_three', 'org_no', 'org_zero', 'org_other', 'org_unlisted'].filter((o) => appsEnabled(o));
+  try {
+    __setConfigValueForTest(K.ORG_OVERRIDES, grants);
+    expect(has()).toEqual([]);
+    __setConfigValueForTest(K.APPS_ENABLED, true);
+    expect(has()).toEqual(['org_yes', 'org_three']);
+    // The grant is not a cap of 1; a number is both.
+    expect(orgMaxApps('org_yes')).toBe(orgMaxApps('org_unlisted'));
+    expect(orgMaxApps('org_three')).toBe(3);
+  } finally {
+    __setConfigValueForTest(K.APPS_ENABLED, undefined);
+    __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
+  }
+});
+
 test('appsEnabled is master-off by default; orgMaxApps has a sane default', () => {
-  // Master flag defaults false → nobody, admins included.
-  expect(appsEnabled('org_x', true)).toBe(false);
-  expect(appsEnabled('org_x', false)).toBe(false);
+  expect(appsEnabled('org_x')).toBe(false);
   expect(orgMaxApps('org_x')).toBeGreaterThan(0);
 });
 

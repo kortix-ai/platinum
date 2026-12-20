@@ -253,7 +253,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
-      appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
+      appsEnabled: appsEnabled(auth.orgId),
       // Platinum Browsers (flags.browsers_enabled): the same predicate the
       // /v1/browsers namespace 404s behind, so the tab and the API agree.
       browsersEnabled: browsersEnabled(auth.orgId, auth.role === 'admin'),

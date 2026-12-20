@@ -19,6 +19,7 @@
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appHost } from '../appDomain';
+import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
@@ -96,8 +97,9 @@ const since = (d: DeploymentRow, step: DeployStepName): number => {
 const startable = sql`d.run_at IS NOT NULL AND (d.status <> 'queued' OR NOT EXISTS (
   SELECT 1 FROM app_deployments o WHERE o.app_id = d.app_id AND o.status IN ('building', 'booting', 'checking')))`;
 
-/** The release that has been due longest. */
+/** The release that has been due longest; none while Apps is off (a step already claimed finishes). */
 async function claim(): Promise<Claim | null> {
+  if (!cfgBool(K.APPS_ENABLED)) return null;
   const token = `${process.pid}-${ulid()}`;
   const rows = await db.execute(sql`
     UPDATE app_deployments SET lease_owner = ${token}, lease_expires_at = ${later(TUNING.leaseMs)}, attempts = attempts + 1
@@ -439,6 +441,7 @@ function wakeIn(ms: number): void {
 }
 
 async function sleepUntilDue(): Promise<void> {
+  if (!cfgBool(K.APPS_ENABLED)) return; // turned on again, the leader's loop starts it
   const [r] = await db.execute(sql`
     SELECT extract(epoch FROM min(GREATEST(run_at, COALESCE(lease_expires_at, run_at))) - now()) * 1000 AS ms
       FROM app_deployments d WHERE ${startable}`) as any[];
@@ -481,7 +484,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
   started = true;
   let n = 0;
   setInterval(() => {
-    if (!isLeader()) return;
+    if (!isLeader() || !cfgBool(K.APPS_ENABLED)) return;
     kickApps();
     if (n++ % 12 === 0) void sweepDeletedApps().then(() => closeAbandonedDeploys()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
   }, everyMs).unref?.();
