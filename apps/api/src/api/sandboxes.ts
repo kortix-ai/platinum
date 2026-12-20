@@ -3252,7 +3252,9 @@ function previewUrlParts(sbxId: string) {
   const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
   const isStdPort = publicPort === 443 || publicPort === 80;
   const portSuffix = isStdPort ? '' : `:${publicPort}`;
-  const scheme = publicPort === 80 ? 'http' : 'https';
+  // Browsers treat *.localhost as loopback and nothing terminates TLS there.
+  const loopback = sbxDomain === 'localhost' || sbxDomain.endsWith('.localhost');
+  const scheme = publicPort === 80 || loopback ? 'http' : 'https';
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
   // Region label (`<port>-<shortid>.<region>.<domain>`) only on a regional
   // control plane: see previewRegionLabel for when and why.

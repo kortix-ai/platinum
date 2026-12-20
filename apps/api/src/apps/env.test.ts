@@ -1,0 +1,36 @@
+// What an edit of an app's environment keeps, replaces and removes.
+// Run: bun test src/apps/env.test.ts
+import { describe, expect, test } from 'bun:test';
+
+process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
+const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, sealEnv } = await import('./env');
+
+const stored = sealEnv({ DB_URL: { value: 'postgres://x', secret: true }, MODE: { value: 'prod' } });
+
+describe('editing an environment', () => {
+  test('a secret the edit does not mention is kept; a plain value it does not mention goes', () => {
+    expect(decryptEnv(editEnv(stored, { LEVEL: { value: 'info' } }))).toEqual({ DB_URL: 'postgres://x', LEVEL: 'info' });
+  });
+  test('keep holds either kind, and null removes either kind', () => {
+    expect(decryptEnv(editEnv(stored, { MODE: { keep: true }, DB_URL: null }))).toEqual({ MODE: 'prod' });
+  });
+  test('a kept secret is the same ciphertext, so an unchanged environment compares equal', () => {
+    expect(editEnv(stored, { MODE: { value: 'prod' } })).toEqual(stored);
+  });
+  test('keeping a key with nothing stored is refused by name', () => {
+    expect(() => editEnv(stored, { NOPE: { keep: true } })).toThrow(UnknownEnvKey);
+  });
+  test('a build_env row from before values could be secret still reads', () => {
+    expect(decryptEnv(editEnv({ OLD: 'plain' }, { OLD: { keep: true } }))).toEqual({ OLD: 'plain' });
+    expect(maskEnv({ OLD: 'plain' })).toEqual({ OLD: { secret: false, value: 'plain' } });
+  });
+  test('a secret is never shown', () => {
+    expect(JSON.stringify(maskEnv(stored))).not.toContain('postgres');
+  });
+});
+
+test('names a shell cannot export are refused, but one already stored can be removed', () => {
+  expect(EnvInZ.safeParse({ 'A-B': { value: '1' } }).success).toBe(false);
+  expect(EnvEditZ.safeParse({ 'A-B': { value: '1' } }).success).toBe(false);
+  expect(EnvEditZ.safeParse({ 'A-B': null }).success).toBe(true);
+});

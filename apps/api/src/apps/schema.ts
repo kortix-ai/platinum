@@ -39,8 +39,9 @@ export const apps = pgTable('apps', {
   slug: text('slug').notNull(),                   // DNS label → <slug>.apps.<domain>
   name: text('name'),
   source: jsonb('source').$type<AppSource>().notNull(),
-  // Build-time args (→ from-spec steps / build channel). Distinct from runtime.
-  buildEnv: jsonb('build_env').$type<Record<string, string>>().notNull().default({}),
+  // Build-time variables (apps/env.ts). Rows from before a build value could be
+  // secret hold plain strings.
+  buildEnv: jsonb('build_env').$type<Record<string, AppEnvValue | string>>().notNull().default({}),
   // Runtime env (→ /etc/pt-env). Secret values encrypted at rest.
   runtimeEnv: jsonb('runtime_env').$type<Record<string, AppEnvValue>>().notNull().default({}),
   port: integer('port').notNull(),                // the app's HTTP port (health + URL front)
