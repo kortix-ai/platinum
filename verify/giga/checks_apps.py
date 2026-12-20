@@ -193,3 +193,30 @@ def own_address(ctx):
         ctx.metric("apps_told_their_name", int(body == want))
         if code != 200 or body != want:
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
+
+
+@check("apps.deploy_log", "lifecycle", kind="correctness", cost="light", serial=True)
+def deploy_log(ctx):
+    """A deploy's log can be read as it grows, a piece at a time, and the pieces are the log."""
+    marks = ("giga-step-one", "giga-step-two")
+    dockerfile = f"FROM {IMAGE}\n" + "".join(f"RUN echo {m}-{int(time.time())} && sleep 4\n" for m in marks)
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}))
+        path, text, cursor, grew = f"/{a['id']}/deployments/{a['deployment']['id']}", "", 0, 0
+        end = time.monotonic() + DEPLOY_S
+        while True:
+            page = apps.call("GET", f"{path}/logs?cursor={cursor}")
+            text, cursor, grew = text + page["text"], page["cursor"], grew + bool(page["text"])
+            if page["done"]:
+                break
+            if time.monotonic() > end:
+                raise Fail("the deploy's log never said it was done")
+            time.sleep(1)
+        apps.live(a["id"], a["deployment"]["id"])
+        ctx.metric("apps_log_pieces", grew)
+        if grew < 2 or not all(m in text for m in marks):
+            raise Fail(f"the log came in {grew} piece(s) and has {[m for m in marks if m in text]} of {list(marks)}")
+        if apps.call("GET", path)["build_logs"] != text:
+            raise Fail("the pieces put together are not the deployment's log")
+        if not isinstance(apps.call("GET", f"/{a['id']}/metrics"), dict):
+            raise Fail("GET /metrics is not the app's CPU and memory")
