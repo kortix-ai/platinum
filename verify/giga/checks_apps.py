@@ -15,7 +15,9 @@ import os
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from checks_agents import _grant, _operator_key, _set
@@ -258,3 +260,26 @@ def cli_deploys(ctx):
         env = apps.call("GET", f"/{a['id']}")["runtime_env"]
         if code or env.get("MODE", {}).get("value") != "b" or not env.get("TOKEN", {}).get("secret"):
             raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
+
+
+@check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_folder(ctx):
+    """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
+    slug = f"giga-folder-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        src = Path(tmp)
+        (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY . /usr/share/nginx/html/\nRUN chmod -R a+r /usr/share/nginx/html\n")
+        (src / ".env").write_text("KEY=giga-secret")
+        got = []
+        for v in ("one", "two"):
+            (src / "v").write_text(v)
+            code, said = _pt(ctx, cli, "deploy", str(src), "--app", slug, "--wait")
+            a = _named(apps, slug)
+            if code or not a:
+                raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
+            got.append(apps.visit(a, "/v")[1])
+        ctx.metric("apps_folder_versions_served", sum(g == w for g, w in zip(got, ("one", "two"))))
+        if got != ["one", "two"]:
+            raise Fail(f"the folder held v=one, then two; the app served {got}")
+        if apps.visit(a, "/.env")[0] != 404:
+            raise Fail("the folder's .env is in the app")
