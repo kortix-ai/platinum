@@ -53,7 +53,7 @@ import { billingEnforcedFor, type GateFlags } from './billingGate';
 export { MAX_SAMPLE_SECS, boundedSecs } from './billingMeter';
 import { boundedSecs, catchUpCapSecs, settledThroughMs, anchorSubMs, num, parkedFloorMs,
          settlementTruncated,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpuSecs, GPU_PRICE_MICROS,
          meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor } from './billingMeter';
 import { noteForgiven } from './billingSamplerCounters';
 
@@ -209,7 +209,7 @@ export function quotedPrices(): SamplePrices {
   return cfgBool(K.BILL_STORAGE) ? p : { ...p, storage: 0 };
 }
 
-type SizeClass = 'cpu' | 'ram_gib' | 'storage';
+type SizeClass = 'cpu' | 'ram_gib' | 'storage' | 'gpu';
 
 type BillRow = {
   orgId: string;
@@ -247,6 +247,8 @@ export type Spec = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** Read from the sandbox row by finalizeInterval; a caller need not pass it. */
+  gpus?: number | null;
 };
 
 // `num` and `boundedSecs` now live in billingMeter.ts, imported above. They are
@@ -297,6 +299,11 @@ export function buildRows(
     if (ramQty > 0) {
       rows.push({ ...common, ...computeTs, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                   unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices) });
+    }
+    const gpuQty = meterGpuSecs(computeSecs, spec);
+    if (gpuQty > 0) {
+      rows.push({ ...common, ...computeTs, sizeClass: 'gpu', storageTier: null, quantity: gpuQty,
+                  unitPriceMicros: GPU_PRICE_MICROS, micros: 0 });
     }
   }
 
@@ -482,7 +489,7 @@ async function intervalReads(tx: any, sandboxId: string, orgId: string | null = 
       // Any root mount counts, ended or not: a delete may end the mount before
       // this flush runs, and the disk was the volume's for the whole interval.
       preparedDelete ? Promise.resolve([]) : tx.execute(sql`
-        SELECT 1 AS ok, billable_since,
+        SELECT 1 AS ok, billable_since, gpus,
                EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id AND m.mount_path = '/') AS root_volume
           FROM sandboxes WHERE id = ${sandboxId}`) as Promise<any[]>,
       // Separate statements on THIS connection, behind FOR UPDATE. READ
@@ -766,7 +773,7 @@ async function finalizeOwnedInterval(args: IntervalArgs, owned?: OwnedDelete): P
         + 'finalized. Something is still holding this id — find it.');
       return NONE;
     }
-    const shape: Spec = alive.root_volume ? { ...spec, diskGb: 0 } : spec;
+    const shape: Spec = { ...spec, gpus: alive.gpus, ...(alive.root_volume ? { diskGb: 0 } : {}) };
 
     // No watermark and nothing to finalize: a sandbox that predates the watermark
     // table and was never sampled. Create one at endAt so future intervals are

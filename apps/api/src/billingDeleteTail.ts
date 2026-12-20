@@ -100,14 +100,15 @@ export function deleteTerminalTail(id: string, orgId: string, token: string,
   const open = sql`INSERT INTO billing_usage_segments
     (id,sandbox_id,org_id,user_id,started_at,ended_at,period_start,bill_state,cpu,ram_mb,disk_gb,
      cpu_price_micros,ram_price_micros,storage_price_micros,cpu_secs,ram_gib_secs,storage_gib_secs,
-     accrued_micros,billed_secs,settle_count,settled_through,close_reason,segment_version)
+     accrued_micros,billed_secs,settle_count,settled_through,close_reason,segment_version,gpus)
     SELECT ${token}||'_'||(v->>'kind'),v->>'sandboxId',v->>'orgId',v->>'userId',
       ${msTime(sql`v->>'startedAtMs'`)},${msTime(sql`v->>'endedAtMs'`)},${msTime(sql`v->>'periodStartMs'`)},v->>'kind',
       (v->>'cpu')::int,(v->>'ramMb')::int,(v->>'diskGb')::int,
       (v->>'cpuPriceMicros')::bigint,(v->>'ramPriceMicros')::bigint,(v->>'storagePriceMicros')::bigint,
       (v->>'cpuSecs')::bigint,(v->>'ramGibSecs')::bigint,(v->>'storageGibSecs')::bigint,
       (v->>'micros')::numeric,(v->>'billedSecs')::bigint,1,${msTime(sql`v->>'settledThroughMs'`)},
-      v->>'closeReason',(v->>'segmentVersion')::int FROM (${selectActions('opening')}) x RETURNING id`;
+      v->>'closeReason',(v->>'segmentVersion')::int,
+      CASE WHEN v->>'kind'='compute' THEN coalesce((SELECT s.gpus FROM sandboxes s WHERE s.id=v->>'sandboxId'),0) ELSE 0 END FROM (${selectActions('opening')}) x RETURNING id`;
   const totals = sql`SELECT coalesce(sum((a->>'cpuQty')::numeric),0) AS cpu,
     coalesce(sum((a->>'ramQty')::numeric),0) AS ram,coalesce(sum((a->>'diskQty')::numeric),0) AS disk,
     coalesce(sum((a->>'micros')::float8),0) AS micros,

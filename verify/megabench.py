@@ -2,7 +2,7 @@
 Runs everything in ONE CUDA context so we only init once — multi-process runs can wedge
 the device on T4-class passthrough by leaving CUDA contexts unclaimed across forks.
 
-Reproduce inside an aec-cuda sandbox spawned with `gpus: 1`:
+Reproduce inside a sandbox of the cuda template (infra/templates/cuda) spawned with `gpus: 1`:
 
     pip3 install --break-system-packages --no-cache-dir torchvision \\
         --index-url https://download.pytorch.org/whl/cu121
