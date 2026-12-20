@@ -8,14 +8,18 @@
 // bytes (22 tools), and browsers are a per-org product that is off for most
 // orgs, so most agents carried ~4.5k tokens of tools they could not use.
 
-export type Toolset = 'sandbox' | 'volumes' | 'browser' | 'runners' | 'secrets';
-export const ALL_TOOLSETS: Toolset[] = ['sandbox', 'volumes', 'browser', 'runners', 'secrets'];
+export type Toolset = 'sandbox' | 'volumes' | 'browser' | 'runners' | 'secrets' | 'apps';
+export const ALL_TOOLSETS: Toolset[] = ['sandbox', 'volumes', 'browser', 'runners', 'secrets', 'apps'];
+/** The areas a server registers when none are named: every one but apps, which is
+ *  off for most orgs and loads only when named (hosted: `?toolsets=apps` or `?toolsets=all`). */
+export const DEFAULT_TOOLSETS: Toolset[] = ALL_TOOLSETS.filter((t) => t !== 'apps');
 
 /** The area a tool belongs to, from its name. Every tool is in exactly one. */
 export function toolsetOf(tool: string): Toolset {
   if (tool.startsWith('browser_')) return 'browser';
   if (tool.startsWith('volume_') || tool.startsWith('sandbox_volume_')) return 'volumes';
   if (tool.startsWith('runner_')) return 'runners';
+  if (tool.startsWith('app_')) return 'apps';
   if (tool.startsWith('secret_') || tool === 'sandbox_secrets_list') return 'secrets';
   // run_command, run_code, fs_*, sandbox_* (create, list, delete, expose, egress), template_list.
   return 'sandbox';
@@ -28,6 +32,7 @@ export const TOOLSET_GROUPS: Record<Toolset, readonly string[]> = {
   browser: ['read', 'exec', 'write', 'manage', 'solve'],
   runners: ['read', 'exec', 'manage'],
   secrets: ['read', 'manage'],
+  apps: ['read', 'write', 'manage'],
 };
 
 /** server.ts DEFAULT_PERMISSIONS, repeated here so this module stays import-free (toolsets.test.ts pins them equal). */
@@ -40,5 +45,5 @@ export const DEFAULT_GROUPS: readonly string[] = ['read', 'exec', 'write'];
  */
 export function registersAnyTool(groups: readonly string[] | undefined, toolsets: readonly Toolset[] | undefined): boolean {
   const g = new Set(groups ?? DEFAULT_GROUPS);
-  return (toolsets ?? ALL_TOOLSETS).some((t) => TOOLSET_GROUPS[t].some((p) => g.has(p)));
+  return (toolsets ?? DEFAULT_TOOLSETS).some((t) => TOOLSET_GROUPS[t].some((p) => g.has(p)));
 }
