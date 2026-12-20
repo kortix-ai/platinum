@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-deploy-tables",
   "pr": 4674,
-  "commit": "389378343af36a5fc1bda4548246a228bd3650a5",
+  "commit": "e1eabb8d753eba0ae4f11ece747925413b3beca9",
   "claim": "Adds the 2 tables and the columns the Apps deploy queue, release logs and live health need; today's deploy path keeps working on the migrated database.",
   "metrics": [
     {
@@ -35,7 +35,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "389378343af36a5fc1bda4548246a228bd3650a5",
+      "commit": "e1eabb8d753eba0ae4f11ece747925413b3beca9",
       "result": "pass",
       "detail": "apps.deploys passed on a local stack of this repository with a real host agent in a KVM VM with this migration applied and the deploy code from before the queue.",
       "source": "the commands in tests[]"
