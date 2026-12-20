@@ -61,7 +61,8 @@ class NotOurs extends Error {}
 type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt'>> & { runAt?: any };
 
 class Claim {
-  constructor(readonly token: string, public d: DeploymentRow) {}
+  /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
+  constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
 
   /** Write to the release, as it still is ours and still in the status last read. */
   async write(patch: Patch): Promise<void> {
@@ -74,9 +75,10 @@ class Claim {
   /** Write down something this release made, whatever happened to it meanwhile. */
   async made(what: { templateId?: string; sandboxId?: string }): Promise<void> {
     // Due again, and held again, even if it was already given back as empty.
-    await db.update(appDeployments).set({
+    const [row] = await db.update(appDeployments).set({
       ...what, runAt: sql`now()`, ...(what.sandboxId ? { vmRetiredAt: null } : {}), ...(what.templateId ? { templateDeletedAt: null } : {}),
-    }).where(eq(appDeployments.id, this.d.id));
+    }).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
+    if (row) this.at = row.at;
     Object.assign(this.d, what);
   }
   async renew(): Promise<void> {
@@ -107,10 +109,10 @@ async function claim(): Promise<Claim | null> {
        SELECT d.id FROM app_deployments d
         WHERE ${startable} AND d.run_at <= now() AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
         ORDER BY d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id`) as any[];
+    RETURNING id, now()::text AS at`) as any[];
   if (!rows.length) return null;
   const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, rows[0].id)).limit(1);
-  return d ? new Claim(token, d) : null;
+  return d ? new Claim(token, d, rows[0].at) : null;
 }
 
 async function appOf(d: DeploymentRow): Promise<AppRow | null> {
@@ -314,6 +316,7 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
     if (id && (id !== app.currentSandboxId || app.deletedAt)) await on.deleteVm(d, id);
     await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) });
   }
+  await pause('release:vm-gone', d);
   if (!d.templateDeletedAt) {
     const id = d.templateId ?? await on.findBuild(app, d);
     const keep = id && !app.deletedAt && (await keptTemplates(app)).has(id);
@@ -394,12 +397,12 @@ async function drive(c: Claim): Promise<void> {
   } finally {
     clearInterval(renew);
   }
-  // A cancel or a delete that landed during the step made the row due now, and
-  // its status is no longer the one this step left: keep their run_at.
+  // A cancel or a delete that landed during the step made the row due now. A cancel also changed its status; a
+  // delete of the app leaves a finished release's as it was, so the time tells. Keep their run_at.
   const runAt = next === null ? null : later(next);
   await db.update(appDeployments).set({
     leaseOwner: null, leaseExpiresAt: null, ...(attempts === undefined ? {} : { attempts }),
-    runAt: sql`CASE WHEN ${appDeployments.status} = ${c.d.status} THEN ${runAt}::timestamptz ELSE ${appDeployments.runAt} END`,
+    runAt: sql`CASE WHEN ${appDeployments.status} = ${c.d.status} AND (${appDeployments.runAt} IS NULL OR ${appDeployments.runAt} <= ${c.at}::timestamptz) THEN ${runAt}::timestamptz ELSE ${appDeployments.runAt} END`,
   }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token)));
 }
 
