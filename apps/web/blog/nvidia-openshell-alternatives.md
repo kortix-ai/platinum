@@ -1,40 +1,46 @@
 ---
-title: "NVIDIA OpenShell alternatives: where each agent sandbox runs"
-description: "NVIDIA OpenShell puts agents behind a policy on infrastructure you operate. Platinum, Agent Substrate, Docker Sandboxes and E2B differ in where the sandbox runs."
+title: "NVIDIA OpenShell alternatives: E2B, Docker, Substrate, Platinum"
+description: "NVIDIA OpenShell alternatives include Agent Substrate, Docker Sandboxes, E2B, and Platinum, with choices for hosted APIs or infrastructure you operate."
 date: 2026-11-20
 author: Platinum team
 tags: [agents, sandboxes, security]
 ---
 
-NVIDIA OpenShell is an Apache-2.0 runtime that puts AI agents behind a policy on infrastructure you operate: a laptop, a DGX or any Kubernetes cluster. Its alternatives differ less in policy than in where the sandbox runs and who operates it. Platinum is the hosted one: a Cloud Hypervisor microVM per agent, behind an API.
+NVIDIA OpenShell alternatives include Agent Substrate for Kubernetes you operate, Docker Sandboxes for local or cloud coding agents, and E2B or Platinum (platinum.dev) for a hosted sandbox API. Choose E2B to clone memory and files into new sandboxes, Platinum for disk-only forks and restarting the same sandbox from saved memory, or OpenShell for per-binary policy on your infrastructure.
 
-![With NVIDIA OpenShell, a supervisor on a machine you run applies a default-deny policy and decides network access for a container or libkrun microVM per agent; with Platinum, one API call starts a Cloud Hypervisor microVM whose egress allowlist is enforced on the host.](/blog/nvidia-openshell-alternatives/where-policy-runs.svg "Where each side enforces the policy.")
+Platinum runs Cloud Hypervisor microVMs; its [published compute price](https://www.platinum.dev/pricing) for 2 vCPU and 4 GiB RAM is $0.108/hour, plus disk and egress.
+
+![For OpenShell's Docker runtime, outbound requests go from a network-isolated workload to a separate supervisor container; Platinum sends hostname-filtered HTTP(S) requests through a host egress proxy.](/blog/nvidia-openshell-alternatives/where-policy-runs.svg "Container-supervisor and host-proxy egress paths.")
 
 ## What NVIDIA OpenShell is
 
-The [repository](https://github.com/NVIDIA/OpenShell) calls it "the safe, private runtime for fleets of autonomous AI agents". Its YAML policy denies whatever it does not allow: a supervisor outside the sandbox decides network access, and Landlock and seccomp confine files and system calls.
+[OpenShell](https://github.com/NVIDIA/OpenShell) is an Apache-2.0 agent runtime with policy enforcement outside the workload. Development has moved to [ai-openshell/openshell](https://github.com/ai-openshell/openshell); the latest release is [v0.1.13, published 16 December 2026](https://github.com/ai-openshell/openshell/releases/tag/v0.1.13).
 
-Network rules apply per binary and per HTTP method and path, and change at run time. Agents hold credential placeholders that a proxy resolves only at the endpoint they are bound to ([providers](https://github.com/NVIDIA/OpenShell/blob/main/docs/how-it-works/providers/overview.mdx)). The sandbox is a Docker, Podman or Kubernetes container, or a libkrun microVM with its own kernel ([runtimes](https://github.com/NVIDIA/OpenShell/blob/main/docs/how-it-works/sandboxes/runtimes.mdx)).
+Its [network policy](https://github.com/ai-openshell/openshell/blob/main/docs/how-it-works/policies/network-rules.mdx) denies connections no rule allows. Inspected endpoints default to audit: request-rule violations are logged, not blocked, until set to `enforce`. 
 
-It is pre-1.0, at v0.1.9 as of 20 November, and its move to the CNCF as a Sandbox project was [announced on 10 November](https://www.cncf.io/blog/2026/11/10/welcoming-openshell-to-the-cncf-open-governance-to-secure-agentic-ai/). NVIDIA offers no managed OpenShell service; a Brev Launchable starts a cloud machine you then run. The built-in runtime does not implement suspend and resume ([backend](https://github.com/NVIDIA/OpenShell/blob/main/crates/openshell-sandbox-backend/README.md)).
+The [prover](https://github.com/ai-openshell/openshell/blob/main/docs/how-it-works/policies/prover.mdx) checks advisor-proposed rules for added risk and can compare a policy against a defined boundary, within its modeled features. To allow API reads but not writes, configure request rules in `enforce` mode.
+
+[Providers](https://github.com/ai-openshell/openshell/blob/main/docs/how-it-works/providers/overview.mdx) supply placeholders resolved only for approved endpoints. [Drivers](https://github.com/ai-openshell/openshell/blob/main/docs/how-it-works/sandboxes/runtimes.mdx) include Docker, Podman, Kubernetes, and microVMs on Linux/macOS infrastructure you operate; native Windows MXC is [not production-qualified](https://github.com/ai-openshell/openshell/blob/windows/WINDOWS.md). 
+
+The [built-in runtime](https://github.com/ai-openshell/openshell/blob/main/crates/openshell-sandbox-backend/README.md) does not implement optional suspend/resume RPCs.
 
 ## Side by side
 
 | Option | Isolation | Runs on | Best for |
 |---|---|---|---|
-| Platinum | Cloud Hypervisor microVM | Hosted API | A sandbox per user or job, with no session deadline |
-| Agent Substrate | gVisor, or Kata on Cloud Hypervisor | Your Kubernetes cluster | Many mostly idle agents in your own network |
-| Docker Sandboxes | MicroVM | A developer's machine, or Docker's cloud | Coding agents on developer machines, with an optional cloud |
-| E2B | Firecracker microVM | Hosted, or self-hosted | Hosted microVMs for coding, computer-use and RL agents |
-| NVIDIA OpenShell | Container, or microVM (libkrun; QEMU for GPU) | Your laptop, DGX or Kubernetes | Per-binary policy on infrastructure you operate |
+| Agent Substrate | gVisor or Cloud Hypervisor microVM | Your Kubernetes cluster | Many mostly idle agents in your own network |
+| Docker Sandboxes | MicroVM | Your computer or Docker-managed cloud | Coding agents with local and cloud workflows |
+| E2B | Firecracker microVM | Hosted or self-hosted | Spawning sandboxes from filesystem-and-memory snapshots |
+| Platinum | Cloud Hypervisor microVM | Hosted API or self-hosted KVM hosts | Per-user sandboxes with host-enforced egress rules |
+| NVIDIA OpenShell | Container or microVM; Windows MXC not production-qualified | Your infrastructure | Per-binary policy and credential mediation |
 
-Facts are from each project's own pages, checked November 2026.
+Sources: each project's own documentation and release pages linked here, checked December 2026.
 
-## Platinum: hosted microVMs with an egress allowlist
+## Platinum: microVMs with an egress allowlist
 
-Each sandbox is a Cloud Hypervisor microVM with its own kernel, created with one API call. Outbound traffic is open unless you set a per-sandbox allowlist of hostnames and addresses with a default deny ([networking](/docs/networking)). An org [secret](/docs/secrets) is written into requests to its allowed hosts by the egress proxy, and the sandbox receives nothing, not even a placeholder.
+Each sandbox has its own kernel. [Outbound traffic](/docs/egress) is open by default; an allowlist plus default deny is one way to restrict it. [Secrets](/docs/secrets) support header injection, where the sandbox holds nothing, and placeholder mode for SDKs that read credentials from environment variables. [Self-hosting](/docs/self-hosting) runs the platform on your own KVM hosts.
 
-Platinum has no per-binary rules and no policy prover; OpenShell has both. This ran on production on 20 November:
+This Platinum egress check ran on production on 20 November 2026:
 
 ```python
 from platinum import Platinum
@@ -68,24 +74,22 @@ https://api.github.com/zen 200
 https://example.com/ blocked: URLError
 ```
 
-The policy held through a stop that saved memory, and through the start after it.
+The allowlist held before and after this stop/start. Check [`memory_saved`](/docs/sandboxes-lifecycle#check-what-a-stop-kept): only `true` confirms memory was saved; otherwise the next start can cold-boot from disk.
 
 ## Agent Substrate: Kubernetes you operate
 
-Google's runtime starts a gVisor sandbox (the default) or a Kata microVM on Cloud Hypervisor per agent, on a cluster you run. Egress is default-deny, agents never hold keys, snapshots capture memory, and mostly idle agents share a small pool of warm workers ([repository](https://github.com/agent-substrate/substrate)). More in [Agent Substrate, or a hosted microVM API](/blog/agent-substrate).
+[Agent Substrate](https://github.com/agent-substrate/substrate) snapshots idle agents out of memory and restores them on a pool of workers. Its egress gateway restricts outbound traffic and injects credentials outside the sandbox.
 
-## Docker Sandboxes: agents on a developer's machine
+For **OpenShell vs gVisor**, choose OpenShell for per-binary agent policy and credential mediation. Choose [gVisor](https://gvisor.dev/docs/) for container isolation when your stack handles agent policy separately. Substrate packages gVisor into a Kubernetes agent runtime; it also supports Cloud Hypervisor microVMs.
 
-`sbx` runs each coding agent in a microVM on the developer's own hypervisor, free, and a host-side proxy keeps API keys out of the VM ([docs](https://docs.docker.com/ai/sandboxes/)). Docker's cloud also runs microVMs: they expire after an hour by default, extend to 24 hours, and can stop with memory kept ([cloud usage](https://docs.docker.com/ai/sandboxes/cloud/usage/)). More in [the Docker Sandboxes alternative](/blog/docker-sandboxes-alternative).
+## Docker Sandboxes: local and cloud coding agents
+
+[Docker's CLI](https://docs.docker.com/sandboxes-cli/) and local compute are free, including commercial use. Its local and cloud environments have separate credentials and policies. CLI-created pay-as-you-go sandboxes default to a one-hour deadline; the included `sbx +` sandbox has none by default. [`--ttl none`](https://docs.docker.com/sandboxes-cli/cloud/lifetimes/) removes the deadline, subject to account availability; maintenance restarts still apply.
 
 ## E2B: hosted Firecracker with memory snapshots
 
-E2B runs Firecracker microVMs as a service. Its snapshots keep memory as well as files, so a new sandbox can start from another's running state ([snapshots](https://docs.e2b.dev/sandbox/snapshots)). Sessions last up to 1 hour on Hobby and 24 hours on Pro ([pricing](https://e2b.dev/pricing)), and the code can be [self-hosted](https://e2b.dev).
+[E2B snapshots](https://docs.e2b.dev/sandbox/snapshots) spawn new sandboxes with the captured filesystem and memory; the original briefly pauses, drops active connections, then resumes. Platinum [snapshots and forks](/docs/snapshots) copy disk only, so new processes start fresh. [Session limits](https://e2b.dev/pricing) are one hour on Hobby and 24 hours on Pro; Enterprise offers multi-day and persistent sessions.
 
 ## Which one fits
 
-- **NVIDIA OpenShell** when agents run on infrastructure you operate, from a laptop to a Kubernetes cluster, and each binary needs its own rules.
-- **Platinum** when you want a microVM per user or job from an API, with no session deadline and no cluster to run.
-- **Agent Substrate** when many agents must run inside your own Kubernetes cluster.
-- **Docker Sandboxes** when developers run coding agents on their own machines, with Docker's cloud for longer work.
-- **E2B** when you want hosted Firecracker sandboxes you can fork from a memory snapshot, or self-host.
+Test the operation your agent must survive. If it needs a read-only API connection, compare the policy's connection and request enforcement separately. If it branches work, check whether a clone inherits RAM or starts fresh from disk. If it waits between jobs, verify what a stop actually saved before relying on resumed processes.

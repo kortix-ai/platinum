@@ -167,7 +167,7 @@ function edgeHostForApp(route: RouteRow): string {
 // so the edge forwards to the right in-guest port regardless of what the VM
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
 async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow | null> {
-  // flags.apps_enabled (and the org's apps override) gate routing too, not
+  // flags.apps_enabled (and the org's grant) gate routing too, not
   // only the /v1/apps API: an app created while the feature was on kept
   // serving its slug after it was turned off (review 2026-11-16). Off, an app
   // host is a 404 without a database read.
@@ -175,7 +175,7 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   const key = 'app:' + slug;
   const c = routeCache.get(key);
   const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
-  return row && !appsEnabled(row.orgId, row.internalOrg) ? null : row;
+  return row && !appsEnabled(row.orgId) ? null : row;
 }
 
 async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
