@@ -206,8 +206,8 @@ func htbRates(rate, ceil uint64) string {
 }
 
 // fairHostCmds builds the host qdiscs. haveTx/haveRx say whether the HTB roots
-// already exist (an agent restart): they are then kept, with their per-guest
-// classes, and only the shared classes are re-set to c.
+// already exist: they are then kept and only the shared classes are re-set to
+// c. At an agent start they never do (fairResetHostQdiscs runs first).
 func fairHostCmds(c *fairShareCfg, haveTx, haveRx bool) []string {
 	var cmds []string
 	add := func(dev string, major int, have bool, defCeil uint64) {
@@ -338,20 +338,45 @@ func fairLiveIDsLocked(skip string) []uint16 {
 
 // fairLiveIDsExceptLocked is fairLiveIDsLocked for a set of TAPs to skip: the
 // TAPs of one attach batch. fairMu held.
+//
+// A dropped entry's class, fq_codel and RX filter go with it here, unless a
+// live TAP holds the same id. Its own detach cannot do it: teardownTAPOrdered
+// deletes the link first and only then waits for fairMu, so in a burst another
+// attach or detach takes fairMu in between, lands here, and drops the entry;
+// the detach then finds nothing in fairTaps and returns. Before this, every
+// such guest left its entries for good: a 100-create burst on prod
+// pt-us-east-fast-1 (2026-12-20) left 124 of them, each with its filter and
+// both classes, and a lone create and delete left none.
 func fairLiveIDsExceptLocked(skip map[string]bool) []uint16 {
 	seen := map[uint16]bool{}
-	var ids []uint16
+	var ids, gone []uint16
 	for tap, id := range fairTaps {
 		if skip[tap] {
 			continue
 		}
 		if !fairLinkExists(tap) {
 			delete(fairTaps, tap)
+			gone = append(gone, id)
 			continue
 		}
 		if !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
+		}
+	}
+	if len(gone) > 0 && fairActive.Load() != nil {
+		var cmds []string
+		dropped := map[uint16]bool{}
+		for _, id := range gone {
+			// A TAP of this batch (skip) may be about to take the id: its own
+			// lines replace the classes after these deletes, in the same order.
+			if !seen[id] && !dropped[id] {
+				dropped[id] = true
+				cmds = append(cmds, fairUntapCmds(id)...)
+			}
+		}
+		if len(cmds) > 0 {
+			tcRunAll(cmds) // best effort, as in fairShareDetachTap
 		}
 	}
 	return ids
@@ -653,8 +678,9 @@ func fairShareDetachTap(tap string) {
 // fairLinkExists is linkExists, a var for tests.
 var fairLinkExists = linkExists
 
-// fairShareStartup installs (or, after a restart, keeps and re-sets) the host
-// qdiscs and attaches every recovered guest. Called once, after
+// fairShareStartup installs the host qdiscs fresh (after a restart, it first
+// deletes the ones an earlier run left) and attaches every recovered guest,
+// held ones included. Called once, after
 // recoverRunningVMs and before the poll loop starts any VM.
 func fairShareStartup() {
 	c := fairShareFromEnv()
@@ -664,6 +690,18 @@ func fairShareStartup() {
 			go fairOffRetryLoop()
 		}
 		return
+	}
+	// Start from fresh host qdiscs. The ones an earlier run left hold a class,
+	// a fq_codel and a filter for every guest that went away without a detach
+	// this agent could see (one gone while it was down, a TAP replaced under a
+	// name the map still held): fairShareDetachTap only deletes what fairTaps
+	// knows. Nothing ever removed them, and every tc change on those devices
+	// pays for them: prod pt-us-east-fast-1 on 2026-12-20 held 5,292 RX and
+	// 4,786 TX classes for 3 live guests, and a 100-create burst's tapup= was
+	// p50 461 / p90 646 ms there against 3 ms on a host without sharing. The
+	// recovered guests are attached again just below.
+	if rx, tx := fairResetHostQdiscs(); rx+tx > 0 {
+		log.Printf("[host-agent] fair-share: started from fresh host qdiscs (dropped %d RX and %d TX classes an earlier run left)", rx, tx)
 	}
 	if err := fairShareInstallHost(c); err != nil {
 		log.Printf("[host-agent] WARN fair-share: %v: sharing stays OFF, guests keep %s", err, envVMNetMbps)
@@ -684,6 +722,19 @@ func fairShareStartup() {
 		}
 	}
 	vmsMu.Unlock()
+	// Guests held after a failed startup probe (recovery_pending.go) are still
+	// running and are not in vms[] yet; nothing attaches them later, and the
+	// reset above took their classes, so they are attached here too.
+	held := map[string]bool{}
+	for _, t := range live {
+		held[t.tap] = true
+	}
+	for _, p := range pendingBindings() {
+		if !held[p.tap] {
+			held[p.tap] = true
+			live = append(live, tm{p.tap, p.mac})
+		}
+	}
 	var up []tm
 	for _, t := range live {
 		if linkExists(t.tap) {
@@ -829,6 +880,29 @@ var fairRemoveRxRoot = func() {
 	if strings.Contains(tcShow("qdisc", "show", "dev", bridgeName, "root"), fmt.Sprintf("htb %d:", fairRxMajor)) {
 		exec.Command("tc", "qdisc", "del", "dev", bridgeName, "root").Run()
 	}
+}
+
+// fairResetHostQdiscs deletes both fair-share roots, each only if it is ours,
+// and reports how many classes each held. It keeps the IFB: a live guest's TAP
+// redirects into it, and its root comes back with fairShareInstallHost. A var
+// for tests.
+var fairResetHostQdiscs = func() (rx, tx int) {
+	del := func(dev string, major int) int {
+		if !strings.Contains(tcShow("qdisc", "show", "dev", dev, "root"), fmt.Sprintf("htb %d:", major)) {
+			return 0
+		}
+		n := strings.Count(tcShow("class", "show", "dev", dev), "class htb ")
+		if out, err := exec.Command("tc", "qdisc", "del", "dev", dev, "root").CombinedOutput(); err != nil {
+			log.Printf("[host-agent] WARN fair-share: tc qdisc del dev %s root: %v: %s", dev, err, strings.TrimSpace(string(out)))
+			return 0
+		}
+		return n
+	}
+	rx = del(bridgeName, fairRxMajor)
+	if fairLinkExists(fairTxDev) {
+		tx = del(fairTxDev, fairTxMajor)
+	}
+	return rx, tx
 }
 
 // fairRemoveHost deletes the RX root and the IFB. A var for tests.

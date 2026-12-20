@@ -12,7 +12,7 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 
 const { appsRoute, SLUG_HOLD_DAYS } = await import('./apps');
-const { setConfig, resetConfig, K } = await import('../config');
+const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const ACTOR = 'test:apps-slughold';
 const SLUG = `held-${process.pid}`;
 
@@ -33,12 +33,14 @@ beforeAll(async () => {
   await setConfig(K.APPS_ENABLED, true, ACTOR);
   orgA = await makeOrg(pg);
   orgB = await makeOrg(pg);
+  for (const org of [orgA, orgB]) await patchOrgOverride(org, { set: { apps: true } }, ACTOR);
 });
 
 afterAll(async () => {
   if (!pg) return;
   await resetConfig(K.APPS_ENABLED, ACTOR).catch(() => {});
   for (const org of [orgA, orgB]) {
+    await patchOrgOverride(org, { unset: ['apps'] }, ACTOR).catch(() => {});
     await pg`DELETE FROM apps WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
