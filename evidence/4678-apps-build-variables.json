@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-build-variables",
+  "pr": 4678,
+  "commit": "1ae5e8be3b01181332ddf0f9c16798c63fd76fd0",
+  "claim": "An app's build variables reach its build's RUN steps, and a changed one takes effect on the next deploy: 2 of 2 values seen, 0 of 2 before.",
+  "metrics": [
+    {
+      "name": "build variable values the build saw",
+      "unit": "values",
+      "before": 0,
+      "after": 2,
+      "where": "local",
+      "source": "apps_build_values_seen of apps.build_variables on the parent commit and on this one",
+      "n": 2
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.build_variables",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.build_variables",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit the build saw GIGA_BUILD as ['', ''], set to one, then two"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1ae5e8be3b01181332ddf0f9c16798c63fd76fd0",
+      "result": "pass",
+      "detail": "apps.build_variables passed on a local stack of this repository with a real host agent in a KVM VM: both values seen, and the variable absent from the running app's environment.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a host agent from before the build-variables change",
+      "why": "it ignores the new fields: the build runs without the variables; hosts are rolled first"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The feature is behind flags.apps_enabled, off by default, and a per-organization grant."
+}
