@@ -23,6 +23,7 @@ export const BLOG_COVERS: Record<string, CoverChoice> = {
   'firecracker-vs-cloud-hypervisor': { art: 'hallmark', label: 'MicroVMs' },
   'fly-machines-alternatives': { art: 'scale', label: 'Sandboxes' },
   'hosted-mcp-server-code-sandbox': { art: 'code-interpreter', label: 'Hosted MCP' },
+  'kata-containers-vs-firecracker': { art: 'isolate', label: 'Isolation' },
   'microvm-vs-gvisor-vs-container': { art: 'isolate', label: 'Isolation' },
   'nvidia-openshell-alternatives': { art: 'research-agents', label: 'Agent runtimes' },
   'railway-sandboxes-alternatives': { art: 'pause', label: 'Railway alternatives' },

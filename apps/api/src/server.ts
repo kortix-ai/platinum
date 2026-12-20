@@ -170,7 +170,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -2400,10 +2400,9 @@ app.route('/v1/volumes', volumesRoute);
 // every route 404s for any other org before a handler or query runs.
 app.route('/v1/caches', cachesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
-// git source; nothing else uses it). Gate that single route on flags.apps_enabled
-// — same global switch as the /v1/apps namespace — so it 404s (invisible) when
-// apps is off. The rest of /v1/templates stays open. MUST precede the route.
-app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// git source; nothing else uses it). Gate that single route on the org having Apps,
+// as every /v1/apps handler is, so it 404s (invisible) for everyone else. The rest of /v1/templates stays open. MUST precede the route.
+app.use('/v1/templates/from-git', (c: any, next: any) => appsEnabled(c.get('auth')?.orgId) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
 // Workers belong to the `cell` runtime, granted per org (runtimeAccess.ts).
 app.use('/v1/workers', workersGate);
@@ -3598,9 +3597,9 @@ let bootOpenApiJSON: string | null = null;
 // Feature-flagged namespaces are OMITTED from the spec (+ generated SDKs) when
 // their flag is off — a disabled feature is invisible, not merely 404.
 const hiddenApiPrefixes = (): string[] => [
-  // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
-  // above) — hide the single op from the spec + generated SDKs when apps is off.
-  ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  // Apps: granted per org at runtime (appsEnabled), so the public spec never names
+  // it. from-git is its build primitive, behind the same grant.
+  '/v1/apps', '/v1/templates/from-git',
   ...(cfgBool(K.BROWSERS_ENABLED) ? [] : ['/v1/browsers']),
   ...(cfgBool(K.RUNNERS_ENABLED) ? [] : ['/v1/runners']),
   // Workers: per org at runtime (cellRuntimeEnabled), so the spec hides the
