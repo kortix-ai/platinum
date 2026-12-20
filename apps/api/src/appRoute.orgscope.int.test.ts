@@ -93,7 +93,7 @@ async function registerSlug(p: Party, name: string): Promise<string | null> {
 
 let ATTACKER: Party, VICTIM: Party;
 
-const { setConfig, resetConfig, K } = await import('./config');
+const { setConfig, resetConfig, patchOrgOverride, K } = await import('./config');
 const CFG_ACTOR = 'test:approute-orgscope';
 
 beforeAll(async () => {
@@ -105,6 +105,7 @@ beforeAll(async () => {
   await pg`DELETE FROM apps WHERE slug = ${SLUG}`;
   ATTACKER = await seedParty(OLDER_ORG, 'attacker', '203.0.113.66', 1);
   VICTIM   = await seedParty(NEWER_ORG, 'victim',   '203.0.113.10', 2);
+  for (const org of made.orgs) await patchOrgOverride(org, { set: { apps: true } }, CFG_ACTOR);
 });
 
 afterAll(async () => {
@@ -118,6 +119,7 @@ afterAll(async () => {
   }
   for (const t of made.tpls)  await pg`DELETE FROM templates WHERE id = ${t}`.catch(() => {});
   for (const h of made.hosts) await pg`DELETE FROM hosts WHERE id = ${h}`.catch(() => {});
+  for (const o of made.orgs)  await patchOrgOverride(o, { unset: ['apps'] }, CFG_ACTOR).catch(() => {});
   for (const o of made.orgs)  await cleanupOrg(pg, o).catch((e) => console.warn('[orgscope] cleanup:', e?.message));
   await pg.end();
 });
@@ -259,6 +261,11 @@ dbTest('with flags.apps_enabled off an app host routes nowhere, even with one li
   await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
   try {
     await Bun.sleep(1100); // past the route cache
+    expect((await resolveViaCP()).refused).toBeNull();
+    // The flag on is not enough: the org's own grant gone, its app host is a 404 too.
+    await patchOrgOverride(VICTIM.org, { unset: ['apps'] }, CFG_ACTOR);
+    expect((await resolveViaCP()).refused?.status).toBe(404);
+    await patchOrgOverride(VICTIM.org, { set: { apps: true } }, CFG_ACTOR);
     expect((await resolveViaCP()).refused).toBeNull();
     await resetConfig(K.APPS_ENABLED, CFG_ACTOR);
     const off = await resolveViaCP();
