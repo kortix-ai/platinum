@@ -370,7 +370,7 @@ export async function handleGitPush(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
-  if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
+  if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
   const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app.id));
   if (!read.ok) return gitPushTooLarge(c);
   const sig = c.req.header('x-hub-signature-256') || '';
@@ -412,7 +412,7 @@ export async function handleGitPush(c: any): Promise<Response> {
 // the flag is off, re-check per request so a misconfigured mount can't leak.
 function gate(c: any): Response | null {
   const auth = c.get('auth') as AuthCtx;
-  if (!appsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  if (!appsEnabled(auth.orgId)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
   return null;
 }
 
