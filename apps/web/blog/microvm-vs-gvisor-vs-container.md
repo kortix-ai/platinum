@@ -1,44 +1,48 @@
 ---
-title: "MicroVM vs container: where gVisor puts the boundary"
-description: "MicroVM vs container for untrusted agent code: compare shared kernels, gVisor's application kernel and KVM guests, then choose the boundary your workload needs."
+title: "gVisor vs Firecracker: microVM vs container isolation"
+description: "Compare gVisor vs Firecracker and microVM vs container isolation: application kernels, guest Linux kernels, KVM requirements and the workloads each fits."
 date: 2026-11-24
 author: Platinum team
 tags: [microvm, security, agents]
 ---
-Run mutually untrusted agent tenants in separate sandboxes, using gVisor when its application-kernel boundary fits or microVMs when each tenant needs its own Linux kernel. For microVM vs container choices, review credentials, mounts and network access separately from compute isolation.
+For gVisor vs Firecracker, choose gVisor for container tooling with a userspace application kernel; choose a Firecracker microVM when the workload needs its own Linux guest kernel. For microVM vs container isolation, the runtime underneath a container image determines the boundary, not the image format.
+
+Platinum (platinum.dev) uses [Cloud Hypervisor microVMs on KVM](/docs/compare/agent-sandboxes), not Firecracker. Its [compute rates](/docs/billing) are $0.0324/vCPU-hour and $0.0108/GiB-hour: 1 vCPU with 1 GiB costs $0.0432/hour while running, before disk and network charges.
+
+## Compare the kernel boundary
+
+| Design | Where application syscalls run | Hardware requirement | What to evaluate |
+|---|---|---|---|
+| Native Linux container | Shared host Linux kernel | No virtualization required | Host-kernel policy, capabilities, mounts and daemon access |
+| gVisor (`runsc`) | Sentry application kernel in userspace | Default Systrap needs no KVM; optional KVM platform | Supported Linux interfaces and workload compatibility |
+| Firecracker microVM, KVM mode | Separate guest Linux kernel | Linux host with KVM | Guest kernel, root filesystem and VM lifecycle |
+
+[Docker Engine security](https://docs.docker.com/engine/security/) describes namespaces, cgroups and reduced capabilities. Keep the host Docker daemon outside untrusted workloads' control.
 
 ![Three syscall paths through a native container, gVisor Sentry and a microVM guest kernel](/blog/microvm-vs-gvisor-vs-container/boundaries.svg)
 
-## Follow one system call
+## Distinguish gVisor KVM from a microVM
 
-Consider a package install script opening a file. In a native container, the host kernel handles that syscall; gVisor implements it in the Sentry; a microVM handles it in the guest kernel. Virtual-device I/O is a separate interaction below that guest kernel.
+**gVisor can use KVM without booting a guest Linux kernel.** Its [architecture guide](https://gvisor.dev/docs/architecture_guide/intro/) describes the Sentry implementing Linux interfaces itself, rather than passing application syscalls directly to the host. A Linux feature must be implemented in the Sentry before the workload can use it.
 
-[Docker Engine](https://docs.docker.com/engine/security/) uses namespaces to separate views of processes and networks, and cgroups to account for and limit resources. Capabilities and seccomp narrow what the process can do. Those controls still depend on the host kernel enforcing them correctly.
+The optional KVM platform uses virtualization for address-space isolation and interception, as the [platform guide](https://gvisor.dev/docs/user_guide/platforms/) explains. Inside an existing VM, gVisor recommends Systrap over nested KVM for performance. Therefore, seeing “KVM” alone does not tell you whether an environment has its own Linux guest kernel.
 
-[gVisor](https://gvisor.dev/docs/) redirects application syscalls to its Sentry. The Sentry implements the Linux-like interface and uses a restricted set of host operations underneath. It does not forward the application's syscall arguments directly. This adds an independent implementation between untrusted code and the host, rather than just another filter.
+## Choose gVisor or Firecracker
 
-[Firecracker](https://firecracker-microvm.github.io/) and [Cloud Hypervisor](https://www.cloudhypervisor.org/) are VM monitors, not container runtimes. A guest-kernel compromise must still cross the virtualization boundary to compromise the host.
+Choose **gVisor** when you want its OCI-compatible `runsc` runtime with Docker or Kubernetes and your application fits its Linux compatibility surface. Test your package installs, browser and filesystem operations before adopting it. If you need container tooling with a guest kernel instead, compare [Kata Containers vs Firecracker](/blog/kata-containers-vs-firecracker).
 
-## Compare the tradeoffs
+Choose **Firecracker** for a workload that must mount a block-device filesystem inside its own Linux guest. gVisor's [compatibility guide](https://gvisor.dev/docs/user_guide/compatibility/) says it cannot mount block devices inside the sandbox; exposing a filesystem already mounted on the host is supported.
 
-| Design | Boundary around the workload | Cost to evaluate | Good fit |
-|---|---|---|---|
-| Native Linux container | Host-kernel namespaces, capabilities and syscall policy | Shared-kernel exposure; configuration and daemon access | Trusted builds with familiar container tooling |
-| gVisor | Per-sandbox Sentry implements the application kernel | Unsupported Linux interfaces; syscall-heavy workloads can cost more | Untrusted code that fits its Linux compatibility surface |
-| KVM microVM | Separate guest kernel behind virtual hardware | Guest memory, device model and VM lifecycle | Untrusted tenants needing their own Linux kernel |
+Firecracker's [design document](https://github.com/firecracker-microvm/firecracker/blob/main/docs/design.md) specifies one microVM per process and a host-facing configuration API. You supply the guest kernel and root filesystem, then build job dispatch and result collection. Compare [Firecracker vs Cloud Hypervisor](/blog/firecracker-vs-cloud-hypervisor) before choosing a monitor. Firecracker's [current README](https://github.com/firecracker-microvm/firecracker) also documents AWS Nitro Sandboxes as a separate isolation path from KVM.
 
-The [gVisor security model](https://gvisor.dev/docs/architecture_guide/security/) warns that virtualization hardware alone does not guarantee a smaller attack surface. Device emulation, host support code, patching and configuration matter. gVisor and microVMs both reduce direct host exposure; neither removes every escape path or hardware side channel.
+## Separate isolation from permissions
 
-## Review network permissions
+Native containers can suit trusted jobs. For mutually untrusted code, do not use the shared host kernel as the sole boundary: choose a separate sandbox per tenant with gVisor or a VM. A microVM is not mandatory when gVisor's Linux compatibility fits. The [gVisor security model](https://gvisor.dev/docs/architecture_guide/security/) cautions against ranking security by virtualization hardware alone: host support code, configuration and patching matter.
 
-A VM does not stop an agent reading files you mounted into it or sending data to an API you authorized. Review [outbound networking](/docs/networking) separately. Platinum's networking docs warn that its per-sandbox egress policy is not a hard security boundary against source-IP spoofing. Do not treat an allowlist as equivalent to isolating hostile tenants.
+Neither design prevents code from reading files or credentials you deliberately expose. Restrict mounts, API permissions and outbound destinations separately. Firecracker's design explicitly leaves guest egress filtering to the host. Keep resource limits and host updates part of the deployment, whichever boundary you choose.
 
-## Choose for the workload
+## Choose a managed microVM sandbox
 
-Do not use a shared host kernel as your sole boundary for mutually untrusted tenants. A microVM is not the only alternative: gVisor’s `runsc` works with OCI container tooling without a separate guest kernel. Test package installs, browsers and syscall-heavy tasks against its compatibility surface. Keep the Docker daemon out of untrusted workloads’ control.
+Platinum and [E2B](https://github.com/e2b-dev/runtime#what-is-e2b-runtime) offer hardware-isolated, KVM-backed sandboxes for multi-tenant code execution: Platinum uses Cloud Hypervisor; E2B uses Firecracker. [Vercel Sandbox](https://vercel.com/docs/sandbox/concepts/security) also documents a Firecracker microVM per sandbox. These APIs remove the need to operate monitors yourself. Compare [agent-sandbox providers](/docs/compare/agent-sandboxes) for deployment and lifecycle differences, then configure [Platinum sandboxes](/docs/sandboxes) and [outbound policy](/docs/egress) for your application.
 
-Platinum and [Vercel Sandbox](https://vercel.com/docs/vercel-sandbox) offer managed KVM-based isolation: Platinum runs [one isolated microVM per sandbox](/docs/sandboxes) using [Cloud Hypervisor on KVM](/docs/compare/agent-sandboxes); Vercel uses [Firecracker, which uses KVM](https://firecracker-microvm.github.io/). Vercel documents a separate Firecracker microVM, filesystem and network per sandbox. These services avoid operating the VM fleet yourself.
-
-Related: [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives), [Code execution sandbox for AI agents: a developer guide](/blog/code-execution-sandbox-ai-agents), [Agent Substrate on Kubernetes, or a hosted microVM API](/blog/agent-substrate).
-
-Sources, checked November 2026: Docker Engine security, gVisor architecture and security model, Firecracker, Cloud Hypervisor, Vercel Sandbox, and the linked Platinum docs.
+Sources checked December 2026: the linked Docker security guide; gVisor architecture, platforms, compatibility and security model; Firecracker README and design; E2B runtime and Vercel security docs; Platinum comparison, billing, Sandboxes and outbound policy docs.

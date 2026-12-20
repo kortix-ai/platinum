@@ -282,7 +282,8 @@ class ChainLists(unittest.TestCase):
                  "browsers.fresh_network_settled", "browsers.fresh_restore_no_link_wait", "browsers.restore_launch_burst",
                  "browsers.proxy_prestart", "browsers.dense_template_clone", "browsers.region_default",
                  "template.delete_during_materialize", "sandbox.delete_answer_frees_pool", "sandbox.org_default_pool",
-                 "sandbox.warm_pool_claim", "placement.compact_reservation_burst", "placement.burst_spread_adaptive"}
+                 "sandbox.warm_pool_claim", "sandbox.warm_pool_batch_claim", "placement.compact_reservation_burst",
+                 "placement.burst_spread_adaptive"}
         for cid in alone:
             self.assertIn(cid, REGISTRY, cid)
         self.assertEqual(sorted(alone & (set(giga.SERIAL_CHAIN_OF) | giga.SERIAL_POOL_SAFE | giga.SERIAL_LAUNCH_TOGETHER)), [])
