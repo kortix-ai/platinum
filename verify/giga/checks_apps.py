@@ -1,0 +1,131 @@
+"""Apps (/v1/apps): code behind a permanent URL, as an organization that was granted it uses it.
+
+Apps is off everywhere until an operator turns it on, and then only for the organizations granted it. So
+every check here first asserts the off contract on its own org (404, like a route that does not exist), then,
+with the target's operator credential (meta.admin_key_file), turns it on for this org alone and puts both
+switches back after. A target with no such credential (production, Dev) proves the off contract and Skips the
+rest. Serial: flags.apps_enabled is one switch for the whole deployment.
+
+An app is visited the way its visitors are routed: its own hostname in Host, sent to the API's address, which
+is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain is needed on the target.
+"""
+import contextlib
+import io
+import tarfile
+import time
+from urllib.parse import urlsplit
+
+from checks_agents import _grant, _operator_key, _set
+from checks_deep_template import presign, upload_presigned
+from core import Fail, Skip, check
+
+FLAG = "flags.apps_enabled"
+SETTLE_S = 90      # every control-plane node re-reads its configuration every 20 s
+DEPLOY_S = 420     # a first pull of the base image on a cold host
+IMAGE = "nginx:1.27-alpine"
+OVER = ("live", "superseded", "failed", "cancelled")
+
+
+def _until(what, look, timeout, every=1.0):
+    end = time.monotonic() + timeout
+    while True:
+        v = look()
+        if v:
+            return v
+        if time.monotonic() > end:
+            raise Fail(f"{what}: not after {timeout} s")
+        time.sleep(every)
+
+
+class Apps:
+    """This org's apps, all deleted at the end."""
+
+    def __init__(self, ctx):
+        self.ctx, self.made = ctx, []
+
+    def call(self, method, path, body=None, ok=(200, 201, 202)):
+        code, b, _ = self.ctx.req(method, f"/v1/apps{path}", body, retry_503=False)
+        if code not in ok:
+            raise Fail(f"{method} /v1/apps{path} -> HTTP {code}: {str(b)[:300]}")
+        return b
+
+    def create(self, source, **extra):
+        slug = f"giga-{self.ctx.run_id[-6:].lower()}-{len(self.made)}-{int(time.time()) % 100000}"
+        app = self.call("POST", "", {"slug": slug, "port": 80, "source": source, **extra})
+        self.made.append(app["id"])
+        return app
+
+    def ended(self, app, deployment):
+        return _until(f"deployment {deployment}", lambda: next(
+            (d for d in self.call("GET", f"/{app}/deployments") if d["id"] == deployment and d["status"] in OVER), None), DEPLOY_S, 2)
+
+    def live(self, app, deployment):
+        d = self.ended(app, deployment)
+        if d["status"] != "live":
+            raise Fail(f"deployment #{d['seq']} ended {d['status']}: {d.get('error') or d.get('errorMessage')}")
+        return d
+
+    def visit(self, app, path="/"):
+        code, body, _ = self.ctx.req("GET", path, raw=True, retry_503=False, timeout=15, base_url=self.ctx.t.api.rstrip("/"),
+                                     headers={"Host": urlsplit(app["url"]).netloc})
+        return code, body.decode("utf-8", "replace")
+
+    def cleanup(self):
+        for a in self.made:
+            self.ctx.req("DELETE", f"/v1/apps/{a}", retry_503=False)
+
+
+@contextlib.contextmanager
+def apps_on(ctx):
+    """Apps off for this org, proven; then on for it alone, and back as it was."""
+    key = _operator_key(ctx)
+    visible = lambda: ctx.req("GET", "/v1/apps", retry_503=False)[0] != 404
+    if not key:
+        if visible():
+            raise Skip("this org has Apps and the target gives no operator credential to say who should")
+        raise Skip("Apps is off for this org (404, as it should be); turning it on needs meta.admin_key_file")
+    code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+    org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+    old_grant = _grant(ctx, key, org, {"unset": ["apps"]}).get("apps")
+    old_flag = _set(ctx, key, FLAG, True)
+    apps = Apps(ctx)
+    try:
+        time.sleep(25)  # the flag alone, on every node, must not be enough
+        if visible():
+            raise Fail(f"{FLAG} is on and this org was not granted Apps, yet GET /v1/apps answers")
+        _grant(ctx, key, org, {"set": {"apps": 20}})
+        _until("the grant to reach /v1/apps", visible, SETTLE_S, 2)
+        time.sleep(20)  # and every other node
+        yield apps
+    finally:
+        apps.cleanup()
+        _grant(ctx, key, org, {"unset": ["apps"]} if old_grant is None else {"set": {"apps": old_grant}})
+        _set(ctx, key, FLAG, old_flag is True)
+
+
+@check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
+def newest_deploy_wins(ctx):
+    """Three deploys asked for at once: the newest goes live, the ones it overtook say so, and the URL never stops."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        if apps.visit(a)[0] != 200:
+            raise Fail(f"the app is live and its URL answers {apps.visit(a)}")
+        ids = [apps.call("POST", f"/{a['id']}/deploy", {})["deployment"]["id"] for _ in range(3)]
+        lost = asked = 0
+        while not any(d["id"] == ids[-1] and d["status"] in OVER for d in apps.call("GET", f"/{a['id']}/deployments")):
+            asked += 1
+            lost += apps.visit(a)[0] != 200
+            if asked > DEPLOY_S:
+                raise Fail("the newest deploy did not end")
+            time.sleep(0.5)
+        last = apps.live(a["id"], ids[-1])
+        ends = {d["id"]: d["status"] for d in apps.call("GET", f"/{a['id']}/deployments")}
+        if [s for s in ends.values()].count("live") != 1 or any(ends[i] not in OVER for i in ids):
+            raise Fail(f"after three deploys at once: {ends}, live should be #{last['seq']} alone")
+        ctx.metric("apps_redeploy_requests", asked)
+        ctx.metric("apps_redeploy_lost", lost)
+        if lost:
+            raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
