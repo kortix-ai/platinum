@@ -1,5 +1,5 @@
 ---
-title: "E2B alternatives (2026)"
+title: "E2B alternatives (2026): 7 sandboxes compared"
 sidebarTitle: vs E2B
 description: "Compare seven E2B alternatives by isolation, pause, persistence, price unit, and migration limits to choose a sandbox for your AI agents."
 ---
