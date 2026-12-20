@@ -145,3 +145,37 @@ def recovers(ctx):
         t0 = time.monotonic()
         _until("the app to answer again after its VM was deleted", lambda: apps.visit(a)[0] == 200, 150)
         ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
+
+
+def _folder(ctx, files):
+    """These files, uploaded as a build context; the source an app deploys them from."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as t:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            t.addfile(info, io.BytesIO(text.encode()))
+    key, url = presign(ctx)
+    upload_presigned(ctx, url, raw.getvalue())
+    return {"kind": "source", "context_s3_key": key}
+
+
+@check("apps.build_variables", "lifecycle", kind="correctness", cost="light", serial=True)
+def build_variables(ctx):
+    """A build variable is in the build's RUN steps, a changed one is not answered from the cache, and neither is in the VM."""
+    dockerfile = f"FROM {IMAGE}\nRUN printf '%s' \"$GIGA_BUILD\" > /usr/share/nginx/html/built\n"
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}), build_env={"GIGA_BUILD": {"value": "one"}})
+        apps.live(a["id"], a["deployment"]["id"])
+        got = [apps.visit(a, "/built")[1]]
+        d = apps.call("PATCH", f"/{a['id']}", {"build_env": {"GIGA_BUILD": {"value": "two"}}}).get("deployment") \
+            or apps.call("POST", f"/{a['id']}/deploy", {})["deployment"]
+        apps.live(a["id"], d["id"])
+        got.append(apps.visit(a, "/built")[1])
+        ctx.metric("apps_build_values_seen", sum(g == w for g, w in zip(got, ("one", "two"))))
+        if got != ["one", "two"]:
+            raise Fail(f"the build saw GIGA_BUILD as {got}, set to one, then two")
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/exec", {"cmd": "cat /proc/*/environ | tr '\\0' '\\n' | grep -c GIGA_BUILD"})
+        if code != 200 or str(((b or {}).get("result") or b or {}).get("stdout", "")).strip() != "0":
+            raise Fail(f"a build variable in the running app's environment: HTTP {code} {str(b)[:160]}")
