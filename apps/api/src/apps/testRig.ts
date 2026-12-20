@@ -143,11 +143,12 @@ export class Rig {
     const hint = await decodeRouteHint(req.headers.get('x-pt-route'), req.headers.get('x-pt-route-sig'), parsed.shortId, { secret: process.env.EDGE_HINT_SECRET! });
     if (!hint) return refuse('no-such-sandbox');
     if (!hint.ports?.includes(parsed.port)) return refuse('port-not-exposed');
-    this.hints.push({ sandboxId: hint.id, state: hint.state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
-    if (hint.state !== 'running') {
+    const state = hint.state ?? 'running';
+    this.hints.push({ sandboxId: hint.id, state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
+    if (state !== 'running') {
       // As the host edge does (apps/edge/src/previewGate.ts, autoResume.ts): a
       // stopped VM whose hint allows it is woken by the control plane's /resume.
-      if (hint.autoResume === false || !['stopped', 'archived'].includes(hint.state)) return refuse('sandbox-not-running', 503);
+      if (hint.autoResume === false || !['stopped', 'archived'].includes(state)) return refuse('sandbox-not-running', 503);
       if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
       await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
     }
