@@ -262,6 +262,64 @@ export function accessProblem({ mode, secret }: AccessForm, stored: boolean): st
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
   ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
 
+/* ── custom domains ───────────────────────────────────────────────────────── */
+
+export type DnsInstructions = {
+  txt: { type: 'TXT'; host: string; value: string }; cname: { type: 'CNAME'; host: string; target: string };
+  is_apex: boolean; apex_note?: string | null;
+};
+/** pending: waiting for its DNS records; verified and active: proven, and the app answers on it; suspended: it was, and
+ *  its DNS stayed wrong for days. `failing_since`: it still answers, but its DNS is wrong; `reason` says how. */
+export type AppCustomDomain = {
+  id: string; app_id?: string; hostname: string; status: 'pending' | 'verified' | 'active' | 'suspended';
+  verified_at: string | null; created_at: string; dns_instructions: DnsInstructions;
+  failing_since?: string | null; reason?: { code: string; message: string | null } | null;
+};
+
+/** The most one app can have (apps/api/src/apps/domains.ts MAX_CUSTOM_DOMAINS_PER_APP). */
+export const DOMAINS_MAX = 10;
+/** The app answers on it (the API serves verified and active alike). */
+export const domainLive = (d: Pick<AppCustomDomain, 'status'>) => d.status === 'verified' || d.status === 'active';
+/** Its DNS has something to put right, and Verify looks at it again. */
+export const domainNeedsDns = (d: Pick<AppCustomDomain, 'status' | 'failing_since'>) => !domainLive(d) || !!d.failing_since;
+export function domainState(d: Pick<AppCustomDomain, 'status' | 'failing_since'>): { label: string; tone: Tone } {
+  if (d.status === 'suspended') return { label: 'Suspended', tone: 'danger' };
+  if (!domainLive(d)) return { label: 'Pending', tone: 'neutral' };
+  if (d.failing_since) return { label: 'DNS failing', tone: 'warn' };
+  return { label: d.status === 'active' ? 'Active' : 'Verified', tone: 'ok' };
+}
+/** The records to add at the DNS provider, in the order they are usually added. */
+export const dnsRecords = (i?: DnsInstructions | null): Array<{ type: string; host: string; value: string }> =>
+  i ? [{ type: 'CNAME', host: i.cname.host, value: i.cname.target }, { type: 'TXT', host: i.txt.host, value: i.txt.value }] : [];
+
+/** What people paste for a domain: a URL, capitals, one trailing dot, an international name (sent as punycode, as the
+ *  API stores it). */
+export function normalizeHostname(v: string): string {
+  let h = v.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').replace(/[/?#].*$/, '');
+  if (h.endsWith('.')) h = h.slice(0, -1);   // the DNS root; a second dot is an empty label, refused below
+  // A port or credentials would be dropped by the URL, not refused: those stay as typed.
+  if (/[^\x00-\x7f]/.test(h) && !/[\s:@\\]/.test(h)) h = urlHost(h) ?? h;
+  return h;
+}
+/** The host as a browser reads it (`127.0x1` is the address 127.0.0.1), or null when it is none. */
+const urlHost = (h: string): string | null => { try { return new URL(`http://${h}`).hostname; } catch { return null; } };
+/** The API's rules (apps/api/src/apps/domains.ts normalizeCustomDomain), so a refusal shows before it is sent: names no
+ *  one can hold in public DNS, this platform's own, and room for the `_platinum-verify.` record's name in DNS's 253. */
+const NOT_PUBLIC = ['localhost', 'local', 'internal', 'invalid', 'test', 'example', 'onion', 'home.arpa'];
+const OURS = ['platinum.dev'];
+const HOSTNAME_MAX = 253 - '_platinum-verify.'.length;
+const atOrUnder = (h: string, d: string) => h === d || h.endsWith(`.${d}`);
+export function hostnameProblem(v: string): string | null {
+  const h = normalizeHostname(v);
+  if (!h) return 'Enter a domain, like www.example.com.';
+  const labels = h.split('.');
+  if (h.length > HOSTNAME_MAX) return `Use a domain of ${HOSTNAME_MAX} characters or fewer.`;
+  if (labels.length < 2 || !labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) || /^\d+$/.test(labels.at(-1)!) || urlHost(h) !== h) return `${h} is not a domain name. Use one like www.example.com.`;
+  if (NOT_PUBLIC.some((d) => atOrUnder(h, d))) return `${h} is not a public domain.`;
+  const ours = OURS.find((d) => atOrUnder(h, d));
+  return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
+}
+
 /* ── sources and names ────────────────────────────────────────────────────── */
 
 export const repoName = (repo = '') => repo.trim().replace(/^https?:\/\/(www\.)?(github\.com\/)?/i, '').replace(/\/+$/, '').replace(/\.git$/, '');

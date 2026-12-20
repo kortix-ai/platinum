@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { sourceOf } from '../src/commands/app';
 import { checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
+import { toTable } from '../src/output';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 let server: ReturnType<typeof Bun.serve>;
@@ -18,6 +19,8 @@ let old = false;
 /** Requests that are refused. */
 let broken: string[] = [];
 let stopped = false;
+let verify: 'missing' | 'timeout' | 'failing' | 'ok' = 'missing';
+const DNS = { txt: { type: 'TXT', host: '_platinum-verify.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'shop.dev', target: 'shop.apps.test' }, is_apex: true, apex_note: 'Use an ALIAS record at the root.' };
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -29,6 +32,12 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' };
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (u.pathname.endsWith('/domains') && req.method === 'POST' && body?.hostname === 'full.dev') return Response.json({ error: 'an app can have at most 10 custom domains', code: 'domain_limit_exceeded', max: 10 }, { status: 429 });
+    if (u.pathname.endsWith('/domains') && req.method === 'POST') return Response.json({ id: 'dom_1', hostname: body.hostname, status: 'pending', verified_at: null, dns_instructions: DNS }, { status: 201 });
+    if (u.pathname.endsWith('/domains')) return Response.json([{ id: 'dom_1', hostname: 'shop.dev', status: 'active', verified_at: '2026-12-01T10:00:00Z' }]);
+    if (u.pathname.endsWith('/verify') && verify === 'timeout') return Response.json({ error: 'DNS for shop.dev did not answer. Nothing was decided; verify again in a moment.', code: 'dns_timeout', dns_instructions: DNS }, { status: 503, headers: { 'retry-after': '5' } });
+    if (u.pathname.endsWith('/verify')) return verify === 'ok' ? Response.json({ id: 'dom_1', hostname: 'shop.dev', status: 'active' }) : Response.json({ error: 'no TXT record "pt-verify=abc" at _platinum-verify.shop.dev yet. Add it, wait for DNS to update, and verify again.', code: 'txt_missing', status: verify === 'failing' ? 'verified' : 'pending', dns_instructions: DNS }, { status: 422 });
+    if (req.method === 'DELETE' && u.pathname.includes('/domains/')) return Response.json({ id: 'dom_1', deleted: true });
     if (u.pathname.endsWith('/presign')) return Response.json({ context_s3_key: 'build-contexts/k.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload` });
     if (u.pathname.endsWith('/logs')) {
       const n = Number(u.searchParams.get('cursor'));
@@ -48,7 +57,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -176,6 +185,59 @@ describe('pt app', () => {
     expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   }, 30_000);
 
+  test('domain add sends the bare host name and prints the two records, with the root-domain note', async () => {
+    const r = await pt('domain', 'add', 'app_1', 'https://Shop.dev/');
+    expect(last('POST')).toEqual({ method: 'POST', path: '/v1/apps/app_1/domains', body: { hostname: 'shop.dev' } });
+    expect(r.err).toMatch(/CNAME\s+shop\.dev\s+shop\.apps\.test/);
+    expect(r.err).toMatch(/TXT\s+_platinum-verify\.shop\.dev\s+pt-verify=abc/);
+    expect(r.err).toContain('ALIAS record');
+    expect(r.err).toContain('pt app domain verify app_1 dom_1');
+    // One trailing dot is the DNS root and two are a mistake: the API reads both, so they reach it as typed.
+    await pt('domain', 'add', 'app_1', 'example.com..');
+    expect(last('POST').body).toEqual({ hostname: 'example.com..' });
+  });
+
+  test('domain verify says why it failed and what to add; once DNS is right it says so', async () => {
+    const bad = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(bad.code).not.toBe(0);
+    expect(bad.err).toContain('not verified: no TXT record "pt-verify=abc" at _platinum-verify.shop.dev yet');
+    expect(bad.err).toContain('[txt_missing]');
+    expect(bad.err).toMatch(/TXT\s+_platinum-verify\.shop\.dev\s+pt-verify=abc/);
+    // DNS that did not answer decided nothing: the records may be right, so nothing says to add them.
+    verify = 'timeout';
+    const later = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(later.code).not.toBe(0);
+    expect(later.err).toContain('did not answer');
+    expect(later.err).not.toContain('Add these records');
+    // A domain that serves is not cut off by one wrong answer, and is not called unverified.
+    verify = 'failing';
+    const wrong = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(wrong.code).not.toBe(0);
+    expect(wrong.err).toContain('the domain still serves, but its DNS is wrong: no TXT record');
+    verify = 'ok';
+    const ok = await pt('domain', 'verify', 'app_1', 'dom_1');
+    expect(ok.code).toBe(0);
+    expect(ok.err).toContain('shop.dev is active');
+  }, 30_000);
+
+  test('domain ls and rm; a domain id that is not one is refused before any call', async () => {
+    expect(JSON.parse((await pt('domain', 'ls', 'app_1')).out)[0].hostname).toBe('shop.dev');
+    const rm = await pt('domain', 'rm', 'app_1', 'dom_1');
+    expect(last('DELETE')).toEqual({ method: 'DELETE', path: '/v1/apps/app_1/domains/dom_1', body: null });
+    expect(JSON.parse(rm.out)).toEqual({ id: 'dom_1', deleted: true });
+    calls = [];
+    expect((await pt('domain', 'rm', 'app_1', '../x')).err).toContain('domain id must be');
+    expect((await pt('domain', 'rm', 'app_1', 'dom_1', 'dom_2')).err).toContain('only ID and DOMAIN is expected');
+    expect(calls.filter((c) => c.method === 'DELETE')).toEqual([]);
+  }, 30_000);
+
+  test('an app at its domain limit is told at once, not asked again', async () => {
+    const r = await pt('domain', 'add', 'app_1', 'full.dev');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('at most 10 custom domains');
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+  });
+
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
@@ -205,6 +267,14 @@ test('settings are read as typed and checked as they will be sent', () => {
     [{ 'health-path': x(512) }, 'the health path is 513 characters'], [{ region: x(65) }, 'the region is 65'],
     [{ env: [`${x(257)}=1`] }, 'name is 257 characters'], [{ secret: ['1A=x'] }, 'does not start with a digit'], [{ 'build-env': [`A=${x(65537)}`] }, 'value is 65537'],
   ] as const) expect(() => read(args)).toThrow(says);
+});
+
+test('a coloured status keeps its colour in a table, while server text is still made safe', () => {
+  const cyan = (v: string) => `\x1b[36m${v}\x1b[39m`;
+  const out = toTable([{ hostname: 'a\x1b]8;;x\x07', status: 'verified' }], [{ key: 'hostname' }, { key: 'status', color: () => cyan }]);
+  expect(out).toContain('\x1b[36mverified\x1b[39m');
+  expect(out).not.toContain('?[36m');
+  expect(out).toContain('a?]8;;x?');
 });
 
 describe('pt app deploy <folder>', () => {

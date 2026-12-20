@@ -6,15 +6,18 @@ import { CliError, type Ctx } from '../context';
 import { getToken } from '../auth';
 import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
+import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 import { checkSettings, entriesOf, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
-const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : s === 'sleeping' ? paint.cyan(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
+/** A state's colour. Given to a column as `color`: a painted cell value would be made terminal-safe, escapes and all. */
+const tone = (s: string) => s === 'running' || s === 'live' || s === 'active' ? paint.green : s === 'sleeping' || s === 'verified' ? paint.cyan : /fail|suspended/.test(s) ? paint.red : paint.yellow;
+const stateCol = (key: string, header?: string): Column => ({ key, header, get: (r) => String(r[key] ?? '-'), color: (r) => tone(String(r[key] ?? '-')) });
 const COLS: Column[] = [
   { key: 'slug' },
-  { key: 'state', get: (r) => st(String(r.state ?? '-')) },
+  stateCol('state'),
   { key: 'url', get: (r) => (r.url ? String(r.url).replace(/^https?:\/\//, '') : '-') },
   { key: 'id' },
 ];
@@ -249,7 +252,7 @@ const deployments = defineCommand({
   meta: { name: 'deployments', description: 'List an app\'s deployments (release history).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/deployments`), ctx.output, [
-    { key: 'seq', header: 'release' }, { key: 'status', get: (d) => st(String(d.status ?? '-')) }, { key: 'trigger' },
+    { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
     { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
     { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
   ])),
@@ -288,6 +291,85 @@ const rm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/apps/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 
+/* ── custom domains ─────────────────────────────────────────────────────── */
+
+type Dns = { txt: { host: string; value: string }; cname: { host: string; target: string }; is_apex?: boolean; apex_note?: string | null };
+/** The two records a domain needs, as lines to copy into a DNS provider. */
+export function dnsLines(i: Dns | undefined): string[] {
+  if (!i) return [];
+  const w = Math.max(i.cname.host.length, i.txt.host.length);
+  return [`  CNAME  ${i.cname.host.padEnd(w)}  ${i.cname.target}`, `  TXT    ${i.txt.host.padEnd(w)}  ${i.txt.value}`];
+}
+function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns }): void {
+  const i = d.dns_instructions;
+  if (!i) return;
+  note(ctx, 'Add these records at your DNS provider:');
+  for (const l of dnsLines(i)) note(ctx, l);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
+}
+const DOMAIN_COLS: Column[] = [
+  { key: 'hostname' }, stateCol('status'),
+  { key: 'reason', header: 'dns', get: (d) => d.reason?.code ?? '-' },
+  { key: 'verified_at', header: 'verified', get: (d) => (d.verified_at ? String(d.verified_at).slice(0, 19).replace('T', ' ') : '-') }, { key: 'id' },
+];
+const APP_ID = { id: { type: 'positional', required: true, description: 'App id' } } as const;
+const DOMAIN_ID = { domain: { type: 'positional', required: true, description: 'Domain id, from `pt app domain ls`' } } as const;
+
+const domainAdd = defineCommand({
+  meta: { name: 'add', description: 'Point a domain you own at the app. Prints the DNS records to add.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, hostname: { type: 'positional', required: true, description: 'e.g. www.example.com' } },
+  run: handler(async (ctx, args) => {
+    // A pasted URL's scheme and closing slash go; the rest is the API's to read, or to refuse, as typed.
+    const hostname = String(args.hostname).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    // An app's domain limit is a 429 that no retry lifts: it is answered at once.
+    const d = await ctx.client.request('POST', `/v1/apps/${args.id}/domains`, { body: { hostname }, retry429: false });
+    note(ctx, paint.green('✓') + ` added ${d.hostname ?? hostname} (${d.id}), pending`);
+    sayDns(ctx, args.id, d);
+    render(d, ctx.output);
+  }),
+});
+const domainList = defineCommand({
+  meta: { name: 'ls', description: 'List the app\'s custom domains.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/domains`), ctx.output, DOMAIN_COLS)),
+});
+const domainVerify = defineCommand({
+  meta: { name: 'verify', description: 'Check the domain\'s DNS records, and serve the app on it once they are right.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    try {
+      const d = await ctx.client.post(`/v1/apps/${args.id}/domains/${did}/verify`, {});
+      note(ctx, paint.green('✓') + ` ${d.hostname ?? did} is ${d.status ?? 'verified'}`);
+      render(d, ctx.output);
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      if (e.code === 'dns_timeout') throw new CliError(`not verified: ${e.message}`);   // nothing was decided about the records
+      if (e.status !== 400 && e.status !== 422) throw e;
+      const seen = e.body as { status?: string; dns_instructions?: Dns } | undefined;
+      sayDns(ctx, args.id, { dns_instructions: seen?.dns_instructions });
+      const serves = seen?.status === 'verified' || seen?.status === 'active';
+      throw new CliError(`${serves ? 'the domain still serves, but its DNS is wrong' : 'not verified'}: ${e.message}${e.code ? ` [${e.code}]` : ''}`,
+        serves ? 'it is suspended if this stays wrong; run verify again once the records are back' : 'DNS changes can take a few minutes to show; run verify again once the records are in place');
+    }
+  }),
+});
+const domainRm = defineCommand({
+  meta: { name: 'rm', description: 'Remove a custom domain from the app.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    const r = await ctx.client.del(`/v1/apps/${args.id}/domains/${did}`);
+    note(ctx, paint.green('✓') + ` removed ${did}`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const domain = defineCommand({
+  meta: { name: 'domain', description: 'Serve the app on your own domains.' },
+  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -304,7 +386,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    rm, delete: rm,
+    domain, rm, delete: rm,
   },
 });
 
