@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "pool-batch-claim",
   "pr": 4697,
-  "commit": "a7d4e7ad83e902b6266cfeaa7b858cd2b7fecb6f",
+  "commit": "d6d797ddd72fb5097564f6127e082e291466a288",
   "claim": "With sandboxPoolBatchClaim, 100 warm-pool claims at once take p50 35 / 31 ms and max 47 / 45 ms in 6 transactions, not p50 391 / 306 and max 679 / 623 ms in 100, at a 5 ms commit.",
   "metrics": [
     {
@@ -65,16 +65,16 @@
     {
       "id": "verify/giga/checks_sandbox_pool_batch.py::sandbox.warm_pool_batch_claim",
       "kind": "giga",
-      "command": "cd verify/giga && python3 -m pytest -q test_sandbox_pool_batch.py test_serial_pool.py (33 pass); the check itself runs on the load lane in the pre-prod gate (operator credential: grants its org sandboxWarmPool 8 + sandboxPoolBatchClaim, 8 unnamed plain creates at once)",
+      "command": "cd verify/giga && python3 -m pytest -q test_sandbox_pool_batch.py test_serial_pool.py (33 pass); the check runs on the load lane in the pre-prod gate (operator credential: grants its org sandboxWarmPool 8 + sandboxPoolBatchClaim, 8 unnamed plain creates at once; asserts 8 distinct sandboxes, at least 2 from the pool, each answering exec with its own metadata)",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "On main the check module does not exist; on a build without batching the node's pool-claim counters are absent (noted) or show one transaction per claim, which fails ('concurrent pool claims ... took N transactions: none shared one')."
+      "without_change": "On main the check module does not exist; on a build without the change the operator PATCH of sandboxPoolBatchClaim is refused as an unknown org field, so org_override fails the check. The batching counters are recorded as metrics (pool_batch_transactions, pool_batch_claims), not a verdict: overlap depends on the target's commit latency."
     }
   ],
   "eval": [
     {
       "kind": "ci",
-      "commit": "a7d4e7ad83e902b6266cfeaa7b858cd2b7fecb6f",
+      "commit": "d6d797ddd72fb5097564f6127e082e291466a288",
       "result": "pass",
       "detail": "Integration tests above pass per file (one bun process per file, as CI runs them); bunx tsc --noEmit clean for config.ts, sandboxPool.ts, server.ts; giga unit tests 33 pass.",
       "source": "cd apps/api && bun test src/sandboxPoolBatchClaim.int.test.ts; bun test src/sandboxPool.int.test.ts; bunx tsc --noEmit -p .; cd verify/giga && python3 -m pytest -q test_sandbox_pool_batch.py test_serial_pool.py"
