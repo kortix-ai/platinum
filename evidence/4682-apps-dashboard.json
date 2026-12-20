@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-dashboard",
+  "pr": 4682,
+  "commit": "709db4081b2db5979e0f2a0f22592aba9e227f4b",
+  "claim": "The dashboard has full Apps pages: live deploy steps, logs, variables and rollback, shown only to an organization that was granted Apps.",
+  "metrics": [
+    {
+      "name": "Apps page sentences in the dashboard's scripts",
+      "unit": "sentences",
+      "before": 0,
+      "after": 1,
+      "where": "local",
+      "source": "web_apps_pages of web.apps_pages on the parent commit and on this one",
+      "n": 1
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the dashboard lacks 'The URL stops answering until you start the app again.'"
+    },
+    {
+      "id": "apps/web/test/apps.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/apps.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/dashboard-feature-gates.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/dashboard-feature-gates.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "709db4081b2db5979e0f2a0f22592aba9e227f4b",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit; 808 web tests pass.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The feature is behind flags.apps_enabled, off by default, and a per-organization grant."
+}
