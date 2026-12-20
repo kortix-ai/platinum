@@ -150,7 +150,7 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
   for (const d of rows) {
     const pending = (PENDING as string[]).includes(d.status);
     await db.update(appDeployments).set({
-      runAt: sql`now()`,
+      runAt: sql`clock_timestamp()`,
       ...(pending ? { status: 'cancelled', ...finish(d, 'skipped'), error: cancelledBy(d, 'the app was deleted'), errorMessage: 'the app was deleted' } : {}),
       ...(d.status === 'live' ? { status: 'superseded' } : {}),
     }).where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, d.status)));

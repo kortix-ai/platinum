@@ -1,0 +1,195 @@
+"""Apps (/v1/apps): code behind a permanent URL, as an organization that was granted it uses it.
+
+Apps is off everywhere until an operator turns it on, and then only for the organizations granted it. So
+every check here first asserts the off contract on its own org (404, like a route that does not exist), then,
+with the target's operator credential (meta.admin_key_file), turns it on for this org alone and puts both
+switches back after. A target with no such credential (production, Dev) proves the off contract and Skips the
+rest. Serial: flags.apps_enabled is one switch for the whole deployment.
+
+An app is visited the way its visitors are routed: its own hostname in Host, sent to the API's address, which
+is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain is needed on the target.
+"""
+import contextlib
+import io
+import tarfile
+import time
+from urllib.parse import urlsplit
+
+from checks_agents import _grant, _operator_key, _set
+from checks_deep_template import presign, upload_presigned
+from core import Fail, Skip, check
+
+FLAG = "flags.apps_enabled"
+SETTLE_S = 90      # every control-plane node re-reads its configuration every 20 s
+DEPLOY_S = 420     # a first pull of the base image on a cold host
+IMAGE = "nginx:1.27-alpine"
+OVER = ("live", "superseded", "failed", "cancelled")
+
+
+def _until(what, look, timeout, every=1.0):
+    end = time.monotonic() + timeout
+    while True:
+        v = look()
+        if v:
+            return v
+        if time.monotonic() > end:
+            raise Fail(f"{what}: not after {timeout} s")
+        time.sleep(every)
+
+
+class Apps:
+    """This org's apps, all deleted at the end."""
+
+    def __init__(self, ctx):
+        self.ctx, self.made = ctx, []
+
+    def call(self, method, path, body=None, ok=(200, 201, 202)):
+        code, b, _ = self.ctx.req(method, f"/v1/apps{path}", body, retry_503=False)
+        if code not in ok:
+            raise Fail(f"{method} /v1/apps{path} -> HTTP {code}: {str(b)[:300]}")
+        return b
+
+    def create(self, source, **extra):
+        slug = f"giga-{self.ctx.run_id[-6:].lower()}-{len(self.made)}-{int(time.time()) % 100000}"
+        app = self.call("POST", "", {"slug": slug, "port": 80, "source": source, **extra})
+        self.made.append(app["id"])
+        return app
+
+    def ended(self, app, deployment):
+        return _until(f"deployment {deployment}", lambda: next(
+            (d for d in self.call("GET", f"/{app}/deployments") if d["id"] == deployment and d["status"] in OVER), None), DEPLOY_S, 2)
+
+    def live(self, app, deployment):
+        d = self.ended(app, deployment)
+        if d["status"] != "live":
+            raise Fail(f"deployment #{d['seq']} ended {d['status']}: {d.get('error') or d.get('errorMessage')}")
+        return d
+
+    def visit(self, app, path="/"):
+        code, body, _ = self.ctx.req("GET", path, raw=True, retry_503=False, timeout=15, base_url=self.ctx.t.api.rstrip("/"),
+                                     headers={"Host": urlsplit(app["url"]).netloc})
+        return code, body.decode("utf-8", "replace")
+
+    def cleanup(self):
+        for a in self.made:
+            self.ctx.req("DELETE", f"/v1/apps/{a}", retry_503=False)
+
+
+@contextlib.contextmanager
+def apps_on(ctx):
+    """Apps off for this org, proven; then on for it alone, and back as it was."""
+    key = _operator_key(ctx)
+    visible = lambda: ctx.req("GET", "/v1/apps", retry_503=False)[0] != 404
+    if not key:
+        if visible():
+            raise Skip("this org has Apps and the target gives no operator credential to say who should")
+        raise Skip("Apps is off for this org (404, as it should be); turning it on needs meta.admin_key_file")
+    code, me, _ = ctx.req("GET", "/v1/auth/me", retry_503=False)
+    org = (me or {}).get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/auth/me -> {code}: {str(me)[:160]}")
+    old_grant = _grant(ctx, key, org, {"unset": ["apps"]}).get("apps")
+    old_flag = _set(ctx, key, FLAG, True)
+    apps = Apps(ctx)
+    try:
+        time.sleep(25)  # the flag alone, on every node, must not be enough
+        if visible():
+            raise Fail(f"{FLAG} is on and this org was not granted Apps, yet GET /v1/apps answers")
+        _grant(ctx, key, org, {"set": {"apps": 20}})
+        _until("the grant to reach /v1/apps", visible, SETTLE_S, 2)
+        time.sleep(20)  # and every other node
+        yield apps
+    finally:
+        apps.cleanup()
+        _grant(ctx, key, org, {"unset": ["apps"]} if old_grant is None else {"set": {"apps": old_grant}})
+        _set(ctx, key, FLAG, old_flag is True)
+
+
+@check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
+def newest_deploy_wins(ctx):
+    """Three deploys asked for at once: the newest goes live, the ones it overtook say so, and the URL never stops."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        if apps.visit(a)[0] != 200:
+            raise Fail(f"the app is live and its URL answers {apps.visit(a)}")
+        ids = [apps.call("POST", f"/{a['id']}/deploy", {})["deployment"]["id"] for _ in range(3)]
+        lost = asked = 0
+        while not any(d["id"] == ids[-1] and d["status"] in OVER for d in apps.call("GET", f"/{a['id']}/deployments")):
+            asked += 1
+            lost += apps.visit(a)[0] != 200
+            if asked > DEPLOY_S:
+                raise Fail("the newest deploy did not end")
+            time.sleep(0.5)
+        last = apps.live(a["id"], ids[-1])
+        ends = {d["id"]: d["status"] for d in apps.call("GET", f"/{a['id']}/deployments")}
+        if [s for s in ends.values()].count("live") != 1 or any(ends[i] not in OVER for i in ids):
+            raise Fail(f"after three deploys at once: {ends}, live should be #{last['seq']} alone")
+        ctx.metric("apps_redeploy_requests", asked)
+        ctx.metric("apps_redeploy_lost", lost)
+        if lost:
+            raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
+
+
+@check("apps.recovers", "lifecycle", kind="correctness", cost="light", serial=True)
+def recovers(ctx):
+    """An app whose VM is gone answers again on its own, with nobody deploying it."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vm}", retry_503=False)
+        if code not in (200, 202, 204):
+            raise Fail(f"DELETE /v1/sandboxes/{vm} -> HTTP {code}: {str(b)[:160]}")
+        _until("the URL to stop with its VM", lambda: apps.visit(a)[0] != 200, 30, 0.5)
+        t0 = time.monotonic()
+        _until("the app to answer again after its VM was deleted", lambda: apps.visit(a)[0] == 200, 150)
+        ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
+
+
+def _folder(ctx, files):
+    """These files, uploaded as a build context; the source an app deploys them from."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as t:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            t.addfile(info, io.BytesIO(text.encode()))
+    key, url = presign(ctx)
+    upload_presigned(ctx, url, raw.getvalue())
+    return {"kind": "source", "context_s3_key": key}
+
+
+@check("apps.build_variables", "lifecycle", kind="correctness", cost="light", serial=True)
+def build_variables(ctx):
+    """A build variable is in the build's RUN steps, a changed one is not answered from the cache, and neither is in the VM."""
+    dockerfile = f"FROM {IMAGE}\nRUN printf '%s' \"$GIGA_BUILD\" > /usr/share/nginx/html/built\n"
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}), build_env={"GIGA_BUILD": {"value": "one"}})
+        apps.live(a["id"], a["deployment"]["id"])
+        got = [apps.visit(a, "/built")[1]]
+        d = apps.call("PATCH", f"/{a['id']}", {"build_env": {"GIGA_BUILD": {"value": "two"}}}).get("deployment") \
+            or apps.call("POST", f"/{a['id']}/deploy", {})["deployment"]
+        apps.live(a["id"], d["id"])
+        got.append(apps.visit(a, "/built")[1])
+        ctx.metric("apps_build_values_seen", sum(g == w for g, w in zip(got, ("one", "two"))))
+        if got != ["one", "two"]:
+            raise Fail(f"the build saw GIGA_BUILD as {got}, set to one, then two")
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/exec", {"cmd": "cat /proc/*/environ | tr '\\0' '\\n' | grep -c GIGA_BUILD"})
+        if code != 200 or str(((b or {}).get("result") or b or {}).get("stdout", "")).strip() != "0":
+            raise Fail(f"a build variable in the running app's environment: HTTP {code} {str(b)[:160]}")
+
+
+@check("apps.own_address", "lifecycle", kind="correctness", cost="light", serial=True)
+def own_address(ctx):
+    """An app is told the hostname its visitors use, in X-Forwarded-Host (Host stays the platform's own name for the VM)."""
+    conf = "server { listen 80; location / { return 200 \"$http_x_forwarded_host\"; } }\n"
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": f"FROM {IMAGE}\nCOPY default.conf /etc/nginx/conf.d/default.conf\n", "default.conf": conf}))
+        apps.live(a["id"], a["deployment"]["id"])
+        want = urlsplit(a["url"]).netloc
+        code, body = apps.visit(a)
+        ctx.metric("apps_told_their_name", int(body == want))
+        if code != 200 or body != want:
+            raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
