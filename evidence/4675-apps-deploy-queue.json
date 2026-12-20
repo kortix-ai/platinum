@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-deploy-queue",
   "pr": 4675,
-  "commit": "8c70744ee57a792ccf61f7f250d833ab519d0d88",
+  "commit": "5701832fd9ac1756c4cbd601d2ff173520701695",
   "claim": "Apps deploys run from a queue in Postgres: of several asked for at once the newest goes live, and a redeploy lost 0 of 42 requests where it lost 8 of 69 before.",
   "metrics": [
     {
@@ -37,7 +37,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "8c70744ee57a792ccf61f7f250d833ab519d0d88",
+      "commit": "5701832fd9ac1756c4cbd601d2ff173520701695",
       "result": "pass",
       "detail": "apps.newest_deploy_wins passed on a local stack of this repository with a real host agent in a KVM VM: 4 deploys, 42 requests, 0 lost. deploy.int.test.ts: 24 pass, including a control plane killed at 7 points of a deploy.",
       "source": "the commands in tests[]"
