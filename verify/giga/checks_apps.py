@@ -179,3 +179,17 @@ def build_variables(ctx):
         code, b, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/exec", {"cmd": "cat /proc/*/environ | tr '\\0' '\\n' | grep -c GIGA_BUILD"})
         if code != 200 or str(((b or {}).get("result") or b or {}).get("stdout", "")).strip() != "0":
             raise Fail(f"a build variable in the running app's environment: HTTP {code} {str(b)[:160]}")
+
+
+@check("apps.own_address", "lifecycle", kind="correctness", cost="light", serial=True)
+def own_address(ctx):
+    """An app is told the hostname its visitors use, in X-Forwarded-Host (Host stays the platform's own name for the VM)."""
+    conf = "server { listen 80; location / { return 200 \"$http_x_forwarded_host\"; } }\n"
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": f"FROM {IMAGE}\nCOPY default.conf /etc/nginx/conf.d/default.conf\n", "default.conf": conf}))
+        apps.live(a["id"], a["deployment"]["id"])
+        want = urlsplit(a["url"]).netloc
+        code, body = apps.visit(a)
+        ctx.metric("apps_told_their_name", int(body == want))
+        if code != 200 or body != want:
+            raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
