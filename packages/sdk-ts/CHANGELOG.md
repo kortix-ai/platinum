@@ -1,5 +1,20 @@
 # @platinum-dev/sdk changelog
 
+## 0.14.0
+
+### Added
+- `client.apps`: create, list, edit, deploy, roll back, stop, start, restart and delete apps (`/v1/apps`), read their
+  releases, build logs (`deploymentLogs`, by cursor), runtime logs and metrics, cancel a release, and manage custom
+  domains (`apps.domains`) and saved git credentials (`apps.connections`). `waitForLive` on create, update, deploy and
+  rollback answers once the queued release has ended (`?wait_for_state=live`); one that does not go live (failed,
+  cancelled, superseded, or still under way when the API stopped waiting) throws `AppDeploymentNotLiveError`.
+  An environment value may be a bare string or `{ value, secret }`; an edit also takes `{ keep: true }` and `null`
+  (remove). Every id is checked before the request is sent, as are the env and volume maps (plain objects only:
+  a `Map` would arrive as `{}`, which removes every plain variable). An edit that names nothing is refused.
+  A change (create, edit, deploy, rollback, stop, start, restart, cancel, delete, domain and connection changes) is
+  sent once and never resent on its own, and no Apps request follows a redirect.
+- `RequestOptions.redirect`: Fetch's redirect mode for one request.
+
 ## 0.13.7
 
 ### Changed
