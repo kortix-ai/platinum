@@ -162,9 +162,9 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
       return r.body;
     };
 
-    // The shell that runs a cwd's `cd` is the one named: busybox's ash says so.
-    const ash = (await run({ cmd: ['sh', '-c', 'echo "${BB_ASH_VERSION:-none}"'] })).stdout;
-    expect(ash === 'none\n').toBe(userland === 'system');
+    // The sh that runs a cwd's `cd` is the one named. (`; :` keeps it from exec'ing readlink.)
+    const shell = (await run({ cmd: ['sh', '-c', 'readlink /proc/$$/exe; :'] })).stdout;
+    expect([shell, shell.includes('busybox')]).toEqual([shell, userland === 'busybox']);
     const pwd = await run({ cmd: ['pwd'], cwd: NASTY });
     expect([pwd.exit_code, pwd.stdout]).toEqual([0, `${join(root, NASTY)}\n`]);
     expect((await run({ cmd: ['pwd'], cwd: join(root, NASTY) })).stdout).toBe(`${join(root, NASTY)}\n`);
