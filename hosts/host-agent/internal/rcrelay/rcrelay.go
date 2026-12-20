@@ -120,6 +120,9 @@ func Serve(ln net.Listener, guestIP, upstream string) *Relay {
 // wait out IdleConnTimeout, buffers and goroutines included.
 func (r *Relay) Close() error {
 	err := r.srv.Close()
+	// srv.Close knows the listener only once Serve has run. Closed here, its path
+	// is unlinked now and never again, so never from under the next relay's.
+	_ = r.ln.Close()
 	r.tr.CloseIdleConnections()
 	return err
 }
