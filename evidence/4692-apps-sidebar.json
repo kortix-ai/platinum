@@ -1,0 +1,67 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sidebar",
+  "pr": 4692,
+  "commit": "f702bb269223343cf7ac89ba51d83afbe3bf6be1",
+  "claim": "Apps has its own pages in the sidebar: every app's deployments in 1 list, and the connected GitHub accounts.",
+  "metrics": [
+    {
+      "name": "apps whose deployments one request lists",
+      "unit": "apps",
+      "before": 0,
+      "after": 2,
+      "where": "local",
+      "source": "apps_listed_together of apps.all_deployments; on the parent commit the route answers 404, so none",
+      "n": 2
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.all_deployments",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.all_deployments",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit GET /v1/apps/deployments -> HTTP 404"
+    },
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the dashboard lacks 'No GitHub account connected'"
+    },
+    {
+      "id": "apps/api/src/api/apps.edit.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/apps.edit.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f702bb269223343cf7ac89ba51d83afbe3bf6be1",
+      "result": "pass",
+      "detail": "apps.all_deployments passed on a local stack of this repository with a real host agent in a KVM VM; web.apps_pages passed on a production build; 808 web tests pass.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "connecting a GitHub account through the GitHub App",
+      "why": "no GitHub App is registered for Apps yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The feature is behind flags.apps_enabled, off by default, and a per-organization grant."
+}
