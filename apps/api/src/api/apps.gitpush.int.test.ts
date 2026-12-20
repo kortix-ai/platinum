@@ -33,7 +33,7 @@ mock.module('../apps/deploys', () => ({
 
 const { Hono } = await import('hono');
 const { handleGitPush, appsRoute } = await import('./apps');
-const { setConfig, resetConfig, K } = await import('../config');
+const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const { setUsageLimits } = await import('../spendLimits');
 const { setUserLimit } = await import('../userSpendLimits');
 const { invalidateOrgTombstone } = await import('../orgTombstone');
@@ -48,9 +48,10 @@ const orgs: string[] = [];
 const P = `${process.pid}_${Date.now().toString(36)}`;
 let n = 0;
 
-async function orgWithApp(opts: { createdBy?: string } = {}): Promise<{ org: string; appId: string }> {
+async function orgWithApp(opts: { createdBy?: string; granted?: boolean } = {}): Promise<{ org: string; appId: string }> {
   const org = await makeOrg(pg!);
   orgs.push(org);
+  if (opts.granted !== false) await patchOrgOverride(org, { set: { apps: true } }, ACTOR);
   const appId = `app_gp_${P}_${n++}`;
   await pg!`INSERT INTO apps (id, org_id, slug, source, port, created_by)
             VALUES (${appId}, ${org}, ${appId.replace(/_/g, '-').toLowerCase()},
@@ -87,6 +88,7 @@ afterAll(async () => {
   await resetConfig(K.APPS_ENABLED, ACTOR).catch(() => {});
   await resetConfig(K.BILLING_ENFORCED, ACTOR).catch(() => {});
   for (const org of orgs) {
+    await patchOrgOverride(org, { unset: ['apps'] }, ACTOR).catch(() => {});
     await pg`DELETE FROM apps WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
@@ -101,6 +103,13 @@ dbTest('a healthy org: the push deploys (no regression for the legit path)', asy
   expect(r.status).toBe(200);
   expect(r.body.deploying).toBe(true);
   expect(deployCalls).toEqual([{ appId }]);
+});
+
+dbTest('an org without the Apps grant: its webhook is a 404 and starts nothing', async () => {
+  const { appId } = await orgWithApp({ granted: false });
+  const r = await push(appId);
+  expect(r.status).toBe(404);
+  expect(deployCalls).toEqual([]);
 });
 
 dbTest('a ping still answers for a gated org (setting the webhook up is not spend)', async () => {

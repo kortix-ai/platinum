@@ -228,9 +228,8 @@ const TIER_NUMERIC_FIELDS = new Set([
 const TIER_RATE_FIELDS = new Set(['spawnRatePerS', 'spawnIpRatePerS', 'mutRatePerS', 's3MutRatePerS']);
 
 // Per-org feature gates that live in the SAME map and are booleans, not caps:
-// appsEnabled() reads `apps !== false` (config.ts, and the flags.apps_enabled
-// description). A validator that only understood numbers would reject the
-// documented dark-launch value {"apps": false}.
+// appsEnabled() reads `apps` as a grant (true, or a number that is also the
+// org's cap). A validator that only understood numbers would reject {"apps": true}.
 const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'agents', 'inference', 'volumes', 'volV1', 'rootVolume', 'exclusiveMounts', 'volPrewarm', 'volChunked', 'templatePublishPrewarm', 'volAsyncIndex', 'volRpo', 'scratchDisk', 'ptxp']);
 
 // Per-org decisions that are a boolean and nothing else, and only mean anything
@@ -1494,7 +1493,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
-  // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
+  // On, only the orgs granted limits.org_overrides[orgId].apps have it. See appsEnabled().
   'flags.vol_git_drain_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Automatically convert detached Git block volumes to Drive. Enable after all control planes enforce the mount and intent fences. Disable before rollback.', internal: true },
   'flags.vol_root_volume_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Root volumes (create option root_volume). Rollout switch: per-org limits.org_overrides[orgId].rootVolume stays.', internal: true },
   'flags.vol_exclusive_mounts_enabled': { type: 'boolean', default: false, category: 'volumes', description: 'Retired from the admin page: a stored row is still honoured, else off. Exclusive mounts (the work volume). Dormant; per-org exclusiveMounts stays.', internal: true },
@@ -1551,7 +1550,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.guest_srso_microcode': { type: 'boolean', default: false, category: 'flags', description: 'Guests: a cold boot or template capture of a plain sandbox boots its guest kernel with spec_rstack_overflow=microcode (hostCommandPolicy.ts withGuestSrso, host-agent guest_srso.go): on SRSO-affected AMD hosts (Zen 3/4) the guest keeps the IBPB-extending microcode and drops Safe RET, which makes every guest syscall about 3x cheaper (a 512 B read+write pair 880 -> 298 ns on an EPYC 8434P). The guest kernel loses its defence against its own unprivileged processes; the host keeps its own SRSO mitigation and KVM its IBPB between VMs, so isolation between tenants and from the host is unchanged. Never for browsers (a browser sandbox, or the capture of a browser template): Chromium runs as an unprivileged guest user in front of root-only secrets. One org: limits.org_overrides[orgId].guestSrsoMicrocode (true or false wins over this), which reaches that org\'s cold boots and the captures of its own templates; a create that restores a platform template (and a seed-baker pool sandbox) gets the mode that template was captured with, which this flag decides. A capture keeps its mode until it is re-captured: turning this off re-captures nothing (hosts[].metadata.snapshotTemplates[].guestSrso names the captures that carry it). A host without the microcode adds nothing. Only cold boots and captures read it: a running or restored guest keeps the kernel it booted with. Default off.' },
   'flags.sandbox_fork_stop_keeps_memory': { type: 'boolean', default: false, category: 'flags', description: 'A warm fork that is not a browser (a sandbox restored from a stateful template\'s memory image) stops with a memory image like any other sandbox, instead of disk-only: its stop answers memory_saved true and its next start resumes its processes (restore "memory") rather than cold-booting the kept disk with every process gone. It costs what any sandbox\'s stop costs: a RAM-size memory image written to the host\'s data disk and uploaded to object storage (a disk-only fork stop writes none), and a stop soon after the restore waits for its background prefault (inside the stop\'s RAM-derived deadline). The host still stops disk-only when it cannot confirm the restore finished loading memory, when the fork carries no restore marker, or on a low data-disk reserve. Browsers keep following flags.fork_stop_keeps_memory. A stop that asks memory "discard", or of a hung guest, never keeps it. Per org: limits.org_overrides[org].stopKeepsForkMemory (true/false) wins over this. Needs host agents with keepForkMemory (hosts.metadata.forkKeepMemoryV); older hosts ignore it. OFF (default) = those stops stay disk-only, as before.' },
   'flags.browser_agent_compat': { type: 'boolean', default: false, category: 'flags', description: 'Browsers: compatibility with agent CDP clients such as agent-browser, for every new browser (browsers/image.ts AGENT_COMPAT_ENV, guest/cdp-proxy.cjs AGENT_COMPAT, browsers/service.ts). Three changes, all measured on Dev 2026-12-05 with agent-browser 0.45.0. (1) Input focus: the guest\'s CDP proxy sends Emulation.setFocusEmulationEnabled on a page\'s session just before the first input, screenshot or screencast a client sends there, so a tab that is not in front draws and takes the click at once (off: 5073 ms per click and 3664 ms per screenshot on a tab behind another, Chromium\'s 5 s fallback). The page reads visible and focused while that client is attached, as a tab a person switched to does. (2) Upload paths: DOM.setFileInputFiles naming a path that is not a readable file on the browser\'s machine is answered with an error that says to write the file there first (off: Chromium sets a 0-byte file under that name and answers success). (3) A browser restored from the template\'s image answers its create once Chromium answers a client\'s upgrade (off: the create answers first and the first upgrade waits 1.6-6.5 s for Chromium, past agent-browser\'s 5 s connect deadline). (1) and (2) are not in browsers created with console_events (their relay is byte for byte); restricted browsers refuse uploads by path anyway. Read at each create; a browser keeps what it got. Per-org: limits.org_overrides[orgId].browserAgentCompat = true enables one org while this is off, false disables one org while it is on.' },
-  'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s for everyone. ON = only for the organizations granted it: limits.org_overrides[orgId].apps = true, or a number, which also caps how many apps it may have.' },
   'flags.agents_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL Managed PI (/v1/agents, /v1/sessions): hosted PI agents, one disposable sandbox per session with its messages and files on volumes (agents/, packages/pi-worker, docs/internal/hosted-agents.md). OFF = both namespaces and /agent-worker/v1 404 for every org without a grant. limits.org_overrides[orgId].agents = true turns one org on while this is off; = false turns one org off while this is on. ON = every other org, admins always.' },
   'agents.provisioner': { type: 'string', default: 'platinum', validate: (v) => (v === 'platinum' || v === 'local' ? null : 'must be platinum or local'), category: 'agents', description: 'Where sessions run. platinum (default): a sandbox per session, built from the agent image with the pi-worker added, on a state volume and a workspace volume. local: a worker process on the control plane host with directories as its volumes, for development and tests only; refused when PT_PRODUCTION=1.' },
   'agents.test_model_enabled': { type: 'boolean', default: false, category: 'agents', description: 'Let an agent use the scripted test model (model.provider platinum-test, packages/pi-worker/src/testmodel.ts): deterministic turns with no model account, for the dynamic checks on dev and the load lane. OFF (default): such an agent is refused at create and update.' },
@@ -2807,7 +2806,7 @@ function manualExpressesTier(entry: any): boolean {
     const v = entry[k];
     if (v != null && v !== '' && Number.isFinite(Number(v))) return true;
   }
-  // 'apps' as a NUMBER is a quota override (manual); as a boolean it's dark-launch.
+  // 'apps' as a NUMBER is a quota override (manual); as a boolean it's the grant.
   if (typeof entry.apps === 'number' && Number.isFinite(entry.apps)) return true;
   return false;
 }
@@ -3077,11 +3076,6 @@ export function sandboxSpecMin(): { cpu: number; ramMb: number; diskGb: number }
   return { cpu: cfgNumber(K.MIN_CPU), ramMb: cfgNumber(K.MIN_RAM_MB), diskGb: cfgNumber(K.MIN_DISK_GB) };
 }
 
-// EXPERIMENTAL apps gate. Global master off (flags.apps_enabled) → nobody, the
-// feature is invisible. Otherwise admins always pass (dogfood, mirrors
-// sandbox_creation_enabled); org callers pass unless a per-org override
-// explicitly opts them OUT (limits.org_overrides[orgId].apps === false), which
-// lets you dark-launch to a subset without a global flip. Never throws.
 // The live signup brake (flags.signups_paused, auth/index.ts). A config read
 // that fails leaves signups as the env says: the brake is for an operator who
 // flipped it, not for a cold cache.
@@ -3143,13 +3137,19 @@ export function stopKeepsForkMemoryOrgs(): { all: boolean; on: string[]; off: st
 }
 ORG_BOOL_FIELDS.add('stopKeepsForkMemory');
 
-export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
+/**
+ * Whether this organization has Apps. Two switches, both needed: flags.apps_enabled
+ * for the deployment, and a grant for the organization, limits.org_overrides[orgId].apps
+ * = true, or a number, which is also how many apps it may have. Nobody passes on the
+ * flag alone, operators included: an app's URL and its deploys are its org's, so an
+ * org either has the feature or does not. Never throws.
+ */
+export function appsEnabled(orgId: string): boolean {
   if (!cfgBool(K.APPS_ENABLED)) return false;
-  if (isAdmin) return true;
   try {
-    const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
-    return map?.[orgId]?.apps !== false;
-  } catch { return true; }
+    const grant = (cfgJson<Record<string, { apps?: unknown }>>(K.ORG_OVERRIDES) || {})?.[orgId]?.apps;
+    return grant === true || (typeof grant === 'number' && grant > 0);
+  } catch { return false; }
 }
 
 /**
@@ -5241,7 +5241,8 @@ export function orgMaxApps(orgId: string): number {
   try {
     const o = resolveOrgEntry(orgId) as { tier?: string; apps?: number } | undefined;
     if (!o) return def;
-    const explicit = Number(o.apps);
+    // Only a number is a cap: `true` is the grant (appsEnabled), not a cap of 1.
+    const explicit = typeof o.apps === 'number' ? o.apps : NaN;
     if (Number.isFinite(explicit) && explicit >= 0) return explicit;
     const fromTier = Number(tierBundle(o.tier).apps ?? NaN);
     if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
