@@ -338,20 +338,45 @@ func fairLiveIDsLocked(skip string) []uint16 {
 
 // fairLiveIDsExceptLocked is fairLiveIDsLocked for a set of TAPs to skip: the
 // TAPs of one attach batch. fairMu held.
+//
+// A dropped entry's class, fq_codel and RX filter go with it here, unless a
+// live TAP holds the same id. Its own detach cannot do it: teardownTAPOrdered
+// deletes the link first and only then waits for fairMu, so in a burst another
+// attach or detach takes fairMu in between, lands here, and drops the entry;
+// the detach then finds nothing in fairTaps and returns. Before this, every
+// such guest left its entries for good: a 100-create burst on prod
+// pt-us-east-fast-1 (2026-12-20) left 124 of them, each with its filter and
+// both classes, and a lone create and delete left none.
 func fairLiveIDsExceptLocked(skip map[string]bool) []uint16 {
 	seen := map[uint16]bool{}
-	var ids []uint16
+	var ids, gone []uint16
 	for tap, id := range fairTaps {
 		if skip[tap] {
 			continue
 		}
 		if !fairLinkExists(tap) {
 			delete(fairTaps, tap)
+			gone = append(gone, id)
 			continue
 		}
 		if !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
+		}
+	}
+	if len(gone) > 0 && fairActive.Load() != nil {
+		var cmds []string
+		dropped := map[uint16]bool{}
+		for _, id := range gone {
+			// A TAP of this batch (skip) may be about to take the id: its own
+			// lines replace the classes after these deletes, in the same order.
+			if !seen[id] && !dropped[id] {
+				dropped[id] = true
+				cmds = append(cmds, fairUntapCmds(id)...)
+			}
+		}
+		if len(cmds) > 0 {
+			tcRunAll(cmds) // best effort, as in fairShareDetachTap
 		}
 	}
 	return ids

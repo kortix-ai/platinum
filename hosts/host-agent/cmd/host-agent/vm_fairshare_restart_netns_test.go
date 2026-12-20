@@ -126,3 +126,73 @@ func fairIDFor(t *testing.T, mac string) uint16 {
 	t.Fatalf("no fair-share id for %s", mac)
 	return 0
 }
+
+// A burst's race, made deterministic: a guest's link is deleted (teardown's
+// first step), another attach takes fairMu before that guest's detach and
+// prunes its entry, then the detach runs and finds nothing. The guest's class,
+// fq_codel and filter must still go (prod: 124 left by one 100-create burst).
+func TestFairShareNetnsPruneDeletesGoneGuests(t *testing.T) {
+	if os.Getenv("PT_FAIR_NETNS_TEST") != "1" || os.Geteuid() != 0 {
+		t.Skip("needs root in a private netns: PT_FAIR_NETNS_TEST=1 (see TestFairShareNetnsRestartDropsLeaks)")
+	}
+	links, err := fairListLinks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		if l != "lo" {
+			t.Fatalf("not a fresh netns (sees %q): refusing", l)
+		}
+	}
+	sh := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v: %s", args, err, out)
+		}
+	}
+	sh("ip", "link", "add", bridgeName, "type", "bridge")
+	sh("ip", "link", "set", bridgeName, "up")
+	setFairEnv(t, "1000", "", "", "", "500")
+	t.Setenv(envSplitRxMbps, "")
+	t.Setenv(envSplitTxMbps, "")
+	t.Setenv(envNetFairBatch, "")
+	c := fairShareFromEnv()
+	if err := fairShareInstallHost(c); err != nil {
+		t.Fatal(err)
+	}
+	fairActive.Store(c)
+	t.Cleanup(func() { fairActive.Store(nil) })
+	fairMu.Lock()
+	fairTaps = map[string]uint16{}
+	fairFloorSet = 0
+	fairMu.Unlock()
+
+	attach := func(i int) string {
+		name := fmt.Sprintf("pt-tap-%d", i)
+		sh("ip", "tuntap", "add", "dev", name, "mode", "tap")
+		sh("ip", "link", "set", name, "up")
+		if err := fairShareAttachTap(name, fmt.Sprintf("02:42:00:00:01:%02x", i+10)); err != nil {
+			t.Fatalf("attach %s: %v", name, err)
+		}
+		return name
+	}
+	gone := attach(0) // id 0x10a
+	attach(1)
+	sh("ip", "link", "del", gone) // teardownTAPOrdered's first step
+	attach(2)                     // takes fairMu first: prunes the gone guest's entry
+	fairShareDetachTap(gone)      // finds nothing in fairTaps
+	if s := tcShow("class", "show", "dev", bridgeName, "classid", "2:10a"); strings.TrimSpace(s) != "" {
+		t.Errorf("the gone guest's RX class is left: %s", s)
+	}
+	if s := tcShow("class", "show", "dev", fairTxDev, "classid", "1:10a"); strings.TrimSpace(s) != "" {
+		t.Errorf("the gone guest's TX class is left: %s", s)
+	}
+	if s := tcShow("filter", "show", "dev", bridgeName); strings.Contains(s, "handle 0x10a ") {
+		t.Errorf("the gone guest's RX filter is left")
+	}
+	for _, id := range []string{"10b", "10c"} {
+		if s := tcShow("class", "show", "dev", bridgeName, "classid", "2:"+id); strings.TrimSpace(s) == "" {
+			t.Errorf("live guest 2:%s lost its RX class", id)
+		}
+	}
+}
