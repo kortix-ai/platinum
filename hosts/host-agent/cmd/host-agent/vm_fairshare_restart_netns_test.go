@@ -78,20 +78,36 @@ func TestFairShareNetnsRestartDropsLeaks(t *testing.T) {
 	fairTaps = map[string]uint16{} // the restart: the agent's memory of them is gone
 	fairFloorSet = 0
 	fairMu.Unlock()
+	// Two recovered guests, and one held after a failed startup probe: still
+	// running, not in vms[] (recovery_pending.go).
 	vmsMu.Lock()
 	for i, g := range gs[:2] {
 		vms[fmt.Sprintf("sbx_recovered_%d", i)] = &vmEntry{tapName: g.tap, mac: g.mac}
 	}
 	vmsMu.Unlock()
+	held := guest{"pt-tap-9", "02:42:00:00:01:13"}
+	sh("ip", "tuntap", "add", "dev", held.tap, "mode", "tap")
+	sh("ip", "link", "set", held.tap, "up")
+	if err := fairShareAttachTap(held.tap, held.mac); err != nil {
+		t.Fatal(err)
+	}
+	fairMu.Lock()
+	delete(fairTaps, held.tap)
+	fairMu.Unlock()
+	pendingMu.Lock()
+	savedPending := pendingVMs
+	pendingVMs = map[string]*pendingVM{"sbx_held": {tap: held.tap, ip: "10.42.1.19", mac: held.mac}}
+	pendingMu.Unlock()
+	t.Cleanup(func() { pendingMu.Lock(); pendingVMs = savedPending; pendingMu.Unlock() })
 
 	fairShareStartup()
 
 	rx, tx, f := classes(bridgeName), classes(fairTxDev), filters()
-	t.Logf("after the restart: %d RX classes, %d TX classes, %d RX filters for 2 recovered guests", rx, tx, f)
-	if rx != 4 || tx != 4 || f != 2 {
-		t.Errorf("after the restart: %d RX classes, %d TX classes, %d filters; want 4, 4, 2 (the 4 gone guests' are left behind)", rx, tx, f)
+	t.Logf("after the restart: %d RX classes, %d TX classes, %d RX filters for 2 recovered + 1 held guests", rx, tx, f)
+	if rx != 5 || tx != 5 || f != 3 {
+		t.Errorf("after the restart: %d RX classes, %d TX classes, %d filters; want 5, 5, 3 (root + default + 3 live; the 4 gone guests' left behind, or the held one's lost)", rx, tx, f)
 	}
-	for _, g := range gs[:2] {
+	for _, g := range append(gs[:2:2], held) {
 		id := fairIDFor(t, g.mac)
 		if s := tcShow("class", "show", "dev", bridgeName, "classid", fmt.Sprintf("%d:%x", fairRxMajor, id)); strings.TrimSpace(s) == "" {
 			t.Errorf("recovered %s has no RX class", g.tap)
@@ -111,20 +127,11 @@ func TestFairShareNetnsRestartDropsLeaks(t *testing.T) {
 // fairIDFor is the class id fairAttach gives a guest MAC.
 func fairIDFor(t *testing.T, mac string) uint16 {
 	t.Helper()
-	fairMu.Lock()
-	defer fairMu.Unlock()
-	for tap, id := range fairTaps {
-		vmsMu.Lock()
-		for _, v := range vms {
-			if v.tapName == tap && strings.EqualFold(v.mac, mac) {
-				vmsMu.Unlock()
-				return id
-			}
-		}
-		vmsMu.Unlock()
+	id, err := fairClassID(mac)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("no fair-share id for %s", mac)
-	return 0
+	return id
 }
 
 // A burst's race, made deterministic: a guest's link is deleted (teardown's

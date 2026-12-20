@@ -206,8 +206,8 @@ func htbRates(rate, ceil uint64) string {
 }
 
 // fairHostCmds builds the host qdiscs. haveTx/haveRx say whether the HTB roots
-// already exist (an agent restart): they are then kept, with their per-guest
-// classes, and only the shared classes are re-set to c.
+// already exist: they are then kept and only the shared classes are re-set to
+// c. At an agent start they never do (fairResetHostQdiscs runs first).
 func fairHostCmds(c *fairShareCfg, haveTx, haveRx bool) []string {
 	var cmds []string
 	add := func(dev string, major int, have bool, defCeil uint64) {
@@ -678,8 +678,9 @@ func fairShareDetachTap(tap string) {
 // fairLinkExists is linkExists, a var for tests.
 var fairLinkExists = linkExists
 
-// fairShareStartup installs (or, after a restart, keeps and re-sets) the host
-// qdiscs and attaches every recovered guest. Called once, after
+// fairShareStartup installs the host qdiscs fresh (after a restart, it first
+// deletes the ones an earlier run left) and attaches every recovered guest,
+// held ones included. Called once, after
 // recoverRunningVMs and before the poll loop starts any VM.
 func fairShareStartup() {
 	c := fairShareFromEnv()
@@ -721,6 +722,19 @@ func fairShareStartup() {
 		}
 	}
 	vmsMu.Unlock()
+	// Guests held after a failed startup probe (recovery_pending.go) are still
+	// running and are not in vms[] yet; nothing attaches them later, and the
+	// reset above took their classes, so they are attached here too.
+	held := map[string]bool{}
+	for _, t := range live {
+		held[t.tap] = true
+	}
+	for _, p := range pendingBindings() {
+		if !held[p.tap] {
+			held[p.tap] = true
+			live = append(live, tm{p.tap, p.mac})
+		}
+	}
 	var up []tm
 	for _, t := range live {
 		if linkExists(t.tap) {
