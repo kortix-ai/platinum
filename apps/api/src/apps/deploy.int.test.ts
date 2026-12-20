@@ -32,6 +32,27 @@ describe('a deploy', () => {
     expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${d.sandbox_id}` });
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
+
+  dbTest('waits while flags.apps_enabled is off, and goes on when it is back', async () => {
+    const { K, setConfig } = await import('../config');
+    const { kickApps } = await import('./worker');
+    rig.builds.set('nginx:1.27-switch', { ms: 600 });
+    const a = await rig.create('nginx:1.27-switch', 'off');
+    await rig.until('the build to start', async () => (await rig.release(a.d)).template_id);
+    await setConfig(K.APPS_ENABLED, false, 'apps-rig');
+    try {
+      await Bun.sleep(300); // a step already claimed finishes
+      const held = await rig.release(a.d);
+      await Bun.sleep(1200);
+      kickApps();
+      await Bun.sleep(300);
+      expect(await rig.release(a.d)).toEqual(held);
+      expect(held.status).toBe('building');
+    } finally { await setConfig(K.APPS_ENABLED, true, 'apps-rig'); }
+    kickApps();
+    expect((await rig.ended(a.d)).status).toBe('live');
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
 });
 
 // ── a control plane that dies ─────────────────────────────────────────────
