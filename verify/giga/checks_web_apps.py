@@ -10,6 +10,7 @@ from core import Fail, Skip, check
 MARKERS = (
     "The URL stops answering until you start the app again.",
     "It writes the Dockerfile and deploys for you.",
+    "No GitHub account connected",
 )
 
 
