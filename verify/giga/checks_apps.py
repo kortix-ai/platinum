@@ -129,3 +129,19 @@ def newest_deploy_wins(ctx):
         ctx.metric("apps_redeploy_lost", lost)
         if lost:
             raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
+
+
+@check("apps.recovers", "lifecycle", kind="correctness", cost="light", serial=True)
+def recovers(ctx):
+    """An app whose VM is gone answers again on its own, with nobody deploying it."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vm}", retry_503=False)
+        if code not in (200, 202, 204):
+            raise Fail(f"DELETE /v1/sandboxes/{vm} -> HTTP {code}: {str(b)[:160]}")
+        _until("the URL to stop with its VM", lambda: apps.visit(a)[0] != 200, 30, 0.5)
+        t0 = time.monotonic()
+        _until("the app to answer again after its VM was deleted", lambda: apps.visit(a)[0] == 200, 150)
+        ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
