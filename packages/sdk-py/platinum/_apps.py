@@ -53,6 +53,8 @@ def _connection_path(connection_id: str, *rest: str) -> str:
 
 #: The ranges ``metrics`` answers for.
 MetricsRange = Literal["1h", "24h"]
+#: How an update's ``runtime_env`` and ``build_env`` apply, as the API reads ``env_mode``.
+EnvMode = Literal["replace", "merge"]
 
 
 def _wait(c: Any, wait_for_live: bool) -> Dict[str, Any]:
@@ -68,15 +70,21 @@ def _wait(c: Any, wait_for_live: bool) -> Dict[str, Any]:
 
 def _waited_update(answer: Any, wait_for_live: bool) -> Dict[str, Any]:
     """An edit waited on answers 200 even when its release did not go live;
-    that is raised here, as a waited deploy's 502 is. An edit that queued no
-    release has nothing to wait for and returns as it is."""
+    that is raised here, as a waited deploy's 502 is. A release counts as live
+    only when the answer says so. An edit that queued no release and names
+    none has nothing to wait for and returns as it is."""
     out = cast("Dict[str, Any]", answer)
-    d = out.get("deployment") if wait_for_live and isinstance(out, dict) else None
-    if isinstance(d, dict) and d.get("status") and d["status"] != "live":
-        detail = f": {d['error']}" if d.get("error") else ""
-        raise PlatinumError(0, out, f"release {d.get('seq', d.get('id'))} ended {d['status']}, not live{detail}",
-                            "release_not_live")
-    return out
+    if not wait_for_live or not isinstance(out, dict):
+        return out
+    d = out.get("deployment")
+    if out.get("redeploy_queued") is not True and d is None:
+        return out
+    if isinstance(d, dict) and d.get("status") == "live":
+        return out
+    d = d if isinstance(d, dict) else {}
+    detail = f": {d['error']}" if d.get("error") else ""
+    raise PlatinumError(0, out, f"release {d.get('seq', d.get('id', '?'))} ended {d.get('status') or 'with no status'}, "
+                        f"not live{detail}", "release_not_live")
 
 
 def _rollback_body(to_release: Optional[int], to_deployment_id: Optional[str]) -> Dict[str, Any]:
@@ -109,7 +117,8 @@ def _create_body(slug: str, port: int, name: Optional[str], source: Optional[Dic
 def _update_body(name: Any, source: Optional[Dict[str, Any]], port: Optional[int],
                  runtime_env: Optional[Dict[str, Any]], build_env: Optional[Dict[str, Any]],
                  health_path: Optional[str], health_allow_auth: Optional[bool], auto_deploy: Optional[bool],
-                 cpu: Any, ram_mb: Any, disk_gb: Any, sleep_after_minutes: Any, volumes: Any) -> Dict[str, Any]:
+                 cpu: Any, ram_mb: Any, disk_gb: Any, sleep_after_minutes: Any, volumes: Any,
+                 env_mode: Optional[EnvMode]) -> Dict[str, Any]:
     body = _compact({
         "source": source, "port": port, "runtime_env": runtime_env, "build_env": build_env,
         "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy,
@@ -118,6 +127,8 @@ def _update_body(name: Any, source: Optional[Dict[str, Any]], port: Optional[int
                volumes=dict(volumes) if isinstance(volumes, dict) else volumes)
     if not body:
         raise ValueError("update() needs at least one field")
+    if env_mode is not None:
+        body["env_mode"] = env_mode
     return body
 
 
@@ -213,15 +224,17 @@ class AppsAPI:
                health_allow_auth: Optional[bool] = None, auto_deploy: Optional[bool] = None,
                cpu: Optional[int] = OMITTED, ram_mb: Optional[int] = OMITTED, disk_gb: Optional[int] = OMITTED,
                sleep_after_minutes: Optional[int] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
-               wait_for_live: bool = False) -> Dict[str, Any]:
+               env_mode: Optional[EnvMode] = None, wait_for_live: bool = False) -> Dict[str, Any]:
         """Edit an app. A change to what a release is made from queues one; the
         running release serves until it is live. ``None`` clears ``name``,
         ``cpu``, ``ram_mb``, ``disk_gb``, ``sleep_after_minutes`` and
         ``volumes`` (``volumes={}`` sends an empty map); a field left out is
-        not sent. With ``wait_for_live`` a queued release that did not go live
+        not sent. ``env_mode`` (``"replace"`` or ``"merge"``) is sent as given
+        and says how ``runtime_env`` and ``build_env`` apply. With
+        ``wait_for_live`` a queued release the answer does not show live
         raises ``PlatinumError`` (code ``release_not_live``)."""
         body = _update_body(name, source, port, runtime_env, build_env, health_path, health_allow_auth,
-                            auto_deploy, cpu, ram_mb, disk_gb, sleep_after_minutes, volumes)
+                            auto_deploy, cpu, ram_mb, disk_gb, sleep_after_minutes, volumes, env_mode)
         return _waited_update(self._c._request_strict(
             "PATCH", _app_path(app_id), json=body, **_wait(self._c, wait_for_live)), wait_for_live)
 
@@ -353,9 +366,10 @@ class AsyncAppsAPI:
                      health_allow_auth: Optional[bool] = None, auto_deploy: Optional[bool] = None,
                      cpu: Optional[int] = OMITTED, ram_mb: Optional[int] = OMITTED,
                      disk_gb: Optional[int] = OMITTED, sleep_after_minutes: Optional[int] = OMITTED,
-                     volumes: Optional[AppVolumes] = OMITTED, wait_for_live: bool = False) -> Dict[str, Any]:
+                     volumes: Optional[AppVolumes] = OMITTED, env_mode: Optional[EnvMode] = None,
+                     wait_for_live: bool = False) -> Dict[str, Any]:
         body = _update_body(name, source, port, runtime_env, build_env, health_path, health_allow_auth,
-                            auto_deploy, cpu, ram_mb, disk_gb, sleep_after_minutes, volumes)
+                            auto_deploy, cpu, ram_mb, disk_gb, sleep_after_minutes, volumes, env_mode)
         return _waited_update(await self._c._request_strict(
             "PATCH", _app_path(app_id), json=body, **_wait(self._c, wait_for_live)), wait_for_live)
 

@@ -49,10 +49,11 @@ from . import (
     Template,
     _atomic_route_missing,
     _attach_idempotency_key,
-    _MAX_REDIRECTS,
-    _cross_origin_redirect,
+    _REDIRECT_STATUSES,
+    _answer,
     _maybe_made,
-    _same_origin,
+    _next_hop,
+    _origin_of,
     _compact,
     _run_code_body,
     _run_code_result,
@@ -257,23 +258,24 @@ class AsyncPlatinum:
         goes there."""
         return await self._call(0, method, path, single=True, **kw)
 
-    async def _request_strict(self, method: str, path: str, **kw: Any) -> Any:
-        """As the sync client's: redirects only within the origin, and a change
-        is not sent again after a 503 the server did not mark retryable."""
-        return await self._call(self._retries, method, path, strict=True, **kw)
-
-    async def _send_same_origin(self, method: str, path: str, url: str, kwargs: Dict[str, Any]) -> httpx.Response:
-        req = self._http.build_request(method, url, **kwargs)
-        for _ in range(_MAX_REDIRECTS):
-            r = await self._http.send(req, follow_redirects=False)
-            nxt = r.next_request
-            if nxt is None:
-                return r
-            await r.aclose()
-            if not _same_origin(req.url, nxt.url):
-                raise _cross_origin_redirect(method, path, r.status_code, nxt.url)
-            req = nxt
-        raise PlatinumError(0, None, f"{method} {path}: more than {_MAX_REDIRECTS} redirects", "too_many_redirects")
+    async def _request_strict(self, method: str, path: str, *, json: Optional[dict[str, Any]] = None,
+                              query: Optional[Dict[str, Any]] = None,
+                              timeout: Union[float, httpx.Timeout, None] = None) -> Any:
+        """As the sync client's: redirects only within the origin and only while
+        sound, each hop retried on its own, and a change not sent again after a
+        503 the server did not mark retryable."""
+        r = await self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
+                             strict=True, raw_response=True)
+        seen = {(method.upper(), str(r.request.url))}
+        hop_method, followed = method.upper(), 0
+        while r.status_code in _REDIRECT_STATUSES:
+            followed += 1
+            nxt = _next_hop(method, path, r, seen, followed)
+            body = json if nxt.method == hop_method else None
+            hop_method = nxt.method
+            r = await self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body,
+                                 timeout=timeout, strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))
+        return _answer(r)
 
     async def _call(self, tries: int, method: str, path: str, *,
                           json: Optional[dict[str, Any]] = None,
@@ -287,7 +289,8 @@ class AsyncPlatinum:
                           timeout: Union[float, httpx.Timeout, None] = None,
                           anonymous: bool = False,
                           single: bool = False,
-                          strict: bool = False) -> Any:
+                          strict: bool = False,
+                          pin_origin: Optional[str] = None) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -312,7 +315,10 @@ class AsyncPlatinum:
             tries = 0
         deadline = runtime.now() + retry_budget(timeout, self._timeout)
         routes = self._routes
-        origin = await self._origin_for(routes, method, path, json) if routes is not None else self.api_url
+        if pin_origin is not None:
+            origin = pin_origin
+        else:
+            origin = await self._origin_for(routes, method, path, json) if routes is not None else self.api_url
         attempt = 0
         while True:
             try:
@@ -322,7 +328,7 @@ class AsyncPlatinum:
                         req.headers.pop("authorization", None)
                         r = await self._http.send(req)
                     elif strict:
-                        r = await self._send_same_origin(method, path, origin + path, kwargs)
+                        r = await self._http.request(method, origin + path, follow_redirects=False, **kwargs)
                     else:
                         r = await self._http.request(method, origin + path, **kwargs)
                 except httpx.TimeoutException as e:
@@ -343,7 +349,7 @@ class AsyncPlatinum:
                 # A regional host that could not serve the call: the default
                 # host gets it once, within the deadline, before (and apart
                 # from) the retries below.
-                if routes is not None and origin != routes.home:
+                if routes is not None and origin != routes.home and pin_origin is None:
                     verdict = regional_fallback(e, method, pinned=self.api_url != routes.home,
                                                 bare=is_bare_resource(path), routed=routed_id(path) is not None)
                     if verdict is not None:

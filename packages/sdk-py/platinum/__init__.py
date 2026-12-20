@@ -96,12 +96,46 @@ _Bytes = Union[bytes, bytearray, str]
 MAX_EXEC_TIMEOUT_MS = 85_000
 
 
-#: Redirects one strict call follows (httpx's own limit).
+#: Redirects one strict call follows; the next one is refused (httpx's own limit).
 _MAX_REDIRECTS = 20
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def _same_origin(a: httpx.URL, b: httpx.URL) -> bool:
     return (a.scheme, a.host, a.port) == (b.scheme, b.host, b.port)
+
+
+def _origin_of(url: httpx.URL) -> str:
+    return f"{url.scheme}://{url.netloc.decode('ascii')}"
+
+
+def _next_hop(method: str, path: str, r: httpx.Response, seen: Set[Tuple[str, str]],
+              followed: int) -> httpx.Request:
+    """The request redirect number ``followed`` of a strict call asks for, or
+    the error that refuses it: no Location, another origin, past the limit, or
+    back to a request already sent. ``seen`` gains the new request."""
+    status = r.status_code
+    where = f"{method} {path} -> {status}"
+    nxt = r.next_request
+    if not (r.headers.get("location") or "").strip() or nxt is None:
+        raise PlatinumError(status, None, f"{where}: a redirect with no Location", "invalid_redirect")
+    if not _same_origin(r.request.url, nxt.url):
+        raise _cross_origin_redirect(method, path, status, nxt.url)
+    if followed > _MAX_REDIRECTS:
+        raise PlatinumError(status, None, f"{where}: more than {_MAX_REDIRECTS} redirects", "too_many_redirects")
+    key = (nxt.method, str(nxt.url))
+    if key in seen:
+        raise PlatinumError(status, None, f"{where}: a redirect back to {nxt.method} {nxt.url.raw_path.decode()}",
+                            "redirect_loop")
+    seen.add(key)
+    return nxt
+
+
+def _answer(r: httpx.Response) -> Any:
+    try:
+        return r.json()
+    except Exception:
+        return r.text
 
 
 def _cross_origin_redirect(method: str, path: str, status: int, to: httpx.URL) -> "PlatinumError":
@@ -627,25 +661,27 @@ class Platinum:
         goes there."""
         return self._call(0, method, path, single=True, **kw)
 
-    def _request_strict(self, method: str, path: str, **kw: Any) -> Any:
-        """For calls that carry credentials or change things: a redirect is
-        followed only within the origin it was sent to, and a change is not sent
-        again after a 503 the server did not mark retryable (it may have been
-        made). Reads keep the usual retries."""
-        return self._call(self._retries, method, path, strict=True, **kw)
-
-    def _send_same_origin(self, method: str, path: str, url: str, kwargs: Dict[str, Any]) -> httpx.Response:
-        req = self._http.build_request(method, url, **kwargs)
-        for _ in range(_MAX_REDIRECTS):
-            r = self._http.send(req, follow_redirects=False)
-            nxt = r.next_request
-            if nxt is None:
-                return r
-            r.close()
-            if not _same_origin(req.url, nxt.url):
-                raise _cross_origin_redirect(method, path, r.status_code, nxt.url)
-            req = nxt
-        raise PlatinumError(0, None, f"{method} {path}: more than {_MAX_REDIRECTS} redirects", "too_many_redirects")
+    def _request_strict(self, method: str, path: str, *, json: Optional[dict[str, Any]] = None,
+                        query: Optional[Dict[str, Any]] = None,
+                        timeout: Union[float, httpx.Timeout, None] = None) -> Any:
+        """For calls that carry credentials or change things. A redirect is
+        followed only within the origin it was sent to, and only while it is
+        sound (see _next_hop). Each hop is its own request with its own
+        retries, so a retry resends that hop, never a change an earlier hop
+        already made. A change is not sent again after a 503 the server did not
+        mark retryable (it may have been made). Reads keep the usual retries."""
+        r = self._call(self._retries, method, path, json=json, query=query, timeout=timeout,
+                       strict=True, raw_response=True)
+        seen = {(method.upper(), str(r.request.url))}
+        hop_method, followed = method.upper(), 0
+        while r.status_code in _REDIRECT_STATUSES:
+            followed += 1
+            nxt = _next_hop(method, path, r, seen, followed)
+            body = json if nxt.method == hop_method else None
+            hop_method = nxt.method
+            r = self._call(self._retries, nxt.method, nxt.url.raw_path.decode("ascii"), json=body, timeout=timeout,
+                           strict=True, raw_response=True, pin_origin=_origin_of(nxt.url))
+        return _answer(r)
 
     def _call(self, tries: int, method: str, path: str, *,
                     json: Optional[dict[str, Any]] = None,
@@ -659,7 +695,8 @@ class Platinum:
                     timeout: Union[float, httpx.Timeout, None] = None,
                     anonymous: bool = False,
                     single: bool = False,
-                    strict: bool = False) -> Any:
+                    strict: bool = False,
+                    pin_origin: Optional[str] = None) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -684,7 +721,10 @@ class Platinum:
             tries = 0
         deadline = runtime.now() + retry_budget(timeout, self._timeout)
         routes = self._routes
-        origin = self._origin_for(routes, method, path, json) if routes is not None else self.api_url
+        if pin_origin is not None:
+            origin = pin_origin
+        else:
+            origin = self._origin_for(routes, method, path, json) if routes is not None else self.api_url
         attempt = 0
         while True:
             try:
@@ -696,7 +736,7 @@ class Platinum:
                         req.headers.pop("authorization", None)
                         r = self._http.send(req)
                     elif strict:
-                        r = self._send_same_origin(method, path, origin + path, kwargs)
+                        r = self._http.request(method, origin + path, follow_redirects=False, **kwargs)
                     else:
                         r = self._http.request(method, origin + path, **kwargs)
                 except httpx.TimeoutException as e:
@@ -717,7 +757,7 @@ class Platinum:
                 # A regional host that could not serve the call: the default
                 # host gets it once, within the deadline, before (and apart
                 # from) the retries below.
-                if routes is not None and origin != routes.home:
+                if routes is not None and origin != routes.home and pin_origin is None:
                     verdict = regional_fallback(e, method, pinned=self.api_url != routes.home,
                                                 bare=is_bare_resource(path), routed=routed_id(path) is not None)
                     if verdict is not None:
@@ -4453,9 +4493,9 @@ from ._volumes import (  # noqa: E402
 )
 
 # ── apps ────────────────────────────────────────────────────────────────────
-from ._apps import AppConnectionsAPI, AppDomainsAPI, AppsAPI, AppVolumes, MetricsRange  # noqa: E402
+from ._apps import AppConnectionsAPI, AppDomainsAPI, AppsAPI, AppVolumes, EnvMode, MetricsRange  # noqa: E402
 
-__all__ += ["AppsAPI", "AppDomainsAPI", "AppConnectionsAPI", "AppVolumes", "MetricsRange"]
+__all__ += ["AppsAPI", "AppDomainsAPI", "AppConnectionsAPI", "AppVolumes", "EnvMode", "MetricsRange"]
 
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this

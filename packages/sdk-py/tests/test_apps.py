@@ -30,6 +30,8 @@ ROUTES: List[Tuple[Callable[[Any], Any], str, str, Dict[str, str], Optional[Any]
       "sleep_after_minutes": 15, "volumes": {"/data": "cache", "/ref": {"volume": "ref", "read_only": True}}}),
     (lambda a: a.update("app_1", runtime_env={"A": "1"}, auto_deploy=False), "PATCH", "/v1/apps/app_1", {},
      {"runtime_env": {"A": "1"}, "auto_deploy": False}),
+    (lambda a: a.update("app_1", runtime_env={"A": "1"}, env_mode="merge"), "PATCH", "/v1/apps/app_1", {},
+     {"runtime_env": {"A": "1"}, "env_mode": "merge"}),
     (lambda a: a.delete("app_1"), "DELETE", "/v1/apps/app_1", {}, None),
     (lambda a: a.deploy("app_1"), "POST", "/v1/apps/app_1/deploy", {}, {}),
     (lambda a: a.deploy("app_1", source={"kind": "git", "repo": "r"}, wait_for_live=True),
@@ -193,6 +195,13 @@ def test_a_waited_update_whose_release_failed_raises() -> None:
         assert isinstance(r, PlatinumError) and r.code == "release_not_live" and r.body == failed
         assert "health check failed" in str(r)
 
+    for no_proof in [{}, {"deployment": None}, {"deployment": {}}, {"deployment": {"id": "dep_9", "status": ""}},
+                     {"deployment": {"id": "dep_9"}}]:
+        answer = {"id": "app_1", "redeploy_queued": True, **no_proof}
+        for r in _both(lambda a: a.update("app_1", port=3000, wait_for_live=True),
+                       lambda req: httpx.Response(200, json=answer)):
+            assert isinstance(r, PlatinumError) and r.code == "release_not_live", no_proof
+
     nothing_queued = {"id": "app_1", "redeploy_queued": False}
     assert _both(lambda a: a.update("app_1", name="x", wait_for_live=True),
                  lambda req: httpx.Response(200, json=nothing_queued)) == [nothing_queued] * 2
@@ -256,3 +265,63 @@ def test_a_read_or_a_503_marked_retryable_is_sent_again() -> None:
     seen.clear()
     _both(lambda a: a.deploy("app_1"), _recorder(seen, 503, {"error": "busy", "retryable": True}), retries=1)
     assert len(seen) == 4
+
+
+@pytest.mark.parametrize("failure", ["retryable_503", "429", "connect_error"])
+def test_a_redirected_get_is_retried_alone_never_the_post_before_it(failure: str) -> None:
+    seen: List[Tuple[str, str]] = []
+    failed_once = {"done": False}
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append((r.method, r.url.path))
+        if r.method == "POST":
+            failed_once["done"] = False
+            return httpx.Response(303, headers={"location": "/v1/apps/app_1/deployments/dep_1"})
+        if not failed_once["done"]:
+            failed_once["done"] = True
+            if failure == "connect_error":
+                raise httpx.ConnectError("refused", request=r)
+            if failure == "429":
+                return httpx.Response(429, json={"error": "slow down"})
+            return httpx.Response(503, json={"error": "busy", "retryable": True})
+        return httpx.Response(200, json={"id": "dep_1"})
+    assert _both(lambda a: a.deploy("app_1"), h) == [{"id": "dep_1"}] * 2
+    hop = [("POST", "/v1/apps/app_1/deploy"), ("GET", "/v1/apps/app_1/deployments/dep_1"),
+           ("GET", "/v1/apps/app_1/deployments/dep_1")]
+    assert seen == hop * 2
+
+
+@pytest.mark.parametrize("headers,code", [
+    ({}, "invalid_redirect"),
+    ({"location": ""}, "invalid_redirect"),
+    ({"location": "   "}, "invalid_redirect"),
+    ({"location": "http://t/v1/apps/app_1/stop"}, "redirect_loop"),
+    ({"location": "/v1/apps/app_1/stop"}, "redirect_loop"),
+])
+def test_a_redirect_with_no_location_or_back_to_itself_is_refused_at_once(headers: Dict[str, str], code: str) -> None:
+    seen: List[str] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append(r.method)
+        return httpx.Response(307, headers=headers)
+    for r in _both(lambda a: a.stop("app_1"), h):
+        assert isinstance(r, PlatinumError) and r.code == code and r.status == 307
+    assert seen == ["POST", "POST"]
+
+
+@pytest.mark.parametrize("redirects,ok", [(20, True), (21, False)])
+def test_twenty_redirects_are_followed_and_the_next_refused(redirects: int, ok: bool) -> None:
+    seen: List[str] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append(r.url.path)
+        k = int(r.url.path.rsplit("/", 1)[1]) if r.url.path.startswith("/hop/") else 0
+        if k < redirects:
+            return httpx.Response(307, headers={"location": f"/hop/{k + 1}"})
+        return httpx.Response(200, json={"hops": k})
+    for r in _both(lambda a: a.restart("app_1"), h):
+        if ok:
+            assert r == {"hops": 20}
+        else:
+            assert isinstance(r, PlatinumError) and r.code == "too_many_redirects"
+    assert len(seen) == 2 * 21
