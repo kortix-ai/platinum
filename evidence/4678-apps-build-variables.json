@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-build-variables",
   "pr": 4678,
-  "commit": "1ae5e8be3b01181332ddf0f9c16798c63fd76fd0",
+  "commit": "78c4fe4e4669193f6d53f817d4cbec34d6db2aaa",
   "claim": "An app's build variables reach its build's RUN steps, and a changed one takes effect on the next deploy: 2 of 2 values seen, 0 of 2 before.",
   "metrics": [
     {
@@ -28,7 +28,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "1ae5e8be3b01181332ddf0f9c16798c63fd76fd0",
+      "commit": "78c4fe4e4669193f6d53f817d4cbec34d6db2aaa",
       "result": "pass",
       "detail": "apps.build_variables passed on a local stack of this repository with a real host agent in a KVM VM: both values seen, and the variable absent from the running app's environment.",
       "source": "the commands in tests[]"

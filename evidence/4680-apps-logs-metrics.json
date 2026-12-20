@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-logs-metrics",
   "pr": 4680,
-  "commit": "41f2daf34d074b1732d3b041e290cb3f4992f8c5",
+  "commit": "0dcde0df0854a25b0a30e73fcec33e6490458749",
   "claim": "A deploy's log can be read as it grows: it came in 6 pieces while the build ran, where before the route was a 404.",
   "metrics": [
     {
@@ -28,7 +28,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "41f2daf34d074b1732d3b041e290cb3f4992f8c5",
+      "commit": "0dcde0df0854a25b0a30e73fcec33e6490458749",
       "result": "pass",
       "detail": "apps.deploy_log passed on a local stack of this repository with a real host agent in a KVM VM: 6 pieces that put together are the stored log, and GET /metrics answers.",
       "source": "the commands in tests[]"

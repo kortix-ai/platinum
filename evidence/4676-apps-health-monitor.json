@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-health-monitor",
   "pr": 4676,
-  "commit": "71f3193006fd83efb2f13d79a4b2ae1c1224850b",
+  "commit": "09972a743b99c20a767ebe7f6d1e9bd743f91e74",
   "claim": "A live app whose VM is gone answers again on its own 6 s after it stopped answering; before, it was still down after 150 s.",
   "metrics": [
     {
@@ -28,7 +28,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "71f3193006fd83efb2f13d79a4b2ae1c1224850b",
+      "commit": "09972a743b99c20a767ebe7f6d1e9bd743f91e74",
       "result": "pass",
       "detail": "apps.recovers passed on a local stack of this repository with a real host agent in a KVM VM: the app answered 6.0 s after its URL stopped.",
       "source": "the commands in tests[]"

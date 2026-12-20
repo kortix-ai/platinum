@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cli",
   "pr": 4681,
-  "commit": "c8bc3279513e66a7438487f1f97aaaca696395f7",
+  "commit": "1adeea42676573a323d0028f9e186db70904cc15",
   "claim": "pt app create --wait returns once the app is live (1 of 1, 0 of 1 before); pt app also takes repositories, secrets and build variables.",
   "metrics": [
     {
@@ -35,7 +35,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "c8bc3279513e66a7438487f1f97aaaca696395f7",
+      "commit": "1adeea42676573a323d0028f9e186db70904cc15",
       "result": "pass",
       "detail": "apps.cli passed against a local stack of this repository with a real host agent in a KVM VM; the CLI's own 378 tests pass.",
       "source": "the commands in tests[]"
