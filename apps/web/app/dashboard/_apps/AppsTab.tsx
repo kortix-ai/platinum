@@ -5,39 +5,38 @@
 // me.features.appsEnabled is on and hands over its API client and shared confirm, toast and search field.
 
 import { useEffect, useState } from 'react';
-import { Rocket } from '@phosphor-icons/react';
 import { AddIcon } from '@/components/add-icon';
 import { Skeleton } from '@/components/ui/feedback';
 import { appsHref, sourceLabel, type App } from '@/lib/apps';
 import { Ago, AppsProvider, AppUrl, Blank, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, useApps, useAppsRoute, useLive, type Ctx } from './parts';
 import { AppPage } from './app-page';
+import { FirstRun } from './first-run';
 import { NewApp } from './new-app';
 import './apps.css';
 
-export function AppsTab({ api, ui }: Ctx) {
+/** `login`: the CLI's sign-in for this organization and API (lib/agent-guide.ts). */
+export function AppsTab({ api, ui, login }: Ctx & { login: string }) {
   const route = useAppsRoute();
   // Opening another page starts at its top; the dashboard scrolls inside its own pane, which would stay where it was.
   const where = route.page === 'app' ? `${route.id}/${route.tab}` : route.page === 'deployment' ? route.deployment : route.page;
   useEffect(() => { document.querySelector('.dx-main')?.scrollTo(0, 0); }, [where]);
   return (
     <AppsProvider value={{ api, ui }}>
-      {route.page === 'list' ? <AppsList /> : route.page === 'new' ? <NewApp /> : <AppPage key={route.id} route={route} />}
+      {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : <AppPage key={route.id} route={route} />}
     </AppsProvider>
   );
 }
 
 const NewAppButton = () => <LinkButton variant="accent" href={appsHref({ page: 'new' })}><AddIcon />New app</LinkButton>;
 
-function AppsList() {
+function AppsList({ login }: { login: string }) {
   const { api, ui } = useApps();
   const [q, setQ] = useState('');
   const { data, error, reload } = useLive<App[]>('apps', async () => { const r = await api.get('/v1/apps', { quiet: true }); return Array.isArray(r) ? r : []; },
     (rows) => rows?.some((a) => a.state === 'deploying') ? 4000 : 20_000);
 
   if (!data && error) return <LoadError what="your apps" error={error} retry={reload} />;
-  if (data && !data.length) {
-    return <Blank icon={<Rocket size={28} />} title="Deploy your first app" action={<NewAppButton />}>Point it at a GitHub repository or a Docker image and get a permanent URL.</Blank>;
-  }
+  if (data && !data.length) return <FirstRun login={login} />;
   const needle = q.trim().toLowerCase();
   const rows = (data ?? []).filter((a) => !needle || [a.slug, a.name, sourceLabel(a.source), a.url].some((v) => v?.toLowerCase().includes(needle)));
   return (

@@ -54,6 +54,7 @@ import './shell.css';
 import { Rail, TopBar, CommandMenu, useCommandShortcut, useRailExpanded } from './shell';
 import { AccountTab } from './AccountTab';
 import { AgentGuide } from './agent-guide';
+import { apiUrlForHost, loginCommand } from '@/lib/agent-guide';
 import { DataTable } from '@/components/data-table';
 import { AddIcon } from '@/components/add-icon';
 import { Alert as UiAlert } from '@/components/ui/feedback';
@@ -9732,7 +9733,8 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput } });
+      body = h(AppsTab, { api, ui: { confirm, toast, fmtDate, SearchInput }, login: loginCommand({
+        orgSlug: me.orgs?.find((o) => o.id === me.activeOrgId)?.slug, orgCount: me.orgs?.length, apiUrl: apiUrlForHost(window.location.hostname) }) });
     }
   }
   else if (tab === 'workers') {

@@ -71,6 +71,25 @@ export function afterDeployHref(appId: string, r: any): string {
   return d?.id ? appsHref({ page: 'deployment', id: appId, deployment: d.id }) : appsHref({ page: 'app', id: appId, tab: 'deployments' });
 }
 
+/* ── the first app ────────────────────────────────────────────────────────── */
+
+/** From nothing to a deployed folder. `login` is the CLI's sign-in for this organization (lib/agent-guide.ts). */
+export const CLI_STEPS = (login: string) => ['npm install -g @platinum-dev/cli', login, 'pt app deploy . --wait'];
+
+export const appsAgentPrompt = (login: string): string => [
+  'Deploy the project in this folder to Platinum Apps and give me its URL.',
+  '',
+  '1. Install the CLI: npm install -g @platinum-dev/cli',
+  `2. Sign in: ${login} (it opens my browser; wait for me to approve it). Never ask me to paste a key.`,
+  '3. If there is no Dockerfile, write one. The server must listen on 0.0.0.0, and the Dockerfile must EXPOSE its port.',
+  '4. Find the variables the project needs (.env.example, the code). Ask me for the secret ones. .env files are never uploaded.',
+  '5. Deploy: pt app deploy . --wait --secret "NAME=value,OTHER=value"',
+  '   The first deploy creates the app, named after the folder (--app my-name to choose). After that, `pt app deploy .` updates it.',
+  '6. If it fails, read the error and the log it printed, fix the project and deploy again.',
+  '',
+  'GET / must answer 2xx or 3xx. If it does not, pass --health-path with a path that does.',
+].join('\n');
+
 /* ── states ───────────────────────────────────────────────────────────────── */
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'neutral';
