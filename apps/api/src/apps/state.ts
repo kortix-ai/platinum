@@ -16,7 +16,7 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { apps, appDeployments, appRuntime } from './schema';
-import type { DeployStep, DeployStepName } from './schema';
+import type { AppHealth, DeployStep, DeployStepName } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
@@ -68,7 +68,7 @@ export async function switchApp(appId: string, d: { id: string; seq: number; san
   return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
 }
 
-export type AppState = 'created' | 'deploying' | 'running' | 'degraded' | 'stopped' | 'failed';
+export type AppState = 'created' | 'deploying' | 'running' | 'sleeping' | 'degraded' | 'stopped' | 'failed';
 
 /** What an app's state is, from the facts. The only place that decides it. */
 export function appStateOf(f: {
@@ -78,11 +78,14 @@ export function appStateOf(f: {
   pending: boolean;
   /** The live VM's state; null = there is no live release, 'gone' = it had a VM that no longer exists. */
   vm: string | null;
-  health: 'healthy' | 'unhealthy' | 'unknown';
+  health: AppHealth;
+  /** It sleeps when idle (apps.sleep_after_minutes): a stopped VM is then asleep, not down. */
+  sleepEnabled?: boolean;
 }): AppState {
   if (f.pending) return 'deploying';
   if (f.stopped) return 'stopped';
   if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
+  if (f.sleepEnabled && f.vm === 'stopped' && f.health !== 'unhealthy') return 'sleeping';
   return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
 }
 
@@ -109,7 +112,10 @@ export async function refreshAppState(appId: string): Promise<AppState | null> {
     db.select({ health: appRuntime.health }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
     liveVmState(a.currentSandboxId),
   ]);
-  const state = appStateOf({ stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown' });
+  const state = appStateOf({
+    stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown',
+    sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0,
+  });
   if (state !== a.state) {
     await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
   }

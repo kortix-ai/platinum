@@ -46,7 +46,11 @@ export type DeployCommit = { sha: string; branch: string | null; message: string
 export type ReleaseConfig = {
   port: number; health_path: string; health_allow_auth: boolean;
   cpu: number | null; ram_mb: number | null; disk_gb: number | null; region: string | null;
+  /** Idle minutes before the VM sleeps; null = always on. Absent on releases from before it. */
+  sleep_after_minutes?: number | null;
 };
+/** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
+export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
 /** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
 
@@ -84,6 +88,9 @@ export const apps = pgTable('apps', {
   // turned it off ('rollback'): the next manual deploy lifts it.
   autoDeploy: boolean('auto_deploy').notNull().default(true),
   autoDeployHold: text('auto_deploy_hold'),
+  // Scale to zero: idle this many minutes, the VM stops with its memory and the
+  // next request wakes it. Null = always on. Changing it rebuilds nothing.
+  sleepAfterMinutes: integer('sleep_after_minutes'),
   // The owner stopped the app: nothing but Start or a deploy of theirs wakes it.
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   // created | deploying | running | degraded | stopped | failed
@@ -156,7 +163,7 @@ export const appDeploymentLogs = pgTable('app_deployment_logs', {
 // deleted with it; `metrics` is a ring of bounded length, never a growing log.
 export const appRuntime = pgTable('app_runtime', {
   appId: text('app_id').primaryKey().references(() => apps.id, { onDelete: 'cascade' }),
-  health: text('health').$type<'healthy' | 'unhealthy' | 'unknown'>().notNull().default('unknown'),
+  health: text('health').$type<AppHealth>().notNull().default('unknown'),
   detail: text('detail'),
   checkedAt: timestamp('checked_at', { withTimezone: true }),
   healthySince: timestamp('healthy_since', { withTimezone: true }),

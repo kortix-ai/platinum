@@ -293,3 +293,27 @@ def cli_folder(ctx):
             raise Fail(f"the folder held v=one, then two; the app served {got}")
         if apps.visit(a, "/.env")[0] != 404:
             raise Fail("the folder's .env is in the app")
+
+
+@check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
+def scale_to_zero(ctx):
+    """An app set to sleep after a minute idle sleeps, reads as sleeping, and the next visit wakes it and is answered."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE}, sleep_after_minutes=1)
+        apps.live(a["id"], a["deployment"]["id"])
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+
+        def policy():
+            code, s, _ = ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)
+            if code != 200:
+                return None
+            return (s.get("autoStopMinutes", s.get("auto_stop_minutes")), s.get("autoResume", s.get("auto_resume")))
+        _until("the live VM to take the app's sleep policy", lambda: policy() == (1, True), 60, 2)
+        # Idle a minute, then the reconciler's next pass; nothing here may visit it.
+        _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
+        t0 = time.monotonic()
+        code, _ = apps.visit(a)
+        ctx.metric("apps_wake_ms", round((time.monotonic() - t0) * 1000))
+        if code != 200:
+            raise Fail(f"the visit that should wake the sleeping app answered HTTP {code}")
+        _until("the woken app to read as running", lambda: apps.call("GET", f"/{a['id']}")["state"] == "running", 60, 2)

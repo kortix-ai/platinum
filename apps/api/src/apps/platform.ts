@@ -79,7 +79,11 @@ export async function sourceToken(orgId: string, source: AppRow['source']): Prom
 }
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
-export type VmState = { state: string; error: string | null };
+/** autoStopMinutes and autoResume: the VM's sleep policy as it is set now. */
+export type VmState = { state: string; error: string | null; autoStopMinutes?: number | null; autoResume?: boolean };
+
+/** What a VM's sleep policy is for an app sleeping after `minutes` idle (0 = always on). */
+export const sleepPolicy = (minutes: number) => ({ auto_stop_minutes: minutes, auto_resume: minutes > 0 });
 
 export const platform = {
   /** Start this release's build, or find the one already started. Returns its template. */
@@ -151,8 +155,9 @@ export const platform = {
       headers: { 'idempotency-key': createKey(d) },
       body: {
         template: d.templateId,
-        // It runs until the app is stopped or replaced, and only the app's owner
-        // starts it again: a visitor must not wake what they stopped.
+        // Born always on, whatever the app's sleep policy: its health check is
+        // not activity, and a VM that slept before passing it would fail the
+        // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
         type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
         metadata: { persistent: true, app_id: app.id },
         // PORT is the exposed port, so a framework that binds $PORT listens where
@@ -169,9 +174,12 @@ export const platform = {
   },
 
   async vmState(sandboxId: string): Promise<VmState> {
-    const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage })
-      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-    return !s || s.deletedAt ? { state: 'gone', error: s?.error ?? null } : { state: s.state, error: s.error };
+    const [s] = await db.select({
+      state: sandboxes.state, deletedAt: sandboxes.deletedAt, error: sandboxes.errorMessage,
+      autoStopMinutes: sandboxes.autoStopMinutes, autoResume: sandboxes.autoResume,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (!s || s.deletedAt) return { state: 'gone', error: s?.error ?? null };
+    return { state: s.state, error: s.error, autoStopMinutes: s.autoStopMinutes, autoResume: s.autoResume };
   },
 
   /** The VM a release made, when its id was never written down. */
@@ -197,6 +205,15 @@ export const platform = {
   async startVm(d: DeploymentRow, sandboxId: string): Promise<LoopbackResult> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     return loopback(sandboxesRoute, releaseAuth(d), 'POST', `/${sandboxId}/start`);
+  },
+  /**
+   * Sleep after `minutes` idle and wake on the next request, or (0) stay on.
+   * Idle, the reconciler stops the VM with its memory, so the request that
+   * wakes it resumes the app as it was rather than booting it.
+   */
+  async syncSleepPolicy(d: DeploymentRow, sandboxId: string, minutes: number): Promise<LoopbackResult> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    return loopback(sandboxesRoute, releaseAuth(d), 'PATCH', `/${sandboxId}`, { body: sleepPolicy(minutes) });
   },
   /** A VM from before apps turned it off could be woken by a visitor. */
   async neverWakeOnVisit(d: DeploymentRow, sandboxId: string): Promise<void> {

@@ -248,9 +248,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
 }
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
-// default), and never woken by a visitor. An app's VM stops only because its
-// owner stopped it, its org ran out of credit, or it failed; a page view must
-// not undo the first two, and apps/monitor.ts repairs the third.
+// default). A visitor wakes it only when the app sleeps when idle (its VM's
+// auto_resume, set by apps/platform.ts syncSleepPolicy) and its owner has not
+// stopped it. A VM stopped by its owner or for want of credit stays down: the
+// first answers 503 app-stopped before this, the second is refused by /resume.
 function appRouteOf(r: any, port: number): RouteRow {
   return {
     sbxId: r.sbx_id,
@@ -261,7 +262,7 @@ function appRouteOf(r: any, port: number): RouteRow {
     exposedPorts: [port],
     exposures: { [String(port)]: { public: true, has_token: false } },
     deleted: !!r.deleted_at,
-    autoResume: false,
+    autoResume: r.auto_resume === true && r.app_stopped !== true,
     edgeTls: parseEdgeTlsPin(r.edge_tls),
   };
 }
@@ -279,14 +280,15 @@ export type AppProbe =
  * this control plane to the host edge with a signed hint, then into the guest
  * on its own address. An app that listens on loopback only answers a check run
  * inside its guest and no visitor at all. The VM need not be the live one, and
- * the request is neither metered nor counted as activity.
+ * the request is neither metered nor counted as activity: it never wakes a
+ * sleeping app, nor keeps one awake.
  */
 export async function probeAppVm(sbxId: string, o: { port: number; path: string; host: string; timeoutMs?: number }): Promise<AppProbe> {
   const rows = await sql`
     SELECT s.id AS sbx_id, h.public_ip, s.state, s.internal_ip, s.org_id, s.created_by AS user_id,
            s.deleted_at, h.metadata->'edgeTls' AS edge_tls
       FROM sandboxes s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.id = ${sbxId}` as any[];
-  const route = rows[0] ? { ...appRouteOf(rows[0], o.port), publicHost: o.host } : null;
+  const route = rows[0] ? { ...appRouteOf(rows[0], o.port), autoResume: false, publicHost: o.host } : null;
   if (!route || route.deleted) return { kind: 'no_answer', detail: 'the VM no longer exists' };
   if (!route.publicIp) return { kind: 'unreachable', detail: 'the VM has no host yet' };
   const path = encodeURI(decodeURISafe(o.path.startsWith('/') ? o.path : `/${o.path}`));
@@ -308,8 +310,9 @@ async function askEdge(route: RouteRow, publicHost: string, path: string, timeou
     host: edgeHostForApp(route),
     'user-agent': 'platinum-health-check', accept: '*/*',
     'x-forwarded-host': publicHost, 'x-forwarded-proto': 'https', connection: 'close',
+    [NOT_ACTIVITY_HEADER]: 'none',
   };
-  const hint = await buildRouteHint(route);
+  const hint = await buildRouteHint({ ...route, autoResume: false });
   if (hint) { headers['x-pt-route'] = hint.payload; headers['x-pt-route-sig'] = hint.sig; }
   const timing: { connectedAt?: number } = {};
   const signal = AbortSignal.timeout(timeoutMs);

@@ -26,13 +26,13 @@ import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../a
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
-  liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd,
+  liveRelease, maskSource, releaseConfig, releaseDeletedApp, runShape, sameAs, sleepMinutesOf, waitForEnd,
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
 import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
-import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
+import { PENDING, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
@@ -192,10 +192,11 @@ const appUrl = (slug: string): string =>
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
-function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, ...rest } = a;
+function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, ...rest } = a;
   return {
     ...rest,
+    ...(x.state ? { state: x.state } : {}),
     // Plain values only, as this field always was; build_env says which are secret.
     buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
     build_env: maskEnv(buildEnv),
@@ -207,19 +208,50 @@ function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] 
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
     stopped_at: stoppedAt,
+    // Idle minutes before the VM sleeps until the next request; null = always on.
+    sleep_after_minutes: sleepAfterMinutes ?? null,
     health: x.health ?? 'unknown',
     ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
   };
 }
 
-const healthOf = async (ids: string[]): Promise<Map<string, string>> => new Map(ids.length
-  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, r.health])
+type Health = { health: string; detail: string | null };
+const healthOf = async (ids: string[]): Promise<Map<string, Health>> => new Map(ids.length
+  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, { health: r.health, detail: r.detail }])
   : []);
+
+/**
+ * The state and health of each app that sleeps when idle, from its VM as it is
+ * now: the stored state is the last health pass's, and a VM falls asleep or is
+ * woken between two. One read for all of them. Asleep while it wakes.
+ */
+async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise<Map<string, { state: AppState; health: string }>> {
+  const may = rows.filter((a) => sleepMinutesOf(a) > 0 && !a.stoppedAt && a.currentSandboxId && a.state !== 'deploying'
+    && health.get(a.id)?.health !== 'unhealthy' && health.get(a.id)?.detail !== 'restarting');
+  if (!may.length) return new Map();
+  const vms = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
+    .where(and(inArray(sandboxes.id, may.map((a) => a.currentSandboxId!)), isNull(sandboxes.deletedAt))).limit(may.length);
+  const vm = new Map(vms.map((v) => [v.id, v.state]));
+  const out = new Map<string, { state: AppState; health: string }>();
+  for (const a of may) {
+    const s = vm.get(a.currentSandboxId!);
+    if (s === 'stopped') out.set(a.id, { state: 'sleeping', health: 'sleeping' });
+    else if (s === 'running' && a.state === 'sleeping') out.set(a.id, { state: 'running', health: health.get(a.id)?.health ?? 'unknown' });
+  }
+  return out;
+}
+
+/** Apps as the API shows them: stored state, health, and whether each sleeps now. */
+async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
+  const health = await healthOf(rows.map((a) => a.id));
+  const asleep = await sleepStates(rows, health);
+  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
+}
 
 /** The app as it is now, for a mutation's response. */
 async function currentView(id: string) {
   const [a] = await dbGlobal.select().from(apps).where(eq(apps.id, id)).limit(1);
-  return appView(a!, { health: (await healthOf([id])).get(id) });
+  return (await viewsOf([a!]))[0]!;
 }
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
@@ -425,6 +457,10 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
+/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. */
+const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
+const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
@@ -440,6 +476,7 @@ const CreateBody = z.object({
   ram_mb: z.number().int().min(128).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
   region: z.string().min(1).max(64).optional(),
+  sleep_after_minutes: SleepZ,
 });
 
 const PatchBody = z.object({
@@ -454,6 +491,7 @@ const PatchBody = z.object({
   cpu: z.number().int().min(1).max(16).nullable().optional(),
   ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+  sleep_after_minutes: SleepZ,
 });
 
 /** The refusal for a source a deploy could never build, or null. */
@@ -550,7 +588,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         port: body.port, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null,
+        region: body.region ?? null, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
         state: 'created', createdBy: auth.userId ?? null,
       });
     } catch (e) {
@@ -572,8 +610,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt)))
       .orderBy(desc(apps.createdAt)).limit(200);
-    const health = await healthOf(rows.map((a) => a.id));
-    return c.json(rows.map((a) => appView(a, { health: health.get(a.id) })));
+    return c.json(await viewsOf(rows));
   })
 
   // ── Git connections (org-level, reusable across apps) ─────────────────────
@@ -663,8 +700,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const hook = gitWebhookInfo(app);
     const auth = c.get('auth') as AuthCtx;
     const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
-    const health = (await healthOf([app.id])).get(app.id);
-    return c.json({ ...appView(app, { health, deployments }), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    const [view] = await viewsOf([app], deployments);
+    return c.json({ ...view!, git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -695,6 +732,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
+        ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
         ...(body.build_env !== undefined ? { buildEnv: editEnv(a.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(a.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -703,6 +741,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return [a, b!] as const;
     });
     await audit(auth, 'app.update', now.id, c);
+    // The sleep policy is the live VM's own setting, changed in place. A stopped
+    // app's VM keeps auto_resume off until its start; a policy that could not be
+    // set here is set by the next health pass (apps/monitor.ts).
+    if (sleepMinutesOf(was) !== sleepMinutesOf(now) && !now.stoppedAt && now.currentSandboxId) {
+      const live = await liveRelease(now);
+      if (live) await syncSleep(now, live, now.currentSandboxId);
+    }
 
     const changed = !sameAs(recipe(was), recipe(now));
     // An app that never deployed waits for its first deploy; a stopped one for its start.
@@ -811,6 +856,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await dbGlobal.update(apps).set({
       source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
       port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb,
+      // Its VM takes the policy once it is live (apps/monitor.ts).
+      sleepAfterMinutes: cfg.sleep_after_minutes ?? null,
       autoDeployHold: 'rollback', stoppedAt: null, updatedAt: new Date(),
     }).where(eq(apps.id, app.id));
     await audit(auth, 'app.rollback', app.id, c);
@@ -847,6 +894,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
     const state = await liveVmState(app.currentSandboxId);
+    if (state === 'stopped' && !app.stoppedAt && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
     if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
     const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
     const { execInvm } = await import('../invmAgent');
@@ -858,8 +906,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   });
 
-/** Everything a release is made from. A kept secret is the same ciphertext, so an edit that changes nothing is equal. */
-const recipe = (a: AppRow) => [a.source, a.buildEnv, a.runtimeEnv, configOf(a)];
+/**
+ * Everything a release is made from. A kept secret is the same ciphertext, so an
+ * edit that changes nothing is equal. The sleep policy is not in it: it changes
+ * the live VM in place, and rebuilds nothing.
+ */
+const recipe = (a: AppRow) => [a.source, a.buildEnv, a.runtimeEnv, runShape(configOf(a))];
+
+/** Set the app's sleep policy on its VM. Not set now, the next health pass sets it. */
+async function syncSleep(a: AppRow, d: DeploymentRow, sandboxId: string): Promise<void> {
+  const r = await platform.syncSleepPolicy(d, sandboxId, sleepMinutesOf(a)).catch((e: any) => ({ status: 500, body: { error: String(e?.message ?? e) }, retryAfterS: null }));
+  if (r.status >= 400) console.warn(`[apps] ${a.id}: sleep policy not set on ${sandboxId}: ${refusalText(r)}`);
+}
 
 async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; auth: AuthCtx }> {
   const { app, auth } = await loadApp(c);
@@ -932,7 +990,7 @@ async function startApp(c: any): Promise<Response> {
   const [now] = await dbGlobal.update(apps).set({ stoppedAt: null, updatedAt: new Date() }).where(eq(apps.id, app.id)).returning();
   await markRestarting(app.id);
   // Edited while it was stopped: what starts is the app as it is now.
-  const stale = !sameAs([d.source, d.buildEnv ?? now!.buildEnv, d.envSnapshot ?? now!.runtimeEnv, releaseConfig(d, app)], recipe(now!));
+  const stale = !sameAs([d.source, d.buildEnv ?? now!.buildEnv, d.envSnapshot ?? now!.runtimeEnv, runShape(releaseConfig(d, app))], recipe(now!));
   if (stale) return c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(await enqueueDeploy(app.id, { ...restart, trigger: 'env' })) }, 202);
   const vm = await platform.vmState(app.currentSandboxId!);
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
@@ -945,6 +1003,8 @@ async function startApp(c: any): Promise<Response> {
     await refreshAppState(app.id);
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
+  // Its stop turned waking on a visit off: a scale-to-zero app sleeps and wakes again.
+  await syncSleep(now!, d, app.currentSandboxId!);
   return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
 }
 

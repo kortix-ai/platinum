@@ -5,7 +5,8 @@
 //   the host agent   picks host_commands off the queue and writes the outcome a
 //                    real one reports (a built template, a running VM, a stop);
 //   the host edge    a TCP server on the host's address that checks the signed
-//                    route hint and answers as the app in that VM would.
+//                    route hint, wakes a stopped VM through /resume when the
+//                    hint allows it, and answers as the app in that VM would.
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -35,6 +36,10 @@ export class Rig {
   built = new Map<string, any>();
   /** Requests the edge served to a guest, newest last. */
   seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null }[] = [];
+  /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
+  hints: { sandboxId: string; state: string; autoResume: boolean | undefined; activity: string | null }[] = [];
+  /** What each /resume the edge sent was answered, newest last. */
+  wakes: { sandboxId: string; status: number; code: string | null }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
   private agent: ReturnType<typeof setInterval> | null = null;
@@ -138,7 +143,14 @@ export class Rig {
     const hint = await decodeRouteHint(req.headers.get('x-pt-route'), req.headers.get('x-pt-route-sig'), parsed.shortId, { secret: process.env.EDGE_HINT_SECRET! });
     if (!hint) return refuse('no-such-sandbox');
     if (!hint.ports?.includes(parsed.port)) return refuse('port-not-exposed');
-    if (hint.state !== 'running') return refuse('sandbox-not-running', 503);
+    this.hints.push({ sandboxId: hint.id, state: hint.state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
+    if (hint.state !== 'running') {
+      // As the host edge does (apps/edge/src/previewGate.ts, autoResume.ts): a
+      // stopped VM whose hint allows it is woken by the control plane's /resume.
+      if (hint.autoResume === false || !['stopped', 'archived'].includes(hint.state)) return refuse('sandbox-not-running', 503);
+      if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
+      await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
+    }
     const [s] = await this.pg`SELECT env_vars, state FROM sandboxes WHERE id = ${hint.id}`;
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
     if (plan.down) return refuse('upstream-unreachable', 502);
@@ -146,6 +158,15 @@ export class Rig {
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host') });
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
+  }
+
+  /** The edge's POST /v1/sandboxes/:id/resume, with its host's key. */
+  private async resume(id: string): Promise<{ status: number; body: any }> {
+    const { sandboxesRoute } = await import('../api/sandboxes');
+    const { loopback } = await import('./loopback');
+    const r = await loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, 'POST', `/${id}/resume`);
+    this.wakes.push({ sandboxId: id, status: r.status, code: r.body?.code ?? null });
+    return r;
   }
 
   // ── what a test does ────────────────────────────────────────────────────

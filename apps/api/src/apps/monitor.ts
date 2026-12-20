@@ -8,6 +8,10 @@
 //   its VM is stopped                                     → start it
 //   its VM no longer exists                               → boot the live release again
 //
+// An app that sleeps when idle (apps.sleep_after_minutes) is not down when its
+// VM is stopped: it is asleep, and stays so until a request wakes it. The
+// monitor also keeps the live VM's sleep policy the app's own.
+//
 // Each is a recovery, and recoveries are bounded: each waits twice as long as
 // the last, and after MAX_RECOVERIES the app stays degraded until its owner
 // acts. Being healthy for SETTLED_MS gives the allowance back. A host this
@@ -18,9 +22,9 @@ import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { enqueueDeploy, liveRelease, releaseConfig } from './deploys';
+import { enqueueDeploy, liveRelease, releaseConfig, sleepMinutesOf } from './deploys';
 import { refusalText } from './loopback';
-import { platform, type Platform } from './platform';
+import { platform, sleepPolicy, type Platform, type VmState } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
 import { PENDING, passes, refreshAppState, type AppRow } from './state';
@@ -69,6 +73,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     if (vm.state === 'running') await on.stopVm(d, app.currentSandboxId);
     return;
   }
+  await keepSleepPolicy(app, d, vm);
   if (vm.state === 'running') {
     const cfg = releaseConfig(d, app);
     const seen = await on.probe(app.currentSandboxId, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
@@ -94,6 +99,13 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   if (['provisioning', 'starting', 'stopping', 'migrating', 'unarchiving', 'resuming', 'archiving'].includes(vm.state)) {
     return write(app.id, { health: 'unknown', detail: rt?.detail === RESTARTING ? RESTARTING : `the VM is ${vm.state}`, checkedAt: now });
   }
+  // Asleep: stopped for idleness, with its memory. The next request wakes it,
+  // and the monitor must not. A cold restart's stop is not sleep.
+  if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && rt?.detail !== RESTARTING) {
+    // Written once as it falls asleep, not on every look at a sleeping app.
+    if (rt?.health !== 'sleeping') await write(app.id, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: null, healthySince: null });
+    return;
+  }
   // Down. A stop this monitor asked for is on its way back up, so the start
   // after it is the same recovery, not another one.
   const gone = vm.state === 'gone' || (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start');
@@ -115,6 +127,22 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   };
   if (!gone && rt?.detail === RESTARTING && await start() === null) return;
   await recover(app, rt, now, gone ? rebuild : start, gone ? 'booted again' : 'started');
+}
+
+const SLEEPING = 'sleeping until the next request';
+
+/**
+ * Give the live VM the app's sleep policy when it has another: a deploy boots
+ * it always on, and an edit or a start that could not reach it is put right
+ * here. A stopped app is left alone: its VM must not wake on a visit.
+ */
+async function keepSleepPolicy(app: AppRow, d: Parameters<Platform['syncSleepPolicy']>[0], vm: VmState): Promise<void> {
+  if (vm.autoStopMinutes === undefined || (vm.state !== 'running' && vm.state !== 'stopped')) return;
+  const minutes = sleepMinutesOf(app);
+  const want = sleepPolicy(minutes);
+  if ((vm.autoStopMinutes ?? 0) === want.auto_stop_minutes && vm.autoResume === want.auto_resume) return;
+  const r = await on.syncSleepPolicy(d, app.currentSandboxId!, minutes);
+  if (r.status >= 400) console.warn(`[apps] ${app.id}: sleep policy not set on ${app.currentSandboxId}: ${refusalText(r)}`);
 }
 
 /** Run one bounded recovery, if one is allowed now. */

@@ -38,7 +38,21 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
   cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, region: a.region,
+  sleep_after_minutes: a.sleepAfterMinutes ?? null,
 });
+
+/**
+ * A release's shape without its sleep policy: what a VM must be rebuilt or
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ */
+export const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes'> => {
+  const { sleep_after_minutes: _sleep, ...shape } = c;
+  return shape;
+};
+
+/** Minutes the app's VM may idle before it sleeps; 0 = always on. */
+export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
+  a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
 
 /** Equal values as one string: jsonb gives an object back with its keys in another order. */
 export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
