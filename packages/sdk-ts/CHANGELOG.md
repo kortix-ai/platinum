@@ -13,6 +13,8 @@
   a `Map` would arrive as `{}`, which removes every plain variable). An edit that names nothing is refused.
   A change (create, edit, deploy, rollback, stop, start, restart, cancel, delete, domain and connection changes) is
   sent once and never resent on its own, and no Apps request follows a redirect.
+- `apps.update({ env_mode: 'merge' })`: only the env keys named change, so concurrent edits keep each other's
+  variables. Without it the API's default applies (a plain value the edit leaves out is removed).
 - `RequestOptions.redirect`: Fetch's redirect mode for one request.
 
 ## 0.13.7

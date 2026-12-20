@@ -65,6 +65,20 @@ describe('apps: create and update bodies', () => {
     });
   });
 
+  test("env_mode is sent as given, and alone is not an edit", async () => {
+    const { pt, calls } = client();
+    await pt.apps.update('app_1', { env_mode: 'merge', runtime_env: { NEW: 'v', GONE: null } });
+    await pt.apps.update('app_1', { env_mode: 'replace', build_env: {} });
+    await pt.apps.update('app_1', { runtime_env: { A: 'x' } });
+    expect(calls.map((c) => c.body)).toEqual([
+      { env_mode: 'merge', runtime_env: { NEW: { value: 'v' }, GONE: null } },
+      { env_mode: 'replace', build_env: {} },
+      { runtime_env: { A: { value: 'x' } } },
+    ]);
+    await expect(pt.apps.update('app_1', { env_mode: 'merge' })).rejects.toThrow(/at least one field/);
+    expect(calls).toHaveLength(3);
+  });
+
   test('a malformed env value is refused before any request', async () => {
     const { pt, calls } = client();
     await expect(pt.apps.update('app_1', { runtime_env: { A: 1 as any } })).rejects.toThrow(/runtime_env.A must be/);

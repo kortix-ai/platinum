@@ -196,6 +196,13 @@ export interface AppUpdateOptions {
   sleep_after_minutes?: number | null;
   /** Guest path → volume; null removes every mount. */
   volumes?: Record<string, AppVolumeMount> | null;
+  /**
+   * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
+   * plain value the edit does not name is removed, a secret it does not name is
+   * kept. `'merge'`: only the keys named change (`null` removes one), so two
+   * edits made at once cannot remove each other's new variables.
+   */
+  env_mode?: 'replace' | 'merge';
 }
 
 export interface AppDeployOptions {
@@ -404,7 +411,8 @@ export class AppsClient {
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
     const body = appBody(opts, 'apps.update');
-    if (!Object.keys(body).length) throw refuse('options', 'apps.update needs at least one field to change');
+    // env_mode says how the env maps apply; alone it changes nothing.
+    if (!Object.keys(body).some((k) => k !== 'env_mode')) throw refuse('options', 'apps.update needs at least one field to change');
     return this.change('PATCH', path, body, reqOpts);
   }
 
