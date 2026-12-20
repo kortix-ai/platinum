@@ -109,6 +109,16 @@ def apps_on(ctx):
         _set(ctx, key, FLAG, old_flag is True)
 
 
+@check("apps.deploys", "lifecycle", kind="correctness", cost="light", serial=True)
+def deploys(ctx):
+    """An app made from an image goes live and its URL answers."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        first = _until("the first deployment", lambda: apps.call("GET", f"/{a['id']}/deployments"), 30)[-1]
+        apps.live(a["id"], first["id"])
+        _until("the live app to answer", lambda: apps.visit(a)[0] == 200, 30)
+
+
 @check("apps.newest_deploy_wins", "lifecycle", kind="correctness", cost="light", serial=True)
 def newest_deploy_wins(ctx):
     """Three deploys asked for at once: the newest goes live, the ones it overtook say so, and the URL never stops."""

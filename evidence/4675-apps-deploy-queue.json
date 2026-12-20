@@ -1,0 +1,57 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-deploy-queue",
+  "pr": 4675,
+  "commit": "8c70744ee57a792ccf61f7f250d833ab519d0d88",
+  "claim": "Apps deploys run from a queue in Postgres: of several asked for at once the newest goes live, and a redeploy lost 0 of 42 requests where it lost 8 of 69 before.",
+  "metrics": [
+    {
+      "name": "requests lost while an app is deployed again",
+      "unit": "requests",
+      "before": 8,
+      "after": 0,
+      "where": "local",
+      "source": "before: a 0.5 s poll of the app's URL across one redeploy on the deploy code from before the queue; after: apps_redeploy_lost and apps_redeploy_requests of apps.newest_deploy_wins",
+      "n_before": 69,
+      "n_after": 42
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.newest_deploy_wins",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.newest_deploy_wins",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the deploy code from before the queue the check errors: the create names no deployment, so there is none to follow or compare"
+    },
+    {
+      "id": "apps/api/src/apps/deploy.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/deploy.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the worker's check of the claim time taken out, 9 of 24 fail, the first being: an app deleted while a step cleans up its old release leaves no template"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8c70744ee57a792ccf61f7f250d833ab519d0d88",
+      "result": "pass",
+      "detail": "apps.newest_deploy_wins passed on a local stack of this repository with a real host agent in a KVM VM: 4 deploys, 42 requests, 0 lost. deploy.int.test.ts: 24 pass, including a control plane killed at 7 points of a deploy.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit and promote the revert. The tables stay. The feature is behind flags.apps_enabled, off by default, and a per-organization grant."
+}
