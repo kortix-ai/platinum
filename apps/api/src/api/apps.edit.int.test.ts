@@ -10,7 +10,7 @@ const { appsRoute, pushTarget } = await import('./apps');
 const { apiOnError } = await import('../apiOnError');
 const { decryptEnv } = await import('../apps/env');
 const { releaseTemplateName } = await import('../apps/rollout');
-const { K, resetConfig, setConfig } = await import('../config');
+const { K, patchOrgOverride, resetConfig, setConfig } = await import('../config');
 
 const ACTOR = 'apps-edit-int-test';
 const pg = intPg(2);
@@ -28,10 +28,12 @@ beforeAll(async () => {
   if (!DB_READY) return;
   org = await makeOrg(pg);
   await setConfig(K.APPS_ENABLED, true, ACTOR);
+  await patchOrgOverride(org, { set: { apps: true } }, ACTOR);
 });
 afterAll(async () => {
   if (DB_READY) {
     await resetConfig(K.APPS_ENABLED, ACTOR).catch(() => {});
+    await patchOrgOverride(org, { unset: ['apps'] }, ACTOR).catch(() => {});
     await pg`DELETE FROM apps WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
