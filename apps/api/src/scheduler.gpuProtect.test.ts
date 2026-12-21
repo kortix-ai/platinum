@@ -82,7 +82,9 @@ describe('a warm-pool fill (excludeGpuHosts) is filtered off GPU hosts', () => {
     const plain = statements(base);
     const fill = statements({ ...base, excludeGpuHosts: true });
     expect(fill.map((q) => q.replaceAll(' AND gpu_total = 0', ''))).toEqual(plain);
-    expect(fill.every((q) => q.includes('(gpu_total - gpu_allocated) >= $'))).toBe(true);
+    // Nor does it ask for a free GPU: a host with more booked than it has left still takes CPU work (gpuRoom).
+    expect(fill.join('')).not.toContain('gpu_total - gpu_allocated');
+    expect(statements({ ...base, gpus: 1 }).every((q) => q.split('(gpu_total - gpu_allocated) >= $').length === 3)).toBe(true);
     expect(fill.join('').split(' AND gpu_total = 0').length - 1).toBeGreaterThan(0);
     expect(plain.join('')).not.toContain(' AND gpu_total = 0');
   });
