@@ -2363,7 +2363,7 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 
 type HeldSandbox = {
   id: string; hostId: string | null; state: string; deletedAt: Date | null;
-  cpu: number; ramMb: number; burstRamMb: number | null; diskGb: number; gpus: number | null;
+  cpu: number; ramMb: number; diskGb: number; gpus: number | null;
 };
 
 /**
@@ -2387,7 +2387,7 @@ export async function releaseSandboxCapacity(
   row: HeldSandbox, tx: DBOrTx, o: { freedBefore?: boolean; maybeUnbooked?: boolean } = {},
 ): Promise<void> {
   if (!row.hostId || o.freedBefore || (CAPACITY_FREE_STATES as readonly string[]).includes(row.state)) return;
-  const held = { cpu: row.cpu, ram: guestRamMb(row), disk: row.diskGb, gpus: row.gpus ?? 0 };
+  const held = { cpu: row.cpu, ram: row.ramMb, disk: row.diskGb, gpus: row.gpus ?? 0 };
   if (!row.deletedAt && !o.maybeUnbooked) return releaseCapacity(row.hostId, held.cpu, held.ram, held.disk, held.gpus, tx);
   // The host's row first, on its own: a reservation that holds it commits before the statement below looks, so what
   // that statement reads as in flight includes it.
