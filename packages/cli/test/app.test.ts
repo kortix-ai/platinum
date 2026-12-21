@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sourceOf } from '../src/commands/app';
-import { checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
+import { appVolumes, checkSettings, parseEnv, settingsOf } from '../src/commands/appSettings';
 import { exposedPort, isFolder, slugOf } from '../src/commands/appFolder';
 import { toTable } from '../src/output';
 
@@ -48,6 +48,7 @@ beforeAll(() => {
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
     if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
+    if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
     if (u.pathname === '/v1/apps' && !old && body?.access_mode) {
@@ -238,6 +239,32 @@ describe('pt app', () => {
     expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
   });
 
+  test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
+    const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--volume', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
+    expect(last('POST').body.volumes).toEqual(both);
+    // -v and --volume together: every mount is kept, whichever way it was written.
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '-v', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
+    expect(last('POST').body.volumes).toEqual(both);
+    await pt('set', 'app_1', '--volume=data:/data', '-v', 'models:/models:ro:subdir=/v2');
+    expect(last('PATCH').body).toEqual({ volumes: both });
+    const cleared = await pt('set', 'app_1', '--clear-volumes');
+    expect(last('PATCH').body).toEqual({ volumes: {} });
+    // The API does not say whether the mounts are new ones, so nothing claims the secret changed.
+    expect(cleared.err).toContain('if this changed the mounts, the push webhook has a new secret');
+    calls = [];
+    // set replaces the whole map: a mount or a clear that is misread would take the others away.
+    for (const [flags, says] of [
+      [['-qv', 'data:/data', '--volume', 'models:/models:ro'], 'write -v on its own'], [['--clear-volumes=false', '--clear-volumes=false'], 'more than once'],
+      [['--clear-volumes=false'], 'nothing to change'], [['-v', 'data:/data', '--volume', ''], '--volume needs a value'], [['-v', 'data:/data', '--clear-volumes'], 'give one'],
+      [['-v', 'data:/data:subdir=/public:subdir='], 'give subdir once'], [['-v', 'data:/data:ro:rw'], 'give ro or rw once'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    expect(calls.filter((c) => c.method !== 'GET' && c.method !== 'HEAD')).toEqual([]);
+  }, 30_000);
+
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
@@ -252,18 +279,30 @@ test('flags that contradict or say nothing are refused', () => {
   expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');
 });
 
+test('a mount says one thing: a word that is missing, repeated or against another is refused', () => {
+  expect(appVolumes(['data:/data:rw', 'vol_01TEST00000000000000000001:/m:subdir=/a b:ro'])).toEqual({ '/data': { volume: 'data' }, '/m': { volume: 'vol_01TEST00000000000000000001', read_only: true, subdir: '/a b' } });
+  for (const [flags, says] of [
+    [['data'], 'where to mount it'], [['data:ro:/data'], 'where to mount it'], [[':/data'], 'name or id'], [['data:/data:optional'], 'takes ro and subdir, nothing else'], [['data:/data:'], 'nothing else'],
+    [['data:/data:subdir=/public:subdir='], 'give subdir once'], [['data:/data:subdir='], 'subdir needs a folder'], [['data:/data:ro:rw'], 'give ro or rw once'], [['data:/data:ro:ro'], 'give ro or rw once'], [['a:/x', 'b:/x'], '--volume number 2: another volume'],
+  ] as const) expect(() => appVolumes([...flags])).toThrow(says);
+});
+
 test('settings are read as typed and checked as they will be sent', () => {
   const read = (args: Record<string, unknown>) => checkSettings(settingsOf(args));
   expect(read({ name: ' Shop ', 'sleep-after': '015' })).toEqual({ name: 'Shop', sleep_after_minutes: 15 });
   expect(read({ name: '', 'sleep-after': '0' })).toEqual({ name: null, sleep_after_minutes: null });
   expect(read({ port: '8080', 'health-path': 'up', cpu: '2', ram: '512', region: 'eu', env: ['A=1'], secret: ['T=x=y'], 'build-env': ['B=2'] })).toEqual({
     port: 8080, health_path: '/up', cpu: 2, ram_mb: 512, region: 'eu', runtime_env: { A: { value: '1' }, T: { value: 'x=y', secret: true } }, build_env: { B: { value: '2' } } });
+  expect(read({ volume: ['data:/data:subdir=/a/../b'] })).toEqual({ volumes: { '/data': { volume: 'data', subdir: '/a/../b' } } });
   const x = (n: number) => 'x'.repeat(n);
   expect(read({ 'health-path': x(511) }).health_path).toHaveLength(512);
   for (const [args, says] of [
     [{ port: '0' }, 'the port must be'], [{ port: '65536' }, 'the port must be'], [{ port: '1e2' }, 'the port must be'], [{ port: '0x10' }, 'the port must be'], [{ port: ' 80' }, 'the port must be'],
     [{ cpu: '17' }, 'from 1 to 16'], [{ cpu: 'two' }, 'from 1 to 16'], [{ cpu: '1.5' }, 'from 1 to 16'], [{ cpu: '-1' }, 'from 1 to 16'], [{ ram: '10' }, 'from 128 to 32768'], [{ ram: '1e3' }, 'from 128 to 32768'],
     [{ 'sleep-after': '1441' }, 'from 0 to 1440'], [{ 'sleep-after': '-1' }, 'from 0 to 1440'], [{ 'sleep-after': '2.5' }, 'from 0 to 1440'], [{ name: x(129) }, 'the name is 129'],
+    [{ volume: ['data:/'] }, 'is not a folder like /data'], [{ volume: ['data:/a/../b'] }, 'is not a folder like /data'], [{ volume: ['data:/a b'] }, 'is not a folder like /data'], [{ volume: ['data:/etc/app'] }, 'is in /etc, which belongs to the system'],
+    [{ volume: [`data:/${'あ'.repeat(350)}`] }, 'is 1051 bytes long; the most is 1024'], [{ volume: ['a:/data', 'b:/data/in'] }, "inside another's"],
+    [{ volume: ['data:/data:subdir=public'] }, 'subdir does not start with /'], [{ volume: ['data:/data:subdir=/../uploads'] }, 'subdir leaves the volume'], [{ volume: ['data:/data:subdir=/a/../../b'] }, 'subdir leaves the volume'],
     [{ 'health-path': x(512) }, 'the health path is 513 characters'], [{ region: x(65) }, 'the region is 65'],
     [{ env: [`${x(257)}=1`] }, 'name is 257 characters'], [{ secret: ['1A=x'] }, 'does not start with a digit'], [{ 'build-env': [`A=${x(65537)}`] }, 'value is 65537'],
   ] as const) expect(() => read(args)).toThrow(says);
@@ -403,6 +442,7 @@ describe('pt app deploy <folder>', () => {
     for (const [files, flags, says] of [
       [bad, [], 'the port must be a whole number from 1 to 65535'], [APP, ['--health-path', 'x'.repeat(512)], 'the health path is 513 characters'],
       [APP, ['--app', 'My_Shop'], 'an app name is'], [APP, ['--env', 'BROKEN'], 'entry 1 is not KEY=value'],
+      [APP, ['-v', 'data:/data:subdir=/../uploads'], 'subdir leaves the volume'],
     ] as const) {
       const r = await pt('deploy', folder('flags', files), ...flags);
       expect([says, r.code, r.err.includes(says)]).toEqual([says, 1, true]);

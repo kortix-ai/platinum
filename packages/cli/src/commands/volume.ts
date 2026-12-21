@@ -25,7 +25,7 @@ import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { mountCommands } from './volumeMount';
 
-const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
+export const VOLUME_NAME = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62})$/;
 // NAME:/path. A local path that happens to look like this is written ./NAME:/path.
 const REMOTE = /^(vol_[0-9A-HJKMNP-TV-Z]{26}|[A-Za-z0-9][A-Za-z0-9._-]{0,62}):(\/.*)?$/;
 // Files above this go through the upload protocol (1 MiB blocks, each

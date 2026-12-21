@@ -54,6 +54,13 @@ grep -q '^ExecStartPre=+/bin/bash /opt/platinum/infra/scripts/install-registry-m
 grep -q '^User=platinum$' "$u" || fail "mirror unit does not run as platinum"
 grep -q '^Environment=REGISTRY_HTTP_ADDR=10.42.0.1:5000$' "$u" || fail "mirror unit not on the bridge"
 grep -q '^ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-mirror/config.yml$' "$u" || fail "mirror unit config path"
+# The repositories folder can be entered but not listed by the registry, on the
+# path it stores under, and what it can no longer clean up the sweep does.
+pre="$(sed -n "s/^ExecStartPre=\/bin\/sh -c '\(.*\)'$/\1/p" "$u")"
+[ -n "$pre" ] || fail "mirror unit does not set the repositories folder's mode"
+sh -c "${pre//\/var\/platinum\/data/$TMP/data}" && sh -c "${pre//\/var\/platinum\/data/$TMP/data}" || fail "the folder's mode could not be set twice: $pre"
+[ "$(ls -ld "$TMP/data/registry-mirror/docker/registry/v2/repositories" | cut -c1-10)" = d-wx--x--x ] || fail "the registry can list its repositories"
+grep -A2 '^ *uploadpurging:' "$MIRROR/config.yml" | grep -q 'enabled: false' || fail "the registry still looks for old uploads itself"
 grep -q '^ExecStopPost=/bin/systemctl start platinum-registry-mirror$' "$UNITS/platinum-registry-gc.service" || fail "GC does not bring the mirror back"
 grep -q 'MIRROR_GC=/bin/systemctl start platinum-registry-gc.service' "$UNITS/platinum-registry-cap.service" || fail "cap does not start the GC unit"
 grep -q 'is-active --quiet platinum-registry-gc.service' "$UNITS/platinum-registry-sweep.service" || fail "sweep does not skip a running GC"
@@ -88,6 +95,12 @@ grep -q 'restarted' <<<"$out" || fail "sweep did not restart after removing a li
 [ -e "$v2/repositories/library/dangling/_layers/sha256/$(hex 2)/link" ] && fail "dangling link kept"
 [ -e "$v2/repositories/library/ok/_layers/sha256/$(hex 1)/link" ] || fail "good link removed"
 bash "$MIRROR/sweep-dangling-layers.sh" --check >/dev/null || fail "sweep --check after a sweep"
+
+# Uploads left for a day go, with the sweep unit's own command; newer ones stay.
+mkdir -p "$v2/repositories/library/ok/_uploads/old" "$v2/repositories/library/ok/_uploads/new"
+touch -t 202001010000 "$v2/repositories/library/ok/_uploads/old"
+sh -c "$(sed -n "s/^ExecStart=-\/bin\/sh -c '\(.*\)'$/\1/p" "$UNITS/platinum-registry-sweep.service")"
+[ "$(ls "$v2/repositories/library/ok/_uploads")" = new ] || fail "old uploads: $(ls "$v2/repositories/library/ok/_uploads")"
 
 # Partial repositories go; whole ones stay.
 bash "$MIRROR/prune-partial-repos.sh" >/dev/null

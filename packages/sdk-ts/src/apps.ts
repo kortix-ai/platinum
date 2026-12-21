@@ -52,6 +52,11 @@ export interface AppEnvView { secret: boolean; value?: string }
 export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const;
 export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
+/** A volume to mount in the app at the key's path: its name or id, or one with options. */
+export type AppVolumeMount = string | { volume: string; read_only?: boolean; subdir?: string };
+/** A volume mounted in the app, as the API shows it: `volume` is its id, `subdir` an absolute path in it. */
+export interface AppVolumeView { volume: string; read_only?: true; subdir?: string }
+
 /** What a mutation that queued a release says about it. `error` is set when a waited release did not go live. */
 export interface AppDeploymentRef {
   id: string;
@@ -121,6 +126,8 @@ export interface AppInfo {
   port: number;
   healthPath: string;
   health_allow_auth: boolean;
+  /** By their path in the app. */
+  volumes: Record<string, AppVolumeView>;
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
@@ -158,7 +165,8 @@ export interface AppDeploymentWithApp extends AppDeployment {
 /** `apps.get()`'s answer: the app, its latest releases and, for a git app, its push webhook. */
 export interface AppDetail extends AppInfo {
   deployments?: AppDeployment[];
-  /** The webhook a git host signs pushes with. `secret` is null for a key without `apps:write`. */
+  /** The webhook a git host signs pushes with. `secret` is null for a key that may
+   *  not change apps, or not mount this app's volumes. */
   git_webhook?: { path: string; secret: string | null; content_type: string; events: string[] };
 }
 
@@ -195,6 +203,8 @@ export interface AppCreateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none. */
+  volumes?: Record<string, AppVolumeMount> | null;
 }
 
 export interface AppUpdateOptions {
@@ -216,6 +226,8 @@ export interface AppUpdateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
+  /** Path in the app → volume. One mounted writable must be a shared volume (a Drive). null or {}: none, removing every mount. */
+  volumes?: Record<string, AppVolumeMount> | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -402,12 +414,17 @@ export function appEnvBody(env: Record<string, AppEnvEdit>, field: string): Reco
   }));
 }
 
-/** The create or edit body: environment maps normalized, everything else as given. */
+/**
+ * The create or edit body: environment maps normalized, `volumes` checked to be
+ * a plain object or null (a Map would arrive as {} and remove every mount),
+ * everything else as given.
+ */
 export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string): Record<string, unknown> {
   if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(opts)) {
     if (v === undefined) continue;
+    if (k === 'volumes' && v !== null && !isPlainObject(v)) throw refuse(k, 'volumes must be a plain object of path: volume, or null');
     body[k] = k === 'runtime_env' || k === 'build_env' ? appEnvBody(v as Record<string, AppEnvEdit>, k) : v;
   }
   return body;
@@ -431,6 +448,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
+  'volumes',
 ]);
 
 export class AppsClient {
