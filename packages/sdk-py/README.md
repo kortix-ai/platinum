@@ -132,7 +132,7 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Runners | `runners.create(size=, image=, caches=, ttl_seconds=)` (returns a `Runner` with a sandbox handle) · `finish(id, success=)` · `delete` · `caches.list/delete` |
 | Auth | `auth.oidc_exchange(jwt)` · `Platinum.from_oidc(jwt)` — a short-lived key from a CI job's OIDC token |
 | Volumes | `volumes.create/get/list/open/delete/rename` · per volume: `fork` · `tag`/`tags`/`untag` · `history` · `restore` · `diff` |
-| Apps | `apps.create/get/list/update/delete` · `deploy` · `rollback` · `stop`/`start`/`restart` · `exec` · `logs` · `metrics` · `deployments`/`get_deployment`/`deployment_logs`/`cancel_deployment` · `list_deployments` · `connections.create/list/repos/delete` · `github_install` |
+| Apps | `apps.create/get/list/update/delete` · `deploy` · `rollback` · `stop`/`start`/`restart` · `exec` · `logs` · `metrics` · `deployments`/`get_deployment`/`deployment_logs`/`cancel_deployment` · `list_deployments` · `domains.add/verify/list/remove` · `connections.create/list/repos/delete` · `github_install` |
 | Secrets | `secrets.create/list/get/update/rotate/delete/bind/unbind` — the egress proxy spends them for a sandbox; the sandbox never sees the value |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |

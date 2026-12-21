@@ -11,6 +11,8 @@
   release has ended; one that does not go live raises `AppDeploymentNotLiveError` (`release_not_live`). A variable may be
   a string or `{"value", "secret"}`; an edit also takes `{"keep": True}` and `None` (remove), and with
   `env_mode="merge"` changes only the variables it names. A change is sent once and never resent on its own.
+- Apps can mount shared volumes (`volumes`), run a command before each release serves (`release_cmd`; an answer that
+  ended one says `release_cmd_may_have_run`) and serve hostnames of your own (`apps.domains`).
 
 ### Deprecated
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new

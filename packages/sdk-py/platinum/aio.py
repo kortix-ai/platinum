@@ -126,10 +126,10 @@ from ._volumes import (
     _AsyncVolumes,
     serialize_volume_mounts,
 )
-from ._apps import AsyncAppConnectionsAPI, AsyncAppsAPI
+from ._apps import AsyncAppConnectionsAPI, AsyncAppDomainsAPI, AsyncAppsAPI
 
 __all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AsyncVolume", "AsyncSandboxVolume",
-           "AsyncAppsAPI", "AsyncAppConnectionsAPI"]
+           "AsyncAppsAPI", "AsyncAppDomainsAPI", "AsyncAppConnectionsAPI"]
 
 _Bytes = Union[bytes, bytearray, str]
 

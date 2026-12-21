@@ -4511,10 +4511,12 @@ from ._volumes import (  # noqa: E402
 
 # ── apps ────────────────────────────────────────────────────────────────────
 from ._apps import (  # noqa: E402
-    AppAccessMode, AppConnectionsAPI, AppDeploymentNotLiveError, AppsAPI, EnvMode, MetricsRange,
+    AppAccessMode, AppConnectionsAPI, AppDeploymentNotLiveError, AppDomainsAPI, AppsAPI, AppVolumes, EnvMode,
+    MetricsRange,
 )
 
-__all__ += ["AppsAPI", "AppConnectionsAPI", "AppDeploymentNotLiveError", "AppAccessMode", "EnvMode", "MetricsRange"]
+__all__ += ["AppsAPI", "AppConnectionsAPI", "AppDeploymentNotLiveError", "AppAccessMode", "EnvMode", "MetricsRange",
+            "AppDomainsAPI", "AppVolumes"]
 
 from ._agent_runs import AgentRun, AsyncAgentRun, _SandboxAgents  # noqa: E402
 
