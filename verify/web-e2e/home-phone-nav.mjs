@@ -83,10 +83,12 @@ async function phone(browser, width, path, menus) {
     for (const href of links) {
       await page.goto(WEB + path, { waitUntil: 'load' });
       await visibleHeader(page).locator('.pt-site-menu-btn').click();
-      const want = new URL(href, WEB).pathname;
+      // path, query and hash: /dashboard#login and /dashboard#signup are different places
+      const want = new URL(href, WEB);
+      const at_ = (u) => u.pathname + u.search + u.hash;
       const link = page.locator(`header.pt-site-top >> visible=true`).first().locator(`.pt-site-sheet a[href="${href}"]`);
-      await Promise.all([page.waitForURL((u) => u.pathname === want, { timeout: 60_000 }).catch(() => {}), link.click()]);
-      step(new URL(page.url()).pathname === want, `${at}: the Menu's ${href} link opens ${want}`);
+      await Promise.all([page.waitForURL((u) => at_(u) === at_(want), { timeout: 60_000 }).catch(() => {}), link.click()]);
+      step(at_(new URL(page.url())) === at_(want), `${at}: the Menu's ${href} link opens ${at_(new URL(page.url()))}`);
     }
   } finally {
     await page.close();
