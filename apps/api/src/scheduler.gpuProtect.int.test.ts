@@ -40,7 +40,7 @@ async function host(opts: { gpus?: number; snapshot?: string } = {}): Promise<st
                    gpu_total = ${opts.gpus ?? 0}, gpu_allocated = 0,
                    proxy_reachable = true, secret_policy_v = ${policyV},
                    family = '', last_heartbeat = now(),
-                   metadata = ${pg!.json(md)}::jsonb
+                   metadata = ${pg!.json({ ...md, ...(opts.gpus ? { gpus: [{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }] } : {}) } as any)}::jsonb
              WHERE id = ${id}`;
   return id;
 }
