@@ -20,9 +20,8 @@ let broken: string[] = [];
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
-    // Not the CLI, which never sends one: some machines probe each local port that opens.
-    if (req.method === 'HEAD') return new Response('');
     const u = new URL(req.url);
+    if (u.pathname === '/') return new Response('');   // something on the machine that looks at every port that opens
     if (u.pathname === '/upload') { uploaded = Buffer.from(await req.arrayBuffer()); calls.push({ method: 'PUT', path: '/upload', body: req.headers.get('authorization') }); return new Response(''); }
     const body = req.method === 'GET' ? null : await req.json().catch(() => null);
     calls.push({ method: req.method, path: u.pathname + u.search, body });
