@@ -12,6 +12,7 @@ is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain 
 import base64
 import contextlib
 import io
+import json
 import os
 import shutil
 import socket
@@ -594,6 +595,46 @@ def env_merge(ctx):
             raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
         if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
             raise Fail("setting a variable to the value it has queued a release")
+
+
+# What an SDK user writes: one app, made, changed, run in, deployed again and deleted, and what each step saw.
+SDK_FLOW = """
+const { Platinum } = await import(process.argv[2]);
+const [, , , image, slug] = process.argv;
+const pt = new Platinum({ token: process.env.PLATINUM_API_KEY, apiUrl: process.env.PLATINUM_API_URL });
+const say = (step, saw) => console.log(JSON.stringify({ step, ...saw }));
+const a = await pt.apps.create({ slug, port: 80, source: { kind: 'image', image }, runtime_env: { MODE: 'a' } }, { waitForLive: true });
+say('create', { id: a.id, url: a.url, status: a.deployment?.status });
+const shut = await pt.apps.update(a.id, { access_mode: 'password', access_secret: 'giga open sesame' });
+say('access', { queued: shut.redeploy_queued, mode: shut.access_mode });
+await pt.apps.update(a.id, { access_mode: 'public' });
+const x = await pt.apps.exec(a.id, { cmd: ['sh', '-c', 'printf %s "$V"; exit 7'], env: { V: "a 'b' $(id)" } });
+say('exec', { code: x.exit_code, out: x.stdout });
+const env = await pt.apps.update(a.id, { env_mode: 'merge', runtime_env: { ADDED: 'b' } }, { waitForLive: true });
+say('env', { status: env.deployment?.status, keys: Object.keys(env.runtime_env).sort() });
+say('delete', { state: (await pt.apps.delete(a.id)).state, after: await pt.apps.get(a.id).then(() => 200, (e) => e.status) });
+"""
+
+
+@check("apps.sdk_ts", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_ts(ctx):
+    """This revision's TypeScript SDK makes an app and waits until it is live, sets a password without a release, runs a command, adds a variable and deletes it."""
+    bun = shutil.which("bun")
+    if not bun:
+        raise Skip("requires Bun")
+    slug = f"giga-sdk-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-sdk-") as tmp, apps_on(ctx) as apps:
+        flow = Path(tmp) / "flow.mjs"
+        flow.write_text(SDK_FLOW)
+        p = subprocess.run([bun, str(flow), str(cli.parent / "sdk-ts/src/index.ts"), IMAGE, slug], capture_output=True, text=True,
+                           timeout=2 * DEPLOY_S, env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api))
+        saw = {r.pop("step"): r for r in map(json.loads, p.stdout.splitlines())}
+        _named(apps, slug)  # still there only if the flow stopped half way
+        want = {"access": {"queued": False, "mode": "password"}, "exec": {"code": 7, "out": "a 'b' $(id)"},
+                "env": {"status": "live", "keys": ["ADDED", "MODE"]}, "delete": {"state": "deleted", "after": 404}}
+        ctx.metric("apps_sdk_ts_steps", len(saw))
+        if p.returncode or saw.get("create", {}).get("status") != "live" or {k: saw.get(k) for k in want} != want:
+            raise Fail(f"exit {p.returncode}, saw {json.dumps(saw)[:400]}: {p.stderr[-300:]}")
 
 
 def _mcp(ctx, tool, **args):
