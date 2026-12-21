@@ -140,6 +140,8 @@ export type MeterShape = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** Whole GPUs held while it runs (sandboxes.gpus). */
+  gpus?: number | null;
 };
 
 /** Coerce anything to a finite number; a NaN in a price must never become NaN money. */
@@ -371,6 +373,16 @@ export function meterRamGibSecs(secs: number, shape: MeterShape): number {
 /** GiB-seconds of disk. Priced per GiB-HOUR, so see meterStorageMicros. */
 export function meterStorageGibSecs(secs: number, shape: MeterShape): number {
   return secs * num(shape.diskGb);
+}
+
+/**
+ * The GPU-seconds of `secs` of compute, for the record of it: recorded, NOT PRICED, so no reader can turn them into
+ * money. They ride on the interval's cpu row (billing_events.gpu_secs), never on a row of their own: a sandbox writes
+ * its usage every minute and nothing deletes those rows. Nothing at all for a sandbox without GPUs.
+ */
+export function meterGpuSecs(secs: number, shape: MeterShape): { gpuSecs?: number } {
+  const gpuSecs = secs * num(shape.gpus);
+  return gpuSecs > 0 ? { gpuSecs } : {};
 }
 
 // ── money ──────────────────────────────────────────────────────────────────

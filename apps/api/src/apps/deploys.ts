@@ -6,7 +6,9 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
+import { sandboxes } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
+import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
@@ -38,20 +40,36 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
   cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, region: a.region,
+  sleep_after_minutes: a.sleepAfterMinutes ?? null,
 });
+
+/**
+ * A release's shape without its sleep policy: what a VM must be rebuilt or
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ */
+export const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
+  return shape;
+};
 
 /** Equal values as one string: jsonb gives an object back with its keys in another order. */
 export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
 
-/** A release's own shape; one from before it was recorded ran as the app is now. */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? configOf(a);
+/**
+ * A release's own shape; one from before it was recorded ran as the app is now,
+ * except that it never slept: it is older than the sleep policy.
+ */
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf(a));
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */
 const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
-const madeOfRelease = (d: DeploymentRow, a: AppRow): Made =>
-  ({ source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config: releaseConfig(d, a) });
+const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
+  // Not that it was itself a rollback: that took effect when it went live.
+  const { sleep_replaces: _done, ...config } = releaseConfig(d, a);
+  return { source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config };
+};
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 
@@ -85,7 +103,11 @@ export async function enqueueDeploy(appId: string, o: {
     const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
     const [d] = await tx.insert(appDeployments).values({
       id: `dpl_${ulid()}`, appId, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
-      source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv, config: made.config,
+      source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
+      // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
+      // and wakes by its own. One from before the policy was always on. Booting the live release again
+      // changes nothing about the app: its policy stays what the owner last set, in place.
+      config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
       buildKey: buildKeyOf(made.source, commit, made.buildEnv),
       templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
       status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
@@ -110,15 +132,23 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
 
 /**
  * Take over a replaced release's VM while it still drains, so going back to it
- * boots nothing. The VM changes hands in one statement, guarded on the retire
- * not having started; null = too late, boot one from its template.
+ * boots nothing. The VM changes hands under the release's row lock, guarded on
+ * the retire not having started; null = too late, or the VM is not running (it
+ * fell asleep): boot one from its template.
  */
 async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
-  const [d] = await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(and(
+  const [d] = await tx.select({ sandboxId: appDeployments.sandboxId }).from(appDeployments).where(and(
     eq(appDeployments.id, deploymentId), eq(appDeployments.status, 'superseded'), isNull(appDeployments.vmRetiredAt),
     sql`${appDeployments.runAt} > now() + interval '2 seconds'`, isNull(appDeployments.leaseOwner),
-  )).returning({ sandboxId: appDeployments.sandboxId });
-  return d?.sandboxId ?? null;
+  )).for('update').limit(1);
+  if (!d?.sandboxId) return null;
+  // Always on until it is live again, as a VM a deploy boots is (platform.ts
+  // createVm): asleep before its health check, it would fail the rollback.
+  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+  if (!vm) return null;
+  await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
+  return vm.id;
 }
 
 const cancelledBy = (d: DeploymentRow, message: string): DeployError =>
@@ -192,7 +222,8 @@ export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
 export function maskSource(source: AppSource): unknown {
   if (source?.kind !== 'git') return source;
   const { token_enc, ...rest } = source;
-  return { ...rest, has_token: !!token_enc };
+  // Only a plain address is accepted (api/apps.ts repoRefusal); no response shows more of any other.
+  return { ...rest, repo: plainRepoUrl(rest.repo), has_token: !!token_enc };
 }
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;

@@ -207,6 +207,33 @@ describe('custom domains at the edge', () => {
     await rig.settled(a.id);
   });
 
+  dbTest('a sleeping app wakes for a visit to its custom domain, and a stopped one does not', async () => {
+    const { monitorPass } = await import('./monitor');
+    const { enforceIdleStop } = await import('../reconciler');
+    const a = await rig.create('web:1', 'zz', { sleep_after_minutes: 5 });
+    const d = await rig.ended(a.d);
+    expect(d.status).toBe('live');
+    await rig.settled(a.id);
+    const host = name('zz'), vm = d.sandbox_id as string;
+    const state = async () => (await pg`SELECT state FROM sandboxes WHERE id = ${vm}`)[0]!.state;
+    const starts = async () => (await pg`SELECT count(*)::int AS n FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.start'`)[0]!.n;
+    await domain(a.id, host);
+    await monitorPass();
+    await pg`UPDATE sandboxes SET created_at = now() - interval '1 hour', started_at = now() - interval '1 hour', last_activity_at = now() - interval '1 hour' WHERE id = ${vm}`;
+    await enforceIdleStop();
+    await rig.until('the VM to sleep', async () => await state() === 'stopped');
+
+    expect(await visit(host)).toEqual({ status: 200, body: `sandbox ${vm}` });
+    expect([await state(), await starts()]).toEqual(['running', 1]);
+
+    expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200);
+    await rig.until('the VM to stop', async () => await state() === 'stopped');
+    expect((await visit(host)).status).toBe(503);
+    expect(await starts()).toBe(1);
+    await rig.call('DELETE', `/${a.id}`);
+    await rig.settled(a.id);
+  });
+
   dbTest('a deleted domain stops at once: no certificate, no route', async () => {
     const a = await live('del');
     const host = name('gone');

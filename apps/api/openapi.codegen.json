@@ -13251,13 +13251,14 @@
                   "cpu": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 16
+                    "maximum": 64,
+                    "description": "At most 16, or up to 64 (within your plan) with gpus."
                   },
                   "ram_mb": {
                     "type": "integer",
                     "minimum": 128,
-                    "maximum": 65536,
-                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume)."
+                    "maximum": 262144,
+                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume (root_volume), or up to 262144 with gpus."
                   },
                   "disk_gb": {
                     "type": "integer",
@@ -13278,7 +13279,8 @@
                   "gpus": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 8
+                    "maximum": 8,
+                    "description": "Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and what needs a memory image (snapshot, restore, fork, clone) answers 409 gpu_unsupported. One with a root_volume can be forked and cloned: the copy gets its own GPUs."
                   },
                   "env": {
                     "type": "object",
@@ -19173,12 +19175,14 @@
                   "cpu": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 16
+                    "maximum": 64,
+                    "description": "At most 16, or up to 64 (within your plan) for a sandbox with GPUs."
                   },
                   "ram_mb": {
                     "type": "integer",
                     "minimum": 128,
-                    "maximum": 32768
+                    "maximum": 262144,
+                    "description": "At most 32768, or up to 65536 (within your plan) when the root disk is a volume, or up to 262144 for a sandbox with GPUs."
                   },
                   "disk_gb": {
                     "type": "integer",
