@@ -13676,8 +13676,13 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     if (!(resumeClaim as any[]).length) {
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
-      // Still down and nobody starting it: a visit's leave was taken back.
-      const takenBack = async () => auth?.role === 'host' && ['stopped', 'archived'].includes((await loadResumeTarget())?.state ?? '');
+      // Still down and nobody starting it: a visit's leave was taken back. Or, with
+      // auto_resume on, another start won the claim and was then refused: ask again.
+      const takenBack = async () => {
+        if (auth?.role !== 'host') return false;
+        const now = await loadResumeTarget();
+        return !!now && ['stopped', 'archived'].includes(now.state) && (!!byApp || now.autoResume === false);
+      };
       return (await joinOrRefuseStart(c, id, waitSince))
         ?? (await takenBack() ? notWoken() : null)
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
