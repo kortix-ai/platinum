@@ -14,7 +14,7 @@ const APP = { id: 'app_a', slug: 'shop' };
 let row: { access_mode: string; access_secret_enc: unknown };
 let queries = 0;
 let down = false;
-/** Set: the next query reads the row, then waits here before it answers. */
+/** Set: the next query reads the row, then waits here before it answers (or fails). */
 let hold: Promise<void> | null = null;
 const real = await import('./db/client');
 mock.module('./db/client', () => ({
@@ -22,10 +22,10 @@ mock.module('./db/client', () => ({
   sql: async (strings: TemplateStringsArray) => {
     if (!strings.join('').includes('FROM apps')) return [];
     queries++;
-    if (down) throw new Error('write CONNECT_TIMEOUT');
-    const read = { ...row };
+    const read = { ...row }, fails = down;
     const wait = hold; hold = null;
     await wait;
+    if (fails) throw new Error('write CONNECT_TIMEOUT');
     // public_ip null: a visitor who is let in gets 503 not-placed, and nothing is dialled.
     return [{ sbx_id: 'sbx_01TESTAAAAAAAAAAAAAAAAAAAA', public_ip: null, state: 'running', internal_ip: null, org_id: 'org_a', user_id: null,
       internal_org: false, deleted_at: null, app_port: 80, app_stopped: false, app_org_id: 'org_a', app_id: APP.id, ...read }];
@@ -38,8 +38,8 @@ mock.module('./config', () => ({
   cfgBool: (key: string) => (key === realConfig.K.APPS_ENABLED ? true : realConfig.cfgBool(key)),
   appsEnabled: () => true,
 }));
-const { evictAppRoute, openSandboxProxyUpstream, proxySandboxRequest, ROUTE_CACHE_TTL_MS } = await import('./sandboxProxy');
-const { routeReadSeq } = await import('./previewRouteCache');
+const { evictAppRoute, openSandboxProxyUpstream, proxySandboxRequest, refreshAppAccess, ROUTE_CACHE_TTL_MS, ROUTE_STALE_MAX_MS } = await import('./sandboxProxy');
+const { appRouteKey, routeCache, routeReadSeq } = await import('./previewRouteCache');
 const { encrypt } = await import('./secrets');
 
 const host = `${APP.slug}.apps.sbx-access.example`;
@@ -73,14 +73,50 @@ test('a lookup that began before the change is neither joined nor cached after i
   expect(await visit()).toBe('out');
 });
 
-test('with the database down, an app whose route has expired answers 503, never its last known access', async () => {
+/** Age the cached route, so the next visitor's request asks the database. */
+const expire = (ms = ROUTE_CACHE_TTL_MS + 1) => { routeCache.get(appRouteKey(APP.slug))!.until -= ms; };
+
+test('with the database down, a public app keeps serving, for as long as a sandbox would', async () => {
   expect(await visit()).toBe('in');
-  down = true;
-  expect(await visit()).toBe('in');                // cached for its second
-  await Bun.sleep(ROUTE_CACHE_TTL_MS + 50);
+  down = true; expire();
+  const before = queries;
+  expect(await visit()).toBe('in');
+  expect(queries).toBe(before + 1);                // it asked, and fell back
+  expire(ROUTE_STALE_MAX_MS);
   expect(await visit()).toBe('unavailable');
-  row = SHUT; down = false;
+});
+
+test('with the database down, a protected app answers 503, never by its last known rule', async () => {
+  row = SHUT;
   expect(await visit()).toBe('out');
+  down = true; expire();
+  expect(await visit()).toBe('unavailable');
+});
+
+test('with the database down, an app just made private answers 503, however this process learned of it', async () => {
+  const learn = {
+    'changed here': () => { evictAppRoute(APP, 'test'); },
+    'told by another process': () => refreshAppAccess(APP),
+  };
+  for (const [how, change] of Object.entries(learn)) {
+    down = false; row = OPEN; evictAppRoute(APP, 'test');
+    expect(await visit()).toBe('in');
+    expire(); row = SHUT; down = true;
+    await change();
+    expect(`${how}: ${await visit()}`).toBe(`${how}: unavailable`);
+
+    // The change lands while a read that is about to fail still runs: its public row is not used either.
+    down = false; row = OPEN; evictAppRoute(APP, 'test');
+    expect(await visit()).toBe('in');
+    expire(); down = true;
+    let fail!: () => void;
+    hold = new Promise((r) => { fail = r; });
+    const before = queries, running = visit();
+    while (queries === before) await Bun.sleep(1);
+    await change();
+    fail();
+    expect(`${how}, mid-read: ${await running}`).toBe(`${how}, mid-read: unavailable`);
+  }
 });
 
 test('a socket judged before the change and opened after it is closed as it opens', async () => {

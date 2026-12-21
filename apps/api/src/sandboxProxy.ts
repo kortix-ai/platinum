@@ -176,11 +176,11 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   if (!cfgBool(K.APPS_ENABLED)) return null;
   const key = appRouteKey(slug);
   const c = routeCache.get(key);
-  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key));
+  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
   return row && !appsEnabled(row.orgId) ? null : row;
 }
 
-async function queryAppRoute(slug: string, key: string): Promise<RouteQueryResult> {
+async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
   const now = Date.now();
   const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
@@ -227,9 +227,21 @@ async function queryAppRoute(slug: string, key: string): Promise<RouteQueryResul
        LIMIT 2
     `;
   } catch (e) {
-    // No last-known-good fallback here, unlike a sandbox route: this row says who
-    // may open the app. A stale one would let in anyone the owner has since shut
-    // out, for as long as the database does not answer. 503 until it does.
+    // An app last known to be public keeps serving, as a sandbox route does: it is
+    // the public face of a customer's deployment, and a DB stall must not take it
+    // down. A protected one answers 503 instead: a stale rule would let in whoever
+    // the owner has since shut out.
+    //
+    // A route forgotten before or during this read is never served stale, so a
+    // change made on this process, or announced to it (apps/accessChange.ts), wins
+    // over the fallback. What is left, and accepted: an app made private elsewhere
+    // just before the database stopped answering, on a process that missed the
+    // notification, stays open there until the database answers, and for at most
+    // ROUTE_STALE_MAX_MS after that process last read it as public.
+    const last = c?.row;
+    if (last?.appAccess?.mode === 'public' && !forgottenSince(last.appAccess.appId, readSeq) && !forgottenSince(routeShortId(last.sbxId), readSeq)) {
+      return { row: serveStaleRoute(key, c, e), miss: false };
+    }
     throw new RouteUnavailableError(`${key}: ${(e as any)?.message ?? e}`);
   }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
@@ -457,7 +469,7 @@ export function refreshAppAccess(app: { id: string; slug: string }): Promise<num
 
 /**
  * How long a sandbox route stays usable AFTER its TTL when the database cannot
- * answer. An app route is never served stale (queryAppRoute).
+ * answer. An app route only while its last known rule is public (queryAppRoute).
  *
  * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
  * of every byte of proxied sandbox traffic — threw the raw driver error:
