@@ -128,7 +128,7 @@ test('the measured RAM refuse gates NEW placement only, never the pinned-host pa
   const reserve = code.slice(code.indexOf('export function capacityReservationSQL'), code.indexOf('export async function reserveCapacity'));
   // Both the ordinary reservation and atomic START use this exact gate.
   const wrapper = code.slice(code.indexOf('export async function reserveCapacity'), code.indexOf('export async function releaseCapacity'));
-  expect(wrapper).toContain('capacityReservationSQL(hostId, req)');
+  expect(wrapper).toContain('dbOrTx.execute(capacityReservationSQL(hostId, req))');
   const policy = readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8');
   expect(policy).toContain('capacityReservationSQL(');
   expect(reserve).toMatch(/\(ram_total_mb - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*OR \(\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\) >= \$\{req\.ramMb\}\s*\n\s*AND COALESCE\(\(metadata->>'mem_used_pct'\)::float, 100\) < \$\{hostRamRefusePct\(\)\}\)\)/);

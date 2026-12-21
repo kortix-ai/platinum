@@ -241,7 +241,7 @@ import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import { filesMark, filesOpDesc } from '../filesTiming';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, POLICY_STORE_STATES, CAPACITY_FREE_STATES, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // The webhook emitter, imported on a create's first sandbox.created and once (importOnce.ts): an import() per
@@ -14802,7 +14802,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
              -- set_config notes, for the command below, that this row holds no capacity any more. It reads
              -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
              SET state = CASE WHEN host_id IS NULL THEN 'deleted'
-                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN (${sqlExpr.join(CAPACITY_FREE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)}) THEN id ELSE '' END, true) IS NOT NULL
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') THEN id ELSE '' END, true) IS NOT NULL
                               THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}

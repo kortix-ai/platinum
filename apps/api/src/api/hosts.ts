@@ -15,7 +15,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEv
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity, releaseSandboxCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -4855,7 +4855,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // immutable generation pointer created by the current one.
           upd.snapCaptureToken = u.snapCaptureToken;
         }
-        // Any terminal state must release the capacity the row still holds. Missing 'failed-start' here was the
+        // Any terminal state must release capacity. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
@@ -4990,12 +4990,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
-          if (sbx) await releaseSandboxCapacity(sbx, tx, {
-            freedBefore: (origCmd?.payload as any)?.capacityFreed === true,
-            // A /resume in place books nothing; the reconciler's next recompute (every 10 s) does.
-            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000,
-          });
+          // Not twice: a sandbox deleted after its stop gave its room back at the stop, and it can be another's by now.
+          const freed = (origCmd?.payload as any)?.capacityFreed === true;
+          if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
