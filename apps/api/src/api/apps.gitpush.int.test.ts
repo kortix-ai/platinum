@@ -15,14 +15,20 @@
 // release: no worker runs here, so nothing takes it off the queue.
 //
 // Run: bun test src/api/apps.gitpush.int.test.ts
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { createHmac } from 'node:crypto';
+import { ulid } from 'ulid';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from '../test/factories';
 
 process.env.EDGE_HINT_SECRET = 'gitpush-int-test-root';
 process.env.MAILTRAP_API_TOKEN = '';
+// Volumes need object storage configured (config.ts volumesAvailable); nothing here reaches it.
+process.env.PT_S3_BUCKET ||= 'apps-gitpush-test';
+process.env.PT_S3_ENDPOINT ||= 'http://127.0.0.1:9';
+process.env.PT_S3_ACCESS_KEY ||= 'test';
+process.env.PT_S3_SECRET_KEY ||= 'test';
 
 const { Hono } = await import('hono');
 const { handleGitPush, appsRoute } = await import('./apps');
@@ -56,9 +62,12 @@ async function orgWithApp(opts: { createdBy?: string; granted?: boolean } = {}):
 const queuedFor = (appId: string) => pg!`SELECT trigger, status, commit->>'sha' AS sha FROM app_deployments WHERE app_id = ${appId} ORDER BY seq`;
 const ONE = [{ trigger: 'push', status: 'queued', sha: 'a'.repeat(40) }];
 
-async function push(appId: string, event = 'push') {
+/** The webhook secret of an app with these mounts; none is the secret every app had before mounts. */
+const secretFor = (appId: string, mounts = '') =>
+  createHmac('sha256', process.env.EDGE_HINT_SECRET!).update('app-git-webhook:' + appId + mounts).digest('hex').slice(0, 32);
+
+async function push(appId: string, event = 'push', secret = secretFor(appId)) {
   const raw = JSON.stringify({ ref: 'refs/heads/main', after: 'a'.repeat(40) });
-  const secret = createHmac('sha256', process.env.EDGE_HINT_SECRET!).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
   const sig = 'sha256=' + createHmac('sha256', secret).update(raw).digest('hex');
   const res = await app.request(`/v1/apps/${appId}/git-push`, {
     method: 'POST', body: raw,
@@ -87,6 +96,7 @@ afterAll(async () => {
   for (const org of orgs) {
     await patchOrgOverride(org, { unset: ['apps'] }, ACTOR).catch(() => {});
     await pg`DELETE FROM apps WHERE org_id = ${org}`;
+    await pg`DELETE FROM volumes WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
   }
   await pg.end();
@@ -199,4 +209,82 @@ dbTest('GET app: an apps:read credential sees the webhook path, not its secret',
     expect(rw.status).toBe(200);
     expect(rw.body.git_webhook.secret).toMatch(/^[0-9a-f]{32}$/);
   }
+});
+
+// ── a push deploys the app's mounts ──────────────────────────────────────
+
+async function sharedVolume(org: string): Promise<string> {
+  const id = `vol_${ulid()}`;
+  await pg!`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${id}, ${org}, ${`sfs-${id.slice(-8).toLowerCase()}`}, 1, 'available', 'vol', 'vold', 'sharedfs')`;
+  return id;
+}
+async function mount(appId: string, volumes: Record<string, unknown>) {
+  await pg!`UPDATE apps SET volumes = ${pg!.json(volumes as any)} WHERE id = ${appId}`;
+  const { canonicalJson } = await import('../idempotency');
+  return `:volumes:${canonicalJson(volumes)}`;
+}
+async function patchAs(org: string, appId: string, scopes: string[], body: unknown) {
+  const api = new Hono<any>();
+  api.use('*', async (c: any, next: any) => { c.set('auth', { orgId: org, role: 'org', userId: null, apiKeyId: 'k_test', scopes }); await next(); });
+  api.route('/v1/apps', appsRoute);
+  const res = await api.request(`/v1/apps/${appId}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return { status: res.status, body: await res.json() as any };
+}
+
+dbTest('an app with mounts: its secret is bound to them, so the old one and one for other mounts stop deploying', async () => {
+  const { org, appId } = await orgWithApp();
+  const vol = await sharedVolume(org);
+  const bound = await mount(appId, { '/data': { volume: vol } });
+  expect((await push(appId)).status).toBe(401);
+  const ok = await push(appId, 'push', secretFor(appId, bound));
+  expect([ok.status, ok.body.deploying]).toEqual([200, true]);
+  const queued = async () => [...await pg!`SELECT trigger, status, config->'volumes' AS volumes FROM app_deployments WHERE app_id = ${appId}`];
+  const one = [{ trigger: 'push', status: 'queued', volumes: { '/data': { volume: vol } } }];
+  expect(await queued()).toEqual(one);
+  await mount(appId, { '/data': { volume: vol, read_only: true } });
+  expect((await push(appId, 'push', secretFor(appId, bound))).status).toBe(401);
+  expect(await queued()).toEqual(one);
+});
+
+dbTest('mounts that change after the signature was checked are not deployed by it', async () => {
+  const { org, appId } = await orgWithApp();
+  const { db } = await import('../db/client');
+  const vol = await sharedVolume(org);
+  const bound = await mount(appId, { '/data': { volume: vol, read_only: true } });
+  const real = db.transaction.bind(db);
+  const spy = spyOn(db, 'transaction').mockImplementationOnce((async (...args: any[]) => { await mount(appId, { '/data': { volume: vol } }); return (real as any)(...args); }) as any);
+  const r = await push(appId, 'push', secretFor(appId, bound));
+  spy.mockRestore();
+  expect([r.status, r.body.code]).toEqual([409, 'volumes_changed']);
+  expect(await queuedFor(appId)).toHaveLength(0);
+});
+
+dbTest('a push whose writable mount is no longer on a shared volume is refused, and queues nothing', async () => {
+  const { org, appId } = await orgWithApp();
+  const vol = await sharedVolume(org);
+  const bound = await mount(appId, { '/data': { volume: vol } });
+  await pg!`UPDATE volumes SET fs_type = 'block' WHERE id = ${vol}`;
+  const r = await push(appId, 'push', secretFor(appId, bound));
+  expect([r.status, r.body.code]).toEqual([400, 'volume_not_shared']);
+  expect(await queuedFor(appId)).toHaveLength(0);
+});
+
+dbTest('GET app: the secret of an app with mounts needs the scope to mount them as well', async () => {
+  const { org, appId } = await orgWithApp();
+  const bound = await mount(appId, { '/data': { volume: await sharedVolume(org) } });
+  for (const scopes of [['apps:write'], ['apps:write', 'volumes:read']]) {
+    expect((await getAs(org, appId, scopes)).body.git_webhook.secret).toBeNull();
+  }
+  expect((await getAs(org, appId, ['apps:write', 'volumes:write'])).body.git_webhook.secret).toBe(secretFor(appId, bound));
+});
+
+dbTest('turning deploys on push back on for an app with mounts needs the scope to mount them; turning them off does not', async () => {
+  const { org, appId } = await orgWithApp();
+  await mount(appId, { '/data': { volume: await sharedVolume(org) } });
+  expect((await patchAs(org, appId, ['apps:write'], { auto_deploy: false })).status).toBe(200);
+  const r = await patchAs(org, appId, ['apps:write'], { auto_deploy: true });
+  expect([r.status, r.body.code, r.body.required]).toEqual([403, 'insufficient_scope', 'volumes:write']);
+  expect((await pg!`SELECT auto_deploy FROM apps WHERE id = ${appId}`)[0]!.auto_deploy).toBe(false);
+  expect((await patchAs(org, appId, ['apps:write', 'volumes:write'], { auto_deploy: true })).status).toBe(200);
+  expect(await queuedFor(appId)).toHaveLength(0);
 });

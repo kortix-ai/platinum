@@ -2253,6 +2253,10 @@ export const volumeMounts = pgTable('volume_mounts', {
   // its commits only fast-forward the head on its host and generation, and a
   // start waits for its last session's writes (vol/rootVolume.ts).
   exclusive: boolean('exclusive').notNull().default(false),
+  // This writable mount may only be of a shared volume (an app's: two VMs hold
+  // it during a deploy). Asked as the row is written, and while the row is live
+  // the volume cannot be moved back to block (vol/driveToShared.ts).
+  needsShared: boolean('needs_shared').notNull().default(false),
   // The flush level the control plane sent this mount's current generation
   // ('peer'; NULL: commit). A change to the volume's durability reaches a
   // running mount only at its next start, so reads report this, not the

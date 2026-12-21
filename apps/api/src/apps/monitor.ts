@@ -23,6 +23,7 @@ import { refusalText } from './loopback';
 import { storable } from './log';
 import { platform, type Platform } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
+import { AppVolumeRefusal } from './volumes';
 import type { AppMetricPoint } from './schema';
 import { passes, refreshAppState, type AppRow } from './state';
 
@@ -102,7 +103,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   // after it is the same recovery, not another one.
   const gone = vm.state === 'gone' || (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start');
   await write(app.id, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null });
-  const bootAgain = async () => (await rebuild(app.id, d) ? null : CHANGED);
+  const bootAgain = () => rebuild(app.id, d, null).then((n) => (n ? null : CHANGED), (e) => { if (e instanceof AppVolumeRefusal) return e.message; throw e; });
   const start = async () => {
     if (await wanted(app.id, d) !== 'up') return CHANGED;
     const r = await on.startVm(d, app.currentSandboxId!);

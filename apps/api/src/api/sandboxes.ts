@@ -5152,7 +5152,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx; createsInFlight?: number };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number };
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).
@@ -6779,6 +6779,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           });
           preparedMounts = set.prepared;
           heldMounts = set.held;
+          // An app's VM (apps/platform.ts; no request can set it).
+          if (c.get('sharedWrites')) for (const p of preparedMounts) if (!p.readOnly) p.needsShared = true;
           // An optional mount on another object store than the required ones
           // cannot share their host: held failed, the create goes on. A volume
           // with no store (a shared volume is served by metad, not the host's

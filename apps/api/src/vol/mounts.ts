@@ -228,6 +228,8 @@ export type PreparedMount = {
   behindHead?: boolean;
   /** The caller marked it required: false (MountSpec.required): its row and its boot entry say so. */
   optional?: boolean;
+  /** Writable, and only while the volume is shared (the create's sharedWrites). */
+  needsShared?: true;
   /**
    * A shared volume's mount (vol/sharedfs.ts): no commit, no image, no
    * device. `commit` is SHAREDFS_NO_COMMIT and the row gets no commit ids;
@@ -1636,7 +1638,7 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
     id: newMountId(), volumeId: p.vol.id, orgId, sandboxId, hostId, mountPath: p.mountPath, subPath: p.subPath,
     readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
-    ...(p.optional ? { required: false } : {}), ...share,
+    ...(p.optional ? { required: false } : {}), ...(p.needsShared ? { needsShared: true } : {}), ...share,
   };
 }
 
@@ -1715,6 +1717,21 @@ export async function assertMountedImagesCurrent(tx: Tx, refs: Array<{ commitId:
   if (q) mountedImagesCheck(refs, await tx.execute(q) as Array<{ id: string; image_sha: string }>);
 }
 
+export const notShared = (volume: string): VolConflict =>
+  new VolConflict(409, 'volume_not_shared', `volume ${volume} is not a shared volume, and this mount writes to it`, { volume });
+
+/**
+ * Refuse a needs_shared mount of a volume that was moved to block since it was
+ * prepared. The lock the row's foreign key takes anyway, taken first: a move
+ * (vol/driveToShared.ts, FOR UPDATE) is either seen here or finds the row.
+ */
+async function assertStillShared(tx: Tx, ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  const rows = await tx.execute(sql`SELECT id, fs_type FROM volumes WHERE id IN (${sql.join([...new Set(ids)].sort().map((id) => sql`${id}`), sql`, `)}) ORDER BY id FOR KEY SHARE`) as Array<{ id: string; fs_type: string }>;
+  const block = rows.find((r) => r.fs_type !== 'sharedfs');
+  if (block) throw notShared(block.id);
+}
+
 export async function insertMountRows(
   tx: Tx, sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[], templateId?: string | null, held: HeldMount[] = [],
   // Create only: called once after all INSERTs are queued, even for empty input.
@@ -1726,6 +1743,7 @@ export async function insertMountRows(
   onInserted?: () => void,
 ): Promise<MountRow[]> {
   if (!prepared.length && !held.length && !afterInsertQueued) return [];
+  await assertStillShared(tx, prepared.filter((p) => p.needsShared).map((p) => p.vol.id));
   const holds = [...held];
   const values = [];
   for (const p of prepared) {
@@ -2465,6 +2483,7 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach in flight owns the row (its completion ends it): re-pointed
     // here, the detach was undone and the volume booted again.
     if (row.state === 'unmounting') continue;
+    if (row.needsShared && vinfo?.fsType !== 'sharedfs') throw notShared(row.volumeId);
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
       // Placement only picks hosts that report sharedfsV for a required one
