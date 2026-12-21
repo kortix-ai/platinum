@@ -21,6 +21,7 @@ cpu = 2
 ram = 1024
 region = "eu"
 dockerfile = "docker/web.Dockerfile"
+volumes = ["uploads:/data", "assets:/srv/assets:ro:subdir=/img"]
 sleep = 15
 access = "password"
 
@@ -33,7 +34,8 @@ EMPTY = ""
 test('the file reads as the flags it stands for, and its variables whole', () => {
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
-    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile', 'sleep-after': '15', access: 'password' },
+    args: { app: 'shop', port: '3000', 'health-path': 'healthz', cpu: '2', ram: '1024', region: 'eu', dockerfile: 'docker/web.Dockerfile',
+      volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
   rmSync(join(dir, 'platinum.toml'));
@@ -46,8 +48,10 @@ const S = 'hunter2value';
 test('what it cannot mean is refused by name and line, and no value is repeated', () => {
   for (const [text, says, line] of [
     [`name = "shop"\n\nprot = "${S}"\n`, 'unknown key "prot"', 3], [`name = "shop"\n[enviroment]\nA = "${S}"\n`, 'unknown key "enviroment"', 2], [`# x\nname = """\n${S}"""\nslepe = "${S}"`, 'unknown key "slepe"', 4],
-    // Keys whose settings this API does not have yet.
-    [`release_cmd = "${S}"`, 'unknown key "release_cmd"', 1], [`port = 80\nvolumes = ["${S}:/data"]`, 'unknown key "volumes"', 2],
+    // A setting this API does not have yet.
+    [`release_cmd = "${S}"`, 'unknown key "release_cmd"', 1],
+    [`port = 80\nvolumes = "${S}:/data"`, 'volumes must be a list of texts', 2], [`volumes = ["a:/data", 5]`, 'volumes must be a list of texts', 1], [`[volumes]\nA = "${S}"`, 'volumes must be a list of texts', 1],
+    [`port = 80\nvolumes = ["a:/data", "a:/b:${S}"]`, '--volume number 2: an app\'s mount takes ro and subdir', 2], [`volumes = ["a:/data", "b:/data"]`, '--volume number 2: another volume is mounted at the same place', 1],
     [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password or token', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
     [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
     [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
@@ -87,6 +91,7 @@ test('a secret is refused wherever it is put, and says where it goes', () => {
 let server: ReturnType<typeof Bun.serve>;
 let calls: { method: string; path: string; body: any }[] = [];
 let app: Record<string, any> | null = null;
+const VOLUMES: Record<string, string> = { uploads: 'vol_01TEST00000000000000000001', assets: 'vol_01TEST00000000000000000002', vol_x: 'vol_01TEST00000000000000000003' };
 const LIVE = {
   id: 'app_9', slug: 'shop', url: 'https://shop.apps.test/', source: { kind: 'source', context_s3_key: 'old' }, region: null, stopped_at: null,
   port: 8080, healthPath: '/', cpu: null, ramMb: null, runtime_env: { LOG_LEVEL: { secret: false, value: 'debug' }, MINE: { secret: false, value: 'kept' }, TOKEN: { secret: true } }, build_env: {},
@@ -100,6 +105,9 @@ beforeAll(() => {
     calls.push({ method: req.method, path, body });
     const deployment = { id: 'dpl_1', seq: 4, status: 'queued' };
     if (path.endsWith('/presign')) return Response.json({ context_s3_key: 'new', upload_url: `http://127.0.0.1:${server.port}/upload` });
+    const volume = path.startsWith('/v1/volumes/') && decodeURIComponent(path.slice('/v1/volumes/'.length));
+    if (volume === 'hidden') return Response.json({ error: 'needs volumes:read', code: 'insufficient_scope' }, { status: 403 });
+    if (volume) return VOLUMES[volume] ? Response.json({ id: VOLUMES[volume], name: volume }) : Response.json({ error: 'volume not found', code: 'volume_not_found' }, { status: 404 });
     if (req.method === 'GET') return Response.json(app ? [app] : []);
     // An edit of a stopped app is kept for its start: it queues no release.
     if (req.method === 'PATCH') return Response.json(app!.stopped_at ? { ...app, redeploy_queued: false } : { ...app, redeploy_queued: true, deployment });
@@ -126,7 +134,7 @@ test('the first deploy creates the app the file describes; a flag wins over it',
   const r = await deploy();
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
     slug: 'shop', port: 3000, health_path: '/healthz', cpu: 2, ram_mb: 1024, region: 'eu', source: { ...NEW, dockerfile: 'docker/web.Dockerfile' },
-    sleep_after_minutes: 15, access_mode: 'public',
+    sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
     runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } }]]);
   calls = [];
   await deploy('--app', 'other', '--port', '81', '--dockerfile', 'Dockerfile', '--env', 'LOG_LEVEL=warn', '--secret', 'EMPTY=x');
@@ -214,15 +222,37 @@ test('sleep and access in the file change the app once, and a deploy with nothin
   expect(writes()[0]!.body).toEqual({ source: NEW, sleep_after_minutes: null });
 }, 60_000);
 
-test('what sleep and access ask for and cannot have is said with its line, before anything is uploaded', async () => {
+test('a volume named in the file is the one the app has by id: only a mount that differs is a change', async () => {
+  const has = { '/data': { volume: VOLUMES.uploads }, '/img': { volume: VOLUMES.assets, read_only: true, subdir: '/a/b' } };
+  const SAME = { method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } };
+  const PATCH = (volumes: object) => ({ method: 'PATCH', path: '/v1/apps/app_9', body: { source: NEW, volumes } });
+  for (const [volumes, wrote] of [
+    ['["uploads:/data", "assets:/img:ro:subdir=/a//x/../b/"]', SAME], [`["assets:/img:subdir=/a/b:ro", "${VOLUMES.uploads}:/data:rw:subdir=/"]`, SAME],
+    ['["uploads:/data"]', PATCH({ '/data': { volume: VOLUMES.uploads } })], ['["uploads:/data:ro", "assets:/img:ro:subdir=/a/b"]', PATCH({ ...has, '/data': { volume: VOLUMES.uploads, read_only: true } })],
+    ['["vol_x:/data"]', PATCH({ '/data': { volume: VOLUMES.vol_x } })], ['["hidden:/data"]', PATCH({ '/data': { volume: 'hidden' } })], ['[]', PATCH({})],
+  ] as const) {
+    app = { ...LIVE, volumes: has }; calls = [];
+    toml(`name = "shop"\nvolumes = ${volumes}\n`);
+    const r = await deploy();
+    expect([volumes, r.code, writes(), r.err.includes('changes volumes\n')]).toEqual([volumes, 0, [wrote], wrote !== SAME]);
+  }
+}, 60_000);
+
+test('what volumes, sleep and access ask for and cannot have is said with its line, before anything is uploaded', async () => {
   for (const [on, text, says] of [
     [null, 'name = "shop"\naccess = "token"', 'platinum.toml line 2: --access token needs the token: give --access-secret, or set PT_APP_ACCESS_SECRET'],
     [null, 'name = "shop"\nsleep = 5000', 'platinum.toml line 2: --sleep-after must be a whole number'],
-    ...['sleep = 5', 'access = "public"'].map((k) => [LIVE, `name = "shop"\n${k}`, 'this server does not support'] as const),
+    [null, 'name = "shop"\nvolumes = ["uploads:/etc/x"]', 'platinum.toml line 2: --volume: the mount path is in /etc'], [null, 'name = "shop"\nvolumes = ["uploads:/a", "assets:/a/b"]', 'platinum.toml line 2: --volume number 2: its mount path is inside'],
+    ...['volumes = ["uploads:/data"]', 'sleep = 5', 'access = "public"'].map((k) => [LIVE, `name = "shop"\n${k}`, 'this server does not support'] as const),
   ] as const) {
     app = on as any; calls = []; toml(text);
     const r = await deploy();
     expect([text, r.code, r.err.includes(says) || r.err, calls.map((c) => c.method)]).toEqual([text, 1, true, ['GET']]);
+  }
+  for (const on of [null, { ...LIVE, volumes: {} }]) {
+    app = on; calls = []; toml('name = "shop"\nport = 80\nvolumes = ["uploads:/data", "nowhere:/b"]');
+    const r = await deploy();
+    expect([r.code, r.err.includes('platinum.toml line 3: --volume number 2: there is no such volume') || r.err, calls.every((c) => c.method === 'GET')]).toEqual([1, true, true]);
   }
 }, 60_000);
 

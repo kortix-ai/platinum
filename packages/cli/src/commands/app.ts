@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
@@ -8,7 +9,7 @@ import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -134,6 +135,21 @@ const create = defineCommand({
 });
 const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'access', 'access-secret'] as const;
 
+/** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
+ *  there is told before anything is uploaded. */
+async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts> {
+  const all = Object.entries(mounts);
+  return Object.fromEntries(await Promise.all(all.map(async ([path, m], i) => {
+    const { id } = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/.test(m.volume) ? { id: m.volume } : await ctx.client.get(`/v1/volumes/${encodeURIComponent(m.volume)}`).catch((e) => {
+      if (e?.status === 404) throw new CliError(`${at}--volume${all.length > 1 ? ` number ${i + 1}` : ''}: there is no such volume`, 'see `pt vol list`, or make it with `pt vol create`');
+      if (e?.status === 403) return { id: m.volume };   // a key that may not look: the API says whether it may mount
+      throw e;
+    });
+    const subdir = m.subdir ? posix.normalize(m.subdir).replace(/(.)\/$/, '$1') : '/';
+    return [path, { volume: id, ...(m.read_only ? { read_only: true } : {}), ...(subdir === '/' ? {} : { subdir }) }];
+  })));
+}
+
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
  *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release. */
 async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
@@ -156,7 +172,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
     // An API from before access rules would put the new code online for anyone, and none says that it left a setting out.
-    for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep' })) {
+    for (const [k, what] of Object.entries({ access_mode: '--access', volumes: 'volumes in an app', sleep_after_minutes: 'apps that sleep' })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
     // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
@@ -172,8 +188,9 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   }
   // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', volumes: 'volume', sleep_after_minutes: 'sleep-after', access_mode: 'access', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
+  if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
   const moved = app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
   const said = moved ? [...names, 'dockerfile'] : names;
@@ -209,7 +226,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
