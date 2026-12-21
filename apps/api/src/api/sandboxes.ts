@@ -213,6 +213,8 @@ import {
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
 import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
+import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
+import type { ChatgptDelivery } from '../agentProfiles/chatgpt/files';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -5513,6 +5515,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
     // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
     // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    let chatgptLogins: ChatgptDelivery[] = [];
     const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
     // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
     // a create and its retry changes nothing.
@@ -5530,6 +5533,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
       }
       raw.envVars = { ...expanded.env, ...raw.envVars };
+      chatgptLogins = expanded.chatgpt;
       raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
     }
 
@@ -8638,6 +8642,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
     }
+    // The agents' ChatGPT login files; a create that waits answers once they are there.
+    const chatgptDelivered = deliverChatgptLogins(sbxId, chatgptLogins, body.envVars as Record<string, string>);
     // A non-waiting create answers from the committed rows now: its mount
     // projection (including the stale check) needs no audit result, so start
     // that read beside the audit instead of one round trip after it. Only the
@@ -8680,6 +8686,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Drain the bounded advisory stale lookup before any exposure early return.
       await waitedMountsRead.catch(() => {});
     }
+    if (finalState === 'running') await chatgptDelivered;
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init

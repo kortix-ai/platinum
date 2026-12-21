@@ -27,6 +27,8 @@
 
 import { canonicalAllow, canonicalHeaders } from './crypto';
 import type { SecretMode, SecretOnEcho } from './crypto';
+import { isChatgptProvider, PROVIDERS } from '../agentProfiles/catalog';
+import { chatgptSignInEnabled } from '../config';
 
 /** The ONLY reason string a denied item ever carries. See header. */
 export const LEASE_DENY_REASON = 'not-entitled';
@@ -218,6 +220,9 @@ export type SecretRow = {
 };
 
 /** What actually gets sealed, per sandbox. The credential values live ONLY here. */
+/** The env names a ChatGPT login is bound under, and nothing else a profile holds. */
+const CHATGPT_ENVS = new Set(PROVIDERS.filter((p) => isChatgptProvider(p.id)).map((p) => p.env));
+
 type LeasePayload = {
   sandboxId: string;
   epoch: number;
@@ -236,6 +241,9 @@ type LeasePayload = {
      *  that predates it arms the binding and never uses it. */
     fallbackFor?: string;
     fallbackRank?: number;
+    /** A ChatGPT login: the host answers 426 to a WebSocket handshake on its
+     *  hosts, so Codex uses HTTPS at once (egressproxy.go). */
+    refuseWebsocket?: true;
     value: string;
   }>;
 };
@@ -505,6 +513,7 @@ export function planLease(input: PlanInput): PlannedItem[] {
         // to what every host has always parsed.
         ...(s.mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
         ...(first ? { fallbackFor: first.placeholder, fallbackRank: b.fallbackRank ?? 0 } : {}),
+        ...(s.mode === 'placeholder' && CHATGPT_ENVS.has(b.fallbackFor ?? b.envName) && chatgptSignInEnabled(b.orgId) ? { refuseWebsocket: true as const } : {}),
         value,
       });
     }
