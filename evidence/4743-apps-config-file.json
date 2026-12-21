@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-config-file",
   "pr": 4743,
-  "commit": "1aef05b1e5f15400202767d6984fa97ec6f06e19",
+  "commit": "44fe06d9a41f845417e671f8257b3eedd09273c3",
   "claim": "New code and a changed setting reach an app in 1 release with platinum.toml, where doing it by hand queues 2.",
   "metrics": [
     {
@@ -12,7 +12,15 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "by hand with main's CLI: pt app env --set, then pt app deploy; with this CLI: pt app deploy of the folder with its platinum.toml; counted in GET /v1/apps/:id/deployments"
+      "source": "by hand with main's CLI from before #4726: pt app env --set, then pt app deploy; with this commit's CLI: pt app deploy of the folder with its platinum.toml; counted in GET /v1/apps/:id/deployments"
+    },
+    {
+      "name": "releases queued by a deploy that also gives an app that exists a new --sleep-after",
+      "unit": "releases",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "pt app deploy of the folder with --sleep-after 30 on this commit; the app then answered sleep_after_minutes 30"
     },
     {
       "name": "requests sent by a deploy whose platinum.toml holds a secret",
@@ -30,15 +38,15 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_config",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with main's CLI and this commit's check, on a stack at c7adde33d: the app made from the folder had no MODE variable and its health path was /, so the file was not read"
+      "without_change": "with main's CLI from before #4726 and the same check: the app made from the folder had no MODE variable and its health path was /, so the file was not read"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "1aef05b1e5f15400202767d6984fa97ec6f06e19",
+      "commit": "44fe06d9a41f845417e671f8257b3eedd09273c3",
       "result": "pass",
-      "detail": "apps.cli_config passed with this commit's CLI and check against a local stack whose control plane and host ran main b95200395. The branch is based on the older main ad21f9b94 and itself changes only the CLI and the live checks. A first deploy from the file alone made the app with its name, port, health path and variable; a later one kept the app's own variable and secret.",
+      "detail": "apps.cli_config passed with this commit's CLI and check against a local stack at main 313c9cfb4, which this commit contains and changes only in the CLI and the live checks. A first deploy from the file alone made the app with its name, port, health path and variable; a later one kept the app's own variable and secret.",
       "source": "the command in tests[], and the scripted deploys named in metrics[]"
     }
   ],
