@@ -244,24 +244,12 @@ def own_address(ctx):
 
 @check("apps.custom_domain", "lifecycle", kind="correctness", cost="light", serial=True)
 def custom_domain(ctx):
-    """A custom domain is added pending with DNS instructions, serves nothing and gets no certificate until DNS proves it, and goes with its app."""
+    """A hostname its owner has not proved serves nothing and earns no certificate, whoever asks and however."""
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE})
         apps.live(a["id"], a["deployment"]["id"])
-        # example.com: a real public name whose DNS no one taking this check controls, so it can never verify.
-        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"
-        d = apps.call("POST", f"/{a['id']}/domains", {"hostname": f" {name.upper()}. "}, ok=(201,))
-        dns = d.get("dns_instructions") or {}
-        if d.get("hostname") != name or d.get("status") != "pending" or dns.get("txt", {}).get("host") != f"_platinum-verify.{name}" \
-                or dns.get("cname", {}).get("target") != urlsplit(a["url"]).hostname:
-            raise Fail(f"POST /domains answered {str(d)[:300]}")
-        for bad, code_want in (({"hostname": name}, 409), ({"hostname": "api.platinum.dev"}, 400), ({"hostname": "https://x.example.com/"}, 400)):
-            code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains", bad, retry_503=False)
-            if code != code_want:
-                raise Fail(f"POST /domains {bad} -> HTTP {code} (want {code_want}): {str(b)[:160]}")
-        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains/{d['id']}/verify", {}, retry_503=False)
-        if code != 422 or (b or {}).get("code") != "txt_missing":
-            raise Fail(f"verifying a domain with no TXT record -> HTTP {code}: {str(b)[:200]}")
+        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"  # as in apps.domain_added: it can never verify
+        apps.call("POST", f"/{a['id']}/domains", {"hostname": name}, ok=(201,))
         # Unproven: its Host reaches no app. By its Host alone it is the API's, like any name; by the front
         # proxy's site for customers' names, which marks what it sends, it is nobody's. Where the target has a
         # front proxy, that one decides what an unknown Host gets, so only the first half can be asked there.
@@ -291,8 +279,31 @@ def custom_domain(ctx):
                 code = ask("edge/", hdrs)
                 if code != 403:
                     raise Fail(f"GET /internal/edge/tls-ask from the internet {hdrs or ''} -> HTTP {code}, want 403")
-        if [x["id"] for x in apps.call("GET", f"/{a['id']}/domains")] != [d["id"]]:
-            raise Fail("GET /domains does not list the domain just added")
+
+
+@check("apps.domain_added", "lifecycle", kind="correctness", cost="light", serial=True)
+def domain_added(ctx):
+    """A hostname of one's own is added pending, with the records to create; unproven it stays so, and it is listed until it is removed."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        # example.com: a real public name whose DNS no one taking this check controls, so it can never verify.
+        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"
+        d = apps.call("POST", f"/{a['id']}/domains", {"hostname": f" {name.upper()}. "}, ok=(201,))
+        dns = d.get("dns_instructions") or {}
+        if (d.get("hostname"), d.get("status")) != (name, "pending") or dns.get("txt", {}).get("host") != f"_platinum-verify.{name}" \
+                or dns.get("cname", {}).get("target") != urlsplit(a["url"]).hostname:
+            raise Fail(f"POST /domains answered {str(d)[:300]}")
+        for bad, code_want in (({"hostname": name}, 409), ({"hostname": "api.platinum.dev"}, 400), ({"hostname": "https://x.example.com/"}, 400)):
+            code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains", bad, retry_503=False)
+            if code != code_want:
+                raise Fail(f"POST /domains {bad} -> HTTP {code} (want {code_want}): {str(b)[:160]}")
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains/{d['id']}/verify", {}, retry_503=False)
+        if code != 422 or (b or {}).get("code") != "txt_missing":
+            raise Fail(f"verifying a domain with no TXT record -> HTTP {code}: {str(b)[:200]}")
+        listed = [(x["id"], x["status"]) for x in apps.call("GET", f"/{a['id']}/domains")]
+        ctx.metric("apps_domains_listed", len(listed))
+        if listed != [(d["id"], "pending")]:
+            raise Fail(f"GET /domains lists {listed}, want the one just added, pending")
         apps.call("DELETE", f"/{a['id']}/domains/{d['id']}")
         if apps.call("GET", f"/{a['id']}/domains"):
             raise Fail("a deleted domain is still listed")
