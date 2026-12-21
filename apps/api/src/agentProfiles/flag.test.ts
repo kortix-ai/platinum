@@ -2,7 +2,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { __setConfigValueForTest, AGENT_PROFILES, agentProfilesEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
+import { __setConfigValueForTest, AGENT_PROFILES, agentProfilesEnabled, agentRunsEnabled, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from '../config';
 
 const overrides = (v: unknown) => __setConfigValueForTest(K.ORG_OVERRIDES, v);
 afterEach(() => { __setConfigValueForTest(AGENT_PROFILES, false); overrides({}); });
@@ -28,4 +28,14 @@ test('the public spec leaves profiles out unless they are on for everyone, and t
   const server = readFileSync(join(import.meta.dir, '../server.ts'), 'utf8');
   expect(server).toContain("...(cfgBool(AGENT_PROFILES) ? [] : ['/v1/secrets/profiles'])");
   expect(readFileSync(join(import.meta.dir, '../../openapi.codegen.json'), 'utf8')).not.toMatch(/agent profile/i);
+});
+
+test('agent runs need both agents and agent profiles, for an admin too', () => {
+  const both = (agents: boolean, agentProfiles: boolean) => {
+    overrides({ org_a: { agents, agentProfiles } });
+    return [agentRunsEnabled('org_a', false), agentRunsEnabled('org_a', true)];
+  };
+  expect(both(true, true)).toEqual([true, true]);
+  expect(both(true, false)).toEqual([false, false]);
+  expect(both(false, true)).toEqual([false, false]);
 });

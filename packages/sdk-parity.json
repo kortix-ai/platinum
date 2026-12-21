@@ -161,7 +161,10 @@
     { "op": "files.watch", "ts": "files.watch", "py": "files.watch" },
     { "op": "process.start", "ts": "process.start", "py": "process.start" },
     { "op": "process.list",  "ts": "process.list",  "py": "process.list" },
-    { "op": "process.get",   "ts": "process.get",   "py": "process.get" }
+    { "op": "process.get",   "ts": "process.get",   "py": "process.get" },
+    { "op": "agents.start",  "ts": "agents.start",  "py": "agents.start" },
+    { "op": "agents.list",   "ts": "agents.list",   "py": "agents.list" },
+    { "op": "agents.get",    "ts": "agents.get",    "py": "agents.get" }
   ],
   "template": [
     { "op": "from_image",        "ts": "fromImage",       "py": "from_image" },

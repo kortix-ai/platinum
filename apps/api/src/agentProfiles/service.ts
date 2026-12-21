@@ -14,7 +14,7 @@ import { exhaustedSecrets } from '../orgSecrets/keyFailover';
 import { SecretInputError } from '../api/secrets';
 import { agentProfiles, type ProfileAgents, type ProfileKeys, type ProfileProviderSettings } from './schema';
 import { AGENTS, agentById, isChatgptProvider, providerById } from './catalog';
-import { assertFitsSandbox, expandProfile, keyIds, onlyKeys, parseProviderSettings, providerHosts, usingProvider, type AttachEntry } from './expand';
+import { assertFitsSandbox, expandProfile, keyIds, MODEL_RE, onlyKeys, parseProviderSettings, providerHosts, usingProvider, type AttachEntry } from './expand';
 import { chatgptSignInEnabled } from '../config';
 import { loginOfSecret } from './chatgpt/service';
 import type { ChatgptDelivery } from './chatgpt/files';
@@ -25,8 +25,6 @@ export type ProfileRow = typeof agentProfiles.$inferSelect;
 export const MAX_PROFILES_PER_ORG = 100;
 /** Keys one provider may have in a profile. */
 export const MAX_KEYS_PER_PROVIDER = 5;
-// A leading ~ and a trailing [1m] are how some providers name "latest" and the 1M-context variant.
-const MODEL_RE = /^[A-Za-z0-9~][A-Za-z0-9._:/@-]{0,127}(\[1m\])?$/;
 const isProfileId = (s: string) => /^apf_[0-9A-HJKMNP-TV-Z]{26}$/.test(s);
 
 export function parseName(raw: unknown): string {
