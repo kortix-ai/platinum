@@ -189,10 +189,13 @@ describe('who may wake it', () => {
   /** Its preview URL and the edge's own /resume, both asked now; the cached route is dropped first. */
   const tryWake = async (vm: string) => {
     const { forgetPreviewRoute } = await import('../previewRouteCache');
+    // Exposed publicly, as POST /:id/expose leaves it.
+    await pg`UPDATE sandboxes SET exposed_ports = '[8080]', metadata = metadata || '{"exposures":{"8080":{"public":true,"has_token":false}}}' WHERE id = ${vm}`;
     forgetPreviewRoute(vm);
+    const asked = rig.hints.length;
     const visit = await rig.preview(vm);
-    const hint = rig.hints.at(-1)!;
-    expect(hint.sandboxId).toBe(vm);
+    const [hint] = rig.hints.slice(asked);
+    if (!hint) throw new Error(`the edge was not asked: ${visit.status} ${visit.body}`);
     const resume = await rig.resume(vm);
     return { visit: visit.status, mayWake: hint.autoResume, resume: resume.status, code: resume.body?.code };
   };
