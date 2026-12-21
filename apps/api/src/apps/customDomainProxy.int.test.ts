@@ -525,6 +525,24 @@ describe('custom domains at the edge', () => {
     await rig.settled(a.id);
   });
 
+  dbTest('a lookup that began before the app had a release live is neither joined nor kept by who asks after', async () => {
+    const { forgetAppRoute } = await import('../previewRouteCache');
+    const a = await live('one'), host = name('early');
+    await domain(a.id, host);
+    await pg`UPDATE apps SET current_sandbox_id = NULL WHERE id = ${a.id}`;
+    forgetAppRoute(a);
+    await withSlowReads(async () => {
+      const before = visit(host);
+      await Bun.sleep(150);
+      await pg`UPDATE apps SET current_sandbox_id = ${a.vm} WHERE id = ${a.id}`;
+      forgetAppRoute(a);
+      const after = visit(host);
+      expect((await before).status).toBe(404);
+      expect(cached(host)).toBe(false);
+      expect(await after).toEqual({ status: 200, body: `sandbox ${a.vm}` });
+    });
+  });
+
   dbTest('the index of a VM\'s cached hostnames forgets the ones dropped', async () => {
     const { __appKeysOf } = await import('../previewRouteCache');
     const a = await live('index');
