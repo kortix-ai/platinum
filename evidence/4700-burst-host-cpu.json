@@ -2,8 +2,8 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "burst-host-cpu",
   "pr": 4700,
-  "commit": "74e708c4e86c29f259be701522f0e38ff2562193",
-  "claim": "PT_BRIDGE_NEIGH_RETRANS_MS=20: a restore's network check passes p90 19.2 ms after the guest moves, not 98.3; PT_TEARDOWN_IDLE_WEIGHT=1 runs VM teardown at weight 1.",
+  "commit": "ea2f0dbfa5619fee7cd17229fa07cb29f997d351",
+  "claim": "PT_BRIDGE_NEIGH_RETRANS_MS=20: a restore's network check passes p90 19.2 ms after the guest moves, not 98.3; PT_TEARDOWN_IDLE_WEIGHT=1 runs VM teardown at weight 20.",
   "metrics": [
     {
       "name": "verifyGuestOnIP passing after the guest takes its new address, real kernel",
@@ -57,10 +57,10 @@
     {
       "id": "hosts/host-agent/cmd/host-agent/teardown_idle_test.go",
       "kind": "unit",
-      "command": "cd hosts/host-agent && go test -count=1 -run 'TestLowerScopeForTeardown|TestTeardownVM|TestBridgeNeigh|TestEnsureBridgeNeigh|TestExecPriority' ./cmd/host-agent",
+      "command": "cd hosts/host-agent && go test -count=1 -run 'TestTeardown|TestKillCHAndWait|TestBridgeNeigh|TestEnsureBridgeNeigh|TestExecPriority|TestTeardownVMTakesTheTAP' ./cmd/host-agent",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "With the teardownVM hook removed: 'flag on: lowered [], want the VM's pid ... once, before the kill'; without teardown_idle.go the package does not build; without bridgeNeighRetry the env test does not build."
+      "without_change": "With teardownYield removed from killCHAndWait: 'slow=false: yielded [], want the hypervisor's pid ... once' and the gate -> yield -> SIGTERM order test fails; without bridgeNeighRetry the env test does not build."
     },
     {
       "id": "hosts/host-agent/cmd/host-agent/bridge_neigh_netns_test.go",
@@ -73,7 +73,7 @@
     {
       "id": "verify/giga/checks_burst_host_cpu.py::network.burst_teardown_overlap",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=(Dev targets) python3 -I giga.py run --target dev-proxy --check network.burst_teardown_overlap: PASS (run 20261221T012653-c56c5e, 16 sandboxes); python3 -m pytest -q test_burst_host_cpu.py (4 pass)",
+      "command": "cd verify/giga && GIGA_TARGETS=(Dev targets) python3 -I giga.py run --target dev-proxy --check network.burst_teardown_overlap: PASS (run 20261221T013637-8dae79, 8 sandboxes); python3 -m pytest -q test_burst_host_cpu.py (4 pass)",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "On main the check module does not exist. A guest of the second burst that cannot open a TCP connection to the internet on its retry, a create refused beside the deletes, or a failed delete fails it."
@@ -82,9 +82,9 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "74e708c4e86c29f259be701522f0e38ff2562193",
+      "commit": "ea2f0dbfa5619fee7cd17229fa07cb29f997d351",
       "result": "pass",
-      "detail": "network.burst_teardown_overlap on Dev (hosts without the knobs: the default path) PASS, run 20261221T012653-c56c5e; unit and netns tests pass; go vet, gofmt clean.",
+      "detail": "network.burst_teardown_overlap on Dev (default path) PASS, run 20261221T013637-8dae79; unit and netns tests pass; go vet, gofmt clean; independent review applied.",
       "source": "cd verify/giga && python3 -I giga.py run --target dev-proxy --check network.burst_teardown_overlap"
     }
   ],
