@@ -27,6 +27,7 @@ import { audit } from '../audit';
 import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
 import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
+import { hostGpus } from '../gpuModels';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -358,25 +359,25 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     // Joined with sandbox count + live freshness so the panel shows
     // everything an operator needs without N round-trips.
-    const rows = await db.execute(sql`
+    const rows = (await db.execute(sql`
       SELECT h.*,
              (SELECT count(*)::int FROM ${sandboxes} s
                 WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state <> 'deleted') AS sandbox_count,
              extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
-    `);
+    `) as any[]).map((h) => ({ ...h, gpus: hostGpus(h.metadata) }));
     // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
     // a regional table, so without this an operator on one control plane is
     // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
     // that do not answer are named in the response rather than dropped.
     if (wantsAllRegions(c) && fanoutPossible()) {
       const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
-      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      const merged = mergeRows(rows, replies, { sortKey: 'region' });
       if (merged.unavailable.length === 0) return c.json(merged.rows);
       return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
     }
-    return c.json(rows as any[]);
+    return c.json(rows);
   })
 
   // Operator uncordon. The host_reset cordon is derived every cycle from the

@@ -1023,6 +1023,8 @@ export const sandboxes = pgTable('sandboxes', {
   ramMb: integer('ram_mb').notNull(),
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
+  // The create's gpu_type (gpuModels.ts), kept so every later start and re-placement gets the same model; NULL = any.
+  gpuType: text('gpu_type'),
   // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
   // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
   // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,

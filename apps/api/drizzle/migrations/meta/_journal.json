@@ -1772,6 +1772,13 @@
       "when": 1797809675169,
       "tag": "0264_gpu_seconds",
       "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1797815452609,
+      "tag": "0265_gpu_type",
+      "breakpoints": true
     }
   ]
 }

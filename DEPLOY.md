@@ -476,6 +476,12 @@ curl -X POST $API/v1/sandboxes \
   -d '{"template":"aec-cuda","ram_mb":8192,"cpu":4,"gpus":1}'
 ```
 
+Add `"gpu_type"` to ask for a model: a name (`h100`, `l40s`, `rtx-4090`; the list is
+`apps/api/src/gpuModels.ts`) or, for any other card, its PCI `vendor:device` id
+(`10de:2330`). The sandbox keeps the type for every later start. Only hosts whose GPUs
+are all that model take a typed request, so put one model in each host: a host that
+mixes models serves requests without a type only.
+
 Scheduler picks a host with `gpu_total - gpu_allocated >= gpus`. host-agent claims
 specific BDFs from its pool, passes them to CH as `--device path=/sys/bus/pci/devices/<bdf>,iommu=on`,
 and releases on stopVM/delete.

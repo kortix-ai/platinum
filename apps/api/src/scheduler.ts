@@ -14,6 +14,7 @@ import { resolveRegionToDatacenters } from './regions';
 import { requiredSecretsWireV } from './orgSecrets/lease';
 import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './runtimes';
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
+import { gpuTypeGate, type GpuAsk } from './gpuModels';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 import { guestKernelGate } from './guestKernel';
 
@@ -312,8 +313,8 @@ type PlacementExclusion = {
   // keeps its historical shape.
   pool?: string;
 };
-export type PlacementExclusionRequest = {
-  cpu: number; ramMb: number; diskGb: number; gpus?: number;
+export type PlacementExclusionRequest = GpuAsk & {
+  cpu: number; ramMb: number; diskGb: number;
   pinnedHostId?: string | null;
   // The request's pool (src/hostPools.ts). A host outside the pools this
   // request may use is reported as `pool_dedicated:<pool>` (an unpooled create
@@ -352,6 +353,7 @@ export async function placementExclusions(
                THEN CASE WHEN pool = ${GENERAL_POOL} THEN 'pool_not_requested:' || pool
                          ELSE 'pool_dedicated:' || pool END
              ${req?.vol && volAsks(volRequirement(req.vol)) ? sql`WHEN NOT COALESCE(${volGate(volRequirement(req.vol))}, false) THEN 'volume_host_unsupported'` : sql``}
+             ${req?.gpus && req.gpuType ? sql`WHEN NOT (true${gpuTypeGate(req.gpus, req.gpuType, sql`metadata`)}) THEN 'gpu_type_unsupported'` : sql``}
              WHEN COALESCE(metadata->>'cordoned', '') = 'true'
                THEN 'cordoned:' || COALESCE(NULLIF(metadata->>'cordonReason', ''), 'unspecified')
              WHEN NOT COALESCE(proxy_reachable, true) THEN 'control_plane_cannot_reach_host_rpc'
@@ -412,6 +414,8 @@ const SHORTFALL_RANK: CapacityShortfall[] = ['ram', 'cpu', 'disk', 'gpu', 'hosts
 function shortfallOf(reason: string): CapacityShortfall | null {
   if (reason.startsWith('pool_')) return null;
   if (reason === 'volume_host_unsupported') return 'volume_hosts';
+  // Another model of GPU, or none: it could never have taken the request.
+  if (reason === 'gpu_type_unsupported') return null;
   if (reason === 'ram_allocation_limit' || reason === 'memory_saturated' || reason === 'vm_slice_memory_high') return 'ram';
   if (reason === 'cpu_allocation_limit' || reason === 'cpu_saturated' || reason === 'load_saturated') return 'cpu';
   if (reason.startsWith('disk_')) return 'disk';
@@ -1011,7 +1015,7 @@ function snapshotRank(names: readonly string[]): SQL {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
+  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; returnHostFacts?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -1266,7 +1270,7 @@ function allocationStatement(
        -- two concurrent allocations could both slip past the ratio ceiling.
        AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated)         >= ${gpus}
+       AND (gpu_total - gpu_allocated)         >= ${gpus}${gpuTypeGate(gpus, req.gpuType, sql`${hosts.metadata}`)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(vol)}
        AND ${guestKernelGate(guestKernel)}
@@ -1340,7 +1344,7 @@ const reservedFacts = (r: any): ReservedHostFacts => ({
  * disagree on eligibility.
  */
 function candidateHostsWhere(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null },
   gpus: number,
   datacenters: string[] | null,
   exclude: string[] | null,
@@ -1375,7 +1379,7 @@ function candidateHostsWhere(
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
         AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-        AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND (gpu_total - gpu_allocated) >= ${gpus}${gpuTypeGate(gpus, req.gpuType, md)}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${volGate(vol, md)}
         -- Guest-kernel gate: a template boots only on a host whose guest kernel
@@ -1442,7 +1446,7 @@ function candidateHostsWhere(
  * with no uncommitted placement of this process anywhere the pick is the one
  * allocationStatement would make.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null }, a: PlacementArgs, pool: string): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
@@ -1502,9 +1506,9 @@ export async function templateLocalityFor(templateId: string | null | undefined)
   };
 }
 
-type ScheduleRequest = {
+type ScheduleRequest = GpuAsk & {
     cpu: number; ramMb: number; diskGb: number;
-    gpus?: number; region?: string | null;
+    region?: string | null;
     // THE BURST-SPREAD PICK (reserveSpread): a customer create of an org with
     // schedBurstSpread on passes its BurstSpread here, and is placed by the
     // two-phase pick that counts this process's uncommitted placements in each
@@ -2035,8 +2039,8 @@ export async function placeReserved(row: { id: string; pool: string }, tx?: DBOr
 // request (caller will fall back / skip).
 export async function scheduleOnHost(
   hostId: string,
-  req: {
-    cpu: number; ramMb: number; diskGb: number; gpus?: number;
+  req: GpuAsk & {
+    cpu: number; ramMb: number; diskGb: number;
     minSecretPolicyV?: number;
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
@@ -2095,7 +2099,7 @@ export async function scheduleOnHost(
        -- by a source guard in hostHealthGate.test.ts.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND (gpu_total - gpu_allocated) >= ${gpus}${gpuTypeGate(gpus, req.gpuType, sql`${hosts.metadata}`)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(volRequirement(req))}
        AND ${guestKernelGate(req.guestKernel ?? null)}
@@ -2166,8 +2170,8 @@ export async function scheduleOnHost(
 // two concurrent callers can't both slip past a host that only fits one.
 // Returns true if the reservation was taken, false if the host can't fit it
 // (caller should 503 rather than overcommit). gpus defaults to 0.
-export type CapacityReservation = {
-    cpu: number; ramMb: number; diskGb: number; gpus?: number;
+export type CapacityReservation = GpuAsk & {
+    cpu: number; ramMb: number; diskGb: number;
     minSecretPolicyV?: number;
     // See schedule(): volume mounts need vol_v and the volumes' object store.
     minVolV?: number;
@@ -2247,7 +2251,7 @@ export function capacityReservationSQL(hostId: string, req: CapacityReservation,
             OR ((ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
                 AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()}))
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND (gpu_total - gpu_allocated) >= ${gpus}${gpuTypeGate(gpus, req.gpuType, sql`${hosts.metadata}`)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(volRequirement(req))}
        -- Explicit recovery maintenance is a stronger, durable host-wide

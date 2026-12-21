@@ -157,6 +157,9 @@ export interface SandboxSpec {
   ram_mb?:            number;
   disk_gb?:           number;
   gpus?:              number;      // default 0 — requires hosts with vfio-bound GPUs
+  /** Which model the GPUs are: a name such as `'h100'`, or a PCI id such as
+   *  `'10de:2330'`. Kept for every later start. Omitted = any. Only with `gpus`. */
+  gpu_type?:          string;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
   /** Alias of `env` for E2B compatibility. Both are merged. */

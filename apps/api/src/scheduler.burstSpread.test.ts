@@ -27,7 +27,7 @@ import { waitForWork } from './commandWake';
 import { inOrder } from './db/pipeline';
 
 const dialect = new PgDialect();
-const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
 const spreadOn = (s: BurstSpread) => ({ burstSpread: s });
 
 /** mulberry32: the same seed, the same draws. */
@@ -294,7 +294,7 @@ function seededRequests(seed: number, n: number): any[] {
   const pick = <T,>(xs: T[]): T => xs[Math.floor(r() * xs.length)]!;
   const maybe = <T,>(v: T): T | undefined => (r() < 0.4 ? v : undefined);
   return Array.from({ length: n }, () => ({
-    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1),
+    cpu: pick([1, 2, 4]), ramMb: pick([512, 4096]), diskGb: pick([5, 20]), gpus: maybe(1), gpuType: null,
     region: maybe(pick(['eu-west', 'ams'])), preferTemplateDir: maybe('kortix-computer'), preferTemplateId: maybe('tpl_1'),
     excludeHostIds: maybe(['ams-9']), family: maybe('zen4'), preferSnapshotName: maybe('snap-a'),
     requireS3Configured: maybe(true), minSecretPolicyV: maybe(3), minVolV: maybe(1), volFingerprint: maybe('fp'),

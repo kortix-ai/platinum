@@ -202,6 +202,8 @@ export function publicSandbox(s: any): Record<string, unknown> {
   };
   const gpus = pick('gpus');
   if (gpus) out.gpus = gpus;
+  const gpuType = pick('gpuType', 'gpu_type');
+  if (gpuType) out.gpu_type = gpuType;
   // Host pool: only for a sandbox that asked for one, so the common view is unchanged.
   const pool = pick('pool');
   if (pool) { out.pool = pool; out.placed_pool = pick('placedPool', 'placed_pool'); }
@@ -240,6 +242,8 @@ const create = defineCommand({
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
+    gpus: { type: 'string', description: 'GPUs (needs GPU access on the organization)' },
+    'gpu-type': { type: 'string', description: 'With --gpus: the GPU model, e.g. h100, l40s, rtx-4090, or a PCI id like 10de:2330; default: any' },
     region: { type: 'string', description: 'Region' },
     runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },
     worker: { type: 'string', description: "A cell's Worker: its folder under the org's storage prefix. Only with --runtime cell" },
@@ -267,6 +271,8 @@ const create = defineCommand({
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
+    if (args.gpus) body.gpus = Number(args.gpus);
+    if (args['gpu-type']) body.gpu_type = args['gpu-type'];
     if (args.region || ctx.region) body.region = args.region || ctx.region;
     if (args.runtime) body.runtime = args.runtime;
     if (args.worker) body.worker = args.worker;

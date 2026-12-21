@@ -60,6 +60,7 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
@@ -2001,6 +2002,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const overview = mergeRegionalOverview({
       hosts:     camelizeAll(hostRows as any[]).map(h => ({
         ...h,
+        gpus: hostGpus(h.metadata),
         publicRegion: publicRegionForDatacenter(h.region),
         controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',
         hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map(x => x.trim()).filter(Boolean),
