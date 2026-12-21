@@ -39,8 +39,9 @@ dbTest('denial evidence shares the count predicate, is bounded and opt-in, and n
     const sent: Alert[] = [];
     await run(pg, cfg, { post: async () => {}, raise: async (a) => { sent.push(...a); return true; } });
     const alert = sent.find((a) => a.key === 'user_denied');
-    expect(alert?.severity).toBe('critical');
-    return alert!;
+    if (!alert) throw new Error('missing user_denied alert');
+    expect(alert.severity).toBe('critical');
+    return alert;
   };
   await pg`DELETE FROM app_config WHERE key = ${flag}`;
   const off = await deliver();
@@ -50,11 +51,13 @@ dbTest('denial evidence shares the count predicate, is bounded and opt-in, and n
   const on = await deliver();
   expect(on.count).toBe(off.count);
   expect(on.message).toBe(off.message);
-  expect(on.denialEvidence).toHaveLength(5);
-  expect(on.denialEvidence![0]).toEqual({ category: 'no_capacity', status: 'error', resource: 'ram', pool: 'dedicated', fallback: 'any', count: 2 });
-  expect(on.denialEvidence!.map((e) => e.category)).toEqual(['no_capacity', 'denied', 'denied', 'exhausted', 'limit']);
-  expect(JSON.stringify(on.denialEvidence)).not.toContain(secret);
-  expect(Object.keys(on.denialEvidence![0]).sort()).toEqual(['category', 'count', 'fallback', 'pool', 'resource', 'status']);
+  const evidence = on.denialEvidence;
+  if (!evidence) throw new Error('missing denial evidence');
+  expect(evidence).toHaveLength(5);
+  expect(evidence[0]).toEqual({ category: 'no_capacity', status: 'error', resource: 'ram', pool: 'dedicated', fallback: 'any', count: 2 });
+  expect(evidence.map((e) => e.category)).toEqual(['no_capacity', 'denied', 'denied', 'exhausted', 'limit']);
+  expect(JSON.stringify(evidence)).not.toContain(secret);
+  expect(Object.keys(evidence[0]).sort()).toEqual(['category', 'count', 'fallback', 'pool', 'resource', 'status']);
   await pg`UPDATE app_config SET value = 'false'::jsonb WHERE key = ${flag}`;
   expect((await deliver()).denialEvidence).toBeUndefined();
   // Empty input does not manufacture evidence or an alert.

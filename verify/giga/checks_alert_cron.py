@@ -253,7 +253,9 @@ systemd-run --quiet --wait --pipe --collect -p WorkingDirectory="$WD" $EP \
 _DENIAL_EVIDENCE_TS = r"""
 import postgres from 'postgres';
 import { run, readConfig, type Alert } from './scripts/alert-cron';
-const pg = postgres(process.env.DATABASE_URL!, { max: 1 });
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error('DATABASE_URL is required');
+const pg = postgres(url, { max: 1 });
 const rollback = new Error('giga-denial-evidence-rollback');
 try {
   await pg.begin(async (sql) => {
