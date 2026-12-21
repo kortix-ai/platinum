@@ -384,7 +384,8 @@ describe('custom domains at the edge', () => {
     await pg.begin(async (tx) => {
       await tx`LOCK TABLE app_custom_domains IN ACCESS EXCLUSIVE MODE`;
       // Asked outside this transaction, which would see one frozen answer.
-      const blocked = async () => (await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%FROM app_custom_domains cd%'`)[0]!.n as number;
+      const blocked = async () => (await pg`SELECT count(DISTINCT pid)::int AS n FROM pg_locks WHERE relation = 'app_custom_domains'::regclass AND NOT granted
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)[0]!.n as number;
       // Far more names than the pool has connections, for longer than any read may take, and than it
       // takes the database client to send an unanswered read again (5 s).
       const asked: Promise<{ got: number | 'serve'; ms: number }>[] = [], certs: Promise<number>[] = [];

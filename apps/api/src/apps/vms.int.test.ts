@@ -243,6 +243,213 @@ describe('a VM that is not there when it is needed', () => {
   });
 });
 
+describe('which VM a visitor reaches', () => {
+  const fresh = () => Bun.sleep(1050); // past the route cache
+  const visits = async (slug: string, n: number) => {
+    const to = new Map<string, number>();
+    for (let i = 0; i < n; i++) { const r = await rig.visit(slug); const vm = r.status === 200 ? r.body.replace('sandbox ', '') : String(r.status); to.set(vm, (to.get(vm) ?? 0) + 1); }
+    return to;
+  };
+
+  dbTest('each of them gets its share; one that fails its check or is gone gets none', async () => {
+    const a = await live('x', 3);
+    const vms = await serving(a.id);
+    await fresh();
+    const all = await visits(a.slug, 90);
+    expect([...all.keys()].sort()).toEqual([...vms].sort());
+    for (const n of all.values()) expect(n).toBeGreaterThan(10);
+
+    await pg`UPDATE app_vms SET unhealthy_since = now() WHERE sandbox_id = ${vms[0]!}`;
+    await fresh();
+    expect([...(await visits(a.slug, 40)).keys()].sort()).toEqual([vms[1]!, vms[2]!].sort());
+    // Two of three fail: that is no longer one bad VM, and all of them are used.
+    await pg`UPDATE app_vms SET unhealthy_since = now() WHERE sandbox_id = ${vms[1]!}`;
+    await fresh();
+    expect((await visits(a.slug, 60)).size).toBe(3);
+    // One that is down is out, however the others are.
+    await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${vms[2]!}`;
+    await fresh();
+    expect([...(await visits(a.slug, 40)).keys()].sort()).toEqual([vms[0]!, vms[1]!].sort());
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${vms[2]!}`;
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vms[1]!}`;
+    await fresh();
+    expect([...(await visits(a.slug, 40)).keys()]).not.toContain(vms[1]!);
+    await remove(a.id);
+  });
+
+  dbTest('of several, none of which serves, no visitor is sent to the one the app\'s row still names', async () => {
+    const a = await live('x', 2), n = rig.seen.length;
+    const { current_sandbox_id: was } = await rig.app(a.id);
+    // Before anyone makes others: the worker is held.
+    const { TUNING } = await import('./worker');
+    TUNING.perProcess = 0;
+    await Bun.sleep(150);
+    await pg`UPDATE app_vms SET state = 'draining', drain_until = now() + interval '1 hour' WHERE app_id = ${a.id}`;
+    await Bun.sleep(1050);
+    expect([(await rig.visit(a.slug)).status, rig.seen.length - n]).toEqual([404, 0]);
+    const { refreshAppState } = await import('./state');
+    expect([(await rig.app(a.id)).current_sandbox_id, await refreshAppState(a.id)]).toEqual([was, 'degraded']);
+    await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE app_id = ${a.id}`;
+    TUNING.perProcess = 4;
+    await remove(a.id);
+  });
+
+  dbTest('a restart of both VMs answers every visitor', async () => {
+    const a = await live('x', 2);
+    const vms = await serving(a.id);
+    let going = true;
+    const got: string[] = [];
+    const visitor = (async () => { while (going) { got.push(String((await rig.visit(a.slug)).status)); await Bun.sleep(5); } })();
+    await rig.call('POST', `/${a.id}/restart`);
+    await rig.until('both to have been restarted', async () => {
+      await monitorPass();
+      return (await pg`SELECT count(DISTINCT sandbox_id)::int AS n FROM host_commands WHERE sandbox_id = ANY(${vms}) AND op = 'sandbox.start' AND status = 'done'`)[0]!.n === 2
+        && (await rows(a.id)).every((v) => v.health === 'healthy' && v.detail === null);
+    });
+    going = false; await visitor;
+    expect(got.length).toBeGreaterThan(20);
+    expect(got.filter((s) => s !== '200')).toEqual([]);
+    await remove(a.id);
+  });
+
+  dbTest('a release moves every visitor to its own VMs, and drops none', async () => {
+    const a = await live('v1', 2);
+    let going = true;
+    const got: { status: number; body: string }[] = [];
+    const visitor = (async () => { while (going) { got.push(await rig.visit(a.slug)); await Bun.sleep(5); } })();
+    const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+    expect((await rig.ended(d)).status).toBe('live');
+    const now = await serving(a.id);
+    going = false; await visitor;
+    expect(got.filter((r) => r.status !== 200)).toEqual([]);
+    await fresh();
+    expect([...(await visits(a.slug, 40)).keys()].sort()).toEqual([...now].sort());
+    await settled(a.id, 2);
+    await remove(a.id);
+  });
+});
+
+describe('the very next visitor', () => {
+  /** Every name of the app is warm: what is asked next is answered from what this process, and another, hold. */
+  const names = async (a: { id: string; slug: string }) => {
+    const { proxySandboxRequest } = await import('../sandboxProxy'), { appHost } = await import('../appDomain');
+    const own = `www-${rig.slug()}.example.com`;
+    await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at) VALUES (${`dom_${own}`}, ${a.id}, ${rig.org}, ${own}, 'token', 'verified', now())`;
+    const get = async (host: string) => { const r = await proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } })); return r.status === 200 ? (await r.text()).replace('sandbox ', '') : String(r.status); };
+    return { hosts: [appHost(a.slug), own], here: async (n: number) => {
+      const to = new Set<string>();
+      for (let i = 0; i < n; i++) for (const h of [appHost(a.slug), own]) to.add(await get(h));
+      return [...to].sort();
+    } };
+  };
+
+  dbTest('is sent to what serves now: after fewer VMs, a release, a VM that fails its check and one that is made again', async () => {
+    const { __setMonitorPlatformForTests } = await import('./monitor');
+    const a = await live('x', 3), n = await names(a);
+    const vms = await serving(a.id);
+    expect(await n.here(40)).toEqual([...vms].sort());
+    // Fewer. The write is waited for, and nothing else.
+    await want(a.id, 2); await monitorPass();
+    const two = await rig.until('one to drain', async () => { const s = await serving(a.id); return s.length === 2 && s; });
+    expect(await n.here(20)).toEqual([...two].sort());
+    // Sick for a minute.
+    const sick = two[1]!;
+    __setMonitorPlatformForTests({ probe: async (id: string) => (id === sick ? { kind: 'answered', status: 500 } : { kind: 'answered', status: 200 }) as any });
+    try {
+      await monitorPass();
+      expect(await n.here(20)).toEqual([two[0]!]);
+      // Gone: another in its place.
+      await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${sick}`;
+      __setMonitorPlatformForTests({ probe: async () => ({ kind: 'answered', status: 200 }) as any });
+      await monitorPass();
+      const now = await rig.until('another', async () => { const s = await serving(a.id); return s.length === 2 && s; });
+      expect(now).not.toContain(sick);
+      expect(await n.here(20)).toEqual([...now].sort());
+      // A release.
+      const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'y' } } })).body.deployment.id;
+      expect((await rig.ended(d)).status).toBe('live');
+      const next = await n.here(20);
+      expect(next).toEqual([...await serving(a.id)].sort());
+      expect(next.filter((v) => now.includes(v))).toEqual([]);
+    } finally { __setMonitorPlatformForTests(null); }
+    await remove(a.id);
+  });
+
+  for (const told of [true, false]) dbTest(`of another process ${told ? 'too, once it is told' : 'within a second, when nothing told it'}`, async () => {
+    const a = await live('x', 2), n = await names(a);
+    const p = Bun.spawn(['bun', `${import.meta.dir}/proxy.fixture.ts`, told ? 'told' : 'not told'], { env: { ...process.env }, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
+    const reader = p.stdout.getReader(); let buf = '';
+    const line = async (): Promise<string> => { for (;;) { const i = buf.indexOf('\n'); if (i >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); if (l.startsWith('@')) return l.slice(1); continue; } const r = await reader.read(); if (r.done) throw new Error('it ended'); buf += new TextDecoder().decode(r.value); } };
+    const there = async (k: number) => { p.stdin.write(JSON.stringify({ hosts: n.hosts, n: k }) + '\n'); p.stdin.flush(); return (JSON.parse(await line()) as string[]).map((v) => v.replace('sandbox ', '')).sort(); };
+    const { installAccessChangeWake } = await import('./accessChange');
+    try {
+      expect(await line()).toBe('ready');
+      if (told) installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: (channel, d) => void pg`SELECT pg_notify(${channel}, ${JSON.stringify({ from: 'here', d })})`.catch(() => {}) });
+      const was = await serving(a.id);
+      expect(await there(20)).toEqual([...was].sort());
+      await want(a.id, 1); await monitorPass();
+      const [left] = await rig.until('one', async () => { const s = await serving(a.id); return s.length === 1 && s; });
+      const from = Date.now();
+      await rig.until('it to follow', async () => (await there(10)).join() === left, 3000);
+      expect(Date.now() - from).toBeLessThan(told ? 500 : 1400);
+      expect(await there(20)).toEqual([left!]);
+    } finally { p.kill(); await p.exited; installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: () => {} }); }
+    await remove(a.id);
+  });
+});
+
+describe('by a hostname of the customer\'s own', () => {
+  const fresh = () => Bun.sleep(1050); // past the route cache
+  const named = async (id: string): Promise<string> => {
+    const host = `www-${rig.slug()}.example.com`;
+    await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at) VALUES (${`dom_${host}`}, ${id}, ${rig.org}, ${host}, 'token', 'verified', now())`;
+    return host;
+  };
+  const visit = async (host: string, init: RequestInit = {}) => {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const r = await proxySandboxRequest(new Request(`http://${host}/`, { ...init, headers: { host } }));
+    return { status: r.status, body: await r.text() };
+  };
+  const reached = async (host: string, n: number) => {
+    const to = new Set<string>();
+    for (let i = 0; i < n; i++) { const r = await visit(host); to.add(r.status === 200 ? r.body.replace('sandbox ', '') : String(r.status)); }
+    return [...to].sort();
+  };
+
+  dbTest('the same VMs answer as by the app\'s own name: each in turn, never one that fails its check', async () => {
+    const a = await live('x', 3);
+    const host = await named(a.id);
+    const vms = await serving(a.id);
+    expect(await reached(host, 60)).toEqual([...vms].sort());
+    await pg`UPDATE app_vms SET unhealthy_since = now() WHERE sandbox_id = ${vms[0]!}`;
+    await fresh();
+    expect(await reached(host, 40)).toEqual([vms[1]!, vms[2]!].sort());
+    await pg`UPDATE app_vms SET unhealthy_since = NULL WHERE sandbox_id = ${vms[0]!}`;
+    expect(new Set(rig.seen.slice(-40).map((v) => v.forwardedHost))).toEqual(new Set([host]));
+    await remove(a.id);
+  });
+
+  dbTest('it answers, and earns a certificate, for as long as one of the VMs is there', async () => {
+    const { customDomainTlsAllowed } = await import('../sandboxProxy');
+    const a = await live('x', 2);
+    const host = await named(a.id);
+    const [first, second] = await serving(a.id);
+    expect((await rig.app(a.id)).current_sandbox_id).toBe(first);
+    // The one the app's own row names is gone, and nothing has put that right yet.
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${first!}`;
+    await fresh();
+    expect(await reached(host, 10)).toEqual([second!]);
+    expect(await customDomainTlsAllowed(host)).toBe(true);
+    await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${second!}`;
+    await fresh();
+    expect((await visit(host)).status).toBe(404);
+    expect(await customDomainTlsAllowed(host)).toBe(false);
+    await pg`UPDATE sandboxes SET deleted_at = NULL WHERE id = ANY(${[first!, second!]})`;
+
+    await remove(a.id);
+  });
+});
+
 describe('a worker that comes late', () => {
   dbTest('stalled past its lease, to a release that was cancelled and given back: it makes neither a row nor a VM', async () => {
     const a = await live('v1', 2);
@@ -368,6 +575,44 @@ describe('many VMs to look at', () => {
     try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
     expect([seen.size, most]).toEqual([15, HEALTH.width]);
     for (const a of all) { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); }
+  });
+});
+
+describe('several VMs that sleep when idle', () => {
+  dbTest('a visit wakes the one it is sent to, whichever that is; the app sleeps when all of them do', async () => {
+    const { routeCache } = await import('../previewRouteCache');
+    const a = await rig.create('web:1', 'x', { sleep_after_minutes: 5 });
+    await rig.ended(a.d); await want(a.id, 2); await monitorPass(); await settled(a.id, 2); await monitorPass();
+    const vms = await serving(a.id), named = (await rig.app(a.id)).current_sandbox_id, other = vms.find((v) => v !== named)!;
+    const asleep = async (...of: string[]) => { await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ANY(${of})`; await monitorPass(); routeCache.clear(); };
+    const shown = async () => { const v = (await rig.call('GET', `/${a.id}`)).body; return [v.state, v.health]; };
+    // One of them, and it is the one the app's row names: the other answers, and nobody is woken.
+    await asleep(named);
+    expect(await shown()).toEqual(['running', 'healthy']);
+    expect((await rig.visit(a.slug)).body).toBe(`sandbox ${other}`);
+    expect((await rig.vms()).find((v) => v.id === named).state).toBe('stopped');
+    // Both.
+    await asleep(...vms);
+    expect(await shown()).toEqual(['sleeping', 'sleeping']);
+    const real = Math.random, woken = new Set<string>();
+    try {
+      for (const i of [0, 1]) {
+        await asleep(...vms);
+        Math.random = () => (new Error().stack!.includes('spread.ts') ? (i + 0.5) / 2 : real());
+        const r = await rig.visit(a.slug);
+        expect(r.status).toBe(200);
+        woken.add(r.body.replace('sandbox ', ''));
+      }
+    } finally { Math.random = real; }
+    expect([...woken].sort()).toEqual([...vms].sort());
+    expect((await shown())[0]).toBe('running');
+    // Not one that no longer serves, nor any of a stopped app.
+    await asleep(...vms);
+    await pg`UPDATE app_vms SET state = 'draining', drain_until = now() + interval '1 hour' WHERE sandbox_id = ${other}`;
+    expect((await rig.resume(other)).status).toBeGreaterThanOrEqual(400);
+    await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE sandbox_id = ${other}`;
+    expect((await rig.resume(other)).status).toBeLessThan(400);
+    await remove(a.id);
   });
 });
 

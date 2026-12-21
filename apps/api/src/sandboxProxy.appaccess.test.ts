@@ -16,6 +16,8 @@ let queries = 0;
 let down = false;
 /** Set: the next query reads the row, then waits here before it answers (or fails). */
 let hold: Promise<void> | null = null;
+/** Set: runs while each query is under way. */
+let during: (() => void) | null = null;
 const real = await import('./db/client');
 mock.module('./db/client', () => ({
   ...real,
@@ -25,6 +27,7 @@ mock.module('./db/client', () => ({
     const read = { ...row }, fails = down;
     const wait = hold; hold = null;
     await wait;
+    during?.();
     if (fails) throw new Error('write CONNECT_TIMEOUT');
     // public_ip null: a visitor who is let in gets 503 not-placed, and nothing is dialled.
     return [{ sbx_id: 'sbx_01TESTAAAAAAAAAAAAAAAAAAAA', public_ip: null, state: 'running', internal_ip: null, org_id: 'org_a', user_id: null,
@@ -53,7 +56,7 @@ async function visit(): Promise<string> {
 const OPEN = { access_mode: 'public', access_secret_enc: null };
 const SHUT = { access_mode: 'token', access_secret_enc: encrypt(['made', 'up', 'token'].join('-')) };
 
-beforeEach(() => { evictAppRoute(APP, 'test'); row = OPEN; down = false; hold = null; });
+beforeEach(() => { evictAppRoute(APP, 'test'); row = OPEN; down = false; hold = null; during = null; });
 
 test('a lookup that began before the change is neither joined nor cached after it', async () => {
   let answer!: () => void;
@@ -68,9 +71,31 @@ test('a lookup that began before the change is neither joined nor cached after i
   expect(queries).toBe(before + 2);
   evictAppRoute(APP, 'test');                      // an empty cache for the early one to fill
   answer();
-  expect(await early).toBe('in');                  // it arrived before the change
-  // Not cached: what it read does not serve the next visitor.
+  expect(await early).toBe('out');                 // what it read is out of date: it read again
+  // Nor is the first read cached for the next visitor.
   expect(await visit()).toBe('out');
+});
+
+test('changed while a lookup that knew the app as public still runs, and then no database: nobody is let in by what was known', async () => {
+  expect(await visit()).toBe('in');
+  expire();
+  let answer!: () => void;
+  hold = new Promise((r) => { answer = r; });
+  const before = queries, running = visit();
+  while (queries === before) await Bun.sleep(1);
+  row = SHUT; evictAppRoute(APP, 'test'); down = true;
+  answer();                                        // this read worked, and is out of date; the next one fails
+  expect(await running).toBe('unavailable');
+  expect(queries).toBe(before + 2);
+});
+
+test('changed each time it is read: nobody is let in by a rule that no longer was one', async () => {
+  during = () => evictAppRoute(APP, 'test');
+  const before = queries;
+  expect(await visit()).toBe('unavailable');
+  expect(queries).toBe(before + 4);
+  during = null;
+  expect(await visit()).toBe('in');
 });
 
 /** Age the cached route, so the next visitor's request asks the database. */

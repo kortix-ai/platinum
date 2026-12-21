@@ -197,6 +197,42 @@ dbTest('a slug kept in capitals routes: a host name has no case', async () => {
   } finally { await pg!`UPDATE apps SET slug = ${SLUG} WHERE id = ${VICTIM.app}`; }
 });
 
+// ── 3b. what each claimant has does not decide who is seen ────────────────
+dbTest('two live claimants route nowhere, however many VMs one of them has; a VM of another org is no VM of the app', async () => {
+  await pg!`DROP INDEX apps_live_slug_uniq`;
+  const extra: string[] = [];
+  try {
+    await pg!`UPDATE apps SET deleted_at = NULL WHERE id = ${ATTACKER.app}`;
+    const [tpl] = made.tpls, [host] = made.hosts;
+    await pg!`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) VALUES (${`avm_a0_${P}`}, ${ATTACKER.app}, 'dpl_x', ${ATTACKER.sbx}, 'serving')`;
+    for (let i = 1; i < 45; i++) {
+      const sbx = await makeSandbox(pg!, { orgId: ATTACKER.org, templateId: tpl!, hostId: host! }, { state: 'running' });
+      extra.push(sbx); made.sbxs.push(sbx);
+      await pg!`INSERT INTO app_vms (id, app_id, deployment_id, sandbox_id, state) VALUES (${`avm_a${i}_${P}`}, ${ATTACKER.app}, 'dpl_x', ${sbx}, 'serving')`;
+    }
+    await Bun.sleep(1100);
+    expect((await resolveViaCP()).refused?.status).toBe(404);
+
+    // One of them with nothing that runs is no claimant.
+    await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ANY(${[ATTACKER.sbx, ...extra]})`;
+    await Bun.sleep(1100);
+    expect((await resolveViaCP()).hint.orgId).toBe(VICTIM.org);
+    await pg!`UPDATE sandboxes SET deleted_at = NULL WHERE id = ${ATTACKER.sbx}`;
+    await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
+
+    // The app's row names a VM of somebody else.
+    await pg!`UPDATE apps SET current_sandbox_id = ${ATTACKER.sbx} WHERE id = ${VICTIM.app}`;
+    await Bun.sleep(1100);
+    expect((await resolveViaCP()).refused?.status).toBe(404);
+  } finally {
+    await pg!`UPDATE apps SET deleted_at = now() WHERE id = ${ATTACKER.app}`;
+    await pg!`UPDATE apps SET current_sandbox_id = ${VICTIM.sbx} WHERE id = ${VICTIM.app}`;
+    await pg!`DELETE FROM app_vms WHERE app_id = ${ATTACKER.app}`;
+    await pg!`CREATE UNIQUE INDEX apps_live_slug_uniq ON apps (lower(slug)) WHERE deleted_at IS NULL`;
+    await Bun.sleep(1100);
+  }
+});
+
 // ── 4. the feature flag gates routing, not only the /v1/apps API ──────────
 dbTest('with flags.apps_enabled off an app host routes nowhere, even with one live claimant', async () => {
   try {

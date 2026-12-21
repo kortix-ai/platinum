@@ -1,7 +1,7 @@
 import { reserveRequest } from './requestMeter';
 import type { RequestReservation } from './requestBuffer';
 import { createBackpressuredWriter } from './socketWrite';
-import { acquireProxyResponse, acquireProxyWebSocket, acquireStaticStream, ProxyAdmissionRefused } from './proxyAdmission';
+import { acquireProxyResponse, acquireProxyWebSocket, acquireStaticStream, openTo, ProxyAdmissionRefused } from './proxyAdmission';
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from '../../edge/src/guestWebSocket';
 import { createWsBudget, rateLimitedBudgetLog, WS_BUDGET_CEILING_BYTES, type WsBudget } from '../../edge/src/wsBudget';
 import { appAuthority, appsDomain } from './appDomain';
@@ -63,8 +63,10 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
+import { ROUTES_BY_HOSTNAME, ROUTES_BY_SLUG } from './apps/routeSql';
+import { eligible, pick } from './apps/spread';
 import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
-import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRouteKey, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgetRouteKey, forgottenSince, routeCache, routeQueries, routeReadSeq, routeShortId, routeShortIds, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { serveStaticSite, type StaticSiteRoute } from './apps/siteServe';
@@ -137,8 +139,8 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 
 // ── EXPERIMENTAL on-demand apps (flags.apps_enabled) ────────────────────────
 // An app has a STABLE URL `<slug>.<apps domain>` (appDomain.ts) that resolves to whichever
-// sandbox is currently live for the app (apps.current_sandbox_id) — so a
-// blue-green redeploy flips the VM without changing the URL. This is the ONLY
+// sandboxes serve the app now (app_vms) — so a blue-green redeploy flips the
+// VMs without changing the URL. Of several, each request goes to one (apps/spread.ts). This is the ONLY
 // net-new routing piece: we resolve slug → current sandbox, then reuse the
 // exact same buildRouteHint + forward/WS path below. The edge is UNCHANGED (it
 // just receives a valid signed hint). Fires only under the apps domain, so no
@@ -170,7 +172,7 @@ function edgeHostForApp(route: RouteRow): string {
   return `${port}-${shortId}.${sbxDomainValue() || 'aec.local'}`;
 }
 
-// Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
+// Resolve <slug> → a sandbox that serves the app now, as a RouteRow. One query,
 // same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
 // so the edge forwards to the right in-guest port regardless of what the VM
 // registered. Returns null when the app/slug is unknown or has no live VM yet.
@@ -184,14 +186,18 @@ async function lookupAppRoute(slug: string, missKey?: string): Promise<RouteRow 
   if (!cfgBool(K.APPS_ENABLED)) return null;
   const key = appRouteKey(slug);
   const c = routeCache.get(key);
-  const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
-  return row && !appsEnabled(row.orgId) ? null : row;
+  const row: RouteRow | null = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryAppRoute(slug, key, c));
+  if (!row || !appsEnabled(row.orgId)) return null;
+  return oneOf(row);
 }
 
-async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined): Promise<RouteQueryResult> {
+/** The VM of an app a request goes to: the only one, or one of several. */
+const oneOf = (row: RouteRow): RouteRow => (row.vms ? pick(row.vms, openTo) : row);
+
+async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | undefined, again = 3): Promise<RouteQueryResult> {
   const now = Date.now();
   const readSeq = routeReadSeq();
-  // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
+  // Every claimant's rows, not the first, so an ambiguous slug is DETECTABLE rather than silently
   // resolved. `apps` used to be unique only on (org_id, slug) — per-org, not
   // global (see apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries
   // no org, so two orgs could both own `myapp` and `myapp.apps.<domain>` had to
@@ -213,34 +219,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // this is the backstop, not the rule.
   let rows: any;
   try {
-    // No s.metadata: an app route's exposure is fixed below, so nothing reads it.
-    // The sandbox is a LEFT JOIN only so that a static release (no VM) is a row; the
-    // WHERE keeps the inner join's rule for every other app: a claimant counts only
-    // with a live sandbox.
-    rows = await sql`
-      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-             s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
-             s.exposed_ports AS exposed_ports,
-             (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-             s.deleted_at AS deleted_at,
-             -- The live release's own port: an edited app.port is the next release's.
-             COALESCE((d.config->>'port')::int, a.port) AS app_port,
-             (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
-             a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
-             a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
-             CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
-             COALESCE((d.source->>'spa')::boolean, false) AS spa
-        FROM apps a
-        LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
-        LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
-        LEFT JOIN hosts h ON h.id = s.host_id
-        LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
-       WHERE lower(a.slug) = lower(${slug}) AND a.deleted_at IS NULL
-         AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
-              -- A VM stops when its org is archived; files have nothing to stop, so the route does.
-              AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
-       LIMIT 2
-    `;
+    rows = await sql(ROUTES_BY_SLUG, slug);
   } catch (e) {
     // An app last known to be public keeps serving, as a sandbox route does: it is
     // the public face of a customer's deployment, and a DB stall must not take it
@@ -254,12 +233,12 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     // notification, stays open there until the database answers, and for at most
     // ROUTE_STALE_MAX_MS after that process last read it as public.
     const last = c?.row;
-    if (last?.appAccess?.mode === 'public' && !forgottenSince(last.appAccess.appId, readSeq) && !forgottenSince(routeShortId(last.sbxId), readSeq)) {
+    if (last?.appAccess?.mode === 'public' && !forgottenSince(last.appAccess.appId, readSeq) && !routeShortIds(last).some((id) => forgottenSince(id, readSeq))) {
       return { row: serveStaleRoute(key, c, e), miss: false };
     }
     throw new RouteUnavailableError(`${key}: ${(e as any)?.message ?? e}`);
   }
-  // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
+  // A VM that is there is asked for before the LIMIT, not as an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
   // whose sandbox was deleted still holds a row here — its app row outlives the
   // VM, and org soft-delete writes org_tombstones without touching `apps` — so
@@ -267,26 +246,35 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   // down the one tenant who did nothing wrong. Refusing on a genuine two-live-
   // claimant tie is the security property; refusing because of a dead row is
   // just an outage.
-  if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
-    console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
+  if (rows.some((r: any) => r.app_id !== rows[0].app_id)) {
+    console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by more than one app; routing nowhere until it is resolved`);
     cacheRoute(key, { row: null, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
     return { row: null, miss: false };
   }
-  const r = rows[0] as any;
-  const row = r ? visitorRouteOf(r, appAuthority(slug)) : null;
+  const row = overVms((rows as any[]).map((r) => ({ ...appVisitOf(r), publicHost: appAuthority(slug) })));
+  // What serves it, or who may open it, changed while this was being read: read again, as for a custom domain. The
+  // route from before is not taken along: the next read could not tell that it was forgotten, and would fall back to it.
+  if (forgottenSince(key, readSeq) || (row && (routeShortIds(row).some((id) => forgottenSince(id, readSeq)) || forgottenSince(row.appAccess!.appId, readSeq)))) {
+    if (!again) throw new RouteUnavailableError(`${key}: changed each time it was read`);
+    return queryAppRoute(slug, key, undefined, again - 1);
+  }
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
-  return { row, miss: !r };
+  return { row, miss: !row };
 }
 
 /**
- * An app's route for a visitor at `host`. The app's own gate is in it (appAccess), or it would not run on that
- * hostname; appRouteOf leaves it out, as probeAppVm's health check is not a visitor.
+ * A VM, or a static site, as a visitor of its app reaches it, whatever name they came by: with the app's gate.
+ * appRouteOf leaves that out: probeAppVm's health check is not a visitor.
  */
-function visitorRouteOf(r: any, host: string): RouteRow {
-  return {
-    ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: host, appAccess: appAccessOf(r),
-    ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.app_org_id, spa: r.spa === true } } : {}),
-  };
+const appVisitOf = (r: any) => ({
+  ...appRouteOf(r, Number(r.app_port)), well: r.well === true, stopped: r.app_stopped === true, appAccess: appAccessOf(r),
+  ...(r.site_id ? { sbxId: '', staticSite: { siteId: r.site_id, orgId: r.org_id, spa: r.spa === true } } : {}),
+});
+
+/** One route for the VMs that serve an app: to the only one, or to each it may choose from; null for none. */
+function overVms(all: (RouteRow & { well: boolean })[]): RouteRow | null {
+  const vms = eligible(all);
+  return vms.length > 1 ? { ...vms[0]!, vms } : vms[0] ?? null;
 }
 
 // A VM as an app serves from it: one fixed port, public (apps are public by
@@ -350,7 +338,7 @@ async function lookupCustomDomainRoute(hostname: string, missKey?: string): Prom
   const key = customKey(hostname);
   const c = routeCache.get(key);
   const row = c && c.until > Date.now() ? c.row : await budgetedRouteQuery(key, missKey, () => queryCustomDomainRoute(hostname, key));
-  return row && !appsEnabled(row.orgId) ? null : row;
+  return row && appsEnabled(row.orgId) ? oneOf(row) : null;
 }
 
 /**
@@ -369,7 +357,7 @@ async function queryCustomDomainRoute(hostname: string, key: string): Promise<Ro
     // As old as a cached one may get before it even arrived: it may be from before a delete.
     if (Date.now() - now >= ROUTE_CACHE_TTL_MS) break;
     // The hostname, its VM or who may open the app changed while this was being read: read again.
-    if (forgottenSince(key, readSeq) || (row && (forgottenSince(routeShortId(row.sbxId), readSeq) || forgottenSince(row.appAccess!.appId, readSeq)))) continue;
+    if (forgottenSince(key, readSeq) || (row && (routeShortIds(row).some((id) => forgottenSince(id, readSeq)) || forgottenSince(row.appAccess!.appId, readSeq)))) continue;
     cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
     return { row, miss: !row };
   }
@@ -377,31 +365,9 @@ async function queryCustomDomainRoute(hostname: string, key: string): Promise<Ro
 }
 
 async function readCustomDomainRoute(hostname: string): Promise<RouteRow | null> {
-  // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq).
-  const [r] = await readDomains((tx) => tx`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, COALESCE(s.org_id, a.org_id) AS org_id, s.created_by AS user_id,
-           (COALESCE(o.metadata->>'internal', '') = 'true') AS internal_org,
-           s.deleted_at AS deleted_at,
-           COALESCE((d.config->>'port')::int, a.port) AS app_port,
-           (a.stopped_at IS NOT NULL) AS app_stopped, a.sleep_after_minutes AS app_sleep,
-           a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
-           a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls,
-           CASE WHEN s.id IS NULL THEN d.site_id END AS site_id,
-           COALESCE((d.source->>'spa')::boolean, false) AS spa
-      FROM app_custom_domains cd
-      JOIN apps a ON a.id = cd.app_id AND a.org_id = cd.org_id AND a.deleted_at IS NULL
-      LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
-      LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
-      LEFT JOIN hosts h ON h.id = s.host_id
-      LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
-     WHERE cd.hostname = ${hostname} AND cd.status IN ('verified', 'active')
-       -- A live VM or a static site, as in queryAppRoute.
-       AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
-     LIMIT 1
-  `);
-  return r ? { ...visitorRouteOf(r, hostname), customHost: hostname } : null;
+  // At most one verified or active row per hostname (app_custom_domains_verified_hostname_uniq), so one app.
+  const rows = await readDomains((tx) => tx(ROUTES_BY_HOSTNAME, hostname));
+  return overVms(rows.map((r) => ({ ...appVisitOf(r), publicHost: hostname, customHost: hostname })));
 }
 
 /**
@@ -564,6 +530,8 @@ type RouteRow = {
   publicHost?: string;
   /** App routes: who may open it (apps/access.ts), judged before anything is forwarded. */
   appAccess?: AppAccess;
+  /** App routes: the VMs one of which each request goes to, when there is more than one (lookupAppRoute). */
+  vms?: RouteRow[];
   /** Custom-domain routes: the hostname. Its sockets are held to it as well as to the app's rule. */
   customHost?: string;
   /** App routes: the live release is a static site, served by this process (no VM, no edge). */

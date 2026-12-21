@@ -108,3 +108,31 @@ def several_vms(ctx):
         left = _serving(ctx, a["id"], 1)
         if left[0] not in new:
             raise Fail(f"wanting one VM again left {left}, none of {new}")
+
+
+@check("apps.vms_share_visitors", "lifecycle", kind="correctness", cost="light", serial=True)
+def vms_share_visitors(ctx):
+    """The visitors of an app on two VMs are answered by both, and once one is lost by the other alone."""
+    with apps_on(ctx) as apps:
+        a, vms = _two(ctx, apps)
+        for vm in vms:
+            ctx.exec(vm, f"echo {vm} > /usr/share/nginx/html/index.html")
+        time.sleep(2)  # a route is kept for a second
+
+        def answers(n):
+            got = [apps.visit(a) for _ in range(n)]
+            bad = [g for g in got if g[0] != 200]
+            if bad:
+                raise Fail(f"{len(bad)} of {n} visits were not answered: {bad[:3]}")
+            return [body.strip() for _, body in got]
+        got = answers(60)
+        share = {vm: got.count(vm) for vm in vms}
+        ctx.metric("apps_smaller_share_pct", round(100 * min(share.values()) / len(got)))
+        if set(got) != set(vms) or min(share.values()) < 10:
+            raise Fail(f"60 visits went to {share} (others: {sorted(set(got) - set(vms))})")
+        code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vms[0]}", retry_503=False)
+        if code not in (200, 202, 204):
+            raise Fail(f"DELETE /v1/sandboxes/{vms[0]} -> HTTP {code}: {str(b)[:160]}")
+        time.sleep(2)
+        if vms[0] in answers(20):
+            raise Fail(f"a visitor was sent to {vms[0]} after it was deleted")

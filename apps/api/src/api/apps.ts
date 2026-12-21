@@ -43,6 +43,7 @@ import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeS
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
+import { vmStates } from '../apps/serving';
 import { vmsOf } from '../apps/vms';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
@@ -246,18 +247,17 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
 /**
  * The state and health of each app that sleeps when idle, from its VM as it is
  * now: the stored state is the last health pass's, and a VM falls asleep or is
- * woken between two. One read for all of them. Asleep while it wakes.
+ * woken between two. Of several VMs, all of them. Asleep while it wakes.
  */
 async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise<Map<string, { state: AppState; health: string }>> {
   const may = rows.filter((a) => sleepMinutesOf(a) > 0 && !a.stoppedAt && a.currentSandboxId && a.state !== 'deploying'
     && health.get(a.id)?.health !== 'unhealthy' && !health.get(a.id)?.restarting);
   if (!may.length) return new Map();
-  const vms = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
-    .where(and(inArray(sandboxes.id, may.map((a) => a.currentSandboxId!)), isNull(sandboxes.deletedAt))).limit(may.length);
-  const vm = new Map(vms.map((v) => [v.id, v.state]));
+  const vms = await vmStates(may);
   const out = new Map<string, { state: AppState; health: string }>();
   for (const a of may) {
-    const s = vm.get(a.currentSandboxId!);
+    // All its VMs sleep; one that is up, or coming up, is an app that answers.
+    const of = vms.get(a.id) ?? [], s = of.length && of.every((v) => v === 'stopped') ? 'stopped' : of.includes('running') ? 'running' : null;
     if (s === 'stopped') out.set(a.id, { state: 'sleeping', health: 'sleeping' });
     else if (s === 'running' && (a.state === 'sleeping' || health.get(a.id)?.health === 'sleeping')) {
       // Just woken: nothing has asked it for its health yet.

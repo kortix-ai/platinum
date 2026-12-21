@@ -20,7 +20,10 @@
 export const ROUTE_CACHE_TTL_MS = 1000;
 export const ROUTE_CACHE_MAX_ENTRIES = 50_000;
 
-export type CachedRoute = { sbxId: string; appAccess?: { appId: string } };
+/** `vms`: an app's route to more than one VM, all of which it is cached for. */
+export type CachedRoute = { sbxId: string; appAccess?: { appId: string }; vms?: { sbxId: string }[] };
+/** The short ids of every VM a route may send to. None for a static site's (sbxId ''): only its app or its key can make it stale. */
+export const routeShortIds = (row: CachedRoute): string[] => (row.vms ?? [row]).filter((v) => v.sbxId).map((v) => routeShortId(v.sbxId));
 export type RouteCacheEntry<R extends CachedRoute = CachedRoute> = { row: R | null; until: number };
 
 /** What a custom domain's key begins with. */
@@ -35,7 +38,7 @@ export const routeCache = new Map<string, RouteCacheEntry<any>>();
  */
 export const routeQueries = new Map<string, Promise<any>>();
 
-/** The `app:` and `custom:` keys that resolved to each sandbox, so a forget reaches them without a scan. */
+/** The `app:` and `custom:` keys cached for each sandbox, so a forget reaches them without a scan. A key is here exactly while its route is cached (dropKey), so nothing else bounds it. */
 const appKeysBySandbox = new Map<string, Set<string>>();
 /** Each forget's place in order. A counter, not a clock: two in one millisecond still order. */
 let forgets = 0;
@@ -66,19 +69,17 @@ export function forgottenSince(id: string, readSeq: number): boolean {
  */
 export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: number): void {
   const isApp = key.startsWith('app:') || key.startsWith(CUSTOM);
-  // A static site's route has no sandbox (sbxId ''): only its app or its key can make it stale.
-  const shortId = value.row?.sbxId ? routeShortId(value.row.sbxId) : isApp ? null : key;
+  const shortIds = value.row ? routeShortIds(value.row) : isApp ? [] : [key];
   const appId = (value.row as CachedRoute | null)?.appAccess?.appId;
   if (readSeq !== undefined) {
-    if (shortId !== null && forgottenSince(shortId, readSeq)) return;
+    if (shortIds.some((id) => forgottenSince(id, readSeq))) return;
     if (isApp && forgottenSince(key, readSeq)) return;
     if (appId !== undefined && forgottenSince(appId, readSeq)) return;
     if (!value.row && key.startsWith(CUSTOM) && forgottenSince(CUSTOM, readSeq)) return;
   }
   dropKey(key);
   routeCache.set(key, value);
-  if (isApp && shortId !== null) {
-    if (appKeysBySandbox.size >= ROUTE_CACHE_MAX_ENTRIES) appKeysBySandbox.clear();
+  if (isApp) for (const shortId of shortIds) {
     let keys = appKeysBySandbox.get(shortId);
     if (!keys) appKeysBySandbox.set(shortId, keys = new Set());
     keys.add(key);
@@ -90,15 +91,18 @@ export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: n
   }
 }
 
-/** Remove an entry, and an app key's place in the index of its sandbox. */
+/** Remove a cached route, and an app key's place in the index of each of its sandboxes. */
 function dropKey(key: string): void {
   const row = routeCache.get(key)?.row as CachedRoute | null | undefined;
   routeCache.delete(key);
   if (!row) return;
-  const shortId = routeShortId(row.sbxId);
-  const keys = appKeysBySandbox.get(shortId);
-  if (keys?.delete(key) && keys.size === 0) appKeysBySandbox.delete(shortId);
+  for (const shortId of routeShortIds(row)) {
+    const keys = appKeysBySandbox.get(shortId);
+    if (keys?.delete(key) && keys.size === 0) appKeysBySandbox.delete(shortId);
+  }
 }
+/** Sandboxes that app keys are indexed for (tests). */
+export const __indexedSandboxes = (): number => appKeysBySandbox.size;
 /** App keys indexed for a sandbox (tests). */
 export const __appKeysOf = (sbxId: string): string[] => [...appKeysBySandbox.get(routeShortId(sbxId)) ?? []];
 
@@ -110,14 +114,7 @@ export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
   const shortId = routeShortId(sbxId);
   routeCache.delete(shortId);
   routeQueries.delete(shortId);
-  const apps = appKeysBySandbox.get(shortId);
-  if (apps) {
-    for (const key of apps) {
-      const e = routeCache.get(key);
-      if (e?.row && routeShortId(e.row.sbxId) === shortId) routeCache.delete(key);
-    }
-    appKeysBySandbox.delete(shortId);
-  }
+  for (const key of [...appKeysBySandbox.get(shortId) ?? []]) dropKey(key);
   markForgotten(shortId, now);
 }
 

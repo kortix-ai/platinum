@@ -10,8 +10,9 @@ import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { transitionSandboxState } from '../sandboxState';
 import { appOfVm } from './platform';
-import { apps } from './schema';
+import { appRuntime, appVms, apps } from './schema';
 import type { AppRow } from './state';
+import { servesApp } from './serving';
 
 /** Minutes the app's VM may idle before it sleeps; 0 = always on. */
 export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
@@ -35,13 +36,19 @@ export type AppWake = {
 export async function appWake(s: Parameters<typeof appOfVm>[0]): Promise<AppWake | 'refused' | null> {
   const appId = await appOfVm(s);
   if (!appId) return null;
-  const mayWake = and(
-    eq(apps.id, appId), eq(apps.currentSandboxId, s.id),
-    isNull(apps.deletedAt), isNull(apps.stoppedAt), gt(apps.sleepAfterMinutes, 0),
-  )!;
+  const mayWake = and(eq(apps.id, appId), isNull(apps.deletedAt), isNull(apps.stoppedAt), gt(apps.sleepAfterMinutes, 0))!;
+  const serves = and(mayWake, servesApp(sql`${s.id}`))!;
   const wake: AppWake = {
-    claim: () => (appsEnabled(s.orgId) ? sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${mayWake})` : sql`false`),
-    stands: async () => appsEnabled(s.orgId) && (await dbGlobal.select({ id: apps.id }).from(apps).where(mayWake).limit(1)).length === 1,
+    claim: () => (appsEnabled(s.orgId) ? sql`EXISTS (SELECT 1 FROM ${apps} WHERE ${serves})` : sql`false`),
+    stands: async () => {
+      if (!appsEnabled(s.orgId)) return false;
+      const [a] = await dbGlobal.select({ deployment: apps.currentDeploymentId, vm: apps.currentSandboxId }).from(apps).where(mayWake).limit(1);
+      if (!a) return false;
+      // Of several VMs their own rows say which serve, and those are here, not where apps are written.
+      const [row] = await db.select({ deployment: appVms.deploymentId, state: appVms.state }).from(appVms).innerJoin(appRuntime, and(eq(appRuntime.appId, appVms.appId), eq(appRuntime.perVm, true)))
+        .where(and(eq(appVms.appId, appId), eq(appVms.sandboxId, s.id))).limit(1);
+      return row ? row.state === 'serving' && row.deployment === a.deployment : a.vm === s.id;
+    },
   };
   return await wake.stands() ? wake : 'refused';
 }
