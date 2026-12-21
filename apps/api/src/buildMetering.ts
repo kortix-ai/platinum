@@ -16,7 +16,8 @@
 // forgiven: platform faults, retried attempts (a retry reuses the command, and
 // only the last attempt's picked_at..finished window is billed), a build whose
 // command was never claimed (picked_at NULL → nothing ran → nothing to bill),
-// dedup/adopt and global templates.
+// dedup/adopt and global templates, and the first rebuild of an image a guest
+// contract raise causes (contractRebuild.ts).
 //
 // Idempotent on the command id across ALL three callers: the billing_events id
 // and every outbox key derive from it, so whichever of ratify / cancel / stall
@@ -38,6 +39,7 @@ import { shipKeys } from './billingSettlementShip';
 import { debitScope, meterPrice, recordCharge } from './meterCharge';
 import { isBuildProducingOp } from './buildOps';
 import { isTenantBuildFault } from './buildRetry';
+import { buildIsOnUs } from './contractRebuild';
 
 const METER_ATTEMPTS = 4;
 const METER_BACKOFF_MS = [250, 1_000, 4_000];
@@ -70,6 +72,7 @@ export async function meterTemplateBuild(b: {
   let keys: string[] = [];
   for (let attempt = 1; ; attempt++) {
     try {
+      if (await buildIsOnUs(b.templateId)) return;
       // Inside the retry: an enforcement lookup that fails (debitEnabledFor
       // throws rather than forgive) is retried like the write.
       const enforced = await debitScope([charge.orgId], 'build-billing');
