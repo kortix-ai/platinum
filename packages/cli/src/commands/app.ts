@@ -81,7 +81,35 @@ const RUNTIME_ARGS = {
   secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
   'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
+
+/**
+ * Create an app and queue its first release from what `source` makes.
+ *
+ * A protected app is created empty, and `source` is not even called before the
+ * answer shows the rule: an API from before access rules ignores them, and
+ * would put the app online for anyone. An app whose first release could not be
+ * queued is deleted again; it never ran.
+ */
+async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
+  if (settings.access_secret === undefined) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  const app = await ctx.client.post('/v1/apps', settings);
+  try {
+    if (app.access_mode !== settings.access_mode || app.has_access_secret !== true) {
+      throw new CliError('this server does not support --access, so nothing was deployed', 'update the server, or leave --access out for an app anyone can open');
+    }
+    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
+    return { ...app, deployment: r.deployment };
+  } catch (e: any) {
+    await ctx.client.del(`/v1/apps/${app.id}`).catch(() => {
+      throw new CliError(`${e?.message ?? e}; the app was created empty and could not be removed`, `to remove it: pt app rm ${app.id}`);
+    });
+    throw e;
+  }
+}
+
 const create = defineCommand({
   meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
@@ -95,13 +123,14 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
-    const r = await ctx.client.post('/v1/apps', checkSettings({ slug: args.slug, source, ...settingsOf(args) }));
+    const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
+    const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'access', 'access-secret'] as const;
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. The settings are what
  *  its platinum.toml says and the flags say over it; a later deploy changes what differs in the app, in the one release. */
@@ -115,18 +144,23 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const settings = settingsOf(args, file.env);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
+    // Left empty by a first deploy that was interrupted.
+    const empty = app.source?.kind === 'image' && !app.source.image;
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
     // not say it is meant: it is in the repository the app may deploy from.
-    if (!flags.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    if (!flags.app && !empty && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
     if (settings.region !== undefined && settings.region !== app.region) throw new CliError(`${written('region')}the region is fixed when an app is created, and this app was not created in that one`, 'leave the region out, or deploy to a new app with --app other-name');
     const secret = Object.keys(file.env).find((k) => app.runtime_env?.[k]?.secret && !(settings.runtime_env as any)[k].secret);
     if (secret) throw new CliError(`${file.at('env', secret)}${secret} is a secret on the app, and would become a plain variable`, `take it out of [env]; if it is meant, remove the secret first: pt app env ${app.id} --unset ${secret}`);
+    // The app has its rule: a secret left in the environment is not for it. An API from before rules would put the new code online for anyone.
+    if (args.access === undefined && args['access-secret'] === undefined) delete settings.access_secret;
+    if (settings.access_mode !== undefined && app.access_mode === undefined) throw new CliError('this server does not support --access, so nothing was deployed', 'update the server');
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
   // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', access_mode: 'access', source: 'dockerfile' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, port, ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   const { edit, names } = app ? changesTo(app, settings) : { edit: {}, names: [] };
   const moved = app?.source?.kind === 'source' && (app.source.dockerfile ?? 'Dockerfile') !== (args.dockerfile ?? 'Dockerfile');
@@ -135,15 +169,19 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
 
   const packed = await pack(dir);
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
-  const up = await ctx.client.post('/v1/templates/from-build/presign', {});
-  const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
-  if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
-  note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
-
-  const source = { ...from, context_s3_key: up.context_s3_key };
+  const upload = async () => {
+    const up = await ctx.client.post('/v1/templates/from-build/presign', {});
+    const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
+    if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
+    note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
+    return { ...from, context_s3_key: up.context_s3_key };
+  };
   let r: any;
-  if (!app) r = await ctx.client.post('/v1/apps', { ...body, source });
-  else {
+  if (!app) {
+    const { source: _, ...first } = body as Record<string, unknown>;
+    r = await createApp(ctx, first, upload);
+  } else {
+    const source = await upload();
     // An edit that brings a new source queues the release for both. A stopped app, or one with no release yet, keeps
     // the edit and queues none: the deploy that starts it is then the one release.
     if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
