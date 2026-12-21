@@ -37,7 +37,7 @@ test('the placed host is read once, after placement is known, on every path', ()
 
 test('a create that does not commit returns the reservation, and only once', () => {
   // In-transaction refusals leave it to the code after the transaction...
-  expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(2);
+  expect((handler.match(/if \(early === undefined\) await releaseCapacity\(/g) ?? []).length).toBe(3);
   // ...which returns it on any outcome but a committed cold create...
   expect(handler).toMatch(/if \(outcome\?\.kind === 'cold'\) earlyKept = true;\s+else if \(early\) \{\s+await releaseCapacity\(early\.id,[^;]+;\s+early = undefined;/);
   // ...and the finally returns it only before downstream transaction work

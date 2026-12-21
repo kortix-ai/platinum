@@ -113,6 +113,7 @@ from . import (
     _wait_timeout_message,
 )
 
+from ._agent_runs import _AsyncSandboxAgents
 from ._volumes import (
     AsyncSandboxVolume,
     AsyncVolume,
@@ -384,6 +385,7 @@ class _AsyncSandboxes:
                      ram_mb: Optional[int] = None,
                      disk_gb: Optional[int] = None,
                      gpus: Optional[int] = None,
+                     gpu_type: Optional[str] = None,
                      env: Optional[dict[str, Any]] = None,
                      env_vars: Optional[dict[str, Any]] = None,
                      ssh_keys: Optional[List[str]] = None,
@@ -425,7 +427,7 @@ class _AsyncSandboxes:
         for k, v in (
             ("region", region), ("runtime", runtime), ("worker", worker), ("name", name), ("cpu", cpu),
             ("pool", pool), ("pool_fallback", pool_fallback),
-            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
+            ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus), ("gpu_type", gpu_type),
             ("env", env), ("envVars", env_vars),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
@@ -1440,6 +1442,7 @@ class AsyncSandbox:
         self.secrets = _AsyncSandboxSecrets(self)
         # Managed processes — async twin of Sandbox.process.
         self.process = _AsyncSandboxProcesses(self)
+        self.agents = _AsyncSandboxAgents(self)
         self.volumes = _AsyncSandboxVolumes(self)
 
     def exposed_url(self, port: int) -> Optional[str]:

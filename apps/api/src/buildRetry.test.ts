@@ -97,6 +97,16 @@ describe('buildLogsForCompletion', () => {
     expect(out).toContain('host agent journal');
   });
 
+  test('a log as long as the most a host sends is marked as cut, once; a shorter one, or one with its heading, never', () => {
+    const full = 'x'.repeat(32 * 1024);
+    for (const done of [true, false]) {
+      expect(buildLogsForCompletion(done, full, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, `…(truncated)…\n${full}`, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, full.slice(1), 'boom')).toStartWith('xxx');
+      expect(buildLogsForCompletion(done, `---- podman build ----\n${full}`, 'boom')).toStartWith('---- podman');
+    }
+  });
+
   test('success passes the log through untouched, null when empty', () => {
     expect(buildLogsForCompletion(true, 'built ok')).toBe('built ok');
     expect(buildLogsForCompletion(true, '')).toBeNull();

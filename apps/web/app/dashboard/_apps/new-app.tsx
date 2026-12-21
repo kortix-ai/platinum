@@ -9,11 +9,11 @@ import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Field, InputGroup } from '@/components/ui/field';
-import { afterDeployHref, envProblem, envValues, errText, slugFrom, slugProblem, SLUG_MAX, type App, type EnvRow } from '@/lib/apps';
+import { afterDeployHref, envProblem, envValues, errText, fmtSleep, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type App, type EnvRow } from '@/lib/apps';
 import { go, hostOf, LinkButton, useApps } from './parts';
 import { Crumbs } from './app-page';
 import { EnvEditor } from './env-editor';
-import { BuildFields, healthPath, portProblem, RuntimeFields, SourceKind, type RuntimeForm } from './settings';
+import { BuildFields, Fields, healthPath, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 /** Where each kind usually listens: web frameworks on 3000, images on 8080. */
@@ -27,6 +27,7 @@ export function NewApp() {
   const [ownPort, setOwnPort] = useState(false);
   const [env, setEnv] = useState<EnvRow[]>([]);
   const [build, setBuild] = useState<EnvRow[]>([]);
+  const [sleep, setSleep] = useState<string | null>(null);   // null: always on
   const [region, setRegion] = useState('');
   const [regions, setRegions] = useState<Array<{ region: string; label?: string }>>([]);
   const [suffix, setSuffix] = useState('');
@@ -50,13 +51,13 @@ export function NewApp() {
     if (busy) return;
     setTried(true); setErr('');
     if (sourceProblem(source) || slugProblem(name) || portProblem(run.port)) return;
-    const bad = envProblem(env) || envProblem(build);
+    const bad = envProblem(env) || envProblem(build) || sleepProblem(sleep);
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {
       const r = await api.post('/v1/apps', {
         slug: name, source: sourceOf(source), port: Number(run.port), health_path: healthPath(run.health), runtime_env: envValues(env), build_env: envValues(build),
-        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(region ? { region } : {}),
+        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: Number(run.disk) || 4, ...(region ? { region } : {}), ...(sleep !== null ? { sleep_after_minutes: sleepValue(sleep) } : {}),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
     } catch (x: any) {
@@ -67,6 +68,7 @@ export function NewApp() {
   return (
     <form className="ap-form" onSubmit={submit} noValidate>
       <header><Crumbs items={[{ label: 'Apps', href: '#apps' }, { label: 'New app' }]} /><h1 className="ap-h1">Deploy an app</h1></header>
+      <Fields busy={busy}>
       <section>
         <SourceKind value={source.kind} onChange={(kind) => changeSource({ kind })} />
         <SourceFields form={source} onChange={changeSource} showErrors={tried} />
@@ -81,8 +83,10 @@ export function NewApp() {
         <RuntimeFields form={run} onChange={(p) => { if (p.port !== undefined) setOwnPort(true); setRun((r) => ({ ...r, ...p })); }} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
+      <More label="Sleep when idle" hint={sleepProblem(sleep) ? undefined : fmtSleep(sleepValue(sleep))}><SleepFields value={sleep} onChange={setSleep} /></More>
       {source.kind === 'git' && <More label="Build"><BuildFields form={source} onChange={changeSource} />
         <div className="flex flex-col gap-2"><span className="ui-label">Build variables</span><EnvEditor label="Build variables" rows={build} onChange={setBuild} runtime={false} /></div></More>}
+      </Fields>
       <InlineError msg={err} busy={busy} alert className="" />
       <div className="ap-submit"><LinkButton variant="ghost" href="#apps">Cancel</LinkButton><Button type="submit" variant="accent" loading={busy}><Rocket aria-hidden />Deploy</Button></div>
     </form>

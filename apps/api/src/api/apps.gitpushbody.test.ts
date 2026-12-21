@@ -19,7 +19,7 @@ const deploys: string[] = [];
 const actualGit = await import('../apps/git');
 mock.module('../apps/git', () => ({ ...actualGit, resolveCommit: async () => null })); // it would ask the real repository
 const actualDeploys = await import('../apps/deploys');
-mock.module('../apps/deploys', () => ({ ...actualDeploys, enqueueDeploy: async (id: string) => { deploys.push(id); return { id: 'dpl', seq: 1, status: 'queued' }; } }));
+mock.module('../apps/deploys', () => ({ ...actualDeploys, act: async (id: string) => { deploys.push(id); return null; } }));
 const appRow = { id: 'app_push', orgId: 'org_a', slug: 'push', source: { kind: 'git', repo: 'https://github.com/x/y', ref: 'main' }, port: 8080, deletedAt: null, stoppedAt: null, autoDeploy: true, autoDeployHold: null };
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit: async () => [appRow] };

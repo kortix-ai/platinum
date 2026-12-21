@@ -1,0 +1,94 @@
+// An app's settings as the API takes them: read from the flags of `pt app create`, `set` and a folder's first deploy,
+// and checked in one place as they will be sent, after every default, inferred value and normalization.
+// No message repeats a value (flags.ts says why).
+import { CliError } from '../context';
+
+type EnvIn = Record<string, { value: string; secret?: boolean }>;
+
+/** The entries of "A,B", or of a list of those. One that has none is refused: something was meant by it. */
+export function entriesOf(raw: unknown, flag: string): string[] {
+  return (raw === undefined ? [] : [raw].flat()).flatMap((one) => {
+    const entries = String(one).split(',').filter(Boolean);
+    if (!entries.length) throw new CliError(`--${flag} names nothing`);
+    return entries;
+  });
+}
+
+/** "K=V,K2=V2", or a list of them, as the API's env map. */
+export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
+  const env: EnvIn = {};
+  for (const [n, kv] of entriesOf(raw, flag).entries()) {
+    const i = kv.indexOf('=');
+    if (i < 1) throw new CliError(`--${flag}: entry ${n + 1} is not KEY=value`, 'a comma starts the next entry');
+    if (kv.startsWith('__proto__=')) throw new CliError(`--${flag}: entry ${n + 1} has a name no variable can have`);   // it would vanish from the map
+    env[kv.slice(0, i)] = { value: kv.slice(i + 1), ...(secret ? { secret: true } : {}) };
+  }
+  return env;
+}
+
+/** Decimal digits, or NaN for the check below to refuse: Number() reads "", 1e2 and 0x10 too. */
+const digits = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
+
+/** For an app that exists: it has its rule, so a secret nobody asked to set (the variable's) is not for it. */
+export function settingsOfExisting(args: Record<string, any>): Record<string, unknown> {
+  const body = settingsOf(args);
+  if (args.access === undefined && args['access-secret'] === undefined) delete body.access_secret;
+  return body;
+}
+/** The settings the flags name, and nothing else. Which flags there are is the command's to say. */
+export function settingsOf(args: Record<string, any>): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+  if (args.name !== undefined) body.name = args.name.trim() || null;
+  if (args.port !== undefined) body.port = digits(args.port);
+  if (args['health-path'] !== undefined) body.health_path = `/${args['health-path'].trim().replace(/^\/+/, '')}`;
+  if (args.cpu !== undefined) body.cpu = digits(args.cpu);
+  if (args.ram !== undefined) body.ram_mb = digits(args.ram);
+  if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
+  if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
+  if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
+  if (args.region !== undefined) body.region = args.region;
+  if (args.access !== undefined) body.access_mode = args.access;
+  // The variable is for a rule that needs it: `--access public` leaves it alone, no --access at all is refused below.
+  const secret = args['access-secret'] ?? (args.access === 'public' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);
+  if (secret !== undefined) body.access_secret = secret;
+  return body;
+}
+
+const whole = (what: string, min: number, max: number) => (v: any) => (Number.isInteger(v) && v >= min && v <= max ? null : `${what} must be a whole number from ${min} to ${max}`);
+const upTo = (what: string, max: number) => (v: any) => ((v ?? '').length <= max ? null : `${what} is ${v.length} characters; the most is ${max}`);
+const variables = (what: string) => (env: EnvIn): string | null => {
+  for (const [k, { value }] of Object.entries(env)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return `${what}: a variable's name takes letters, digits and _, and does not start with a digit`;
+    const long = upTo(`${what}: a variable's name`, 256)(k) ?? upTo(`${what}: a variable's value`, 64 * 1024)(value);
+    if (long) return long;
+  }
+  return null;
+};
+const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
+/** The API's limits (apps/api/src/api/apps.ts CreateBody, PatchBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
+const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
+  slug: (v) => (/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(v) ? null : 'an app name is up to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
+  name: upTo('the name', 128),
+  port: whole('the port', 1, 65535),
+  health_path: upTo('the health path', 512),
+  cpu: whole('--cpu', 1, 16),
+  ram_mb: whole('--ram', 128, 32768),
+  sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
+  region: upTo('the region', 64),
+  runtime_env: variables('--env or --secret'), build_env: variables('--build-env'),
+  access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
+    : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
+  // Refused, never dropped: without a rule that uses it, the app would be created open to anyone.
+  access_secret: (v, body) => (!isProtected(body.access_mode) ? '--access-secret, or PT_APP_ACCESS_SECRET, needs --access password or --access token; to leave the app open to anyone, give --access public alone'
+    : v.length < 8 || v.length > 512 ? `the ${body.access_mode} must be 8 to 512 characters`
+    : body.access_mode === 'token' && !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? 'a token is sent in a request header: use printable ASCII, with no space at either end' : null),
+  source: (v) => upTo('the Dockerfile\'s path', 256)(v.dockerfile),
+};
+/** The body, once every setting in it is one the API takes. Call it with what will be sent, before anything is uploaded. */
+export function checkSettings<T extends Record<string, unknown>>(body: T): T {
+  for (const [k, v] of Object.entries(body)) {
+    const bad = LIMITS[k]?.(v, body);
+    if (bad) throw new CliError(bad);
+  }
+  return body;
+}

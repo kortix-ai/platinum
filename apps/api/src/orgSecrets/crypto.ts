@@ -94,8 +94,10 @@ export type SecretEnvelopeV2 = { v: 2; kid: string; n: string; c: string };
 // One constant per logical column. Adding a column means adding a member here,
 // never reusing an existing one — that is what closes cross-column paste.
 // 'volume_source.keys' is volume_sources.keys_enc (vol/source/keys.ts).
-type SecretPurpose = 'org_secret.value' | 'volume_source.keys';
-const SECRET_PURPOSES: readonly string[] = ['org_secret.value', 'volume_source.keys'];
+// 'chatgpt_login.refresh' and '.device' are chatgpt_logins.refresh_enc and
+// device_enc (agentProfiles/chatgpt/).
+type SecretPurpose = 'org_secret.value' | 'volume_source.keys' | 'chatgpt_login.refresh' | 'chatgpt_login.device';
+const SECRET_PURPOSES: readonly string[] = ['org_secret.value', 'volume_source.keys', 'chatgpt_login.refresh', 'chatgpt_login.device'];
 
 export type SecretOnEcho = 'block' | 'redact';
 

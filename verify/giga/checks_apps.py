@@ -9,19 +9,26 @@ rest. Serial: flags.apps_enabled is one switch for the whole deployment.
 An app is visited the way its visitors are routed: its own hostname in Host, sent to the API's address, which
 is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain is needed on the target.
 """
+import base64
 import contextlib
 import io
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from checks_agents import _grant, _operator_key, _set
 from checks_cli_volume_labels import _cli
+from checks_deep_network import _expose
 from checks_deep_template import presign, upload_presigned
 from core import Fail, Skip, check
 
@@ -147,6 +154,37 @@ def newest_deploy_wins(ctx):
             raise Fail(f"{lost} of {asked} requests failed while the app was deployed again")
 
 
+@check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
+def scale_to_zero(ctx):
+    """An app set to sleep after a minute idle stays awake for a longer command, then sleeps, reads as sleeping, and the next visit wakes it and is answered."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE}, sleep_after_minutes=1)
+        apps.live(a["id"], a["deployment"]["id"])
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+
+        def policy():
+            code, s, _ = ctx.req("GET", f"/v1/sandboxes/{vm}", retry_503=False)
+            if code != 200:
+                return None
+            return s.get("autoStopMinutes", s.get("auto_stop_minutes"))
+        _until("the live VM to take the app's sleep policy", lambda: policy() == 1, 60, 2)
+        # A command that outlasts the idle minute ends as it would in an app that never sleeps.
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["sh", "-c", "sleep 80; echo awake"], "timeout_ms": 85_000}, timeout=100, retry_503=False)
+        if code != 200 or (b.get("exit_code"), b.get("stdout")) != (0, "awake\n") or b["duration_ms"] > 84_000:
+            raise Fail(f"a command longer than the idle time -> HTTP {code}: {str(b)[:300]}")
+        # Idle a minute, then the reconciler's next pass; nothing here may visit it.
+        _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["true"]}, retry_503=False)
+        if (code, b.get("state")) != (409, "sleeping"):
+            raise Fail(f"exec on a sleeping app -> HTTP {code}: {str(b)[:160]}")
+        t0 = time.monotonic()
+        code, _ = apps.visit(a)
+        ctx.metric("apps_wake_ms", round((time.monotonic() - t0) * 1000))
+        if code != 200:
+            raise Fail(f"the visit that should wake the sleeping app answered HTTP {code}")
+        _until("the woken app to read as running", lambda: apps.call("GET", f"/{a['id']}")["state"] == "running", 60, 2)
+
+
 @check("apps.recovers", "lifecycle", kind="correctness", cost="light", serial=True)
 def recovers(ctx):
     """An app whose VM is gone answers again on its own, with nobody deploying it."""
@@ -161,6 +199,22 @@ def recovers(ctx):
         t0 = time.monotonic()
         _until("the app to answer again after its VM was deleted", lambda: apps.visit(a)[0] == 200, 150)
         ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
+
+
+@check("apps.exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def exec_in_app(ctx):
+    """A command runs in the live app's VM with the cwd and env it was given, each a word, never shell text."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        v = "two words 'q' \"dq\" $(touch /tmp/giga-hit); touch /tmp/giga-hit"
+        r = apps.call("POST", f"/{a['id']}/exec", {"cmd": ["sh", "-c", 'pwd; printenv V; [ -e /tmp/giga-hit ] && echo HIT; exit 7'],
+                                                   "cwd": "/tmp", "env": {"V": v}})
+        if (r.get("exit_code"), r.get("stdout"), r.get("truncated")) != (7, f"/tmp\n{v}\n", False):
+            raise Fail(f"exec answered {str(r)[:300]}")
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": []}, retry_503=False)
+        if code != 400:
+            raise Fail(f"an empty cmd -> HTTP {code}: {str(b)[:160]}")
 
 
 def _folder(ctx, files):
@@ -209,6 +263,189 @@ def own_address(ctx):
         ctx.metric("apps_told_their_name", int(body == want))
         if code != 200 or body != want:
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
+
+
+# Counts what reaches it under /asked, says which headers it was sent, and echoes over a WebSocket.
+ASKED_PY = """
+import base64, hashlib, http.server
+class App(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def do_GET(self):
+        if self.path.startswith('/asked'):
+            open('/asked', 'a').write('x')
+        key = self.headers.get('Sec-WebSocket-Key')
+        if not key:
+            body = ' '.join(sorted(k.lower() for k in self.headers)).encode()
+            self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+            return
+        self.send_response(101); self.send_header('Upgrade', 'websocket'); self.send_header('Connection', 'Upgrade')
+        self.send_header('Sec-WebSocket-Accept', base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode())
+        self.end_headers(); self.close_connection = True
+        while True:
+            head = self.rfile.read(2)
+            if len(head) < 2 or head[0] & 15 == 8:
+                return
+            mask = self.rfile.read(4); said = self.rfile.read(head[1] & 127)
+            self.wfile.write(bytes([head[0], len(said)]) + bytes(c ^ mask[i % 4] for i, c in enumerate(said)))
+http.server.ThreadingHTTPServer(('', 80), App).serve_forever()
+"""
+
+
+class _Ws:
+    """A WebSocket to an app, by its own hostname at the API's address: `status` is the upgrade's answer."""
+
+    def __init__(self, ctx, host, headers=()):
+        u = urlsplit(ctx.t.api)
+        self.sock = socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=15)
+        if u.scheme == "https":
+            self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=u.hostname)
+        lines = ["GET /asked HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13",
+                 f"Sec-WebSocket-Key: {base64.b64encode(os.urandom(16)).decode()}", *(f"{k}: {v}" for k, v in dict(headers).items())]
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):
+            c = self.sock.recv(1)
+            if not c:
+                break
+            head += c
+        self.status = int((head.split(b" ") + [b"0", b"0"])[1] or 0)
+
+    def frame(self, timeout):
+        """(opcode, payload), or None when nothing came in time; a socket that ended is (8, b"")."""
+        self.sock.settimeout(timeout)
+        try:
+            head = self.sock.recv(2)
+            return (head[0] & 15, self.sock.recv(head[1] & 127) if head[1] & 127 else b"") if len(head) == 2 else (8, b"")
+        except TimeoutError:
+            return None
+        except OSError:
+            return 8, b""
+
+    def echoes(self):
+        self.sock.sendall(bytes([0x81, 0x80 | 4]) + bytes(4) + b"giga")
+        return self.frame(10) == (1, b"giga")
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.close()
+
+
+@check("apps.access", "lifecycle", kind="correctness", cost="light", serial=True)
+def access(ctx):
+    """An app its owner protected: nobody without the token or password reaches it, by any address or while the CLI deploys it, and a new rule ends open sockets."""
+    token = {"x-pt-app-token": "giga-token-one"}
+    with apps_on(ctx) as apps, ExitStack() as opened:
+        a = apps.create(_folder(ctx, {"Dockerfile": "FROM python:3.12-alpine\nCOPY app.py /\nCMD python3 /app.py\n", "app.py": ASKED_PY}))
+        apps.live(a["id"], a["deployment"]["id"])
+        host, api = urlsplit(a["url"]).netloc, ctx.t.api.rstrip("/")
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+
+        def ask(headers=(), at=host, method="GET", path="/asked", **kw):
+            code, body, _ = ctx.req(method, path, raw=True, retry_503=False, timeout=15, base_url=api, headers={"Host": at, **dict(headers)}, **kw)
+            return code, body.decode("utf-8", "replace")
+
+        def ws(headers=(), at=host):
+            w = _Ws(ctx, at, headers)
+            opened.callback(w.close)
+            return w
+
+        reached = lambda: int(ctx.exec(vm, "cat /asked 2>/dev/null | wc -c")[0])
+        rule = lambda **kw: apps.call("PATCH", f"/{a['id']}", kw)
+        if ask()[0] != 200 or not ws().echoes() or reached() != 2:
+            raise Fail(f"a public app answers {ask()[0]} and was reached {reached()} times by a request and a WebSocket")
+
+        rule(access_mode="token", access_secret="giga-token-one")
+        preview = "80-" + urlsplit(_expose(ctx, vm, 9, public=True)["url"]).netloc.split("-", 1)[1]
+        before = reached()
+        got = [ask(h)[0] for h in ((), {"x-pt-app-token": "wrong"}, {"Authorization": "Bearer wrong"}, {"Accept": "text/html"}) for _ in range(4)]
+        got += [ws(h).status for h in ((), {"x-pt-app-token": "wrong"}) for _ in range(2)]
+        around = [ask(at=preview)[0] for _ in range(4)] + [ws(at=preview).status]
+        past = reached() - before
+        ctx.metric("apps_unauthorized_asked", len(got) + len(around))
+        ctx.metric("apps_unauthorized_reached", past)
+        if past or set(got) != {401} or set(around) != {404}:
+            raise Fail(f"{past} of {len(got) + len(around)} requests without the token reached the app: its URL answered {sorted(set(got))}, its VM's preview URL {sorted(set(around))}")
+
+        for h in (token, {"Authorization": "Bearer giga-token-one"}):
+            code, seen = ask(h)
+            if code != 200 or "x-pt-app-token" in seen or "authorization" in seen:
+                raise Fail(f"with the token by {next(iter(h))}: HTTP {code}, and the app was sent {seen[:200]}")
+        w = ws(token)
+        if w.status != 101 or not w.echoes():
+            raise Fail(f"a WebSocket with the token: HTTP {w.status}")
+        rule(access_mode="token", access_secret="giga-token-one")
+        if w.frame(8) or not w.echoes():  # 8 s: past a sweep of the open sockets
+            raise Fail("saving the same token again ended an open WebSocket")
+        t0 = time.monotonic()
+        rule(access_secret="giga-token-two")
+        if (w.frame(15) or (0, b""))[0] != 8:
+            raise Fail("a WebSocket let in by the old token is still open 15 s after the token changed")
+        ctx.metric("apps_socket_closed_ms", round((time.monotonic() - t0) * 1000))
+
+        rule(access_mode="password", access_secret="giga pass word")
+        before = reached()
+        code, page = ask({"Accept": "text/html"})
+        form = {"method": "POST", "path": "/__pt_access/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"}}
+        wrong = ask(**form, data=b"next=/asked&password=nope")[0]
+        if code != 401 or 'type="password"' not in page or wrong != 401 or ask(token)[0] != 401 or reached() != before:
+            raise Fail(f"a visitor without the password got HTTP {code}, with a wrong one {wrong}, and the app was reached {reached() - before} times")
+        cookie = _login(api, host, "giga pass word")
+        if ask({"Cookie": cookie})[0] != 200 or not ws({"Cookie": cookie}).echoes():
+            raise Fail("the right password does not open the app")
+        rule(access_mode="public")
+        if ask()[0] != 200:
+            raise Fail("the app made public again does not answer")
+
+        try:
+            _cli_protects(ctx, apps, host.split(".", 1)[1])
+        except Skip:  # no CLI to run on this machine: what is above still counts
+            ctx.metric("apps_cli_unauthorized_asked", 0)
+
+
+def _cli_protects(ctx, apps, domain):
+    """pt app deploy <folder> --access: from the moment it starts, the new app's URL serves nobody without the token."""
+    slug, secret = f"giga-guard-{int(time.time())}", "giga-cli-token"
+    visitor, got = {"url": f"http://{slug}.{domain}/"}, []
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, ThreadPoolExecutor(1) as pool:
+        (Path(tmp) / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nRUN printf giga-guarded > /usr/share/nginx/html/index.html\n")
+        deploy = pool.submit(_pt, ctx, cli, "deploy", tmp, "--app", slug, "--access", "token", "--access-secret", secret, "--wait")
+        try:
+            while not deploy.done():
+                got.append(apps.visit(visitor)[0])
+                time.sleep(0.2)
+            code, said = deploy.result()
+        finally:
+            a = _named(apps, slug)
+        # The API answers a visitor for up to a second from its last look, when there was no app yet.
+        end = time.monotonic() + 5
+        while got[-1:] != [401] and time.monotonic() < end:
+            got.append(apps.visit(visitor)[0])
+            time.sleep(0.2)
+        got += [apps.visit(visitor)[0] for _ in range(5)]
+    ctx.metric("apps_cli_unauthorized_asked", len(got))
+    ctx.metric("apps_cli_unauthorized_served", got.count(200))
+    if code or not a or a["access_mode"] != "token":
+        raise Fail(f"pt app deploy <folder> --access token exited {code} and the app is {a and a['access_mode']}: {said[-300:]}")
+    if 200 in got or set(got[-5:]) != {401}:
+        raise Fail(f"without the token, {got.count(200)} of {len(got)} requests were served while pt deployed the app; it now answers {got[-1]}")
+    if secret in said:
+        raise Fail("pt app deploy printed the token")
+    code, body, _ = ctx.req("GET", "/", raw=True, retry_503=False, timeout=15, base_url=ctx.t.api.rstrip("/"),
+                            headers={"Host": f"{slug}.{domain}", "x-pt-app-token": secret})
+    if (code, body) != (200, b"giga-guarded"):
+        raise Fail(f"with the token the app pt deployed answers HTTP {code}: {body[:160]}")
+
+
+def _login(api, host, password):
+    """The cookie the right password earns; the redirect after it is not followed."""
+    u = urlsplit(api)
+    c = (HTTPSConnection if u.scheme == "https" else HTTPConnection)(u.hostname, u.port, timeout=15)
+    with contextlib.closing(c):
+        c.request("POST", "/__pt_access/login", urlencode({"next": "/asked", "password": password}),
+                  {"Host": host, "Content-Type": "application/x-www-form-urlencoded"})
+        r = c.getresponse()
+        r.read()
+        return (r.getheader("Set-Cookie") or "").split(";")[0]
 
 
 @check("apps.deploy_log", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -293,3 +530,39 @@ def cli_folder(ctx):
             raise Fail(f"the folder held v=one, then two; the app served {got}")
         if apps.visit(a, "/.env")[0] != 404:
             raise Fail("the folder's .env is in the app")
+
+
+@check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
+def all_deployments(ctx):
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    with apps_on(ctx) as apps:
+        made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
+        rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
+        want = [(a["id"], a["deployment"]["id"]) for a in reversed(made)]
+        ctx.metric("apps_listed_together", sum(w in rows for w in want))
+        if [r for r in rows if r in want] != want:
+            raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")
+
+
+@check("apps.env_merge", "lifecycle", kind="correctness", cost="light", serial=True)
+def env_merge(ctx):
+    """Two clients each set one variable at once, neither knowing the rest: the running app has both, and all it had."""
+    dockerfile = f"FROM {IMAGE}\nCMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n"
+    had = {"MODE": "a", "LEVEL": "info", "REGION": "one"}
+    with apps_on(ctx) as apps:
+        a = apps.create(_folder(ctx, {"Dockerfile": dockerfile}),
+                        runtime_env={**{k: {"value": v} for k, v in had.items()}, "TOKEN": {"value": "giga-token", "secret": True}})
+        apps.live(a["id"], a["deployment"]["id"])
+        merge = lambda env: apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": env})
+        with ThreadPoolExecutor(2) as pool:
+            edits = list(pool.map(merge, ({"FIRST": {"value": "1"}}, {"SECOND": {"value": "2"}})))
+        apps.live(a["id"], max((e["deployment"] for e in edits), key=lambda d: d["seq"])["id"])
+        code, body = apps.visit(a, "/env")
+        runs = dict(line.split("=", 1) for line in body.splitlines() if "=" in line) if code == 200 else {}
+        ctx.metric("apps_env_kept", sum(runs.get(k) == v for k, v in had.items()))
+        want = {**had, "TOKEN": "giga-token", "FIRST": "1", "SECOND": "2"}
+        lost = sorted(k for k, v in want.items() if runs.get(k) != v)
+        if lost:
+            raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
+        if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
+            raise Fail("setting a variable to the value it has queued a release")

@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-sandbox-lifecycle",
+  "pr": 4710,
+  "commit": "4a95afd57fbabc1cce19343421cd6aba8564d236",
+  "claim": "Restarts queued for GPU sandboxes of an organization without access: 50 of 50 before, 0 now. CPU creates refused beside a quarantined GPU: 20 of 20 before, 0 now.",
+  "metrics": [
+    {
+      "name": "Automatic restarts queued for GPU sandboxes of an organization without GPU access",
+      "unit": "sandboxes",
+      "before": 50,
+      "after": 0,
+      "n": 50,
+      "where": "local",
+      "source": "Postgres 16, the real passes and routes on main fa7ca6741 and on this commit; 10 GPU sandboxes in each of 5 states (lost stop snapshot, reaped, lost host, failed restore, failed first boot), then restoreLostStopSnap, reconcileRestoringFailures, reconcileFailedColdBoots, reconcileLostHostSandboxes, restorePhantomReaped once each; SELECT count(DISTINCT sandbox_id) FROM host_commands WHERE status='pending' AND op IN ('sandbox.create','sandbox.restore_from_backup')"
+    },
+    {
+      "name": "CPU sandbox creates refused on a host with 1 GPU booked and 0 left after a quarantine",
+      "unit": "creates",
+      "before": 20,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "Postgres 16, the real passes and routes on main fa7ca6741 and on this commit; UPDATE hosts SET gpu_total=0, gpu_allocated=1 on the only host, then 20 x POST /v1/sandboxes without gpus: 503 on main, 201 on this commit"
+    },
+    {
+      "name": "GPU sandbox stops that ask the host to save memory",
+      "unit": "stops",
+      "before": 20,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "Postgres 16, the real passes and routes on main fa7ca6741 and on this commit; 20 x claimAndEnqueueSandboxStop with no hint, as the idle, budget and restart stops call it; host_commands.payload without discardMemory=true"
+    },
+    {
+      "name": "GPU starts queued to a host whose agent lists no GPU",
+      "unit": "starts",
+      "before": 20,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "Postgres 16, the real passes and routes on main fa7ca6741 and on this commit; host with gpu_total=100 and no metadata.gpus, 20 x POST /v1/sandboxes/:id/start; SELECT count(*) FROM host_commands WHERE op='sandbox.start': 200 on main, 503 on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.gpu.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/api/sandboxes.gpu.int.test.ts (17 of 17 pass at 4a95afd57fba)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With single parts reverted, their tests fail: without the device-list gate a create on an old agent's host answers 201, not 503; without the stop rule a GPU sandbox's stop command carries no discardMemory."
+    },
+    {
+      "id": "verify/giga/checks_gpu_access.py::gpu.access_refused_by_name",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check gpu.access_refused_by_name",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against main fa7ca6741 it fails: the refusal sends a customer to an operator route (Contact an admin, POST /internal/admin/orgs/:id/gpu-enabled)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4a95afd57fbabc1cce19343421cd6aba8564d236",
+      "result": "pass",
+      "detail": "gpu.access_refused_by_name against a live local API from this commit: 1 pass, 0 fail. No host agent and no GPU was involved: the check covers the refusal.",
+      "source": "a control plane from the commit (bun src/server.ts) on Postgres 16 with one host row and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check gpu.access_refused_by_name"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a GPU inside a sandbox on a real GPU host: boot, stop, start, reset between owners",
+      "why": "no GPU host was available to this change; the host agent and its proof are a separate change"
+    },
+    {
+      "what": "gpu.access_refused_by_name on Dev or the load lane",
+      "why": "this change is not deployed there; the pre-prod gate runs the check on the lane with the release"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Revert the squash commit. GPU access is off for every organization until an admin turns it on, and there is no migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4710"
+  ]
+}

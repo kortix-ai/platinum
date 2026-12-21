@@ -21,6 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
+import { redactError } from '../apps/redact';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -55,13 +56,15 @@ import {
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
+import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
+import { hostServesGpuType } from '../gpuModels';
+import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -174,6 +177,16 @@ export function oneTripSandboxLock(tx: any, sbxId: string) {
 // bounds the user-visible damage now without a host roll.
 const MAX_POLL_WAIT_MS = 8_000;
 
+/**
+ * A GPU host's devices and the state of each (host-agent gpu.go), in its registration's metadata and every heartbeat.
+ * Each as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is no list, and never fails the call.
+ */
+const HostGpusZ = z.array(z.object({
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
+    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
+    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
+  })).max(64);
+
 const RegisterBody = z.object({
   id: z.string().optional(),
   region: z.string(),
@@ -265,6 +278,8 @@ const LeaseBody = z.object({
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
     .optional(),
+  /** What happened to keys with fallbacks since the last request (orgSecrets/keyFailover.ts). */
+  keyEvents: KeyEvents,
 });
 
 /**
@@ -793,6 +808,10 @@ const HeartbeatBody = z.object({
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
+  // A GPU host's schedulable GPUs now, and every device with its state
+  // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
+  gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
+  gpus: HostGpusZ.optional().catch(undefined),
   // Cloud Hypervisors the agent killed (or found dying) that have not finished
   // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
   // 2026-10-30: io_uring workers in submit_bio_wait on a ublk device whose
@@ -1860,6 +1879,52 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   return owned.filter(sid => stale.has(sid));
 }
 
+// What boots a sandbox with GPUs (gpu.ts refuses the other boots).
+const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
+
+/**
+ * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
+ * an agent that lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), and one with other cards hands out
+ * whichever it has. So a boot with GPUs is checked against the host's list again at every delivery, for being listed and
+ * for its gpu_type. One that no longer fits is completed as failed, as if the host had refused it: a first boot and a
+ * restore are then placed on another host by the reconciler. A claim without one asks nothing.
+ */
+async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
+  const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
+  for (const r of claimed) {
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
+  }
+  if (!boots.size) return claimed;
+  const [h] = await db.select({ gpus: sql`${hosts.metadata}->'gpus'` }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  const listed = HostGpusZ.safeParse(h?.gpus);
+  const wrong = claimed.filter((r) => {
+    const type = boots.get(r.id);
+    return boots.has(r.id) && !(listed.success && listed.data.length > 0 && (!type || hostServesGpuType(h, type)));
+  });
+  if (!wrong.length) return claimed;
+  const asHost = new Hono<{ Variables: { auth: AuthCtx } }>();
+  asHost.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId } as AuthCtx); await next(); });
+  asHost.route('/', hostsRoute);
+  for (const r of wrong) {
+    const errorMessage = listed.success && listed.data.length > 0
+      ? `gpu_type_mismatch: this host's GPUs are no longer known to be ${boots.get(r.id)}`
+      : 'gpu_host_unsupported: this host no longer lists any GPU';
+    const res = await asHost.request(`/${hostId}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        commandId: r.id, status: 'failed', errorMessage,
+        // A restore stays 'restoring', which is what re-places it (reconcileRestoringFailures).
+        ...(r.op === 'sandbox.restore_from_backup' ? {} : { sandboxStateUpdate: { sandboxId: r.sandbox_id, state: 'failed-start', errorMessage } }),
+      }),
+    });
+    // Not delivered either way: an unfinished one is claimed, and checked, again in 3 s.
+    if (!res.ok) console.warn(`[hosts] ${hostId}: refusing ${r.id} (${errorMessage}) answered ${res.status}`);
+  }
+  return claimed.filter((r) => !wrong.includes(r));
+}
+const claimRunnable = async (hostId: string, max: number) => withholdWrongGpuBoots(hostId, await claimHostCommands(hostId, max));
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -1871,6 +1936,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
+    // Its GPUs are what this agent lists now, or none: an earlier agent's list does not speak for it (scheduler.ts gpuRoom).
+    const gpus = HostGpusZ.safeParse(body.metadata.gpus);
+    if (gpus.success) body.metadata.gpus = gpus.data; else delete body.metadata.gpus;
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
@@ -1883,8 +1951,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // here, so only the registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts
     // hostBootsDiskCopyAtRam).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -2441,6 +2509,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     upd.volOverlayBytes = body.volOverlayBytes === undefined ? null : Math.floor(body.volOverlayBytes);
 
     if (body.agentVersion !== undefined) upd.agentVersion = body.agentVersion;
+    // A GPU that could not be reset leaves what the scheduler may place on.
+    if (body.gpuTotal !== undefined) upd.gpuTotal = body.gpuTotal;
 
     // Only stamp reported_at when this beat actually carried a measurement.
     // An agent that STOPS reporting must go stale (and be refused) rather than
@@ -2464,7 +2534,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2608,6 +2678,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      // Deleted when absent: an agent that stops listing its devices is one that cannot hand them out (scheduler.ts gpuRoom).
+      if (body.gpus !== undefined) md.gpus = body.gpus;
+      else delete md.gpus;
       // Same delete: a CH that finally exited leaves the list.
       {
         const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
@@ -2703,6 +2776,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         upd.metadata = expr;
       }
+    } else {
+      upd.metadata = sql`metadata - 'gpus'`; // a beat that lists no device (the block above drops it on every other)
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Telemetry only: a failed tier-stats write must never fail the beat.
@@ -3428,7 +3503,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let firstLate = false;
     const claim = async (deadlineMs = 0) => {
       const t0 = performance.now();
-      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, undefined,
+      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, claimRunnable,
         (rows) => {
           // Landed with rows: due again now, and the host told. Failed: what it may have taken is due 3 s after it
           // was picked, so the host is told then.
@@ -4083,6 +4158,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
+    // An app's build can print what it was given. All of it, plain variables too,
+    // stays out of what is told on from here (events, alerts, this log): nothing
+    // can take it out of those later. What stays in the build's own rows is masked
+    // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
+    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const toldError = body.errorMessage && appId
+      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -4258,7 +4340,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         } else {
           wakeHost(hostId);
         }
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${toldError}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -4295,7 +4377,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -4923,7 +5005,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // Not twice: a sandbox deleted after its stop gave its room back at the stop, and it can be another's by now.
+          const freed = (origCmd?.payload as any)?.capacityFreed === true;
+          if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
@@ -5199,8 +5283,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sandboxId: origCmd.sandboxId,
         kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed',
         severity: benign || deferredDelete ? 'warn' : 'error',
-        message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign: benign || deferredDelete, deferredDelete },
+        message: `${origCmd.op}: ${toldError ?? 'no error message'}`,
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: toldError, benign: benign || deferredDelete, deferredDelete },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
@@ -5522,7 +5606,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // `templates` is global (db/ownership.ts) — a build's outcome is written
       // once, in the home database, and reaches every region by replication.
       const ratified = await dbGlobal.update(templates).set(updateSet)
-        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
+        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated'),
+          // An app's build that was cancelled since the finalize above is over: its
+          // release may be closed, and this output would be put back as it was sent.
+          isBuildOp(origCmd!.op) ? or(isNull(templates.appId), eq(templates.state, 'building')) : undefined))
         .returning({ id: templates.id, orgId: templates.orgId, createdBy: templates.createdBy });
       // Build minutes: the final attempt of a build or patch that ended ready,
       // or failed on the tenant's own input. Platform faults are forgiven, and
@@ -6567,6 +6654,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
       envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
       revokedAt: sandboxSecretBindings.revokedAt,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
     }).from(sandboxSecretBindings)
       .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
     const bindingMap = new Map<string, LeaseBindingRow[]>();
@@ -6764,6 +6852,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
       }
     }
+
+    if (body.keyEvents?.length) await recordKeyEvents(body.keyEvents, bindingRows, now);
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret
     // name. See leaseAuditMetadata. Skipped when nothing was sealed so a

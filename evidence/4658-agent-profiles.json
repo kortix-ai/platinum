@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "agent-profiles",
+  "pr": 4658,
+  "commit": "0a70515d286967edd91ecf6cdd14c9d281caa452",
+  "claim": "A sandbox created with `profile` holds pt_secret_ tokens for the profile's 2 AI keys under 3 env names, never the keys, plus its model setting; with the feature off, 0 secrets are attached.",
+  "metrics": [
+    {
+      "name": "key env names in a sandbox created with `profile` (before: profiles off for the org)",
+      "unit": "env names",
+      "before": 0,
+      "after": 3,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "profiles.create_env: GET /v1/sandboxes/:id/secrets with the feature off, then `env` in the guest with it on (ANTHROPIC_API_KEY, OPENAI_API_KEY, CODEX_API_KEY); private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/agentProfiles.int.test.ts: Codex gets the OpenAI key under the name it reads, beside the one the other agents read",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/agentProfiles.int.test.ts (fresh Postgres 16 with both migration lanes applied)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with `profile` ignored by the create route the sandbox gets no egress rules: \"TypeError: undefined is not an object (evaluating 'cmd.payload.egress.rules')\", 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_agent_profiles.py::profiles.create_env",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1: PASS (the off contract, then the guest env with the feature on; 13.7 s, 2 sandboxes)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+      "result": "pass",
+      "detail": "profiles.create_env passed on a real VM. Six profile routes answered 404 with the feature off; on, 3 env names held pt_secret_ tokens, ANTHROPIC_MODEL was set, and neither key's value was in the guest. Rig: private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7.",
+      "source": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a model answer paid for by a real provider key at this commit",
+      "why": "the check uses made-up keys, so it proves what the guest holds and where a key may go, not a provider's reply"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it was not run for this stack; the feature is off by default and the release gate runs the same giga check before prod"
+    }
+  ],
+  "rollback": "flags.agent_profiles is off by default, and turning it off hides the routes and drops `profile`; or revert the PR. Migration 0264 only adds the agent_profiles table, which older code never reads.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4658"
+  ]
+}

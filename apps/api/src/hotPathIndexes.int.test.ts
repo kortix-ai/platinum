@@ -311,6 +311,27 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
     return q;
   }
 
+  /** The candidate walk's reads of sandboxes. The statement's other one, `gpu_s`, is the GPU counts' (below). */
+  const walk = (nodes: Node[]) => on(nodes, 'sandboxes').filter((n) => n.Alias !== 'gpu_s');
+
+  dbTest('the GPU counts read no sandbox on a fleet without GPUs', async () => {
+    const q = await capture(true, 'dual');
+    const loops = async (gpus: number) => {
+      let out: any;
+      await pg!.begin(async (tx) => {
+        await tx.unsafe("UPDATE hosts SET gpu_total = 0, gpu_allocated = 0, metadata = metadata - 'gpus'");
+        await tx.unsafe('UPDATE hosts SET gpu_total = $1 WHERE id = $2', [gpus, hostId]);
+        const [row] = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${q.sql}`, q.params as any[]) as any[];
+        const find = (n: any): any => n.Alias === 'gpu_s' && n['Relation Name'] === 'sandboxes' ? n : (n.Plans ?? []).map(find).find(Boolean);
+        out = find(row['QUERY PLAN'][0].Plan);
+        throw new Error('undo');
+      }).catch((e: any) => { if (e.message !== 'undo') throw e; });
+      return Number(out['Actual Loops']);
+    };
+    expect(await loops(0)).toBe(0);
+    expect(await loops(1)).toBeGreaterThan(0);
+  });
+
   // Prod has ~64k candidates and takes 1,000 per batch, so the walk is in id
   // order. This fixture is small enough that the planner could just as well
   // sort a few thousand rows; enable_sort = off asks for the id-ordered path
@@ -319,7 +340,7 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   for (const mode of ['events', 'dual'] as const) {
     dbTest(`bill_storage on, write mode ${mode}`, async () => {
       const q = await capture(true, mode);
-      const reads = on(await plan(q.sql, q.params, ['enable_sort = off']), 'sandboxes');
+      const reads = walk(await plan(q.sql, q.params, ['enable_sort = off']));
       expect(reads.length).toBe(1);
       expect(reads[0]!['Node Type']).toBe('Index Only Scan');
       expect(reads[0]!['Index Name']).toBe('sandboxes_billable_cover_idx');
@@ -346,7 +367,7 @@ describe('billing sampler: the candidate walk is an index-only scan of sandboxes
   // every row in id order.
   dbTest('bill_storage off', async () => {
     const q = await capture(false, 'events');
-    const reads = on(await plan(q.sql, q.params), 'sandboxes');
+    const reads = walk(await plan(q.sql, q.params));
     expect(reads.length).toBe(1);
     expect(reads[0]!['Node Type']).not.toBe('Seq Scan');
     expect(reads[0]!['Index Name']).not.toBe('sandboxes_pkey');

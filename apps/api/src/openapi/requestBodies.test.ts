@@ -33,6 +33,7 @@ const snake = (k: string) => !/[A-Z]/.test(k);
 const UNPUBLISHED_CREATE: Record<string, string> = {
   worker: 'Platinum Workers cells, behind a per-org flag',
   volume_ids: 'legacy array form of volumes',
+  profile: 'agent profiles, behind flags.agent_profiles',
   root_volume: 'PTXP root disks, not a public feature',
   runtime: 'only microvm is implemented',
   wait: 'legacy spelling of ?wait_for_state=running',

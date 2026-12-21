@@ -1,11 +1,17 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
+import { getToken } from '../auth';
+import { resolveSettings } from '../config';
+import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
+import { checkSettings, entriesOf, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
 
-const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
+// Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
+
+const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : s === 'sleeping' ? paint.cyan(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
   { key: 'slug' },
   { key: 'state', get: (r) => st(String(r.state ?? '-')) },
@@ -23,16 +29,6 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}`), ctx.output)),
 });
-/** "K=V,K2=V2" as the API's env map. */
-export function parseEnv(raw: unknown, flag: string, secret = false): Record<string, { value: string; secret?: boolean }> {
-  const env: Record<string, { value: string; secret?: boolean }> = {};
-  for (const kv of String(raw ?? '').split(',').filter(Boolean)) {
-    const i = kv.indexOf('=');
-    if (i < 1) throw new CliError(`--${flag}: "${kv}" is not KEY=value`);
-    env[kv.slice(0, i)] = { value: kv.slice(i + 1), ...(secret ? { secret: true } : {}) };
-  }
-  return env;
-}
 
 const SOURCE_ARGS = {
   image: { type: 'string', description: 'Container image, e.g. nginx:1.27' },
@@ -46,10 +42,10 @@ const SOURCE_ARGS = {
 /** The source the flags name, or undefined when they name none. */
 export function sourceOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
   if (args.image && args.repo) throw new CliError('--image and --repo are two different sources; give one');
-  if (args.image) return { kind: 'image', image: args.image };
   const git = { ref: args.branch, dockerfile: args.dockerfile, subdir: args.subdir, connection_id: args.connection };
   if (args.repo) return { kind: 'git', repo: args.repo, ...Object.fromEntries(Object.entries(git).filter(([, v]) => v !== undefined)) };
   if (Object.values(git).some((v) => v !== undefined)) throw new CliError('--branch, --dockerfile, --subdir and --connection go with --repo');
+  if (args.image) return { kind: 'image', image: args.image };
   return undefined;
 }
 
@@ -78,22 +74,41 @@ async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: D
 }
 const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and wait until it is live' } } as const;
 
+const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx' },
-  env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
-  secret: { type: 'string', description: 'Runtime secrets "K=V,K2=V2" (never shown again)' },
-  'build-env': { type: 'string', description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image)' },
+  env: { type: 'string', repeatable: true, description: 'Runtime env "K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'Runtime secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  'build-env': { type: 'string', repeatable: true, description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image). Repeatable' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+  ...SLEEP_ARG,
+  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
-/** How a new app runs, from the flags `create` and a folder's first deploy share. */
-function firstBody(args: Record<string, any>): Record<string, unknown> {
-  const body: Record<string, unknown> = {};
-  if (args['health-path']) body.health_path = args['health-path'];
-  if (args.cpu) body.cpu = Number(args.cpu);
-  if (args.ram) body.ram_mb = Number(args.ram);
-  if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
-  if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
-  return body;
+
+/**
+ * Create an app and queue its first release from what `source` makes.
+ *
+ * A protected app is created empty, and `source` is not even called before the
+ * answer shows the rule: an API from before access rules ignores them, and
+ * would put the app online for anyone. An app whose first release could not be
+ * queued is deleted again; it never ran.
+ */
+async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
+  if (settings.access_secret === undefined) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  const app = await ctx.client.post('/v1/apps', settings);
+  try {
+    if (app.access_mode !== settings.access_mode || app.has_access_secret !== true) {
+      throw new CliError('this server does not support --access, so nothing was deployed', 'update the server, or leave --access out for an app anyone can open');
+    }
+    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
+    return { ...app, deployment: r.deployment };
+  } catch (e: any) {
+    await ctx.client.del(`/v1/apps/${app.id}`).catch(() => {
+      throw new CliError(`${e?.message ?? e}; the app was created empty and could not be removed`, `to remove it: pt app rm ${app.id}`);
+    });
+    throw e;
+  }
 }
 
 const create = defineCommand({
@@ -109,15 +124,14 @@ const create = defineCommand({
   run: handler(async (ctx, args) => {
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
-    const body: Record<string, unknown> = { ...firstBody(args), slug: args.slug, source, port: Number(args.port) };
-    if (args.region) body.region = args.region;
-    const r = await ctx.client.post('/v1/apps', body);
+    const { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args) });
+    const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram', 'sleep-after', 'access', 'access-secret'] as const;
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
 async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
@@ -125,23 +139,30 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
   const slug = args.app ?? slugOf(dir);
   const dockerfile = dockerfileOf(dir, args.dockerfile);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));
-  const port = args.port ? Number(portSegment(args.port)) : exposedPort(dockerfile);
   if (app) {
+    // Left empty by a first deploy that was interrupted.
+    const empty = app.source?.kind === 'image' && !app.source.image;
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident.
-    if (!args.app && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+    if (!args.app && !empty && app.source?.kind !== 'source') throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
     const given = FIRST_ONLY.filter((k) => args[k] !== undefined);
-    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and ${slug} exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
-  } else if (!port) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+    if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and this one exists`, empty ? `it was never deployed; to start over: pt app rm ${app.id}` : 'port, health path and sleeping change with `pt app set`, runtime variables with `pt app env`, CPU, memory and build variables in the dashboard');
+  }
+  const port = exposedPort(dockerfile);
+  if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+  // What will be sent, all of it but the upload's key.
+  const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
+  const { source: _, ...settings } = checkSettings(app ? { source: from } : { slug, port, ...settingsOf(args), source: from });
 
   const packed = await pack(dir);
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
-  const up = await ctx.client.post('/v1/templates/from-build/presign', {});
-  const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
-  if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
-  note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
-
-  const source = { kind: 'source', context_s3_key: up.context_s3_key, ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source }) : await ctx.client.post('/v1/apps', { ...firstBody(args), slug, port, source });
+  const upload = async () => {
+    const up = await ctx.client.post('/v1/templates/from-build/presign', {});
+    const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
+    if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
+    note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
+    return { ...from, context_s3_key: up.context_s3_key };
+  };
+  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await upload() }) : await createApp(ctx, settings, upload);
   const now = app ?? r;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url) note(ctx, `  ${now.url}`);
@@ -166,22 +187,47 @@ const deploy = defineCommand({
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
 });
+const ENV_ARGS = {
+  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'Secrets "K=V,K2=V2" (never shown again). Repeatable' },
+  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
+} as const;
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
   args: {
     ...GLOBAL_ARGS, id: { type: 'positional', required: true },
-    set: { type: 'string', description: '"K=V,K2=V2"' },
-    secret: { type: 'string', description: 'Secrets "K=V,K2=V2" (never shown again)' },
-    unset: { type: 'string', description: '"K,K2"' },
+    ...ENV_ARGS,
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
+    // Read before the API is asked: what is mistyped changes nothing.
+    const set = parseEnv(args.set, 'set'), secret = parseEnv(args.secret, 'secret', true);
+    const gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
     const app = await ctx.client.get(`/v1/apps/${args.id}`);
     if (!args.set && !args.secret && !args.unset) return render(app.runtime_env, ctx.output);
     const kept = Object.fromEntries(Object.keys(app.runtime_env ?? {}).map((k) => [k, { keep: true }]));
-    const gone = Object.fromEntries(String(args.unset ?? '').split(',').filter(Boolean).map((k) => [k, null]));
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...parseEnv(args.set, 'set'), ...parseEnv(args.secret, 'secret', true), ...gone } });
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { runtime_env: { ...kept, ...set, ...secret, ...gone } });
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+  }),
+});
+const SET_ARGS = {
+  name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
+  port: { type: 'string', description: 'Port the app listens on' },
+  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx' },
+  ...SLEEP_ARG,
+} as const;
+const set = defineCommand({
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port or health path deploys again; a name or --sleep-after needs no redeploy.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
+  run: handler(async (ctx, args) => {
+    const body = checkSettings(settingsOfExisting(args));
+    if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
+    const now = Object.keys(body).every((k) => k === 'name' || k === 'sleep_after_minutes');
+    note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
+    // A stopped app neither sleeps nor wakes on a request until it is started.
+    if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
   }),
 });
 const cancel = defineCommand({
@@ -252,8 +298,26 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, env, deployments, cancel, rollback, logs, open,
+    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
     rm, delete: rm,
   },
 });
+
+/** `app` in the list of `pt`'s commands, and no more than that. citty reads the other commands' lines, and must never
+ *  run one of these: a line that readApp did not take to be ours is refused here, whatever it says. */
+export const appListing = defineCommand({
+  meta: appCommand.meta,
+  run() { throw new CliError('this pt app line could not be read', 'write it as pt app COMMAND …; see pt app --help'); },
+});
+
+const FORMATS = ['table', 'json', 'yaml'];
+/** The `pt app` command a line names, ready to run; null when the line is for another command (../flags.ts). */
+export function readApp(words: string[], others: string[]): Typed | null {
+  const t = readCommand(words, 'app', appCommand, others, GLOBAL_ARGS);
+  if (!t?.args) return t;
+  const { profile, output } = resolveSettings({ profile: t.args.profile, output: t.args.output });
+  if (!FORMATS.includes(output)) throw new CliError(`${t.args.output ? '--output' : 'the default output'} is not table, json or yaml`, t.args.output ? undefined : 'it comes from PLATINUM_OUTPUT or the profile');
+  if (!getToken(profile)) throw new CliError(`not authenticated${t.args.profile ? ' for the profile given with --profile' : ''}`, 'run `pt login` to sign in, or set PLATINUM_API_KEY');
+  return t;
+}
