@@ -18,6 +18,7 @@
 //   on_us       on the new copy: this build is not metered;
 //   rebuilt_as  on the old copy: the name its rebuild was given for nothing.
 import { sql, type SQL } from 'drizzle-orm';
+import { loopback, refusalText } from './apps/loopback';
 import type { AuthCtx } from './auth';
 import { dbGlobal } from './db/global';
 import { sandboxes } from './db/schema';
@@ -91,13 +92,13 @@ export async function sweepRebuiltTemplates(now = Date.now()): Promise<string[] 
        AND NOT EXISTS (SELECT 1 FROM templates child WHERE child.build_spec->>'derived_from' = templates.id AND child.state IN ('ready', 'building'))
        AND NOT EXISTS (SELECT 1 FROM ${sandboxes} WHERE template_id = templates.id AND ${SANDBOX_PINS_TEMPLATE})
      ORDER BY COALESCE(last_used_at, created_at)`) as { id: string; org_id: string; region: string | null }[];
-  const { internalRequest } = await import('./compat/core/dispatch');
+  const { templatesRoute } = await import('./api/templates');
   const gone: string[] = [];
   for (const t of rows.filter((r) => servedHere(r.region)).slice(0, SWEEP_MOST)) {
-    const auth: AuthCtx = { orgId: t.org_id, role: 'org', apiKeyId: null, scopes: ['sandboxes:write'] }; // what the route is graded on
-    const r = await internalRequest<{ error?: string }>(auth, 'DELETE', `/v1/templates/${t.id}`);
+    const auth: AuthCtx = { orgId: t.org_id, role: 'org', apiKeyId: null, scopes: ['templates:write'] };
+    const r = await loopback(templatesRoute, auth, 'DELETE', `/${t.id}`);
     if (r.status < 400) gone.push(t.id);
-    else console.warn(`[templates] old copy ${t.id}: not deleted (${r.status}: ${r.body?.error ?? ''})`);
+    else console.warn(`[templates] old copy ${t.id}: not deleted (${refusalText(r)})`);
   }
   if (gone.length) console.log(`[templates] deleted ${gone.length} old cop${gone.length === 1 ? 'y' : 'ies'} replaced by a contract rebuild: ${gone.join(', ')}`);
   return gone;
