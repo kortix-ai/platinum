@@ -86,7 +86,7 @@ const freshFleet = () => ++policyV;
 
 // Prod host shape, 2026-08-14: cpu_total 240 and ram_total_mb 386303 on all three.
 const RAM_TOTAL = 386303;
-const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+const REQ = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
 
 /** A ready host with prod's committed RAM and reported CPU. */
 async function host(o: { ramAllocMb: number; cpuUsedPct: number }): Promise<string> {

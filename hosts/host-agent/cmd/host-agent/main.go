@@ -839,6 +839,7 @@ func main() {
 	tuneKSM()
 	tuneGuestRAMHugePages()
 	initLaunchMode()
+	checkGPULaunch() // gpu.go: before register() reports a GPU count
 	go chScopeIndexLoop()
 	var err error
 	// Unconditional: this used to be nil unless PT_REGIONAL_CACHE_ENABLED=1,
@@ -2877,6 +2878,24 @@ func runTemplateMaterializeCommand(
 	ms := time.Since(tMat).Milliseconds()
 	log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
 	return map[string]any{"templateId": p.TemplateID, "ms": ms}, nil
+}
+
+// reportedError is a failed command's error as the journal and the alert get it.
+// A build's can end in a line of its output (build_failure_detail.go); of a build
+// that was given variables that is only for the control plane, which has the whole
+// error under the same command id. A full disk is this host's, so it is still named.
+func reportedError(c hostCommand, errMsg string) string {
+	var p struct {
+		BuildEnv map[string]string `json:"buildEnv"`
+	}
+	if _ = json.Unmarshal(c.Payload, &p); len(p.BuildEnv) == 0 {
+		return errMsg
+	}
+	step, line, _ := strings.Cut(errMsg, " — ")
+	if strings.Contains(strings.ToLower(line), "no space left on device") {
+		step += " (disk full)"
+	}
+	return step
 }
 
 func handle(ctx context.Context, c hostCommand) {
@@ -5834,7 +5853,13 @@ func handle(ctx context.Context, c hostCommand) {
 					// it, or the gap reads as "it stopped" instead of "it never did".
 					kv["suppressedRepeats"] = strconv.Itoa(suppressed)
 				}
-				captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command", kv)
+				told := reportedError(c, errMsg)
+				if told != errMsg && obsIsNoise(errMsg) {
+					// The words obsFilterNoise goes by are no longer in it.
+					logWarn(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
+				} else {
+					captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, told), "host-command", kv)
+				}
 			}
 		}
 	}
@@ -5994,8 +6019,8 @@ func startVMAt(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootf
 	}
 	// CH's launcher starts now, behind a gate (chprelaunch.go), so systemd builds
 	// its scope while the rootfs is cloned and the TAP is set up: ~25 ms of every
-	// create. A launch with GPUs keeps the classic path, because its capabilities
-	// depend on the devices it is handed.
+	// create. A launch with GPUs keeps the classic path, because the limit it pins
+	// guest RAM under goes in front of the privilege drop (withPinLimit).
 	chLog := openLogShared(jailDir, "ch.log")
 	var pre *chPrelaunch
 	if gpus == 0 {

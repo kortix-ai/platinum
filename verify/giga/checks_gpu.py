@@ -78,6 +78,21 @@ def gpu_size_ceilings(ctx):
     ctx.note(f"64 vCPU and 256 GB with a GPU: HTTP {code} {b.get('code') or 'created'}")
 
 
+@check("gpu.type_or_refuse", "lifecycle", cost="light")
+def gpu_type_or_refuse(ctx):
+    """gpu_type without gpus is a 400, and so is a model no host has, with the valid ones named (403 where the
+    organization has no GPU access)."""
+    def refused(want, **gpu):
+        code, b = _ask(ctx, ctx.create_body(wait=False, **gpu))
+        if (code, b.get("code")) not in want:
+            raise Fail(f"create with {gpu} -> HTTP {code} {b.get('code')}: {str(b)[:200]}, want one of {sorted(want)}")
+        return b
+    refused({(400, "bad_request")}, gpu_type="h100")
+    b = refused({(400, "gpu_type_unavailable"), (403, "gpu_not_enabled")}, gpus=1, gpu_type="ffff:fff0")
+    if b["code"] == "gpu_type_unavailable" and not isinstance(b.get("valid_gpu_types"), list):
+        raise Fail(f"the refusal names no valid types: {str(b)[:200]}")
+
+
 def _ask(ctx, body):
     """One create; a sandbox it makes is cleaned up. A 503 is an answer, not a reason to ask again."""
     ctx.reserve()

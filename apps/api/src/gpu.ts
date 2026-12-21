@@ -7,6 +7,10 @@
 // route that needs a memory image refuses it here, before anything changes.
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
+import { hosts } from './db/schema';
+import { gpuModelsOf, hostGpus, hostServesGpuType } from './gpuModels';
+import { resolveRegionToDatacenters } from './regions';
+import { pgTextArray } from './scheduler';
 
 /** The most vCPUs, and the most RAM on a disk that is a host file, a sandbox without GPUs can have. */
 export const CPU_MAX_WITHOUT_GPU = 16;
@@ -48,5 +52,30 @@ export function gpuUnsupported(sbx: Pick<Sbx, 'gpus'>, what: string, instead: st
   return {
     error: `${what} is not available for a sandbox with a GPU: a GPU's state cannot be saved or copied. ${instead}`,
     code: 'gpu_unsupported', gpus: sbx.gpus,
+  } as const;
+}
+
+/**
+ * The 400 body of a create naming a type no host it may use hands out, or null.
+ * Such a create would never find room, however long it waited; one whose hosts
+ * are all busy, or down, gets the scheduler's retryable 503 instead. `pinned`:
+ * the one host a pinned template's sandbox can go to.
+ */
+export async function gpuTypeRefusal(type: string, at: { region: string | null; pools: string[]; pinned: string | null }) {
+  const dcs = resolveRegionToDatacenters(at.region);
+  const rows = (await db.execute(sql`
+    SELECT metadata->'gpus' AS gpus FROM ${hosts}
+     WHERE state NOT IN ('installing', 'verifying', 'gone')
+       AND ${at.pinned ? sql`id = ${at.pinned}` : sql`pool = ANY(${pgTextArray(at.pools)}::text[])
+       AND ${dcs ? sql`region = ANY(${pgTextArray(dcs)}::text[])` : sql`true`}`}`)) as unknown as Array<{ gpus: unknown }>;
+  if (rows.some((r) => hostServesGpuType(r, type))) return null;
+  const fleet = rows.map((r) => hostGpus(r) ?? []);
+  const mixed = fleet.some((gpus) => gpus.some((g) => gpuModelsOf(type).includes(g.model)));
+  const types = fleet.map((gpus) => [...new Set(gpus.map((g) => g.type))]).filter((t) => t.length === 1).flat();
+  return {
+    error: mixed
+      ? `gpu_type '${type}' is only on hosts that mix GPU models, where a sandbox cannot be promised one of them. Omit gpu_type to take any GPU.`
+      : `no host this sandbox may run on has a GPU of gpu_type '${type}'`,
+    code: 'gpu_type_unavailable', gpu_type: type, valid_gpu_types: [...new Set(types)].sort(),
   } as const;
 }

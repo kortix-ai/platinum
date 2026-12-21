@@ -74,7 +74,7 @@ describe('a create without a GPU', () => {
     const REQ = { cpu: 1, ramMb: 512, diskGb: 10, minSecretPolicyV: freshFleet() };
     await host();
     const gpu = await host({ gpus: 1 });
-    expect((await schedule({ ...REQ, gpus: 1 }))?.hostId).toBe(gpu);
+    expect((await schedule({ ...REQ, gpus: 1, gpuType: null }))?.hostId).toBe(gpu);
   });
 });
 
@@ -84,8 +84,8 @@ describe('a GPU host never overcommits RAM', () => {
     try {
       const REQ = { cpu: 1, diskGb: 10, minSecretPolicyV: freshFleet() };
       const gpu = await host({ gpus: 1 });
-      expect(await schedule({ ...REQ, ramMb: RAM + 1, gpus: 1 })).toBeNull();
-      expect((await schedule({ ...REQ, ramMb: RAM, gpus: 1 }))?.hostId).toBe(gpu);
+      expect(await schedule({ ...REQ, ramMb: RAM + 1, gpus: 1, gpuType: null })).toBeNull();
+      expect((await schedule({ ...REQ, ramMb: RAM, gpus: 1, gpuType: null }))?.hostId).toBe(gpu);
       freshFleet();
       const cpu = await host();
       expect((await schedule({ ...REQ, minSecretPolicyV: policyV, ramMb: Math.floor(RAM * 1.3) }))?.hostId).toBe(cpu);

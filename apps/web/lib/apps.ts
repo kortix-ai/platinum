@@ -34,6 +34,8 @@ export type App = {
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
   git_webhook?: { path: string; secret: string | null } | null;
+  /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
+  sleep_after_minutes?: number | null;
 };
 
 /** A release in the list of every app's: the API says which app it is of. */
@@ -99,8 +101,20 @@ export type Tone = 'ok' | 'warn' | 'danger' | 'info' | 'neutral';
 
 export const isActive = (status?: string) => ['queued', 'building', 'booting', 'checking'].includes(status || '');
 
+/** Asleep after its idle time: the next request wakes it. Either field may say so, whatever the other one says. */
+export const isAsleep = (a: Pick<App, 'state' | 'health'>) => a.state === 'sleeping' || a.health === 'sleeping';
+
+/** The app with what a change to it answered: the app as it is now, less its deployments, or only its new state. What
+ *  the answer says of the request itself is not part of the app. An answer that is not about the app changes nothing. */
+export function withAnswer(app: App | undefined, answer: any): App | undefined {
+  if (!app || answer?.id !== app.id) return app;
+  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, ...now } = answer;
+  return { ...app, ...now };
+}
+
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
+  if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -214,6 +228,20 @@ export function fmtDuration(v: number | null | undefined): string {
   const m = Math.floor(s / 60);
   return m < 60 ? `${m}m ${String(s % 60).padStart(2, '0')}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
 }
+
+/* ── sleep when idle ───────────────────────────────────────────────────────── */
+
+/** The minutes the API takes. The form holds them as typed, and null for always on; only decimal digits pass. */
+export const SLEEP_MAX = 1440;
+export const SLEEP_PRESETS = [5, 15, 60] as const;
+export const sleepForm = (min?: number | null): string | null => (min ? String(min) : null);
+export function sleepProblem(v: string | null): string | null {
+  if (v === null) return null;
+  return /^\d+$/.test(v) && +v >= 1 && +v <= SLEEP_MAX ? null : `Enter whole minutes from 1 to ${SLEEP_MAX}.`;
+}
+/** What the API is sent: null turns sleeping off. */
+export const sleepValue = (v: string | null): number | null => (v === null ? null : Number(v));
+export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : min % 60 === 0 ? `After ${min / 60} h idle` : `After ${min} min idle`);
 
 /* ── sources and names ────────────────────────────────────────────────────── */
 

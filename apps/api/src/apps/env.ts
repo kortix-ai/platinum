@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 import { decrypt, encrypt } from '../secrets';
-import type { AppEnvValue } from './schema';
+import type { AppEnvValue, AppSource, appDeployments } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
 /** build_env rows written before values could be secret hold plain strings. */
@@ -95,4 +95,20 @@ export function maskEnv(env: StoredEnv): Record<string, { secret: boolean; value
 export function decryptEnv(env: StoredEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
     [k, 'secret' in v ? decrypt(v.secret) : v.value]));
+}
+
+/**
+ * The secret values of `envs`, for redact.ts. Throws when one cannot be
+ * decrypted: what may print it must then not be shown, as it could not be found.
+ */
+export const secretsOf = (...envs: StoredEnv[]): string[] =>
+  envs.flatMap((env) => Object.values(normalized(env))).flatMap((v) => 'secret' in v ? [decrypt(v.secret)] : []);
+
+/** The token stored with a git source, the same way. A connection's is not here: a build is given that when it starts. */
+export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
+  source?.kind === 'git' && source.token_enc ? [decrypt(source.token_enc)] : [];
+
+/** Every secret a release was given, for redact.ts, or null when one cannot be decrypted. Not a connection's token (see above). */
+export function releaseSecrets(d: Pick<typeof appDeployments.$inferSelect, 'buildEnv' | 'envSnapshot' | 'source'>): string[] | null {
+  try { return [...secretsOf(d.buildEnv, d.envSnapshot), ...sourceSecrets(d.source)]; } catch { return null; }
 }

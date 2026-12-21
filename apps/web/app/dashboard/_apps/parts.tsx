@@ -12,7 +12,7 @@ import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
   afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, fmtDuration, isActive, parseAppsHash, releaseTitle,
-  shortSha, TRIGGER_LABEL, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
+  shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type StepStatus, type Tone,
 } from '@/lib/apps';
 
 /* ── context, address, polling ────────────────────────────────────────────── */
@@ -37,42 +37,87 @@ export function useAppsRoute(): AppsRoute {
   return parseAppsHash(hash);
 }
 
+/** Sends a change to what a page shows. `into` puts its answer in what is shown. */
+export type Change<T> = <R>(request: () => Promise<R>, into?: (data: T | undefined, answer: R) => T | undefined) => Promise<R>;
+
 /**
  * Loads `load` now and again after `every(data)` ms (null: no more), one request at a time. A hidden tab asks nothing
  * and catches up when it is shown. A failed refresh keeps the last data and reports the error beside it.
+ *
+ * What changes the data goes through `change`, so that this is the one place that knows which is newer: an answer is
+ * what is shown at once, a read that started before it is dropped whatever it says, and the read that follows is
+ * believed whatever it says.
  */
 export function useLive<T>(key: string, load: () => Promise<T>, every: (data: T | undefined) => number | null) {
   const [state, setState] = useState<{ key: string; data?: T; error?: any }>({ key });
   const fns = useRef({ load, every });
   fns.current = { load, every };
-  const kick = useRef<() => void>(() => {});
+  const live = useRef({ read: () => {}, put: (_: (data: T | undefined) => T | undefined) => {} });
   useEffect(() => {
-    let dead = false, timer: ReturnType<typeof setTimeout> | undefined, busy = false, again = false, last: T | undefined;
-    const run = async () => {
+    let dead = false, timer: ReturnType<typeof setTimeout> | undefined, busy = false, again = false, last: T | undefined, changes = 0;
+    const read = async () => {
       if (dead) return;
       if (busy) { again = true; return; }
       clearTimeout(timer);
       busy = true;
+      const since = changes, current = () => !dead && since === changes;
       try {
-        last = await fns.current.load();
-        if (!dead) setState({ key, data: last });
+        const data = await fns.current.load();
+        if (current()) { last = data; setState({ key, data }); }
       } catch (error) {
-        if (!dead) setState((s) => ({ key, data: s.key === key ? s.data : undefined, error }));
+        if (current()) setState((s) => ({ key, data: s.key === key ? s.data : undefined, error }));
       }
       busy = false;
       if (dead) return;
-      if (again) { again = false; run(); return; }
+      if (again) { again = false; read(); return; }
       const ms = fns.current.every(last);
-      if (ms != null) timer = setTimeout(() => { if (!document.hidden) run(); }, ms);
+      if (ms != null) timer = setTimeout(() => { if (!document.hidden) read(); }, ms);
     };
-    const shown = () => { if (!document.hidden) run(); };
-    kick.current = run;
-    run();
+    const put = (into: (data: T | undefined) => T | undefined) => {
+      if (dead) return;
+      changes++;
+      const now = into(last);
+      if (now !== undefined) { last = now; setState({ key, data: now }); }
+      read();
+    };
+    const shown = () => { if (!document.hidden) read(); };
+    live.current = { read, put };
+    read();
     document.addEventListener('visibilitychange', shown);
     return () => { dead = true; clearTimeout(timer); document.removeEventListener('visibilitychange', shown); };
   }, [key]);
+  const change: Change<T> = useCallback(async (request, into) => {
+    const { read, put } = live.current;
+    try {
+      const answer = await request();
+      put((data) => (into ? into(data, answer) : data));
+      return answer;
+    } catch (e) { read(); throw e; }   // it may have been carried out all the same
+  }, []);
   const mine = state.key === key;
-  return { data: mine ? state.data : undefined, error: mine ? state.error : undefined, reload: useCallback(() => kick.current(), []) };
+  return { data: mine ? state.data : undefined, error: mine ? state.error : undefined, reload: useCallback(() => live.current.read(), []), change };
+}
+
+export type Draft<D> = {
+  draft: D | null; saving: boolean; err: string;
+  edit: (draft: D | null) => void; refuse: (why: string) => void;
+  /** Sends the edits. Answered, they are what is shown (`into`) and no longer edits. Null: refused, and `err` says why. */
+  save: <R>(request: () => Promise<R>, into: (data: any, answer: R) => any) => Promise<R | null>;
+};
+/** A form's unsaved edits and their save on its way. It is kept above the tabs, so another tab and back changes
+ *  neither. While it saves, the form is locked (Fields in settings.tsx): the edits sent are the edits there are. */
+export function useDraft<D>(change: Change<any>): Draft<D> {
+  const [draft, setDraft] = useState<D | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  return {
+    draft, saving, err, refuse: setErr,
+    edit: (d) => { setErr(''); setDraft(d); },
+    save: async (request, into) => {
+      setSaving(true); setErr('');
+      try { const answer = await change(request, into); setDraft(null); return answer; } catch (e) { setErr(errText(e)); return null; } finally { setSaving(false); }
+    },
+  };
 }
 
 /** The clock, ticking each second while `on`, for timings that are still running. */
@@ -91,17 +136,17 @@ export function useNow(on: boolean): number {
 
 /** Deploy, roll back, cancel, start, stop, restart. Each says what it will do first when that is not obvious, and a
  *  deploy opens the page that shows it happening. `busy` names the one in flight. */
-export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy'> | undefined, reload: () => void) {
+export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_deploy'> | undefined, change: Change<App>) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState('');
   const base = `/v1/apps/${app?.id}`;
   const run = async (name: string, fn: () => Promise<any>) => {
     setBusy(name);
-    try { await fn(); } catch (e) { ui.toast.error(errText(e)); } finally { setBusy(''); reload(); }
+    try { return await change(fn, withAnswer); } catch (e) { ui.toast.error(errText(e)); } finally { setBusy(''); }
   };
   return {
     busy,
-    deploy: () => run('deploy', async () => { go(afterDeployHref(app!.id, await api.post(`${base}/deploy`, {}, { quiet: true }))); }),
+    deploy: () => run('deploy', async () => { const r = await api.post(`${base}/deploy`, {}, { quiet: true }); go(afterDeployHref(app!.id, r)); return r; }),
     rollBack: async (d: Deployment) => {
       const pushes = app?.source?.kind === 'git' && app.auto_deploy !== undefined;
       if (!await ui.confirm({
@@ -109,7 +154,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
         body: `${app?.slug} goes back to the code and variables of “${releaseTitle(d)}”.${pushes ? '\n\nAuto-deploy turns off, so a push does not undo the rollback. Turn it back on when you are ready.' : ''}`,
         confirmLabel: 'Roll back',
       })) return;
-      await run('rollback', async () => { go(afterDeployHref(app!.id, await api.post(`${base}/rollback`, { to_deployment_id: d.id }, { quiet: true }))); });
+      await run('rollback', async () => { const r = await api.post(`${base}/rollback`, { to_deployment_id: d.id }, { quiet: true }); go(afterDeployHref(app!.id, r)); return r; });
     },
     cancel: (d: Deployment) => run('cancel', async () => {
       try { await api.post(`${base}/deployments/${d.id}/cancel`, {}, { quiet: true }); } catch (e: any) {
@@ -120,6 +165,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
     start: () => run('start', async () => {
       const r = await api.post(`${base}/start`, {}, { quiet: true });
       if (r?.deployment?.id) go(afterDeployHref(app!.id, r));   // its VM was gone, or it was edited meanwhile: it starts through a deployment
+      return r;
     }),
     stop: async () => {
       if (!await ui.confirm({ title: `Stop ${app?.slug}?`, body: 'The URL stops answering until you start the app again.', confirmLabel: 'Stop' })) return;
@@ -127,7 +173,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
     },
     restart: async () => {
       if (!await ui.confirm({ title: `Restart ${app?.slug}?`, body: 'The app is down for a few seconds and loses what it holds in memory.', confirmLabel: 'Restart' })) return;
-      await run('restart', async () => { await api.post(`${base}/restart`, {}, { quiet: true }); ui.toast.success('Restarting'); });
+      await run('restart', async () => { const r = await api.post(`${base}/restart`, {}, { quiet: true }); ui.toast.success('Restarting'); return r; });
     },
   };
 }

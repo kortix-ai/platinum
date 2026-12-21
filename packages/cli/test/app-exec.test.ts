@@ -9,6 +9,7 @@ const DONE = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: 
 let server: ReturnType<typeof Bun.serve>;
 let calls: { method: string; path: string; body: any }[] = [];
 let reply: Record<string, unknown> = DONE;
+let status = 200;
 const home = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
 
 beforeAll(() => {
@@ -16,11 +17,11 @@ beforeAll(() => {
     // Not the CLI: a dev machine that looks at every port that opens asks HEAD /.
     if (req.method === 'HEAD') return new Response('');
     calls.push({ method: req.method, path: new URL(req.url).pathname, body: await req.json().catch(() => null) });
-    return Response.json(reply);
+    return Response.json(reply, { status });
   } });
 });
 afterAll(() => { server?.stop(true); rmSync(home, { recursive: true, force: true }); });
-beforeEach(() => { calls = []; reply = DONE; });
+beforeEach(() => { calls = []; reply = DONE; status = 200; });
 
 // bun test's NODE_ENV=test silences the usage text; the output format is each test's to choose.
 const { NODE_ENV: _, PLATINUM_OUTPUT: __, ...inherited } = process.env;
@@ -61,6 +62,17 @@ test('prints both streams, or JSON when asked, and exits with the command\'s sta
     reply = { ...DONE, ...answer };
     expect([answer, (await pt('app', 'exec', 'app_1', '--', 'x')).code]).toEqual([answer, code]);
   }
+}, 30_000);
+
+test('an app that is asleep: nothing ran, and what wakes it', async () => {
+  status = 409;
+  reply = { error: 'the app is sleeping', code: 'not_running', state: 'sleeping' };
+  const r = await pt('app', 'exec', 'app_1', '--', 'x');
+  expect([r.code, r.out, calls.length]).toEqual([1, '', 1]);
+  expect(r.err).toContain('asleep, so nothing was run');
+  expect(r.err).toContain('pt app open app_1');
+  reply = { error: 'the app is stopped', code: 'not_running', state: 'stopped' };
+  expect((await pt('app', 'exec', 'app_1', '--', 'x')).err).toContain('(409) the app is stopped');
 }, 30_000);
 
 test('megabytes reach a reader slower than it whole, as text and as JSON', async () => {

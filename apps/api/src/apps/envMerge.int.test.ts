@@ -82,6 +82,8 @@ describe("env_mode 'merge'", () => {
 
     // A build_env from before values could be secret holds plain strings: naming one to keep changes nothing either.
     await pg`UPDATE apps SET build_env = ${pg.json({ OLD: 'plain', B: 'b' })} WHERE id = ${a.id}`;
+    // Its release is as old: an app that differs from its newest release has an edit to ship.
+    await pg`UPDATE app_deployments SET build_env = ${pg.json({ OLD: 'plain', B: 'b' })} WHERE app_id = ${a.id}`;
     for (const build_env of [{}, { OLD: { keep: true } }, { B: { value: 'b' } }]) {
       const r = await rig.call('PATCH', `/${a.id}`, { env_mode: 'merge', build_env });
       expect([r.status, r.body.redeploy_queued]).toEqual([200, false]);

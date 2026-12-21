@@ -73,6 +73,7 @@ export const ErrorCodes = {
   RUNTIME_NOT_IMPLEMENTED: 'runtime_not_implemented',
   GPU_NOT_ENABLED: 'gpu_not_enabled',
   GPU_UNSUPPORTED: 'gpu_unsupported',
+  GPU_TYPE_UNAVAILABLE: 'gpu_type_unavailable',
   // templates
   TEMPLATE_NOT_FOUND: 'template_not_found',
   TEMPLATE_IN_USE: 'template_in_use',

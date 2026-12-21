@@ -6,7 +6,10 @@ import { resolve } from 'node:path';
 import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
+  fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type App,
 } from '../lib/apps';
+import { settingsPatch } from '../app/dashboard/_apps/settings';
+import { formOf } from '../app/dashboard/_apps/source-fields';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
 
 const d = (p: Partial<Deployment>): Deployment => ({ id: 'dpl', seq: 1, status: 'live', ...p });
@@ -81,6 +84,29 @@ describe('releases', () => {
     assert.equal(elapsed('2026-01-01T00:00:10Z', null, Date.parse('2026-01-01T00:00:05Z')), 0);
     assert.equal(durationOf(d({ status: 'failed', started_at: '2026-01-01T00:00:00Z' }), Date.now()), null);
     assert.deepEqual([fmtDuration(400), fmtDuration(59_900), fmtDuration(61_000), fmtDuration(3_720_000)], ['<1s', '59s', '1m 01s', '1h 02m']);
+  });
+});
+
+describe('sleep when idle', () => {
+  test('asleep reads as one word, whichever field says it', () => {
+    assert.equal(appState({ state: 'sleeping', health: 'sleeping' }).label, 'Sleeping'); assert.equal(appState({ state: 'running', health: 'sleeping' }).label, 'Sleeping');
+    assert.ok(isAsleep({ state: 'deploying', health: 'sleeping' }), 'a deploy queued while it sleeps: its log is still not asked for');
+    assert.ok(!isAsleep({ state: 'running', health: 'healthy' }));
+  });
+  test('minutes from 1 to 1440; always on is null, never 0', () => {
+    assert.equal(sleepForm(null), null); assert.equal(sleepForm(0), null); assert.equal(sleepForm(15), '15');
+    assert.equal(sleepProblem(null), null); assert.equal(sleepProblem('1440'), null);
+    for (const v of ['', '0', '1441', '2.5', '-5', '1e2', '0x10', ' 15']) assert.ok(sleepProblem(v), v);   // typed as it is, never cleaned into another number
+    assert.equal(sleepValue(null), null); assert.equal(sleepValue('60'), 60);
+    assert.deepEqual([fmtSleep(null), fmtSleep(5), fmtSleep(120)], ['Always on', 'After 5 min idle', 'After 2 h idle']);
+  });
+  test('changing it saves without a redeploy, and an API that does not know it is not sent it', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, sleep_after_minutes: null };
+    const draft = { from: app, name: '', source: formOf(app.source), run: { port: '80', health: '/', cpu: '', ram: '', disk: '' }, allowAuth: false };
+    assert.deepEqual(settingsPatch(app, { ...draft, sleep: '15' }), { body: { sleep_after_minutes: 15 }, deploys: false });
+    assert.deepEqual(settingsPatch({ ...app, sleep_after_minutes: 15 }, { ...draft, from: { ...app, sleep_after_minutes: 15 }, sleep: null }).body, { sleep_after_minutes: null });
+    const old = { ...app, sleep_after_minutes: undefined };
+    assert.deepEqual(settingsPatch(old, { ...draft, from: old, sleep: '15' }).body, {});
   });
 });
 

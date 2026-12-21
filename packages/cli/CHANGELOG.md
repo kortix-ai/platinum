@@ -3,12 +3,15 @@
 ## Unreleased
 
 ### Added
+- `pt sandbox create --gpus N [--gpu-type h100]` asks for GPUs, and for one model of them by name or PCI id.
 - `pt app deploy .` deploys the folder you are in: it packs what git would commit, uploads it, creates the app on the first
   deploy and updates it after that. The folder needs a Dockerfile. `.env` files are never sent.
 - `pt app create --repo URL [--branch] [--dockerfile] [--subdir] [--connection]` deploys a git repository, and `--secret` and
   `--build-env` set secrets and build variables. `pt app deploy` takes a new source (`--image`, `--repo`), `--wait` follows a
   deploy until it is live and fails when it is not, `pt app env` changes single variables, `pt app cancel` stops a deployment
   and `pt app logs --deployment ID` prints a build's log.
+- `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
+  `--timeout`, and exits with the command's status (124 at the deadline).
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and

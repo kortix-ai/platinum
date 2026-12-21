@@ -10,10 +10,10 @@ import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, isActive, releaseTitle, sourceLabel, STEP_LABEL, stepsOf, type App, type AppsRoute, type AppTab,
+  APP_TABS, appsHref, errorOf, ERROR_TITLE, fmtMem, fmtSleep, isActive, isAsleep, releaseTitle, sourceLabel, STEP_LABEL, stepsOf, withAnswer, type App, type AppsRoute, type AppTab,
 } from '@/lib/apps';
 import {
-  Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useLive, type AppActions,
+  Ago, AppUrl, Blank, CommitMeta, DeployRows, LinkButton, LoadError, SourceMark, StaleNote, StateBadge, Trigger, useAppActions, useApps, useDraft, useLive, type AppActions, type Change,
 } from './parts';
 import { DeploymentPage } from './deployment-page';
 import { LogView } from './log-view';
@@ -25,12 +25,11 @@ const TAB_LABEL: Record<AppTab, string> = { overview: 'Overview', deployments: '
 
 export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }) {
   const { api } = useApps();
-  const { data: app, error, reload } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
+  const { data: app, error, reload, change } = useLive<App>(route.id, () => api.get(`/v1/apps/${encodeURIComponent(route.id)}`, { quiet: true }),
     (a) => (a && (a.state === 'deploying' || a.deployments?.some((d) => isActive(d.status))) ? 2500 : 10_000));
-  const actions = useAppActions(app, reload);
+  const actions = useAppActions(app, change);
   // Unsaved edits live here, so looking at the logs half way through does not lose them.
-  const [env, setEnv] = useState<EnvDraft | null>(null);
-  const [settings, setSettings] = useState<SettingsDraft | null>(null);
+  const env = useDraft<EnvDraft>(change), settings = useDraft<SettingsDraft>(change);
 
   if (!app) {
     if (!error) return <PageSkeleton />;
@@ -49,15 +48,15 @@ export function AppPage({ route }: { route: Extract<AppsRoute, { id: string }> }
       <nav className="ap-tabs" aria-label="App pages">
         {APP_TABS.map((t) => (
           <a key={t} href={appsHref({ page: 'app', id: app.id, tab: t })} aria-current={t === tab ? 'page' : undefined}>
-            {TAB_LABEL[t]}{((t === 'variables' && env) || (t === 'settings' && settings)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
+            {TAB_LABEL[t]}{((t === 'variables' && env.draft) || (t === 'settings' && settings.draft)) && <span className="ap-unsaved" title="Unsaved changes"><span className="sr-only"> (unsaved changes)</span></span>}
           </a>
         ))}
       </nav>
-      {tab === 'overview' ? <Overview app={app} actions={actions} reload={reload} />
+      {tab === 'overview' ? <Overview app={app} actions={actions} change={change} />
         : tab === 'deployments' ? <Deployments app={app} actions={actions} />
           : tab === 'logs' ? <RuntimeLogs app={app} actions={actions} />
-            : tab === 'variables' ? <Variables app={app} draft={env} setDraft={setEnv} reload={reload} />
-              : <Settings app={app} draft={settings} setDraft={setSettings} reload={reload} />}
+            : tab === 'variables' ? <Variables app={app} form={env} />
+              : <Settings app={app} form={settings} change={change} />}
     </div>
   );
 }
@@ -103,14 +102,14 @@ function Header({ app, actions }: { app: App; actions: AppActions }) {
 
 /* ── overview ─────────────────────────────────────────────────────────────── */
 
-function Overview({ app, actions, reload }: { app: App; actions: AppActions; reload: () => void }) {
+function Overview({ app, actions, change }: { app: App; actions: AppActions; change: Change<App> }) {
   const all = app.deployments ?? [];
   const live = all.find((d) => d.id === app.currentDeploymentId);
   const last = all[0];
   const running = !!live && app.state !== 'stopped';
   return (
     <div className="ap-stack">
-      <Notice app={app} actions={actions} reload={reload} />
+      <Notice app={app} change={change} />
       {live ? (
         <section className="ap-live">
           <h2 className="ap-h">{app.state === 'stopped' ? 'Release' : 'Live release'}</h2>
@@ -143,12 +142,13 @@ function Facts({ app }: { app: App }) {
     ['Health check', <span key="h" className="truncate font-mono">:{app.port}{app.healthPath || '/'}</span>],
     ['Size', [app.cpu && `${app.cpu} vCPU`, fmtMem(app.ramMb), app.diskGb && `${app.diskGb} GiB disk`].filter(Boolean).join(', ') || 'Default'],
     ['Region', app.region || 'Any'],
+    ...(app.sleep_after_minutes !== undefined ? [['Sleep', fmtSleep(app.sleep_after_minutes)] as [string, string]] : []),
   ];
   return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
 
-/** The one thing worth knowing first: stopped, unhealthy, a failed deploy, or pushes that no longer deploy. */
-function Notice({ app, actions, reload }: { app: App; actions: AppActions; reload: () => void }) {
+/** The one thing worth knowing first: stopped, unhealthy, a failed deploy, pushes that no longer deploy, or asleep. */
+function Notice({ app, change }: { app: App; change: Change<App> }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
   const all = app.deployments ?? [], last = all[0];
@@ -167,12 +167,13 @@ function Notice({ app, actions, reload }: { app: App; actions: AppActions; reloa
     const rolled = app.auto_deploy_paused_by === 'rollback' || all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';
     const on = async () => {
       setBusy(true);
-      try { await api.patch(`/v1/apps/${app.id}`, { auto_deploy: true }, { quiet: true }); ui.toast.success('Auto-deploy is on'); } catch (e: any) { ui.toast.error(e?.message || 'Could not turn on auto-deploy'); }
-      setBusy(false); reload();
+      try { await change(() => api.patch(`/v1/apps/${app.id}`, { auto_deploy: true }, { quiet: true }), withAnswer); ui.toast.success('Auto-deploy is on'); } catch (e: any) { ui.toast.error(e?.message || 'Could not turn on auto-deploy'); }
+      setBusy(false);
     };
     return <Alert title={rolled ? 'Rolled back, and auto-deploy is off' : 'Auto-deploy is off'} media={<GitBranch size={16} aria-hidden />}
       actions={<Button size="sm" loading={busy} onClick={on}>Turn on</Button>}>A push does not change what is live.</Alert>;
   }
+  if (isAsleep(app)) return <Alert title="This app is asleep" media={<MoonStars size={16} aria-hidden />}>The next request wakes it.</Alert>;
   return null;
 }
 
@@ -188,9 +189,11 @@ function Deployments({ app, actions }: { app: App; actions: AppActions }) {
 
 function RuntimeLogs({ app, actions }: { app: App; actions: AppActions }) {
   const { api } = useApps();
-  const up = !!app.currentDeploymentId && app.state !== 'stopped';
+  const asleep = isAsleep(app);   // asking a sleeping app for its log is not a reason to wake it
+  const up = !!app.currentDeploymentId && app.state !== 'stopped' && !asleep;
   const { data, error, reload } = useLive<string>(`logs:${app.id}:${up}`, async () => (up ? (await api.get(`/v1/apps/${app.id}/logs?lines=2000`, { quiet: true }))?.logs || '' : ''), () => (up ? 3000 : null));
   if (app.state === 'stopped') return <Blank icon={<MoonStars size={28} />} title="The app is stopped" action={<Button variant="accent" loading={actions.busy === 'start'} onClick={actions.start}><Play aria-hidden />Start</Button>}>Start it to see its output.</Blank>;
+  if (asleep) return <Blank icon={<MoonStars size={28} />} title="The app is asleep">Its output shows up here once a request wakes it.</Blank>;
   if (!up) return <Blank icon={<Terminal size={28} />} title="Nothing is running yet">The app’s output shows up here once a deployment is live. Build output is on each deployment.</Blank>;
   if (data === undefined && error) return error.status === 409
     ? <Blank icon={<HeartBreak size={28} />} title="The app is not running right now" action={<Button onClick={reload}>Try again</Button>}>Its output comes back when it is up.</Blank>

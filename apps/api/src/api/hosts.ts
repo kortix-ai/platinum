@@ -21,6 +21,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
+import { redactError } from '../apps/redact';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -62,6 +63,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
+import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
@@ -1881,27 +1883,33 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
 const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
 
 /**
- * The claimed commands this host may still run. Its agent can have changed since a boot was queued here, and one that
- * lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), so a boot with GPUs is checked against the
- * host's list again at every delivery. One that no longer fits is completed as failed, as if the host had refused it:
- * a first boot and a restore are then placed on another host by the reconciler. A claim without one asks nothing.
+ * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
+ * an agent that lists no GPUs boots the sandbox without any (scheduler.ts gpuRoom), and one with other cards hands out
+ * whichever it has. So a boot with GPUs is checked against the host's list again at every delivery, for being listed and
+ * for its gpu_type. One that no longer fits is completed as failed, as if the host had refused it: a first boot and a
+ * restore are then placed on another host by the reconciler. A claim without one asks nothing.
  */
 async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
-  const gpuBoots = new Set<string>();
+  const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
   for (const r of claimed) {
-    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) gpuBoots.add(r.id);
-    delete r.sandbox_gpus;   // the claim's, not the host's
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
   }
-  if (!gpuBoots.size) return claimed;
+  if (!boots.size) return claimed;
   const [h] = await db.select({ gpus: sql`${hosts.metadata}->'gpus'` }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
   const listed = HostGpusZ.safeParse(h?.gpus);
-  const wrong = claimed.filter((r) => gpuBoots.has(r.id) && !(listed.success && listed.data.length > 0));
+  const wrong = claimed.filter((r) => {
+    const type = boots.get(r.id);
+    return boots.has(r.id) && !(listed.success && listed.data.length > 0 && (!type || hostServesGpuType(h, type)));
+  });
   if (!wrong.length) return claimed;
   const asHost = new Hono<{ Variables: { auth: AuthCtx } }>();
   asHost.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId } as AuthCtx); await next(); });
   asHost.route('/', hostsRoute);
   for (const r of wrong) {
-    const errorMessage = 'gpu_host_unsupported: this host no longer lists any GPU';
+    const errorMessage = listed.success && listed.data.length > 0
+      ? `gpu_type_mismatch: this host's GPUs are no longer known to be ${boots.get(r.id)}`
+      : 'gpu_host_unsupported: this host no longer lists any GPU';
     const res = await asHost.request(`/${hostId}/commands/complete`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -4150,6 +4158,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
+    // An app's build can print what it was given. All of it, plain variables too,
+    // stays out of what is told on from here (events, alerts, this log): nothing
+    // can take it out of those later. What stays in the build's own rows is masked
+    // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
+    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const toldError = body.errorMessage && appId
+      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -4325,7 +4340,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         } else {
           wakeHost(hostId);
         }
-        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+        console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op}${restoreColdPayload ? ' → sandbox.create (cold-boot fallback)' : ''}${movedTo ? ` → host ${movedTo}` : ''} attempt=${attemptsAfter}/${effMaxAttempts} reason=${toldError}`);
       // EVERY retried op leaves a row, not just builds.
       //
       // A retry that later succeeds used to be invisible to anything but the
@@ -4362,7 +4377,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (body.errorMessage ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -5268,8 +5283,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sandboxId: origCmd.sandboxId,
         kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed',
         severity: benign || deferredDelete ? 'warn' : 'error',
-        message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign: benign || deferredDelete, deferredDelete },
+        message: `${origCmd.op}: ${toldError ?? 'no error message'}`,
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: toldError, benign: benign || deferredDelete, deferredDelete },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
@@ -5591,7 +5606,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // `templates` is global (db/ownership.ts) — a build's outcome is written
       // once, in the home database, and reaches every region by replication.
       const ratified = await dbGlobal.update(templates).set(updateSet)
-        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated')))
+        .where(and(eq(templates.id, boundTemplateId!), ne(templates.state, 'deprecated'),
+          // An app's build that was cancelled since the finalize above is over: its
+          // release may be closed, and this output would be put back as it was sent.
+          isBuildOp(origCmd!.op) ? or(isNull(templates.appId), eq(templates.state, 'building')) : undefined))
         .returning({ id: templates.id, orgId: templates.orgId, createdBy: templates.createdBy });
       // Build minutes: the final attempt of a build or patch that ended ready,
       // or failed on the tenant's own input. Platform faults are forgiven, and
