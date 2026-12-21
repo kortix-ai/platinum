@@ -355,3 +355,28 @@ def test_a_body_a_redirect_dropped_stays_dropped_on_later_hops() -> None:
     assert [(m, p) for m, p, _ in seen] == [("POST", "/v1/apps/app_1/deploy"), ("GET", "/v1/apps/app_1/deployments/dep_1"),
                                            ("GET", "/v1/apps/app_1/deployments/dep_1/view")] * 2
     assert [c for m, _, c in seen if m == "GET"] == [b""] * 4
+
+
+def test_a_redirect_to_an_empty_path_is_the_root_when_looking_for_a_loop() -> None:
+    seen: List[str] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        target = r.url.raw_path.decode()
+        seen.append(f"{r.method} {target}")
+        return httpx.Response(307, headers={"location": "#one" if target == "/" else "http://t"})
+    for r in _both(lambda a: a.deploy("app_1"), h):
+        assert isinstance(r, PlatinumError) and r.code == "redirect_loop"
+    assert seen == ["POST /v1/apps/app_1/deploy", "POST /"] * 2
+
+
+@pytest.mark.parametrize("userinfo", ["user:hunter2", "user", ":hunter2"])
+def test_a_redirect_with_credentials_in_its_url_is_refused(userinfo: str) -> None:
+    seen: List[str] = []
+
+    def h(r: httpx.Request) -> httpx.Response:
+        seen.append(r.method)
+        return httpx.Response(307, headers={"location": f"http://{userinfo}@t/v1/apps/app_1/other"})
+    for r in _both(lambda a: a.deploy("app_1"), h):
+        assert isinstance(r, PlatinumError) and r.code == "invalid_redirect" and r.status == 307
+        assert "hunter2" not in str(r)
+    assert seen == ["POST", "POST"]

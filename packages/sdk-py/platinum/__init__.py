@@ -112,13 +112,15 @@ def _origin_of(url: httpx.URL) -> str:
 def _next_hop(method: str, path: str, r: httpx.Response, seen: Set[Tuple[str, str]],
               followed: int) -> httpx.Request:
     """The request redirect number ``followed`` of a strict call asks for, or
-    the error that refuses it: no Location, another origin, past the limit, or
-    back to a request already sent. ``seen`` gains the new request."""
+    the error that refuses it: no Location, credentials in the URL, another
+    origin, past the limit, or back to a request already sent. ``seen`` gains the new request."""
     status = r.status_code
     where = f"{method} {path} -> {status}"
     nxt = r.next_request
     if not (r.headers.get("location") or "").strip() or nxt is None:
         raise PlatinumError(status, None, f"{where}: a redirect with no Location", "invalid_redirect")
+    if nxt.url.userinfo:
+        raise PlatinumError(status, None, f"{where}: a redirect to a URL with credentials in it", "invalid_redirect")
     if not _same_origin(r.request.url, nxt.url):
         raise _cross_origin_redirect(method, path, status, nxt.url)
     if followed > _MAX_REDIRECTS:
@@ -132,9 +134,10 @@ def _next_hop(method: str, path: str, r: httpx.Response, seen: Set[Tuple[str, st
 
 
 def _request_key(method: str, url: httpx.URL) -> Tuple[str, str]:
-    """What a request sends: its method and URL without the fragment, which
-    never leaves the client, so ``Location: #x`` is the same request again."""
-    return (method.upper(), str(url).split("#", 1)[0])
+    """What a request sends: its method, origin and wire target. Spellings that
+    send the same request (a fragment, no path for ``/``, a default port) share
+    one key."""
+    return (method.upper(), _origin_of(url) + url.raw_path.decode("ascii"))
 
 
 def _answer(r: httpx.Response) -> Any:
