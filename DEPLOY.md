@@ -478,18 +478,25 @@ argument. If it fails, or takes over a minute, the GPU is quarantined:
 PT_GPU_SCRUB_CMD=/usr/local/sbin/gpu-scrub     # /etc/platinum/host.env
 ```
 
-Whether a card needs it is measured, not assumed: step 5 plants a pattern as one
-tenant and looks for it as the next. Do not serve more than one tenant before it
-passes.
+Step 5 marks a card's memory as one tenant and looks for the marks as the next.
+Marks found: the host needs this command. None found: the next tenant's CUDA
+programs cannot read them, which does not prove that the memory was cleared. A
+tenant is root in its sandbox and could load a driver that reads it raw. Set the
+command before you serve tenants that do not trust each other.
 
 ### 3. Build the template
 
-`infra/templates/cuda` is a Dockerfile with the driver for the guest kernel:
+`infra/templates/cuda` is a Dockerfile with the driver for the guest kernel, by
+default the 595 server branch with NVIDIA's open modules (Turing cards and
+newer). Its build fails when the kernel module and the user space differ:
 
 ```
 pt template build cuda --repo https://github.com/kortix-ai/platinum \
   --subdir infra/templates/cuda --cpu 4 --ram 16384 --disk 40 --size-mb 12288 --wait
 ```
+
+A sandbox is `running` a little before its driver is loaded. `/dev/pt-gpu` in the
+guest tells: `ok`, one line on what went wrong, or no file while it still loads.
 
 ### 4. Give an organization access
 
@@ -510,12 +517,14 @@ use. The dashboard and `GET /v1/auth/me` (`features.gpuEnabled`) follow it.
 
 ```
 PT_API_URL=$API PT_API_KEY=$KEY PT_GPU_TPL=cuda PT_GPU_HOST="ssh root@$HOST" \
-  bash verify/p1-wave11-gpu-sandbox-e2e.sh
+  bash verify/p1-wave11-gpu-sandbox-e2e.sh --strict
 ```
 
-It needs every GPU idle. It runs `nvidia-smi` and a CUDA job, stop and start,
-the memory check above, an agent restart under a live GPU sandbox and a
-`kill -9` of the hypervisor. A skipped step is printed and is not a pass.
+It needs every GPU idle, and two of them. It runs `nvidia-smi` and a CUDA kernel
+with a known answer on each card and on all at once, stop and start, the memory
+check above, an agent restart under a live GPU sandbox and a `kill -9` of one
+hypervisor. With `--strict` a skipped step fails the run; without it, one GPU is
+enough and a skip is printed.
 
 ### What a GPU sandbox can do
 
@@ -526,15 +535,16 @@ the memory check above, an agent restart under a live GPU sandbox and a
 | start, resume | cold boot on the same host, with a GPU claimed again; `503 capacity` while that host has none free |
 | backup, restore-from-backup, archive | as any sandbox; an archived one starts on any host with a free GPU |
 | resize | `cpu`/`ram_mb` while stopped; `disk_gb` also while running |
-| fork of a `root_volume` sandbox | a new sandbox with its own GPUs |
-| snapshot, fork, clone, restore, migrate, stop with `"memory": "keep"`, live `cpu`/`ram_mb` resize | `409 gpu_unsupported`, and nothing changes |
+| fork, clone of a `root_volume` sandbox | a new sandbox with its own GPUs |
+| snapshot, restore, any other fork or clone, migrate, stop with `"memory": "keep"`, live `cpu`/`ram_mb` resize | `409 gpu_unsupported`, and nothing changes |
 
 ### Operating it
 
 - `hosts.metadata.gpus` lists each device with its PCI id and state: `free`,
   `assigned`, `resetting` or `quarantined` with the reason.
 - A GPU that could not be reset is quarantined and leaves `gpu_total` with the
-  next heartbeat. Restarting the host agent tries it again; a running sandbox
+  next heartbeat; one that a process still holds a minute after its release leaves
+  it until that process is gone. Restarting the host agent tries it again; a running sandbox
   is not affected by that restart.
 - `gpu_seconds` is in `GET /v1/sandboxes/:id/usage` and in the organization's
   usage, at price 0.

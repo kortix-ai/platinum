@@ -5,7 +5,7 @@ the device on T4-class passthrough by leaving CUDA contexts unclaimed across for
 Reproduce inside a sandbox of the cuda template (infra/templates/cuda) spawned with `gpus: 1`:
 
     pip3 install --break-system-packages --no-cache-dir torchvision \\
-        --index-url https://download.pytorch.org/whl/cu121
+        --index-url https://download.pytorch.org/whl/cu128
     python3 verify/megabench.py | tee bench.json
 
 The output is one JSON document with `gpu`, `matmul`, `memcopy_GBps`,

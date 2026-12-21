@@ -158,8 +158,9 @@ export interface SandboxSpec {
   disk_gb?:           number;
   /** Whole GPUs to attach, default 0. Only for organizations with GPU access
    *  (403 `gpu_not_enabled` otherwise); not generally available. Such a sandbox
-   *  stops without its memory, and snapshot, fork, clone and restore answer
-   *  409 `gpu_unsupported`. */
+   *  stops without its memory, and what needs a memory image (snapshot, restore,
+   *  fork, clone) answers 409 `gpu_unsupported`. One with a `root_volume` can be
+   *  forked and cloned: the copy gets its own GPUs. */
   gpus?:              number;
   /** Env vars — written to /etc/environment on boot AND set on the running guest. */
   env?:               Record<string, string>;
