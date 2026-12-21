@@ -1131,7 +1131,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   const forOffload = S3_OFFLOAD_OPS.has(op);
   try {
     const rows = await dbOrTx.execute(sql`
-      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, vsock_cid AS "vsockCid",
+      SELECT ram_mb AS "ramMb", burst_ram_mb AS "burstRamMb", disk_gb AS "diskGb", cpu, gpus, vsock_cid AS "vsockCid",
              backup_size_bytes AS "backupSizeBytes", archived_size_bytes AS "archivedSizeBytes",
              EXISTS (SELECT 1 FROM volume_mounts m WHERE m.sandbox_id = sandboxes.id
                        AND m.unmounted_at IS NULL AND NOT m.read_only) AS "volRw"
@@ -1165,7 +1165,7 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
 }
 
 /**
- * Splice the sandbox's shape (cpu, ramMb, vsockCid) into a sandbox.start payload.
+ * Splice the sandbox's shape (cpu, ramMb, gpus, vsockCid) into a sandbox.start payload.
  *
  * The host needs it when a jail has a kept rootfs but no stop-meta — a stop
  * whose hypervisor wedged, taken by an agent from before the disk-only fix. The
@@ -1182,6 +1182,7 @@ function withStartShape(payload: unknown, row: any): unknown {
   const shape: Record<string, number> = {};
   if (Number(row.cpu) > 0) shape.cpu = Number(row.cpu);
   if (Number(row.ramMb) > 0) shape.ramMb = Number(row.ramMb);
+  if (Number(row.gpus) > 0) shape.gpus = Number(row.gpus);
   if (Number(row.vsockCid) > 0) shape.vsockCid = Number(row.vsockCid);
   return { ...shape, ...(payload as Record<string, unknown>) };
 }

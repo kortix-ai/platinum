@@ -793,6 +793,14 @@ const HeartbeatBody = z.object({
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
+  // A GPU host's schedulable GPUs now, and every device with its state
+  // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
+  gpuTotal: z.number().int().min(0).max(64).optional(),
+  gpus: z.array(z.object({
+    bdf: z.string().max(16), model: z.string().max(16),
+    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
+    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
+  })).max(64).optional().catch(undefined),
   // Cloud Hypervisors the agent killed (or found dying) that have not finished
   // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
   // 2026-10-30: io_uring workers in submit_bio_wait on a ublk device whose
@@ -2441,6 +2449,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     upd.volOverlayBytes = body.volOverlayBytes === undefined ? null : Math.floor(body.volOverlayBytes);
 
     if (body.agentVersion !== undefined) upd.agentVersion = body.agentVersion;
+    // A GPU that could not be reset leaves what the scheduler may place on.
+    if (body.gpuTotal !== undefined) upd.gpuTotal = body.gpuTotal;
 
     // Only stamp reported_at when this beat actually carried a measurement.
     // An agent that STOPS reporting must go stale (and be refused) rather than
@@ -2464,7 +2474,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2608,6 +2618,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      if (body.gpus !== undefined) md.gpus = body.gpus;
       // Same delete: a CH that finally exited leaves the list.
       {
         const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
