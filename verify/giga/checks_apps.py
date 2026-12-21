@@ -242,6 +242,34 @@ def own_address(ctx):
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
 
 
+@check("apps.domain_added", "lifecycle", kind="correctness", cost="light", serial=True)
+def domain_added(ctx):
+    """A hostname of one's own is added pending, with the records to create; unproven it stays so, and it is listed until it is removed."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        # example.com: a real public name whose DNS no one taking this check controls, so it can never verify.
+        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"
+        d = apps.call("POST", f"/{a['id']}/domains", {"hostname": f" {name.upper()}. "}, ok=(201,))
+        dns = d.get("dns_instructions") or {}
+        if (d.get("hostname"), d.get("status")) != (name, "pending") or dns.get("txt", {}).get("host") != f"_platinum-verify.{name}" \
+                or dns.get("cname", {}).get("target") != urlsplit(a["url"]).hostname:
+            raise Fail(f"POST /domains answered {str(d)[:300]}")
+        for bad, code_want in (({"hostname": name}, 409), ({"hostname": "api.platinum.dev"}, 400), ({"hostname": "https://x.example.com/"}, 400)):
+            code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains", bad, retry_503=False)
+            if code != code_want:
+                raise Fail(f"POST /domains {bad} -> HTTP {code} (want {code_want}): {str(b)[:160]}")
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/domains/{d['id']}/verify", {}, retry_503=False)
+        if code != 422 or (b or {}).get("code") != "txt_missing":
+            raise Fail(f"verifying a domain with no TXT record -> HTTP {code}: {str(b)[:200]}")
+        listed = [(x["id"], x["status"]) for x in apps.call("GET", f"/{a['id']}/domains")]
+        ctx.metric("apps_domains_listed", len(listed))
+        if listed != [(d["id"], "pending")]:
+            raise Fail(f"GET /domains lists {listed}, want the one just added, pending")
+        apps.call("DELETE", f"/{a['id']}/domains/{d['id']}")
+        if apps.call("GET", f"/{a['id']}/domains"):
+            raise Fail("a deleted domain is still listed")
+
+
 # Counts what reaches it under /asked, says which headers it was sent, and echoes over a WebSocket.
 ASKED_PY = """
 import base64, hashlib, http.server
