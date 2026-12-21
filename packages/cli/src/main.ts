@@ -11,7 +11,6 @@ import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
 import { fail } from './util';
-import { isStrict } from './flags';
 import { CliError } from './context';
 import { paint } from './output';
 import { initCommand } from './commands/init';
@@ -24,7 +23,7 @@ import { volumeCommand, STDIO_OPERAND } from './commands/volume';
 import { templateCommand } from './commands/template';
 import { workerCommand } from './commands/worker';
 import { regionsCommand } from './commands/regions';
-import { appCommand } from './commands/app';
+import { appListing, readApp } from './commands/app';
 import { keyCommand } from './commands/key';
 import { secretCommand } from './commands/secret';
 import { webhookCommand } from './commands/webhook';
@@ -59,7 +58,7 @@ const main = defineCommand({
     template: templateCommand,
     worker: workerCommand,
     regions: regionsCommand,
-    app: appCommand,
+    app: appListing,   // for the list of commands; `pt app …` is runApp's, below
     key: keyCommand,
     secret: secretCommand,
     webhook: webhookCommand,
@@ -181,9 +180,8 @@ const EXAMPLES: Record<string, [string, string][]> = {
 
 // Resolve the subcommand chain ourselves (citty's resolver is private). Skips
 // global value-flags so `pt sandbox --profile prod` doesn't read "prod" as a
-// subcommand. Returns where we landed + the first unknown token, if any, and the
-// flags typed before the command's name, which citty never hands to it.
-type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; early: string[]; badToken?: string };
+// subcommand. Returns where we landed + the first unknown token, if any.
+type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; badToken?: string };
 function nextWord(tokens: string[]): number {
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
@@ -198,16 +196,15 @@ function nextWord(tokens: string[]): number {
 }
 function walk(rawArgs: string[]): Walked {
   let cmd: any = main, parent: any;
-  const path = ['pt'], early: string[] = [];
+  const path = ['pt'];
   let rest = rawArgs;
   for (;;) {
     const subs = cmd.subCommands as Record<string, any> | undefined;
-    if (!subs) return { cmd, parent, path, early };
+    if (!subs) return { cmd, parent, path };
     const i = nextWord(rest);
-    if (i === -1) return { cmd, parent, path, early };
+    if (i === -1) return { cmd, parent, path };
     const name = rest[i];
-    if (!subs[name]) return { cmd, parent, path, early, badToken: name };
-    early.push(...rest.slice(0, i).filter((t) => t.startsWith('-')));
+    if (!subs[name]) return { cmd, parent, path, badToken: name };
     parent = cmd; cmd = subs[name]; path.push(name); rest = rest.slice(i + 1);
   }
 }
@@ -277,8 +274,21 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   throw e;
 });
 
+/** `pt app …` is read strictly, from the words as typed (flags.ts). Every other command goes through citty, below. */
+async function runApp(): Promise<boolean> {
+  try {
+    const t = readApp(argv, Object.keys(main.subCommands as object));
+    if (!t) return false;
+    if (t.badToken) unknownCommand(t);
+    if (t.args) await t.cmd.run!({ args: t.args as any, rawArgs: argv, cmd: t.cmd });
+    else { await printUsage({ ...t, parent: t.parent ?? main }); process.exit(0); }
+  } catch (e) { fail(e); }
+  return true;
+}
+
 (async () => {
   if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
+  if (await runApp()) return;
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   // A bare `ptxp` typed by a person is onboarding (internal.ts); scripts and
   // pipes still get the usage text.
@@ -290,7 +300,6 @@ process.stdout.on('error', (e: NodeJS.ErrnoException) => {
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
   if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
-  if (isStrict(w.cmd) && w.early.length) fail(new CliError(`${w.early[0]} goes after \`${w.path.join(' ')}\``));
   try {
     await runCommand(main, { rawArgs });
   } catch (e) {
