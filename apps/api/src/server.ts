@@ -2672,12 +2672,13 @@ app.get('/v1/regions', async (c) => {
 // available before they pick gpus>0. Cheap, single row; requires auth like the rest of /v1.
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
+  const { LISTS_GPUS_SQL } = await import('./scheduler');
   const r = await db.execute(sqlExpr`
     SELECT COALESCE(SUM(gpu_total),0)::int       AS gpu_total,
            COALESCE(SUM(gpu_allocated),0)::int   AS gpu_allocated,
            COUNT(*) FILTER (WHERE gpu_total > 0)::int AS gpu_hosts
       FROM hosts
-     WHERE state = 'ready'
+     WHERE state = 'ready' AND ${LISTS_GPUS_SQL} -- the hosts a GPU create can be placed on (scheduler.ts gpuRoom)
   `);
   const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
   // GPU *units* free/total is a legit sizing signal; the host COUNT (gpu_hosts)

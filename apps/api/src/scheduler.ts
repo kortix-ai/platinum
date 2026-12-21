@@ -149,12 +149,17 @@ export const RESERVATION_GRACE_S = 15;
 const ALLOC_COLUMNS = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' } as const;
 
 /**
+ * Whether a host's agent lists at least one device (metadata.gpus, api/hosts.ts): one that does not is from before a
+ * start could claim a GPU, and would boot the sandbox without any.
+ */
+export const LISTS_GPUS_SQL = sql`COALESCE(jsonb_typeof(metadata->'gpus') = 'array' AND metadata->'gpus' <> '[]'::jsonb, false)`;
+
+/**
  * A host's room for `gpus` more, asked only when some are: a host that quarantined a GPU in use has fewer than it
- * has booked, and still takes sandboxes without one. Its agent must list at least one device (metadata.gpus, api/hosts.ts):
- * one that does not is from before a start could claim a GPU, and would boot the sandbox without any.
+ * has booked, and still takes sandboxes without one.
  */
 export const gpuRoom = (gpus: number): SQL => gpus > 0
-  ? sql`((gpu_total - gpu_allocated) >= ${gpus} AND COALESCE(jsonb_typeof(metadata->'gpus') = 'array' AND metadata->'gpus' <> '[]'::jsonb, false))` : sql`TRUE`;
+  ? sql`((gpu_total - gpu_allocated) >= ${gpus} AND ${LISTS_GPUS_SQL})` : sql`TRUE`;
 
 /**
  * A sandbox row's guest RAM, what it holds on its host: its ram_mb, or a burst RAM sandbox's burst_ram_mb above it
