@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "stateful-refresh-egress",
   "pr": 4327,
-  "commit": "aed40fad983d7bebe4d62e335d5e94bb0c07c3fb",
+  "commit": "140f0912a007fdce6e43a81bf86db31c9ce81d77",
   "claim": "The stateful warm refresh preserves resolved configs while receiving 1029 bytes instead of 1002589 bytes for a synthetic 1 MB build specification.",
   "metrics": [
     {
@@ -14,7 +14,7 @@
       "n_after": 1,
       "where_before": "local",
       "where_after": "dev",
-      "source": "Before: candidate retention test on baseline 156961cba8c7, DATABASE_URL=loopback bun1.4.2 test src/seedBaker.retention.int.test.ts. After: GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-v2.jsonl, run 20261221T152745-4798c9. Dev guest-local PostgreSQL, not shared-CP egress."
+      "source": "Before: candidate retention test on baseline 156961cba8c7, DATABASE_URL=loopback bun1.4.2 test src/seedBaker.retention.int.test.ts. After: GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-final.jsonl, run 20261221T153354-866992. Dev guest-local PostgreSQL, not shared-CP egress."
     }
   ],
   "tests": [
@@ -29,7 +29,7 @@
     {
       "id": "verify/giga/checks_stateful_refresh_egress.py::db.stateful_refresh_egress_candidate",
       "kind": "giga",
-      "command": "GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-v2.jsonl",
+      "command": "GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-final.jsonl",
       "result": "pass",
       "fails_without_change": false
     }
@@ -37,10 +37,10 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "aed40fad983d7bebe4d62e335d5e94bb0c07c3fb",
+      "commit": "140f0912a007fdce6e43a81bf86db31c9ce81d77",
       "result": "pass",
       "detail": "Candidate bundled regression ran through Dev create, files and exec APIs in one disposable 1 CPU/512 MB guest with real local PostgreSQL: 9 pass, 0 fail, received 1029 bytes. Runner deleted the guest; subsequent GET returned 404. Shared Dev CP remained 904040ce9790, so this is isolated candidate proof, not rollout proof.",
-      "source": "Giga Dev run 20261221T152745-4798c9, /workspace/out/egress-giga-dev-v2.jsonl and guest2-state.json; candidate runtime identical to aed40fad983d7bebe4d62e335d5e94bb0c07c3fb"
+      "source": "Giga Dev run 20261221T153354-866992, /workspace/out/egress-giga-dev-final.jsonl and guest-final-progress.json; candidate runtime identical to 140f0912a007fdce6e43a81bf86db31c9ce81d77"
     }
   ],
   "not_measured": [
