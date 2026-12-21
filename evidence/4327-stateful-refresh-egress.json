@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "stateful-refresh-egress",
+  "pr": 4327,
+  "commit": "aed40fad983d7bebe4d62e335d5e94bb0c07c3fb",
+  "claim": "The stateful warm refresh preserves resolved configs while receiving 1029 bytes instead of 1002589 bytes for a synthetic 1 MB build specification.",
+  "metrics": [
+    {
+      "name": "protocol bytes received by one stateful warm refresh with a 1 MB unused build specification",
+      "unit": "bytes",
+      "before": 1002589,
+      "after": 1029,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "local",
+      "where_after": "dev",
+      "source": "Before: candidate retention test on baseline 156961cba8c7, DATABASE_URL=loopback bun1.4.2 test src/seedBaker.retention.int.test.ts. After: GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-v2.jsonl, run 20261221T152745-4798c9. Dev guest-local PostgreSQL, not shared-CP egress."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/seedBaker.retention.int.test.ts: refresh transfers warm-config fields, not a template build specification",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://kortix@127.0.0.1:55432/platinum_test bun test src/seedBaker.retention.int.test.ts (Bun 1.4.2, both migration lanes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The identical regression on main 156961cba8c7 fails: 8 pass, 1 fail; expected received bytes below 100000, got 1002589. Candidate passes all 9 tests and preserves CPU 2, RAM 768, disk 3, command timeout 17 and capture env."
+    },
+    {
+      "id": "verify/giga/checks_stateful_refresh_egress.py::db.stateful_refresh_egress_candidate",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=/workspace/out/giga-dev-target.json python3 verify/giga/giga.py run --target dev --check db.stateful_refresh_egress_candidate --cost heavy --max-sandboxes 1 --out /workspace/out/egress-giga-dev-v2.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "aed40fad983d7bebe4d62e335d5e94bb0c07c3fb",
+      "result": "pass",
+      "detail": "Candidate bundled regression ran through Dev create, files and exec APIs in one disposable 1 CPU/512 MB guest with real local PostgreSQL: 9 pass, 0 fail, received 1029 bytes. Runner deleted the guest; subsequent GET returned 404. Shared Dev CP remained 904040ce9790, so this is isolated candidate proof, not rollout proof.",
+      "source": "Giga Dev run 20261221T152745-4798c9, /workspace/out/egress-giga-dev-v2.jsonl and guest2-state.json; candidate runtime identical to aed40fad983d7bebe4d62e335d5e94bb0c07c3fb"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on the candidate commit",
+      "why": "Development agent holds no lane deployment or release authority; candidate regression was replayed in an isolated Dev guest instead. No Staging or Production action taken."
+    },
+    {
+      "what": "shared Dev control-plane egress and 24-hour zero-new-occurrence window after merge",
+      "why": "PR is not merged yet. Candidate live guest proof does not measure the shared control plane. Follow-up checks its actual deployed SHA and Better Stack pattern 919eea71 after deployment."
+    }
+  ],
+  "rollback": "Revert PR 4327; the refresh returns to selecting full rows. No schema, budget, alert or public contract change.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4327",
+    "apps/api/src/seedBaker.retention.int.test.ts",
+    "verify/giga/checks_stateful_refresh_egress.py"
+  ]
+}
