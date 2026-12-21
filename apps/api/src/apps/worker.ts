@@ -90,12 +90,16 @@ class Claim {
     const held = {
       ...what, runAt: sql`now()`, ...(what.sandboxId ? { vmRetiredAt: null } : {}), ...(what.templateId ? { templateDeletedAt: null } : {}),
     };
-    const [row] = await db.update(appDeployments).set(held).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
+    const record = () => db.update(appDeployments).set(held).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
+    const [row] = await record();
     if (!row) {
-      await db.insert(appDeployments).values({
+      // Another worker cut off in the same create may be putting it back too. No
+      // conflict target: the row has two unique keys, and either can be the one hit.
+      const back = await db.insert(appDeployments).values({
         ...this.d, ...held, status: 'cancelled', steps: endedSteps(this.d.steps, 'skipped'), finishedAt: new Date(),
         leaseOwner: null, leaseExpiresAt: null, attempts: 0,
-      }).onConflictDoUpdate({ target: appDeployments.id, set: held });
+      }).onConflictDoNothing().returning({ id: appDeployments.id });
+      if (!back.length) await record();
       throw new NotOurs();
     }
     this.at = row.at;
