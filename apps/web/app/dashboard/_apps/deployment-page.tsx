@@ -17,7 +17,7 @@ import { LogView } from './log-view';
 export function DeploymentPage({ app, id, actions }: { app: App; id: string; actions: ReturnType<typeof useAppActions> }) {
   const { api } = useApps();
   const url = `/v1/apps/${app.id}/deployments/${encodeURIComponent(id)}`;
-  const { data, error, reload } = useLive<Deployment>(id, () => api.get(url, { quiet: true }), (d) => (!d || isActive(d.status) ? 1500 : 15_000));
+  const { data, error, reload, change } = useLive<Deployment>(id, () => api.get(url, { quiet: true }), (d) => (!d || isActive(d.status) ? 1500 : 15_000));
   const listed = app.deployments?.find((d) => d.id === id);
   const d = data ?? listed;
   const active = isActive(d?.status);
@@ -45,7 +45,7 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
           <div className="ap-meta ap-meta-head"><CommitMeta d={d} /><Trigger name={d.trigger} /><Ago at={d.createdAt} />{took && <span className="ap-took tabular-nums">{took}</span>}</div>
         </div>
         <div className="ap-actions">
-          {canCancel(d) && <Button loading={actions.busy === 'cancel'} disabled={!!actions.busy} onClick={async () => { await actions.cancel(d); reload(); }}><X aria-hidden />Cancel</Button>}
+          {canCancel(d) && <Button loading={actions.busy === 'cancel'} disabled={!!actions.busy} onClick={() => change(() => actions.cancel(d))}><X aria-hidden />Cancel</Button>}
           {canRollBack(d) && <Button loading={actions.busy === 'rollback'} disabled={!!actions.busy} onClick={() => actions.rollBack(d)}><ClockCounterClockwise aria-hidden />Roll back to this</Button>}
           {!active && newest && <Button variant={d.status === 'failed' || d.status === 'cancelled' ? 'accent' : 'secondary'} loading={actions.busy === 'deploy'} disabled={!!actions.busy} onClick={actions.deploy}><Rocket aria-hidden />Redeploy</Button>}
           {isLive && app.url && app.state !== 'stopped' && <LinkButton href={app.url} target="_blank" rel="noopener noreferrer"><ArrowSquareOut aria-hidden />Visit<span className="sr-only"> {hostOf(app.url)}</span><NewTab /></LinkButton>}

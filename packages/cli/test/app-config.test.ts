@@ -168,16 +168,20 @@ test('a flag changes an app that exists, as on its first deploy: who can open it
     [guarded, env, ['--access', 'password'], PATCH({ access_mode: 'password', access_secret: 'open-sesame' }), 'changes access\n'],
     [guarded, env, ['--access', 'token'], PATCH({ access_secret: 'open-sesame' }), 'changes access secret\n'],
     [guarded, env, ['--access', 'public'], PATCH({ access_mode: 'public' }), 'changes access\n'],
+    [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '0'], PATCH({ sleep_after_minutes: null }), 'changes sleep_after_minutes\n'],
+    [{ ...LIVE, sleep_after_minutes: 15 }, {}, ['--sleep-after', '15'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
     [{ ...LIVE, access_mode: 'public', has_access_secret: false }, {}, ['--access', 'public'], [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: NEW } }], null],
   ] as const) {
     app = on; calls = [];
     const r = await deployWith(vars, '--app', 'shop', ...flags);
     expect([flags, r.code, writes(), says ? r.err.includes(says) || r.err : r.err.includes('changes'), r.err.includes('open-sesame')]).toEqual([flags, 0, wrote as any, !!says, false]);
   }
-  // Nothing is uploaded for what cannot be: no secret for the rule, or an API from before rules.
-  for (const [on, vars, says] of [[guarded, {}, '--access password needs the password'], [LIVE, env, 'does not support --access']] as const) {
+  // Nothing is uploaded for what cannot be: no secret for the rule, or an API from before rules, or from before apps slept.
+  for (const [on, vars, flags, says] of [
+    [guarded, {}, ['--access', 'password'], '--access password needs the password'], [LIVE, env, ['--access', 'password'], 'does not support --access'], [LIVE, {}, ['--sleep-after', '5'], 'does not support apps that sleep'],
+  ] as const) {
     app = on; calls = [];
-    expect((await deployWith(vars, '--app', 'shop', '--access', 'password')).err).toContain(says);
+    expect((await deployWith(vars, '--app', 'shop', ...flags)).err).toContain(says);
     expect(calls.map((c) => c.method)).toEqual(['GET']);
   }
 }, 60_000);

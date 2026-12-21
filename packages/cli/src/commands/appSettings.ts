@@ -1,4 +1,4 @@
-// An app's settings as the API takes them: read from the flags of `pt app create` and a folder's deploy, with what its
+// An app's settings as the API takes them: read from the flags of `pt app create`, `set` and a folder's deploy, with what its
 // platinum.toml says (appConfig.ts), and checked in one place as they will be sent, after every default, inferred
 // value and normalization.
 // No message repeats a value (flags.ts says why).
@@ -31,13 +31,21 @@ export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
 /** Decimal digits, or NaN for the check below to refuse: Number() reads "", 1e2 and 0x10 too. */
 const digits = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
 
+/** For an app that exists: it has its rule, so a secret nobody asked to set (the variable's) is not for it. */
+export function settingsOfExisting(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
+  const body = settingsOf(args, env);
+  if (args.access === undefined && args['access-secret'] === undefined) delete body.access_secret;
+  return body;
+}
 /** The settings the flags name, and nothing else. Which flags there are is the command's to say. `env`: a file's variables; a flag wins. */
 export function settingsOf(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
   const body: Record<string, unknown> = {};
+  if (args.name !== undefined) body.name = args.name.trim() || null;
   if (args.port !== undefined) body.port = digits(args.port);
   if (args['health-path'] !== undefined) body.health_path = `/${args['health-path'].trim().replace(/^\/+/, '')}`;
   if (args.cpu !== undefined) body.cpu = digits(args.cpu);
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
+  if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
   const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
   if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
@@ -60,13 +68,15 @@ const variables = (what: string) => (env: EnvIn): string | null => {
   return null;
 };
 const isProtected = (mode: unknown) => mode === 'password' || mode === 'token';
-/** The API's limits (apps/api/src/api/apps.ts CreateBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
+/** The API's limits (apps/api/src/api/apps.ts CreateBody, PatchBody and accessEdit, apps/env.ts, apps/access.ts), each given its value and the whole body. */
 const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string | null> = {
   slug: (v) => (/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(v) ? null : 'an app name is up to 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
+  name: upTo('the name', 128),
   port: whole('the port', 1, 65535),
   health_path: upTo('the health path', 512),
   cpu: whole('cpu', 1, 16),
   ram_mb: whole('ram', 128, 32768),
+  sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   region: upTo('the region', 64),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'),
   access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
