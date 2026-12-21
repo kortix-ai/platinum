@@ -1,7 +1,7 @@
 // A release's log only grows, so a cursor into it never jumps.
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
-import { logPage, logText, newLogText, uncut } from './log';
+import { endedLog, logPage, logText, newLogText, uncut } from './log';
 import { redact } from './redact';
 
 describe('following a build through a window that slides and is rewritten', () => {
@@ -41,6 +41,15 @@ test('a window loses the word it was cut in, and only when it was cut', () => {
   for (const whole of ['', 'short', cut.slice(1), '…'.repeat(20_000)]) expect(uncut(whole)).toBe(whole);
   // One word as long as the window is not all given up.
   expect(uncut('x'.repeat(32768))).toBe('x'.repeat(32768 - 1024));
+});
+
+test('a secret an ended build was stopped inside is found, whatever was added after it', () => {
+  const s = ['alpha-diagnostics-777'];
+  for (const note of ['\n\n[build failed] exit 1', '\n[cancel] build cancelled by user', '\n[reconcile] build host lost', '\n[reconcile: build delivered but no heartbeat for 5 min]', '\n[ratify] no rootfs']) {
+    expect(endedLog(`one\nkey=alpha-diagnostics-${note}`, s)).toBe(`one\nkey=[REDACTED]${note}`);
+  }
+  expect(endedLog('one\n\n[build failed] got alpha-diagnostics-777', s)).toBe('one\n\n[build failed] got [REDACTED]');
+  expect(endedLog('one alpha-diagnostics-\n[other] two', s)).toBe('one alpha-diagnostics-\n[other] two');
 });
 
 test('a page is the text after the cursor; a cursor past the end or not a number is safe', () => {

@@ -10,8 +10,9 @@
 // changes. Every write is part of the transaction that holds the release
 // (worker.ts Claim.write).
 import { eq, sql } from 'drizzle-orm';
-import { BUILD_LOG_CUT, BUILD_LOG_WINDOW } from '../buildRetry';
+import { BUILD_LOG_CUT, BUILD_LOG_NOTE, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
+import { releaseSecrets } from './env';
 import { redact } from './redact';
 import { appDeploymentLogs } from './schema';
 
@@ -26,6 +27,12 @@ const CUT = '\n… the rest of this log is not kept …\n';
 const OVERLAP = 400;
 /** Stands in a log for output that may hold a credential nobody can name any more. */
 export const NOT_SHOWN = '[the output is not shown: a credential that may be in it could not be read]\n';
+
+/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret. */
+export function storable(said: string, d: Parameters<typeof releaseSecrets>[0]): string {
+  const secrets = releaseSecrets(d);
+  return secrets ? redact(said, secrets) : NOT_SHOWN.trim();
+}
 
 /** No credential in a URL is taken to be longer than this. */
 const HEAD_MAX = 1024;
@@ -42,6 +49,14 @@ export function uncut(window: string): string {
   const at = text.slice(0, HEAD_MAX).search(/\s/);
   return text.slice(at < 0 ? HEAD_MAX : at + 1);
 }
+
+/**
+ * An ended build's log without `secrets`. What the build printed and each line
+ * added after it are taken one by one: a build that was stopped can end inside a
+ * secret, and only at the end of a text is a part of one looked for.
+ */
+export const endedLog = (window: string, secrets: string[]): string =>
+  uncut(window).split(BUILD_LOG_NOTE).map((part) => redact(part, secrets)).join('');
 
 /**
  * What to append to `have` so it also covers `window`, the newest tail of the
@@ -70,6 +85,16 @@ export async function readLog(deploymentId: string): Promise<{ build: string; ap
 }
 
 /**
+ * Add to the end of a release's log, before the app's own part. For what a later
+ * step printed: its caller takes the secrets out of that, then adds what it says
+ * about it, and bounds the whole. Nothing kept so far changes, so cursors stay right.
+ */
+export async function appendLog(tx: Tx, deploymentId: string, text: string): Promise<void> {
+  await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: text })
+    .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
+}
+
+/**
  * Append what a look at a build's output adds to a release's log, up to
  * BUILD_LOG_MAX, without `secrets`: all the build was given, the same at every
  * look. null: they cannot be told, so one line says that nothing is shown.
@@ -78,15 +103,14 @@ export async function followBuildLog(tx: Tx, deploymentId: string, window: strin
   const [l] = await tx.select({ build: appDeploymentLogs.buildLog }).from(appDeploymentLogs).where(eq(appDeploymentLogs.deploymentId, deploymentId)).limit(1);
   const build = l?.build ?? '';
   if (build.endsWith(CUT) || build.endsWith(NOT_SHOWN)) return;
-  // NUL is the one character Postgres text cannot hold.
-  let more = secrets ? newLogText(build, redact(uncut(window.replaceAll('\0', '')), secrets, !ended), ended) : NOT_SHOWN;
+  const output = window.replaceAll('\0', ''); // the one character Postgres text cannot hold
+  let more = secrets ? newLogText(build, ended ? endedLog(output, secrets) : redact(uncut(output), secrets, true), ended) : NOT_SHOWN;
   if (!more) return;
   if (build.length + more.length > BUILD_LOG_MAX) more = more.slice(0, Math.max(0, BUILD_LOG_MAX - build.length)) + CUT;
-  await tx.insert(appDeploymentLogs).values({ deploymentId, buildLog: more })
-    .onConflictDoUpdate({ target: appDeploymentLogs.deploymentId, set: { buildLog: sql`${appDeploymentLogs.buildLog} || excluded.build_log` } });
+  await appendLog(tx, deploymentId, more);
 }
 
-/** Keep the end of what the app itself printed, without `secrets` (null as above). */
+/** Keep the end of what the app itself printed, without `secrets` (null as above). It is the last thing in the log, and set once. */
 export async function saveAppLog(tx: Tx, deploymentId: string, text: string, secrets: string[] | null): Promise<void> {
   if (!text.trim()) return;
   const appLog = secrets ? redact(text.replaceAll('\0', ''), secrets).slice(-APP_LOG_MAX) : NOT_SHOWN;

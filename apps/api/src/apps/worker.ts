@@ -23,10 +23,9 @@ import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
-import { secretsOf, sourceSecrets } from './env';
-import { NOT_SHOWN, followBuildLog, saveAppLog, uncut, type Tx } from './log';
+import { releaseSecrets } from './env';
+import { NOT_SHOWN, endedLog, followBuildLog, saveAppLog, storable, type Tx } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
-import { redact } from './redact';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
@@ -224,7 +223,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   if (late) return end(c, 'failed', { code: 'build_failed', message: `the build did not finish in ${Math.round(TUNING.buildMaxMs / 60_000)} minutes` }, close);
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : secrets ? buildFailure(redact(uncut(b.logs), secrets)) : `the build failed ${NOT_SHOWN.trim()}`,
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : secrets ? buildFailure(endedLog(b.logs, secrets)) : `the build failed ${NOT_SHOWN.trim()}`,
     hint: 'The build log shows the command that failed.',
   }, close);
 }
@@ -232,13 +231,9 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
 /** What a running build's output was when this process last looked. In memory only: it is not redacted. */
 const lastLook = new Map<string, string>();
 
-/** Every secret a release was given, or null when one cannot be read. */
-function secretsIn(d: DeploymentRow): string[] | null {
-  try { return [...secretsOf(d.buildEnv, d.envSnapshot), ...sourceSecrets(d.source)]; } catch { return null; }
-}
-/** Those and the repository tokens its build was given. A saved connection's is only known from the build itself. */
+/** Every secret a release's build was given, or null when one cannot be told. A saved connection's token is only known from the build itself. */
 async function buildSecrets(d: DeploymentRow, templateId: string): Promise<string[] | null> {
-  const own = secretsIn(d);
+  const own = releaseSecrets(d);
   if (!own || d.source.kind !== 'git') return own;
   const tokens = await on.buildTokens(templateId);
   return tokens ? [...own, ...tokens] : d.source.connection_id && !d.source.token_enc ? null : own;
@@ -306,7 +301,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
   const printed = await on.appLog(c.d.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
   return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) },
-    (tx) => saveAppLog(tx, c.d.id, printed, secretsIn(c.d)));
+    (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
 }
 
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
@@ -341,8 +336,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
 async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null, also?: (tx: Tx) => Promise<void>): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
-  const secrets = secretsIn(c.d);
-  const said = e && { message: secrets ? redact(e.message, secrets) : NOT_SHOWN.trim(), hint: e.hint && secrets ? redact(e.hint, secrets) : null };
+  const said = e && { message: storable(e.message, c.d), hint: e.hint ? storable(e.hint, c.d) : null };
   await c.write({
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
     error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
@@ -356,7 +350,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
-  if (d.status === 'cancelled' && d.error?.step === 'build' && !d.templateDeletedAt) await closeCancelledBuild(c, app);
+  if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
   if (!d.vmRetiredAt) {
     const id = d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
@@ -372,17 +366,27 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
       await c.write({ templateDeletedAt: new Date(), ...(id && !d.templateId ? { templateId: id } : {}) });
     }
   }
+  await pruneLogs(app.id);
   return null;
 }
 
-/** A cancel ends a release while its build runs: stop that, then keep the last of its output as any build's. */
-async function closeCancelledBuild(c: Claim, app: AppRow): Promise<void> {
-  const id = c.d.templateId ?? await on.findBuild(app, c.d);
+/**
+ * A release that ended while its build ran, by a cancel or by giving up: stop
+ * that, then keep the last of its output as any build's. Goes by the build that
+ * is there under the release's own name, not by what the release says it was
+ * doing. It comes before vm_retired_at is written, which the log's readers wait
+ * for (api/apps.ts).
+ */
+async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
+  const d = c.d;
+  if (d.error?.code === 'build_failed' || d.steps.find((s) => s.name === 'build')?.status === 'done') return; // closed with the build
+  const id = await on.findBuild(app, d);
   if (!id) return;
-  await on.stopBuild(c.d, id);
-  const secrets = await buildSecrets(c.d, id);
-  // Unknown here means that this was done before: the tokens go in the same transaction as the output.
-  if (secrets) await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, closeBuild(c.d, id, (await on.buildState(id)).logs, secrets));
+  await on.stopBuild(d, id);
+  // Done before, and the process ended right after: the tokens go in the same transaction as the output.
+  if (d.source.kind === 'git' && !await on.buildTokens(id)) return;
+  const secrets = await buildSecrets(d, id);
+  await c.write({ leaseExpiresAt: later(TUNING.leaseMs) }, closeBuild(d, id, (await on.buildState(id)).logs, secrets));
 }
 
 /**
@@ -406,6 +410,12 @@ async function keptTemplates(app: AppRow): Promise<Set<string>> {
 /** Superseded after serving, not while it waited. A release from before steps were recorded had served. */
 const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
 
+/** Keep the logs of the app's newest releases. Whatever way a release ends, it comes by here. */
+async function pruneLogs(appId: string): Promise<void> {
+  await db.delete(appDeploymentLogs).where(sql`${appDeploymentLogs.deploymentId} IN (
+    SELECT id FROM app_deployments WHERE app_id = ${appId} ORDER BY seq DESC OFFSET ${TUNING.keepLogs})`);
+}
+
 /** Make releases that fell out of the kept range due, so their templates go; and drop very old logs. */
 async function expireOldReleases(appId: string): Promise<void> {
   await db.execute(sql`
@@ -416,8 +426,7 @@ async function expireOldReleases(appId: string): Promise<void> {
           WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL) r
         WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
        AND status = 'superseded'`);
-  await db.delete(appDeploymentLogs).where(sql`${appDeploymentLogs.deploymentId} IN (
-    SELECT id FROM app_deployments WHERE app_id = ${appId} ORDER BY seq DESC OFFSET ${TUNING.keepLogs})`);
+  await pruneLogs(appId);
 }
 
 // ── driving ───────────────────────────────────────────────────────────────

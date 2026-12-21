@@ -793,8 +793,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!d) return c.json({ error: 'deployment not found' }, 404);
     // `d` was read before the log: a release that was over then has written all of it.
     const page = logPage(await buildLogOf(d), Number(c.req.query('cursor') ?? 0));
-    // A cancelled one gets the last of its build's output when that has stopped.
-    const closing = d.status === 'cancelled' && d.error?.step === 'build' && !d.templateDeletedAt;
+    // A cancelled one gets the last of its build's output when that has stopped (worker.ts closeAbandonedBuild).
+    // One that had a VM had finished building.
+    const closing = d.status === 'cancelled' && !d.sandboxId && !d.vmRetiredAt;
     return c.json({ ...page, done: !closing && !(PENDING as string[]).includes(d.status) });
   })
 

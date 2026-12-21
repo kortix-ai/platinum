@@ -47,6 +47,12 @@ describe('the secrets it is given', () => {
     // The limit: a letter or a digit right next to it.
     expect(redact('ID=prefixabc abc1 4abc', ['abc'])).toBe('ID=prefixabc abc1 4abc');
   });
+  test('space that is part of a secret counts towards its length, and stays in the text', () => {
+    expect(redact('PIN123\nnext', ['123\n'])).toBe('PIN[REDACTED]\nnext');
+    expect(redact('PIN123 next', ['123\n'])).toBe('PIN123 next');
+    expect(redact('a 12  b12', ['  12  '])).toBe('a [REDACTED]  b12');
+    expect(redact(`x7${' '.repeat(200)}y`, [`7${' '.repeat(200)}`])).toBe(`x[REDACTED]${' '.repeat(200)}y`);
+  });
   test('a very short one leaves an ordinary line readable', () => {
     const line = '#12 3.415 added 1204 packages from node:20.11-alpine in 11s, on port 8080 (production)';
     expect(redact(line, ['1', 'a', 'on', 'pro', 'dd', '', ' ', '\n'])).toBe(line.replace(', on port', ', [REDACTED] port'));
@@ -99,7 +105,7 @@ describe('the secrets it is given', () => {
       }
       const whole = redact(text, secrets);
       if (!whole.startsWith(had)) throw new Error(JSON.stringify({ secrets, text, had, whole }));
-      for (const s of secrets) if (s.trim().length >= 4 && whole.replaceAll('[REDACTED]', '\0').includes(s.trim())) throw new Error(JSON.stringify({ secrets, text, whole }));
+      for (const s of secrets) if (s.trim() && s.length >= 4 && whole.replaceAll('[REDACTED]', '\0').includes(s.trim().length >= 4 ? s.trim() : s)) throw new Error(JSON.stringify({ secrets, text, whole }));
     }
   });
   test('text that is still growing stops before what may become one', () => {

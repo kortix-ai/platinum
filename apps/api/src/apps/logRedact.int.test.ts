@@ -194,7 +194,123 @@ describe('secrets in what a release printed', () => {
   });
 });
 
+describe('a build that is stopped', () => {
+  const page = async (id: string, d: string) => (await rig.call('GET', `/${id}/deployments/${d}/logs`)).body;
+  const closed = (id: string, d: string) => rig.until('the end of the log', async () => { const p = await page(id, d); return p.done && p; });
+  const scrubbed = async (templateId: string) => {
+    const { payload, finished_at } = await command(templateId);
+    expect(finished_at).not.toBeNull();
+    expect(payload).not.toHaveProperty('token');
+    expect(payload).not.toHaveProperty('buildEnv');
+  };
+  const HALF = { log: 'phase one\nkey=alpha-diagnostics-', ms: 60_000 }, WHOLE = { value: 'alpha-diagnostics-777', secret: true };
+
+  dbTest('inside a secret, by a cancel, by the time limit or by its own failure, shows no part of it', async () => {
+    const { TUNING } = await import('./worker');
+    rig.builds.set('docker.io/library/half:1', HALF);
+    const a = await rig.create('half:1', 'one', { build_env: { K: WHOLE } });
+    await rig.until('the first look', async () => (await kept(a.d)) === 'phase one\n');
+    await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
+    expect((await closed(a.id, a.d)).text).toStartWith('phase one\nkey=[REDACTED]\n[cancel] ');
+    await done(a.id);
+
+    const buildMaxMs = TUNING.buildMaxMs;
+    TUNING.buildMaxMs = 400;
+    const b = await rig.create('half:1', 'one', { build_env: { K: WHOLE } });
+    const late = await rig.ended(b.d);
+    TUNING.buildMaxMs = buildMaxMs;
+    expect(late.error.message).toContain('did not finish');
+    expect(await kept(b.d)).toStartWith('phase one\nkey=[REDACTED]\n[cancel] ');
+    await done(b.id);
+
+    rig.builds.set('docker.io/library/half:1', { log: HALF.log, fail: 'killed at alpha-diagnostics-777' });
+    const c = await rig.create('half:1', 'one', { build_env: { K: WHOLE } });
+    expect((await rig.ended(c.d)).error.message).toBe('killed at [REDACTED]');
+    expect(await kept(c.d)).toBe('phase one\nkey=[REDACTED]\n\n[build failed] killed at [REDACTED]');
+    await done(c.id);
+  });
+
+  dbTest('with a secret nobody can read any more still loses its token, and its log says why it ends', async () => {
+    const source = await connection('pat-of-a-stuck-build');
+    rig.builds.set(source.repo, { log: 'phase one\nphase two\n', ms: 60_000 });
+    const a = await rig.create('unused', 'one', { source, build_env: { K: WHOLE } });
+    await rig.until('the first look', () => kept(a.d));
+    await pg`UPDATE app_deployments SET env_snapshot = ${pg.json({ X: { secret: { n: 'AAAA', c: 'BBBB' } } })} WHERE id = ${a.d}`;
+    await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
+    const notice = '[the output is not shown: a credential that may be in it could not be read]\n';
+    expect((await closed(a.id, a.d)).text).toBe(`phase one\nphase two\n${notice}`);
+    await scrubbed((await rig.release(a.d)).template_id);
+    // Again, as after a control plane that ended half way: nothing is added.
+    await rig.settled(a.id);
+    await pg`UPDATE app_deployments SET run_at = now(), template_deleted_at = NULL, vm_retired_at = NULL WHERE id = ${a.d}`;
+    (await import('./worker')).kickApps();
+    await rig.settled(a.id);
+    expect(await kept(a.d)).toBe(`phase one\nphase two\n${notice}`);
+    await done(a.id);
+  });
+
+  dbTest('is closed by the build that is there, also when the release was cancelled as if it had none', async () => {
+    const { db } = await import('../db/client');
+    const { appDeployments } = await import('./schema');
+    const { newSteps } = await import('./state');
+    const { cancelDeploy } = await import('./deploys');
+    const { eq } = await import('drizzle-orm');
+    const source = await connection('pat-of-a-raced-build');
+    rig.builds.set(source.repo, { log: 'phase one\nlast pat-of-a-raced-build', ms: 60_000 });
+    const a = await rig.create('unused', 'one', { source });
+    await rig.until('the first look', () => kept(a.d));
+    const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.d));
+    // As a caller that read the release just before its build began.
+    expect(await cancelDeploy({ ...d!, status: 'queued', steps: newSteps(), templateId: null })).toBe(true);
+    expect((await closed(a.id, a.d)).text).toStartWith('phase one\nlast [REDACTED]\n[cancel] ');
+    await scrubbed(d!.templateId!);
+    await done(a.id);
+  });
+
+  dbTest('has a finished log although its template is kept', async () => {
+    rig.builds.set('docker.io/library/half:2', { log: 'phase one\n', ms: 60_000 });
+    const a = await rig.create('half:2', 'one');
+    await rig.until('the first look', () => kept(a.d));
+    await rig.call('POST', `/${a.id}/deployments/${a.d}/cancel`);
+    await rig.settled(a.id);
+    // As when a newer release runs the image this one had just built.
+    await pg`UPDATE app_deployments SET template_deleted_at = NULL WHERE id = ${a.d}`;
+    expect((await page(a.id, a.d)).done).toBe(true);
+    await done(a.id);
+  });
+});
+
 describe('a stored log', () => {
+  dbTest('takes more after the build, before the app\'s own part, and a cursor stays right', async () => {
+    const { db } = await import('../db/client');
+    const { appendLog, saveAppLog } = await import('./log');
+    const a = await rig.create('web:6', 'one');
+    await rig.ended(a.d);
+    const page = async (cursor = 0) => (await rig.call('GET', `/${a.id}/deployments/${a.d}/logs?cursor=${cursor}`)).body;
+    const built = await page();
+    await db.transaction((tx) => appendLog(tx, a.d, '[release] $ migrate\ndone\n'));
+    const ran = await page(built.cursor);
+    expect(ran.text).toBe('[release] $ migrate\ndone\n');
+    await db.transaction((tx) => saveAppLog(tx, a.d, 'crashed with rt-s3cret-42\n', ['rt-s3cret-42']));
+    expect((await page(ran.cursor)).text).toBe('---- app log ----\ncrashed with [REDACTED]\n');
+    await done(a.id);
+  });
+
+  dbTest('is kept for the newest releases only, also of an app that never goes live', async () => {
+    const { TUNING } = await import('./worker');
+    const keepLogs = TUNING.keepLogs;
+    TUNING.keepLogs = 2;
+    rig.builds.set('docker.io/library/bad:3', { log: 'no\n', fail: 'exit 1' });
+    const a = await rig.create('bad:3', 'one');
+    await rig.ended(a.d);
+    for (let i = 0; i < 3; i++) await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+    await rig.settled(a.id);
+    const logs = await pg`SELECT d.seq FROM app_deployment_logs l JOIN app_deployments d ON d.id = l.deployment_id WHERE d.app_id = ${a.id} ORDER BY d.seq`;
+    expect(logs.map((l) => l.seq)).toEqual([3, 4]);
+    TUNING.keepLogs = keepLogs;
+    await done(a.id);
+  });
+
   dbTest('is not changed by a secret the app is given later, so a cursor into it stays right', async () => {
     const { __setAppsPlatformForTests } = await import('./worker');
     let logs = 'hello there world\nusing tok-123456\n', state: 'building' | 'failed' = 'building';

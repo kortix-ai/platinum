@@ -26,15 +26,24 @@ const isCredentialParam = (name: string): boolean =>
 const decoded = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };
 
 /** What to look for: each secret, less the space around it, and each line of one, as a log is cut between lines. */
-function needlesOf(secrets: Iterable<string>): Set<string> {
-  const out = new Set<string>();
+type Needles = {
+  bare: Set<string>;
+  /** Secrets too short to be found anywhere without the space around them, and long enough with it: how much of each end is space. */
+  padded: Map<string, { before: number; after: number }>;
+};
+function needlesOf(secrets: Iterable<string>): Needles {
+  const out = new Set<string>(), padded: Needles['padded'] = new Map();
   for (const s of secrets) {
     const bare = s.trim();
     if (!bare) continue; // nothing but space: there is nothing to see
     out.add(bare);
+    if (bare.length < ANYWHERE_MIN && s.length >= ANYWHERE_MIN) {
+      const before = Math.min(s.indexOf(bare), ANYWHERE_MIN), whole = s.slice(s.indexOf(bare) - before).slice(0, PIECE);
+      padded.set(whole, { before, after: whole.length - before - bare.length });
+    }
     for (const line of bare.split(/[\r\n]+/)) if (line.trim().length >= PART_MIN) out.add(line.trim());
   }
-  return out;
+  return { bare: out, padded };
 }
 
 const standsAlone = (text: string, from: number, to: number): boolean =>
@@ -88,12 +97,12 @@ function piecesOf(needles: Set<string>): Set<string> {
  * Mark every occurrence of the pieces, overlapping ones too: one rolling hash per
  * length. Of a text that grows, a short one at its very end is not marked, as
  * what comes next decides whether it stands alone; the first such place is
- * returned (else the text's length).
+ * returned (else the text's length). Of a padded one, only the secret is marked.
  */
-function markPieces(text: string, pieces: Set<string>, hit: Uint8Array, growing: boolean): number {
+function markPieces(text: string, pieces: Set<string>, padded: Needles['padded'], hit: Uint8Array, growing: boolean): number {
   let open = text.length;
   const byLength = new Map<number, Set<string>>();
-  for (const s of pieces) {
+  for (const s of [...pieces, ...padded.keys()]) {
     if (s.length > text.length) continue;
     const same = byLength.get(s.length);
     if (same) same.add(s); else byLength.set(s.length, new Set([s]));
@@ -115,7 +124,9 @@ function markPieces(text: string, pieces: Set<string>, hit: Uint8Array, growing:
       h = (Math.imul(h, BASE) + text.charCodeAt(i)) | 0;
       run = hit[i] ? run + 1 : 0;
       if (i + 1 < len || run >= len || !seen[(h ^ (h >>> 16)) & 0xffff]) continue;
-      if (!same.has(text.slice(i + 1 - len, i + 1))) continue;
+      const found = text.slice(i + 1 - len, i + 1), pad = padded.get(found);
+      if (!same.has(found)) continue;
+      if (pad) { hit.fill(1, i + 1 - len + pad.before, i + 1 - pad.after); continue; }
       if (len < ANYWHERE_MIN) {
         if (!standsAlone(text, i + 1 - len, i + 1)) continue;
         if (growing && i + 1 === text.length) { open = Math.min(open, i + 1 - len); continue; }
@@ -175,8 +186,8 @@ function markUrls(text: string, hit: Uint8Array): void {
 export function redact(text: string, secrets: Iterable<string>, growing = false): string {
   if (!text) return '';
   const hit = new Uint8Array(text.length);
-  const needles = needlesOf(secrets), pieces = piecesOf(needles);
-  let stop = markPieces(text, pieces, hit, growing);
+  const { bare: needles, padded } = needlesOf(secrets), pieces = piecesOf(needles);
+  let stop = markPieces(text, pieces, padded, hit, growing);
   markUrls(text, hit);
   // A URL's credential has no space in it: a finished word is a finished URL.
   if (growing) while (stop > 0 && !/\s/.test(text[stop - 1]!)) stop--;
@@ -191,7 +202,7 @@ export function redact(text: string, secrets: Iterable<string>, growing = false)
     if (growing) stop = Math.min(stop, text.length - tail);
     else if (tail >= PART_MIN) hit.fill(1, text.length - tail);
   }
-  if (growing) for (const p of pieces) stop = Math.min(stop, text.length - overlap(text, p));
+  if (growing) for (const p of [...pieces, ...padded.keys()]) stop = Math.min(stop, text.length - overlap(text, p));
   // What is marked before `stop` is certain, and is one mark however far it goes on.
   let out = '';
   for (let i = 0; i < stop;) {

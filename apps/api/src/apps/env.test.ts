@@ -3,7 +3,7 @@
 import { describe, expect, test } from 'bun:test';
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
-const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, sealEnv, secretsOf, sourceSecrets } = await import('./env');
+const { EnvEditZ, EnvInZ, UnknownEnvKey, decryptEnv, editEnv, maskEnv, sealEnv, releaseSecrets, secretsOf, sourceSecrets } = await import('./env');
 const { encrypt } = await import('../secrets');
 
 const stored = sealEnv({ DB_URL: { value: 'postgres://x', secret: true }, MODE: { value: 'prod' } });
@@ -50,5 +50,8 @@ describe('the secrets to take out of a log', () => {
     const broken = { n: 'AAAA', c: 'BBBB' };
     expect(() => secretsOf({ X: { secret: broken } })).toThrow();
     expect(() => sourceSecrets({ kind: 'git', repo: 'https://github.com/a/b', token_enc: broken })).toThrow();
+    const d = { buildEnv: sealEnv({ A: { value: 'build', secret: true } }), envSnapshot: sealEnv({ B: { value: 'run', secret: true } }), source: { kind: 'image' as const, image: 'x:1' } };
+    expect(releaseSecrets(d)).toEqual(['build', 'run']);
+    expect(releaseSecrets({ ...d, envSnapshot: { X: { secret: broken } } })).toBeNull();
   });
 });

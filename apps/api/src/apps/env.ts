@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 import { decrypt, encrypt } from '../secrets';
-import type { AppEnvValue, AppSource } from './schema';
+import type { AppEnvValue, AppSource, appDeployments } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
 /** build_env rows written before values could be secret hold plain strings. */
@@ -85,3 +85,8 @@ export const secretsOf = (...envs: StoredEnv[]): string[] =>
 /** The token stored with a git source, the same way. A connection's is not here: a build is given that when it starts. */
 export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
   source?.kind === 'git' && source.token_enc ? [decrypt(source.token_enc)] : [];
+
+/** Every secret a release was given, for redact.ts, or null when one cannot be decrypted. Not a connection's token (see above). */
+export function releaseSecrets(d: Pick<typeof appDeployments.$inferSelect, 'buildEnv' | 'envSnapshot' | 'source'>): string[] | null {
+  try { return [...secretsOf(d.buildEnv, d.envSnapshot), ...sourceSecrets(d.source)]; } catch { return null; }
+}
