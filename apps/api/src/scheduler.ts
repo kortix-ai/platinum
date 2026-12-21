@@ -16,6 +16,7 @@ import { DEFAULT_RUNNER_KINDS, DEFAULT_RUNTIME, runnerKindForRuntime } from './r
 import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 import { guestKernelGate } from './guestKernel';
+import { CAPACITY_FREE_STATES } from './sandboxState';
 
 /**
  * A list as ONE text[] parameter. The placement statement used to expand each
@@ -2337,6 +2338,40 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
            disk_allocated_gb = GREATEST(disk_allocated_gb - ${diskGb}, 0),
            gpu_allocated = GREATEST(gpu_allocated - ${gpus}, 0)
      WHERE id = ${hostId}
+  `);
+}
+
+/**
+ * Give back the booking of a sandbox that leaves its host, exactly once. `row` is the sandbox as locked, BEFORE the
+ * write that moves it.
+ *
+ * The rule: a sandbox holds its cpu, RAM, disk and GPUs on its host while its state is not in CAPACITY_FREE_STATES.
+ * The write that takes it out of such a state gives them back, so a row already in a free state gives back nothing:
+ * its room was returned when it got there and may be another sandbox's by now. Subtracting it again books the host
+ * below what runs on it (stop A, start B, delete A left B unbooked until the next recompute).
+ *
+ * A DELETE marks the row 'stopping' whatever it was and the host holds the VM until it confirms, so `freedBefore`
+ * carries the answer from the delete command (hostCommandPolicy.ts enqueueDeleteWithTombstone). The recomputes stop
+ * counting a deleted row at once, so its booking may be gone already: never below what the live sandboxes hold.
+ */
+export async function releaseSandboxCapacity(
+  row: { hostId: string | null; state: string; deletedAt: Date | null; cpu: number; ramMb: number; burstRamMb: number | null; diskGb: number; gpus: number | null },
+  tx: DBOrTx, freedBefore = false,
+): Promise<void> {
+  if (!row.hostId || freedBefore || (CAPACITY_FREE_STATES as readonly string[]).includes(row.state)) return;
+  if (!row.deletedAt) return releaseCapacity(row.hostId, row.cpu, guestRamMb(row), row.diskGb, row.gpus ?? 0, tx);
+  await tx.execute(sql`
+    UPDATE hosts h
+       SET cpu_allocated     = GREATEST(h.cpu_allocated - ${row.cpu}, live.cpu),
+           ram_allocated_mb  = GREATEST(h.ram_allocated_mb - ${guestRamMb(row)}, live.ram_mb),
+           disk_allocated_gb = GREATEST(h.disk_allocated_gb - ${row.diskGb}, live.disk_gb),
+           gpu_allocated     = GREATEST(h.gpu_allocated - ${row.gpus ?? 0}, live.gpus)
+      FROM (SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int AS ram_mb,
+                   COALESCE(SUM(disk_gb), 0)::int AS disk_gb, COALESCE(SUM(gpus), 0)::int AS gpus
+              FROM ${sandboxes}
+             WHERE host_id = ${row.hostId} AND deleted_at IS NULL
+               AND state NOT IN (${sql.join(CAPACITY_FREE_STATES.map((s) => sql`${s}`), sql`, `)})) live
+     WHERE h.id = ${row.hostId}
   `);
 }
 
