@@ -8547,6 +8547,7 @@ export interface operations {
                     scratch_gb?: number;
                     /** @description A sandbox of this organization whose scratch disk this one starts as a copy of, when it is placed on the same host (preferred); empty otherwise. Needs scratch_gb. */
                     scratch_from?: string;
+                    /** @description Whole GPUs attached to the sandbox. Only for organizations with GPU access (403 gpu_not_enabled otherwise); not generally available. Such a sandbox stops without its memory, and snapshot, fork, clone and restore answer 409 gpu_unsupported. */
                     gpus?: number;
                     env?: {
                         [key: string]: string;
