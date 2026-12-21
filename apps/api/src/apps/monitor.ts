@@ -41,13 +41,13 @@ export function __setMonitorPlatformForTests(p: Partial<Platform> | null): void 
 
 type Runtime = typeof appRuntime.$inferSelect;
 
-async function write(appId: string, patch: Partial<typeof appRuntime.$inferInsert>): Promise<void> {
-  await db.insert(appRuntime).values({ appId, ...patch }).onConflictDoUpdate({ target: appRuntime.appId, set: patch });
+async function write(appId: string, patch: Partial<typeof appRuntime.$inferInsert>, on: Pick<typeof db, 'insert'> = db): Promise<void> {
+  await on.insert(appRuntime).values({ appId, ...patch }).onConflictDoUpdate({ target: appRuntime.appId, set: patch });
 }
 
 const FRESH = { unhealthySince: null, restarts: 0, nextRestartAt: null, detail: null };
-/** A release just passed its check and went live: a clean slate. */
-export const markLive = (appId: string) => write(appId, { ...FRESH, health: 'healthy', healthySince: new Date(), checkedAt: new Date() });
+/** A release just passed its check and goes live in `tx`: a clean slate, seen with it and never after it. */
+export const markLive = (tx: Pick<typeof db, 'insert'>, appId: string) => write(appId, { ...FRESH, health: 'healthy', healthySince: new Date(), checkedAt: new Date() }, tx);
 /** The owner started or stopped the app: nothing is known yet, and recovery may run again. */
 export const markUnknown = (appId: string) => write(appId, { ...FRESH, health: 'unknown', healthySince: null });
 /** Its VM was asked to stop so that it can boot fresh; the next look starts it. */
