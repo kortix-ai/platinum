@@ -37,6 +37,16 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
 
 ## Non-obvious things that have burned us
 
+- **A webhook retry must read the global writer, not a regional replica** (KRTX-4610,
+  2026-12-21): `flags.webhook_create_idempotency` (off) commits its webhook and
+  org/key receipt in one global transaction. The 24-hour receipt stores the
+  original public fields, not another secret; replay opens the webhook row.
+  A deleted hook returns 409 until expiry. `webhooks.idempotency.int.test.ts`
+  proves concurrent replay, quota-boundary retries, expiry, commit rollback and
+  a regional database with no replica rows. Sandbox/compat shared-namespace
+  work remains KRTX-5887: do not wrap a regional commit in a global transaction
+  and call that atomic. Production verification is not performed here.
+
 - **Zombie reaper events need their own context** (KRTX-5496, 2026-12-21):
   console breadcrumbs are disabled. The aggregate's `pids`/`reportOnly` cannot
   distinguish idle, aborted-transaction and active/ClientRead backends.

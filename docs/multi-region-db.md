@@ -47,6 +47,17 @@ Home database: `CREATE PUBLICATION pt_global FOR TABLE <global tables>` (list fr
 
 Doing step 2 before step 1 stops that region's whole subscription, `api_keys` included, with `logical replication target relation "public.<table>" does not exist` until the table appears (reproduced on Postgres 16). Step 3 is needed because a refresh is what adds the table to the subscription.
 
+`webhook_create_receipts` (KRTX-4610) is global too. Its create and replay paths
+always use `dbGlobal` directly, including reads; they do not depend on publication
+freshness. The additive migration must exist before canary enablement. If adding
+the table to replication, use the three steps above, never publish before regional
+migrations. The receipt contains public response fields and an object id, no
+second copy of the signing secret. Disable `flags.webhook_create_idempotency` and
+unset the per-org `webhookCreateIdempotency` grant before rolling back its code;
+leave the additive table in place. A matching retry whose webhook was deleted
+returns 409 rather than recreating the subscription; its key becomes reusable at
+24 hours even if the bounded hourly sweep has not run.
+
 `auth_invalidations` (credential-cache invalidations, `apps/api/src/authInvalidation.ts`) is such a table. Until it is published, a regional control plane learns of a key revoked or a member removed in another region only through the 30 s auth-cache TTL, and logs the `auth.invalidation.unreplicated` capability loss at startup. Once it is published, the revoke and its invalidation row apply in one replica transaction, and the regional cache drops the credential within about one poll (1 s) of the replica applying the revoke.
 
 PlanetScale Postgres documents publications and replication slots (outbound). It does not document acting as a subscriber. Until that is confirmed with them, the regional database must be one that can run `CREATE SUBSCRIPTION` (RDS/Aurora, Neon, Crunchy, self-managed). Fallback if a subscriber is impossible: read global tables through `dbGlobal` with the existing caches (auth, templates, config, webhooks), at one home round trip per cache miss.
