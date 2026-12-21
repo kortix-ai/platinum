@@ -1,5 +1,6 @@
 // The internal-only part of the `pt` CLI — everything PTXP — behind one import: `pt box`, `pt local`,
-// `pt admin ptxp`, the bare-`ptxp` onboarding and the `ptxp login` check.
+// `pt admin ptxp`, the bare-`ptxp` onboarding and the `ptxp login` check. Also `pt agent` (agent runs),
+// which is hidden until its feature is on for everyone.
 //
 // PTXP is an internal beta. The PUBLIC build (`bun run build`, what npm gets)
 // resolves this module to ./internal.public.ts instead (tsup.config.ts), so
@@ -7,6 +8,7 @@
 // fails if any is. Internal builds (`bun run build:internal`, `bun src/main.ts`)
 // get this file. Nothing outside this file and commands/box may import PTXP code.
 import type { CommandDef } from 'citty';
+import { agentCommand } from './commands/agent';
 import { boxCommand } from './commands/box';
 import { localCommand } from './commands/box/link/local';
 import { adminCommand } from './commands/box/admin';
@@ -31,7 +33,7 @@ export type InternalSurface = {
 const ptxpProgram = () => process.env.PT_PROGRAM === 'ptxp';
 
 export const INTERNAL: InternalSurface | null = {
-  commands: { box: boxCommand, local: localCommand, admin: adminCommand },
+  commands: { box: boxCommand, local: localCommand, admin: adminCommand, agent: agentCommand },
   examples: {
     'pt box': [
       ['ptxp', 'onboarding: agents, logins, configs and repos onto your box'],
