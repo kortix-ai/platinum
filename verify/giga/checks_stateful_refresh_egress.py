@@ -74,7 +74,8 @@ def candidate_egress(ctx):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
             tar.add(root, arcname=".")
-        sid, _ = ctx.create(name=f"pdev-krtx-5534-{ctx.run_id[-12:]}", shape=(1, 512, 4))
+        # pt-base: its PostgreSQL runs the migrations, which need 14 or later; a lane's default image can be older.
+        sid, _ = ctx.create(template="pt-base", name=f"pdev-krtx-5534-{ctx.run_id[-12:]}", shape=(1, 512, 4))
         g.put_file(ctx, sid, "/tmp/pdev-stateful-egress.tar.gz", archive.getvalue())
     command = r"""set -eu
 exec 2>&1
@@ -82,7 +83,7 @@ ROOT=$(mktemp -d /tmp/pdev-stateful-egress.XXXXXX)
 trap 'rm -rf "$ROOT" /tmp/pdev-stateful-egress.tar.gz' EXIT
 tar -xzf /tmp/pdev-stateful-egress.tar.gz -C "$ROOT"
 export DEBIAN_FRONTEND=noninteractive
-""" + g.APT_UPDATE + r"""
+apt-get update -qq
 apt-get install -y -qq postgresql curl unzip >/dev/null
 curl -fsSL https://bun.sh/install | BUN_INSTALL="$ROOT/bun" bash -s 'bun-v1.4.2' >/dev/null
 export PATH="$ROOT/bun/bin:$PATH"
