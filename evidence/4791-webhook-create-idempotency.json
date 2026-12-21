@@ -35,7 +35,7 @@
     {
       "id": "verify/giga/checks_webhook_idempotency.py::webhooks.create_idempotency",
       "kind": "giga",
-      "command": "PYTHONPATH=verify/giga GIGA_ADMIN_TOKEN=synthetic-local python3: create_idempotency(Ctx(Target(local API at 127.0.0.1:3120)))",
+      "command": "PYTHONPATH=verify/giga GIGA_ADMIN_TOKEN=synthetic-local: create_idempotency on HTTP3122 proxy; admin writes process3120, webhook creates process3121 with20s refresh; dynamic-two-process.log",
       "result": "pass",
       "fails_without_change": false
     }
@@ -52,7 +52,7 @@
       "kind": "ci",
       "commit": "9db2ca24b1c710b718c23230f2dd0b5e9991623c",
       "result": "pass",
-      "detail": "Owned Postgres16 through real Hono/drizzle: 10 tests pass, 56 assertions; local HTTP dynamic check records 1 webhook per replayed key. No shared control-plane enablement.",
+      "detail": "Owned Postgres16 through real Hono/drizzle:10tests pass,56assertions; two-process HTTP dynamic check waits25s and records1webhook per key. No shared control-plane enablement.",
       "source": "green-audit.log; dynamic-local.log; tsc-audit.exit=0; adjacent-final2.log:8 files/0 failures; guards.log:144 pass; evidence-tests.log:97 tests OK."
     }
   ],
