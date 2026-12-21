@@ -8,6 +8,9 @@
 //              regular file is checked, hashed and stored at
 //              apps/sites/<org>/<sha256>, once per content, and the release
 //              gets one app_site_files row per file. Nothing is booted.
+//   give back  a release nothing can roll back to drops its rows, the objects
+//              no other row of the org names, and its bundle (dropSiteFiles,
+//              dropSiteBundle). orgErasure.ts deletes both prefixes of an org.
 //   serve      serveStaticSite answers a visitor from those rows, streaming the
 //              object from storage. A rollback copies an earlier release's rows
 //              (no bytes move), so it is live as soon as its row is written.
@@ -17,10 +20,17 @@
 // MAX_STATIC_TOTAL_BYTES of files, MAX_STATIC_FILE_BYTES per file and
 // MAX_STATIC_FILES files. Only regular files and directories are accepted: a
 // link, a device or a FIFO refuses the whole bundle, as does a path that is
-// absolute, climbs out with "..", or names an env file.
+// absolute, climbs out with "..", or names an env file. It is read to its last
+// byte: an archive with no end marker, with anything after it, or whose gzip
+// checksum is wrong was damaged or cut short, and is refused.
+//
+// The upload itself has no size bound: a presigned PUT signs no length, so the
+// store takes what it is sent (up to its own limit for one PUT). The bound is
+// here, on the read, and the bundle of a release that failed is deleted.
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
-import { createGunzip, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { createGunzip, gzip as gzipCb } from 'node:zlib';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { z } from 'zod';
@@ -118,6 +128,8 @@ export type StaticStorage = {
   get(key: string): Promise<ReadableStream<Uint8Array> | null>;
   has(key: string): Promise<boolean>;
   put(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
+  /** Deleting a key that is not there is success. */
+  delete(key: string): Promise<void>;
 };
 
 function s3Storage(): StaticStorage {
@@ -128,13 +140,16 @@ function s3Storage(): StaticStorage {
     async get(key) { return (await s3.exists(key)) ? s3.file(key).stream() : null; },
     has: (key) => s3.exists(key),
     async put(key, bytes, contentType) { await s3.write(key, bytes, { type: contentType }); },
+    async delete(key) { await s3.delete(key); },
   };
 }
 
 let testStorage: StaticStorage | null = null;
 /** Test seam: stand in for object storage. */
-export function __setStaticStorageForTests(s: StaticStorage | null): void { testStorage = s; blobCache.clear(); cachedBytes = 0; }
+export function __setStaticStorageForTests(s: StaticStorage | null): void { testStorage = s; forgetCached(); }
 const storage = (): StaticStorage => testStorage ?? s3Storage();
+/** Whether there is a store at all: with none, nothing was stored and there is nothing to delete. */
+const hasStorage = (): boolean => testStorage !== null || s3Cfg() !== null;
 
 // ── reading a bundle ──────────────────────────────────────────────────────
 
@@ -148,11 +163,8 @@ class ByteReader {
   /** `n` bytes, or null at a clean end; throws on a truncated one. */
   async read(n: number): Promise<Buffer | null> {
     while (this.have < n && !this.ended) {
-      const r = await this.it.next();
-      if (r.done) { this.ended = true; break; }
-      const b = Buffer.from(r.value.buffer, r.value.byteOffset, r.value.byteLength);
-      this.total += b.length;
-      if (this.total > this.cap) throw new StaticBundleError(`the bundle unpacks to more than ${mib(MAX_STATIC_TOTAL_BYTES)} MiB`);
+      const b = await this.pull();
+      if (!b) break;
       this.bufs.push(b);
       this.have += b.length;
     }
@@ -167,13 +179,44 @@ class ByteReader {
     this.have = rest.length;
     return out;
   }
+  /** Read to the end, which is what makes gunzip check its trailer. False when any byte left is not zero. */
+  async restIsZero(): Promise<boolean> {
+    let zero = this.bufs.every(allZero);
+    this.bufs = []; this.have = 0;
+    while (!this.ended && zero) {
+      const b = await this.pull();
+      if (b) zero = allZero(b);
+    }
+    return zero;
+  }
+  private async pull(): Promise<Buffer | null> {
+    const r = await this.it.next();
+    if (r.done) { this.ended = true; return null; }
+    const b = Buffer.from(r.value.buffer, r.value.byteOffset, r.value.byteLength);
+    this.total += b.length;
+    if (this.total > this.cap) throw new StaticBundleError(`the bundle unpacks to more than ${mib(MAX_STATIC_TOTAL_BYTES)} MiB`);
+    return b;
+  }
+}
+const ZEROS = Buffer.alloc(64 * 1024);
+function allZero(b: Buffer): boolean {
+  for (let i = 0; i < b.length; i += ZEROS.length) {
+    const part = b.subarray(i, i + ZEROS.length);
+    if (!part.equals(ZEROS.subarray(0, part.length))) return false;
+  }
+  return true;
 }
 
 const mib = (n: number) => Math.round(n / (1024 * 1024));
-const cstr = (b: Buffer, at: number, len: number) => { const s = b.subarray(at, at + len); const z = s.indexOf(0); return (z < 0 ? s : s.subarray(0, z)).toString('utf8'); };
+const cstr = (b: Buffer, at: number, len: number): Buffer => { const s = b.subarray(at, at + len); const z = s.indexOf(0); return z < 0 ? s : s.subarray(0, z); };
+/** A name's bytes as text. Bytes that are not UTF-8 would be served at a path nobody can ask for. */
+function nameOf(b: Buffer): string {
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(b); }
+  catch { throw new StaticBundleError('a file name in the bundle is not UTF-8'); }
+}
 function octal(b: Buffer, at: number, len: number, what: string): number {
   if (b[at]! & 0x80) throw new StaticBundleError(`a ${what} in the bundle is too large`);
-  const s = cstr(b, at, len).trim();
+  const s = cstr(b, at, len).toString('latin1').trim();
   if (!/^[0-7]*$/.test(s)) throw new StaticBundleError('the bundle is not a tar archive');
   return s ? parseInt(s, 8) : 0;
 }
@@ -182,19 +225,25 @@ function checksumOk(h: Buffer): boolean {
   for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 32 : h[i]!;
   return sum === octal(h, 148, 8, 'checksum');
 }
-/** pax records: "<len> <key>=<value>\n". */
-function paxRecords(body: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
+/** pax records: "<len> <key>=<value>\n", end to end, <len> counting the whole record. Anything else is refused. */
+function paxRecords(body: Buffer): Map<string, Buffer> {
+  const bad = () => new StaticBundleError('the bundle has a malformed pax header');
+  const out = new Map<string, Buffer>();
   let at = 0;
   while (at < body.length) {
     const sp = body.indexOf(0x20, at);
-    if (sp < 0) break;
-    const len = Number(body.subarray(at, sp).toString('ascii'));
-    if (!Number.isInteger(len) || len <= sp - at || at + len > body.length) throw new StaticBundleError('the bundle has a malformed pax header');
-    const rec = body.subarray(sp + 1, at + len - 1).toString('utf8');
-    const eq = rec.indexOf('=');
-    if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
-    at += len;
+    const digits = sp < 0 ? '' : body.subarray(at, sp).toString('latin1');
+    if (!/^[1-9]\d{0,6}$/.test(digits)) throw bad();
+    const end = at + Number(digits);
+    if (end > body.length || end <= sp + 1 || body[end - 1] !== 0x0a) throw bad();
+    const rec = body.subarray(sp + 1, end - 1);
+    const eq = rec.indexOf(0x3d);
+    if (eq < 1) throw bad();
+    const key = rec.subarray(0, eq).toString('utf8');
+    // The file's bytes would be a map of holes, not the file.
+    if (key.startsWith('GNU.sparse.')) throw new StaticBundleError('sparse files are not allowed in a static site');
+    out.set(key, rec.subarray(eq + 1));
+    at = end;
   }
   return out;
 }
@@ -219,11 +268,19 @@ export async function readSiteBundle(gz: ReadableStream<Uint8Array>, onFile: (f:
   const r = new ByteReader(gunzip[Symbol.asyncIterator](), MAX_TAR_BYTES);
   const seen = new Set<string>();
   let files = 0, bytes = 0, dirs = 0;
-  let next: { path?: string; size?: number } = {};
+  /** What a pax or long-name header said of the entry after it; null when none is waiting for one. */
+  let next: { path?: string; size?: number } | null = null;
   try {
     for (;;) {
       const h = await r.read(512);
-      if (!h || h.every((x) => x === 0)) break;
+      if (!h) throw new StaticBundleError('the bundle is truncated: it has no end marker');
+      if (allZero(h)) {
+        const second = await r.read(512);
+        if (!second || !allZero(second)) throw new StaticBundleError('the bundle is truncated: its end marker is incomplete');
+        if (next) throw new StaticBundleError('the bundle ends in a header with no file after it');
+        if (!await r.restIsZero()) throw new StaticBundleError('the bundle has data after its end');
+        break;
+      }
       if (!checksumOk(h)) throw new StaticBundleError('the bundle is not a tar archive (bad header checksum)');
       const type = String.fromCharCode(h[156]!);
       let size = octal(h, 124, 12, 'file');
@@ -237,20 +294,34 @@ export async function readSiteBundle(gz: ReadableStream<Uint8Array>, onFile: (f:
       };
       if (type === 'x') {
         const pax = paxRecords(await body(MAX_META_BYTES, 'the bundle has an oversized pax header'));
-        if (pax.path !== undefined) next.path = pax.path;
-        if (pax.size !== undefined) {
-          if (!/^\d{1,12}$/.test(pax.size)) throw new StaticBundleError('the bundle has a malformed pax header');
-          next.size = Number(pax.size);
+        next ??= {};
+        // An empty value means "as the entry's own header says".
+        const path = pax.get('path'), sizeText = pax.get('size')?.toString('latin1');
+        if (path?.length) next.path = nameOf(path);
+        if (sizeText) {
+          if (!/^\d{1,12}$/.test(sizeText)) throw new StaticBundleError('the bundle has a malformed pax header');
+          next.size = Number(sizeText);
         }
         continue;
       }
-      if (type === 'g') { await body(MAX_META_BYTES, 'the bundle has an oversized pax header'); continue; }
-      if (type === 'L') { next.path = cstr(await body(MAX_META_BYTES, 'the bundle has an oversized long name'), 0, MAX_META_BYTES); continue; }
+      if (type === 'g') {
+        // For every entry after it. Archivers put a comment here; a path or a size for all of them names no real folder.
+        const pax = paxRecords(await body(MAX_META_BYTES, 'the bundle has an oversized pax header'));
+        if (pax.has('path') || pax.has('size')) throw new StaticBundleError('the bundle has a malformed pax header');
+        continue;
+      }
+      if (type === 'L') {
+        const name = cstr(await body(MAX_META_BYTES, 'the bundle has an oversized long name'), 0, MAX_META_BYTES);
+        if (!name.length) throw new StaticBundleError('the bundle has a malformed long name');
+        next = { ...next, path: nameOf(name) };
+        continue;
+      }
       const magic = h.subarray(257, 262).toString('ascii') === 'ustar';
-      const prefix = magic ? cstr(h, 345, 155) : '';
-      const raw = next.path ?? (prefix ? `${prefix}/${cstr(h, 0, 100)}` : cstr(h, 0, 100));
-      if (next.size !== undefined) size = next.size;
-      next = {};
+      // GNU's own format ("ustar  ") keeps times where POSIX has the prefix.
+      const prefix = magic && h[262] === 0 ? nameOf(cstr(h, 345, 155)) : '';
+      const raw: string = next?.path ?? (prefix ? `${prefix}/${nameOf(cstr(h, 0, 100))}` : nameOf(cstr(h, 0, 100)));
+      if (next?.size !== undefined) size = next.size;
+      next = null;
       if (type === '1' || type === '2' || type === 'K') throw new StaticBundleError(`${JSON.stringify(raw)}: links are not allowed in a static site; copy the file in instead`);
       if (type === '3' || type === '4' || type === '6') throw new StaticBundleError(`${JSON.stringify(raw)}: only regular files and folders are allowed`);
       if (type === '5') {
@@ -274,7 +345,7 @@ export async function readSiteBundle(gz: ReadableStream<Uint8Array>, onFile: (f:
   } catch (e: any) {
     if (e instanceof StaticBundleError) throw e;
     // zlib's own words for a stream that is not gzip, or ends early.
-    if (e?.code?.startsWith?.('Z_') || /incorrect header check|unexpected end of file/i.test(String(e?.message))) throw new StaticBundleError('the bundle is not a .tar.gz');
+    if (e?.code?.startsWith?.('Z_') || /incorrect header check|unexpected end of file/i.test(String(e?.message))) throw new StaticBundleError('the bundle is not a .tar.gz, or was damaged or cut short');
     throw e;
   } finally {
     src.destroy();
@@ -289,77 +360,160 @@ export type SiteFileRow = { path: string; sha256: string; sizeBytes: number; con
 /** Files stored at once while the bundle is read, and how many of their bytes may wait. */
 const UPLOAD_WIDTH = 8;
 const UPLOAD_BYTES_IN_FLIGHT = 64 * 1024 * 1024;
+/** Files claimed in one statement before they are stored, and the bytes that end a batch early. */
+const CLAIM_FILES = 200;
+const CLAIM_BYTES = 16 * 1024 * 1024;
 
 /**
  * Read the release's bundle and store its files: each content once (a HEAD
- * first, so a file another release already stored is not sent again). Returns
- * the rows for app_site_files, and how many objects were written.
+ * first, so a file another release already stored is not sent again).
+ *
+ * `claim` writes a batch's rows, and is awaited before any of its files is
+ * looked for or stored. From then on dropSiteFiles sees them named and leaves
+ * the objects alone; and whatever a release that dies half way stored has a row
+ * to find it by.
+ *
+ * However this ends, nothing it started is still running when it does.
  */
-export async function unpackSite(orgId: string, bundleKey: string): Promise<{ rows: SiteFileRow[]; uploaded: number }> {
+export async function unpackSite(orgId: string, bundleKey: string, claim: (rows: SiteFileRow[]) => Promise<void>): Promise<{ files: number; uploaded: number }> {
   if (isForeignStaticBundleKey({ orgId }, bundleKey)) throw new StaticBundleError('the bundle does not belong to this organization');
   const st = storage();
   const gz = await st.get(bundleKey);
   if (!gz) throw new StaticBundleError('the uploaded bundle is not there; upload it again');
-  const rows: SiteFileRow[] = [];
-  const stored = new Map<string, Promise<boolean>>();
-  const inFlight = new Set<Promise<unknown>>();
-  let waitingBytes = 0, uploaded = 0;
-  const store = async (sha: string, bytes: Buffer, type: string): Promise<boolean> => {
-    const key = siteBlobKey(orgId, sha);
-    if (await st.has(key)) return false;
-    await st.put(key, bytes, type);
-    return true;
+  const started = new Set<string>();
+  const inFlight = new Set<Promise<void>>();
+  let waitingBytes = 0, uploaded = 0, batchBytes = 0;
+  let failed: { error: unknown } | null = null;
+  let batch: { row: SiteFileRow; bytes: Buffer }[] = [];
+
+  const store = async ({ row, bytes }: { row: SiteFileRow; bytes: Buffer }): Promise<void> => {
+    try {
+      const key = siteBlobKey(orgId, row.sha256);
+      if (!await st.has(key)) { await st.put(key, bytes, row.contentType); uploaded++; }
+    } catch (error) { failed ??= { error }; }
   };
-  await readSiteBundle(gz, async (f) => {
-    const sha = createHash('sha256').update(f.bytes).digest('hex');
-    const contentType = contentTypeOf(f.path);
-    rows.push({ path: f.path, sha256: sha, sizeBytes: f.bytes.length, contentType });
-    if (stored.has(sha)) return;
-    while (inFlight.size >= UPLOAD_WIDTH || (inFlight.size && waitingBytes + f.bytes.length > UPLOAD_BYTES_IN_FLIGHT)) await Promise.race(inFlight);
-    waitingBytes += f.bytes.length;
-    const p = store(sha, f.bytes, contentType).then((wrote) => { if (wrote) uploaded++; return wrote; })
-      .finally(() => { waitingBytes -= f.bytes.length; inFlight.delete(p); });
-    stored.set(sha, p);
-    inFlight.add(p);
-    // A failed upload is reported by the await below; keep it from being an unhandled rejection meanwhile.
-    p.catch(() => {});
-  });
-  await Promise.all(stored.values());
-  return { rows, uploaded };
-}
-
-// ── a release's rows ──────────────────────────────────────────────────────
-
-const ROWS_PER_INSERT = 500;
-
-/** The release's files are `rows`, whatever an earlier try of it wrote. */
-export async function writeSiteFiles(deploymentId: string, rows: SiteFileRow[]): Promise<void> {
-  await db.transaction(async (tx) => {
-    await tx.execute(sql`DELETE FROM app_site_files WHERE deployment_id = ${deploymentId}`);
-    for (let i = 0; i < rows.length; i += ROWS_PER_INSERT) {
-      const part = rows.slice(i, i + ROWS_PER_INSERT);
-      await tx.execute(sql`INSERT INTO app_site_files (deployment_id, path, sha256, size_bytes, content_type)
-        SELECT ${deploymentId}, f.path, f.sha256, f.size_bytes, f.content_type
-          FROM jsonb_to_recordset(${JSON.stringify(part.map((r) => ({ path: r.path, sha256: r.sha256, size_bytes: r.sizeBytes, content_type: r.contentType })))}::jsonb)
-            AS f(path text, sha256 text, size_bytes int, content_type text)
-        ON CONFLICT DO NOTHING`);
+  const flush = async (): Promise<void> => {
+    const files = batch;
+    batch = []; batchBytes = 0;
+    if (!files.length) return;
+    await claim(files.map((f) => f.row));
+    for (const f of files) {
+      if (started.has(f.row.sha256)) continue;
+      while (inFlight.size >= UPLOAD_WIDTH || (inFlight.size && waitingBytes + f.bytes.length > UPLOAD_BYTES_IN_FLIGHT)) await Promise.race(inFlight);
+      if (failed) throw failed.error;
+      started.add(f.row.sha256);
+      waitingBytes += f.bytes.length;
+      const p: Promise<void> = store(f).then(() => { waitingBytes -= f.bytes.length; inFlight.delete(p); });
+      inFlight.add(p);
     }
+  };
+  let files: number;
+  try {
+    ({ files } = await readSiteBundle(gz, async (f) => {
+      const sha256 = createHash('sha256').update(f.bytes).digest('hex');
+      batch.push({ row: { path: f.path, sha256, sizeBytes: f.bytes.length, contentType: contentTypeOf(f.path) }, bytes: f.bytes });
+      batchBytes += f.bytes.length;
+      if (batch.length >= CLAIM_FILES || batchBytes >= CLAIM_BYTES) await flush();
+    }));
+    await flush();
+  } finally {
+    // `store` never rejects, so this waits for every write that was started.
+    await Promise.all(inFlight);
+  }
+  // Set by store(), which the compiler does not follow.
+  const f = failed as { error: unknown } | null;
+  if (f) throw f.error;
+  return { files, uploaded };
+}
+
+// ── a release's rows, and the objects they name ───────────────────────────
+//
+// An object lives as long as some app_site_files row of its org names it.
+// Naming one and deleting one that is not named exclude each other per org:
+// a claim takes the org's lock shared, a drop takes it alone and holds it
+// until its objects are gone. So a file a deploy finds already stored was
+// claimed first, and cannot be deleted under it.
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+/** Throws unless the caller still holds the release, and keeps it held until the transaction ends (apps/worker.ts). */
+export type Held = (tx: Tx) => Promise<void>;
+
+const lockName = (orgId: string) => sql`hashtext(${`static-site-objects:${orgId}`})`;
+const ROWS_PER_DROP = 256;
+const DELETE_WIDTH = 16;
+
+/** Name files as the release's. */
+export async function claimSiteFiles(orgId: string, deploymentId: string, rows: SiteFileRow[], held: Held): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(${lockName(orgId)})`);
+    await held(tx);
+    await tx.execute(sql`INSERT INTO app_site_files (deployment_id, path, sha256, size_bytes, content_type)
+      SELECT ${deploymentId}, f.path, f.sha256, f.size_bytes, f.content_type
+        FROM jsonb_to_recordset(${JSON.stringify(rows.map((r) => ({ path: r.path, sha256: r.sha256, size_bytes: r.sizeBytes, content_type: r.contentType })))}::jsonb)
+          AS f(path text, sha256 text, size_bytes int, content_type text)`);
   });
 }
 
-/** Give the release another's files, by row: no bytes move. Returns how many it got (0: the other has none left). */
-export async function copySiteFiles(deploymentId: string, from: string): Promise<number> {
+/** Give the release another's files, by row: no bytes move. Returns how many it got (0: the other gave its own back). */
+export async function copySiteFiles(orgId: string, deploymentId: string, from: string, held: Held): Promise<number> {
   return db.transaction(async (tx) => {
-    await tx.execute(sql`DELETE FROM app_site_files WHERE deployment_id = ${deploymentId}`);
-    const rows = await tx.execute(sql`INSERT INTO app_site_files (deployment_id, path, sha256, size_bytes, content_type)
-      SELECT ${deploymentId}, path, sha256, size_bytes, content_type FROM app_site_files WHERE deployment_id = ${from}
-      RETURNING 1`) as any[];
-    return rows.length;
+    await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(${lockName(orgId)})`);
+    await held(tx);
+    const [r] = await tx.execute(sql`WITH got AS (
+      INSERT INTO app_site_files (deployment_id, path, sha256, size_bytes, content_type)
+      SELECT ${deploymentId}, f.path, f.sha256, f.size_bytes, f.content_type
+        FROM app_site_files f JOIN app_deployments d ON d.id = f.deployment_id
+       WHERE f.deployment_id = ${from} AND d.org_id = ${orgId} AND d.template_deleted_at IS NULL
+      RETURNING 1) SELECT count(*)::int AS n FROM got`) as any[];
+    return Number(r?.n ?? 0);
   });
 }
 
-export async function dropSiteFiles(deploymentId: string): Promise<void> {
-  await db.execute(sql`DELETE FROM app_site_files WHERE deployment_id = ${deploymentId}`);
+/**
+ * Take the release's rows away, and with them the objects nothing else names. A
+ * batch at a time, each in one transaction with its deletes: one that fails
+ * leaves its rows, so running this again finishes it.
+ */
+export async function dropSiteFiles(orgId: string, deploymentId: string, held: Held): Promise<void> {
+  for (;;) {
+    const [any] = await db.execute(sql`SELECT 1 FROM app_site_files WHERE deployment_id = ${deploymentId} LIMIT 1`) as any[];
+    if (!any) return;
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockName(orgId)})`);
+      await held(tx);
+      const gone = await tx.execute(sql`DELETE FROM app_site_files WHERE deployment_id = ${deploymentId} AND path IN (
+        SELECT path FROM app_site_files WHERE deployment_id = ${deploymentId} LIMIT ${ROWS_PER_DROP}) RETURNING sha256`) as any[];
+      const shas = [...new Set(gone.map((r) => String(r.sha256)))];
+      if (!shas.length || !hasStorage()) return;
+      const named = new Set((await tx.execute(sql`SELECT DISTINCT f.sha256 FROM app_site_files f JOIN app_deployments d ON d.id = f.deployment_id
+        WHERE d.org_id = ${orgId} AND f.sha256 IN (${sql.join(shas.map((x) => sql`${x}`), sql`, `)})`) as any[]).map((r) => String(r.sha256)));
+      const st = storage();
+      const free = shas.filter((x) => !named.has(x));
+      for (let i = 0; i < free.length; i += DELETE_WIDTH) {
+        // Settled, not raced: no delete may still be on its way once the lock is released.
+        const done = await Promise.allSettled(free.slice(i, i + DELETE_WIDTH).map((x) => st.delete(siteBlobKey(orgId, x))));
+        const bad = done.find((x) => x.status === 'rejected');
+        if (bad) throw (bad as PromiseRejectedResult).reason;
+      }
+    });
+  }
+}
+
+/**
+ * Delete the bundle a given-back release was made from, unless another release
+ * that has not been given back names it too: the last one out deletes it.
+ */
+export async function dropSiteBundle(orgId: string, deploymentId: string, bundleKey: string, held: Held): Promise<void> {
+  // An admin may name any org's key; a release that did is not its owner.
+  if (!hasStorage() || isForeignStaticBundleKey({ orgId }, bundleKey)) return;
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockName(orgId)})`);
+    await held(tx);
+    const [other] = await tx.execute(sql`SELECT 1 FROM app_deployments
+      WHERE org_id = ${orgId} AND id <> ${deploymentId} AND template_deleted_at IS NULL
+        AND source->>'kind' = 'static' AND source->>'bundle_s3_key' = ${bundleKey} LIMIT 1`) as any[];
+    if (!other) await storage().delete(bundleKey);
+  });
 }
 
 // ── serving ───────────────────────────────────────────────────────────────
@@ -368,19 +522,29 @@ export type StaticSiteRoute = { deploymentId: string; orgId: string; spa: boolea
 
 /** Small files kept in this process, by content (so never stale): what most page loads ask for. */
 const CACHE_MAX_BYTES = 64 * 1024 * 1024;
+/** Tiny files would otherwise be bounded only by their bytes: a map of millions of empty ones. */
+const CACHE_MAX_FILES = 4096;
 const CACHE_FILE_MAX_BYTES = 1024 * 1024;
 const blobCache = new Map<string, Buffer>();
 let cachedBytes = 0;
+function forgetCached(): void { blobCache.clear(); cachedBytes = 0; }
+function cached(key: string): Buffer | undefined {
+  const b = blobCache.get(key);
+  if (b) { blobCache.delete(key); blobCache.set(key, b); } // the least recently asked for goes first
+  return b;
+}
 function remember(key: string, b: Buffer): void {
   if (b.length > CACHE_FILE_MAX_BYTES || blobCache.has(key)) return;
   blobCache.set(key, b);
   cachedBytes += b.length;
   for (const [k, v] of blobCache) {
-    if (cachedBytes <= CACHE_MAX_BYTES) break;
+    if (cachedBytes <= CACHE_MAX_BYTES && blobCache.size <= CACHE_MAX_FILES) break;
     blobCache.delete(k);
     cachedBytes -= v.length;
   }
 }
+/** Test seam: the cache's bounds, what it holds, and its one way in. */
+export const __blobCacheForTests = { maxFiles: CACHE_MAX_FILES, maxBytes: CACHE_MAX_BYTES, remember, clear: forgetCached, held: () => ({ files: blobCache.size, bytes: cachedBytes }) };
 async function readAll(s: ReadableStream<Uint8Array>): Promise<Buffer> {
   return Buffer.from(await new Response(s).arrayBuffer());
 }
@@ -400,15 +564,47 @@ export function requestSitePath(pathname: string): string | null {
 }
 
 const HTML_CACHE = 'public, max-age=0, must-revalidate';
-/** Fingerprinted build output: a new build gets a new name, so the old name may be kept forever. */
-const HASHED = /(^|\/)assets\/|[.-][a-f0-9]{8,}\./;
+/**
+ * Whether a file's name carries a hash of its content, as bundlers write it: a
+ * new build gets a new name, so the old one may be kept forever. The last part
+ * before the extension is 8 or more hex digits (app.1a2b3c4d.js), or 8
+ * characters of base64 (index-BcD3fGhJ.js).
+ *
+ * Read narrowly, because a name wrongly taken for one is stale for a year,
+ * while one missed only costs a 304 an hour. So a hex part needs a digit and a
+ * letter (report-20261221.pdf is a date), and the other kind a digit before a
+ * letter and a capital: my-overview.js, theme-DarkMode.css, logo-v2-final.png
+ * and photo-IMG_1234.jpg are names, not hashes.
+ */
+export function isFingerprinted(path: string): boolean {
+  const name = path.split('/').at(-1)!;
+  const hex = /[.-]([0-9a-f]{8,64})(?:\.[a-z0-9]{1,8}){1,2}$/.exec(name)?.[1];
+  if (hex && /\d/.test(hex) && /[a-f]/.test(hex)) return true;
+  const b64 = /[.-]([0-9A-Za-z]{8})(?:\.[a-z0-9]{1,8}){1,2}$/.exec(name)?.[1];
+  return !!b64 && /\d[A-Za-z]/.test(b64) && /[A-Z]/.test(b64);
+}
 export function cacheControlOf(path: string, contentType: string): string {
   if (contentType.startsWith('text/html')) return HTML_CACHE;
-  return HASHED.test(path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
+  return isFingerprinted(path) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600';
 }
 const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|manifest\+json|wasm)|image\/svg\+xml)/;
 const GZIP_MIN = 1024;
 const GZIP_MAX = 4 * 1024 * 1024;
+const gzip = promisify(gzipCb) as (b: Buffer) => Promise<Buffer>;
+
+/** Whether the client takes gzip, and does not rank the plain file above it (RFC 9110 12.5.3). */
+export function acceptsGzip(header: string | null): boolean {
+  const q = new Map<string, number>();
+  for (const part of (header ?? '').split(',')) {
+    const [name, ...params] = part.split(';').map((x) => x.trim().toLowerCase());
+    if (!name) continue;
+    const weight = params.find((x) => /^q\s*=/.test(x))?.replace(/^q\s*=\s*/, '');
+    // A weight that is not one is not a yes.
+    q.set(name === 'x-gzip' ? 'gzip' : name, weight === undefined ? 1 : /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(weight) ? Number(weight) : 0);
+  }
+  const want = q.get('gzip') ?? q.get('*') ?? 0;
+  return want > 0 && want >= (q.get('identity') ?? 0);
+}
 
 function etagMatches(header: string | null, etag: string): boolean {
   if (!header) return false;
@@ -419,9 +615,11 @@ type FileRow = { path: string; sha256: string; size_bytes: number; content_type:
 
 /**
  * Answer a visitor of a static release. The file is the first of: the path
- * itself; for a folder path, its index.html; the path's index.html; with spa,
+ * itself; for a folder path ("" or ending in "/"), its index.html; with spa,
  * the site's index.html for a path whose last segment has no dot; else 404
- * (with the site's 404.html when it has one).
+ * (with the site's 404.html when it has one). A folder asked for without its
+ * slash is sent to the address with one, or its page's relative links would
+ * resolve one folder up.
  */
 export async function serveStaticSite(req: Request, site: StaticSiteRoute): Promise<Response> {
   const method = req.method.toUpperCase();
@@ -429,62 +627,75 @@ export async function serveStaticSite(req: Request, site: StaticSiteRoute): Prom
     void req.body?.cancel().catch(() => {});
     return new Response('Method Not Allowed\n', { status: 405, headers: { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' } });
   }
-  const path = requestSitePath(new URL(req.url).pathname);
+  const url = new URL(req.url);
+  const path = requestSitePath(url.pathname);
   if (path === null) return plain(400, 'Bad Request');
   const folder = path === '' || path.endsWith('/');
-  const tries = folder ? [`${path}index.html`] : [path, `${path}/index.html`];
-  const spa = site.spa && !folder && !path.split('/').at(-1)!.includes('.');
-  const all = [...tries, ...(spa ? ['index.html'] : []), '404.html'];
+  const index = folder ? `${path}index.html` : `${path}/index.html`;
+  const last = path.replace(/\/$/, '').split('/').at(-1)!;
+  const spa = site.spa && !last.includes('.');
+  const all = [...new Set([...(folder ? [] : [path]), index, ...(spa ? ['index.html'] : []), '404.html'])];
   const rows = await db.execute(sql`SELECT path, sha256, size_bytes, content_type FROM app_site_files
     WHERE deployment_id = ${site.deploymentId} AND path IN (${sql.join(all.map((p) => sql`${p}`), sql`, `)})`) as unknown as FileRow[];
   const by = new Map(rows.map((r) => [r.path, r]));
-  const hit = tries.map((p) => by.get(p)).find(Boolean);
+  const hit = by.get(folder ? index : path);
+  if (!hit && !folder && by.has(index)) {
+    // requestSitePath refused an empty segment, so this starts with one slash and stays on this host.
+    return new Response(null, { status: 308, headers: { location: `${url.pathname}/${url.search}`, 'cache-control': HTML_CACHE } });
+  }
   const fallback = !hit && spa ? by.get('index.html') : undefined;
   const missing = !hit && !fallback ? by.get('404.html') : undefined;
   const file = hit ?? fallback ?? missing;
   if (!file) return plain(404, 'Not Found');
   const status = missing ? 404 : 200;
-  const etag = `"${file.sha256}"`;
+  const size = Number(file.size_bytes);
+  const gzippable = COMPRESSIBLE.test(file.content_type) && size >= GZIP_MIN && size <= GZIP_MAX;
+  const zipped = gzippable && acceptsGzip(req.headers.get('accept-encoding'));
+  // Two sets of bytes, two tags: a cache must not answer for one with the other.
+  const etag = zipped ? `"${file.sha256}-gzip"` : `"${file.sha256}"`;
   const headers = new Headers({
-    'content-type': file.content_type,
     etag,
     // An app route answers whatever path it is asked: never let a fallback be kept as that path's file.
     'cache-control': hit ? cacheControlOf(file.path, file.content_type) : HTML_CACHE,
     'x-content-type-options': 'nosniff',
   });
-  const size = Number(file.size_bytes);
-  const gzippable = COMPRESSIBLE.test(file.content_type) && size >= GZIP_MIN && size <= GZIP_MAX;
   if (gzippable) headers.set('vary', 'Accept-Encoding');
-  if (status === 200 && etagMatches(req.headers.get('if-none-match'), etag)) {
-    headers.delete('content-type');
-    return new Response(null, { status: 304, headers });
-  }
+  if (status === 200 && etagMatches(req.headers.get('if-none-match'), etag)) return new Response(null, { status: 304, headers });
+  headers.set('content-type', file.content_type);
+  if (zipped) headers.set('content-encoding', 'gzip');
+
+  const head = method === 'HEAD';
   const key = siteBlobKey(site.orgId, file.sha256);
-  const gzip = gzippable && /\bgzip\b/i.test(req.headers.get('accept-encoding') ?? '');
-  if (method === 'HEAD') {
-    // What a GET without compression would send.
+  const missingObject = () => {
+    console.warn(`[apps] static file ${key} of ${site.deploymentId} is missing from storage`);
+    return plain(502, 'Bad Gateway');
+  };
+  if (!zipped && (head || size > CACHE_FILE_MAX_BYTES)) {
     headers.set('content-length', String(size));
-    return new Response(null, { status, headers });
-  }
-  let bytes = blobCache.get(key);
-  if (!bytes) {
-    const s = await storage().get(key);
-    if (!s) {
-      console.warn(`[apps] static file ${key} of ${site.deploymentId} is missing from storage`);
-      return plain(502, 'Bad Gateway');
-    }
+    if (head) return new Response(null, { status, headers });
     // A large file goes out as it arrives; only what may be compressed or cached is read whole.
-    if (!gzip && size > CACHE_FILE_MAX_BYTES) {
-      headers.set('content-length', String(size));
-      return new Response(s, { status, headers });
-    }
-    bytes = await readAll(s);
-    remember(key, bytes);
+    const s = await storage().get(key);
+    return s ? new Response(s, { status, headers }) : missingObject();
   }
-  const body = gzip ? gzipSync(bytes) : bytes;
-  if (gzip) headers.set('content-encoding', 'gzip');
+  const read = async (): Promise<Buffer | null> => {
+    const have = cached(key);
+    if (have) return have;
+    const s = await storage().get(key);
+    if (!s) return null;
+    const b = await readAll(s);
+    remember(key, b);
+    return b;
+  };
+  let body = zipped ? cached(`${key}-gzip`) : undefined;
+  if (!body) {
+    const bytes = await read();
+    if (!bytes) return missingObject();
+    body = zipped ? await gzip(bytes) : bytes;
+    if (zipped) remember(`${key}-gzip`, body);
+  }
+  // HEAD says what GET would: the compressed length is only known by compressing.
   headers.set('content-length', String(body.length));
-  return new Response(body, { status, headers });
+  return new Response(head ? null : body, { status, headers });
 }
 
 const plain = (status: number, text: string) =>

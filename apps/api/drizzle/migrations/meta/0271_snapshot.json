@@ -1626,7 +1626,23 @@
           "notNull": true
         }
       },
-      "indexes": {},
+      "indexes": {
+        "app_site_files_sha256_idx": {
+          "name": "app_site_files_sha256_idx",
+          "columns": [
+            {
+              "expression": "sha256",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "app_site_files_deployment_id_app_deployments_id_fk": {
           "name": "app_site_files_deployment_id_app_deployments_id_fk",

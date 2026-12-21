@@ -19,7 +19,8 @@
 //
 // A static release (apps/staticSites.ts) makes neither: its one step stores its
 // files and writes their rows, then it switches. What it holds is those rows,
-// kept while it can be rolled back to, as a template is.
+// the stored files only they name, and its bundle: kept while it can be rolled
+// back to, as a template is.
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
@@ -32,7 +33,7 @@ import { NotYet, Refused, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, switchStaticApp, withSteps, type AppRow, type DeploymentRow } from './state';
-import { StaticBundleError, copySiteFiles, dropSiteFiles, unpackSite, writeSiteFiles } from './staticSites';
+import { StaticBundleError, claimSiteFiles, copySiteFiles, dropSiteBundle, dropSiteFiles, unpackSite, type Held } from './staticSites';
 import { markLive } from './monitor';
 
 export const TUNING = {
@@ -86,6 +87,20 @@ class Claim {
     if (row) this.at = row.at;
     Object.assign(this.d, what);
   }
+  /**
+   * For a transaction that writes what belongs to this release: throws when it is no longer this claim's (its lease
+   * lapsed and another took it, it was cancelled, it went live), or its app was deleted before it finished. The row
+   * stays locked, so that nobody can take it before the transaction ends.
+   */
+  hold: Held = async (tx) => {
+    const [row] = await tx.select({ appId: appDeployments.appId }).from(appDeployments).where(and(
+      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+    )).for('update').limit(1);
+    if (!row) throw new NotOurs();
+    if (!(ACTIVE as string[]).includes(this.d.status)) return;
+    const [app] = await tx.select({ id: apps.id }).from(apps).where(and(eq(apps.id, row.appId), isNull(apps.deletedAt))).limit(1);
+    if (!app) throw new NotOurs();
+  };
   async renew(): Promise<void> {
     await db.update(appDeployments).set({ leaseExpiresAt: later(TUNING.leaseMs) })
       .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token)));
@@ -221,21 +236,28 @@ const isStatic = (d: Pick<DeploymentRow, 'source'>): boolean => d.source.kind ==
  * A static release's one step: its files, then the switch. They are copied by
  * row from the release it restores, or from one made from the same bundle, and
  * read from the bundle only when there is neither. Run again after a crash, it
- * rewrites the same rows.
+ * starts over: the bundle can have been uploaded again since.
+ *
+ * Every row is written in a transaction that first proves the release is still
+ * this claim's (Claim.hold), so a worker that lost it changes nothing.
  */
 async function buildSite(c: Claim, app: AppRow): Promise<Next> {
+  const { id, orgId } = c.d;
+  await dropSiteFiles(orgId, id, c.hold);
   const donor = await siteDonor(c.d);
-  const copied = donor ? await copySiteFiles(c.d.id, donor) : 0;
+  const copied = donor ? await copySiteFiles(orgId, id, donor, c.hold) : 0;
   if (!copied) {
     const src = c.d.source as Extract<AppSource, { kind: 'static' }>;
-    let rows: Awaited<ReturnType<typeof unpackSite>>['rows'];
-    try { ({ rows } = await unpackSite(c.d.orgId, src.bundle_s3_key)); }
-    catch (e) {
+    try {
+      await unpackSite(orgId, src.bundle_s3_key, async (rows) => {
+        await pause('site:claiming', c.d);
+        await claimSiteFiles(orgId, id, rows, c.hold);
+      });
+    } catch (e) {
       if (e instanceof StaticBundleError) throw new Refused('build_failed', e.message, 'Fix the folder and deploy it again.');
       throw e;
     }
     await pause('site:unpacked', c.d);
-    await writeSiteFiles(c.d.id, rows);
   }
   // From here a cancel is refused: the URL is about to move. There is no VM to retire.
   await c.write({
@@ -397,32 +419,39 @@ async function keptTemplates(app: AppRow): Promise<Set<string>> {
   }
   return kept;
 }
-/** A static release holds no VM and no template: only its files' rows, dropped once nothing can roll back to it. */
+/**
+ * A static release holds no VM and no template: its files' rows, the stored
+ * files only it names, and its bundle. All go once nothing can roll back to it.
+ */
 async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
-  if (d.templateDeletedAt) {
-    if (!d.vmRetiredAt) await c.write({ vmRetiredAt: new Date() });
-    return null;
+  if (!d.templateDeletedAt) {
+    if (!app.deletedAt && (await keptSites(app)).has(d.id)) {
+      if (!d.vmRetiredAt) await c.write({ vmRetiredAt: new Date() });
+      return null;
+    }
+    // Said first: from here no release copies its files, and none is offered it to roll back to. The release stays
+    // due until the rest is done, so one that dies here finishes on the next claim.
+    await c.write({ vmRetiredAt: d.vmRetiredAt ?? new Date(), templateDeletedAt: new Date() });
   }
-  if (!app.deletedAt && (await keptSites(app)).has(d.id)) {
-    if (!d.vmRetiredAt) await c.write({ vmRetiredAt: new Date() });
-    return null;
-  }
-  await dropSiteFiles(d.id);
-  await c.write({ vmRetiredAt: d.vmRetiredAt ?? new Date(), templateDeletedAt: new Date() });
+  await pause('site:giving-back', c.d);
+  await dropSiteFiles(d.orgId, d.id, c.hold);
+  await dropSiteBundle(d.orgId, d.id, (d.source as Extract<AppSource, { kind: 'static' }>).bundle_s3_key, c.hold);
   return null;
 }
 
-/** Static releases whose files are kept: the same ones keptTemplates keeps the templates of. */
+/** Static releases whose files are kept: the same ones keptTemplates keeps the templates of, and any a waiting rollback copies from. */
 async function keptSites(app: AppRow): Promise<Set<string>> {
-  const rows = await db.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps })
+  const rows = await db.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps, rollbackOf: appDeployments.rollbackOf })
     .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt), sql`${appDeployments.source}->>'kind' = 'static'`))
     .orderBy(desc(appDeployments.seq));
   const kept = new Set<string>();
   let releases = 0;
   for (const r of rows) {
     const wentLive = r.status === 'live' || (r.status === 'superseded' && servedOnce(r));
-    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.add(r.id);
+    const pending = r.status === 'queued' || (ACTIVE as string[]).includes(r.status);
+    if (pending && r.rollbackOf) kept.add(r.rollbackOf);
+    if (r.id === app.currentDeploymentId || pending) kept.add(r.id);
     else if (wentLive && releases < TUNING.keepReleases) kept.add(r.id);
     if (wentLive) releases++;
   }

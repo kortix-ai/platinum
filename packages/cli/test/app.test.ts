@@ -171,6 +171,13 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 
+  test('--spa without --static is refused before anything is sent', async () => {
+    const r = await pt('deploy', folder('spa-only', APP), '--spa');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('--spa goes with --static');
+    expect([calls, uploaded]).toEqual([[], null]);
+  });
+
   test('a folder is told from an app id; names and ports are read', () => {
     expect(['.', '..', './x', '../x', '/srv/x', 'a/b', 'C:\\x'].every(isFolder)).toBe(true);
     expect(['app_01ABC', 'shop'].some(isFolder)).toBe(false);

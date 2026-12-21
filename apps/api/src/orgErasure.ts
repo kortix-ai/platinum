@@ -56,8 +56,10 @@
 //       cache entries and policy, images). The shared actions cache's objects
 //       expire on the cache nodes' 7-day default retention once the org's
 //       policy row is gone (apps/runner-cache replicate.ts sweep).
-//     app_deployments (their env snapshots), orphan_backups of the org (the
-//       objects, then the rows)
+//     app_deployments (their env snapshots, and the app_site_files that go with
+//       them), and what static sites stored: every object under
+//       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files)
+//     orphan_backups of the org (the objects, then the rows)
 //   in the home region only, the global rows:
 //     api_keys (with their cache invalidations), webhooks and their
 //     deliveries, org_secrets and every version, oidc_trusts, apps,
@@ -297,6 +299,11 @@ export function orgVolumePrefix(orgId: string, ownPrefix: string): string | null
   return safeIdForPrefix(orgId) ? joinPrefix(ownPrefix, `vol/${orgId}/`) : null;
 }
 
+/** Where static sites keep an org's uploads and files (apps/staticSites.ts staticBundleKey, siteBlobKey): at the bucket's root, under no prefix. */
+export function staticSitePrefixes(orgId: string): string[] {
+  return safeIdForPrefix(orgId) ? [`static-bundles/${orgId}/`, `apps/sites/${orgId}/`] : [];
+}
+
 /** <prefix>/templates/<id>/: a template's files in a region's bucket. */
 export function templateDirPrefix(templateId: string, ownPrefix: string): string | null {
   return safeIdForPrefix(templateId) ? joinPrefix(ownPrefix, `templates/${templateId}/`) : null;
@@ -338,6 +345,7 @@ export const REGIONAL_KINDS: Kind[] = [
   { kind: 'browser_recordings', count: byOrg('browser_recordings') },
   { kind: 'browser_captcha_solves', count: byOrg('browser_captcha_solves') },
   { kind: 'app_deployments', count: byOrg('app_deployments') },
+  { kind: 'app_site_files', count: (o) => sql`(SELECT count(*) FROM app_site_files f JOIN app_deployments d ON d.id = f.deployment_id WHERE d.org_id = ${o})` },
   { kind: 'orphan_backups', count: byOrg('orphan_backups') },
 ];
 
@@ -930,6 +938,11 @@ async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_deployments', 'volume_cache_entries']) {
     await deleteRows(db, ctx, t);
   }
+  // What static sites stored, once no release is left to name it or add to it.
+  const [deploys] = await db.execute(sql`SELECT count(*)::int AS n FROM app_deployments WHERE org_id = ${ctx.orgId}`);
+  const bucket = ctx.store?.own?.bucket;
+  if (Number(deploys?.n)) bump(ctx.blocked, 'static_site_objects_wait_for_deployments', 1);
+  else if (bucket) for (const p of staticSitePrefixes(ctx.orgId)) await deletePrefix(ctx, 'static_site_objects', bucket, p);
   // Bindings name a secret (RESTRICT): they go before the home region deletes the secrets.
   await deleteRows(db, ctx, 'sandbox_secret_bindings');
   // Orphan backups the org left: the objects, then the record.
@@ -1105,6 +1118,9 @@ async function eraseOrgOnce(orgId: string, archivedAt: Date, mode: 'dry_run' | '
       const own = store?.own;
       const vp = own ? orgVolumePrefix(orgId, own.prefix) : null;
       if (store && own && vp) remaining.volume_objects = (await store.list(own.bucket, vp, 1000)).keys.length;
+      if (store && own) for (const p of staticSitePrefixes(orgId)) {
+        remaining.static_site_objects = (remaining.static_site_objects ?? 0) + (await store.list(own.bucket, p, 1000)).keys.length;
+      }
       await release(orgId, self, sql`mode = 'dry_run', remaining = ${JSON.stringify(nonZero(remaining))}::jsonb, last_error = NULL`);
       const out: OrgPassResult = { ...base, outcome: claimed.state === 'erasing' ? 'erasing' : 'planned', remaining };
       console.log(`[org-erasure] DRY-RUN (deleted nothing) org=${orgId} archived=${base.archivedAt} `

@@ -168,6 +168,8 @@ export const appSiteFiles = pgTable('app_site_files', {
   contentType: text('content_type').notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.deploymentId, t.path] }),
+  // Whether anything still names a stored file, asked before it is deleted.
+  shaIdx: index('app_site_files_sha256_idx').on(t.sha256),
 }));
 
 // The live VM of an app as last checked (apps/monitor.ts). One row per app,

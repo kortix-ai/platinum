@@ -122,7 +122,8 @@ const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
 async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
   if (args.image || args.repo || args.branch || args.subdir || args.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
-  if (args.static || args.spa) return deployStaticFolder(ctx, dir, args);
+  if (args.spa && !args.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
+  if (args.static) return deployStaticFolder(ctx, dir, args);
   const slug = args.app ?? slugOf(dir);
   const dockerfile = dockerfileOf(dir, args.dockerfile);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));

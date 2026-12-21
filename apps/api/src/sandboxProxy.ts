@@ -229,7 +229,9 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
         LEFT JOIN hosts h ON h.id = s.host_id
         LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, a.org_id)
        WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-         AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.source->>'kind' = 'static'))
+         AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.source->>'kind' = 'static'
+              -- A VM stops when its org is archived; files have nothing to stop, so the route does.
+              AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
        LIMIT 2
     `;
   } catch (e) {

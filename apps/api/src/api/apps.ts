@@ -592,7 +592,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // An upload URL for a static site's .tar.gz (apps/staticSites.ts). The key
-  // names this org: create, deploy and the worker refuse it from any other.
+  // names this org: create, deploy and the worker refuse it from any other. The
+  // URL bounds no size (a presigned PUT signs none): the worker stops reading at
+  // MAX_STATIC_BUNDLE_BYTES, fails the release and deletes the upload.
   .post('/static/presign', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');

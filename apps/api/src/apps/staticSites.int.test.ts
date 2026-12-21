@@ -2,13 +2,13 @@
 // object storage held in memory (apps/testRig.ts says what else stands in).
 // Run: bun test src/apps/staticSites.int.test.ts
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { randomBytes } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { createHash, randomBytes } from 'node:crypto';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 import {
-  MAX_STATIC_FILES, MAX_STATIC_FILE_BYTES, StaticBundleError, __setStaticStorageForTests, readSiteBundle,
-  requestSitePath, sanitizeSitePath, staticBundleKey,
+  MAX_STATIC_FILES, MAX_STATIC_FILE_BYTES, StaticBundleError, __blobCacheForTests, __setStaticStorageForTests, acceptsGzip,
+  cacheControlOf, dropSiteFiles, readSiteBundle, requestSitePath, sanitizeSitePath, siteBlobKey, staticBundleKey, unpackSite,
 } from './staticSites';
 
 setDefaultTimeout(60_000);
@@ -19,11 +19,22 @@ let TUNING: typeof import('./worker').TUNING;
 /** Object storage, in memory. */
 const objects = new Map<string, Buffer>();
 let puts = 0;
+/** Writes that have begun and not ended. */
+let writing = 0;
+/** What a test makes happen inside a call. */
+let during: { has?: (key: string) => Promise<void>; put?: (key: string) => Promise<void>; delete?: (key: string) => Promise<void> } = {};
 __setStaticStorageForTests({
   async get(key) { const b = objects.get(key); return b ? new Blob([b]).stream() : null; },
-  async has(key) { return objects.has(key); },
-  async put(key, bytes) { puts++; objects.set(key, Buffer.from(bytes)); },
+  async has(key) { const there = objects.has(key); await during.has?.(key); return there; },
+  async put(key, bytes) {
+    puts++; writing++;
+    try { await during.put?.(key); objects.set(key, Buffer.from(bytes)); } finally { writing--; }
+  },
+  async delete(key) { await during.delete?.(key); objects.delete(key); },
 });
+const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
+/** Whether this org's store holds a file with these bytes. */
+const stored = (s: string) => objects.has(siteBlobKey(rig.org, sha(s)));
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -31,7 +42,12 @@ beforeAll(async () => {
   ({ TUNING } = await import('./worker'));
   Object.assign(TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000 });
 });
-afterEach(() => { if (TUNING) TUNING.keepReleases = 10; });
+afterEach(async () => {
+  during = {};
+  if (!TUNING) return;
+  TUNING.keepReleases = 10;
+  (await import('./worker')).__setAppsPauseForTests(null);
+});
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); __setStaticStorageForTests(null); });
 
 // ── a tar writer, so a test can make any entry a real tool would refuse to ──
@@ -52,15 +68,23 @@ function header(e: Entry, size: number): Buffer {
   h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
   return h;
 }
-function tarball(entries: Entry[]): Buffer {
+const tarball = (entries: Entry[]): Buffer => gzipSync(Buffer.concat([records(entries), Buffer.alloc(1024)]));
+/** The entries alone, without the two zero blocks that end an archive. */
+function records(entries: Entry[]): Buffer {
   const parts: Buffer[] = [];
   for (const e of entries) {
     const data = typeof e.data === 'string' ? Buffer.from(e.data) : e.data ?? Buffer.alloc(0);
     parts.push(header(e, e.size ?? data.length));
     if (e.size === undefined) parts.push(data, Buffer.alloc((512 - (data.length % 512)) % 512));
   }
-  parts.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(parts));
+  return Buffer.concat(parts);
+}
+/** One pax record, its length counting itself. */
+function pax(key: string, value: string): string {
+  const rest = ` ${key}=${value}\n`;
+  let n = rest.length + 1;
+  while (String(n).length + rest.length !== n) n++;
+  return `${n}${rest}`;
 }
 const files = (f: Record<string, string | Buffer>): Entry[] => Object.entries(f).map(([name, data]) => ({ name, data }));
 
@@ -118,7 +142,10 @@ describe('a static site', () => {
     expect(home.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate');
     expect(home.headers.get('x-content-type-options')).toBe('nosniff');
     expect(await (await visit(a.slug, '/sub/')).text()).toBe('<h1>sub</h1>');
-    expect(await (await visit(a.slug, '/sub')).text()).toBe('<h1>sub</h1>');
+    const slashless = await visit(a.slug, '/sub?x=1&y=%2F');
+    expect(slashless.status).toBe(308);
+    expect(slashless.headers.get('location')).toBe('/sub/?x=1&y=%2F');
+    expect((await visit(a.slug, '//evil.example/sub')).status).toBe(400);
 
     const js = await visit(a.slug, '/assets/app.1a2b3c4d5e.js');
     expect(js.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
@@ -133,6 +160,23 @@ describe('a static site', () => {
     expect(css.headers.get('cache-control')).toBe('public, max-age=3600');
     expect(css.headers.get('content-encoding')).toBe('gzip');
     expect(css.headers.get('vary')).toBe('Accept-Encoding');
+    expect(gunzipSync(Buffer.from(await css.arrayBuffer())).toString()).toBe(SITE['style.css']);
+    const plainCss = await visit(a.slug, '/style.css', { headers: { 'accept-encoding': 'gzip;q=0, *;q=0' } });
+    expect(plainCss.headers.get('content-encoding')).toBeNull();
+    expect(plainCss.headers.get('vary')).toBe('Accept-Encoding');
+    expect(await plainCss.text()).toBe(SITE['style.css']);
+    // The two are different bytes: neither's tag answers for the other.
+    const [zipTag, plainTag] = [css.headers.get('etag')!, plainCss.headers.get('etag')!];
+    expect([zipTag, plainTag]).toEqual([`"${sha(SITE['style.css'])}-gzip"`, `"${sha(SITE['style.css'])}"`]);
+    const ask = async (enc: string, tag: string) => (await visit(a.slug, '/style.css', { headers: { 'accept-encoding': enc, 'if-none-match': tag } })).status;
+    expect([await ask('gzip', zipTag), await ask('gzip', plainTag), await ask('identity', plainTag), await ask('identity', zipTag)]).toEqual([304, 200, 304, 200]);
+    // HEAD says what GET sends, compressed or not.
+    for (const enc of ['gzip', 'identity']) {
+      const [g, h] = [await visit(a.slug, '/style.css', { headers: { 'accept-encoding': enc } }), await visit(a.slug, '/style.css', { method: 'HEAD', headers: { 'accept-encoding': enc } })];
+      expect(Object.fromEntries(h.headers)).toEqual(Object.fromEntries(g.headers));
+      expect(Number(h.headers.get('content-length'))).toBe((await g.arrayBuffer()).byteLength);
+      expect(await h.text()).toBe('');
+    }
 
     const head = await visit(a.slug, '/big.bin', { method: 'HEAD' });
     expect(head.status).toBe(200);
@@ -161,7 +205,11 @@ describe('a static site', () => {
     expect(deep.status).toBe(200);
     expect(await deep.text()).toBe('<div id=app></div>');
     expect(deep.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate');
-    expect(await (await visit(a.slug, '/about')).text()).toBe('about');
+    const slashed = await visit(a.slug, '/users/42/');
+    expect([slashed.status, await slashed.text()]).toEqual([200, '<div id=app></div>']);
+    expect((await visit(a.slug, '/about')).headers.get('location')).toBe('/about/');
+    expect(await (await visit(a.slug, '/about/')).text()).toBe('about');
+    expect((await visit(a.slug, '/missing.js/')).status).toBe(404);
     const missing = await visit(a.slug, '/missing.js');
     expect(missing.status).toBe(404);
     expect(await missing.text()).toBe('gone');
@@ -240,9 +288,119 @@ describe('a static site', () => {
     expect(d.error).toMatchObject({ code: 'build_failed', step: 'build' });
     expect(d.error.message).toContain('".." is not allowed');
     expect(await siteRows(a.d)).toBe(0);
-    expect(puts - before).toBeLessThanOrEqual(1); // index.html may have been stored before the bad entry was read
+    expect(puts - before).toBe(0);
     expect((await rig.app(a.id)).state).toBe('failed');
     expect((await visit(a.slug, '/')).status).toBe(404);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a worker that lost its release changes none of the files of the one that has it', async () => {
+    const { __setAppsPauseForTests, kickApps } = await import('./worker');
+    let reached!: () => void, resume!: () => void;
+    const atClaim = new Promise<void>((r) => { reached = r; }), go = new Promise<void>((r) => { resume = r; });
+    let first = true;
+    __setAppsPauseForTests(async (point) => { if (point === 'site:claiming' && first) { first = false; reached(); await go; } });
+    const a = await createSite(files({ 'index.html': 'from the stalled worker', 'old.txt': 'only in the stalled one' }));
+    await atClaim;
+    // Its lease lapses while it stalls, and the bundle is uploaded again before another worker takes the release.
+    const [{ source }] = await pg`SELECT source FROM app_deployments WHERE id = ${a.d}` as any[];
+    objects.set(source.bundle_s3_key, tarball(files({ 'index.html': 'from the worker that took over' })));
+    await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL WHERE id = ${a.d}`;
+    kickApps();
+    expect((await rig.ended(a.d)).status).toBe('live');
+    const rows = () => pg`SELECT path, sha256 FROM app_site_files WHERE deployment_id = ${a.d} ORDER BY path`.then((r) => r.map((x) => ({ ...x })));
+    const published = await rows();
+    resume();
+    await Bun.sleep(500);
+    expect(published).toEqual([{ path: 'index.html', sha256: sha('from the worker that took over') }]);
+    expect(await rows()).toEqual(published);
+    expect((await rig.release(a.d)).status).toBe('live');
+    expect(await (await visit(a.slug, '/')).text()).toBe('from the worker that took over');
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a deploy cancelled, or whose app is deleted, while its files are stored leaves no row, file or bundle', async () => {
+    const { __setAppsPauseForTests } = await import('./worker');
+    for (const how of ['cancel', 'delete'] as const) for (const point of ['site:claiming', 'site:unpacked']) {
+      let reached!: () => void, resume!: () => void;
+      const there = new Promise<void>((r) => { reached = r; }), go = new Promise<void>((r) => { resume = r; });
+      __setAppsPauseForTests(async (p) => { if (p === point) { reached(); await go; } });
+      const body = `${how} at ${point}`;
+      const a = await createSite(files({ 'index.html': body }));
+      await there;
+      const key = (await rig.release(a.d)).source.bundle_s3_key;
+      expect((await rig.call(how === 'cancel' ? 'POST' : 'DELETE', how === 'cancel' ? `/${a.id}/deployments/${a.d}/cancel` : `/${a.id}`)).status).toBeLessThan(300);
+      resume();
+      await rig.settled(a.id);
+      expect((await rig.release(a.d)).status).toBe('cancelled');
+      expect([body, await siteRows(a.d), stored(body), objects.has(key)]).toEqual([body, 0, false, false]);
+      __setAppsPauseForTests(null);
+      if (how === 'cancel') { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); }
+    }
+  });
+
+  dbTest('a release given back deletes its bundle and the files only it had, and one cut short is finished later', async () => {
+    TUNING.keepReleases = 1;
+    const a = await createSite(files({ 'index.html': 'gc one', 'logo.svg': 'gc shared', 'empty.txt': '' }));
+    const r1 = await rig.ended(a.d);
+    expect([r1.status, stored('gc one'), stored('gc shared'), objects.has(r1.source.bundle_s3_key)]).toEqual(['live', true, true, true]);
+    // The store fails its first deletes: the release stays due, keeps its rows, and is retried.
+    let refusals = 2;
+    during.delete = async () => { if (refusals-- > 0) throw new Error('the store is down'); };
+    const r = await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'static', bundle_s3_key: upload(files({ 'index.html': 'gc two', 'logo.svg': 'gc shared' })) } });
+    const r2 = await rig.ended(r.body.deployment.id);
+    await rig.settled(a.id, 40_000);
+    expect(refusals).toBeLessThan(0);
+    expect(await siteRows(a.d)).toBe(0);
+    expect([stored('gc one'), stored('gc shared'), stored('gc two')]).toEqual([false, true, true]);
+    expect([objects.has(r1.source.bundle_s3_key), objects.has(r2.source.bundle_s3_key)]).toEqual([false, true]);
+    // A bundle that failed goes at once.
+    const bad = await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'static', bundle_s3_key: upload([{ name: 'l', type: '2', link: 'x' }]) } });
+    const failed = await rig.ended(bad.body.deployment.id);
+    await rig.settled(a.id);
+    expect([failed.status, objects.has(failed.source.bundle_s3_key)]).toEqual(['failed', false]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    expect([stored('gc shared'), stored('gc two'), objects.has(r2.source.bundle_s3_key)]).toEqual([false, false, false]);
+  });
+
+  dbTest('a bundle two apps deploy stays until the second gives it back', async () => {
+    const key = upload(files({ 'index.html': 'two apps, one bundle' }));
+    const make = async () => (await rig.call('POST', '/', { slug: rig.slug(), source: { kind: 'static', bundle_s3_key: key } })).body;
+    const [a, b] = [await make(), await make()];
+    for (const x of [a, b]) expect((await rig.ended(x.deployment.id)).status).toBe('live');
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    expect([objects.has(key), stored('two apps, one bundle')]).toEqual([true, true]);
+    await rig.call('DELETE', `/${b.id}`); await rig.settled(b.id);
+    expect([objects.has(key), stored('two apps, one bundle')]).toEqual([false, false]);
+  });
+
+  dbTest('a file a deploy finds already stored is not deleted under it by the release that stored it', async () => {
+    const a = await createSite(files({ 'index.html': 'contested' }));
+    expect((await rig.ended(a.d)).status).toBe('live');
+    // The first release is given back at the worst moment: the second was just told the file is there.
+    const key = siteBlobKey(rig.org, sha('contested'));
+    let dropped = false;
+    during.has = async (k) => { if (k === key && !dropped) { dropped = true; await dropSiteFiles(rig.org, a.d, async () => {}); } };
+    const b = await createSite(files({ 'index.html': 'contested' }));
+    expect((await rig.ended(b.d)).status).toBe('live');
+    expect([dropped, await siteRows(a.d), objects.has(key)]).toEqual([true, 0, true]);
+    for (const x of [a, b]) { await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id); }
+    expect(objects.has(key)).toBe(false);
+  });
+
+  dbTest('the sites of an archived organization stop answering', async () => {
+    const a = await createSite(files({ 'index.html': 'archived soon' }));
+    expect((await rig.ended(a.d)).status).toBe('live');
+    expect((await visit(a.slug, '/')).status).toBe(200);
+    await pg`INSERT INTO org_tombstones (org_id, name, deleted_at, reason) VALUES (${rig.org}, 'gone', now(), 'test')`;
+    try {
+      await pause();
+      const r = await visit(a.slug, '/');
+      expect(r.status).toBe(404);
+      expect(await r.text()).toContain('no-such-app');
+    } finally { await pg`DELETE FROM org_tombstones WHERE org_id = ${rig.org}`; }
+    await pause();
+    expect((await visit(a.slug, '/')).status).toBe(200);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
@@ -320,6 +478,88 @@ describe('a static bundle', () => {
     expect(await refused(Array.from({ length: 6 }, (_, i) => ({ name: `z${i}.bin`, data: zeros })))).toContain('add up to more than 250 MiB');
     expect(await refused(Buffer.from('not gzip at all'))).toContain('not a .tar.gz');
     expect(await refused(files({}))).toContain('no files');
+  });
+
+  test('refuses an archive that was cut short, or that goes on after its end', async () => {
+    const one = files({ 'index.html': 'x' });
+    const whole = tarball(one), end = Buffer.alloc(1024);
+    expect(await refused(whole.subarray(0, -8))).toContain('cut short');           // no gzip trailer
+    const flipped = Buffer.from(whole); flipped[flipped.length - 8]! ^= 0xff;
+    expect(await refused(flipped)).toContain('damaged');                           // a trailer that does not match
+    expect(await refused(gzipSync(records(one)))).toContain('no end marker');
+    expect(await refused(gzipSync(Buffer.concat([records(one), Buffer.alloc(512)])))).toContain('end marker is incomplete');
+    expect(await refused(gzipSync(Buffer.concat([records(one), end, records(files({ 'b.txt': 'b' })), end])))).toContain('data after its end');
+    expect(await refused(Buffer.concat([whole, tarball(files({ 'b.txt': 'b' }))]))).toContain('data after its end');
+    expect(await refused(gzipSync(Buffer.concat([records(one).subarray(0, 700)])))).toContain('truncated');
+    // The zero padding every archiver writes is not data.
+    const padded: string[] = [];
+    await readSiteBundle(new Blob([gzipSync(Buffer.concat([records(one), Buffer.alloc(10 * 1024 * 1024)]))]).stream(), async (f) => { padded.push(f.path); });
+    expect(padded).toEqual(['index.html']);
+    // Padding without end is still counted.
+    expect(await refused(gzipSync(Buffer.concat([records(one), Buffer.alloc(330 * 1024 * 1024)])))).toContain('unpacks to more than');
+  });
+
+  test('refuses pax and long-name headers that are malformed or name nothing', async () => {
+    const long = `${'d'.repeat(120)}/file.txt`;
+    expect(await read([{ name: 'x', type: 'x', data: pax('path', long) + pax('mtime', '1.5') }, { name: 'short', data: 'x' }])).toEqual([long]);
+    expect(await read([{ name: 'x', type: 'L', data: `${long}\0` }, { name: 'short', data: 'x' }])).toEqual([long]);
+    expect(await read([{ name: 'g', type: 'g', data: pax('comment', 'abc') }, ...files({ 'a.txt': 'a' })])).toEqual(['a.txt']);
+    for (const data of ['garbage', '9 path=a\n', '5 path=a\n', '09 path=a\n', '7 =abc\n', '10 pathabc\n', '11 path=abc ', pax('size', '-1')]) {
+      expect(await refused([{ name: 'x', type: 'x', data }, { name: 'a', data: 'x' }]), data).toContain('malformed pax header');
+    }
+    expect(await refused([{ name: 'g', type: 'g', data: pax('path', 'every.txt') }, { name: 'a', data: 'x' }])).toContain('malformed pax header');
+    expect(await refused([{ name: 'x', type: 'x', data: pax('GNU.sparse.major', '1') }, { name: 'a', data: 'x' }])).toContain('sparse files');
+    expect(await refused([...files({ 'a.txt': 'a' }), { name: 'x', type: 'L', data: 'dangling.txt\0' }])).toContain('no file after it');
+    expect(await refused([...files({ 'a.txt': 'a' }), { name: 'x', type: 'x', data: pax('path', 'dangling.txt') }])).toContain('no file after it');
+    // A pax path is held to the same rules as any other.
+    expect(await refused([{ name: 'x', type: 'x', data: pax('path', '../up') }, { name: 'a', data: 'x' }])).toContain('".." is not allowed');
+  });
+
+  test('ends with no upload still running, whatever ended it', async () => {
+    const org = 'org_settle_test';
+    const many = Array.from({ length: 220 }, (_, i) => ({ name: `f${i}.txt`, data: `settle ${i}` }));
+    for (const [why, entries, put] of [
+      ['a bad entry after the first batch', [...many, { name: '../up', data: 'x' }], async () => { await Bun.sleep(40); }],
+      ['a failed write', many, async (k: string) => { if (k.endsWith(sha('settle 3'))) throw new Error('refused by the store'); await Bun.sleep(40); }],
+    ] as const) {
+      const key = staticBundleKey(org);
+      objects.set(key, tarball([...entries]));
+      during.put = put;
+      const before = puts;
+      const e: any = await unpackSite(org, key, async () => {}).then(() => null, (x) => x);
+      expect(e?.message, why).toMatch(/is not allowed|refused by the store/);
+      expect([why, writing]).toEqual([why, 0]);
+      const after = puts;
+      await Bun.sleep(100);
+      expect([puts, after > before]).toEqual([after, true]);
+    }
+  });
+
+  test('only a name with a content hash in it is kept for a year', () => {
+    const year = 'public, max-age=31536000, immutable', hour = 'public, max-age=3600';
+    for (const p of ['app.1a2b3c4d.js', 'assets/index-BcD3fGhJ.js', 'assets/index-BcD3fGhJ.css', 'static/js/main.8e0d9f1a2b.chunk.js', 'img/logo-0a1b2c3d4e5f.svg', 'app.1a2b3c4d.js.map']) {
+      expect([p, cacheControlOf(p, 'text/javascript')]).toEqual([p, year]);
+    }
+    for (const p of ['assets/main.js', 'assets/logo.png', 'assets/my-component.js', 'theme-DarkMode.css', 'report-20261221.pdf', 'photo-IMG_1234.jpg', 'logo-v2-final.png', '1a2b3c4d/main.js', 'my-overview.js']) {
+      expect([p, cacheControlOf(p, 'text/javascript')]).toEqual([p, hour]);
+    }
+    expect(cacheControlOf('assets/page.1a2b3c4d.html', 'text/html; charset=utf-8')).toBe('public, max-age=0, must-revalidate');
+  });
+
+  test('gzip is sent only to a client that takes it', () => {
+    for (const h of ['gzip', 'br, gzip', 'GZIP;q=0.5', '*', 'gzip; q=1.0, identity;q=0.5', 'x-gzip', 'br;q=1, *;q=0.1']) expect([h, acceptsGzip(h)]).toEqual([h, true]);
+    for (const h of [null, '', 'br', 'identity', 'gzip;q=0', 'gzip;q=0.000, *', '*;q=0', 'gzip;q=0.2, identity;q=0.9', 'gzip;q=nope', 'notgzip']) expect([h, acceptsGzip(h)]).toEqual([h, false]);
+  });
+
+  test('the in-process cache is bounded by files as well as bytes', () => {
+    const c = __blobCacheForTests;
+    c.clear();
+    for (let i = 0; i < c.maxFiles + 500; i++) c.remember(`empty-${i}`, Buffer.alloc(0));
+    expect(c.held()).toEqual({ files: c.maxFiles, bytes: 0 });
+    c.clear();
+    for (let i = 0; i < 80; i++) c.remember(`mib-${i}`, Buffer.alloc(1024 * 1024));
+    expect(c.held()).toEqual({ files: 64, bytes: c.maxBytes });
+    c.clear();
   });
 
   test('paths are named the one way they are served', () => {

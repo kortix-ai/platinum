@@ -12,4 +12,5 @@ CREATE TABLE "app_site_files" (
 	CONSTRAINT "app_site_files_deployment_id_path_pk" PRIMARY KEY("deployment_id","path")
 );
 --> statement-breakpoint
-ALTER TABLE "app_site_files" ADD CONSTRAINT "app_site_files_deployment_id_app_deployments_id_fk" FOREIGN KEY ("deployment_id") REFERENCES "public"."app_deployments"("id") ON DELETE cascade ON UPDATE no action;
+ALTER TABLE "app_site_files" ADD CONSTRAINT "app_site_files_deployment_id_app_deployments_id_fk" FOREIGN KEY ("deployment_id") REFERENCES "public"."app_deployments"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "app_site_files_sha256_idx" ON "app_site_files" USING btree ("sha256");

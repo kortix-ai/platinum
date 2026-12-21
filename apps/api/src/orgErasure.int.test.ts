@@ -70,6 +70,9 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
     `${PREFIX}/vol/${orgId}/vol_x/commits/c1/commit.json`,
     `${PREFIX}/templates/${templateId}/rootfs.manifest`,
     `${PREFIX}/backups/sbx_gone_${orgId.slice(-6)}.tar.zst`,
+    // A static site: an upload and a file, at the bucket's root.
+    `static-bundles/${orgId}/01JTESTKEY0000000000000000.tar.gz`,
+    `apps/sites/${orgId}/${'c'.repeat(64)}`,
   ];
   for (const k of keys) objects.add(k);
   s.keys = keys;
@@ -102,6 +105,10 @@ async function seedOrg(opts: { archivedDaysAgo?: number; internal?: boolean } = 
   await pg`INSERT INTO oidc_trusts (id, org_id, issuer, audience, subject_pattern, scopes, ttl_seconds)
            VALUES (${'oidc_' + orgId}, ${orgId}, 'https://token.actions.githubusercontent.com', 'platinum', 'repo:acme/*', '["*"]'::jsonb, 600)`;
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${'app_' + orgId}, ${orgId}, ${'a' + orgId.slice(-8).toLowerCase()}, '{}'::jsonb, 3000)`;
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status)
+           VALUES (${'dpl_' + orgId}, ${'app_' + orgId}, ${orgId}, 1, ${pg.json({ kind: 'static', bundle_s3_key: keys[9]! })}, 'live')`;
+  await pg`INSERT INTO app_site_files (deployment_id, path, sha256, size_bytes, content_type)
+           VALUES (${'dpl_' + orgId}, 'index.html', ${'c'.repeat(64)}, 1, 'text/html')`;
   await pg`INSERT INTO browser_profiles (id, org_id, name) VALUES (${'bp_' + orgId}, ${orgId}, 'shop login')`;
   const userId = s.userId;
   await pg`INSERT INTO bauth_user (id, email) VALUES (${userId}, ${userId + '@example.test'})`;
@@ -223,7 +230,7 @@ describe('org erasure (DPA Section 6)', () => {
       const inv = before[s.orgId];
       for (const k of ['sandboxes', 'durable_snapshots', 'volumes', 'template_regions', 'browsers', 'browser_recordings',
                        'api_keys', 'webhooks', 'webhook_deliveries', 'org_secrets', 'sandbox_secret_bindings', 'oidc_trusts',
-                       'apps', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
+                       'apps', 'app_deployments', 'app_site_files', 'browser_profiles', 'members', 'invitations', 'sessions_active_org', 'org_profile',
                        'templates', 'sandbox_schedules', 'runner_installations', 'orphan_backups']) {
         expect(inv[k], `${s.orgId} ${k}`).toBeGreaterThan(0);
       }
@@ -248,6 +255,7 @@ describe('org erasure (DPA Section 6)', () => {
       expect(r.remaining.sandboxes).toBe(3);
       expect(r.remaining.api_keys).toBe(1);
       expect(r.remaining.volume_objects).toBe(2);
+      expect(r.remaining.static_site_objects).toBe(2);
     }
     for (const s of [A, B, C, I]) {
       expect(nonZero(await orgErasureInventory(s.orgId, { home: true }))).toEqual(nonZero(before[s.orgId]));
