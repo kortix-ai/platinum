@@ -19,7 +19,6 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { forgetAppRoute } from '../previewRouteCache';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
@@ -60,17 +59,18 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 
-export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'stopped' | 'newer_live' };
+export type SwitchResult = { ok: true; app: { id: string; slug: string } } | { ok: false; reason: 'deleted' | 'stopped' | 'newer_live' };
 
 /**
  * THE SWITCH: one statement points the app's URL at this release. Refused when
  * the app was deleted or stopped, and when a release with a higher number is already live:
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
+ * It knows nothing of who holds the release: that is the caller's (worker.ts switchOver).
  */
-export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string; config?: ReleaseConfig | null }): Promise<SwitchResult> {
+export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string; config?: ReleaseConfig | null }, on: Pick<typeof db, 'update' | 'select'> = dbGlobal): Promise<SwitchResult> {
   const c = d.config;
-  const moved = await dbGlobal.update(apps).set({
+  const moved = await on.update(apps).set({
     currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
     // A rollback brings its sleep policy with it: until here the release before it
     // slept and woke by its own. One the owner chose in the meantime stays.
@@ -79,8 +79,8 @@ export async function switchApp(appId: string, d: { id: string; seq: number; san
     } : {}),
   }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`,
     sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id, slug: apps.slug });
-  if (moved[0]) { forgetAppRoute(moved[0]); return { ok: true }; }
-  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
+  if (moved[0]) return { ok: true, app: moved[0] };
+  const [a] = await on.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
   return { ok: false, reason: !a || a.deletedAt ? 'deleted' : a.stoppedAt ? 'stopped' : 'newer_live' };
 }
 

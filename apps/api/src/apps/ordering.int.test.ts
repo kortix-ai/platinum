@@ -207,6 +207,39 @@ describe('what follows an answer looks again before it acts', () => {
     await remove(a.id);
   });
 
+  dbTest('a worker that lost its release at the switch does not point the app at it', async () => {
+    const { __setAppsPauseForTests, kickApps } = await import('./worker');
+    const a = await live();
+    let reached!: () => void, go!: () => void, held = false;
+    const there = new Promise<void>((r) => { reached = r; }), wait = new Promise<void>((r) => { go = r; });
+    // Only the first worker stalls. The one that takes the release from it goes on.
+    __setAppsPauseForTests(async (point) => { if (point === 'switch:begun' && !held) { held = true; reached(); await wait; } });
+    try {
+      const d = (await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id;
+      await there;
+      const { lease_owner: stalled } = await rig.release(d);
+      await rig.call('POST', `/${a.id}/stop`);
+      // The stalled worker's timer still renews here: lapse its lease until another has the release.
+      await rig.until('another worker to cancel it', async () => {
+        await pg`UPDATE app_deployments SET lease_expires_at = now() - interval '1 second' WHERE id = ${d} AND lease_owner = ${stalled}`;
+        kickApps();
+        return (await rig.release(d)).status === 'cancelled';
+      });
+      await rig.settled(a.id);
+      const lost = await rig.release(d);
+      expect((await rig.vms()).map((v) => v.id)).not.toContain(lost.sandbox_id);
+      expect((await rig.call('POST', `/${a.id}/start`)).status).toBe(200);
+      go();
+      await Bun.sleep(1000);
+      expect(await rig.app(a.id)).toMatchObject({ current_deployment_id: a.d, current_sandbox_id: a.vm, current_seq: 1 });
+      expect((await rig.visit(a.slug)).body).toBe(`sandbox ${a.vm}`);
+      expect(await rig.release(d)).toMatchObject({ status: 'cancelled', error: { message: 'the app was stopped' } });
+    } finally { go(); __setAppsPauseForTests(null); }
+    // The next deploy goes live as ever.
+    await goneLive(await rig.call('POST', `/${a.id}/deploy`));
+    await remove(a.id);
+  });
+
   const look = async (id: string) => {
     const [{ db }, { apps }, { eq }] = await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm')]);
     return (await db.select().from(apps).where(eq(apps.id, id)))[0]!;
