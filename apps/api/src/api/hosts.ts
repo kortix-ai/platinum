@@ -175,6 +175,16 @@ export function oneTripSandboxLock(tx: any, sbxId: string) {
 // bounds the user-visible damage now without a host roll.
 const MAX_POLL_WAIT_MS = 8_000;
 
+/**
+ * A GPU host's devices and the state of each (host-agent gpu.go), in its registration's metadata and every heartbeat.
+ * Each as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is no list, and never fails the call.
+ */
+const HostGpusZ = z.array(z.object({
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
+    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
+    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
+  })).max(64);
+
 const RegisterBody = z.object({
   id: z.string().optional(),
   region: z.string(),
@@ -798,13 +808,8 @@ const HeartbeatBody = z.object({
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
-  // Each device as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is dropped, never the beat.
   gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
-  gpus: z.array(z.object({
-    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
-    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
-    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
-  })).max(64).optional().catch(undefined),
+  gpus: HostGpusZ.optional().catch(undefined),
   // Cloud Hypervisors the agent killed (or found dying) that have not finished
   // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
   // 2026-10-30: io_uring workers in submit_bio_wait on a ublk device whose
@@ -1883,6 +1888,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
+    // Its GPUs are what this agent lists now, or none: an earlier agent's list does not speak for it (scheduler.ts gpuRoom).
+    const gpus = HostGpusZ.safeParse(body.metadata.gpus);
+    if (gpus.success) body.metadata.gpus = gpus.data; else delete body.metadata.gpus;
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
@@ -1895,8 +1903,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // here, so only the registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts
     // hostBootsDiskCopyAtRam).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -2720,6 +2728,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         upd.metadata = expr;
       }
+    } else {
+      upd.metadata = sql`metadata - 'gpus'`; // a beat that lists no device (the block above drops it on every other)
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Telemetry only: a failed tier-stats write must never fail the beat.
@@ -4941,7 +4951,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             }
           }
           // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
-          if (sbx) await releaseSandboxCapacity(sbx, tx, (origCmd?.payload as any)?.capacityFreed === true);
+          if (sbx) await releaseSandboxCapacity(sbx, tx, {
+            freedBefore: (origCmd?.payload as any)?.capacityFreed === true,
+            // A /resume in place books nothing; the reconciler's next recompute (every 10 s) does.
+            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000,
+          });
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It

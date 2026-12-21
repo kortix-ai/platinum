@@ -150,11 +150,11 @@ const ALLOC_COLUMNS = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_a
 
 /**
  * A host's room for `gpus` more, asked only when some are: a host that quarantined a GPU in use has fewer than it
- * has booked, and still takes sandboxes without one. Its agent must list its devices (metadata.gpus, api/hosts.ts):
+ * has booked, and still takes sandboxes without one. Its agent must list at least one device (metadata.gpus, api/hosts.ts):
  * one that does not is from before a start could claim a GPU, and would boot the sandbox without any.
  */
 export const gpuRoom = (gpus: number): SQL => gpus > 0
-  ? sql`((gpu_total - gpu_allocated) >= ${gpus} AND COALESCE(jsonb_typeof(metadata->'gpus') = 'array', false))` : sql`TRUE`;
+  ? sql`((gpu_total - gpu_allocated) >= ${gpus} AND COALESCE(jsonb_typeof(metadata->'gpus') = 'array' AND metadata->'gpus' <> '[]'::jsonb, false))` : sql`TRUE`;
 
 /**
  * A sandbox row's guest RAM, what it holds on its host: its ram_mb, or a burst RAM sandbox's burst_ram_mb above it
@@ -187,13 +187,14 @@ export function expiredRecentReservations(): SQL {
   return sql`DELETE FROM ${hostRecentReservations} WHERE at <= now() - make_interval(secs => ${RESERVATION_GRACE_S})`;
 }
 
-export async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
-  // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
-  // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
-  // not consume host CPU/RAM/disk — their CH process is gone. Including
-  // them here was a bug that made stopped sandboxes ghost-allocate capacity.
-  await db.execute(sql`
-    WITH live AS (
+/**
+ * What the live sandboxes hold on each host, one row per host that has any: THE live sum. The recomputes and
+ * releaseSandboxCapacity read it here, so none of them can book a host below what another says runs on it. A sandbox
+ * in a CAPACITY_FREE_STATES state holds nothing: its VM is gone, and what took it there released its room. `where`
+ * narrows it (columns of `sandboxes`, unaliased).
+ */
+function liveHoldings(where: SQL): SQL {
+  return sql`
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
              -- Its guest RAM: a burst RAM sandbox holds more than it asked for (GUEST_RAM_SQL).
@@ -206,9 +207,18 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
+         -- CAPACITY_FREE_STATES, spelled as the partial indexes are: they serve no other text (liveDiskIndex.int.test.ts).
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-         AND ${excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`}
-       GROUP BY host_id
+         AND ${where}
+       GROUP BY host_id`;
+}
+
+/** Sets every host's counters from its live sandboxes (RESERVATION_GRACE_S keeps what is still in flight).
+ *  `scope` limits the hosts `h` it writes (the reconciler's region). */
+export async function reconcileHostCapacity(excludeSandboxId: string | null = null, scope: SQL = sql`true`): Promise<void> {
+  const counted = excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`;
+  await db.execute(sql`
+    WITH live AS (${liveHoldings(counted)}
     )
     UPDATE hosts h
        SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
@@ -216,8 +226,9 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
            disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
            gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
       FROM live l
-     WHERE h.id = l.host_id
+     WHERE h.id = l.host_id AND ${scope}
   `);
+  // Hosts with no live sandbox: down to what is in flight.
   await db.execute(sql`
     UPDATE hosts h
        SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
@@ -231,6 +242,7 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
           AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+       AND ${scope}
   `);
 }
 
@@ -2349,36 +2361,46 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
   `);
 }
 
+type HeldSandbox = {
+  id: string; hostId: string | null; state: string; deletedAt: Date | null;
+  cpu: number; ramMb: number; burstRamMb: number | null; diskGb: number; gpus: number | null;
+};
+
 /**
- * Give back the booking of a sandbox that leaves its host, exactly once. `row` is the sandbox as locked, BEFORE the
- * write that moves it.
+ * Give back the booking of a sandbox that leaves its host, once. `row` is the sandbox as locked, BEFORE the write
+ * that moves it.
  *
  * The rule: a sandbox holds its cpu, RAM, disk and GPUs on its host while its state is not in CAPACITY_FREE_STATES.
- * The write that takes it out of such a state gives them back, so a row already in a free state gives back nothing:
- * its room was returned when it got there and may be another sandbox's by now. Subtracting it again books the host
- * below what runs on it (stop A, start B, delete A left B unbooked until the next recompute).
+ * The write that takes it into such a state gives them back, so a row already in one gives back nothing: its room was
+ * returned when it got there and may be another sandbox's by now (stop A, start B, delete A left B unbooked).
  *
- * A DELETE marks the row 'stopping' whatever it was and the host holds the VM until it confirms, so `freedBefore`
- * carries the answer from the delete command (hostCommandPolicy.ts enqueueDeleteWithTombstone). The recomputes stop
- * counting a deleted row at once, so its booking may be gone already: never below what the live sandboxes hold.
+ * `maybeUnbooked`: the booking may not be in the counters any more, or yet. A capacity recompute stops counting a
+ * sandbox at its DELETE, before its host confirms it, and a sandbox resumed in place is counted only by the next one.
+ * Subtracting then would take another's, so the counters stop at what everything else holds: the live sum without
+ * this sandbox plus the reservations still in flight, the recompute's own bound. It can leave room booked for up to
+ * RESERVATION_GRACE_S (a sandbox created moments ago is itself among those reservations), until a recompute; it cannot
+ * book a host below what it holds. Always for a deleted row. `freedBefore`: a DELETE
+ * marks the row 'stopping' whatever it was, so its command says when there was nothing left to give back
+ * (hostCommandPolicy.ts enqueueDeleteWithTombstone).
  */
 export async function releaseSandboxCapacity(
-  row: { hostId: string | null; state: string; deletedAt: Date | null; cpu: number; ramMb: number; burstRamMb: number | null; diskGb: number; gpus: number | null },
-  tx: DBOrTx, freedBefore = false,
+  row: HeldSandbox, tx: DBOrTx, o: { freedBefore?: boolean; maybeUnbooked?: boolean } = {},
 ): Promise<void> {
-  if (!row.hostId || freedBefore || (CAPACITY_FREE_STATES as readonly string[]).includes(row.state)) return;
-  if (!row.deletedAt) return releaseCapacity(row.hostId, row.cpu, guestRamMb(row), row.diskGb, row.gpus ?? 0, tx);
+  if (!row.hostId || o.freedBefore || (CAPACITY_FREE_STATES as readonly string[]).includes(row.state)) return;
+  const held = { cpu: row.cpu, ram: guestRamMb(row), disk: row.diskGb, gpus: row.gpus ?? 0 };
+  if (!row.deletedAt && !o.maybeUnbooked) return releaseCapacity(row.hostId, held.cpu, held.ram, held.disk, held.gpus, tx);
+  // The host's row first, on its own: a reservation that holds it commits before the statement below looks, so what
+  // that statement reads as in flight includes it.
+  await tx.execute(sql`SELECT 1 FROM ${hosts} WHERE id = ${row.hostId} FOR NO KEY UPDATE`);
+  const give = (column: AllocColumn, n: number, live: SQL) =>
+    sql`GREATEST(h.${sql.raw(column)} - ${n}::int, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}), 0)`;
   await tx.execute(sql`
-    UPDATE hosts h
-       SET cpu_allocated     = GREATEST(h.cpu_allocated - ${row.cpu}, live.cpu),
-           ram_allocated_mb  = GREATEST(h.ram_allocated_mb - ${guestRamMb(row)}, live.ram_mb),
-           disk_allocated_gb = GREATEST(h.disk_allocated_gb - ${row.diskGb}, live.disk_gb),
-           gpu_allocated     = GREATEST(h.gpu_allocated - ${row.gpus ?? 0}, live.gpus)
-      FROM (SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int AS ram_mb,
-                   COALESCE(SUM(disk_gb), 0)::int AS disk_gb, COALESCE(SUM(gpus), 0)::int AS gpus
-              FROM ${sandboxes}
-             WHERE host_id = ${row.hostId} AND deleted_at IS NULL
-               AND state NOT IN (${sql.join(CAPACITY_FREE_STATES.map((s) => sql`${s}`), sql`, `)})) live
+    UPDATE ${hosts} h
+       SET cpu_allocated     = ${give('cpu_allocated', held.cpu, sql`COALESCE(l.cpu, 0)`)},
+           ram_allocated_mb  = ${give('ram_allocated_mb', held.ram, sql`COALESCE(l.ram_mb, 0)`)},
+           disk_allocated_gb = ${give('disk_allocated_gb', held.disk, sql`COALESCE(l.disk_gb, 0)`)},
+           gpu_allocated     = ${give('gpu_allocated', held.gpus, sql`COALESCE(l.gpus, 0)`)}
+      FROM (SELECT 1) one LEFT JOIN (${liveHoldings(sql`host_id = ${row.hostId} AND ${sandboxes.id} <> ${row.id}`)}) l ON true
      WHERE h.id = ${row.hostId}
   `);
 }

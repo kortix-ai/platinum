@@ -143,6 +143,8 @@ dbTest('DELETE alone does not return the room — the host still holds the box',
 });
 
 dbTest('the host reporting the delete done releases exactly that box\'s cpu/ram/disk', async () => {
+  // Its create's reservation is no longer in flight (scheduler.ts RESERVATION_GRACE_S): until then its room is held back.
+  await pg!`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   const [cmd] = await pg!`SELECT id FROM host_commands WHERE sandbox_id = ${FIRST} AND op = 'sandbox.delete' ORDER BY created_at DESC LIMIT 1`;
   expect(cmd?.id, 'the DELETE enqueued sandbox.delete for the host').toBeTruthy();
   const res = await host.request(`/h/${HOST}/commands/complete`, {

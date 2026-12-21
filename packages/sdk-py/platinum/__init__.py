@@ -2476,6 +2476,8 @@ class Sandbox:
         # Managed processes — the only way to run something that outlives the
         # call that started it. `exec` SIGKILLs its process group on return.
         self.process = _SandboxProcesses(self)
+        #: EXPERIMENTAL: coding agents working in this sandbox.
+        self.agents = _SandboxAgents(self)
         #: Volumes mounted on this sandbox. ``sbx.volumes.get("/data").commit()``
         #: is one request: the handle itself makes none.
         self.volumes = _SandboxVolumes(self)
@@ -4410,12 +4412,14 @@ from ._volumes import (  # noqa: E402
     _SandboxVolumes, _Volumes, serialize_volume_mounts,
 )
 
+from ._agent_runs import AgentRun, AsyncAgentRun, _SandboxAgents  # noqa: E402
+
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
 from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AgentRun", "AsyncAgentRun"]
 
 # ── Workers: deploy a built module to the folder cells boot from ─────────────
 def parse_jsonc(text: str) -> Any:

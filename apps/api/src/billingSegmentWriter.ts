@@ -84,7 +84,7 @@ function rowsFor(op: OpenOp): string {
     `${lit(iso(op.settledThroughMs))}::timestamptz`,
     op.closeReason == null ? 'NULL::text' : lit(op.closeReason),
     numLit(op.segmentVersion, 'segment_version'),
-    // Its GPU-seconds are billed_secs * gpus, at no price (usageSource.ts gpuUsage).
+    // Its GPU-seconds are billed_secs * gpus, at no price (usageSource.ts).
     numLit(op.gpus ?? 0, 'gpus'),
   ].join(',') + ')';
 }
