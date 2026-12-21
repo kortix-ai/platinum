@@ -45,7 +45,8 @@ async function pt(...args: string[]): Promise<{ code: number; out: string; err: 
 /** The CLI's flags go before a `--`: what follows it is the command. */
 async function ptAs(output: string | null, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const at = args.includes('--') ? args.indexOf('--') : args.length;
-  const { PLATINUM_OUTPUT: _, ...inherited } = process.env;
+  // NODE_ENV=test, which bun test sets, silences the usage text.
+  const { PLATINUM_OUTPUT: _, NODE_ENV: __, ...inherited } = process.env;
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args.slice(0, at), '--api-url', `http://127.0.0.1:${server.port}`, ...args.slice(at)], {
     stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
     env: { ...inherited, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', ...(output ? { PLATINUM_OUTPUT: output } : {}) },
