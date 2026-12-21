@@ -1,12 +1,13 @@
 // GPU-seconds of a sandbox: in its usage under every billing.write_mode, on rows and segments that exist anyway, in no
 // cost, and never folded into a record that counted another number of GPUs. Real Postgres, at the routes, the stop
 // flush, the minute sampler and the segment merge.
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
+import { billingReadDb } from './billingReadDb';
 import { getOrgUsageBySandbox, getSandboxUsage, sampleUptime } from './billing';
 import { finalizeInterval } from './billingFinalize';
 import { mergeCapSegmentsChunk } from './billingSegmentMerge';
@@ -161,3 +162,37 @@ dbTest('a merge keeps segments that counted different GPUs apart', async () => {
   await mergeCapSegmentsChunk(pg as any, { after: id.slice(0, -1), sandboxes: 1, apply: true });
   expect((await segments(id)).map((s) => [s.gpus, s.secs])).toEqual([[0, 120], [1, 120]]);
 });
+
+for (const m of ['events', 'accumulators'] as const) {
+  dbTest(`${m}: a sandbox deleted while a sampler cycle settles it keeps that interval's GPUs`, async () => {
+    await mode(m);
+    const { id } = await running(2);
+    // A DELETE that lands once the cycle has read its candidates: it takes the row out of every later read.
+    const read = billingReadDb();
+    const execute = read.execute.bind(read);
+    let reads = 0;
+    const spy = spyOn(read, 'execute').mockImplementation((async (q: any) => {
+      const out = await execute(q);
+      if (reads++ === 0) await pg`UPDATE sandboxes SET deleted_at = now(), state = 'stopping' WHERE id = ${id}`;
+      return out;
+    }) as any);
+    try { await sampleUptime(undefined, { sandboxId: id }); } finally { spy.mockRestore(); }
+    const u = await getSandboxUsage(ORG, id, since());
+    expect(u.cpu_seconds).toBeGreaterThanOrEqual(599);
+    expect(u.gpu_seconds).toBe(u.cpu_seconds * 2);
+  });
+
+  dbTest(`${m}: GPU usage outlives the sandbox's row, as its CPU usage does`, async () => {
+    await mode(m);
+    const { id } = await running(2);
+    await sampleUptime(undefined, { sandboxId: id });
+    const before = await getSandboxUsage(ORG, id, since());
+    expect(before.gpu_seconds).toBeGreaterThanOrEqual(1198);
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+    const after = await getSandboxUsage(ORG, id, since());
+    expect([after.gpu_seconds, after.cpu_seconds]).toEqual([before.gpu_seconds, before.cpu_seconds]);
+    const row = (await getOrgUsageBySandbox(ORG, since())).by_sandbox.find((r: any) => r.sandbox_id === id);
+    expect([row.gpu_seconds, row.cost_usd]).toEqual([before.gpu_seconds, before.cost_usd]);
+  });
+}
