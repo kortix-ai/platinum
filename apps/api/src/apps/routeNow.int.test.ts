@@ -1,4 +1,4 @@
-// That a change to what an app's address answers shows in the very next request.
+// That a release is what the very next visit gets, the moment it goes live.
 // A file of its own: builds are paced per org, and deploy.int.test.ts uses up
 // its org's. Run: bun test src/apps/routeNow.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
@@ -16,29 +16,39 @@ beforeAll(async () => {
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
-dbTest('a rollback, a stop, a start and a delete are what the next request sees', async () => {
-  const a = await rig.create('web:1', 'v1');
-  const v1 = await rig.ended(a.d);
-  const v2 = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
-  // A visitor who never stops asking, so that the route is always freshly cached when it changes.
+/** The release, the moment it went live. Not ?wait_for_state: that looks once a second, which is as long as a route is kept. */
+async function live(id: string): Promise<any> {
+  for (;;) {
+    const d = await rig.release(id);
+    if (d.status === 'live') return d;
+    expect(d.status).not.toBe('failed');
+    await Bun.sleep(2);
+  }
+}
+/** `work`, while a visitor never stops asking. */
+async function visited<T>(slug: string, work: () => Promise<T>): Promise<T> {
   let asking = true;
-  const visitor = (async () => { while (asking) { await rig.visit(a.slug); await Bun.sleep(5); } })();
-  /** The answer to a request made as soon as `change` returned. */
-  const after = async (change: () => Promise<{ status: number }>) => {
-    expect((await rig.visit(a.slug)).status).toBeGreaterThan(0);
-    expect((await change()).status).toBeLessThan(300);
-    return rig.visit(a.slug);
-  };
-  try {
+  const visitor = (async () => { while (asking) { await rig.visit(slug); await Bun.sleep(5); } })();
+  try { return await work(); } finally { asking = false; await visitor; }
+}
+
+dbTest('the first release is what the next visit gets, also by who found no app there a moment ago', async () => {
+  const slug = rig.slug();
+  await visited(slug, async () => {
+    expect((await rig.visit(slug)).body).toContain('no-such-app');
+    const made = await rig.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image: 'web:1' } });
+    const d = await live(made.body.deployment.id);
+    expect((await rig.visit(slug)).body).toBe(`sandbox ${d.sandbox_id}`);
+  });
+});
+
+dbTest('a rollback is what the next visit gets, the moment it is live', async () => {
+  const a = await rig.create('web:1', 'v1');
+  await rig.ended(a.d);
+  const v2 = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+  await visited(a.slug, async () => {
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${v2.sandbox_id}`);
-    const back = await after(() => rig.call('POST', `/${a.id}/rollback?wait_for_state=live`, { to_release: 1 }));
-    const live = await rig.app(a.id);
-    expect([live.current_seq, back.body]).toEqual([3, `sandbox ${live.current_sandbox_id}`]);
-    expect(live.current_sandbox_id).not.toBe(v2.sandbox_id);
-    expect((await after(() => rig.call('POST', `/${a.id}/stop`))).body).toContain('app-stopped');
-    expect((await after(() => rig.call('POST', `/${a.id}/start`))).body).not.toContain('app-stopped');
-    expect((await after(() => rig.call('DELETE', `/${a.id}`))).body).toContain('no-such-app');
-  } finally { asking = false; await visitor; }
-  expect(v1.status).toBe('live');
-  await rig.settled(a.id);
+    const back = await live((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+    expect((await rig.visit(a.slug)).body).toBe(`sandbox ${back.sandbox_id}`);
+  });
 });

@@ -156,7 +156,7 @@ def newest_deploy_wins(ctx):
 
 @check("apps.scale_to_zero", "lifecycle", kind="correctness", cost="light", serial=True)
 def scale_to_zero(ctx):
-    """An app set to sleep after a minute idle sleeps, reads as sleeping, and the next visit wakes it and is answered."""
+    """An app set to sleep after a minute idle stays awake for a longer command, then sleeps, reads as sleeping, and the next visit wakes it and is answered."""
     with apps_on(ctx) as apps:
         a = apps.create({"kind": "image", "image": IMAGE}, sleep_after_minutes=1)
         apps.live(a["id"], a["deployment"]["id"])
@@ -168,8 +168,15 @@ def scale_to_zero(ctx):
                 return None
             return s.get("autoStopMinutes", s.get("auto_stop_minutes"))
         _until("the live VM to take the app's sleep policy", lambda: policy() == 1, 60, 2)
+        # A command that outlasts the idle minute ends as it would in an app that never sleeps.
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["sh", "-c", "sleep 80; echo awake"], "timeout_ms": 85_000}, timeout=100, retry_503=False)
+        if code != 200 or (b.get("exit_code"), b.get("stdout")) != (0, "awake\n") or b["duration_ms"] > 84_000:
+            raise Fail(f"a command longer than the idle time -> HTTP {code}: {str(b)[:300]}")
         # Idle a minute, then the reconciler's next pass; nothing here may visit it.
         _until("the app to fall asleep", lambda: apps.call("GET", f"/{a['id']}")["state"] == "sleeping", 300, 5)
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": ["true"]}, retry_503=False)
+        if (code, b.get("state")) != (409, "sleeping"):
+            raise Fail(f"exec on a sleeping app -> HTTP {code}: {str(b)[:160]}")
         t0 = time.monotonic()
         code, _ = apps.visit(a)
         ctx.metric("apps_wake_ms", round((time.monotonic() - t0) * 1000))
@@ -192,6 +199,22 @@ def recovers(ctx):
         t0 = time.monotonic()
         _until("the app to answer again after its VM was deleted", lambda: apps.visit(a)[0] == 200, 150)
         ctx.metric("apps_recovery_s", round(time.monotonic() - t0, 1))
+
+
+@check("apps.exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def exec_in_app(ctx):
+    """A command runs in the live app's VM with the cwd and env it was given, each a word, never shell text."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        v = "two words 'q' \"dq\" $(touch /tmp/giga-hit); touch /tmp/giga-hit"
+        r = apps.call("POST", f"/{a['id']}/exec", {"cmd": ["sh", "-c", 'pwd; printenv V; [ -e /tmp/giga-hit ] && echo HIT; exit 7'],
+                                                   "cwd": "/tmp", "env": {"V": v}})
+        if (r.get("exit_code"), r.get("stdout"), r.get("truncated")) != (7, f"/tmp\n{v}\n", False):
+            raise Fail(f"exec answered {str(r)[:300]}")
+        code, b, _ = ctx.req("POST", f"/v1/apps/{a['id']}/exec", {"cmd": []}, retry_503=False)
+        if code != 400:
+            raise Fail(f"an empty cmd -> HTTP {code}: {str(b)[:160]}")
 
 
 def _folder(ctx, files):
