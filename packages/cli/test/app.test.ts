@@ -338,7 +338,7 @@ describe('pt app deploy <folder>', () => {
     expect(r.err).toContain('https://shop.apps.test/');
   });
 
-  test('access flags that contradict, or that an app past its first deploy would drop, are refused before anything is sent', async () => {
+  test('access flags that contradict, or that the server would drop, are refused before anything is sent', async () => {
     const dir = folder('strict', APP), secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
     for (const [flags, why] of [
       [['--access-secret', secret], 'needs --access password or --access token'],
@@ -361,12 +361,11 @@ describe('pt app deploy <folder>', () => {
     expect(set.err).not.toContain(secret);
     const flags = ['--access', 'password', '--access-secret', secret];
     mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'source' } }];
-    expect((await pt('deploy', dir, ...flags)).err).toContain("--access, --access-secret: only for an app's first deploy");
-    // One left empty by an interrupted first deploy takes the folder, and says how to start over.
-    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'image', image: '' } }];
-    expect((await pt('deploy', dir, ...flags)).err).toContain('pt app rm app_9');
+    // An API from before access rules, asked about an app that exists.
+    expect((await pt('deploy', dir, ...flags)).err).toContain('does not support --access, so nothing was deployed');
     expect(calls.every((c) => c.method === 'GET')).toBe(true);
-    // An app that exists has its rule: the variable is not for it.
+    // One left empty by an interrupted first deploy takes the folder. An app that exists has its rule: the variable is not for it.
+    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'image', image: '' } }];
     expect((await ptWith(env, 'deploy', dir)).code).toBe(0);
     expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/v1/apps/app_9/deploy' });
     // Open on purpose, with the variable set.
