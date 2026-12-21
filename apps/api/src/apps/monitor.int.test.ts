@@ -29,6 +29,21 @@ const stops = async (vm: string) => pg`SELECT payload FROM host_commands WHERE s
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); };
 const at = (ms: number) => new Date(Date.now() + ms);
 
+dbTest('an organization that lost the Apps grant: its VM is left as it is, until it has the grant again', async () => {
+  const { patchOrgOverride } = await import('../config');
+  const a = await live('x');
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${a.vm}`;
+  const { old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig');
+  try {
+    await monitorPass(at(3600_000));
+    await Bun.sleep(300);
+    expect((await vmState(a.vm)).state).toBe('stopped');
+  } finally { await patchOrgOverride(rig.org, { set: { apps: old.apps as number } }, 'apps-rig'); }
+  await monitorPass(at(3600_000));
+  await rig.until('the VM to run', async () => (await vmState(a.vm)).state === 'running');
+  await remove(a.id);
+});
+
 describe('stop, start, restart', () => {
   dbTest('a stopped app says so, is not woken by a visitor or by the monitor, and starts again', async () => {
     const a = await live('x');
@@ -147,6 +162,35 @@ describe('health after going live', () => {
     const app = await rig.until('a new VM', async () => { const x = await rig.app(a.id); return x.current_seq === 2 && x; });
     expect(app.current_sandbox_id).not.toBe(a.vm);
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${app.current_sandbox_id}`);
+    await remove(a.id);
+  });
+
+  dbTest('what comes back is the release that served, never the edit a failed deploy left on the app', async () => {
+    rig.answers.set('broken', { status: 500 });
+    const a = await live('good', { build_env: { FLAVOR: { value: 'plain' } } });
+    const v1 = await rig.release(a.d);
+    const bad = await rig.call('PATCH', `/${a.id}`, {
+      source: { kind: 'image', image: 'web:broken' }, port: 9090, health_path: '/up',
+      runtime_env: { RELEASE: { value: 'broken' } }, build_env: { FLAVOR: { value: 'odd' } },
+    });
+    expect((await rig.ended(bad.body.deployment.id)).status).toBe('failed');
+    let vm = a.vm;
+    // From its image, then with that image lost too, so that it is built again.
+    for (const [image, seq] of [['kept', 3], ['lost', 4]] as const) {
+      await rig.settled(a.id);
+      if (image === 'lost') await pg`UPDATE templates SET state = 'failed' WHERE id = ${v1.template_id}`;
+      await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vm}`;
+      await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+      await monitorPass();
+      const [{ id }] = await rig.until('the recovery', async () => { const r = await pg`SELECT id FROM app_deployments WHERE app_id = ${a.id} AND seq = ${seq}`; return r.length && r; }) as any;
+      const d = await rig.ended(id);
+      expect([d.status, d.source, d.config, d.env_snapshot, d.build_env, d.build_key]).toEqual(['live', v1.source, v1.config, v1.env_snapshot, v1.build_env, v1.build_key]);
+      if (image === 'lost') expect(rig.built.get(d.template_id).image).toBe('docker.io/library/web:1');
+      vm = d.sandbox_id;
+      expect((await rig.app(a.id)).current_sandbox_id).toBe(vm);
+    }
+    // The edit is still the app's: the next deploy of it ships it.
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ port: 9090, source: { image: 'web:broken' } });
     await remove(a.id);
   });
 });

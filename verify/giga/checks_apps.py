@@ -293,3 +293,15 @@ def cli_folder(ctx):
             raise Fail(f"the folder held v=one, then two; the app served {got}")
         if apps.visit(a, "/.env")[0] != 404:
             raise Fail("the folder's .env is in the app")
+
+
+@check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
+def all_deployments(ctx):
+    """GET /v1/apps/deployments lists the releases of every app, newest first, each with its app."""
+    with apps_on(ctx) as apps:
+        made = [apps.create({"kind": "image", "image": IMAGE}) for _ in range(2)]
+        rows = [(d["app"]["id"], d["id"]) for d in apps.call("GET", "/deployments")]
+        want = [(a["id"], a["deployment"]["id"]) for a in reversed(made)]
+        ctx.metric("apps_listed_together", sum(w in rows for w in want))
+        if [r for r in rows if r in want] != want:
+            raise Fail(f"two apps just deployed are not both there, newest first: {rows[:4]}")

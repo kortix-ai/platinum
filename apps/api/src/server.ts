@@ -93,6 +93,10 @@ import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor
 import { providersRoute } from './api/providers';
 import { adminImagePrebuildRoute } from './api/adminImagePrebuild';
 import { secretsRoute } from './api/secrets';
+import { agentProfilesRoute } from './api/agentProfiles';
+import { chatgptLoginRoute } from './api/chatgptLogin';
+import { startChatgptLoginLoops } from './agentProfiles/chatgpt/service';
+import { agentRunsRoute } from './api/agentRuns';
 import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
@@ -171,7 +175,7 @@ import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
+import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
@@ -2423,6 +2427,8 @@ app.use('/v1/sandboxes/:id/*', sandboxRegionRouter);
 // Volume mounts of a sandbox live in api/volumes.ts; registered first so the
 // /:id/volumes* paths never reach the sandbox catch-alls.
 app.route('/v1/sandboxes', sandboxVolumesRoute);
+// EXPERIMENTAL agent runs (api/agentRuns.ts): 404 unless Platinum Agents and agent profiles are on for the caller.
+app.route('/v1/sandboxes', agentRunsRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 // A volume another region holds, addressed by its id, is forwarded there when the
 // org follows placement (flags.volumes_follow_placement; volumeRegionRouter in
@@ -2451,6 +2457,9 @@ app.route('/v1/workers', workersRoute);
 // router 503s as a whole until a keyring (PT_SECRETS_ACTIVE_KID +
 // PT_SECRETS_KEY_<KID>) is configured, which is a louder and more debuggable
 // "off" than a 404 for a credential surface.
+// Ahead of secretsRoute, so `profiles` is never read as a secret id.
+app.route('/v1/secrets/profiles', chatgptLoginRoute);
+app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
@@ -3649,6 +3658,9 @@ const hiddenApiPrefixes = (): string[] => [
   // answer 404): out of the public spec, the docs and the SDKs unless PTXP is
   // on for everyone.
   ...(cfgBool(K.PTXP) ? [] : ['/v1/sandboxes/{id}/layout']),
+  // Agent profiles (api/agentProfiles.ts): per org at runtime, so out of the
+  // public spec unless they are on for everyone.
+  ...(cfgBool(AGENT_PROFILES) ? [] : ['/v1/secrets/profiles']),
   // The PTXP internal-beta switch (api/ptxpAdmin.ts): an operator surface that
   // names PTXP, so never in the public spec, whatever the flag says.
   PTXP_ADMIN_PATH,
@@ -3665,6 +3677,8 @@ const hiddenApiPrefixes = (): string[] => [
   // or the SDKs yet; /agent-worker is the session sandboxes' machine channel.
   '/v1/agents',
   '/v1/sessions',
+  // Agent runs (api/agentRuns.ts): behind the same grant plus flags.agent_profiles.
+  '/v1/sandboxes/{id}/agent-runs',
   '/agent-worker',
   // marketing contact-form intake — a website implementation detail, not a
   // platform API; keep it out of the spec + generated SDKs permanently.
@@ -4041,6 +4055,8 @@ startCaptchaLoops();
 // Promotion credit with a lifetime (billing_promotions.credit_ttl_seconds): take
 // back what is left unspent once it expires. Global tables, so the global leader.
 startPromotionExpiry(() => globalLeader.isLeader());
+// ChatGPT sign-ins behind agent profiles: the one place their tokens are refreshed (agentProfiles/chatgpt/).
+startChatgptLoginLoops(() => globalLeader.isLeader(), () => regionLeader.isLeader());
 // Volume GC, retention and reapers: region-local data, one CP per region.
 startVolumeLoops(() => regionLeader.isLeader());
 // A cell with no peer is on BUCKET acks — ~90 ms per durable write, surviving

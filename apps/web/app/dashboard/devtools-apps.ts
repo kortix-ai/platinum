@@ -333,6 +333,8 @@ export function mockApps(path: string, url: URL, live: any, count: number): any 
   const list = store().slice(0, Math.max(1, count));
   if (p === '/v1/apps') return list.map((a) => appView(a, now));
   if (p === '/v1/apps/connections') return { connections: connections(now), github_app: { configured: true, slug: 'platinum-dev', install_path: '/v1/apps/github/install' } };
+  if (p === '/v1/apps/deployments') return list.flatMap((a) => a.dpls.map((d) => ({ ...view(a, d, now), app: (({ id, slug, name, state }) => ({ id, slug, name, state }))(appView(a, now)) })))
+    .sort((x: any, y: any) => Date.parse(y.createdAt) - Date.parse(x.createdAt)).slice(0, 100);
   const repos = p.match(/^\/v1\/apps\/connections\/([^/]+)\/repos$/);
   if (repos) return { repos: REPOS[repos[1]] ?? [] };
 

@@ -243,3 +243,28 @@ dbTest('failure backoff: a template that failed on three hosts in the last hour 
   await prewarmFreshTemplates({ templateId: TPL });
   expect((await queued()).filter((r) => r.status !== 'failed')).toHaveLength(0);
 });
+
+// CPU-FIRST (templatePrewarm.ts cpuFirstSql), per template and guest kernel:
+// a GPU host is warmed only when no host without one could boot the template.
+dbTest('a GPU host is skipped while a host without one runs the kernel, and warmed when none does', async () => {
+  try {
+    await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${HOST_C}`;
+    await prewarmFreshTemplates({ templateId: TPL });
+    expect((await queued()).map((r) => r.host_id)).toEqual([HOST_B]);
+    // HOST_B warmed and HOST_C a GPU host: the builder (no GPU, no room asked of
+    // it) still runs the kernel, so HOST_C stays cold.
+    await pg!`DELETE FROM host_commands WHERE host_id IN ${pg!(HOSTS)} AND op = 'template.materialize'`;
+    await pg!`UPDATE hosts SET gpu_total = 1 WHERE id = ${HOST_B}`;
+    await prewarmFreshTemplates({ templateId: TPL });
+    expect(await queued()).toHaveLength(0);
+    // A kernel only the GPU hosts run: they are warmed.
+    const K = `k-pubwarm-gpu-${SUFFIX}`;
+    await pg!`UPDATE templates SET guest_kernel = ${K} WHERE id = ${TPL}`;
+    await pg!`UPDATE hosts SET guest_kernel = ${K} WHERE id IN ${pg!([HOST_B, HOST_C])}`;
+    await pg!`UPDATE hosts SET guest_kernel = ${`k-other-${SUFFIX}`} WHERE id = ${BUILDER}`;
+    await prewarmFreshTemplates({ templateId: TPL });
+    expect((await queued()).map((r) => r.host_id)).toEqual([HOST_B, HOST_C].sort());
+  } finally {
+    await pg!`UPDATE hosts SET gpu_total = 0, guest_kernel = NULL WHERE id IN ${pg!(HOSTS)}`;
+  }
+});
