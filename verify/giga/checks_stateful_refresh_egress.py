@@ -52,9 +52,7 @@ def candidate_api(bun):
 @check("db.stateful_refresh_egress_candidate", "lifecycle", kind="correctness", cost="heavy")
 def candidate_egress(ctx):
     """The candidate's real refresh preserves configs and receives under 100 kB, not a 1 MB build spec."""
-    bun = g.find_tool("bun")
-    if not bun:
-        raise Fail("Bun is required to bundle the candidate regression")
+    bun = g.pinned_bun("1.4.2")
     with candidate_api(bun) as api, tempfile.TemporaryDirectory(prefix="pdev-stateful-egress-") as directory:
         root = Path(directory)
         for source, output in [("src/seedBaker.retention.int.test.ts", "retention.test.js"),
@@ -84,7 +82,7 @@ ROOT=$(mktemp -d /tmp/pdev-stateful-egress.XXXXXX)
 trap 'rm -rf "$ROOT" /tmp/pdev-stateful-egress.tar.gz' EXIT
 tar -xzf /tmp/pdev-stateful-egress.tar.gz -C "$ROOT"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+""" + g.APT_UPDATE + r"""
 apt-get install -y -qq postgresql curl unzip >/dev/null
 curl -fsSL https://bun.sh/install | BUN_INSTALL="$ROOT/bun" bash -s 'bun-v1.4.2' >/dev/null
 export PATH="$ROOT/bun/bin:$PATH"
