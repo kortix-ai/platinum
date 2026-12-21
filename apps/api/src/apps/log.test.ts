@@ -103,7 +103,41 @@ describe('the summary of an ended build', () => {
     for (const h of [have, `${have}${next}`, '---- git clone (x) ----\n'.repeat(10_000)]) for (const ended of [true, false]) look(h, next, ended);
     expect(performance.now() - at).toBeLessThan(1000);
   });
-  test('loses no line of any build, however long, whenever it is looked at', () => {
+  const numbered = (n: number, what: string) => Array.from({ length: n }, (_, i) => `${what} ${i} ${'x'.repeat(i % 60)}\n`).join('');
+  test('a build longer than it holds ends with every line once, wherever it was last looked at', () => {
+    for (const p of [
+      { clone: numbered(20, 'clone'), nixpacks: numbered(30, 'plan'), podman: numbered(1500, 'step'), script: numbered(80, 'bake') },
+      { clone: numbered(20, 'clone'), nixpacks: numbered(300, 'plan'), podman: numbered(300, 'step'), script: numbered(300, 'bake') },
+    ] as Phases[]) {
+      const live = stream(p), end = summary(p);
+      expect(end).toStartWith('…(truncated)…');
+      expect(end).toContain('---- template-from-docker.sh ----');
+      for (const back of [0, 1, 5, 40, 79, 80, 81, 200]) {
+        const ends = [0, ...[...live.matchAll(/\n/g)].map((m) => m.index + 1)];
+        let have = '';
+        for (const at of [20_000, 40_000, 60_000].filter((n) => n < ends.at(-1 - back)!)) have = look(have, live.slice(0, live.indexOf('\n', at) + 1).slice(-32768));
+        have = look(have, live.slice(0, ends.at(-1 - back)).slice(-32768));
+        const told = look(have, end, true).split('\n').filter((l) => /^(clone|plan|step|bake) /.test(l));
+        expect(told).toEqual(live.replace(HEREDOCS, '').trimEnd().split('\n'));
+      }
+    }
+  });
+  test('one whose last lines are in it twice is not joined there: it follows whole', () => {
+    const block = numbered(25, 'again');
+    const p: Phases = { clone: 'c\n', podman: `${numbered(1500, 'step')}${block}${numbered(5, 'between')}`, script: `${numbered(20, 'bake')}${block}end\n` };
+    const live = stream(p), have = look('', live.slice(0, live.lastIndexOf('end\n')).slice(-32768));
+    const all = look(have, summary(p), true);
+    expect(all).toContain('\n…\n');
+    expect(all).toEndWith('end\n');
+  });
+  test('one that only repeats, later, what the log ends with loses nothing that came before that', () => {
+    const block = numbered(25, 'again');
+    const p: Phases = { clone: 'c\n', podman: `${block}${numbered(1500, 'step')}`, script: `${numbered(20, 'bake')}${block}end\n` };
+    const have = look('', `c\n${HEREDOCS}${block}`), end = summary(p);
+    expect(end.split(block)).toHaveLength(2);
+    expect(look(have, end, true)).toBe(`${have}\n…\n${look('', end, true)}`);
+  });
+  test('loses and repeats no line of any build, however long, whenever it is looked at', () => {
     let seed = 11;
     const r = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; };
     for (let run = 0; run < 300; run++) {
@@ -122,6 +156,8 @@ describe('the summary of an ended build', () => {
         from = told.indexOf(l, from) + 1;
         if (!from) throw new Error(`run ${run}: lost ${l}`);
       }
+      const numbers = told.filter((l) => /^line \d+ /.test(l));
+      expect(new Set(numbers).size).toBe(numbers.length);
       if (p.fail) expect(all).toEndWith('[build failed] exit status 1');
     }
   });

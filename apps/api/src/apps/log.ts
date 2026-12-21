@@ -96,6 +96,41 @@ function covered(have: string, summary: string): number | null {
 }
 
 /**
+ * How much of the end of the log a summary that lost its beginning has to begin
+ * with to be joined past a heading: 400 characters, some ten lines, more than one
+ * step repeats of another. Shorter, and lines like "done" would do.
+ */
+const JOIN = 400;
+/**
+ * How much of a summary that lost its beginning is the end of `have`, or null.
+ * All of it up to there is, but for the headings, and the last JOIN characters
+ * of that are nowhere else in it. Without the first, a tail printed again later
+ * would hide what came before it; without the second, one place is as good as
+ * another.
+ */
+function joined(have: string, summary: string): number | null {
+  const cuts: { from: number; to: number }[] = [];
+  let next = 0;
+  for (let p = summary.indexOf('\n---- '); p >= 0; p = summary.indexOf('\n---- ', p + 1)) {
+    const end = summary.indexOf('\n', p + 1);
+    if (end < 0) break;
+    if (p > 0 && summary[p - 1] !== '\n') continue;
+    const found = HEADINGS.findIndex((r, i) => i >= next && r.test(summary.slice(p + 1, end)));
+    if (found >= 0) { cuts.push({ from: p, to: end + 1 }); next = found + 1; }
+  }
+  let plain = '', from = 0;
+  for (const c of cuts) { plain += summary.slice(from, c.from); from = c.to; }
+  plain += summary.slice(from);
+  const kept = have.replace(STREAM_NOTES, '');
+  const met = kept.endsWith(plain) ? plain.length : overlap(kept, plain);
+  if (met < JOIN) return null;
+  const tail = plain.slice(met - JOIN, met);
+  if (plain.indexOf(tail) !== plain.lastIndexOf(tail)) return null;
+  // Back to a place in the summary: past each heading that `met` is past.
+  return cuts.reduce((at, c) => (c.from < at ? at + c.to - c.from : at), met);
+}
+
+/**
  * What to append to `have` so it also covers `next`: the output so far, its
  * newest tail when its beginning was `cut`, or the summary of an `ended` build.
  * Never lose, sometimes repeat: where the two are not seen to meet, all of
@@ -110,7 +145,8 @@ export function newLogText(have: string, next: string, ended = false, cut = fals
   const gap = have.lastIndexOf(GAP), kept = gap < 0 ? [have] : [have, have.slice(gap + GAP.length)];
   if (cut) {
     // The end of the output begins inside the log.
-    const met = have.endsWith(next) ? next.length : overlap(have, next);
+    const met = have.endsWith(next) ? next.length : overlap(have, next), at = ended ? joined(have, next) : null;
+    if (at !== null && at > met) return next.slice(at);
     return met ? next.slice(met) : GAP + next;
   }
   for (const k of kept) if (k && next.startsWith(k)) return next.slice(k.length);
