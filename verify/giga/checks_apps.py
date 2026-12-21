@@ -12,6 +12,7 @@ is the same listener (apps/api/src/sandboxProxy.ts). No DNS for the apps domain 
 import base64
 import contextlib
 import io
+import json
 import os
 import shutil
 import socket
@@ -789,5 +790,89 @@ def volumes(ctx):
                     ctx.metric("apps_volume_from_file", 1)
                 except Skip:  # no CLI to run on this machine: what is above still counts
                     ctx.metric("apps_volume_from_file", 0)
+        finally:
+            vols.cleanup()
+
+
+# What an SDK user writes: one app, made, changed, run in, deployed again and deleted, and what each step saw.
+SDK_FLOW = """
+const { Platinum } = await import(process.argv[2]);
+const [, , , image, slug] = process.argv;
+const pt = new Platinum({ token: process.env.PLATINUM_API_KEY, apiUrl: process.env.PLATINUM_API_URL });
+const say = (step, saw) => console.log(JSON.stringify({ step, ...saw }));
+const a = await pt.apps.create({ slug, port: 80, source: { kind: 'image', image }, runtime_env: { MODE: 'a' } }, { waitForLive: true });
+say('create', { id: a.id, url: a.url, status: a.deployment?.status });
+const shut = await pt.apps.update(a.id, { access_mode: 'password', access_secret: 'giga open sesame' });
+say('access', { queued: shut.redeploy_queued, mode: shut.access_mode });
+await pt.apps.update(a.id, { access_mode: 'public' });
+const x = await pt.apps.exec(a.id, { cmd: ['sh', '-c', 'printf %s "$V"; exit 7'], env: { V: "a 'b' $(id)" } });
+say('exec', { code: x.exit_code, out: x.stdout });
+const env = await pt.apps.update(a.id, { env_mode: 'merge', runtime_env: { ADDED: 'b' } }, { waitForLive: true });
+say('env', { status: env.deployment?.status, keys: Object.keys(env.runtime_env).sort() });
+say('delete', { state: (await pt.apps.delete(a.id)).state, after: await pt.apps.get(a.id).then(() => 200, (e) => e.status) });
+"""
+
+
+def _sdk(cli, ctx, flow, *args):
+    """A script on this revision's TypeScript SDK: its exit code, what each step saw, and its last errors."""
+    bun = shutil.which("bun")
+    if not bun:
+        raise Skip("requires Bun")
+    with tempfile.TemporaryDirectory(prefix="giga-sdk-") as tmp:
+        (Path(tmp) / "flow.mjs").write_text(flow)
+        p = subprocess.run([bun, f"{tmp}/flow.mjs", str(cli.parent / "sdk-ts/src/index.ts"), *args], capture_output=True, text=True,
+                           timeout=2 * DEPLOY_S, env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api))
+    return p.returncode, {r.pop("step"): r for r in map(json.loads, p.stdout.splitlines())}, p.stderr[-300:]
+
+
+@check("apps.sdk_ts", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_ts(ctx):
+    """This revision's TypeScript SDK makes an app and waits until it is live, sets a password without a release, runs a command, adds a variable and deletes it."""
+    slug = f"giga-sdk-{int(time.time())}"
+    with _cli() as cli, apps_on(ctx) as apps:
+        code, saw, err = _sdk(cli, ctx, SDK_FLOW, IMAGE, slug)
+        _named(apps, slug)  # still there only if the flow stopped half way
+        want = {"access": {"queued": False, "mode": "password"}, "exec": {"code": 7, "out": "a 'b' $(id)"},
+                "env": {"status": "live", "keys": ["ADDED", "MODE"]}, "delete": {"state": "deleted", "after": 404}}
+        ctx.metric("apps_sdk_ts_steps", len(saw))
+        if code or saw.get("create", {}).get("status") != "live" or {k: saw.get(k) for k in want} != want:
+            raise Fail(f"exit {code}, saw {json.dumps(saw)[:400]}: {err}")
+
+
+SDK_VOLUMES = """
+const { Platinum } = await import(process.argv[2]);
+const [, , , image, slug, volume] = process.argv;
+const pt = new Platinum({ token: process.env.PLATINUM_API_KEY, apiUrl: process.env.PLATINUM_API_URL });
+const say = (step, saw) => console.log(JSON.stringify({ step, ...saw }));
+const app = { slug, port: 80, source: { kind: 'image', image } };
+say('writable', await pt.apps.create({ ...app, volumes: { '/data': volume } }).then((a) => ({ made: a.id }), (e) => ({ code: e.code })));
+const a = await pt.apps.create({ ...app, volumes: { '/data': { volume, read_only: true } } }, { waitForLive: true });
+say('create', { status: a.deployment?.status, volumes: a.volumes });
+const x = await pt.apps.exec(a.id, { cmd: ['sh', '-c', 'touch /data/x 2>&1; grep -c " /data " /proc/mounts'] });
+say('mounted', { read_only: /read-only file system/i.test(x.stdout), mounts: x.stdout.trim().split('\\n').pop() });
+const none = await pt.apps.update(a.id, { volumes: null }, { waitForLive: true });
+const y = await pt.apps.exec(a.id, { cmd: ['sh', '-c', 'grep -c " /data " /proc/mounts; true'] });
+say('removed', { status: none.deployment?.status, volumes: none.volumes, mounts: y.stdout.trim() });
+await pt.apps.delete(a.id);
+"""
+
+
+@check("apps.sdk_ts_volumes", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_ts_volumes(ctx):
+    """This revision's TypeScript SDK mounts a volume read-only in an app and takes it out again; a writable mount of a volume that is not shared is refused."""
+    slug = f"giga-sdkv-{int(time.time())}"
+    with _cli() as cli, _VOL:
+        vols = Vols(ctx)
+        try:
+            with apps_on(ctx) as apps:
+                name, b = vols.make("app-sdk")
+                code, saw, err = _sdk(cli, ctx, SDK_VOLUMES, IMAGE, slug, name)
+                _named(apps, slug)  # still there only if the flow stopped half way
+                vid = (b or {}).get("id")
+                mount = saw.get("create", {}).get("volumes", {}).get("/data", {})
+                want = {"writable": {"code": "volume_not_shared"}, "mounted": {"read_only": True, "mounts": "1"},
+                        "removed": {"status": "live", "volumes": {}, "mounts": "0"}}
+                if code or {k: saw.get(k) for k in want} != want or mount.get("read_only") is not True or (vid and mount.get("volume") != vid):
+                    raise Fail(f"exit {code}, saw {json.dumps(saw)[:400]}: {err}")
         finally:
             vols.cleanup()
