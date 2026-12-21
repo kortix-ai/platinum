@@ -120,6 +120,20 @@ describe('old release rows', () => {
     } finally { Object.assign(TUNING, { drainMs: 1500, keepReleases: 10, keepDeployments: 200 }); }
   });
 
+  dbTest('a release whose log is not closed yet is kept, however old', async () => {
+    const id = await bare();
+    try {
+      for (const seq of [1, 2, 3]) await insert(id, seq, { status: 'cancelled', daysOld: 100, vmRetired: seq !== 2 });
+      await pg`INSERT INTO app_deployment_logs (deployment_id, build_log) VALUES (${`dpl_old_${id}_2`}, 'phase one')`;
+      await sweep();
+      expect(await seqs(id)).toEqual([2, 3]);
+      expect(await pg`SELECT 1 FROM app_deployment_logs WHERE deployment_id = ${`dpl_old_${id}_2`}`).toHaveLength(1);
+      await pg`UPDATE app_deployments SET vm_retired_at = now() WHERE id = ${`dpl_old_${id}_2`}`;
+      await sweep();
+      expect(await seqs(id)).toEqual([3]);
+    } finally { await drop(id); }
+  });
+
   dbTest('three hundred old releases on one template come down to what a rollback can go to', async () => {
     const id = await bare();
     try {
