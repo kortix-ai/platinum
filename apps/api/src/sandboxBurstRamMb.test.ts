@@ -180,10 +180,11 @@ test('every host allocation and org pool sum counts a burst sandbox at its guest
   expect(guestRamMb({ ramMb: 32768, burstRamMb: 16384 })).toBe(32768);
   const sched = read('scheduler.ts');
   expect(sched).toContain('export const GUEST_RAM_SQL = sql`GREATEST(ram_mb, COALESCE(burst_ram_mb, 0))`;');
-  const recompute = sched.slice(sched.indexOf('export async function reconcileHostCapacity('));
-  expect(recompute.slice(0, 1500)).toContain('COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb');
-  const rec = read('reconciler.ts');
-  expect(rec).toContain('COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb');
+  // The one live sum: the recompute, on demand and in the reconciler's cycle, and a release's floor read it.
+  const live = sched.slice(sched.indexOf('function liveHoldings('));
+  expect(live.slice(0, 700)).toContain('COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb');
+  expect(sched.match(/\$\{liveHoldings\(/g)?.length).toBe(2);
+  expect(read('reconciler.ts')).toContain('await reconcileHostCapacity(null, regionScope(sql`h.region`));');
   expect(read('orgPool.ts')).toContain('SUM(GREATEST(b.burst_ram_mb - b.ram_mb, 0))');
   expect(read('sandboxStartClaim.ts')).toContain('sum(GREATEST(ram_mb, coalesce(burst_ram_mb, 0)))');
   expect(read('sandboxStartTerminal.ts')).toContain('sum(GREATEST(ram_mb, coalesce(burst_ram_mb, 0)))');

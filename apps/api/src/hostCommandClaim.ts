@@ -64,6 +64,7 @@ export async function claimHostCommands(hostId: string, max: number): Promise<an
   const rows = await db.execute(claimHostCommandsSql(hostId, max)) as any[];
   for (const r of rows) {
     r.sandbox_env_version = r.sandbox_facts?.env_version ?? null;
+    if (r.sandbox_facts?.gpus) r.sandbox_gpus = r.sandbox_facts.gpus;
     if (r.sandbox_facts?.gpu_type) r.sandbox_gpu_type = r.sandbox_facts.gpu_type;
     delete r.sandbox_facts;
   }
@@ -234,8 +235,8 @@ export function claimHostCommandsSql(hostId: string, max: number) {
      -- The sandbox's facts ride the claim, in one primary-key read per returned row. Its env version, so the poll
      -- can attach a by-reference env from the control plane's cache without another round trip
      -- (hostCommandEnv.ts). attachEnvByRef takes the column off before the host sees the row.
-     -- Its gpu_type, for the poll to check against the host's cards (api/hosts.ts withholdWrongGpuBoots).
-     RETURNING *, (SELECT json_build_object('env_version', s.env_version, 'gpu_type', s.gpu_type)
+     -- Its GPUs and gpu_type, for the poll to check against the host's (api/hosts.ts withholdWrongGpuBoots).
+     RETURNING *, (SELECT json_build_object('env_version', s.env_version, 'gpus', s.gpus, 'gpu_type', s.gpu_type)
                      FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_facts
   `;
 }

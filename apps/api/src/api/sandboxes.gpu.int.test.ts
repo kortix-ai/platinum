@@ -1,7 +1,7 @@
 // A sandbox with a GPU, end to end at the routes against real Postgres: the
 // org gate, the count on the host, every lifecycle call (works, or is refused
 // with a typed error and nothing changed), and the host's GPU heartbeat.
-import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
@@ -225,6 +225,7 @@ async function seedGpu(state: string, set: Record<string, unknown> = {}) {
 }
 /** Nothing else on the host, its one GPU free. */
 async function emptyHost() {
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${ORG}`;
   await pg`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0 WHERE id = ${HOST}`;
@@ -448,4 +449,75 @@ dbTest('only the devices an agent lists now make its host take GPU work', async 
     expect([what, await places()]).toEqual([what, takes]);
     if (!takes) expect((await listed()) ?? []).toEqual([]);
   }
+});
+
+dbTest('sandboxes of an org without access do not keep others from being restored or booted again', async () => {
+  const stuck = 55;   // more than any pass reads at once
+  const passes = [
+    ['sandbox.restore_from_backup', { error_message: 'read stop-meta: open /x/stop-meta.json: no such file or directory', stopped_at: new Date(Date.now() - 300_000) }, restoreLostStopSnap],
+    ['sandbox.restore_from_backup', { error_message: 'reaped: VM not in host ownedSandboxes for >60s (host=h1)', stopped_at: new Date(Date.now() - 300_000) }, restorePhantomReaped],
+    ['sandbox.create', { error_message: "in-VM agent didn't respond within 30s", stopped_at: new Date(), started_at: null }, reconcileFailedColdBoots],
+  ] as const;
+  const other = await makeHost(pg, { state: 'ready', region: 'fr-par' });
+  await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 65536, disk_total_gb = 500, proxy_reachable = true,
+             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${other}`;
+  try {
+    await access(false);
+    for (const [op, set, pass] of passes) {
+      await emptyHost();
+      await pg`DELETE FROM host_commands WHERE host_id = ${other}`;
+      const backup = { backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60, last_backup_at: new Date(Date.now() - 600_000) };
+      for (let i = 0; i <= stuck; i++) {
+        await seedGpu('failed-start', { ...(op === 'sandbox.create' ? {} : backup), ...set, gpus: i < stuck ? 1 : 0 });
+        if (op === 'sandbox.create') await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, finished_at, error_message)
+          VALUES (${`cmd_f_${SBX}`}, ${HOST}, ${SBX}, ${op}, '{}', 'failed', now(), ${set.error_message})`;
+      }
+      await pass();
+      const queued = await pg`SELECT sandbox_id FROM host_commands WHERE op = ${op} AND status = 'pending' AND sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${ORG})`;
+      expect([pass.name, queued.map((r) => r.sandbox_id)]).toEqual([pass.name, [SBX]]);
+    }
+  } finally {
+    await access(true);
+    await emptyHost();
+    await pg`DELETE FROM host_commands WHERE host_id = ${other}`;
+    await pg`UPDATE sandboxes SET host_id = NULL, prev_host_id = NULL WHERE host_id = ${other}`;
+    await pg`DELETE FROM hosts WHERE id = ${other}`;
+  }
+}, 60_000);
+
+dbTest('a queued GPU boot is not delivered to an agent that has come back without a device list', async () => {
+  const poll = async () => (await (await post(host, `/h/${HOST}/commands/poll?max=8`)).json()) as any[];
+  const list = (on: boolean) => pg`UPDATE hosts SET metadata = ${on ? pg`metadata || ${pg.json({ gpus: DEVICES })}` : pg`metadata - 'gpus'`} WHERE id = ${HOST}`;
+  await emptyHost();
+  await seedGpu('stopped', { stopped_at: new Date() });
+  expect((await call('start')).status).toBe(200);
+  await list(false);   // an older agent registered: api/hosts.ts drops the list
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;   // and the start's booking is no longer in flight
+  expect(await poll()).toEqual([]);
+  const [cmd] = await pg`SELECT status, error_message FROM host_commands WHERE sandbox_id = ${SBX} AND op = 'sandbox.start'`;
+  expect(cmd.status).toBe('failed');
+  expect(cmd.error_message).toContain('gpu_host_unsupported');
+  expect(await stateOf()).toBe('failed-start');
+  expect(await gpusHeld()).toBe(0);
+
+  // Its stop and a sandbox without GPUs are delivered as before; with the list back, so is the boot, with its GPU.
+  await list(true);
+  invalidateSbx(SBX);
+  expect((await call('start')).status).toBe(200);
+  const [boot] = await poll();
+  expect([boot.op, boot.payload.gpus, 'sandbox_gpus' in boot, 'sandbox_facts' in boot]).toEqual(['sandbox.start', 1, false, false]);
+  await hostReports('running');
+  await list(false);
+  await call('stop');
+  expect((await poll()).map((c) => c.op)).toEqual(['sandbox.stop']);
+});
+
+dbTest('a claim with no GPU boot in it asks nothing about the host', async () => {
+  await emptyHost();
+  expect((await create(0)).status).toBe(201);
+  const log: string[] = [];
+  const execute = db.select.bind(db);
+  const spy = spyOn(db, 'select').mockImplementation(((...a: any[]) => { if (a[0]?.gpus) log.push('gpus'); return (execute as any)(...a); }) as any);
+  try { expect(((await (await post(host, `/h/${HOST}/commands/poll?max=8`)).json()) as any[]).length).toBe(1); } finally { spy.mockRestore(); }
+  expect(log).toEqual([]);
 });
