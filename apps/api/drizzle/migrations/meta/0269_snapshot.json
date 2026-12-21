@@ -1,6 +1,6 @@
 {
-  "id": "5c8021b0-1865-4c9e-9a9b-8dcd10dce656",
-  "prevId": "2cbf507b-6273-40e2-8673-e77e1cf86e98",
+  "id": "2cbf507b-6273-40e2-8673-e77e1cf86e98",
+  "prevId": "5b691da3-d536-428b-9fc9-a78ca0e41554",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1880,19 +1880,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "access_mode": {
-          "name": "access_mode",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'public'"
-        },
-        "access_secret_enc": {
-          "name": "access_secret_enc",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
-        },
         "state": {
           "name": "state",
           "type": "text",
@@ -1926,9 +1913,16 @@
           "primaryKey": false,
           "notNull": false
         },
-        "sleep_after_minutes": {
-          "name": "sleep_after_minutes",
-          "type": "integer",
+        "access_mode": {
+          "name": "access_mode",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'public'"
+        },
+        "access_secret_enc": {
+          "name": "access_secret_enc",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         }
@@ -2354,6 +2348,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "gpu_secs": {
+          "name": "gpu_secs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -5111,6 +5111,13 @@
         "billed_secs": {
           "name": "billed_secs",
           "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "gpus": {
+          "name": "gpus",
+          "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
