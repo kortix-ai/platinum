@@ -9,7 +9,7 @@ import { Platinum } from '@platinum-dev/sdk';
 import { callTool, connectServer, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS, ALL_TOOLSETS, type Permission } from '../src/server.js';
 import { MAX_TEXT_BYTES } from '../src/output.js';
-import { appError, fitStructured, logPart, repoUrlProblem, scrubLogText, scrubRepoUrl } from '../src/appTools.js';
+import { ERROR_META, appError, fitStructured, logPart, repoUrlProblem, scrubLogText, scrubRepoUrl } from '../src/appTools.js';
 
 const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: f, retries: 0 });
 const AID = 'app_1';
@@ -46,17 +46,20 @@ const ref = { id: 'dpl_3', seq: 3, status: 'queued' };
 async function connect(routes: Route[], permissions: Permission[] = [...ALL_PERMISSIONS]) {
   const m = routeMock(routes);
   const c = await connectServer(pt(m.fetch), { permissions, toolsets: ['apps'] });
+  await c.client.listTools();   // from here the client checks every answer against its tool's output schema
   return { m, ...c };
 }
+/** What an error result says as data. */
+const errorOf = (r: unknown) => (r as any)._meta[ERROR_META];
 const leaks = (r: { text: string; structuredContent?: unknown }) =>
-  [SECRET, PLAIN, STORED_PLAIN, HOOK_SECRET, URL_PASS].filter((s) => r.text.includes(s) || JSON.stringify(r.structuredContent ?? {}).includes(s));
+  [SECRET, PLAIN, STORED_PLAIN, HOOK_SECRET, URL_PASS].filter((s) => r.text.includes(s) || JSON.stringify([r.structuredContent, (r as any)._meta]).includes(s));
 
 const bytes = (v: unknown) => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v), 'utf8');
 type Answer = { text: string; content: unknown; structuredContent?: unknown; isError?: boolean };
 /** Each channel of an answer is within the byte budget as it is sent: JSON, with its escapes, notices and metadata. */
 function expectFits(r: Answer) {
   expect(bytes(r.content)).toBeLessThanOrEqual(MAX_TEXT_BYTES);
-  expect(bytes(r.structuredContent)).toBeLessThanOrEqual(MAX_TEXT_BYTES);
+  expect(bytes([r.structuredContent, (r as any)._meta])).toBeLessThanOrEqual(MAX_TEXT_BYTES + 10);
 }
 /** It fits, and says it was cut. */
 function expectCut(r: Answer) {
@@ -149,7 +152,7 @@ describe('app tools: environment', () => {
       const r = await callTool(client, 'app_env', { app_id: AID, set: { MODE: PLAIN }, wait: true });
       expect(r.isError).toBe(true);
       expect(r.text).toContain(`Release 3 (dpl_3) did not go live: ${says}`);
-      expect(r.structuredContent).toEqual({ error: { app_id: AID, code: 'release_not_live', status, seq: 3, deployment_id: 'dpl_3' } });
+      expect(errorOf(r)).toEqual({ app_id: AID, code: 'release_not_live', status, seq: 3, deployment_id: 'dpl_3' });
       expect(leaks(r)).toEqual([]);
       await close();
     }
@@ -281,7 +284,7 @@ describe('app tools: errors by code, never the API text', () => {
     const r = await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' } });
     expect(r.isError).toBe(true);
     expect(r.text).toBe('Error: Error (400 bad_source): the source cannot be built: check the image, repository, branch or build context.');
-    expect(r.structuredContent).toEqual({ error: { status: 400, code: 'bad_source' } });
+    expect(errorOf(r)).toEqual({ status: 400, code: 'bad_source' });
     expect(leaks(r)).toEqual([]);
     await close();
   });
@@ -319,7 +322,7 @@ describe('app tools: errors by code, never the API text', () => {
       const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}/logs`, respond: () => ({ status: 409, json: { error: 'x', code: 'not_running', state } }) }]);
       const r = await callTool(client, 'app_logs', { app_id: AID });
       expect(r.text).toContain(says);
-      expect(r.structuredContent).toEqual({ error: { app_id: AID, status: 409, code: 'not_running', state } });
+      expect(errorOf(r)).toEqual({ app_id: AID, status: 409, code: 'not_running', state });
       await close();
     }
   });
@@ -329,7 +332,7 @@ describe('app tools: errors by code, never the API text', () => {
       const { client, close } = await connect([{ method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 403, json: { error: 'x', code: 'insufficient_scope', required } }) }]);
       const r = await callTool(client, 'app_deploy', { app_id: AID });
       expect(r.text).toBe(`Error: Error (403 insufficient_scope): the key or sign-in ${says}.`);
-      expect((r.structuredContent as any).error.required).toBe(says!.includes(':') ? required : undefined);
+      expect(errorOf(r).required).toBe(says!.includes(':') ? required : undefined);
       expect(leaks(r)).toEqual([]);
       await close();
     }
@@ -354,7 +357,7 @@ describe('app tools: a first release that fails, and SDK refusals', () => {
     const r = await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' }, wait: true });
     expect(r.isError).toBe(true);
     expect(r.text).toContain('app_logs { app_id: "app_new", deployment_id: "dpl_1" }');
-    expect(r.structuredContent).toEqual({ error: { app_id: 'app_new', code: 'release_not_live', status: 'failed', seq: 1, deployment_id: 'dpl_1' } });
+    expect(errorOf(r)).toEqual({ app_id: 'app_new', code: 'release_not_live', status: 'failed', seq: 1, deployment_id: 'dpl_1' });
     expect(leaks(r)).toEqual([]);
     await close();
   });
@@ -374,7 +377,7 @@ describe('app tools: a first release that fails, and SDK refusals', () => {
     const { client, close } = await connect([{ method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true }) }) }]);
     const r = await callTool(client, 'app_env', { app_id: AID, set: { A: 'x' }, wait: true });
     expect(r.isError).toBe(true);
-    expect(r.structuredContent).toEqual({ error: { app_id: AID, code: 'release_not_live' } });
+    expect(errorOf(r)).toEqual({ app_id: AID, code: 'release_not_live' });
     await close();
   });
 });
@@ -726,7 +729,7 @@ describe('app tools: every answer within the budget as sent', () => {
     expectCut(await callTool(client, 'app_list', {}));
     const stop = await callTool(client, 'app_lifecycle', { app_id: AID, action: 'stop' });
     expectFits(stop);
-    expect(stop.structuredContent).toEqual({ error: { code: 'answer_too_large' } });
+    expect(errorOf(stop)).toEqual({ code: 'answer_too_large' });
     await close();
   });
 });

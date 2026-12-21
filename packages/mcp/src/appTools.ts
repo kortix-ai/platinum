@@ -38,7 +38,14 @@ import { MAX_TEXT_BYTES } from './output.js';
 
 export type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
 type TextContent = { type: 'text'; text: string };
-type ToolResult = { content: TextContent[]; structuredContent?: Record<string, unknown>; isError?: boolean };
+type ToolResult = { content: TextContent[]; structuredContent?: Record<string, unknown>; isError?: boolean; _meta?: Record<string, unknown> };
+
+/**
+ * Where an error's code, status and ids go in a result. Not in its structured
+ * content: a client that listed the tools checks that against the tool's
+ * output schema, on an error too, and would drop the whole answer.
+ */
+export const ERROR_META = 'platinum/error';
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
 
@@ -206,7 +213,7 @@ export function appError(e: unknown, appId?: string): { text: string; meta: Reco
 }
 export const errResult = (e: unknown, appId?: string, more = ''): ToolResult => {
   const { text: t, meta } = appError(e, appId);
-  return { ...answer([`Error: ${t}${more}`], { error: meta }), isError: true };
+  return { content: answer([`Error: ${t}${more}`], {}).content, isError: true, _meta: { [ERROR_META]: meta } };
 };
 
 // ── credentials in URLs ─────────────────────────────────────────────────────
@@ -371,7 +378,7 @@ function budgeted(build: (room: number) => ToolResult): ToolResult {
     if (over <= 0) return r;
     room -= over * step;
   }
-  return { content: [text('Error: the call was done, but its answer is too large to show. Check app_status.')], structuredContent: { error: { code: 'answer_too_large' } }, isError: true };
+  return { content: [text('Error: the call was done, but its answer is too large to show. Check app_status.')], isError: true, _meta: { [ERROR_META]: { code: 'answer_too_large' } } };
 }
 
 /** Lines as one text that takes at most `room` bytes in JSON, the cut signposted. */

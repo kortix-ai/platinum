@@ -30,7 +30,9 @@ const DNS = { txt: { host: '_platinum-verify.a.example.com', value: 'platinum-ve
 async function connect(routes: Route[]) {
   const m = routeMock(routes);
   const pt = new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 });
-  return { m, ...await connectServer(pt, { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] }) };
+  const c = await connectServer(pt, { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
+  await c.client.listTools();   // from here the client checks every answer against its tool's output schema
+  return { m, ...c };
 }
 
 describe('app tools: custom domains', () => {
