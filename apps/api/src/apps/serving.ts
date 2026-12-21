@@ -3,8 +3,10 @@
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes } from '../db/schema';
-import { appRuntime, appVms, apps } from './schema';
+import { appRuntime, appVms, apps, type AppHealth } from './schema';
 import { byRows, type AppRow } from './state';
+
+export type ServingVm = { id: string; state: string; health: AppHealth };
 
 /**
  * Whether sandbox `id` serves app `a` for its live release, as both are when
@@ -14,6 +16,20 @@ import { byRows, type AppRow } from './state';
 export const servesApp = (id: SQL | typeof sandboxes.id): SQL => sql`(CASE WHEN EXISTS (SELECT 1 FROM ${appRuntime} WHERE ${appRuntime.appId} = ${apps.id} AND ${byRows()})
     THEN EXISTS (SELECT 1 FROM ${appVms} WHERE ${appVms.appId} = ${apps.id} AND ${appVms.sandboxId} = ${id} AND ${appVms.state} = 'serving' AND ${appVms.deploymentId} = ${apps.currentDeploymentId})
     ELSE ${apps.currentSandboxId} = ${id} END)`;
+
+/**
+ * The VMs that serve an app now, the oldest first; none for an app that has nothing live, or a static site. `a`: what is
+ * live is taken from it, so whoever is to act on them gives the app as it is where apps are written, and not a region's copy.
+ */
+export async function servingVms(a: Pick<AppRow, 'id' | 'currentDeploymentId' | 'currentSandboxId'>): Promise<ServingVm[]> {
+  const current = sql`${a.currentSandboxId}::text`, own = byRows(sql`${a.currentDeploymentId ?? ''}`);
+  const rows = await db.select({ id: sql<string | null>`CASE WHEN ${own} THEN ${appVms.sandboxId} ELSE ${current} END`, health: sql<AppHealth | null>`CASE WHEN ${own} THEN ${appVms.health} ELSE ${appRuntime.health} END`, state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+    .from(apps).leftJoin(appRuntime, eq(appRuntime.appId, apps.id))
+    .leftJoin(appVms, and(own, eq(appVms.appId, apps.id), eq(appVms.deploymentId, a.currentDeploymentId ?? ''), eq(appVms.state, 'serving')))
+    .leftJoin(sandboxes, eq(sandboxes.id, sql`CASE WHEN ${own} THEN ${appVms.sandboxId} ELSE ${current} END`))
+    .where(and(eq(apps.id, a.id), isNull(apps.deletedAt))).orderBy(appVms.createdAt, appVms.id);
+  return rows.flatMap((r) => (r.id ? [{ id: r.id, state: !r.state || r.deletedAt ? 'gone' : r.state, health: r.health ?? 'unknown' }] : []));
+}
 
 /** The state of each VM that serves each of these apps. One read for all of them. */
 export async function vmStates(of: Pick<AppRow, 'id'>[]): Promise<Map<string, string[]>> {

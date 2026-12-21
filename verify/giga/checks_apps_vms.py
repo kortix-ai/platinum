@@ -136,3 +136,30 @@ def vms_share_visitors(ctx):
         time.sleep(2)
         if vms[0] in answers(20):
             raise Fail(f"a visitor was sent to {vms[0]} after it was deleted")
+
+
+@check("apps.choose_vm", "lifecycle", kind="correctness", cost="light", serial=True)
+def choose_vm(ctx):
+    """On an app with two VMs a command runs in the one it names, or in the same healthy one each time, and says which; so does a log, and a VM that is not the app's is refused."""
+    with apps_on(ctx) as apps:
+        a, vms = _two(ctx, apps)
+        listed = apps.call("GET", f"/{a['id']}")["vms"]
+        if sorted(v["id"] for v in listed) != vms:
+            raise Fail(f"GET /v1/apps/:id lists {listed}, and {vms} serve")
+        at = lambda vm=None: f"/{a['id']}" + (f"/vms/{vm}" if vm else "")
+        run = lambda line, vm=None: apps.call("POST", f"{at(vm)}/exec", {"cmd": ["sh", "-c", line]})
+        for vm in vms:
+            r = run(f"echo {vm} > /tmp/giga-vm; cat /tmp/giga-vm", vm=vm)
+            if (r["exit_code"], r["stdout"].strip(), r["vm"], r["other_vms"]) != (0, vm, vm, 1):
+                raise Fail(f"exec in {vm} answered {str(r)[:300]}")
+        chosen = [(r["vm"], r["stdout"].strip()) for r in (run("cat /tmp/giga-vm") for _ in range(4))]
+        if len(set(chosen)) != 1 or chosen[0][0] != chosen[0][1]:
+            raise Fail(f"exec with no VM named ran in {chosen}")
+        for vm in vms:
+            r = apps.call("GET", f"{at(vm)}/logs?lines=5")
+            if (r["vm"], r["other_vms"]) != (vm, 1):
+                raise Fail(f"the log of {vm} says it is of {r.get('vm')}, beside {r.get('other_vms')} other(s)")
+        for how, code, b in (("exec", *ctx.req("POST", f"/v1/apps{at('sbx_none')}/exec", {"cmd": ["true"]}, retry_503=False)[:2]),
+                             ("logs", *ctx.req("GET", f"/v1/apps{at('sbx_none')}/logs", retry_503=False)[:2])):
+            if (code, b.get("code"), sorted(b.get("vms") or [])) != (404, "vm_not_found", vms):
+                raise Fail(f"{how} on a VM that is not the app's -> HTTP {code}: {str(b)[:200]}")

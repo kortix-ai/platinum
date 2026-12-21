@@ -2775,6 +2775,28 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'POST /v1/apps/{id}/exec': {
+    type: 'object',
+    description: 'Runs in one of the app\'s VMs, never in all of them; the answer\'s `vm` says which.',
+    properties: {
+      cmd: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'The program and its arguments. Not a shell line: for one, ["sh", "-c", line].' },
+      cwd: { type: 'string' },
+      env: { type: 'object', additionalProperties: { type: 'string' } },
+      timeout_ms: { type: 'integer', minimum: 100, maximum: 85000, default: 30000 },
+    },
+    required: ['cmd'],
+  },
+  'POST /v1/apps/{id}/vms/{vm}/exec': {
+    type: 'object',
+    description: 'Runs in this VM of the app, an `id` from `vms` of GET /v1/apps/{id}, or nowhere.',
+    properties: {
+      cmd: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64, description: 'The program and its arguments. Not a shell line: for one, ["sh", "-c", line].' },
+      cwd: { type: 'string' },
+      env: { type: 'object', additionalProperties: { type: 'string' } },
+      timeout_ms: { type: 'integer', minimum: 100, maximum: 85000, default: 30000 },
+    },
+    required: ['cmd'],
+  },
   'POST /v1/sandboxes/{id}/exec': {
     type: 'object',
     properties: {
@@ -3530,6 +3552,35 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
       required: ['rows', 'total'],
     },
   },
+  'POST /v1/apps/{id}/exec': { '200': { type: 'object', properties: {
+    exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
+    truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
+    logs: { type: 'string' }, exit_code: { type: 'integer' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['logs', 'vm', 'other_vms'] } },
+  'POST /v1/apps/{id}/vms/{vm}/exec': { '200': { type: 'object', properties: {
+    exit_code: { type: 'integer', description: '-1 when it has none.' }, stdout: { type: 'string' }, stderr: { type: 'string' }, duration_ms: { type: 'integer' },
+    truncated: { type: 'boolean' }, timed_out: { type: 'boolean' }, error: { type: 'string' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['exit_code', 'stdout', 'stderr', 'duration_ms', 'truncated', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/vms/{vm}/logs': { '200': { type: 'object', description: 'The end of what the app itself printed, of one VM: its lines carry no time to put several in order by.', properties: {
+    logs: { type: 'string' }, exit_code: { type: 'integer' },
+    vm: { type: 'string', description: 'The VM this is of.' }, other_vms: { type: 'integer', description: 'How many more VMs serve the app.' },
+  }, required: ['logs', 'vm', 'other_vms'] } },
+  'GET /v1/apps/{id}/metrics': { '200': { type: 'object', description: 'CPU is the average over the app\'s VMs, memory is the sum of theirs: do not read one as the other.', properties: {
+    points: { type: 'array', items: { type: 'object', properties: {
+      t: { type: 'integer', description: 'Epoch seconds.' },
+      cpu_pct: { type: ['number', 'null'], description: 'Percent of a VM\'s CPU, averaged over the VMs that ran.' },
+      mem_mb: { type: ['number', 'null'], description: 'Memory in use, added up over the VMs that ran.' },
+      vms: { type: 'integer', description: 'How many VMs the memory is of; absent on points from before this was kept.' },
+      mem_limit_mb: { type: ['number', 'null'], description: 'What those VMs could hold together. Read this point\'s mem_mb against it; absent on points from before this was kept.' },
+    }, required: ['t', 'cpu_pct', 'mem_mb'] } },
+    mem_limit_mb: { type: ['number', 'null'], description: 'What the VMs that run now can hold together.' },
+    vms: { type: 'integer', description: 'How many VMs run now.' },
+  }, required: ['points', 'mem_limit_mb', 'vms'] } },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('RunCodeResult') },
   'POST /v1/sandboxes/{id}/processes': {
@@ -4053,6 +4104,9 @@ const ATTRIBUTION_QUERY: JSON[] = [
 ];
 
 export const QUERY_PARAMS: Record<string, JSON[]> = {
+  'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
+  'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],
+  'GET /v1/apps/{id}/metrics': [q('range', 'string')],
   'GET /v1/runners/live': [
     q('regions', 'string', false, { description: '`all` counts every region the organization may use; without it, this region only.' }),
   ],

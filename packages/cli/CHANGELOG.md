@@ -12,6 +12,7 @@
   and `pt app logs --deployment ID` prints a build's log.
 - `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…` runs a command in the app's live VM, with `--cwd`, `--env` and
   `--timeout`, and exits with the command's status (124 at the deadline).
+- Of an app on several VMs, `pt app exec` and `pt app logs` are of one, a healthy one unless `--vm ID` names another, and say which.
 - `pt runner create --size … [--image] [--cache tag:/path[:size_gb]] [--ttl 1h] [--idempotency-key k] [--json]`,
   `pt runner run <id> -- <cmd>` (streams, exits with the command's status), `pt runner finish <id> --success|--failure`
   (prints each cache's outcome; exits non-zero when the runner could not be deleted), `pt runner rm <id>` and

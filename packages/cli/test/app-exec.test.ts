@@ -7,16 +7,16 @@ import { join } from 'node:path';
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 const DONE = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: false };
 let server: ReturnType<typeof Bun.serve>;
-let calls: { method: string; path: string; body: any }[] = [];
+let calls: { method: string; path: string; query: string; body: any }[] = [];
 let reply: Record<string, unknown> = DONE;
 let status = 200;
 const home = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
-    // Not the CLI: a dev machine that looks at every port that opens asks HEAD /.
-    if (req.method === 'HEAD') return new Response('');
-    calls.push({ method: req.method, path: new URL(req.url).pathname, body: await req.json().catch(() => null) });
+    // Not the CLI: a dev machine that looks at every port that opens asks for /.
+    if (!new URL(req.url).pathname.startsWith('/v1/')) return new Response('');
+    calls.push({ method: req.method, path: new URL(req.url).pathname, query: new URL(req.url).search, body: await req.json().catch(() => null) });
     return Response.json(reply, { status });
   } });
 });
@@ -132,4 +132,45 @@ test('help after -- is the command\'s for `pt app exec`, and ours everywhere els
     const r = await pt(...line.split(' '));
     expect([line, r.code, r.out.includes('USAGE'), calls]).toEqual([line, 0, true, []]);
   });
+}, 60_000);
+
+test('--vm names the VM, for exec and for logs; which one it was is said only when there are others, and never on stdout', async () => {
+  reply = { ...DONE, stdout: 'out\n', vm: 'sbx_2', other_vms: 0 };
+  expect(await sent('app_1', '--vm', 'sbx_2', '--', 'ls')).toEqual([{ cmd: ['ls'] }]);
+  expect(calls.map((c) => c.path)).toEqual(['/v1/apps/app_1/vms/sbx_2/exec']);
+  expect((await pt('app', 'exec', 'app_1', '--', 'ls')).err).toBe('');
+  reply = { ...DONE, stdout: 'out\n', vm: 'sbx_1', other_vms: 2 };
+  const r = await pt('app', 'exec', 'app_1', '--', 'ls');
+  expect([r.code, r.out]).toEqual([0, 'out\n']);
+  expect(r.err).toContain('from sbx_1, one of 3 VMs; --vm picks another');
+  expect((await pt('app', 'exec', 'app_1', '--vm', 'sbx_1', '--', 'ls')).err).toBe('');
+
+  reply = { logs: 'line', vm: 'sbx_1', other_vms: 2 };
+  const l = await pt('app', 'logs', 'app_1');
+  expect([l.out, l.err.includes('one of 3 VMs')]).toEqual(['line\n', true]);
+  calls = [];
+  expect((await pt('app', 'logs', 'app_1', '--vm', 'sbx_3')).out).toBe('line\n');
+  expect(calls.map((c) => c.path + c.query)).toEqual(['/v1/apps/app_1/vms/sbx_3/logs']);
+  calls = [];
+  expect((await pt('app', 'logs', 'app_1', '--vm', 'sbx_3', '--deployment', 'dpl_1')).err).toContain('a build log is of no VM');
+  expect(calls).toEqual([]);
+
+  // An API from before apps had several does not know the address: nothing ran, as text and as JSON.
+  status = 404;
+  reply = { error: 'no such route', code: 'not_found' };
+  for (const line of [['exec', 'app_1', '--vm', 'sbx_1', '--', 'ls'], ['exec', 'app_1', '--json', '--vm', 'sbx_1', '--', 'ls'], ['logs', 'app_1', '--vm', 'sbx_1']]) {
+    calls = [];
+    const e = await pt('app', ...line);
+    expect([e.code, e.out, calls.length]).toEqual([1, '', 1]);
+    expect(e.err).toContain('cannot choose a VM of an app yet, or this organization has no apps');
+  }
+  // An app that is not there is said to be just that.
+  reply = { error: 'app not found' };
+  expect((await pt('app', 'exec', 'app_x', '--vm', 'sbx_1', '--', 'ls')).err).toContain('app not found');
+  reply = { error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: ['sbx_1', 'sbx_2'] };
+  for (const line of [['exec', 'app_1', '--vm', 'sbx_9', '--', 'ls'], ['logs', 'app_1', '--vm', 'sbx_9']]) {
+    const e = await pt('app', ...line);
+    expect([e.code, e.out]).toEqual([1, '']);
+    expect(e.err).toContain('it has sbx_1, sbx_2');
+  }
 }, 60_000);

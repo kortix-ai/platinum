@@ -4,13 +4,16 @@
 // (db/ownership.ts). Here the home is a second schema of the test database,
 // which dbGlobal finds first, and the replication a trigger that can be held.
 // Run: bun test src/apps/sleep.region.int.test.ts
-import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, beforeAll, expect, mock, setDefaultTimeout } from 'bun:test';
 
 // Before anything loads db/global.ts, so nothing that does is imported statically.
 const { url } = await import('../db/client');
 process.env.PT_DATABASE_URL_GLOBAL = `${url}${url.includes('?') ? '&' : '?'}search_path=home,public`;
 const { DB_READY, dbTest, intPg } = await import('../test/integration');
 const { Rig } = await import('./testRig');
+// The guest agent is stood in for by one that says which VM it is.
+const agent = { ...(await import('../invmAgent')) };
+mock.module('../invmAgent', () => ({ ...agent, execInvm: async (vm: string) => ({ ok: true, exit_code: 0, stdout: `from ${vm}`, stderr: '' }) }));
 
 setDefaultTimeout(240_000);
 const pg = intPg(4);
@@ -115,4 +118,33 @@ dbTest('when the home region cannot be asked, the claim is given back at once an
   expect((await rig.resume(a.vm)).status).toBe(200);
   await rig.until('the VM to run', async () => (await vm(a.vm)).state === 'running');
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
+
+for (const n of [1, 2]) dbTest(`a command and a log are of the release that is live, and of a stopped app there are none, whatever this copy says yet: ${n} VM${n > 1 ? 's' : ''}`, async () => {
+  const { TUNING } = await import('./worker');
+  TUNING.drainMs = 60_000;
+  const a = await live();
+  if (n > 1) {
+    await pg`UPDATE home.apps SET replicas = 2 WHERE id = ${a.id}`;
+    await rig.until('two VMs', async () => { await monitorPass(); return (await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id} AND state = 'serving'`).length === 2; });
+  }
+  const exec = () => rig.call('POST', `/${a.id}/exec`, { cmd: ['hostname'] }), logs = () => rig.call('GET', `/${a.id}/logs`);
+  await behind(async () => {
+    const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment.id;
+    expect((await rig.ended(d)).status).toBe('live');
+    expect((await rig.app(a.id)).current_deployment_id).toBe(a.d); // this region's copy, and its VM still runs
+    const its = (await pg`SELECT sandbox_id FROM app_vms WHERE deployment_id = ${d} AND state = 'serving'`).map((v) => v.sandbox_id);
+    expect(its.length).toBe(n);
+    for (const r of [await exec(), await logs()]) { expect(r.status).toBe(200); expect(its).toContain(r.body.vm); }
+    await pg`UPDATE home.apps SET stopped_at = now() WHERE id = ${a.id}`;
+    for (const r of [await exec(), await logs()]) expect([r.status, r.body.state]).toEqual([409, 'stopped']);
+    // Stopped after the command had found its VM, and before it was let in.
+    await pg`UPDATE home.apps SET stopped_at = NULL WHERE id = ${a.id}`;
+    const r = await rig.whileWaitingFor('sandboxes', exec, async () => { await pg`UPDATE home.apps SET stopped_at = now() WHERE id = ${a.id}`; });
+    expect([r.status, r.body.state]).toEqual([409, 'stopped']);
+    await pg`UPDATE home.apps SET stopped_at = NULL WHERE id = ${a.id}`;
+  });
+  TUNING.drainMs = 0;
+  await pg`UPDATE home.apps SET updated_at = now() WHERE id = ${a.id}`; // the copy catches up
+  await rig.call('DELETE', `/${a.id}`);
 });
