@@ -130,6 +130,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             response: { error: 'original webhook was deleted', code: 'idempotency_replay_gone' } };
           const secret = hook.secretEnc ? openWebhookSecret(hook.secretEnc, { orgId: auth.orgId, webhookId: hook.id }) : hook.secret;
           if (!secret) throw new Error('original webhook has no signing secret');
+          await audit(c, 'webhook.created', { resourceType: 'webhook', resourceId: hook.id, metadata: { replayed: true } });
           return { status: 201 as const, response: { ...prior.response, secret_returned_once: secret } };
         }
       }
