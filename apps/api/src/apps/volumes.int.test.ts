@@ -268,6 +268,22 @@ describe('what a release mounts is what its caller was allowed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a command in the app asks for the scope of what the live release mounts, not of an edit saved since', async () => {
+    const sfs = await volume(rig.org, 'sharedfs');
+    const run = async (id: string, ...scopes: string[]) => { const r = await asKey(['apps:write', ...scopes])('POST', `/${id}/exec`, { cmd: ['true'] }); return [r.status, r.body.required ?? r.body.code]; };
+    const a = await rig.create('web:vol-exec', 'x', { volumes: { '/data': { volume: sfs.id } } });
+    await rig.ended(a.d);
+    // No guest answers here: past the check, the VM is not reached.
+    const ran = [502, 'guest_unreachable'];
+    expect([await run(a.id), await run(a.id, 'volumes:read'), await run(a.id, 'volumes:write')]).toEqual([[403, 'volumes:write'], [403, 'volumes:write'], ran]);
+    await pg`UPDATE apps SET volumes = '{}' WHERE id = ${a.id}`;
+    expect(await run(a.id)).toEqual([403, 'volumes:write']);
+    const d = await rig.ended((await rig.call('PATCH', `/${a.id}`, { volumes: { '/data': { volume: sfs.id, read_only: true } } })).body.deployment.id);
+    expect(d.status).toBe('live');
+    expect([await run(a.id), await run(a.id, 'volumes:read')]).toEqual([[403, 'volumes:read'], ran]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('start and restart ask only for the mounts they boot', async () => {
     const sfs = await volume(rig.org, 'sharedfs');
     const appsOnly = asKey(['apps:write']);
@@ -311,6 +327,49 @@ dbTest('an app that sleeps keeps its mounts: held while it is asleep, and there 
   const visit = await rig.visit(a.slug);
   expect([visit.status, await vmState(vm), await mountsOf(vm)]).toEqual([200, 'running', mounted]);
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
+
+dbTest('a custom domain changes neither the mounts nor the webhook secret, and deleting the app frees the volume and the name', async () => {
+  process.env.PT_SHAREDFS_FILES_URL ||= 'http://127.0.0.1:9';
+  process.env.PT_SHAREDFS_FILES_TOKEN ||= 'test-token-test-token-test-token-0';
+  const { __setDomainsDnsResolverForTests } = await import('./domains');
+  const { resolveVolume } = await import('../vol/service');
+  const { rollbackCheck } = await import('../vol/driveToShared');
+  const sfs = await volume(rig.org, 'sharedfs');
+  const a = await rig.create('web:vol-domain', 'domain', { volumes: { '/data': { volume: sfs.id } } });
+  const vm = (await rig.ended(a.d)).sandbox_id;
+  await rig.settled(a.id);
+  // Only an app built from a repository has a webhook.
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: 'https://git.example.com/a/b', ref: 'main' })} WHERE id = ${a.id}`;
+  const held = async () => {
+    const shown = (await rig.call('GET', `/${a.id}`)).body;
+    return { secret: shown.git_webhook.secret, volumes: shown.volumes, mounts: await mountsOf(vm), releases: (await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n };
+  };
+  const heldBy = async () => (await rollbackCheck((await resolveVolume(rig.org, sfs.id))!))?.code;
+  const before = await held();
+  expect(before).toMatchObject({ secret: expect.stringMatching(/^[0-9a-f]{32}$/), volumes: { '/data': { volume: sfs.id } }, mounts: [{ volume_id: sfs.id, needs_shared: true }], releases: 1 });
+  const hostname = `vol-${process.pid}-${tag()}.example.com`;
+  let proof = '';
+  __setDomainsDnsResolverForTests({ resolveTxt: async () => [[proof]], resolveCname: async () => [], resolve4: async () => ['203.0.113.7'], resolve6: async () => [] });
+  try {
+    const added = await rig.call('POST', `/${a.id}/domains`, { hostname });
+    expect(added.status).toBe(201);
+    expect(await held()).toEqual(before);
+    proof = added.body.dns_instructions.txt.value;
+    expect((await rig.call('POST', `/${a.id}/domains/${added.body.id}/verify`)).body.status).toBe('verified');
+    expect(await held()).toEqual(before);
+    expect(await heldBy()).toBe('shared_only_mount');
+
+    expect((await rig.call('DELETE', `/${a.id}`)).status).toBe(200);
+    await rig.settled(a.id);
+    // A real host says the VM is gone and its mounts end with that. The rig's does not: this is the sweep for one that never did.
+    await pg`UPDATE sandboxes SET deleted_at = deleted_at - interval '11 minutes' WHERE id = ${vm}`;
+    await (await import('../vol/gc')).reapDeletedSandboxMounts();
+    expect(await heldBy()).not.toBe('shared_only_mount');
+    const next = (await rig.call('POST', '/', bare({ '/data': { volume: sfs.id } }))).body;
+    expect((await rig.call('POST', `/${next.id}/domains`, { hostname })).status).toBe(201);
+    await rig.call('DELETE', `/${next.id}`);
+  } finally { __setDomainsDnsResolverForTests(null); }
 });
 
 dbTest('a removed mount goes away when a release without it goes live, and not before: the live release keeps it', async () => {

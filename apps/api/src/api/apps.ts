@@ -1216,6 +1216,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
     if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
+    // A command reaches the files of what the live release mounts.
+    const live = Array.isArray(auth.scopes) ? await liveRelease(app) : null;
+    const refused = live && volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+    if (refused) return c.json(refused.body, refused.status);
     // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
     // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
     const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
