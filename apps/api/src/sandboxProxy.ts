@@ -184,26 +184,25 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
   const now = Date.now();
   const readSeq = routeReadSeq();
   // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
-  // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
-  // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
-  // two orgs can both own `myapp` and `myapp.apps.<domain>` has to pick one.
+  // resolved. `apps` used to be unique only on (org_id, slug) — per-org, not
+  // global (see apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries
+  // no org, so two orgs could both own `myapp` and `myapp.apps.<domain>` had to
+  // pick one.
   //
   // It was not picking at random, which would at least have been noisy: with
   // LIMIT 1 the planner served the row straight out of that index, and the index
   // is ordered by (org_id, slug), so the LOWEST org_id won every time. Org ids
   // are time-ordered ULIDs, so the OLDER org deterministically and permanently
   // captured a newer org's slug (measured 20/20). Slugs are caller-chosen and
-  // the create path only rejects duplicates within an org, so this is squattable
+  // the create path only rejected duplicates within an org, so this was squattable
   // rather than accidental. App routes are forced public:true below, so the
   // hijacker's VM would serve the victim's hostname with no token at all, and
   // receive the victim's visitors' cookies.
   //
-  // Refusing to route an ambiguous slug is the fail-closed answer and needs no
-  // migration: the victim gets a clean 404 instead of a silent MITM, and the
-  // create path (api/apps.ts) now rejects cross-org duplicates so no new
-  // collision can form. Making `slug` globally unique is the real fix, but that
-  // is an index change that has to be reconciled against any rows already
-  // colliding, so it belongs in its own expand-only migration.
+  // Refusing to route an ambiguous slug is the fail-closed answer: the victim
+  // gets a clean 404 instead of a silent MITM. The database now holds one live
+  // app per slug across orgs (apps_live_slug_uniq, migrations/2026-12-21), so
+  // this is the backstop, not the rule.
   let rows: any;
   try {
     // No s.metadata: an app route's exposure is fixed below, so nothing reads it.
@@ -223,7 +222,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
         LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
         LEFT JOIN hosts h ON h.id = s.host_id
         LEFT JOIN bauth_organization o ON o.id = s.org_id
-       WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
+       WHERE lower(a.slug) = lower(${slug}) AND a.deleted_at IS NULL
        LIMIT 2
     `;
   } catch (e) {

@@ -4926,7 +4926,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // Not twice: a sandbox deleted after its stop gave its room back at the stop, and it can be another's by now.
+          const freed = (origCmd?.payload as any)?.capacityFreed === true;
+          if (sbx?.hostId && !freed) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
