@@ -54,7 +54,7 @@
       "kind": "giga",
       "commit": "7d1f23c95f22d67d1ea2acd95fb07bcb01ee69f1",
       "result": "pass",
-      "detail": "apps.custom_domain passed on a local stack of this commit with a real host agent in a KVM VM, asked through an address other than loopback. By script on a real app: HTTP and WebSocket, its token and password page, waking from sleep with its memory kept, and a certificate answer of yes for the verified name alone and only from the machine itself. DNS was a test server only the control plane asked.",
+      "detail": "apps.custom_domain passed on a local stack of this commit with a real host agent in a KVM VM. By script: HTTP, WebSocket, token, password page, waking from sleep with memory kept, and a certificate yes for the verified name alone, only from the machine itself. DNS was a test server. The later merge of main 6c80bfe41 (ee422a8ae) leaves the control plane, edge and host code as measured here; it brings main's dashboard and CLI changes and tests.",
       "source": "the command in tests[], and scripted requests to one app on the same stack"
     }
   ],
