@@ -227,10 +227,12 @@ func chownTreeForCH(dir string) {
 	if chPerVMEnabled() {
 		return
 	}
-	uid, gid, ok := chUIDForDrop()
-	if !ok {
-		return
+	if uid, gid, ok := chUIDForDrop(); ok {
+		chownTreeTo(dir, uid, gid)
 	}
+}
+
+func chownTreeTo(dir string, uid, gid int) {
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && !chOwnedBy(d, uid, gid) {
 			_ = chLchown(p, uid, gid)
@@ -250,26 +252,20 @@ func chOwnedBy(d fs.DirEntry, uid, gid int) bool {
 	return ok && int(st.Uid) == uid && int(st.Gid) == gid
 }
 
-// chownJailForCH gives the CH user the per-sandbox jail: its rootfs, stop-snap,
-// sockets, console log, volume nodes and the clone symlinks. Called right before
-// every launch so ownership is correct however the jail got here.
-func chownJailForCH(jailDir string) {
-	if jailDir == "" {
+// chownJailForCH gives the per-sandbox jail (its rootfs, stop-snap, sockets,
+// console log, volume nodes and the clone symlinks) to the user the launch with
+// chArgs runs CH as. Called right before every launch so ownership is correct
+// however the jail got here.
+//
+// A launch with GPUs runs as uid 0 without capabilities, under PT_CH_UID and
+// PT_CH_UID_PER_VM alike: it must own its jail, or it cannot even create its API
+// socket in it.
+func chownJailForCH(jailDir string, chArgs []string) {
+	if _, _, ok := chUIDForDrop(); jailDir == "" || (!ok && !chPerVMEnabled()) {
 		return
 	}
-	// Under PT_CH_UID_PER_VM the only launch that gets here is a VFIO one, and it
-	// runs as uid 0 without capabilities: it must own its jail, whoever had it
-	// last (a 0700 jail of the shared user's would be closed to it).
-	if chPerVMEnabled() {
-		_ = filepath.WalkDir(jailDir, func(p string, _ fs.DirEntry, err error) error {
-			if err == nil {
-				_ = chLchown(p, 0, 0)
-			}
-			return nil
-		})
-		return
-	}
-	chownTreeForCH(jailDir)
+	uid, gid := chLaunchOwner(chArgs)
+	chownTreeTo(jailDir, uid, gid)
 }
 
 // chLaunchOwner is the uid/gid a launch with these args runs CH as when it was
