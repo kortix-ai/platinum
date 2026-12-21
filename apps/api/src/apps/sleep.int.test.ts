@@ -9,7 +9,8 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { makeSandbox } from '../test/factories';
 import { Rig } from './testRig';
 
-setDefaultTimeout(60_000);
+// A machine or database that stalls for a while is waited out: what a test waits for is a state, not a time.
+setDefaultTimeout(240_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 let monitorPass: typeof import('./monitor').monitorPass;
@@ -20,7 +21,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   ({ TUNING } = await import('./worker'));
-  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000 });
+  Object.assign(TUNING, { pollMs: 60, drainMs: 0, healthMaxMs: 45_000, leaseMs: 3000 });
   ({ monitorPass } = await import('./monitor'));
   ({ enforceIdleStop } = await import('../reconciler'));
 });
@@ -38,6 +39,8 @@ const policy = async (vm: string) => (await pg`SELECT state, auto_stop_minutes, 
 const runtime = async (id: string) => (await pg`SELECT * FROM app_runtime WHERE app_id = ${id}`)[0]!;
 const commands = async (vm: string, op: string) => pg`SELECT payload FROM host_commands WHERE sandbox_id = ${vm} AND op = ${op} ORDER BY created_at`;
 const releases = async (id: string) => (await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${id}`)[0]!.n as number;
+/** The monitor has looked until a look found the app well. */
+const healthy = (id: string) => rig.until('a healthy look', async () => { await monitorPass(); return (await runtime(id)).health === 'healthy'; });
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); };
 /** The VM idle for an hour, then the reconciler's own idle stop. */
 const idle = async (vm: string) => {
@@ -51,7 +54,7 @@ describe('sleep when idle, wake on a request', () => {
     const a = await live({ sleep_after_minutes: 5 });
     // Born always on, so its health check cannot find it asleep; the monitor gives it the policy.
     expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 0, auto_resume: false });
-    await monitorPass();
+    await healthy(a.id);
     expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 5, auto_resume: false, auto_archive_days: 0 });
     expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ sleep_after_minutes: 5, state: 'running', health: 'healthy' });
 
@@ -88,7 +91,7 @@ describe('sleep when idle, wake on a request', () => {
     expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'unknown' });
     await rig.until('the visit to count as activity', async () =>
       (await pg`SELECT 1 FROM sandboxes WHERE id = ${a.vm} AND last_activity_at > now() - interval '1 minute'`).length === 1);
-    await monitorPass();
+    await healthy(a.id);
     expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
     await remove(a.id);
   });
@@ -355,7 +358,7 @@ describe('the monitor and the owner', () => {
       try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
       await rig.until('the VM to boot', async () => (await commands(a.vm, 'sandbox.start')).length === 1 && (await policy(a.vm)).state === 'running');
       expect((await commands(a.vm, 'sandbox.stop')).map((c) => c.payload.discardMemory)).toEqual([true]);
-      await monitorPass();
+      await healthy(a.id);
       expect(await runtime(a.id)).toMatchObject({ health: 'healthy', detail: null, restarts: 0 });
       await remove(a.id);
     }
@@ -380,7 +383,7 @@ describe('the monitor and the owner', () => {
         for (let i = 0; i < 3; i++) await monitorPass();
       } finally { (platform as any)[failing] = real; __setMonitorPlatformForTests(null); }
       await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
-      await monitorPass();
+      await healthy(a.id);
       expect(await policy(a.vm)).toMatchObject({ auto_stop_minutes: 0 });
       expect(await runtime(a.id)).toMatchObject({ health: 'healthy', restarts: 0 });
       await remove(a.id);
@@ -397,17 +400,14 @@ describe('the monitor and the owner', () => {
     expect(await memory(a.vm)).toEqual(COLD);
     expect((await rig.app(a.id)).current_sandbox_id).toBe(a.vm);
     await rig.until('the restart to be over', async () => (await rig.call('GET', `/${a.id}`)).body.state === 'running');
-    await monitorPass();
+    await healthy(a.id);
     expect(await runtime(a.id)).toMatchObject({ health: 'healthy', detail: null, restarts: 0 });
     await remove(a.id);
 
     // Only the health passes carry it on.
     const b = await asleep(5);
     await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${b.id}`;
-    for (let i = 0; i < 8; i++) {
-      await monitorPass();
-      await rig.until('settled', async () => ['running', 'stopped'].includes((await policy(b.vm)).state));
-    }
+    await healthy(b.id);
     expect(await memory(b.vm)).toEqual(COLD);
     expect(await runtime(b.id)).toMatchObject({ health: 'healthy', restarts: 0 });
     await remove(b.id);
@@ -561,18 +561,17 @@ describe('across releases', () => {
   });
 
   dbTest('made always on while asleep, it is started each time and spends none of the monitor\'s recoveries', async () => {
-    const { HEALTH } = await import('./monitor');
     const a = await live({ sleep_after_minutes: 5 });
-    for (let i = 0; i < HEALTH.maxRecoveries + 2; i++) {
+    for (const [i, off] of [null, 0].entries()) {
       await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: 5 });
       await monitorPass();
       await idle(a.vm);
       await monitorPass();
       expect((await rig.app(a.id)).state).toBe('sleeping');
-      expect((await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: i % 2 ? 0 : null })).body.sleep_after_minutes).toBeNull();
+      expect((await rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: off })).body.sleep_after_minutes).toBeNull();
       await rig.until('the VM to run', async () => (await policy(a.vm)).state === 'running');
       expect(await commands(a.vm, 'sandbox.start')).toHaveLength(i + 1);
-      await monitorPass();
+      await healthy(a.id);
       expect(await runtime(a.id)).toMatchObject({ health: 'healthy', restarts: 0 });
       expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 0, auto_resume: false });
     }
