@@ -70,6 +70,7 @@ import {
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
+import { sweepRebuiltTemplates } from './contractRebuild';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
@@ -2550,6 +2551,7 @@ async function cycle(): Promise<void> {
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
+  await sweepRebuiltTemplates();
   await enforceAutoDelete();
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has

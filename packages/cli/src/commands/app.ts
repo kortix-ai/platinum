@@ -313,16 +313,25 @@ const SET_ARGS = {
   ...SLEEP_ARG,
   volume: { ...VOLUME_ARG.volume, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable; replaces every mount the app has' },
   'clear-volumes': { type: 'boolean', description: 'Remove every volume mount' },
+  'release-cmd': RUNTIME_ARGS['release-cmd'],
+  'clear-release-cmd': { type: 'boolean', description: 'Run no command before a release' },
   access: { type: 'string', description: 'Who may open the URL: public, password or token' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path or volumes deploy again; a name, --sleep-after or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, volumes or release command deploy again; a name, --sleep-after or --access needs no redeploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
-    const body: Record<string, unknown> = checkSettings({ ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}) });
+    if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
+    const body: Record<string, unknown> = checkSettings({
+      ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}),
+    });
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
+    // Asked first: one from before release commands would save the rest of the edit, and deploy it without its migration.
+    if ('release_cmd' in body && (await ctx.client.get(`/v1/apps/${args.id}`)).release_cmd === undefined) {
+      throw new CliError('this server does not support release commands, so nothing was changed', 'update the server');
+    }
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
