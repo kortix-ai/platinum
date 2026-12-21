@@ -1,4 +1,5 @@
-// App tools for custom domains, over the real MCP protocol against a route-table fetch.
+// App tools for custom domains, volumes and the release command, over the real
+// MCP protocol against a route-table fetch.
 import { describe, expect, it } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { callTool, connectServer, routeMock, type Route } from './helpers.js';
@@ -7,6 +8,15 @@ import { MAX_TEXT_BYTES } from '../src/output.js';
 import { normalizeHostname } from '../src/appDomainTools.js';
 
 const AID = 'app_1';
+const MAY = 'Its release command may have run: check what it did before a deploy runs it again.';
+const app = (over: Record<string, unknown> = {}) => ({
+  id: AID, orgId: 'org_1', slug: 'web', name: null, source: { kind: 'image', image: 'nginx:1.27' }, port: 3000, healthPath: '/', health_allow_auth: false,
+  cpu: null, ramMb: null, diskGb: null, region: null, currentDeploymentId: 'dpl_1', currentSandboxId: 'sbx_1', state: 'running', health: 'healthy',
+  url: 'https://web.apps.test/', runtime_env: {}, build_env: {}, buildEnv: {}, access_mode: 'public', has_access_secret: false, sleep_after_minutes: null,
+  auto_deploy: true, auto_deploy_paused_by: null, stopped_at: null, volumes: {}, release_cmd: null,
+  createdAt: '2026-12-21T00:00:00Z', createdBy: null, updatedAt: '2026-12-21T00:00:00Z', deletedAt: null, ...over,
+});
+const ref = { id: 'dpl_3', seq: 3, status: 'queued' };
 const domain = (over: Record<string, unknown> = {}) => ({
   id: 'dom_1', app_id: AID, hostname: 'a.example.com', status: 'pending', verified_at: null, created_at: '2026-12-21T01:00:00Z',
   checked_at: null, failing_since: null, reason: null,
@@ -86,5 +96,45 @@ describe('app tools: custom domains', () => {
     for (const channel of [r.content, r.structuredContent]) expect(Buffer.byteLength(JSON.stringify(channel))).toBeLessThanOrEqual(MAX_TEXT_BYTES);
     expect((r.structuredContent as any).truncated).toBe(true);
     await close();
+  });
+});
+
+describe('app tools: volumes and the release command', () => {
+  it('app_deploy sends them on a create and on an edit, and app_get shows them, credentials masked', async () => {
+    const given = { volumes: { '/data': 'my-vol', '/ref': { volume: 'vol_2', read_only: true } }, release_cmd: ['bun', 'migrate'] };
+    const stored = { volumes: { '/data': { volume: 'vol_1' }, '/ref': { volume: 'vol_2', read_only: true, subdir: 'x' } }, release_cmd: ['migrate', 'postgres://u:hunter2pw@db/x'] };
+    const { m, client, close } = await connect([
+      { method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ ...stored, deployment: ref }) }) },
+      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true, deployment: ref }) }) },
+      { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: { ...app(stored), deployments: [] } }) },
+    ]);
+    await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' }, ...given });
+    await callTool(client, 'app_deploy', { app_id: AID, ...given });
+    await callTool(client, 'app_deploy', { app_id: AID, volumes: null, release_cmd: null });
+    expect(m.calls.map((c) => c.body)).toEqual([{ slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' }, ...given }, given, { volumes: null, release_cmd: null }]);
+    const r = await callTool(client, 'app_get', { app_id: AID });
+    expect(r.structuredContent).toMatchObject({ volumes: stored.volumes, release_cmd: ['migrate', 'postgres://[redacted]@db/x'] });
+    expect(r.text).toContain('volumes: /data=vol_1, /ref=vol_2/x (read-only)');
+    expect(r.text).toContain('release_cmd: ["migrate","postgres://[redacted]@db/x"]');
+    expect(r.text + JSON.stringify(r.structuredContent)).not.toContain('hunter2pw');
+    await close();
+  });
+
+  it('every answer that ended a release says when its command may have run, and says nothing when it did not', async () => {
+    for (const ran of [{ release_cmd_may_have_run: true }, {}]) {
+      const { client, close } = await connect([
+        { method: 'POST', path: `/v1/apps/${AID}/stop`, respond: () => ({ json: { id: AID, op: 'stop', state: 'stopped', sandbox: null, ...ran } }) },
+        { method: 'POST', path: `/v1/apps/${AID}/rollback`, respond: () => ({ status: 202, json: { queued: true, rolling_back_to: 1, deployment: ref, ...ran } }) },
+        { method: 'DELETE', path: `/v1/apps/${AID}`, respond: () => ({ json: { id: AID, state: 'deleted', ...ran } }) },
+        { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => { const d = { id: 'dpl_3', seq: 3, status: 'failed', ...ran }; return { status: 502, json: { ...d, error: 'x', deployment: d } }; } },
+      ]);
+      for (const [tool, args] of [['app_lifecycle', { action: 'stop' }], ['app_rollback', {}], ['app_delete', {}], ['app_deploy', { wait: true }]] as const) {
+        const r = await callTool(client, tool, { app_id: AID, ...args });
+        const data = (r.structuredContent as any).error ?? r.structuredContent;
+        expect(r.text.includes(MAY)).toBe('release_cmd_may_have_run' in ran);
+        expect(data.release_cmd_may_have_run).toBe('release_cmd_may_have_run' in ran ? true : undefined);
+      }
+      await close();
+    }
   });
 });
