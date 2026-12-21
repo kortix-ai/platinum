@@ -820,7 +820,10 @@ export function ramOvercommitOf(f: unknown): number {
  * (scheduler.orgRamOvercommit.test.ts holds it). 1 on a GPU host.
  */
 function ramOvercommitSql(f: number): SQL {
-  return f === 1 ? sql`` : sql` * (CASE WHEN gpu_total > 0 THEN 1 ELSE ${f} END)::float8`;
+  // Both branches typed float8 inside the CASE: Postgres types a CASE from its
+  // first branch, so a bare `THEN 1` made the factor's parameter an integer and
+  // any fractional F failed with 22P02 before the statement ran.
+  return f === 1 ? sql`` : sql` * (CASE WHEN gpu_total > 0 THEN 1::float8 ELSE ${f}::float8 END)`;
 }
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
@@ -1042,7 +1045,7 @@ function noGpuRank(gpus: number): SQL | null {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -1372,7 +1375,7 @@ const reservedFacts = (r: any): ReservedHostFacts => ({
  * disagree on eligibility.
  */
 function candidateHostsWhere(
-  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null },
+  req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; excludeGpuHosts?: boolean },
   gpus: number,
   datacenters: string[] | null,
   exclude: string[] | null,
@@ -1407,7 +1410,7 @@ function candidateHostsWhere(
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
         AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-        AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND (gpu_total - gpu_allocated) >= ${gpus}${req.excludeGpuHosts ? sql` AND gpu_total = 0` : sql``}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${volGate(vol, md)}
         -- Guest-kernel gate: a template boots only on a host whose guest kernel
@@ -1474,7 +1477,7 @@ function candidateHostsWhere(
  * with no uncommitted placement of this process anywhere the pick is the one
  * allocationStatement would make.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; runtime?: string | null; excludeGpuHosts?: boolean }, a: PlacementArgs, pool: string): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
@@ -1557,6 +1560,14 @@ type ScheduleRequest = {
     // while ram_allocated_mb + ramMb <= ram_total_mb x its ratio x this; the
     // booking is still the full ramMb. Absent, 1 or out of range = today's check.
     ramOvercommit?: number | null;
+    // A WARM-POOL FILL NEVER TAKES A GPU HOST (excludeGpuHosts): a speculative
+    // create (a pooled browser or a pooled sandbox, made before anyone asked for
+    // it) is a filter, not a ranking. noGpuRank only puts GPU hosts last, so a
+    // fill that found every CPU host full would park idle inventory on a GPU
+    // host, and a GPU create would then find its RAM and vCPUs gone. A real
+    // create keeps the fallback (a fleet of GPU hosts only still places it); a
+    // fill there simply does not happen. Absent or false: today's statement.
+    excludeGpuHosts?: boolean;
     // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
     // When set, scheduler prefers hosts that already have this rootfs
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
@@ -2104,6 +2115,8 @@ export async function scheduleOnHost(
     // not reach a dedicated host it was not granted, nor leave a strict pool.
     // Omitted = no pool fence, for a path that keeps a box on its own host.
     pools?: string[] | null;
+    // See schedule(): a warm-pool fill of a host-pinned template is refused on a GPU host too.
+    excludeGpuHosts?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -2151,6 +2164,7 @@ export async function scheduleOnHost(
        AND ${req.pools?.length
          ? sql`${hosts.pool} = ANY(ARRAY[${sql.join(req.pools.map((p) => sql`${p}`), sql`, `)}]::text[])`
          : sql`TRUE`}
+       AND ${req.excludeGpuHosts ? sql`gpu_total = 0` : sql`TRUE`}
        AND ${req.requiredVsockCid != null ? sql`NOT EXISTS (
          SELECT 1 FROM ${sandboxes} cid_owner
           WHERE cid_owner.host_id = ${hostId}

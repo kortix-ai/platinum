@@ -1087,13 +1087,16 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // room is the fewest boxes any one of its CPU, RAM and disk allocations
     // can still take, the three clauses scheduler.ts places with. The CPU
     // ratio comes from app_config the same way (overcommit.cpu_alloc_ratio,
-    // 1.0 when absent, its registry default).
+    // 1.0 when absent, its registry default). A GPU host's RAM ratio is at most
+    // 1, as scheduler.ts places it (NO RAM OVERCOMMIT ON A GPU HOST): LEAST with
+    // 1 there, with +Infinity (no bound) everywhere else.
     ['fleetSlots', sql`SELECT COALESCE(SUM(FLOOR(GREATEST(LEAST(
-            (ram_total_mb::float8 * (SELECT COALESCE(
+            (ram_total_mb::float8 * LEAST((SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config
                   WHERE key = 'overcommit.ram_alloc_ratio'
                     AND jsonb_typeof(value) = 'number'),
-                ${cfg.ramAllocRatio}::float8))
+                ${cfg.ramAllocRatio}::float8)),
+                CASE WHEN gpu_total > 0 THEN 1::float8 ELSE 'Infinity'::float8 END)
               - ram_allocated_mb::float8) / ${cfg.boxRamMb}::float8,
             (cpu_total::float8 * (SELECT COALESCE(
                 (SELECT (value #>> '{}')::float8 FROM app_config

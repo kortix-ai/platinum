@@ -80,6 +80,25 @@ type ExactRow = Row & {
   s3_configured: boolean;
 };
 
+/**
+ * BACKGROUND PREWARM IS CPU-FIRST. A create that asks for no GPU goes to a host
+ * without one whenever one has room (scheduler.ts noGpuRank), so while such a
+ * host could boot a template, its rootfs warmed on a GPU host serves no create
+ * and only spends the GPU host's disk and I/O. Judged per template, pool and
+ * guest kernel: host `rh` qualifies if it has no GPU, or if no host of
+ * `hostSet` (hosts taking work, with `pool`, `gpu_total` and `guest_kernel`)
+ * without a GPU, in `rh`'s pool, runs the template's kernel. Against every such
+ * host, not only the ones with room this pass: a GPU host is never warmed just
+ * because the hosts without one already have it. A fleet of GPU hosts only, or a
+ * kernel only GPU hosts run, is still warmed.
+ */
+export function cpuFirstSql(rh: SQL, hostSet: SQL, templateKernel: SQL): SQL {
+  return sql`(${rh}.gpu_total = 0 OR NOT EXISTS (
+         SELECT 1 FROM ${hostSet} ch
+          WHERE ch.gpu_total = 0 AND ch.pool IS NOT DISTINCT FROM ${rh}.pool
+            AND ${guestKernelMatchSql(sql`ch.guest_kernel`, templateKernel)}))`;
+}
+
 type ActiveMaterializationRow = {
   command_id: string;
   host_id: string;
@@ -461,7 +480,7 @@ export async function prewarmTemplates(): Promise<void> {
   const residency = residencySql(sql`t`);
   const missing = (await prewarmReadDb().execute(sql`
     WITH ready_hosts AS MATERIALIZED (
-      SELECT h.id, h.metadata, h.guest_kernel, h.pool
+      SELECT h.id, h.metadata, h.guest_kernel, h.pool, h.gpu_total
         FROM ${hosts} h
        WHERE h.state = 'ready'
          AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
@@ -534,6 +553,9 @@ export async function prewarmTemplates(): Promise<void> {
      WHERE hot.dir IS NOT NULL
        -- only onto a host that can boot it: same guest kernel (guestKernel.ts)
        AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`hot.guest_kernel`)}
+       -- A GPU host is warmed only when no host without one could boot it
+       -- (cpuFirstSql): its creates go to hosts without a GPU (scheduler.ts noGpuRank).
+       AND ${cpuFirstSql(sql`rh`, sql`ready_hosts`, sql`hot.guest_kernel`)}
        -- A DEDICATED host (hostPools.ts) only warms what its own pool spawns.
        -- "Hot" above is fleet-wide; a sandbox lands in a dedicated pool only
        -- when its create named that pool, so a template spawned only in general
@@ -817,8 +839,21 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
        WHERE c.created_at > NOW() - ${sql.raw(`INTERVAL '${PUBLISH_WINDOW}'`)}
          AND (c.op LIKE 'template.%' OR c.op = 'volume.gateway.mkrootfs')
     ),
+    -- Every general host of the region without a GPU that takes work, whatever
+    -- its room now: whether one could boot a fresh template (cpuFirstSql).
+    cpu_hosts AS MATERIALIZED (
+      SELECT ${hosts.guestKernel} AS guest_kernel, ${GENERAL_POOL}::text AS pool, 0 AS gpu_total
+        FROM ${hosts}
+       WHERE ${hosts.state} = 'ready'
+         AND ${hosts.gpuTotal} = 0
+         AND ${hosts.pool} = ${GENERAL_POOL}
+         AND COALESCE(${hosts.metadata}->>'cordoned', '') <> 'true'
+         AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 60
+         AND ${regionScope(sql`${hosts.region}`)}
+    ),
     ready_hosts AS MATERIALIZED (
       SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.guestKernel} AS guest_kernel,
+             ${hosts.pool} AS pool, ${hosts.gpuTotal} AS gpu_total,
              (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) AS cpu_free,
              (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
              (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
@@ -918,6 +953,8 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
        AND rh.ram_free >= f.default_ram_mb
        AND rh.disk_free >= f.default_disk_gb
        AND ${guestKernelMatchSql(sql`rh.guest_kernel`, sql`f.guest_kernel`)}
+       -- not a GPU host while one without a GPU could boot it (cpuFirstSql)
+       AND ${cpuFirstSql(sql`rh`, sql`cpu_hosts`, sql`f.guest_kernel`)}
        AND NOT EXISTS (SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = f.dir)
        AND NOT EXISTS (SELECT 1 FROM touched x WHERE x.host_id = rh.id AND x.template_id = f.id)
      ORDER BY f.created_at DESC, rh.id

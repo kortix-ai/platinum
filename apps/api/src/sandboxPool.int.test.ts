@@ -452,3 +452,44 @@ dbTest("a window's failed fills give their count back, and fills failing togethe
   expect(mine[0]![1]).toBe(0);
   expect(calls).toBe(4);
 });
+
+// The host here as a GPU host, the only one: a fill (either kind) is refused on it, free-choice or
+// host-pinned, while a create of a caller still places. Through the route, so its wiring is what is held.
+dbTest('a warm-pool fill never lands on a GPU host, pinned template or not; a real create does', async () => {
+  const pinned = await makeTemplate(pg, { hostId: host });
+  await pg`UPDATE templates SET org_id = NULL WHERE id = ${pinned}`;
+  const send = (template: string, env?: Record<string, unknown>) =>
+    app.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ template }) }, env as any);
+  const key = bucketKey(bucket());
+  const fills = { sandbox: { __serviceMetadata: { sandbox_pool: key } }, browser: { __serviceMetadata: { browser_id: 'brw_01ARZ3NDEKTSV4RRFFQ69G5FAV', pool: true } } } as const;
+  const placed = async () => Number((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE host_id = ${host} AND org_id = ${org} AND deleted_at IS NULL`)[0].n);
+  __setConfigValueForTest(K.ORG_OVERRIDES, {});   // no claim: the create takes the regular path
+  try {
+    for (const t of [tpl, pinned]) {
+      const pin = t === pinned;
+      for (const [kind, env] of Object.entries(fills)) {
+        await pg`UPDATE hosts SET gpu_total = 1, last_heartbeat = now() WHERE id = ${host}`;
+        const before = await placed();
+        const refused = await send(t, env);
+        expect([kind, pin, refused.status]).toEqual([kind, pin, 503]);
+        expect(await placed()).toBe(before);
+        // The control: the same fill places once the host has no GPU.
+        await pg`UPDATE hosts SET gpu_total = 0 WHERE id = ${host}`;
+        const ok = await send(t, env);
+        expect([kind, pin, ok.status < 300]).toEqual([kind, pin, true]);
+        expect(await placed()).toBe(before + 1);
+      }
+      await pg`UPDATE hosts SET gpu_total = 1, last_heartbeat = now() WHERE id = ${host}`;
+      expect((await send(t)).status).toBeLessThan(300);
+    }
+    // A fill's sandbox placed again (a boot retry, a failover) stays off it too.
+    const { poolPlacementForSandbox } = await import('./hostPools');
+    const { schedule } = await import('./scheduler');
+    const { db } = await import('./db/client');
+    const again = async (id: string) => schedule({ cpu: 1, ramMb: 512, diskGb: 2, ...(await poolPlacementForSandbox(id, db)) });
+    expect(await again(await pooled())).toBeNull();
+    expect((await again(await makeSandbox(pg, { orgId: org, templateId: tpl })))?.hostId).toBe(host);
+  } finally {
+    await pg`UPDATE hosts SET gpu_total = 0 WHERE id = ${host}`;
+  }
+});

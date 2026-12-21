@@ -69,6 +69,21 @@ describe('a GPU host never overcommits RAM', () => {
 
   test('the per-org overcommit factor is 1 on a GPU host', () => {
     const q = render(reserveHostStatements({ cpu: 1, ramMb: 512, diskGb: 5, ramOvercommit: 1.5 } as any)[0]!.reservation.apply);
-    expect(q.sql).toMatch(/ \* \(CASE WHEN gpu_total > 0 THEN 1 ELSE \$\d+ END\)::float8 - ram_allocated_mb\)/);
+    // Both branches float8 inside the CASE: a bare `THEN 1` typed the CASE
+    // integer, and a fractional factor (1.37) failed with 22P02.
+    expect(q.sql).toMatch(/ \* \(CASE WHEN gpu_total > 0 THEN 1::float8 ELSE \$\d+::float8 END\) - ram_allocated_mb\)/);
+  });
+});
+
+describe('a warm-pool fill (excludeGpuHosts) is filtered off GPU hosts', () => {
+  const statements = (req: any) => reserveHostStatements(req).map((t) => render(t.reservation.pick).sql + ' ; ' + render(t.reservation.apply).sql);
+  test('the flag adds one clause to the candidate WHERE and nothing else', () => {
+    const base = { cpu: 1, ramMb: 512, diskGb: 5, preferTemplateDir: 'kortix-computer' };
+    const plain = statements(base);
+    const fill = statements({ ...base, excludeGpuHosts: true });
+    expect(fill.map((q) => q.replaceAll(' AND gpu_total = 0', ''))).toEqual(plain);
+    expect(fill.every((q) => q.includes('(gpu_total - gpu_allocated) >= $'))).toBe(true);
+    expect(fill.join('').split(' AND gpu_total = 0').length - 1).toBeGreaterThan(0);
+    expect(plain.join('')).not.toContain(' AND gpu_total = 0');
   });
 });

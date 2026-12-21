@@ -16,7 +16,8 @@ import { cpuAllocRatio } from '../scheduler';
 import { regionScope } from '../regionSql';
 
 /** This region's general-pool hosts that take placements now: their allocatable vCPU (cpu_total at the
- *  allocation ratio) and how much of it no sandbox holds. */
+ *  allocation ratio) and how much of it no sandbox holds. Hosts without a GPU only: a fill never takes a
+ *  GPU host (scheduler.ts excludeGpuHosts), so a GPU host's room is none a fill can use. */
 export type RegionRoom = { allocatable: number; free: number };
 
 export async function regionRoom(): Promise<RegionRoom> {
@@ -25,7 +26,7 @@ export async function regionRoom(): Promise<RegionRoom> {
     SELECT COALESCE(SUM(FLOOR(cpu_total * ${ratio}::float8)), 0)::int AS allocatable,
            COALESCE(SUM(GREATEST(FLOOR(cpu_total * ${ratio}::float8) - cpu_allocated, 0)), 0)::int AS free
       FROM hosts
-     WHERE state = 'ready' AND COALESCE(pool, 'general') = 'general'
+     WHERE state = 'ready' AND COALESCE(pool, 'general') = 'general' AND gpu_total = 0
        AND COALESCE(metadata->>'cordoned', '') <> 'true'
        AND last_heartbeat > now() - interval '2 minutes'
        AND ${regionScope(sql`region`)}`) as unknown as Array<{ allocatable: number; free: number }>;

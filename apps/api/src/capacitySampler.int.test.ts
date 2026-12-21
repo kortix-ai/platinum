@@ -13,7 +13,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { db } from './db/client';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { adminRoute } from './api/admin';
-import { cfgJson, K, patchOrgOverride, setConfig } from './config';
+import { cfgJson, K, patchOrgOverride, resetConfig, setConfig } from './config';
 import { sampleCapacity, backfillCapacitySamples, loadCapacityPlans, capacityPlannerTick, PLAN_STATE_KEY } from './capacitySampler';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -179,4 +179,23 @@ dbTest('GET /internal/admin/capacity-plan.json serves the plan with every org\'s
 dbTest('the admin override PATCH refuses an unlimited pool', async () => {
   await expect(patchOrgOverride(ORG_B, { set: { maxTotalCpu: 0 } }, 'test')).rejects.toThrow(/positive integer/);
   await expect(setConfig(K.TIERS, { custom: { maxTotalRamMb: 0 } }, 'test')).rejects.toThrow(/positive integer/);
+});
+
+dbTest('the stored plan and the admin capacity view hold a GPU host to its raw RAM', async () => {
+  await setConfig(K.RAM_ALLOC_RATIO, 1.3, 'test');
+  const seen = async () => {
+    const plan = (await loadCapacityPlans()).find((p) => p.pools.some((x) => x.pool === 'general'))!;
+    const res = await app.request('/a/capacity.json');
+    const view = ((await res.json()) as any).hosts.find((h: any) => h.id === HOST);
+    return { supply: plan.pools.find((x) => x.pool === 'general')!.supply.ramMb, limit: Math.floor(view.ramLimitMb) };
+  };
+  try {
+    await pg!`UPDATE hosts SET gpu_total = 0, last_heartbeat = now() WHERE id = ${HOST}`;
+    expect(await seen()).toEqual({ supply: Math.floor(386303 * 1.3), limit: Math.floor(386303 * 1.3) });
+    await pg!`UPDATE hosts SET gpu_total = 8 WHERE id = ${HOST}`;
+    expect(await seen()).toEqual({ supply: 386303, limit: 386303 });
+  } finally {
+    await pg!`UPDATE hosts SET gpu_total = 0 WHERE id = ${HOST}`;
+    await resetConfig(K.RAM_ALLOC_RATIO, 'test');
+  }
 });

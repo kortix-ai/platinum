@@ -144,7 +144,13 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-  opts: { avoidHostIds?: readonly string[] } = {},
+  // `forMove`: a queued build looking for a host that can run it now
+  // (buildMoveTarget). GPU hosts then rank last among the hosts that can, below
+  // the lineage and free-slot keys: above them, a full or avoided host without a
+  // GPU hid a GPU host with a free slot. The cordon stays first and nothing is
+  // filtered, so a move never leaves a live host's queue for a cordoned or stale
+  // host because the healthy ones are full.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -222,9 +228,10 @@ export async function pickHealthyBuildHost(
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
-                (hosts.gpu_total > 0) ASC,
+                ${opts.forMove ? sqlExpr`` : sqlExpr`(hosts.gpu_total > 0) ASC,`}
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                ${opts.forMove ? sqlExpr`(hosts.gpu_total > 0) ASC,` : sqlExpr``}
                 load.open ASC,
                 hosts.last_heartbeat DESC
        LIMIT 1`);

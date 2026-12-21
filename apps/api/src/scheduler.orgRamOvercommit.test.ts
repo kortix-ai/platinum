@@ -62,12 +62,12 @@ const statementsOf = (req: any): Q[] => [
 /**
  * `q` with every factor whose parameter is `f` taken out and the parameters
  * renumbered: what the statement would be without the factor. The factor is
- * ` * (CASE WHEN gpu_total > 0 THEN 1 ELSE $k END)::float8`: a GPU host never
+ * ` * (CASE WHEN gpu_total > 0 THEN 1::float8 ELSE $k::float8 END)`: a GPU host never
  * takes it (scheduler.ts, NO RAM OVERCOMMIT ON A GPU HOST).
  */
 function withoutFactor(q: Q, f: number): { q: Q; dropped: number } {
   const drop = new Set<number>();
-  const text = q.sql.replace(/ \* \(CASE WHEN gpu_total > 0 THEN 1 ELSE \$(\d+) END\)::float8/g, (m, k) => {
+  const text = q.sql.replace(/ \* \(CASE WHEN gpu_total > 0 THEN 1::float8 ELSE \$(\d+)::float8 END\)/g, (m, k) => {
     if (q.params[Number(k) - 1] !== f) return m;
     drop.add(Number(k));
     return '';
