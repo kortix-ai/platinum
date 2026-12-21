@@ -8,7 +8,7 @@ import { Select } from '@/components/ui';
 
 export type CatalogProvider = {
   id: string; label: string; env: string; host: string; keyUrl: string;
-  moreHosts?: string[]; headers?: string[];
+  moreHosts?: string[]; needsEveryHost?: boolean; headers?: string[]; signIn?: 'chatgpt';
   region?: { env: string; default: string; options: string[] };
 };
 export type CatalogVia = { excludes?: string[]; models?: string[]; defaultModel?: string };
@@ -23,6 +23,8 @@ const COLOR = {
 // One-colour marks, painted in the text colour so they show in both themes.
 const MONO = {
   openai: '/landing/agents/openai.svg',
+  chatgpt: '/landing/agents/openai.svg',
+  'chatgpt-token': '/landing/agents/openai.svg',
   openrouter: '/landing/providers/openrouter.svg',
   xai: '/landing/providers/xai.svg',
   groq: '/landing/providers/groq.svg',
@@ -51,7 +53,7 @@ export const hostsOf = (p: CatalogProvider, region?: string): string[] =>
 
 /** A stored secret that can act as this provider's key. */
 export const fits = (s: any, p: CatalogProvider, region?: string): boolean =>
-  s.mode === 'placeholder' && (s.allow || []).includes(hostsOf(p, region)[0])
+  s.mode === 'placeholder' && hostsOf(p, region).slice(0, p.needsEveryHost ? undefined : 1).every(h => (s.allow || []).includes(h))
   && (!p.headers || (s.headers || []).includes(p.headers[0]));
 
 export function RegionSelect({ provider, value, onChange, disabled }: {

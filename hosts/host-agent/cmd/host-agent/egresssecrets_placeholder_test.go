@@ -688,3 +688,69 @@ func TestPlaceholderModeBasicBounds(t *testing.T) {
 		t.Fatalf("the large binding did not resolve as a raw value")
 	}
 }
+
+// A WebSocket handshake to ChatGPT with a login's secret is answered 426 by the proxy and
+// never reaches the origin; the next plain request on the same connection is
+// substituted as usual. This is what lets Codex drop to HTTPS on its first try.
+func TestPlaceholderModeWebsocketHandshakeIsAnswered426(t *testing.T) {
+	const host = "chatgpt.com"
+	ph := secPlaceholder("pm-ws")
+	login := secPlaceholderView(ph, []string{host}, []string{"authorization"})
+	login.RefuseWebsocket = true
+	ent := secPlaceholderSandbox(t, "sbx_pm_ws", "10.42.9.41", []SecretBindingView{login}, []string{secCred})
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, host, origin, egresspolicy.VerdictAllowByDomain)
+
+	req := rig.send(t, http.MethodGet, "/backend-api/codex/responses", host, http.Header{
+		secAuthHeader: []string{"Bearer " + ph},
+		"Upgrade":     []string{"websocket"},
+		"Connection":  []string{"keep-alive, Upgrade"},
+	})
+	resp := rig.read(t, req)
+	body := readBody(t, resp)
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("status = %d, want 426", resp.StatusCode)
+	}
+	if strings.Contains(body, secCred) || strings.Contains(body, ph) {
+		t.Fatalf("the refusal quotes the credential or its placeholder: %q", body)
+	}
+	if n := len(origin.requests()); n != 0 {
+		t.Fatalf("the origin saw %d request(s), want 0", n)
+	}
+
+	req = rig.send(t, http.MethodPost, "/backend-api/codex/responses", host, http.Header{
+		secAuthHeader: []string{"Bearer " + ph},
+	})
+	if resp := rig.read(t, req); resp.StatusCode != http.StatusOK {
+		t.Fatalf("plain request after the refusal: status = %d, want 200", resp.StatusCode)
+	}
+	if got := origin.lastAuth(); got != "Bearer "+secCred {
+		t.Fatalf("origin saw Authorization = %q, want the credential", got)
+	}
+}
+
+// An ordinary secret, even for ChatGPT's own host: the handshake reaches the origin as the plain GET
+// it was before ChatGPT logins, and the guest gets the origin's own answer.
+func TestPlaceholderModeWebsocketHandshakeWithAnOrdinarySecretReachesTheOrigin(t *testing.T) {
+	const host = "chatgpt.com"
+	ph := secPlaceholder("pm-ws2")
+	ent := secPlaceholderSandbox(t, "sbx_pm_ws2", "10.42.9.42",
+		[]SecretBindingView{secPlaceholderView(ph, []string{host}, []string{"authorization"})},
+		[]string{secCred})
+	origin := echoOrigin(t, nil, "the origin's answer")
+	rig := startArmedRig(t, ent, host, origin, egresspolicy.VerdictAllowByDomain)
+	resp := rig.read(t, rig.send(t, http.MethodGet, "/socket", host, http.Header{
+		secAuthHeader: []string{"Bearer " + ph},
+		"Upgrade":     []string{"websocket"},
+		"Connection":  []string{"keep-alive, Upgrade"},
+	}))
+	if body := readBody(t, resp); resp.StatusCode != http.StatusOK || body != "the origin's answer" {
+		t.Fatalf("status = %d, body %q, want the origin's own 200", resp.StatusCode, body)
+	}
+	if got := origin.lastAuth(); got != "Bearer "+secCred {
+		t.Fatalf("origin saw Authorization = %q, want the credential", got)
+	}
+	if got := resp.Header.Get("X-Saw-Upgrade"); !strings.Contains(got, `up=""`) {
+		t.Fatalf("the origin saw an upgrade: %s", got)
+	}
+}

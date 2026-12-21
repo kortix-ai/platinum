@@ -1208,6 +1208,8 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// lease is revoked are exactly the ones that may carry what was injected.
 		hygiene := credentialDest(credentialHost, sticky, host, port)
 		wantsContinue := false
+		// Read before sanitizeArmedRequest removes the headers that say so.
+		wantsWebsocket := hygiene && cur.refusesWebsocket(host) && isWebsocketHandshake(req)
 		if hygiene {
 			wantsContinue = sanitizeArmedRequest(req)
 		}
@@ -1267,6 +1269,23 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 			proxyLog(ent, "secret-unsubstituted", host, dst, proxyLogRequest(req))
 			writeProxyError(bw, http.StatusServiceUnavailable,
 				fmt.Sprintf("egress to %q is temporarily unavailable for this sandbox", host))
+			if !drainAndContinue(req) {
+				return
+			}
+			continue
+		}
+
+		if wantsWebsocket {
+			// A credential destination never switches protocols (nothing after a
+			// 101 can be scrubbed), so the handshake cannot succeed. Say so here
+			// instead of sending the origin a bare GET: its 404 or 405 reads as a
+			// fault worth retrying, and 426 reads as "use plain HTTP". Codex
+			// falls back at once on 426 and retries about 6 s on a 405.
+			// For a ChatGPT login only: with any other secret a handshake goes on as
+			// the bare GET it always was, and the guest sees the origin's answer.
+			proxyLog(ent, "websocket-refused", host, dst, "")
+			writeProxyError(bw, http.StatusUpgradeRequired,
+				fmt.Sprintf("websocket to %q is not available: this sandbox's policy sends a secret to this host, use HTTPS requests", host))
 			if !drainAndContinue(req) {
 				return
 			}
