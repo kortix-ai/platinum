@@ -9,27 +9,13 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { transitionSandboxState } from '../sandboxState';
-import { appDeployments, apps } from './schema';
+import { appOfVm } from './platform';
+import { apps } from './schema';
 import type { AppRow } from './state';
 
 /** Minutes the app's VM may idle before it sleeps; 0 = always on. */
 export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
   a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
-
-type Vm = { id: string; orgId: string; metadata: unknown };
-
-/**
- * The app this sandbox was booted for, or null: a deployment names it as its
- * VM, which only a deploy writes. metadata.app_id is the caller's own to set, so
- * it only says where to look, and a sandbox without one costs no query.
- */
-export async function appOfVm(s: Vm): Promise<string | null> {
-  const appId = (s.metadata as { app_id?: unknown } | null)?.app_id;
-  if (typeof appId !== 'string') return null;
-  const [d] = await db.select({ id: appDeployments.id }).from(appDeployments)
-    .where(and(eq(appDeployments.appId, appId), eq(appDeployments.sandboxId, s.id), eq(appDeployments.orgId, s.orgId))).limit(1);
-  return d ? appId : null;
-}
 
 /**
  * Leave to wake one app's VM for a visit. The start is claimed under claim(),
@@ -46,7 +32,7 @@ export type AppWake = {
 };
 
 /** What a visit may do to this sandbox: wake it with leave, 'refused', or null: no app's VM, its own auto_resume decides. */
-export async function appWake(s: Vm): Promise<AppWake | 'refused' | null> {
+export async function appWake(s: Parameters<typeof appOfVm>[0]): Promise<AppWake | 'refused' | null> {
   const appId = await appOfVm(s);
   if (!appId) return null;
   const mayWake = and(

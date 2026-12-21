@@ -1,6 +1,8 @@
-// An app's settings as the API takes them: read from the flags of `pt app create`, `set` and a folder's first deploy,
-// and checked in one place as they will be sent, after every default, inferred value and normalization.
+// An app's settings as the API takes them: read from the flags of `pt app create`, `set` and a folder's deploy, with what its
+// platinum.toml says (appConfig.ts), and checked in one place as they will be sent, after every default, inferred
+// value and normalization.
 // No message repeats a value (flags.ts says why).
+import { isDeepStrictEqual } from 'node:util';
 import { CliError } from '../context';
 
 type EnvIn = Record<string, { value: string; secret?: boolean }>;
@@ -30,13 +32,13 @@ export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
 const digits = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
 
 /** For an app that exists: it has its rule, so a secret nobody asked to set (the variable's) is not for it. */
-export function settingsOfExisting(args: Record<string, any>): Record<string, unknown> {
-  const body = settingsOf(args);
+export function settingsOfExisting(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
+  const body = settingsOf(args, env);
   if (args.access === undefined && args['access-secret'] === undefined) delete body.access_secret;
   return body;
 }
-/** The settings the flags name, and nothing else. Which flags there are is the command's to say. */
-export function settingsOf(args: Record<string, any>): Record<string, unknown> {
+/** The settings the flags name, and nothing else. Which flags there are is the command's to say. `env`: a file's variables; a flag wins. */
+export function settingsOf(args: Record<string, any>, env: Record<string, string> = {}): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   if (args.name !== undefined) body.name = args.name.trim() || null;
   if (args.port !== undefined) body.port = digits(args.port);
@@ -44,7 +46,8 @@ export function settingsOf(args: Record<string, any>): Record<string, unknown> {
   if (args.cpu !== undefined) body.cpu = digits(args.cpu);
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
   if (args['sleep-after'] !== undefined) body.sleep_after_minutes = digits(args['sleep-after']) || (/^0+$/.test(args['sleep-after']) ? null : NaN);   // null: always on
-  if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
+  const plain = Object.fromEntries(Object.entries(env).map(([k, value]) => [k, { value }]));
+  if (args.env || args.secret || Object.keys(env).length) body.runtime_env = { ...plain, ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
   if (args.region !== undefined) body.region = args.region;
   if (args.access !== undefined) body.access_mode = args.access;
@@ -71,11 +74,11 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   name: upTo('the name', 128),
   port: whole('the port', 1, 65535),
   health_path: upTo('the health path', 512),
-  cpu: whole('--cpu', 1, 16),
-  ram_mb: whole('--ram', 128, 32768),
+  cpu: whole('cpu', 1, 16),
+  ram_mb: whole('ram', 128, 32768),
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   region: upTo('the region', 64),
-  runtime_env: variables('--env or --secret'), build_env: variables('--build-env'),
+  runtime_env: variables('runtime variables'), build_env: variables('build variables'),
   access_mode: (v, body) => (v !== 'public' && !isProtected(v) ? '--access is public, password or token'
     : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
   // Refused, never dropped: without a rule that uses it, the app would be created open to anyone.
@@ -84,11 +87,37 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
     : body.access_mode === 'token' && !/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(v) ? 'a token is sent in a request header: use printable ASCII, with no space at either end' : null),
   source: (v) => upTo('the Dockerfile\'s path', 256)(v.dockerfile),
 };
-/** The body, once every setting in it is one the API takes. Call it with what will be sent, before anything is uploaded. */
-export function checkSettings<T extends Record<string, unknown>>(body: T): T {
+/** The body, once every setting in it is one the API takes. Call it with what will be sent, before anything is uploaded.
+ *  `at` says where a setting was written, when that is a line of a file. */
+export function checkSettings<T extends Record<string, unknown>>(body: T, at: (setting: string) => string = () => ''): T {
   for (const [k, v] of Object.entries(body)) {
     const bad = LIMITS[k]?.(v, body);
-    if (bad) throw new CliError(bad);
+    if (bad) throw new CliError(at(k) + bad);
   }
   return body;
+}
+
+const camel = (k: string) => k.replace(/_(\w)/g, (_, c) => c.toUpperCase());
+/**
+ * What of `settings` the app (as GET answers it) does not have yet: the edit that gives it that and leaves everything
+ * else, and the names of what it changes. A secret cannot be compared, so one that is given is always set.
+ */
+export function changesTo(app: Record<string, any>, settings: Record<string, unknown>): { edit: Record<string, unknown>; names: string[] } {
+  const edit: Record<string, unknown> = {}, names: string[] = [];
+  for (const [k, v] of Object.entries(settings)) {
+    if (k === 'runtime_env' || k === 'build_env') {
+      const was: Record<string, { secret: boolean; value?: string }> = app[k] ?? {};
+      const changed = Object.entries(v as EnvIn).filter(([n, x]) => !Object.hasOwn(was, n) || x.secret || was[n]!.secret || was[n]!.value !== x.value);
+      if (!changed.length) continue;
+      // merge keeps the rest. A control plane from before it replaces instead, and keeps what is named.
+      edit.env_mode = 'merge';
+      edit[k] = { ...Object.fromEntries(Object.keys(was).map((n) => [n, { keep: true }])), ...Object.fromEntries(changed) };
+      names.push(...changed.map(([n]) => (k === 'build_env' ? `${n} (build)` : n)));
+    } else if (!isDeepStrictEqual(app[k] ?? app[camel(k)] ?? null, v)) {
+      edit[k] = v;
+      if (k !== 'access_secret') names.push(k === 'ram_mb' ? 'ram' : k === 'access_mode' ? 'access' : k);
+      else if (!names.includes('access')) names.push('access secret');
+    }
+  }
+  return { edit, names };
 }

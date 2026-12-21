@@ -6,9 +6,9 @@ import { resolve } from 'node:path';
 import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment,
-  fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type App,
+  accessProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
 } from '../lib/apps';
-import { settingsPatch } from '../app/dashboard/_apps/settings';
+import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
 import { formOf } from '../app/dashboard/_apps/source-fields';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
 
@@ -102,11 +102,30 @@ describe('sleep when idle', () => {
   });
   test('changing it saves without a redeploy, and an API that does not know it is not sent it', () => {
     const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, sleep_after_minutes: null };
-    const draft = { from: app, name: '', source: formOf(app.source), run: { port: '80', health: '/', cpu: '', ram: '', disk: '' }, allowAuth: false };
+    const draft = draftOf(app);
     assert.deepEqual(settingsPatch(app, { ...draft, sleep: '15' }), { body: { sleep_after_minutes: 15 }, deploys: false });
     assert.deepEqual(settingsPatch({ ...app, sleep_after_minutes: 15 }, { ...draft, from: { ...app, sleep_after_minutes: 15 }, sleep: null }).body, { sleep_after_minutes: null });
     const old = { ...app, sleep_after_minutes: undefined };
-    assert.deepEqual(settingsPatch(old, { ...draft, from: old, sleep: '15' }).body, {});
+    assert.deepEqual(settingsPatch(old, { ...draftOf(old), sleep: '15' }).body, {});
+  });
+});
+
+describe('who can open it', () => {
+  const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, access_mode: 'password', has_access_secret: true };
+  const patch = (a: App, access: AccessForm) => settingsPatch(a, { ...draftOf(a), access });
+  test('a change saves without a redeploy, and sends a secret only when one was typed for a mode that takes it', () => {
+    assert.deepEqual(patch(app, { mode: 'token', secret: null }), { body: { access_mode: 'token' }, deploys: false });
+    assert.deepEqual(patch(app, { mode: 'password', secret: '' }).body, {}, 'left blank: the stored one stays');
+    assert.deepEqual(patch(app, { mode: 'password', secret: 'swordfish' }).body, { access_secret: 'swordfish' });
+    assert.deepEqual(patch(app, { mode: 'public', secret: 'swordfish' }).body, { access_mode: 'public' });
+    assert.deepEqual(patch({ ...app, access_mode: undefined }, { mode: 'token', secret: 'swordfish' }).body, {}, 'an API that does not know it');
+  });
+  test('a secret is needed once, is 8 to 512 characters, and a token must fit in a header', () => {
+    const says = (mode: AccessForm['mode'], secret: string | null, stored = false) => accessProblem({ mode, secret }, stored);
+    assert.equal(says('public', ''), null); assert.equal(says('password', '', true), null); assert.match(says('token', '')!, /Enter a token/);
+    assert.match(says('password', '1234567')!, /8 to 512/); assert.match(says('password', 'x'.repeat(513))!, /8 to 512/);
+    assert.equal(says('password', ' pass wörd '), null); assert.equal(says('token', 'to ken~42'), null);
+    for (const t of [' token-42', 'token-42 ', 'tökentöken', 'token\t4242']) assert.ok(says('token', t), t);
   });
 });
 
@@ -157,6 +176,13 @@ describe('the dev tools mock', () => {
     assert.deepEqual(seen, ['queued', 'building', 'booting', 'checking', 'live']);
     assert.equal(text, get(url).build_logs); assert.match(text, /Live at/);
     } finally { Date.now = real; }
+  });
+  test('who can open it follows the API: a secret once, none kept for public, no release', () => {
+    const id = get('/v1/apps').find((a: any) => a.access_mode === 'password').id, patch = (body: any) => mockAppsWrite('PATCH', `/v1/apps/${id}`, body);
+    const open = patch({ access_mode: 'public' });
+    assert.deepEqual([open.access_mode, open.has_access_secret, open.redeploy_queued], ['public', false, false]);
+    assert.equal(patch({ access_mode: 'token' }).body.code, 'access_secret_required');
+    assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
   });
   test('it refuses to answer in a production build, and the bundle has no other way in', () => {
     const src = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools-apps.ts'), 'utf8');

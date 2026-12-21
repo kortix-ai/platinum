@@ -52,3 +52,26 @@ dbTest('a rollback is what the next visit gets, the moment it is live', async ()
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${back.sandbox_id}`);
   });
 });
+
+dbTest('a custom domain shows its app\'s first release, the next one and a rollback, each the moment it is live', async () => {
+  const { proxySandboxRequest } = await import('../sandboxProxy');
+  const host = `www-${rig.slug()}.example.com`;
+  const visit = async () => { const r = await proxySandboxRequest(new Request(`http://${host}/`, { headers: { host } })); return { status: r.status, body: await r.text() }; };
+  const slug = rig.slug();
+  const made = await rig.call('POST', '/', { slug, port: 8080, source: { kind: 'image', image: 'web:1' } });
+  const id = made.body.id as string;
+  await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at)
+           VALUES (${`dom_${slug}`}, ${id}, ${rig.org}, ${host}, 'token', 'verified', now())`;
+  // Several visitors, so that a lookup is running at every moment a release may go live.
+  let asking = true;
+  const visitors = [0, 1, 2].map(async () => { while (asking) { await visit(); await Bun.sleep(3); } });
+  try {
+    expect((await visit()).status).toBe(404); // verified, and nothing is live yet
+    const v1 = await live(made.body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${v1.sandbox_id}` });
+    const v2 = await live((await rig.call('POST', `/${id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${v2.sandbox_id}` });
+    const back = await live((await rig.call('POST', `/${id}/rollback`, { to_release: 1 })).body.deployment.id);
+    expect(await visit()).toEqual({ status: 200, body: `sandbox ${back.sandbox_id}` });
+  } finally { asking = false; await Promise.all(visitors); }
+});

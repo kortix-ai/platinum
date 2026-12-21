@@ -1,0 +1,73 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "exec-output-cap",
+  "pr": 4746,
+  "commit": "939ee13f21097f8f31874e3bf86c1dadf7581e19",
+  "claim": "Three commands that each print 64 MiB in a 512 MB sandbox all answer 413 and leave its agent running; before, the third answered 500.",
+  "metrics": [
+    {
+      "name": "commands printing 64 MiB, one after the other in a 512 MB sandbox, that answered 413 output_too_large",
+      "unit": "commands",
+      "before": 2,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the check exec.output_over_cap; at main 313c9cfb4 it stopped at the third call, HTTP 500: the exec lost its connection to the sandbox"
+    },
+    {
+      "name": "growth of the guest agent's peak memory for the first command printing 64 MiB",
+      "unit": "MiB",
+      "before": 289.5,
+      "after": 15.6,
+      "n": 1,
+      "where": "local",
+      "source": "VmHWM of invm-agent before and after one POST to the sandbox exec route in a fresh 512 MB VM: 81280 to 377728 KiB at c7adde33d, which has the route without this cap; 84992 to 100992 KiB at this commit"
+    },
+    {
+      "name": "growth of the guest agent's peak memory over three commands printing 64 MiB each",
+      "unit": "MiB",
+      "after": 19.0,
+      "n": 3,
+      "where": "local",
+      "source": "the same reading after the third command at this commit: 84992 to 104400 KiB, HTTP 413 each time"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_exec_large_output.py::exec.output_over_cap",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match exec.output_over_cap",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "at main 313c9cfb4: 64 MiB of output, call 3 -> HTTP 500, the exec lost its connection to the sandbox after the command was sent"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "939ee13f21097f8f31874e3bf86c1dadf7581e19",
+      "result": "pass",
+      "detail": "exec.output_over_cap passed on real VMs on a local stack at this commit: 413 three times, each command ran to its end once, the agent kept its process, and 15 MiB of output came back whole. Main 313c9cfb4, where it fails, has the same control plane and host code as this branch's base.",
+      "source": "the command in tests[], run on both commits on one machine"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an agent from before it could cap output",
+      "why": "the local stack runs the agent of this commit; such an agent ignores the cap, and the host's own limit holds as before"
+    },
+    {
+      "what": "a command sent through the host's queue when the direct connection fails",
+      "why": "that path does not send the cap; this change does not touch it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "the change is not deployed there"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored, and no host or agent has to change."
+}
