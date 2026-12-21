@@ -11,9 +11,10 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
+import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
-import { gitConnections } from './schema';
+import { appDeployments, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { execInvm } from '../invmAgent';
@@ -34,6 +35,8 @@ export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy'>): Auth
 export class Refused extends Error {
   constructor(public code: DeployErrorCode, message: string, public hint: string | null = null) { super(message); }
 }
+/** The release ended while its VM was being made, or another worker made it: this one made none. */
+export class VmNotWanted extends Error { constructor() { super('the release wants no VM any more'); } }
 /** Not now: ask again after this long. */
 export class NotYet extends Error {
   constructor(message: string, public retryMs: number) { super(message); }
@@ -169,7 +172,12 @@ export const platform = {
     if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
   },
 
-  /** Boot this release's VM, or find the one already booted. Returns its sandbox. */
+  /**
+   * Boot this release's VM, or find the one already booted. Returns its sandbox.
+   * The release names its VM from the moment the VM exists: a control plane that
+   * dies right after leaves nothing only it knew of, and one that comes late, to
+   * a release that has ended or has its VM, makes nothing.
+   */
   async createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const r = await loopback(sandboxesRoute, releaseAuth(d), 'POST', '/', {
@@ -189,7 +197,11 @@ export const platform = {
         ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
         ...(cfg.region ? { region: cfg.region } : {}),
       },
+      vars: { recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ sandboxId })
+        .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments.sandboxId))).returning({ id: appDeployments.id })
+        .then((held) => held.length > 0)) satisfies RecordOwner },
     });
+    if (r.body?.code === 'owner_gone') throw new VmNotWanted();
     if (r.status >= 400) refuse(r, 'boot_failed');
     return r.body.id as string;
   },
