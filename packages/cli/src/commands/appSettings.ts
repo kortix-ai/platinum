@@ -29,7 +29,7 @@ export function parseEnv(raw: unknown, flag: string, secret = false): EnvIn {
   return env;
 }
 
-type Mounts = Record<string, { volume: string; read_only?: true; subdir?: string }>;
+export type Mounts = Record<string, { volume: string; read_only?: true; subdir?: string }>;
 /** Each NAME:/mount[:ro][:subdir=/path] as the API's map of mounts. A word given twice, or against another, is refused:
  *  read either way it could mount more than was meant. */
 export function appVolumes(flags: string[]): Mounts {

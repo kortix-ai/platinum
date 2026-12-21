@@ -705,6 +705,19 @@ def env_merge(ctx):
             raise Fail("setting a variable to the value it has queued a release")
 
 
+def _file_mounts(ctx, apps, app, name, vid, page):
+    """platinum.toml names the volume: the deploy that changes the mount says so, and the same file again changes nothing."""
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp:
+        for file, text in (("Dockerfile", f"FROM {IMAGE}\nCOPY default.conf /etc/nginx/conf.d/default.conf\n"),
+                           ("default.conf", "server { listen 80; root /data; }\n"), ("platinum.toml", f'volumes = ["{name}:/data"]\n')):
+            (Path(tmp) / file).write_text(text)
+        for change in (True, False):
+            code, said = _pt(ctx, cli, "deploy", tmp, "--app", app["slug"], "--wait")
+            got = apps.call("GET", f"/{app['id']}")["volumes"], "changes volumes\n" in said, apps.visit(app)[1]
+            if code or got != ({"/data": {"volume": vid}}, change, page):
+                raise Fail(f"pt app deploy with the volume in platinum.toml exited {code}; mounts, said it changed them (want {change}), page: {got}: {said[-300:]}")
+
+
 def _shared_volume(ctx, vols, so_far):
     """A new shared volume, deleted with the others: its name, and what the API said. Skips where no host serves them."""
     name = f"giga-app-sfs-{int(time.time())}"
@@ -778,6 +791,11 @@ def volumes(ctx):
                 said = probe()
                 if "read-only file system" not in said.lower():
                     raise Fail(f"a write to the read-only mount said {said!r}")
+                try:
+                    _file_mounts(ctx, apps, a, name, vid, page)
+                    ctx.metric("apps_volume_from_file", 1)
+                except Skip:  # no CLI to run on this machine: what is above still counts
+                    ctx.metric("apps_volume_from_file", 0)
         finally:
             vols.cleanup()
 
