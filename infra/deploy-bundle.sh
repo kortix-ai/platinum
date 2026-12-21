@@ -295,7 +295,8 @@ SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -
 if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
   # PT_E2B_DOMAIN one label under it (e2b.<sbx domain>) rides in the same block: the E2B SDK's envd host.
   E2B_DOMAIN=\$(grep -m1 '^PT_E2B_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
-  PT_E2B_DOMAIN="\$E2B_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+  APPS_DOMAIN=\$(grep -m1 '^PT_APPS_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_E2B_DOMAIN="\$E2B_DOMAIN" PT_APPS_DOMAIN="\$APPS_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi

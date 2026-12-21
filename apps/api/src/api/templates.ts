@@ -24,6 +24,7 @@ import { rateCheck, rateRefund } from '../rateLimit';
 import { cellTemplateAllowlist, cellTemplateRefusal } from '../cellStorage';
 import { workerAccessAllowed, workerScopeRefusal } from '../scopes';
 import { GUEST_CONTRACT, contractedSpecHash, previousSpecHashes } from '../guestContract';
+import { COUNTS_IN_TEMPLATE_LIMIT, REBUILD_BACKOFF_MS, markRebuilt, rebuildOf, rebuildRefused, rebuildWaits, type Rebuild } from '../contractRebuild';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_PRODUCING_OPS_SQL, BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from '../buildOps';
 import { creditGateBlockReason } from '../billingGate';
@@ -416,6 +417,8 @@ type BaseTemplateAdmission =
 async function admitBaseTemplateBuild(
   auth: AuthCtx,
   values: typeof templates.$inferInsert,
+  /** The older contract's build of the same image this one replaces (contractRebuild.ts). */
+  replaces?: string,
 ): Promise<BaseTemplateAdmission> {
   if (auth.role !== 'admin' && values.orgId !== auth.orgId) {
     throw new Error('base-template admission org scope does not match the authenticated organization');
@@ -427,6 +430,7 @@ async function admitBaseTemplateBuild(
   // read-only replica; writing it fails with "permission denied for table
   // templates" (observed registering a template on us-east, 2026-09-17).
   return dbGlobal.transaction(async (tx): Promise<BaseTemplateAdmission> => {
+    let rebuild: Rebuild | null = null;
     if (auth.role !== 'admin') {
       await tx.execute(sqlExpr`
         SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
@@ -440,20 +444,16 @@ async function admitBaseTemplateBuild(
         .limit(1);
       if (collision) return { kind: 'existing', template: collision };
 
-      // An app's releases are not the org's templates: the app keeps a bounded
-      // number of them itself (apps/worker.ts). Counted, the cap stopped every
-      // app of an org after about ten deploys in all.
       const rows = await tx.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM templates
-         WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
-           AND build_spec->>'derived_from' IS NULL AND app_id IS NULL
-      `) as any[];
+        SELECT count(*)::int AS count FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`) as any[];
       const used = Number(rows[0]?.count ?? 0);
       const cap = orgLimits(auth.orgId).templates;
-      if (!values.appId && used >= cap) return { kind: 'quota_exceeded', used, cap };
+      if (replaces) rebuild = await rebuildOf(tx, auth.orgId, replaces, values.name);
+      if (!values.appId && !rebuild && used >= cap) return { kind: 'quota_exceeded', used, cap };
       // Last, so a dedup or a quota refusal spends no build start (BUILD_START_PACE).
       const wait = takeBuildStart(auth);
       if (wait !== null) return { kind: 'paced', retryAfterS: wait };
+      if (rebuild?.on_us) await markRebuilt(tx, rebuild.rebuild_of, values.name);
     }
 
     // The admitting member pays for the build minutes in their per-member
@@ -462,6 +462,7 @@ async function admitBaseTemplateBuild(
     // free build slot claims it. The host's first log post clears it.
     await tx.insert(templates).values({
       ...values,
+      ...(rebuild ? { buildSpec: { ...values.buildSpec as object, ...rebuild } } : {}),
       createdBy: values.createdBy ?? auth.userId ?? null,
       ...(values.state === 'building' && values.buildPhase === undefined ? { buildPhase: 'queued' } : {}),
     });
@@ -732,6 +733,7 @@ export async function resolveImageSpecToTemplate(
   // older contract and build the current one behind it; the next create after
   // that build lands gets it.
   if (contract) {
+    const waitKey = `${orgScope}:${name}`;
     const previousNames = previousSpecHashes(hash, contract).map((h) => inlineTemplateName(h, region, PT_HOME_REGION));
     const prevRows = await db.select().from(templates).where(and(
       inArray(templates.name, previousNames), scope, eq(templates.state, 'ready'),
@@ -739,11 +741,15 @@ export async function resolveImageSpecToTemplate(
     const previous = previousNames.map((n) => prevRows.find((r) => r.name === n)).find(Boolean);
     if (previous) {
       const recentFailure = existing?.state === 'failed'
-        && Date.now() - new Date(existing.createdAt as any).getTime() < INLINE_REBUILD_BACKOFF_MS;
-      if (!existing || (existing.state === 'failed' && !recentFailure)) {
+        && Date.now() - new Date(existing.createdAt as any).getTime() < REBUILD_BACKOFF_MS;
+      if (!rebuildWaits(waitKey) && (!existing || (existing.state === 'failed' && !recentFailure))) {
         if (existing) await dbGlobal.delete(templates).where(eq(templates.id, existing.id));
-        void buildInlineTemplate(spec, auth, name, hash, 0).catch((e) =>
-          console.warn(`[templates] background build of ${name} for ${orgScope ?? 'global'}: ${(e as Error).message}`));
+        // The same image, by its own spec: a template of such a name that was built from anything else replaces nothing.
+        const same = !!previous.buildSpec && hashImageSpec(previous.buildSpec as ImageSpec) === hash;
+        void buildInlineTemplate(spec, auth, name, hash, 0, same ? previous.id : undefined).catch((e) => {
+          rebuildRefused(waitKey);
+          console.warn(`[templates] background build of ${name} for ${orgScope ?? 'global'}: ${(e as Error).message}`);
+        });
       }
       return { templateId: previous.id, built: false, hash };
     }
@@ -767,11 +773,6 @@ export async function resolveImageSpecToTemplate(
   return buildInlineTemplate(spec, auth, name, hash, waitMs);
 }
 
-/** A failed current-contract build is retried behind the previous build at most
- *  this often, so an image the new contract cannot build is not rebuilt on every
- *  create. */
-const INLINE_REBUILD_BACKOFF_MS = 15 * 60_000;
-
 /** Build the inline template `name` and wait up to waitMs for it (0 = return as
  *  soon as the build is admitted and queued). */
 async function buildInlineTemplate(
@@ -780,6 +781,7 @@ async function buildInlineTemplate(
   name: string,
   hash: string,
   waitMs: number,
+  replaces?: string,
 ): Promise<{ templateId: string; built: boolean; hash: string }> {
   const orgScope = auth.orgId;
   const waitFor = async (id: string) => {
@@ -850,7 +852,7 @@ async function buildInlineTemplate(
     buildLogs: '',
     // A granted org's inline image captures a warm memory image (inlineStatefulEnabled); else none, as before.
     ...(inlineStatefulEnabled(orgScope) ? { capture: 'stateful', captureCondition: inlineCaptureCondition(spec) } : {}),
-  });
+  }, replaces);
   if (admission.kind === 'existing') {
     const existing = admission.template;
     if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };

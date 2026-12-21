@@ -70,6 +70,7 @@ import {
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
+import { sweepRebuiltTemplates } from './contractRebuild';
 import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
@@ -2485,6 +2486,14 @@ async function cycle(): Promise<void> {
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
         }
+        // Webhook receipts are global and contain no second copy of the
+        // signing secret. Expiry is enforced by lookup even before this sweep.
+        if (isHomeRegion()) await dbGlobal.execute(sql`
+          DELETE FROM webhook_create_receipts WHERE ctid IN (
+            SELECT ctid FROM webhook_create_receipts
+             WHERE created_at <= now() - interval '24 hours' LIMIT 5000
+          )
+        `);
         // The process start keys (procIdempotency.ts): the same 24 h.
         const reapedProc = await db.execute(sql`
           DELETE FROM sandbox_process_idempotency_keys
@@ -2542,6 +2551,7 @@ async function cycle(): Promise<void> {
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
+  await sweepRebuiltTemplates();
   await enforceAutoDelete();
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has

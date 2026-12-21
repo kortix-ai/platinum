@@ -15,6 +15,7 @@ MARKERS = (
     "Who can open it",
     "The app stops answering on it.",
     "Folder in the volume",
+    "Release command",
 )
 
 
