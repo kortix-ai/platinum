@@ -72,9 +72,9 @@ async function conclude(seen: Seen, patch: Patch): Promise<boolean> {
 }
 
 const FRESH = { unhealthySince: null, restarts: 0, nextRestartAt: null, detail: null };
-/** A release just passed its check and went live: a clean slate. */
-export const markLive = (appId: string) => write(appId, { ...FRESH, health: 'healthy', healthySince: new Date(), checkedAt: new Date() });
-// What the owner asked for is written with the action itself (`tx`, deploys.ts act), so the later action's word stands.
+// Written with what it is about (`tx`): seen with it and never after it, and the later action's word stands.
+/** A release just passed its check and goes live in `tx`: a clean slate. */
+export const markLive = (tx: Tx, appId: string) => write(appId, { ...FRESH, health: 'healthy', healthySince: new Date(), checkedAt: new Date() }, tx);
 /** The owner stopped the app: nothing is known yet, nothing is left to carry out, and recovery may run again. */
 export const markUnknown = (appId: string, tx?: Tx) => write(appId, { ...FRESH, health: 'unknown', healthySince: null }, tx);
 /** The owner wants it up: started, or (cold) without the memory it has now. Carried out by carryOut, and by every health pass until it is. */
