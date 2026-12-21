@@ -806,9 +806,7 @@ def sdk_ts(ctx):
         want = {"access": {"queued": False, "mode": "password"}, "exec": {"code": 7, "out": "a 'b' $(id)"},
                 "env": {"status": "live", "keys": ["ADDED", "MODE"]}, "delete": {"state": "deleted", "after": 404}}
         ctx.metric("apps_sdk_ts_steps", len(saw))
-
-
-if code or saw.get("create", {}).get("status") != "live" or {k: saw.get(k) for k in want} != want:
+        if code or saw.get("create", {}).get("status") != "live" or {k: saw.get(k) for k in want} != want:
             raise Fail(f"exit {code}, saw {json.dumps(saw)[:400]}: {err}")
 
 
@@ -849,10 +847,6 @@ def sdk_ts_volumes(ctx):
                     raise Fail(f"exit {code}, saw {json.dumps(saw)[:400]}: {err}")
         finally:
             vols.cleanup()
-
-
-if p.returncode or saw.get("create", {}).get("status") != "live" or {k: saw.get(k) for k in want} != want:
-            raise Fail(f"exit {p.returncode}, saw {json.dumps(saw)[:400]}: {p.stderr[-300:]}")
 
 
 def _mcp(ctx, tool, **args):
