@@ -117,7 +117,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { agentProfilesEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -215,6 +215,7 @@ import { SecretInputError } from './secrets';
 import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
 import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
 import type { ChatgptDelivery } from '../agentProfiles/chatgpt/files';
+import { AGENTS_TEMPLATE, agentsImageSpec } from '../agentRuns/image';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -6008,6 +6009,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.image = { ...defaultImageSpec(), steps: [] };
         defaultedImage = true;
       } else raw.template = named;
+    }
+    // `pt-agents`, the template with the coding agents installed, resolves like
+    // the default: a registered one if there is one, else its pinned image (agentRuns/image.ts).
+    if (!raw.image && raw.template?.trim() === AGENTS_TEMPLATE && RUNTIMES[runtime]?.capabilities.customImage
+      && agentRunsEnabled(auth.orgId, auth.role === 'admin')) {
+      const registered = await lookupTpl(AGENTS_TEMPLATE);
+      if (!registered || (registered.state !== 'ready' && registered.state !== 'building')) {
+        raw.template = null;
+        raw.image = agentsImageSpec();
+      }
     }
 
     // Inline-image flow: build (or cache-hit) the template first, then fall

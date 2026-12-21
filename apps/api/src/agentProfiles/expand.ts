@@ -5,6 +5,9 @@ import { MAX_BINDINGS_PER_SANDBOX, SecretInputError } from '../api/secrets';
 import { AGENTS, PROVIDERS, providerById, type Agent, type Provider } from './catalog';
 import type { ProfileAgents, ProfileKeys, ProfileProviderSettings } from './schema';
 
+/** A model id. A leading ~ and a trailing [1m] are how some providers name "latest" and the 1M-context variant. */
+export const MODEL_RE = /^[A-Za-z0-9~][A-Za-z0-9._:/@-]{0,127}(\[1m\])?$/;
+
 /** A provider's secret ids in order, whichever way they are stored. */
 export const keyIds = (v: string | string[]): string[] => (Array.isArray(v) ? v : [v]);
 

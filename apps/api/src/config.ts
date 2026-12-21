@@ -3113,6 +3113,14 @@ export function agentsEnabled(orgId: string, isAdmin: boolean): boolean {
 // The Managed PI grant (agentsEnabled): PATCH /internal/admin/org-overrides/:orgId {"set":{"agents":true}}.
 ORG_OVERRIDE_PATCH_FIELDS.add('agents');
 
+/**
+ * Agent runs (api/agentRuns.ts) and the pt-agents template for an org: the agents switch above AND
+ * agent profiles, which give a run its agent, keys and model. An org with hosted agents alone sees neither.
+ */
+export function agentRunsEnabled(orgId: string, isAdmin: boolean): boolean {
+  return agentProfilesEnabled(orgId) && agentsEnabled(orgId, isAdmin);
+}
+
 /** Whether Managed PI is on for anyone: the flag, or at least one org grant. Gates the worker channel. */
 export function agentsOnAnywhere(): boolean {
   if (cfgBool(K.AGENTS_ENABLED)) return true;

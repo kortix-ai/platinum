@@ -59,11 +59,22 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
  * except that it never slept: it is older than the sleep policy.
  */
 export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf(a));
+/** Everything a release is made from. */
+type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
+/** The app as it is now. */
+const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
+/** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
+const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
+  // Not that it was itself a rollback: that took effect when it went live.
+  const { sleep_replaces: _done, ...config } = releaseConfig(d, a);
+  return { source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config };
+};
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 
 /**
- * Queue a release of the app as it is now. It replaces any release still
+ * Queue a release of the app as it is now, or with `restore`, of that release
+ * again as it was made. It replaces any release still
  * waiting, which is marked superseded: when the one running ends, the newest
  * goes next. The number is taken under the app's lock, so two deploys in the
  * same instant get two numbers (they used to read the same one, and the loser
@@ -73,18 +84,17 @@ export async function enqueueDeploy(appId: string, o: {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
-  /** Restore this release: its template, and its VM when that still runs. */
+  /** Restore this release: its template, its VM when that still runs, and everything it was made from. */
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
   rollbackOf?: string | null;
-  /** The sleep policy the app gets when this goes live, in place of the one it has (null = always on). */
-  sleepAfterMinutes?: number | null;
 }): Promise<DeploymentRow> {
   const row = await db.transaction(async (tx) => {
     await lockApp(tx, appId);
     // Read under the lock: an edit saved before this call is in this release.
     const [app] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
     if (!app) throw new AppGone();
+    const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
     const commit = o.commit ?? null;
     const [last] = await tx.select({ seq: appDeployments.seq }).from(appDeployments)
       .where(eq(appDeployments.appId, appId)).orderBy(desc(appDeployments.seq)).limit(1);
@@ -92,9 +102,12 @@ export async function enqueueDeploy(appId: string, o: {
     const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
     const [d] = await tx.insert(appDeployments).values({
       id: `dpl_${ulid()}`, appId, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
-      source: app.source, commit, envSnapshot: app.runtimeEnv, buildEnv: app.buildEnv,
-      config: { ...configOf(app), ...(o.sleepAfterMinutes !== undefined ? { sleep_after_minutes: o.sleepAfterMinutes, sleep_replaces: app.sleepAfterMinutes } : {}) },
-      buildKey: buildKeyOf(app.source, commit, app.buildEnv),
+      source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
+      // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
+      // and wakes by its own. One from before the policy was always on. Booting the live release again
+      // changes nothing about the app: its policy stays what the owner last set, in place.
+      config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
+      buildKey: buildKeyOf(made.source, commit, made.buildEnv),
       templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
       status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
     }).returning();
