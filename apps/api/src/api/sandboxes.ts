@@ -2707,7 +2707,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'autoRestoredAt', 'restoreFailedHosts', 'restoreFailedSince', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
@@ -11061,10 +11061,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           internalIp: null,
           state: 'restoring',
           errorMessage: null,
+          // The last restore's failed hosts and retry window are not this one's (reconcileRestoringFailures).
+          metadata: sqlExpr`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`,
           ...(undelete ? { deletedAt: null } : {}),
         }).where(eq(sandboxes.id, id));
-        // A sandbox restored while it still ran leaves its old host here.
-        if (!undelete) await releaseSandboxCapacity(locked, tx);
+        // A sandbox restored while it still ran leaves its old host here. One resumed just before was not booked yet.
+        if (!undelete) await releaseSandboxCapacity(locked, tx, { maybeUnbooked: true });
 
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
