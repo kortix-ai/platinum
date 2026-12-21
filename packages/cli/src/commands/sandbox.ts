@@ -366,7 +366,7 @@ export function execOutcome(raw: any): ExecOutcome {
   const code = r.exit_code;
   const exit_code = timedOut ? EXEC_TIMEOUT_EXIT
     : (typeof code === 'number' && code >= 0 && code <= 255) ? code
-    : (r.ok === false || error) ? 1 : 0;
+    : (typeof code === 'number' || r.ok === false || error) ? 1 : 0;
   const out: ExecOutcome = { stdout: String(r.stdout ?? ''), stderr: String(r.stderr ?? ''), exit_code, timed_out: timedOut };
   if (error) out.error = String(error);
   if (typeof raw?.timeout_ms === 'number') out.timeout_ms = raw.timeout_ms;

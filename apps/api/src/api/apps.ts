@@ -22,10 +22,10 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
-import { ENV_KEY_RE } from '../sandboxEnvExec';
+import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
   liveRelease, maskSource, releaseConfig, releaseDeletedApp, sameAs, waitForEnd,
@@ -42,6 +42,7 @@ import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchan
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
 import { MAX_EXEC_TIMEOUT_MS, liveUtil } from './sandboxes';
+import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { creditGateBlockReason } from '../billingGate';
 import { isOverLimit } from '../spendLimits';
@@ -427,10 +428,12 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
+/** One word of a command: a NUL cannot be carried in an argv. */
+const execWord = (max: number) => z.string().max(max).refine((s) => !s.includes('\0'), 'must not contain NUL');
 const ExecBody = z.object({
-  cmd: z.array(z.string().max(4096)).min(1).max(64),
-  cwd: z.string().min(1).max(1024).refine((s) => !s.includes('\0'), 'cwd must not contain null bytes').optional(),
-  env: z.record(z.string().regex(ENV_KEY_RE), z.string().max(8192))
+  cmd: z.array(execWord(4096)).min(1).max(64).refine((a) => a[0] !== '', 'the first word is the program to run; it must not be empty'),
+  cwd: execWord(1024).min(1).optional(),
+  env: z.record(EnvKeyZ, execWord(8192))
     .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars').optional(),
   timeout_ms: z.number().int().min(100).max(MAX_EXEC_TIMEOUT_MS).default(30_000),
 });
@@ -878,9 +881,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'insufficient scope', code: 'insufficient_scope', required: 'apps:write' }, 403);
     }
     const body = ExecBody.parse(await c.req.json());
+    // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
+    if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
     const state = await liveVmState(app.currentSandboxId);
-    if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
+    if (state !== 'running') return c.json({ error: `the app's VM is ${state}`, code: 'not_running', state }, 409);
     await audit(auth, 'app.exec', app.id, c);
     const { execInvm } = await import('../invmAgent');
     const start = Date.now();
@@ -888,6 +893,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       r = await execInvm(app.currentSandboxId, execArgv(body.cmd, body.cwd, body.env), body.timeout_ms);
     } catch (e: any) {
+      // The command ran and its output is over the reply cap: a typed 413, as sandbox /exec answers.
+      if (isRpcReplyTooLarge(e)) return c.json(execOutputTooLarge(e?.maxBytes), 413);
       return c.json({ error: 'exec failed', code: 'guest_unreachable', detail: String(e?.message ?? e) }, 502);
     }
     const out = capUtf8(String(r.stdout ?? '')), err = capUtf8(String(r.stderr ?? ''));
@@ -901,6 +908,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   });
 
+function execOutputTooLarge(maxBytes: number = MAX_RPC_REPLY_BYTES) {
+  return {
+    error: `the command ran, but its output (stdout and stderr together) is larger than the ${maxBytes / (1024 * 1024)} MiB one call can carry, `
+      + 'so it was not returned. Sending the call again runs the command again. Redirect the output to a file '
+      + '(`cmd > /tmp/out.log 2>&1`) and read it in parts.',
+    code: 'output_too_large',
+    max_bytes: maxBytes,
+  };
+}
 
 /** Everything a release is made from. A kept secret is the same ciphertext, so an edit that changes nothing is equal. */
 const recipe = (a: AppRow) => [a.source, a.buildEnv, a.runtimeEnv, configOf(a)];

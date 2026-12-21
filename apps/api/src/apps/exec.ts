@@ -17,6 +17,7 @@ export const EXEC_OUTPUT_CAP_BYTES = 1024 * 1024;
 // `exec` in some shells, never of a plain command. An expanded word is never
 // re-read as shell text or as an assignment.
 const CD_THEN_RUN = 'cd "$1" || exit; shift; "$@"';
+const RUN = '"$@"';
 
 /**
  * The argv the guest runs for `cmd` in `cwd` with `env` on top of the VM's own.
@@ -24,11 +25,12 @@ const CD_THEN_RUN = 'cd "$1" || exit; shift; "$@"';
  * `--` keeps a value starting with `-` from being read as an option. A relative
  * cwd is given a `./` so one starting with `-` is never read as an option of
  * cd either, and CDPATH never applies. The caller has validated the keys;
- * envArgv refuses a bad one. A first command word holding `=` after an env is
- * read by env(1) as one more variable, as on sandbox /exec.
+ * envArgv refuses a bad one. env(1) would read a program whose name holds `=`
+ * as one more variable and run the word after it, so sh starts that one.
  */
 export function execArgv(cmd: string[], cwd?: string, env?: Record<string, string>): string[] {
-  const run = env && Object.keys(env).length ? [...envArgv(env, []), ...cmd] : cmd;
+  const named = cmd[0]!.includes('=') ? ['sh', '-c', RUN, 'pt-app-exec', ...cmd] : cmd;
+  const run = env && Object.keys(env).length ? [...envArgv(env, []), ...named] : cmd;
   if (cwd === undefined) return run;
   const dir = cwd.startsWith('/') ? cwd : `./${cwd}`;
   return ['sh', '-c', CD_THEN_RUN, 'pt-app-exec', dir, ...run];

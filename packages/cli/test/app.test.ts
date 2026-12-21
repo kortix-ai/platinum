@@ -1,6 +1,6 @@
 // `pt app`: what each command asks of the API and what it tells the user.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseEnv, sourceOf } from '../src/commands/app';
@@ -43,11 +43,12 @@ async function pt(...args: string[]): Promise<{ code: number; out: string; err: 
   return ptAs('json', ...args);
 }
 /** The CLI's flags go before a `--`: what follows it is the command. */
-async function ptAs(output: string, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
+async function ptAs(output: string | null, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const at = args.includes('--') ? args.indexOf('--') : args.length;
+  const { PLATINUM_OUTPUT: _, ...inherited } = process.env;
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args.slice(0, at), '--api-url', `http://127.0.0.1:${server.port}`, ...args.slice(at)], {
     stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: output },
+    env: { ...inherited, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', ...(output ? { PLATINUM_OUTPUT: output } : {}) },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -106,6 +107,72 @@ describe('pt app', () => {
     expect(calls.at(-1)!.body).toEqual({ cmd: ['sh', '-c', 'sleep 99 | cat'] });
     expect(t.code).toBe(124);
     expect(JSON.parse(t.out).timed_out).toBe(true);
+  });
+
+  test('exec prints megabytes whole, as text and as JSON, to a reader slower than it', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pt-app-exec-'));
+    const mb = 'x'.repeat(1024 * 1024 - 1) + '\n';
+    execReply = { exit_code: 7, stdout: mb, stderr: mb, duration_ms: 5, truncated: false };
+    // The pipes are left full for a while: what the CLI has not handed over by then it has to wait for.
+    const slow = async (...flags: string[]) => {
+      const p = Bun.spawn(['sh', '-c', '{ "$@" 2>&3; echo "$?" >&4; } 3>"$ERR" 4>"$CODE" | { sleep 1; cat; }', 'sh', process.execPath, MAIN, 'app', 'exec', 'app_1', ...flags, '--api-url', `http://127.0.0.1:${server.port}`, '--', 'x'], {
+        stdout: 'pipe', stderr: 'inherit',
+        env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'table', ERR: join(tmp, 'err'), CODE: join(tmp, 'code') },
+      });
+      const out = await new Response(p.stdout).text();
+      await p.exited;
+      return { out, err: readFileSync(join(tmp, 'err'), 'utf8'), code: readFileSync(join(tmp, 'code'), 'utf8').trim() };
+    };
+    const text = await slow();
+    expect([text.out.length, text.err.length, text.code]).toEqual([mb.length, mb.length, '7']);
+    expect(text.out === mb).toBe(true);
+    const json = await slow('--json');
+    expect(JSON.parse(json.out)).toEqual(execReply);
+    expect(json.code).toBe('7');
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test('exec never calls a command that has no status a success', async () => {
+    execReply = { exit_code: -1, stdout: '', stderr: '', duration_ms: 5, truncated: false };
+    expect((await ptAs('table', 'exec', 'app_1', '--', 'x')).code).toBe(1);
+    expect((await pt('exec', 'app_1', '--', 'x')).code).toBe(1);
+    execReply = { ...execReply, timed_out: true, error: 'timeout' };
+    expect((await ptAs('table', 'exec', 'app_1', '--', 'x')).code).toBe(124);
+    execReply = { ...execReply, exit_code: 0, timed_out: undefined, error: undefined };
+    expect((await ptAs('table', 'exec', 'app_1', '--', 'x')).code).toBe(0);
+  });
+
+  test('exec refuses a flag with no value or a bad one, and runs nothing', async () => {
+    for (const flags of [['--cwd'], ['--env'], ['--timeout'], ['--cwd='], ['--no-cwd'], ['--env', ','], ['--env', 'A'], ['--cwd', '/a', '--cwd', '/b'],
+      ['--timeout', '-1'], ['--timeout=-1'], ['--timeout', '0'], ['--timeout', 'abc']]) {
+      const r = await ptAs('table', 'exec', 'app_1', ...flags, '--', 'true');
+      expect([flags, r.code, r.err.includes(flags[0]!.replace('no-', '').split('=')[0]!)]).toEqual([flags, 1, true]);
+    }
+    expect(calls).toEqual([]);
+    execReply = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: false };
+    await ptAs('table', 'exec', 'app_1', '--env', 'A=1', '--env', 'B=2,C=3', '--', 'true');
+    expect(calls.at(-1)!.body.env).toEqual({ A: '1', B: '2', C: '3' });
+  });
+
+  test('exec prints JSON for --json and for -o json, and text for neither', async () => {
+    execReply = { exit_code: 2, stdout: 'out\n', stderr: '', duration_ms: 5, truncated: false };
+    for (const flags of [['--json'], ['-o', 'json']]) {
+      const r = await ptAs(null, 'exec', 'app_1', ...flags, '--', 'x');
+      expect([flags, r.code, JSON.parse(r.out)]).toEqual([flags, 2, execReply]);
+      expect(calls.at(-1)!.body).toEqual({ cmd: ['sh', '-c', 'x'] });
+    }
+    expect((await ptAs(null, 'exec', 'app_1', '--', 'x')).out).toBe('out\n');
+  });
+
+  test('help asked for after -- is the command\'s; before it, ours', async () => {
+    execReply = { exit_code: 0, stdout: 'from ls\n', stderr: '', duration_ms: 5, truncated: false };
+    for (const h of ['--help', '-h']) {
+      const r = await ptAs('table', 'exec', 'app_1', '--', 'ls', h);
+      expect([h, r.code, r.out, calls.at(-1)?.body]).toEqual([h, 0, 'from ls\n', { cmd: ['ls', h] }]);
+      calls = [];
+      const ours = await ptAs('table', 'exec', h, '--', 'ls');
+      expect([h, ours.code, ours.out.includes('USAGE'), calls]).toEqual([h, 0, true, []]);
+    }
   });
 });
 

@@ -4,7 +4,7 @@
 // machine has one, the userland of small images.
 // Run: bun test src/apps/exec.int.test.ts
 import { afterAll, beforeAll, expect, mock } from 'bun:test';
-import { mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'fs';
+import { mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Hono } from 'hono';
@@ -50,7 +50,7 @@ function runHere(): Exec {
     sent.push(cmd);
     try {
       const PATH = `${bin ? `${bin}:` : ''}${process.env.PATH}`;
-      const file = Bun.which(cmd[0]!, { PATH });
+      const file = cmd[0]!.includes('/') ? join(root, cmd[0]!) : Bun.which(cmd[0]!, { PATH });
       if (!file) return { ok: false, exit_code: 127, error: `exec: "${cmd[0]}": executable file not found in $PATH` };
       const p = Bun.spawn([file, ...cmd.slice(1)], { cwd: root, stdout: 'pipe', stderr: 'pipe', env: { PATH } });
       const [stdout, stderr, exit_code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
@@ -122,18 +122,26 @@ dbTest('an app with no live VM answers 409 not_running and runs nothing', async 
   sent.length = 0;
   as(org);
   const [{ current_sandbox_id: sbx }] = await pg`SELECT current_sandbox_id FROM apps WHERE id = ${id}`;
-  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+  // Stopped by its owner, whether or not its VM is down yet.
   await pg`UPDATE apps SET stopped_at = now() WHERE id = ${id}`;
-  const stopped = await call('POST', `/${id}/exec`, { cmd: ['true'] });
-  expect([stopped.status, stopped.body.code, stopped.body.state, stopped.body.error]).toEqual([409, 'not_running', 'stopped', 'the app is stopped']);
+  for (const vm of ['running', 'stopped']) {
+    await pg`UPDATE sandboxes SET state = ${vm} WHERE id = ${sbx}`;
+    const stopped = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+    expect([vm, stopped.status, stopped.body.code, stopped.body.state, stopped.body.error]).toEqual([vm, 409, 'not_running', 'stopped', 'the app is stopped']);
+  }
+  await pg`UPDATE apps SET stopped_at = NULL WHERE id = ${id}`;
+  const down = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect([down.status, down.body.code, down.body.state]).toEqual([409, 'not_running', 'stopped']);
   await pg`UPDATE apps SET current_sandbox_id = NULL WHERE id = ${id}`;
   const none = await call('POST', `/${id}/exec`, { cmd: ['true'] });
   expect([none.status, none.body.code]).toEqual([409, 'not_running']);
   expect(sent).toEqual([]);
 });
 
-dbTest('a bad body is a 400', async () => {
+dbTest('a bad body is a 400 and never reaches the VM', async () => {
   const id = await liveApp();
+  guest = runHere();
+  sent.length = 0;
   as(org);
   for (const body of [
     { cmd: [] },
@@ -142,7 +150,19 @@ dbTest('a bad body is a 400', async () => {
     { cmd: ['true'], timeout_ms: MAX_EXEC_TIMEOUT_MS + 1 },
     { cmd: ['true'], cwd: 'a\0b' },
     { cmd: 'true' },
-  ]) expect([JSON.stringify(body), (await call('POST', `/${id}/exec`, body)).status]).toEqual([JSON.stringify(body), 400]);
+    { cmd: [''] },
+    { cmd: ['', 'true'] },
+    { cmd: ['tr\0ue'] },
+    { cmd: ['echo', 'a\0b'] },
+    { cmd: ['true'], env: { V: 'a\0b' } },
+    { cmd: ['true'], env: { V: 'x'.repeat(8193) } },
+    { cmd: ['true'], env: { ['K'.repeat(257)]: 'x' } },
+    { cmd: ['true'], env: { ['K'.repeat(140_000)]: 'x' } },
+  ]) expect([JSON.stringify(body).slice(0, 80), (await call('POST', `/${id}/exec`, body)).status]).toEqual([JSON.stringify(body).slice(0, 80), 400]);
+  expect(sent).toEqual([]);
+  // At the bounds, and an empty word that is not the program, it runs.
+  const ok = await call('POST', `/${id}/exec`, { cmd: ['true', ''], env: { ['K'.repeat(256)]: 'x'.repeat(8192) } });
+  expect([ok.status, ok.body.exit_code]).toEqual([200, 0]);
 });
 
 // Every string below is data. Were any spliced into shell text, a file would appear in root.
@@ -182,6 +202,17 @@ for (const userland of busybox ? ['system', 'busybox'] : ['system']) {
     // A first word starting with `-` is a program name, under cd too: not found, nothing else.
     const dash = await run({ cmd: ['-x'], cwd: NASTY });
     expect(dash.exit_code).toBe(127);
+    // Nor is a first word holding `=` a variable: it is the program, there or not.
+    writeFileSync(join(root, 'FOO=bar'), '#!/bin/sh\nprintf "[%s]" "$V" "$@"\n', { mode: 0o755 });
+    for (const cwd of [undefined, root]) for (const e of [undefined, env]) {
+      const at = { ...(cwd ? { cwd } : {}), ...(e ? { env: e } : {}) };
+      for (const cmd of [['FOO=bar', 'printf', 'SECOND'], ['FOO=bar']]) {
+        const r = await run({ cmd, ...at });
+        expect([cmd, at, r.exit_code, r.stdout]).toEqual([cmd, at, 127, '']);
+      }
+      const there = await run({ cmd: ['./FOO=bar', NASTY, ''], ...at });
+      expect([at, there.exit_code, there.stdout]).toEqual([at, 0, `[${e?.V ?? ''}][${NASTY}][]`]);
+    }
     // A cwd that is not there ends the command with cd's failure, before it runs.
     const gone = await run({ cmd: ['touch', 'HIT7'], cwd: 'no such dir' });
     expect(gone.exit_code).not.toBe(0);
@@ -219,4 +250,15 @@ dbTest('each stream is held to 1 MiB without cutting a character, and says so', 
   const down = await call('POST', `/${id}/exec`, { cmd: ['true'], env: { TOKEN: 'sekret' } });
   expect([down.status, down.body.code]).toEqual([502, 'guest_unreachable']);
   expect(JSON.stringify(down.body)).not.toContain('sekret');
+});
+
+dbTest('output over the reply cap is a 413 that says the command ran, not an unreachable VM', async () => {
+  const id = await liveApp();
+  as(org);
+  for (const e of [new realInvm.RpcReplyTooLarge('oversized framed reply', 17_000_000), new Error('vsock rpc 502: oversized framed reply 17000000')]) {
+    guest = async () => { throw e; };
+    const r = await call('POST', `/${id}/exec`, { cmd: ['cat', '/dev/zero'] });
+    expect([r.status, r.body.code, r.body.max_bytes]).toEqual([413, 'output_too_large', 16 * 1024 * 1024]);
+    expect(r.body.error).toContain('the command ran');
+  }
 });

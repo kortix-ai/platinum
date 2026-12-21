@@ -230,14 +230,33 @@ export function appExecCmd(args: { _?: unknown[]; command?: unknown }): string[]
   return words.length <= 1 ? ['sh', '-c', String(args.command)] : words;
 }
 
-/** `--env "K=V,K2=V2"` as the plain map /exec takes. */
-export function execEnv(raw: unknown): Record<string, string> {
-  return Object.fromEntries(Object.entries(parseEnv(raw, 'env')).map(([k, v]) => [k, v.value]));
+/** A flag's values, [] when it was not given. Given bare it reads as '' (`--no-x` as
+ *  false): refused, or the command would run without what was asked for. */
+function flagValues(args: Record<string, unknown>, name: string): string[] {
+  if (args[name] === undefined) return [];
+  const all = [args[name]].flat();
+  if (all.some((v) => typeof v !== 'string' || v === '')) throw new CliError(`--${name} needs a value`);
+  return all as string[];
+}
+function flagValue(args: Record<string, unknown>, name: string): string | undefined {
+  const all = flagValues(args, name);
+  if (all.length > 1) throw new CliError(`--${name} was given ${all.length} times; give it once`);
+  return all[0];
+}
+
+/** `--env "K=V,K2=V2"`, repeatable, as the plain map /exec takes. */
+export function execEnv(args: Record<string, unknown>): Record<string, string> | undefined {
+  const all = flagValues(args, 'env');
+  if (!all.length) return undefined;
+  const env = Object.entries(parseEnv(all.join(','), 'env')).map(([k, v]) => [k, v.value]);
+  if (!env.length) throw new CliError('--env needs KEY=value');
+  return Object.fromEntries(env);
 }
 
 /** `--timeout` seconds as the API's `timeout_ms` (undefined = its default, 30 s). */
-export function execTimeout(raw: unknown): number | undefined {
-  if (raw === undefined || raw === null || raw === '') return undefined;
+export function execTimeout(args: Record<string, unknown>): number | undefined {
+  const raw = flagValue(args, 'timeout');
+  if (raw === undefined) return undefined;
   const secs = Number(raw);
   if (!Number.isFinite(secs) || secs <= 0) throw new CliError('--timeout must be a positive number of seconds');
   return Math.max(Math.round(secs * 1000), 100);
@@ -254,28 +273,28 @@ const exec = defineCommand({
     id: { type: 'positional', required: true, description: 'App id' },
     command: { type: 'positional', required: true, description: 'A shell command (one quoted string), or a program and its arguments (put -- first when they have flags)' },
     cwd: { type: 'string', description: 'Directory to run it in' },
-    env: { type: 'string', description: 'Variables for this command only "K=V,K2=V2"' },
+    env: { type: 'string', description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
     timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
+    json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
   },
   run: handler(async (ctx, args) => {
     const id = resourceIdSegment(args.id);
     const body: Record<string, unknown> = { cmd: appExecCmd(args) };
-    if (args.cwd) body.cwd = args.cwd;
-    if (args.env) body.env = execEnv(args.env);
-    const timeoutMs = execTimeout(args.timeout);
+    const cwd = flagValue(args, 'cwd'), env = execEnv(args), timeoutMs = execTimeout(args);
+    if (cwd !== undefined) body.cwd = cwd;
+    if (env) body.env = env;
     if (timeoutMs !== undefined) body.timeout_ms = timeoutMs;
     const raw = await ctx.client.post(`/v1/apps/${id}/exec`, body);
     const r = execOutcome(raw);
-    if (ctx.output !== 'table') {
-      render(raw, ctx.output);
-      process.exit(r.exit_code);
-    }
+    // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
+    process.exitCode = r.exit_code;
+    const format = args.json ? 'json' : ctx.output;
+    if (format !== 'table') return render(raw, format);
     if (r.stdout) process.stdout.write(r.stdout);
     if (r.stderr) process.stderr.write(r.stderr);
     if (raw?.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round((timeoutMs ?? 30_000) / 1000)}s\n`);
     else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
-    process.exit(r.exit_code);
   }, { resourceIds: false }),
 });
 
