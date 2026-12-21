@@ -14,13 +14,13 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../tes
 
 process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 
-type Exec = (id: string, cmd: string[], timeoutMs?: number, maxOutputBytes?: number) => Promise<any>;
+type Exec = (id: string, cmd: string[], timeoutMs?: number) => Promise<any>;
 const realInvm = { ...(await import('../invmAgent')) };
 let guest: Exec | null = null;
 const sent: string[][] = [];
 mock.module('../invmAgent', () => ({
   ...realInvm,
-  execInvm: (id: string, cmd: string[], t?: number, max?: number) => (guest ? guest(id, cmd, t, max) : realInvm.execInvm(id, cmd, t, max)),
+  execInvm: (id: string, cmd: string[], t?: number) => (guest ? guest(id, cmd, t) : realInvm.execInvm(id, cmd, t)),
 }));
 
 const { appsRoute } = await import('../api/apps');
@@ -156,7 +156,7 @@ dbTest('an app with no live VM answers 409 not_running and runs nothing', async 
   expect(sent).toEqual([]);
 });
 
-dbTest('the command goes to the live VM, for as long as asked, with a bound on what the guest keeps', async () => {
+dbTest('the command goes to the live VM, for as long as asked', async () => {
   const id = await liveApp();
   const [{ current_sandbox_id: sbx }] = await pg`SELECT current_sandbox_id FROM apps WHERE id = ${id}`;
   as(org);
@@ -164,7 +164,7 @@ dbTest('the command goes to the live VM, for as long as asked, with a bound on w
   guest = async (...a) => { got.push(a); return { ok: true, exit_code: 0, stdout: '', stderr: '' }; };
   await call('POST', `/${id}/exec`, { cmd: ['true'], timeout_ms: 1_234 });
   await call('POST', `/${id}/exec`, { cmd: ['true'] });
-  expect(got).toEqual([[sbx, ['true'], 1_234, 16 * 1024 * 1024], [sbx, ['true'], 30_000, 16 * 1024 * 1024]]);
+  expect(got).toEqual([[sbx, ['true'], 1_234], [sbx, ['true'], 30_000]]);
 });
 
 dbTest('a bad body is a 400 and never reaches the VM', async () => {

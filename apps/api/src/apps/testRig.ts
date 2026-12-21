@@ -84,6 +84,7 @@ export class Rig {
       await t`SET LOCAL session_replication_role = replica`;
       await t`DELETE FROM app_deployment_logs WHERE deployment_id IN (SELECT id FROM app_deployments WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_runtime WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
+      await t`DELETE FROM app_custom_domains WHERE org_id = ${this.org}`;
       for (const tbl of ['sandbox_billing_watermark', 'sandbox_idempotency_keys', 'billing_events']) {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
@@ -266,8 +267,9 @@ export async function serveAppSockets() {
       const slug = new URL(req.url).searchParams.get('slug');
       if (!slug) return new Response('not a test socket', { status: 400 });
       const headers = new Headers(req.headers);
-      headers.set('host', appHost(slug));
-      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
+      const host = slug.includes('.') ? slug : appHost(slug); // or a custom domain
+      headers.set('host', host);
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }));
       if (r.kind === 'response') return r.response;
       const up = await p.prepareSandboxProxyUpstream(r.data);
       if (!up.ok) { r.data.release?.(); return up.response; }

@@ -38,6 +38,7 @@ beforeAll(() => {
     if (u.pathname.includes('/deployments/dpl_1') && req.method === 'GET') return Response.json({ ...d, ...end });
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
+    if (req.method === 'PATCH' && body?.access_mode) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { access_mode: body.access_mode, has_access_secret: !!body.access_secret }) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
     if (u.pathname === '/v1/apps' && !old && body?.access_mode) {
@@ -148,6 +149,33 @@ describe('pt app', () => {
     expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
   });
 
+  test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
+    const secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
+    const r = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect(last('PATCH').body).toEqual({ access_mode: 'password', access_secret: secret });
+    expect([r.code, r.err.includes('no redeploy needed'), r.err.includes(secret)]).toEqual([0, true, false]);
+    await ptWith(env, 'set', 'app_1', '--access', 'token');
+    expect(last('PATCH').body).toEqual({ access_mode: 'token', access_secret: secret });
+    // The variable is not for an app made public, nor for a change of something else.
+    await ptWith(env, 'set', 'app_1', '--access', 'public');
+    expect(last('PATCH').body).toEqual({ access_mode: 'public' });
+    await ptWith(env, 'set', 'app_1', '--name', 'Shop');
+    expect(last('PATCH').body).toEqual({ name: 'Shop' });
+    old = true;
+    const kept = await pt('set', 'app_1', '--access', 'password', '--access-secret', secret);
+    expect([kept.code, kept.err.includes('does not support --access')]).toEqual([1, true]);
+    calls = [];
+    for (const [flags, says] of [
+      [['--access-secret', secret], 'needs --access password or --access token'], [['--access', 'public', '--access-secret', secret], 'needs --access password or --access token'],
+      [['--access', 'password'], '--access password needs the password'], [['--access', 'pasword', '--access-secret', secret], '--access is public, password or token'],
+      [['--access', 'password', '--access-secret', 'open'], 'the password must be 8 to 512 characters'], [['--access', 'token', '--access-secret', `${secret} `], 'no space at either end'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says), bad.err.includes(secret)]).toEqual([flags, 1, true, false]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+  }, 30_000);
+
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
     expect(calls.at(-1)!.path).toBe('/v1/apps/app_1/deployments/dpl_1/cancel');
@@ -240,7 +268,7 @@ describe('pt app deploy <folder>', () => {
     expect(r.err).toContain('https://shop.apps.test/');
   });
 
-  test('access flags that contradict, or that an app past its first deploy would drop, are refused before anything is sent', async () => {
+  test('access flags that contradict, or that the server would drop, are refused before anything is sent', async () => {
     const dir = folder('strict', APP), secret = 'open-sesame', env = { PT_APP_ACCESS_SECRET: secret };
     for (const [flags, why] of [
       [['--access-secret', secret], 'needs --access password or --access token'],
@@ -263,12 +291,11 @@ describe('pt app deploy <folder>', () => {
     expect(set.err).not.toContain(secret);
     const flags = ['--access', 'password', '--access-secret', secret];
     mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'source' } }];
-    expect((await pt('deploy', dir, ...flags)).err).toContain("--access, --access-secret: only for an app's first deploy");
-    // One left empty by an interrupted first deploy takes the folder, and says how to start over.
-    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'image', image: '' } }];
-    expect((await pt('deploy', dir, ...flags)).err).toContain('pt app rm app_9');
+    // An API from before access rules, asked about an app that exists.
+    expect((await pt('deploy', dir, ...flags)).err).toContain('does not support --access, so nothing was deployed');
     expect(calls.every((c) => c.method === 'GET')).toBe(true);
-    // An app that exists has its rule: the variable is not for it.
+    // One left empty by an interrupted first deploy takes the folder. An app that exists has its rule: the variable is not for it.
+    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'image', image: '' } }];
     expect((await ptWith(env, 'deploy', dir)).code).toBe(0);
     expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/v1/apps/app_9/deploy' });
     // Open on purpose, with the variable set.
