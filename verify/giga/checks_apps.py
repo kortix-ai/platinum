@@ -78,9 +78,9 @@ class Apps:
             raise Fail(f"deployment #{d['seq']} ended {d['status']}: {d.get('error') or d.get('errorMessage')}")
         return d
 
-    def visit(self, app, path="/"):
+    def visit(self, app, path="/", headers=None):
         code, body, _ = self.ctx.req("GET", path, raw=True, retry_503=False, timeout=15, base_url=self.ctx.t.api.rstrip("/"),
-                                     headers={"Host": urlsplit(app["url"]).netloc})
+                                     headers={**(headers or {}), "Host": urlsplit(app["url"]).netloc})
         return code, body.decode("utf-8", "replace")
 
     def cleanup(self):
@@ -475,13 +475,13 @@ def deploy_log(ctx):
             raise Fail("GET /metrics is not the app's CPU and memory")
 
 
-def _pt(ctx, cli, *args):
+def _pt(ctx, cli, *args, **env):
     """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
     bun = shutil.which("bun")
     if not bun:
         raise Skip("requires Bun")
     p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
-                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1"))
+                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1", **env))
     return p.returncode, p.stderr + p.stdout
 
 
@@ -534,31 +534,39 @@ def cli_folder(ctx):
 
 @check("apps.cli_config", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_config(ctx):
-    """A folder's platinum.toml makes the app, and a later deploy ships new code and a changed setting in one release, keeping the app's own variables."""
-    slug = f"giga-toml-{int(time.time())}"
-    toml = 'name = "{0}"\nport = 80\nhealth_path = "/v"\n\n[env]\nMODE = "{1}"\n'.format
+    """A folder's platinum.toml makes the app, and a later deploy ships new code and a changed setting in one release, keeping the app's own variables, its sleep time and the token that opens it."""
+    slug, token = f"giga-toml-{int(time.time())}", {"x-pt-app-token": "giga-toml-token"}
+    toml = 'name = "{0}"\nport = 80\nhealth_path = "/v"\nsleep = 30\naccess = "token"\n\n[env]\nMODE = "{1}"\n'.format
     with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
         src = Path(tmp) / slug
         src.mkdir()
         (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY v /usr/share/nginx/html/v\nRUN chmod a+r /usr/share/nginx/html/v\n"
                                         "CMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n")
 
-        def ship(v, mode, more=""):
+        def ship(v, mode, more="", **env):
             (src / "v").write_text(v)
             (src / "platinum.toml").write_text(toml(slug, mode) + more)
-            return _pt(ctx, cli, "deploy", str(src), "--wait")
+            return _pt(ctx, cli, "deploy", str(src), "--wait", **env)
 
         def running(a):
-            env = dict(line.split("=", 1) for line in apps.visit(a, "/env")[1].splitlines() if "=" in line)
-            return apps.visit(a, "/v")[1], {k: env.get(k) for k in ("MODE", "OWN", "TOKEN")}
+            env = dict(line.split("=", 1) for line in apps.visit(a, "/env", token)[1].splitlines() if "=" in line)
+            return apps.visit(a, "/v", token)[1], {k: env.get(k) for k in ("MODE", "OWN", "TOKEN")}
 
-        code, said = ship("one", "a")
+        def kept(a, said):
+            now = apps.call("GET", f"/{a['id']}")
+            got = now["sleep_after_minutes"], now["access_mode"], apps.visit(a, "/v")[0], apps.visit(a, "/v", token)[0]
+            if got != (30, "token", 401, 200) or token["x-pt-app-token"] in said:
+                raise Fail(f"sleep = 30 and access = token in the file: sleep, access, a visit without and with the token are {got}: {said[-200:]}")
+
+        # The file names the rule; the token is only in the environment, and only of the deploy that sets it.
+        code, said = ship("one", "a", PT_APP_ACCESS_SECRET=token["x-pt-app-token"])
         a = _named(apps, slug)
         if code or not a:
             raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
         got = running(a)
         if got != ("one", {"MODE": "a", "OWN": None, "TOKEN": None}) or a.get("healthPath", a.get("health_path")) != "/v":
             raise Fail(f"the app made from the file runs {got}, health path {a.get('healthPath', a.get('health_path'))}")
+        kept(a, said)
         own = apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": {"OWN": {"value": "x"}, "TOKEN": {"value": "giga-token", "secret": True}}})
         apps.live(a["id"], own["deployment"]["id"])
         releases = lambda: len(apps.call("GET", f"/{a['id']}/deployments"))
@@ -568,6 +576,9 @@ def cli_config(ctx):
         got = running(a)
         if code or got != ("two", {"MODE": "b", "OWN": "x", "TOKEN": "giga-token"}) or releases() - before != 1:
             raise Fail(f"new code and MODE=b, deployed together (exit {code}), made {releases() - before} releases and run {got}: {said[-200:]}")
+        kept(a, said)
+        if "changes MODE\n" not in said:
+            raise Fail(f"only MODE changed, and the deploy said: {said[-300:]}")
         code, said = ship("three", "b", 'API_KEY = "giga-secret-value"\n')
         if code == 0 or "giga-secret-value" in said or releases() - before != 1:
             raise Fail(f"a secret in the file: exit {code}, {releases() - before} releases: {said[-200:]}")

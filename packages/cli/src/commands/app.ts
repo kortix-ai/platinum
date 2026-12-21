@@ -1,5 +1,5 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -8,7 +8,7 @@ import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { changesTo, checkSettings, entriesOf, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -159,9 +159,17 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep' })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
+    // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
+    if (isProtected(settings.access_mode) && app.access_mode === settings.access_mode && app.has_access_secret && args['access-secret'] === undefined && (flags.access === undefined || settings.access_secret === undefined)) {
+      delete settings.access_mode;
+      delete settings.access_secret;
+    }
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+  if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
+    settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
+  }
   // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', source: 'dockerfile' };
@@ -201,7 +209,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, and plain variables under [env]. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
