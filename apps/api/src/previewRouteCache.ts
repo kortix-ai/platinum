@@ -107,8 +107,8 @@ export const appRouteKey = (slug: string) => 'app:' + slug.toLowerCase();
 
 /**
  * Drop the app's cached route. As with a sandbox, a read that began before this
- * is not cached over it. sandboxProxy.ts evictAppRoute is what a write calls:
- * it also covers lookups still running and sockets already open.
+ * is not cached over it. A write calls apps/accessChange.ts, which also covers
+ * lookups still running, sockets already open and other processes.
  */
 export function forgetAppRoute(app: { id: string; slug: string }, now = Date.now()): void {
   routeCache.delete(appRouteKey(app.slug));

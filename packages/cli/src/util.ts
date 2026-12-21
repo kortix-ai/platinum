@@ -88,6 +88,17 @@ export function handler(
   };
 }
 
+/**
+ * Refuse a flag the command does not have. citty keeps an unknown or misspelt one
+ * in `args` and says nothing, so what it asked for is not done and nobody is told.
+ */
+export function refuseUnknownFlags(args: Record<string, unknown>, defs: unknown): void {
+  const kebab = (k: string) => k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+  const known = new Set(['_', ...Object.entries((defs ?? {}) as Record<string, { alias?: string | string[] }>).flatMap(([k, d]) => [k, k.replace(/^no-/, ''), ...[d.alias ?? []].flat()])]);
+  const unknown = Object.keys(args).filter((k) => !known.has(k) && !known.has(kebab(k)));
+  if (unknown.length) throw new CliError(`unknown flag ${unknown.map((k) => (k.length > 1 ? `--${k}` : `-${k}`)).join(', ')}`, 'see --help');
+}
+
 // Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean.
 export function spinner(text: string) {
   if (!process.stderr.isTTY || process.env.NO_COLOR) {

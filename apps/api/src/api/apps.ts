@@ -34,8 +34,8 @@ import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
-import { APP_ACCESS_MODES } from '../apps/access';
-import { evictAppRoute } from '../sandboxProxy';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED } from '../apps/access';
+import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
 import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount, userHasInstallation } from '../apps/github';
@@ -759,7 +759,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
-    if (was.accessMode !== now.accessMode || !sameAs(was.accessSecretEnc, now.accessSecretEnc)) evictAppRoute(now, 'the app\'s access changed');
+    if (was.accessMode !== now.accessMode || !sameAs(was.accessSecretEnc, now.accessSecretEnc)) accessChanged(now, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', now.id, c);
 
     const changed = !sameAs(recipe(was), recipe(now));
@@ -784,7 +784,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     // DESTROY(app-delete): the apps row; its VMs and templates are deleted by the deploy worker (app-retire-vm).
     await dbGlobal.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
-    evictAppRoute(app, 'the app was deleted');
+    accessChanged(app, APP_DELETED);
     // From here no release can go live: the switch refuses a deleted app. Its
     // releases are cancelled and everything they hold is deleted, retried until
     // it is gone. A control plane that dies between the two statements leaves

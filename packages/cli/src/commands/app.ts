@@ -1,5 +1,5 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, portSegment, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, portSegment, refuseUnknownFlags, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
@@ -83,8 +83,25 @@ const RUNTIME_ARGS = {
   env: { type: 'string', description: 'Runtime env "K=V,K2=V2"' },
   secret: { type: 'string', description: 'Runtime secrets "K=V,K2=V2" (never shown again)' },
   'build-env': { type: 'string', description: 'Build variables "K=V,K2=V2" (in the build\'s RUN steps, not in the image)' },
-  cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
+  cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, region: { type: 'string' },
+  access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+  'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
+
+/** Who may open a new app. Nothing given is ever dropped: that would create it open to anyone. */
+function accessOf(args: Record<string, any>): Record<string, unknown> {
+  const mode = args.access, secret = args['access-secret'];
+  if (mode !== undefined && !['public', 'password', 'token'].includes(mode)) throw new CliError('--access is public, password or token');
+  if (mode === undefined || mode === 'public') {
+    if (secret !== undefined) throw new CliError('--access-secret needs --access password or --access token', 'without one of them anyone can open the app');
+    if (!mode && process.env.PT_APP_ACCESS_SECRET) throw new CliError('PT_APP_ACCESS_SECRET is set and --access is not', 'give --access password or --access token, or --access public to leave the app open');
+    return mode ? { access_mode: mode } : {};
+  }
+  const value = secret ?? process.env.PT_APP_ACCESS_SECRET;
+  if (!value) throw new CliError(`--access ${mode} needs the ${mode}`, 'give --access-secret, or set PT_APP_ACCESS_SECRET');
+  return { access_mode: mode, access_secret: value };
+}
+
 /** How a new app runs, from the flags `create` and a folder's first deploy share. */
 function firstBody(args: Record<string, any>): Record<string, unknown> {
   const body: Record<string, unknown> = {};
@@ -93,7 +110,17 @@ function firstBody(args: Record<string, any>): Record<string, unknown> {
   if (args.ram) body.ram_mb = Number(args.ram);
   if (args.env || args.secret) body.runtime_env = { ...parseEnv(args.env, 'env'), ...parseEnv(args.secret, 'secret', true) };
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
-  return body;
+  if (args.region) body.region = args.region;
+  return { ...body, ...accessOf(args) };
+}
+
+/** Create the app. An API from before access rules ignores them: say so rather than leave it open unnoticed. */
+async function createApp(ctx: Ctx, body: Record<string, unknown>): Promise<any> {
+  const r = await ctx.client.post('/v1/apps', body);
+  if (body.access_secret && r.access_mode !== body.access_mode) {
+    throw new CliError(`this server does not support --access: the app ${r.slug ?? body.slug} (${r.id}) was created and anyone can open it`, `to remove it: pt app rm ${r.id}`);
+  }
+  return r;
 }
 
 const create = defineCommand({
@@ -103,30 +130,20 @@ const create = defineCommand({
     slug: { type: 'positional', required: true, description: 'DNS label (lowercase, hyphens)' },
     ...SOURCE_ARGS,
     port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
-    ...RUNTIME_ARGS, region: { type: 'string' },
-    access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
-    'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
-    ...WAIT_ARG,
+    ...RUNTIME_ARGS, ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
+    refuseUnknownFlags(args, create.args);
     const source = sourceOf(args);
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
     const body: Record<string, unknown> = { ...firstBody(args), slug: args.slug, source, port: Number(args.port) };
-    if (args.region) body.region = args.region;
-    // Never dropped: without a mode that uses it, the app would be created open to anyone.
-    if (args['access-secret'] !== undefined && (!args.access || args.access === 'public')) {
-      throw new CliError('--access-secret needs --access password or --access token', 'without one of them anyone can open the app');
-    }
-    if (args.access) body.access_mode = args.access;
-    const accessSecret = args['access-secret'] ?? process.env.PT_APP_ACCESS_SECRET;
-    if (args.access && args.access !== 'public' && accessSecret) body.access_secret = accessSecret;
-    const r = await ctx.client.post('/v1/apps', body);
+    const r = await createApp(ctx, body);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
 });
-const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+const FIRST_ONLY = ['port', ...Object.keys(RUNTIME_ARGS)];
 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
 async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
@@ -142,6 +159,9 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
     if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: only for an app's first deploy, and ${slug} exists`, 'change variables with `pt app env`, the rest in the app\'s settings');
   } else if (!port) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
 
+  // Before anything is uploaded: a flag it refuses.
+  const first = app ? {} : firstBody(args);
+
   const packed = await pack(dir);
   if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; set them with --secret or \`pt app env\``);
   const up = await ctx.client.post('/v1/templates/from-build/presign', {});
@@ -150,7 +170,7 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
   note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
 
   const source = { kind: 'source', context_s3_key: up.context_s3_key, ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
-  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source }) : await ctx.client.post('/v1/apps', { ...firstBody(args), slug, port, source });
+  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source }) : await createApp(ctx, { ...first, slug, port, source });
   const now = app ?? r;
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url) note(ctx, `  ${now.url}`);
@@ -166,6 +186,7 @@ const deploy = defineCommand({
     ...RUNTIME_ARGS, ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
+    refuseUnknownFlags(args, deploy.args);
     if (isFolder(args.id)) return deployFolder(ctx, args.id, args);
     const id = resourceIdSegment(args.id);
     const source = sourceOf(args);

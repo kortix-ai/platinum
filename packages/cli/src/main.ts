@@ -131,6 +131,7 @@ const EXAMPLES: Record<string, [string, string][]> = {
   ],
   'pt app': [
     ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
+    ['pt app deploy . --access password', 'put this folder online behind the password in PT_APP_ACCESS_SECRET'],
     ['pt app logs my-app', 'tail recent logs'],
     ['pt app rollback my-app', 'roll back to the previous release'],
   ],

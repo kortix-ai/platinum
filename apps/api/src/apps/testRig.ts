@@ -201,3 +201,45 @@ export class Rig {
   settled = (appId: string, ms?: number) => this.until('cleanup', async () =>
     (await this.pg`SELECT 1 FROM app_deployments WHERE app_id = ${appId} AND run_at IS NOT NULL`).length === 0, ms);
 }
+
+/** A control plane's WebSocket listener for app hosts, as server.ts upgrades them. The client cannot set Host, so the app's slug rides in the query. */
+export async function serveAppSockets() {
+  const p = await import('../sandboxProxy');
+  const { appHost } = await import('../appDomain');
+  return Bun.serve<import('../sandboxProxy').SandboxProxyWSData>({
+    port: 0, hostname: '127.0.0.1',
+    async fetch(req, srv) {
+      const slug = new URL(req.url).searchParams.get('slug');
+      if (!slug) return new Response('not a test socket', { status: 400 });
+      const headers = new Headers(req.headers);
+      headers.set('host', appHost(slug));
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
+      if (r.kind === 'response') return r.response;
+      const up = await p.prepareSandboxProxyUpstream(r.data);
+      if (!up.ok) { r.data.release?.(); return up.response; }
+      return srv.upgrade(req, { data: r.data }) ? undefined : new Response('upgrade failed', { status: 500 });
+    },
+    websocket: {
+      open(ws) { p.openSandboxProxyUpstream(ws); }, message(ws, m) { p.forwardSandboxProxyMessage(ws, m); },
+      drain(ws) { p.drainSandboxProxy(ws); }, close(ws, code, reason) { p.closeSandboxProxyUpstream(ws, code, reason); },
+    },
+  });
+}
+
+export type AppSocket = { closed: null | { code: number; reason: string }; echo(m: string): Promise<void> };
+/** Open a WebSocket to the app through that listener. `echo` proves it still reaches the app. */
+export async function openAppSocket(port: number, slug: string, headers: Record<string, string> = {}): Promise<AppSocket> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/?slug=${slug}`, { headers } as any);
+  let last = '';
+  const until = async (what: string, ok: () => boolean) => {
+    for (const by = Date.now() + 5000; !ok();) {
+      if (Date.now() > by || s.closed) throw new Error(`no ${what}; closed: ${JSON.stringify(s.closed)}`);
+      await Bun.sleep(10);
+    }
+  };
+  const s: AppSocket = { closed: null, echo: async (m) => { ws.send(m); await until(`echo of ${m}`, () => last === m); } };
+  ws.onmessage = (e) => { last = String(e.data); };
+  ws.onclose = (e) => { s.closed = { code: e.code, reason: e.reason }; };
+  await until('open socket', () => ws.readyState === WebSocket.OPEN);
+  return s;
+}

@@ -3,7 +3,7 @@
 // Run: bun test src/apps/access.int.test.ts
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { Rig } from './testRig';
+import { Rig, openAppSocket, serveAppSockets, type AppSocket } from './testRig';
 import { safeNext, stripAccessCookies } from './access';
 
 setDefaultTimeout(60_000);
@@ -259,40 +259,13 @@ describe('the access setting', () => {
 
 describe('an open WebSocket', () => {
   dbTest('is closed when the access it was let in under changes, and by nothing else', async () => {
-    const { resolveSandboxWebSocketUpgrade, prepareSandboxProxyUpstream, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream, drainSandboxProxy } = await import('../sandboxProxy');
-    const { appHost } = await import('../appDomain');
-    // server.ts's upgrade. The client cannot set Host, so the app's rides in the query.
-    const cp = Bun.serve<import('../sandboxProxy').SandboxProxyWSData>({
-      port: 0, hostname: '127.0.0.1',
-      async fetch(req, srv) {
-        const slug = new URL(req.url).searchParams.get('slug');
-        if (!slug) return new Response('not a test socket', { status: 400 });
-        const headers = new Headers(req.headers);
-        headers.set('host', appHost(slug));
-        const r = await resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
-        if (r.kind === 'response') return r.response;
-        const up = await prepareSandboxProxyUpstream(r.data);
-        if (!up.ok) { r.data.release?.(); return up.response; }
-        return srv.upgrade(req, { data: r.data }) ? undefined : new Response('upgrade failed', { status: 500 });
-      },
-      websocket: {
-        open(ws) { openSandboxProxyUpstream(ws); }, message(ws, m) { forwardSandboxProxyMessage(ws, m); },
-        drain(ws) { drainSandboxProxy(ws); }, close(ws, code, reason) { closeSandboxProxyUpstream(ws, code, reason); },
-      },
-    });
-    const connect = async (slug: string, headers: Record<string, string> = {}) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${cp.port}/?slug=${slug}`, { headers } as any);
-      const s = { closed: null as null | { code: number; reason: string }, last: '', echo: async (m: string) => { ws.send(m); await rig.until(`the echo of ${m}`, async () => s.last === m); } };
-      ws.onmessage = (e) => { s.last = String(e.data); };
-      ws.onclose = (e) => { s.closed = { code: e.code, reason: e.reason }; };
-      await rig.until('the socket to open', async () => ws.readyState === WebSocket.OPEN);
-      return s;
-    };
+    const cp = await serveAppSockets();
+    const connect = (slug: string, headers?: Record<string, string>) => openAppSocket(cp.port!, slug, headers);
     const a = await liveApp({});
     const other = await liveApp({});
     try {
       const bystander = await connect(other.slug);
-      const shut = async (s: Awaited<ReturnType<typeof connect>>, why = "the app's access changed") => {
+      const shut = async (s: AppSocket, why = "the app's access changed") => {
         await rig.until('the socket to be closed', async () => s.closed, 3000);
         expect(s.closed).toEqual({ code: 1008, reason: why });
       };

@@ -12,6 +12,7 @@ let calls: { method: string; path: string; body: any }[] = [];
 let end: Record<string, unknown> = {};
 let mine: Record<string, unknown>[] = [];
 let uploaded: Buffer | null = null;
+let knowsAccess = true;
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
@@ -31,16 +32,17 @@ beforeAll(() => {
     if (u.pathname.endsWith('/cancel')) return Response.json({ deployment: d }, { status: 202 });
     if (u.pathname.endsWith('/rollback')) return Response.json({ queued: true, rolling_back_to: 2, deployment: d }, { status: 202 });
     if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } } });
-    return Response.json({ id: 'app_1', slug: 'shop', deployment: d }, { status: 202 });
+    return Response.json({ id: 'app_1', slug: 'shop', deployment: d, ...(knowsAccess && body?.access_mode ? { access_mode: body.access_mode } : {}) }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
-beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; });
+beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = null; knowsAccess = true; });
 
-async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
+const pt = (...args: string[]) => ptWith({}, ...args);
+async function ptWith(env: Record<string, string>, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
     stdin: new TextEncoder().encode(''), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json' },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -137,6 +139,49 @@ describe('pt app deploy <folder>', () => {
     expect(calls.find((c) => c.path === '/upload')!.body).toBeNull();
     expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
       slug: 'my-shop', port: 8080, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, runtime_env: { KEY: { value: 'v', secret: true } } } });
+  });
+
+  test('the first deploy puts the app behind its password in the request that creates it', async () => {
+    const dir = folder('guarded', APP);
+    const r = await pt('deploy', dir, '--access', 'password', '--access-secret', 'open-sesame', '--region', 'eu', '--cpu', '2');
+    expect(r.code).toBe(0);
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')).toEqual([{ method: 'POST', path: '/v1/apps', body: {
+      slug: 'guarded', port: 8080, source: { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' }, region: 'eu', cpu: 2, access_mode: 'password', access_secret: 'open-sesame' } }]);
+  });
+
+  test('a flag that would be dropped is refused before anything is uploaded or created', async () => {
+    const dir = folder('strict', APP);
+    for (const [flags, why] of [
+      [['--access-secret', 'open-sesame'], '--access-secret needs --access'],
+      [['--access', 'password'], '--access password needs the password'],
+      [['--access', 'pasword', '--access-secret', 'open-sesame'], '--access is public, password or token'],
+      [['--acces', 'password'], 'unknown flag --acces'],
+      [['--name', 'Shop'], 'unknown flag --name'],
+    ] as const) {
+      const r = await pt('deploy', dir, ...flags);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain(why);
+    }
+    const env = { PT_APP_ACCESS_SECRET: 'open-sesame' };
+    expect((await ptWith(env, 'deploy', dir)).err).toContain('PT_APP_ACCESS_SECRET is set and --access is not');
+    // An app that exists keeps its access: these flags are for its first deploy.
+    mine = [{ id: 'app_9', slug: 'strict', source: { kind: 'source' } }];
+    expect((await pt('deploy', dir, '--access', 'password', '--access-secret', 'open-sesame')).err).toContain("--access, --access-secret: only for an app's first deploy");
+    expect(uploaded).toBeNull();
+    expect(calls.every((c) => c.method === 'GET')).toBe(true);
+    // Every flag the command has is still taken, spelled either way.
+    mine = [];
+    expect((await pt('deploy', dir, '-q', '--no-input', '--healthPath', '/up', '--env', 'A=1')).code).toBe(0);
+    expect(calls.at(-1)!.body).toMatchObject({ health_path: '/up', runtime_env: { A: { value: '1' } } });
+    expect((await ptWith(env, 'deploy', dir, '--access', 'token')).code).toBe(0);
+    expect(calls.at(-1)!.body).toMatchObject({ access_mode: 'token', access_secret: 'open-sesame' });
+  });
+
+  test('a server that ignores the access rule is not taken for one that applied it', async () => {
+    knowsAccess = false;
+    const r = await pt('deploy', folder('old', APP), '--access', 'token', '--access-secret', 'open-sesame');
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain('anyone can open it');
   });
 
   test('in a git checkout, what .gitignore names is not sent', async () => {

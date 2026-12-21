@@ -41,6 +41,7 @@ import { appsEnabled, cfgBool, K } from './config';
 // we open the TCP socket ourselves and speak HTTP/1.1 directly.
 
 import { sql } from './db/client';
+import * as dbClient from './db/client';
 import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
@@ -57,7 +58,7 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
-import { APP_TOKEN_HEADER, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
+import { APP_ACCESS_CHANGED, APP_DELETED, APP_TOKEN_HEADER, accessRule, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
 import { appRouteKey, cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
@@ -431,15 +432,27 @@ export function forgetRoute(sbxId: string): void {
  * began before the change), and every open WebSocket to it is closed, since it
  * was let in under the old rule. How many were open.
  *
- * This process only, as with forgetRoute: another control plane's cache lasts
- * ROUTE_CACHE_TTL_MS, and sockets it holds stay open until they close.
+ * This process only. A write goes through apps/accessChange.ts, which tells the others.
  */
 export function evictAppRoute(app: { id: string; slug: string }, reason: string): number {
-  forgetAppRoute(app);
-  routeQueries.delete(appRouteKey(app.slug));
+  forgetApp(app);
   const sockets = [...liveAppSockets.get(app.id) ?? []];
   for (const ws of sockets) closeForGrant(ws, reason);
   return sockets.length;
+}
+
+function forgetApp(app: { id: string; slug: string }): void {
+  forgetAppRoute(app);
+  routeQueries.delete(appRouteKey(app.slug));
+}
+
+/**
+ * Another control plane changed who may open this app: read it again, and close
+ * the sockets here that its rule no longer lets in. How many were closed.
+ */
+export function refreshAppAccess(app: { id: string; slug: string }): Promise<number> {
+  forgetApp(app);
+  return rejudgeAppSockets([app.id]);
 }
 
 /**
@@ -832,8 +845,9 @@ export type SandboxProxyWSData = {
   previewPort?: number;
   previewToken?: string | null;
   judgedSeq?: number;
-  /** App hosts: the app whose access rule let this socket in. A change to the rule closes it (evictAppRoute). */
+  /** App hosts: the app, and the rule (accessRule) that let this socket in. A change to the rule closes it (evictAppRoute, rejudgeAppSockets). */
   appId?: string;
+  appRule?: string;
   /**
    * The upgrade said it is plumbing (isPlumbing: the ptxp link's /link, /ports
    * and /mux), so neither it nor any frame on it resets the idle clock
@@ -1106,8 +1120,8 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 
   // What the socket was let in on, so a later unexpose, rotate or revoke can end
   // it (rejudgeProxySockets). A private port's token passed privatePortVerdict above.
-  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId'> = {};
-  if (route.appAccess) grant = { appId: route.appAccess.appId, judgedSeq };
+  let grant: Pick<SandboxProxyWSData, 'previewPort' | 'previewToken' | 'judgedSeq' | 'appId' | 'appRule'> = {};
+  if (route.appAccess) grant = { appId: route.appAccess.appId, appRule: accessRule(route.appAccess), judgedSeq };
   else if (!appHost) {
     const isPublic = route.exposures[String(parsed!.port)]?.public === true;
     const token = isPublic ? null : extractPreviewToken(req.headers, url);
@@ -1157,8 +1171,51 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
 // (apps/edge/src/wsProxy.ts).
 type ProxySocket = import('bun').ServerWebSocket<SandboxProxyWSData>;
 const liveProxySockets = new Map<string, Set<ProxySocket>>();
-/** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute). */
+/** Every open socket to an app host, by app: closed when the app's access changes (evictAppRoute, rejudgeAppSockets). */
 const liveAppSockets = new Map<string, Set<ProxySocket>>();
+
+/**
+ * How often this process judges its open app sockets again, so a change made by
+ * another control plane closes them even when nothing told this one. One query
+ * by primary key for all of them, and none while no app socket is open.
+ */
+export const APP_ACCESS_SWEEP = { everyMs: 5_000 };
+let appSweep: ReturnType<typeof setTimeout> | null = null;
+let appSweepWarnedAt = 0;
+
+function scheduleAppSweep(): void {
+  if (appSweep || liveAppSockets.size === 0) return;
+  appSweep = setTimeout(async () => {
+    try { await rejudgeAppSockets([...liveAppSockets.keys()]); }
+    catch (e: any) {
+      // As for preview sockets: closing every open one on a database hiccup would be an outage. The next sweep asks again.
+      if (Date.now() - appSweepWarnedAt > 60_000) {
+        appSweepWarnedAt = Date.now();
+        console.warn(`[app-access] open sockets not re-judged, the apps could not be read: ${e?.message ?? e}`);
+      }
+    } finally { appSweep = null; scheduleAppSweep(); }
+  }, APP_ACCESS_SWEEP.everyMs);
+  appSweep.unref?.();
+}
+
+/** Close this process's open sockets to these apps whose rule is no longer the app's. How many were closed. */
+async function rejudgeAppSockets(appIds: string[]): Promise<number> {
+  // Those open now: one that opens while the apps are read may know a newer rule than the read.
+  const sockets = appIds.flatMap((id) => [...liveAppSockets.get(id) ?? []]);
+  if (sockets.length === 0) return 0;
+  // The control pool, which a request flood cannot starve. Some suites stub db/client without it.
+  const q = (dbClient as { sqlControl?: typeof sql }).sqlControl ?? sql;
+  const rows = await q`SELECT id AS app_id, access_mode, access_secret_enc FROM apps WHERE id = ANY(${appIds}::text[]) AND deleted_at IS NULL` as any[];
+  const rules = new Map(rows.map((r) => [r.app_id as string, accessRule(appAccessOf(r))]));
+  let n = 0;
+  for (const ws of sockets) {
+    const { appId, appRule } = ws.data;
+    if (!liveAppSockets.get(appId!)?.has(ws) || rules.get(appId!) === appRule) continue;
+    closeForGrant(ws, rules.has(appId!) ? APP_ACCESS_CHANGED : APP_DELETED);
+    n++;
+  }
+  return n;
+}
 
 /** How many open preview sockets this process holds to their grant (tests, diagnostics). */
 export function trackedProxySocketCount(sbxId?: string): number {
@@ -1180,10 +1237,11 @@ function trackProxySocket(ws: ProxySocket): void {
     let open = liveAppSockets.get(d.appId);
     if (!open) liveAppSockets.set(d.appId, open = new Set());
     open.add(ws);
+    scheduleAppSweep();
     // The access changed after this socket was judged and before it opened: close
     // it as the open ones were, once this open has attached its edge leg.
     if (d.judgedSeq !== undefined && forgottenSince(d.appId, d.judgedSeq)) {
-      queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, 'the app\'s access changed'); });
+      queueMicrotask(() => { if (liveAppSockets.get(d.appId!)?.has(ws)) closeForGrant(ws, APP_ACCESS_CHANGED); });
     }
     return;
   }

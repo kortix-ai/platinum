@@ -24,6 +24,9 @@ import { decrypt, type EncryptedSecret } from '../secrets';
 import type { AppAccessMode } from './schema';
 
 export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const satisfies readonly AppAccessMode[];
+/** Why an open WebSocket was closed, as its client reads it. */
+export const APP_ACCESS_CHANGED = "the app's access changed";
+export const APP_DELETED = 'the app was deleted';
 /** What the proxy knows about an app route's gate. Absent on sandbox routes. */
 export type AppAccess = { appId: string; mode: AppAccessMode; secretEnc: EncryptedSecret | null };
 
@@ -47,6 +50,13 @@ export type AccessVerdict =
 /** The route row's columns as the app route query selects them. */
 export function appAccessOf(r: { app_id: string; access_mode: string | null; access_secret_enc: EncryptedSecret | null }): AppAccess {
   return { appId: r.app_id, mode: (r.access_mode ?? 'public') as AppAccessMode, secretEnc: r.access_secret_enc ?? null };
+}
+
+/** The rule itself: the mode and what the secret is. The same for the same secret sealed again. */
+export function accessRule(access: AppAccess): string {
+  if (access.mode === 'public') return 'public';
+  const secret = openSecret(access.secretEnc);
+  return `${access.mode}:${secret === null ? '' : secretFp(secret)}`;
 }
 
 /**
