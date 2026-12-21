@@ -257,12 +257,13 @@ cd "$REPO_DIR"
 pt_volfs_build() {
   make -s -C hosts/host-agent/cmd/pt-volfs OUT=/tmp/pt-volfs 2>/dev/null && return 0
   _img=mirror.gcr.io/library/debian:trixie-slim
+  PULL_WITH=podman bash infra/scripts/pull-public-image.sh "$_img" || return 1
   podman run --rm -v "$REPO_DIR/hosts/host-agent/cmd/pt-volfs":/src:ro -v /tmp:/out "$_img" sh -ec '
     apt-get update -qq >/dev/null
     apt-get install -y -qq --no-install-recommends gcc make libc6-dev libext2fs-dev >/dev/null
     cp /src/main.c /src/Makefile /tmp/ && make -s -C /tmp OUT=/out/pt-volfs' >/dev/null 2>&1
   _rc=$?
-  podman rmi -f "$_img" >/dev/null 2>&1 || true
+  podman rmi -f "$_img" "docker.io/${_img#mirror.gcr.io/}" >/dev/null 2>&1 || true
   return $_rc
 }
 if pt_volfs_build \

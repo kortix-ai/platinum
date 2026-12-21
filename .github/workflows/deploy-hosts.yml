@@ -59,6 +59,7 @@ on:
       # ever lands in this file, extract the contract to its own module and list
       # THAT here — do not re-add the route file.
       - 'infra/build-host-binaries.sh'
+      - 'infra/scripts/pull-public-image.sh'  # how that build and host-install.sh get their images
       - 'infra/deploy-hosts.sh'
       - 'infra/env.sh'
       - 'infra/scripts/apply-host-cas-env.sh'
