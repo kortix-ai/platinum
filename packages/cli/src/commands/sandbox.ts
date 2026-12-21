@@ -242,7 +242,7 @@ const create = defineCommand({
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
-    gpus: { type: 'string', description: 'GPUs (needs GPU access on the organization)' },
+    gpus: { type: 'string', description: 'Whole GPUs to attach (needs GPU access for your organization)' },
     'gpu-type': { type: 'string', description: 'With --gpus: the GPU model, e.g. h100, l40s, rtx-4090, or a PCI id like 10de:2330; default: any' },
     region: { type: 'string', description: 'Region' },
     runtime: { type: 'string', description: 'Execution backend (see `pt api /v1/runtimes`); default microvm' },

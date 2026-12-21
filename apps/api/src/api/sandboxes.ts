@@ -95,7 +95,7 @@ function fileClientGone(message: string) {
   return new Response(JSON.stringify({ error: message }), { status: 499, headers: { 'content-type': 'application/json' } });
 }
 import {
-  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, releaseRamAboveLive, residentStartFits,
+  schedule, scheduleOnHost, reserveCapacity, releaseCapacity, releaseSandboxCapacity, releaseRamAboveLive, residentStartFits,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct, placementExclusions, capacityShortfall, noCapacityMessage,
   reconcileHostCapacity, newCapacityReconcileDeferral, reserveHost, reserveHostStatements, placeReserved,
@@ -117,7 +117,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -212,6 +212,10 @@ import {
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
+import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
+import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
+import type { ChatgptDelivery } from '../agentProfiles/chatgpt/files';
+import { AGENTS_TEMPLATE, agentsImageSpec } from '../agentRuns/image';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -223,7 +227,7 @@ import {
 import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
-import { gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported } from '../gpu';
+import { CPU_MAX_WITHOUT_GPU, gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported, RAM_MAX_MB_WITHOUT_GPU } from '../gpu';
 import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
@@ -238,7 +242,7 @@ import { METADATA_TOO_LARGE, metadataFits } from '../callerMetadata';
 import { filesMark, filesOpDesc } from '../filesTiming';
 import {
   START_JOINABLE_STATES as START_JOINABLE, START_TRANSIENT_STATES as START_TRANSIENT,
-  transitionSandboxState, POLICY_STORE_STATES, type SandboxState,
+  transitionSandboxState, POLICY_STORE_STATES, CAPACITY_FREE_STATES, type SandboxState,
 } from '../sandboxState';
 
 // The webhook emitter, imported on a create's first sandbox.created and once (importOnce.ts): an import() per
@@ -752,7 +756,12 @@ const PORTS_ALIAS_MSG =
   'ports are exposed with `expose: [{ port, public }]` on create (or POST /v1/sandboxes/:id/expose afterwards); '
   + '`exposed_ports` is the READ-ONLY field on a sandbox row and is not accepted here';
 
-/** The largest disk_gb a sandbox whose root disk is NOT a volume may have. */
+/**
+ * The largest disk_gb a sandbox whose root disk is NOT a volume may have, with
+ * GPUs or without: its backup and its archive are one upload of the whole disk,
+ * which must finish in 40 minutes (hostCommandPolicy.ts
+ * BACKUP_UPLOAD_BUDGET_MAX_S), about 105 GB at the 45 MiB/s measured there.
+ */
 const NON_ROOT_DISK_MAX_GB = 100;
 /** The schema's ceiling on disk_gb: a root-volume sandbox's, before its plan's cap (rootDiskCapGb). */
 const ROOT_DISK_SCHEMA_MAX_GB = 1000;
@@ -761,11 +770,18 @@ const ROOT_DISK_SCHEMA_MAX_GB = 1000;
  * saves a memory image, and the host's prefault budget is sized for at most
  * this (hostCommandPolicy.ts PREFAULT_HOST_CEILING_S, host-agent pause.go).
  */
-const NON_ROOT_RAM_MAX_MB = 32768;
+const NON_ROOT_RAM_MAX_MB = RAM_MAX_MB_WITHOUT_GPU;
 /** A root-volume sandbox's: a stop is a commit of its disk, never a memory image. */
 const ROOT_RAM_SCHEMA_MAX_MB = 65536;
 /** /resize's (and create's) ceiling on cpu. */
-const RESIZE_CPU_SCHEMA_MAX = 16;
+const RESIZE_CPU_SCHEMA_MAX = CPU_MAX_WITHOUT_GPU;
+/**
+ * A GPU sandbox's ceilings on cpu and ram_mb, whatever its root disk is. It
+ * cold-boots and stops without memory, so no memory image bounds its RAM, only
+ * the time a host takes to pin it before the boot (hostCommandPolicy.ts gpuPinS).
+ */
+const GPU_CPU_MAX = 64;
+const GPU_RAM_MAX_MB = 262144;
 
 // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
 // a VM from the usage sampler AND the negative-balance reaper (perpetual
@@ -877,6 +893,7 @@ export const liveBrowserTemplateRefusal = (t: { name?: string | null; orgId?: st
 const AUTO_STOP_MAX_MINUTES = 43200;
 const AUTO_DAYS_MAX = 365;
 
+const ProfileRef = z.object({ profile: z.string().min(1).max(64).optional() });
 const CreateBody = z.object({
   template: z.string().optional(),
   // A cell's Worker: one plain path segment, its folder under the org prefix.
@@ -894,11 +911,13 @@ const CreateBody = z.object({
   // `POST {template:"kortix-computer"}` would silently get 1c/512m/2g and
   // either OOM (kortix wants 8 GiB) or skip the warm-pool path entirely
   // (the pool config is keyed on the exact 4c/8g/4g shape).
-  cpu:     z.number().int().min(1).max(16).optional(),
-  // Up to 32 GB, or 64 GB when the root disk is a volume (NON_ROOT_RAM_MAX_MB):
-  // only a box with a disk-only stop may be that big (no memory image to save).
-  ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
-  ramMb:   z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+  // cpu: up to 16, or 64 with GPUs. ram_mb: up to 32 GB, or 64 GB when the root
+  // disk is a volume (NON_ROOT_RAM_MAX_MB), or 256 GB with GPUs: only a box with
+  // a disk-only stop may be that big (no memory image to save). The handler
+  // checks which (overCpuSchemaMax, overRamSchemaMax).
+  cpu:     z.number().int().min(1).max(GPU_CPU_MAX).optional(),
+  ram_mb:  z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
+  ramMb:   z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
   // Up to 100 GB, or up to 1000 GB when the root disk is a volume
   // (root_volume): checked in the handler (NON_ROOT_DISK_MAX_GB, rootDiskCapGb).
   disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
@@ -1027,6 +1046,9 @@ const CreateBody = z.object({
   // may not be written into Y — it permits Z"), and running them through zod
   // would collapse every one of them into a generic path error.
   secrets: z.unknown().optional(),
+  // An agent profile (agentProfiles/), by name or id: its keys join `secrets` and its model settings join the env.
+  // Unchecked here: with profiles off for the org it is dropped like any unknown field (ProfileRef checks it).
+  profile: z.unknown().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -1721,9 +1743,15 @@ function liveLimits(row: { orgId?: string; metadata?: unknown }, root: boolean, 
   };
 }
 
+/** A cpu past what a sandbox of this kind can ever have, admins included. */
+function overCpuSchemaMax(cpu: number, gpus: number): number | null {
+  const max = gpus > 0 ? GPU_CPU_MAX : RESIZE_CPU_SCHEMA_MAX;
+  return cpu > max ? max : null;
+}
+
 /** A ram_mb past what a sandbox of this kind can ever have, admins included. */
-function overRamSchemaMax(ramMb: number, root: boolean): number | null {
-  const max = root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
+function overRamSchemaMax(ramMb: number, root: boolean, gpus: number): number | null {
+  const max = gpus > 0 ? GPU_RAM_MAX_MB : root ? ROOT_RAM_SCHEMA_MAX_MB : NON_ROOT_RAM_MAX_MB;
   return ramMb > max ? max : null;
 }
 
@@ -1731,6 +1759,22 @@ function overRamSchemaMax(ramMb: number, root: boolean): number | null {
 function overDiskSchemaMax(diskGb: number, root: boolean): number | null {
   const max = root ? ROOT_DISK_SCHEMA_MAX_GB : NON_ROOT_DISK_MAX_GB;
   return diskGb > max ? max : null;
+}
+
+/** The 400 body of a create whose size no sandbox of its kind can have, or null. A size not given passes. */
+function pastSchemaMax(spec: { cpu?: number; ram_mb?: number; disk_gb?: number; gpus: number }, root: boolean) {
+  const past = (field: 'cpu' | 'ram_mb' | 'disk_gb', what: string, cap: number, unit: string, more: string) => ({
+    error: `${field}=${spec[field]} is past the ${what} this sandbox can have (${cap}${unit}${more})`,
+    code: 'spec_over_tier_cap', field, requested: spec[field], cap,
+  });
+  const onVolume = root ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more';
+  const withGpu = spec.gpus > 0 ? '' : '; a sandbox with a GPU can have more';
+  const cpu = spec.cpu == null ? null : overCpuSchemaMax(spec.cpu, spec.gpus);
+  if (cpu != null) return past('cpu', 'most vCPUs', cpu, '', withGpu);
+  const ram = spec.ram_mb == null ? null : overRamSchemaMax(spec.ram_mb, root, spec.gpus);
+  if (ram != null) return past('ram_mb', 'largest memory', ram, ' MB', onVolume);
+  const disk = spec.disk_gb == null ? null : overDiskSchemaMax(spec.disk_gb, root);
+  return disk == null ? null : past('disk_gb', 'largest disk', disk, ' GB', onVolume);
 }
 
 // GLOBAL per-sandbox FLOOR (sandboxSpecMin): reject a spec below the boot-safety minimum
@@ -2705,7 +2749,7 @@ const UNCARRIED_METADATA = new Set([
   'network', 'egress', 'exposures', 'revoked_generations', 'ssh_keys', 'agent', 'envUnset',
   'clonedFrom', 'forkedFrom', 'snapshotId',
   'migratingSince', 'last_start', 'last_stop', 'restore_fallback', 'resize_prev', 'nodeShareMove',
-  'autoRestoredAt', 'restoreFailedHosts', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
+  'autoRestoredAt', 'restoreFailedHosts', 'restoreFailedSince', 'bootFailedHosts', ROOT_PRECONVERT_KEY, ROOT_PRECONVERT_MISSES_KEY,
   'restart', 'heals', 'healExhaustedAt',
   LIFETIME_KEY,
   'snapshotBuilder', 'snapshotName', 'builderAliveAt',
@@ -3066,6 +3110,22 @@ async function restoreSnapshotAsNewSandbox(
   // production paths.
   fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
   return { ok: true, id: newId };
+}
+
+/**
+ * A copy of a sandbox with GPUs, refused before anything else is asked (credit, spawn budget, pool) or done. A copy
+ * of its memory: never. A copy of its root volume is a create that cold-boots and takes GPUs of its own, so it needs
+ * the org's GPU access, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
+ */
+async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A clone' | 'A fork'): Promise<Response | null> {
+  if (!((sbx.gpus ?? 0) > 0)) return null;
+  const memory = what === 'A fork' && ((await c.req.json().catch(() => null)) as { memory?: unknown } | null)?.memory === true;
+  if (memory || !await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    return c.json(gpuUnsupported(sbx, memory ? 'A fork of its memory' : what,
+      `Create a new sandbox with gpus instead${memory ? '' : '; one with a root_volume can be copied'}.`), 409);
+  }
+  const noAccess = await gpuAccessRefusal(sbx, auth.role === 'admin');
+  return noAccess && c.json(noAccess, 403);
 }
 
 /**
@@ -5316,6 +5376,8 @@ async function forkFromStoppedMemory(c: any, auth: AuthCtx, sbx: any, body: Reco
   return c.json({ forked_from: id, memory: true, requested: count, forks }, 201);
 }
 
+const RESTORE_IN_PROGRESS = 'this sandbox is already being restored from its backup';
+
 export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
 
   // A caller is blocked on these: their statements stay warm whatever else is busy.
@@ -5480,6 +5542,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ? ttlRefusal((createJson as Record<string, unknown>).ttl_seconds) : null;
     if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', min: TTL_MIN_S, max: TTL_MAX_S }, 400);
     const raw = CreateBody.parse(createJson);
+    // Before an inline image is built for it; again below, on the size its template gives.
+    const oversize = pastSchemaMax(raw, !!raw.root_volume);
+    if (oversize) return c.json(oversize, 400);
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
@@ -5510,6 +5575,30 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const imageHome = raw.image ? await imageCreateRegionFor(c, createJson) : null;
     const regional = await regionalCreate(c, raw.region ?? imageHome ?? undefined, !!raw.image);
     if (regional) return regional;
+    // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
+    // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
+    // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    let chatgptLogins: ChatgptDelivery[] = [];
+    const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
+    // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
+    // a create and its retry changes nothing.
+    const asSent = profile ? { ...raw } : null;
+    if (!profile) delete raw.profile;
+    if (profile) {
+      let expanded: Awaited<ReturnType<typeof expandProfileForCreate>>;
+      try { expanded = await expandProfileForCreate(auth.orgId, profile); }
+      catch (e: any) {
+        if (e instanceof SecretInputError) return c.json({ error: e.message, code: e.code }, e.status);
+        throw e;
+      }
+      const own = raw.secrets;
+      if (own === undefined || own === null || Array.isArray(own)) {
+        raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
+      }
+      raw.envVars = { ...expanded.env, ...raw.envVars };
+      chatgptLogins = expanded.chatgpt;
+      raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
+    }
 
     timing.mark('p_request');
     // The credit gate depends on nothing but the org, so its one database round
@@ -5617,7 +5706,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // wait_timeout_ms change create semantics but live outside the body.
     const requestHash = idemKey
       ? sha256hex(canonicalJson({
-          b: c.get('runnerCreate')?.hashBody ?? raw,
+          b: c.get('runnerCreate')?.hashBody ?? asSent ?? raw,
           q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
         }))
       : '';
@@ -5842,7 +5931,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // boot env and the restore path's /etc/pt-env all carry them. A key the
         // caller also set is refused rather than silently overwritten.
         const placeholderEnv: Record<string, string> = {};
-        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder') placeholderEnv[r.alias] = attachPlaceholders[i]; });
+        attachSet.forEach((r, i) => { if (r.secret.mode === 'placeholder' && !r.fallbackFor) placeholderEnv[r.alias] = attachPlaceholders[i]; });
         for (const k of Object.keys(placeholderEnv)) {
           if (Object.hasOwn(raw.envVars, k)) throw new SecretInputError(placeholderEnvConflictMessage(k), 'env_name_conflict', 409);
         }
@@ -5985,6 +6074,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.image = { ...defaultImageSpec(), steps: [] };
         defaultedImage = true;
       } else raw.template = named;
+    }
+    // `pt-agents`, the template with the coding agents installed, resolves like
+    // the default: a registered one if there is one, else its pinned image (agentRuns/image.ts).
+    if (!raw.image && raw.template?.trim() === AGENTS_TEMPLATE && RUNTIMES[runtime]?.capabilities.customImage
+      && agentRunsEnabled(auth.orgId, auth.role === 'admin')) {
+      const registered = await lookupTpl(AGENTS_TEMPLATE);
+      if (!registered || (registered.state !== 'ready' && registered.state !== 'building')) {
+        raw.template = null;
+        raw.image = agentsImageSpec();
+      }
     }
 
     // Inline-image flow: build (or cache-hit) the template first, then fall
@@ -6302,20 +6401,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
     // Admins bypass (platform operator can provision anything). Enforced on the FINAL
     // resolved spec so inheriting a big template default can't bypass it either.
-    const ramMax = overRamSchemaMax(body.ram_mb, !!raw.root_volume);
-    if (ramMax != null) {
-      return c.json({
-        error: `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
-        code: 'spec_over_tier_cap', field: 'ram_mb', requested: body.ram_mb, cap: ramMax,
-      }, 400);
-    }
-    const diskMax = overDiskSchemaMax(body.disk_gb, !!raw.root_volume);
-    if (diskMax != null) {
-      return c.json({
-        error: `disk_gb=${body.disk_gb} is past the largest disk this sandbox can have (${diskMax} GB${raw.root_volume ? '' : '; a sandbox whose root disk is a volume (root_volume) can have more'})`,
-        code: 'spec_over_tier_cap', field: 'disk_gb', requested: body.disk_gb, cap: diskMax,
-      }, 400);
-    }
+    const past = pastSchemaMax(body, !!raw.root_volume);
+    if (past) return c.json(past, 400);
     if (auth.role !== 'admin') {
       const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb, !!raw.root_volume);
       if (over) return c.json({
@@ -7821,7 +7908,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           const r = locked[i];
           const binding = {
             id: `sb_${ulid()}`, sandboxId: sbxId, orgId: auth.orgId, secretId: r.secret.id,
-            envName: r.alias, headerName: r.header,
+            envName: r.alias, headerName: r.header, fallbackFor: r.fallbackFor, fallbackRank: r.fallbackRank,
             // The placeholders minted during validation, so the set that was
             // checked is byte-identical to the set that is stored.
             placeholder: attachPlaceholders[i],
@@ -8618,6 +8705,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
     }
+    // The agents' ChatGPT login files; a create that waits answers once they are there.
+    const chatgptDelivered = deliverChatgptLogins(sbxId, chatgptLogins, body.envVars as Record<string, string>);
     // A non-waiting create answers from the committed rows now: its mount
     // projection (including the stale check) needs no audit result, so start
     // that read beside the audit instead of one round trip after it. Only the
@@ -8660,6 +8749,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Drain the bounded advisory stale lookup before any exposure early return.
       await waitedMountsRead.catch(() => {});
     }
+    if (finalState === 'running') await chatgptDelivered;
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
@@ -10900,6 +10990,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const noAccess = await gpuAccessRefusal(sbx);
       if (noAccess) return c.json(noAccess, 403);
     }
+    // Answered before a host is booked for it; the claim below decides a race.
+    const [now] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    if (now?.state === 'restoring') return err(c, 409, 'restore_in_progress', RESTORE_IN_PROGRESS);
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -11010,6 +11103,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
           throw new AdmissionConflictError('restore_state_changed', 'sandbox restore eligibility changed while the request was being admitted; retry');
         }
+        // The row is the claim: the first restore holds it as 'restoring', placed on its host, and any other that
+        // was admitted beside it would queue a second command and book a second host.
+        if (locked.state === 'restoring') throw new AdmissionConflictError('restore_in_progress', RESTORE_IN_PROGRESS);
+        if (locked.hostId !== sbx.hostId) {
+          throw new AdmissionConflictError('restore_state_changed', 'the sandbox moved to another host while restore was being admitted; retry');
+        }
         if ((locked as any).backupS3Key !== bkKey) {
           throw new AdmissionConflictError('restore_state_changed', 'the sandbox backup changed while restore was being admitted; retry');
         }
@@ -11021,8 +11120,12 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           internalIp: null,
           state: 'restoring',
           errorMessage: null,
+          // The last restore's failed hosts and retry window are not this one's (reconcileRestoringFailures).
+          metadata: sqlExpr`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`,
           ...(undelete ? { deletedAt: null } : {}),
         }).where(eq(sandboxes.id, id));
+        // A sandbox restored while it still ran leaves its old host here. One resumed just before was not booked yet.
+        if (!undelete) await releaseSandboxCapacity(locked, tx, { maybeUnbooked: true });
 
         // Re-open billing in the same transaction as resurrection. There is
         // never a committed live sandbox without a live billing watermark.
@@ -12315,8 +12418,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({
-      cpu:     z.number().int().min(1).max(RESIZE_CPU_SCHEMA_MAX).optional(),
-      ram_mb:  z.number().int().min(128).max(ROOT_RAM_SCHEMA_MAX_MB).optional(),
+      cpu:     z.number().int().min(1).max(GPU_CPU_MAX).optional(),
+      ram_mb:  z.number().int().min(128).max(GPU_RAM_MAX_MB).optional(),
       disk_gb: z.number().int().min(1).max(ROOT_DISK_SCHEMA_MAX_GB).optional(),
       // The size this sandbox's disk may grow to by itself when it is nearly
       // full (diskGrow.ts autogrowMaxGb); 0 turns that off.
@@ -12338,8 +12441,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox whose root disk is a volume: its disk grows live into the
     // device it booted on (diskGrow.ts), or at its next start.
     const rootVol = await (await import('../vol/rootVolume')).isRootSandbox(id);
+    if (body.cpu != null) {
+      const cpuMax = overCpuSchemaMax(body.cpu, sbx.gpus ?? 0);
+      if (cpuMax != null) {
+        return err(c, 400, 'spec_over_tier_cap', `cpu=${body.cpu} is past the most vCPUs this sandbox can have (${cpuMax})`, { field: 'cpu', requested: body.cpu, cap: cpuMax });
+      }
+    }
     if (body.ram_mb != null) {
-      const ramMax = overRamSchemaMax(body.ram_mb, rootVol);
+      const ramMax = overRamSchemaMax(body.ram_mb, rootVol, sbx.gpus ?? 0);
       if (ramMax != null) {
         return err(c, 400, 'spec_over_tier_cap', `ram_mb=${body.ram_mb} is past the largest memory this sandbox can have (${ramMax} MB)`, { field: 'ram_mb', requested: body.ram_mb, cap: ramMax });
       }
@@ -12965,6 +13074,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A clone');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
     // Same gate as create: an admin acting on another org's sandbox follows the base path.
     const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
@@ -12994,9 +13105,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A clone', 'Create a new sandbox with gpus instead.');
-    if (noGpu) return c.json(noGpu, 409);
-
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
@@ -13136,6 +13244,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A fork');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads before the snapshot go out together
     // (copyReadsAhead), unless the body asks for a memory fork, which reads
     // none of them; the template is read after the snapshot wait, as before.
@@ -13152,8 +13262,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
     const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
     if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
-      const noMemory = gpuUnsupported(sbx, 'A fork of its memory', 'Create a new sandbox with gpus instead.');
-      if (noMemory) return c.json(noMemory, 409);
       return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
     }
     if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
@@ -13165,8 +13273,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'fork', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A fork', 'Create a new sandbox with gpus instead; one with a root_volume can be forked.');
-    if (noGpu) return c.json(noGpu, 409);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     // A deleted organization must not be told it is short of credits: that
@@ -14742,7 +14848,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
              -- A row with no host goes straight to 'deleted': see below.
-             SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+             -- set_config notes, for the command below, that this row holds no capacity any more. It reads
+             -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
+             SET state = CASE WHEN host_id IS NULL THEN 'deleted'
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN (${sqlExpr.join(CAPACITY_FREE_STATES.map((s) => sqlExpr`${s}`), sqlExpr`, `)}) THEN id ELSE '' END, true) IS NOT NULL
+                              THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING (SELECT state      FROM prev) AS prev_state,

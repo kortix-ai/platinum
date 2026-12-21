@@ -65,7 +65,24 @@ func bridgeNeighWant() [3]struct {
 	case "off", "0", "false", "no":
 		return [3]kv{{"retrans_time_ms", 1000}, {"mcast_solicit", 3}, {"ucast_solicit", 3}}
 	}
-	return [3]kv{{"retrans_time_ms", bridgeNeighRetransMs}, {"mcast_solicit", bridgeNeighSolicit}, {"ucast_solicit", bridgeNeighSolicit}}
+	retrans, solicit := bridgeNeighRetry()
+	return [3]kv{{"retrans_time_ms", retrans}, {"mcast_solicit", solicit}, {"ucast_solicit", solicit}}
+}
+
+// bridgeNeighRetry is the retry ensureBridgeNeighProbe writes: every
+// bridgeNeighRetransMs, or PT_BRIDGE_NEIGH_RETRANS_MS (10-1000, host.env) when
+// set. The solicits scale with it so the windows stay ~3 s: an address that
+// answers nobody still fails after 3 s, a known guest still gets 3 s of unicast
+// probes. At 20 ms a restore's verifyGuestOnIP dial passes within ~20 ms of the
+// guest taking its address instead of up to 100 ms (~50 ARP frames a second on
+// the local segment while an address is unresolved).
+func bridgeNeighRetry() (retransMs, solicit int) {
+	retransMs = bridgeNeighRetransMs
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("PT_BRIDGE_NEIGH_RETRANS_MS"))); err == nil && v >= 10 && v <= 1000 {
+		retransMs = v
+	}
+	solicit = (bridgeNeighRetransMs*bridgeNeighSolicit + retransMs - 1) / retransMs
+	return retransMs, max(solicit, 3)
 }
 
 // ensureBridgeNeighProbe sets the bridge's neighbour retry (above). Best effort

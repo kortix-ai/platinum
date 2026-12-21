@@ -1769,15 +1769,43 @@
     {
       "idx": 264,
       "version": "7",
-      "when": 1797809675169,
-      "tag": "0264_gpu_seconds",
+      "when": 1797811737176,
+      "tag": "0264_agent_profiles",
       "breakpoints": true
     },
     {
       "idx": 265,
       "version": "7",
-      "when": 1797815452609,
-      "tag": "0265_gpu_type",
+      "when": 1797811745924,
+      "tag": "0265_agent_profile_provider_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1797811755898,
+      "tag": "0266_key_failover",
+      "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1797811765357,
+      "tag": "0267_chatgpt_logins",
+      "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1797818417234,
+      "tag": "0268_gpu_seconds",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "7",
+      "when": 1797819595148,
+      "tag": "0269_gpu_type",
       "breakpoints": true
     }
   ]

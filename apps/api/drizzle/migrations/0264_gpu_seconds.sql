@@ -1,1 +1,0 @@
-ALTER TABLE "billing_usage_segments" ADD COLUMN "gpus" integer DEFAULT 0 NOT NULL;

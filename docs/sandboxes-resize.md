@@ -135,8 +135,8 @@ The sandbox boots again from its disk at the new size. Files are kept. Processes
 
 | Limit | Value |
 |---|---|
-| `cpu` | 1 to 16, at most your tier's limit |
-| `ram_mb` | 256 to 32,768, at most your tier's limit |
+| `cpu` | 1 to 16, or 64 with a GPU, at most your tier's limit |
+| `ram_mb` | 256 to 32,768, or 262,144 with a GPU, at most your tier's limit |
 | `disk_gb` | grows only, up to 100, at most your tier's limit |
 | Template minimum | `cpu` and `ram_mb` cannot go below the template's own size |
 

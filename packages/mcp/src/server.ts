@@ -1035,11 +1035,11 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       type: z.enum(['persistent', 'ephemeral']).default('ephemeral')
         .describe('Lifecycle shorthand, expanded client-side into the auto-archive/auto-delete windows below. '
           + "'ephemeral' self-deletes; 'persistent' never does and is yours to delete."),
-      cpu: z.number().int().min(1).max(16).default(1),
+      cpu: z.number().int().min(1).max(64).default(1).describe('vCPUs: at most 16, or up to 64 (within the plan) with gpus'),
       // Default 512: the pt-base template rejects less (template minimum).
-      ram_mb: z.number().int().min(128).max(65_536).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume"),
+      ram_mb: z.number().int().min(128).max(262_144).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume, or up to 262144 with gpus"),
       disk_gb: z.number().int().min(1).max(1000).default(2).describe("Disk GB: at most 100, or up to 1000 (within the plan) for a sandbox whose root disk is a volume"),
-      gpus: z.number().int().min(1).max(8).optional().describe('Whole GPUs to attach. Needs GPU access on the organization; omit for none.'),
+      gpus: z.number().int().min(0).max(8).optional().describe('Whole GPUs to attach; only for organizations with GPU access.'),
       gpu_type: z.string().min(1).max(32).optional()
         .describe("With gpus: the GPU model, e.g. 'h100', 'l40s', 'rtx-4090', or a PCI id like '10de:2330'. Omit for any. An unavailable one errors and lists the valid types."),
       env: z.record(z.string().max(128), z.string().max(4096))

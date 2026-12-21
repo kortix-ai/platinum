@@ -15,7 +15,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEv
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseSandboxCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -55,13 +55,14 @@ import {
   type BindingRow as LeaseBindingRow, type SandboxRow as LeaseSandboxRow,
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
+import { KeyEvents, recordKeyEvents } from '../orgSecrets/keyFailover';
 import { egressPayload } from './network';
 import { armWork, waitsDisabled, wakeHost } from '../commandWake';
 import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { HostGpusZ, hostServesGpuType } from '../gpuModels';
+import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
@@ -175,6 +176,16 @@ export function oneTripSandboxLock(tx: any, sbxId: string) {
 // bounds the user-visible damage now without a host roll.
 const MAX_POLL_WAIT_MS = 8_000;
 
+/**
+ * A GPU host's devices and the state of each (host-agent gpu.go), in its registration's metadata and every heartbeat.
+ * Each as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is no list, and never fails the call.
+ */
+const HostGpusZ = z.array(z.object({
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
+    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
+    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
+  })).max(64);
+
 const RegisterBody = z.object({
   id: z.string().optional(),
   region: z.string(),
@@ -266,6 +277,8 @@ const LeaseBody = z.object({
     // memory and free JSON parsing for an authenticated machine credential.
     .refine((h) => Object.keys(h).length <= LEASE_MAX_IDS, { message: `have may name at most ${LEASE_MAX_IDS} sandboxes` })
     .optional(),
+  /** What happened to keys with fallbacks since the last request (orgSecrets/keyFailover.ts). */
+  keyEvents: KeyEvents,
 });
 
 /**
@@ -796,7 +809,7 @@ const HeartbeatBody = z.object({
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
-  gpuTotal: z.number().int().min(0).max(64).optional(),
+  gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
   gpus: HostGpusZ.optional().catch(undefined),
   // Cloud Hypervisors the agent killed (or found dying) that have not finished
   // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
@@ -1916,13 +1929,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The CP owns the observed-at timestamp. A heartbeat can refresh liveness
     // but cannot manufacture a post-roll registration generation for the
     // acceptance verifier.
+    // Its GPUs are what this agent lists now, or none: an earlier agent's list does not speak for it (scheduler.ts gpuRoom).
+    const gpus = HostGpusZ.safeParse(body.metadata.gpus);
+    if (gpus.success) body.metadata.gpus = gpus.data; else delete body.metadata.gpus;
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
-    // The cards may have changed since the last boot: only a list this agent sends now counts (gpuModels.ts).
-    const gpus = HostGpusZ.safeParse(registrationMetadata.gpus);
-    if (gpus.success) registrationMetadata.gpus = gpus.data;
-    else delete registrationMetadata.gpus;
     if (body.agentInstanceId) {
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
@@ -1930,7 +1942,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cpuBurstV (host-agent cpu_burst.go) and diskCloneRamV (host-agent restoreVM) are capabilities that have to
     // be able to fall: an agent rolled back below one registers without it, and a merged key never falls. Dropped
     // here, so only the registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts
-    // hostBootsDiskCopyAtRam). gpus too: an agent that lists none has unknown ones.
+    // hostBootsDiskCopyAtRam).
     const registrationMetadataUpdate = body.agentInstanceId
       ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
       : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
@@ -2515,7 +2527,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined || body.gpuTotal !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2659,7 +2671,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
-      // The same delete: without a readable list the cards are unknown, and no gpu_type may be placed on them.
+      // Deleted when absent: an agent that stops listing its devices is one that cannot hand them out (scheduler.ts gpuRoom).
       if (body.gpus !== undefined) md.gpus = body.gpus;
       else delete md.gpus;
       // Same delete: a CH that finally exited leaves the list.
@@ -2757,6 +2769,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
         upd.metadata = expr;
       }
+    } else {
+      upd.metadata = sql`metadata - 'gpus'`; // a beat that lists no device (the block above drops it on every other)
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
     // Telemetry only: a failed tier-stats write must never fail the beat.
@@ -4842,7 +4856,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // immutable generation pointer created by the current one.
           upd.snapCaptureToken = u.snapCaptureToken;
         }
-        // Any terminal state must release capacity. Missing 'failed-start' here was the
+        // Any terminal state must release the capacity the row still holds. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
@@ -4977,7 +4991,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
+          if (sbx) await releaseSandboxCapacity(sbx, tx, {
+            freedBefore: (origCmd?.payload as any)?.capacityFreed === true,
+            // A /resume in place books nothing; the reconciler's next recompute (every 10 s) does.
+            maybeUnbooked: !!sbx.lifecycleClaimedAt && Date.now() - sbx.lifecycleClaimedAt.getTime() < 60_000,
+          });
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
@@ -6621,6 +6640,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: sandboxSecretBindings.orgId, secretId: sandboxSecretBindings.secretId,
       envName: sandboxSecretBindings.envName, placeholder: sandboxSecretBindings.placeholder,
       revokedAt: sandboxSecretBindings.revokedAt,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
     }).from(sandboxSecretBindings)
       .where(and(inArray(sandboxSecretBindings.sandboxId, liveIds), isNull(sandboxSecretBindings.revokedAt))) : [];
     const bindingMap = new Map<string, LeaseBindingRow[]>();
@@ -6818,6 +6838,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .catch((e: any) => console.warn(`[secrets] leased-epoch stamp failed: ${e?.message ?? e}`));
       }
     }
+
+    if (body.keyEvents?.length) await recordKeyEvents(body.keyEvents, bindingRows, now);
 
     // Binding ids and gens ONLY — never a value, a placeholder or a secret
     // name. See leaseAuditMetadata. Skipped when nothing was sealed so a

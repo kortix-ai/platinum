@@ -5,7 +5,6 @@
 // sandbox that asked by id. A sandbox keeps the type it asked for
 // (sandboxes.gpu_type), so never rename or remove a name.
 import { sql, type SQL } from 'drizzle-orm';
-import { z } from 'zod';
 
 // Ids from the public PCI ID database (pci-ids.ucw.cz, 2026-12-20). One name
 // covers boards with the same chip and memory; a different memory size is
@@ -40,17 +39,16 @@ export const gpuTypeOf = (model: string): string => NAME_OF.get(model) ?? model;
 /** The PCI ids a type stands for. */
 export const gpuModelsOf = (type: string): readonly string[] => GPU_TYPES.get(type) ?? [type];
 
-/** The device list a host agent sends (host-agent gpu.go gpuReport), at registration and on every heartbeat. */
-export const HostGpusZ = z.array(z.object({
-  bdf: z.string().max(16), model: z.string().max(16),
-  state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
-  why: z.string().transform((v) => v.replace(/[^\x20-\x7e]+/g, ' ').slice(0, 500)).optional(),
-})).min(1).max(64);
+type HostGpu = { bdf: string; model: string; state: string; why?: string };
 
-/** A host's GPUs (hosts.metadata.gpus, each with its type), or undefined when it has none or its list is not one. */
-export function hostGpus(metadata: unknown): Array<z.infer<typeof HostGpusZ>[number] & { type: string }> | undefined {
-  const gpus = HostGpusZ.safeParse((metadata as { gpus?: unknown } | null)?.gpus);
-  return gpus.success ? gpus.data.map((g) => ({ ...g, type: gpuTypeOf(g.model) })) : undefined;
+/** A host's GPUs (hosts.metadata.gpus as api/hosts.ts HostGpusZ stored it, each with its type), or undefined when it lists none. */
+export function hostGpus(metadata: unknown): Array<HostGpu & { type: string }> | undefined {
+  const gpus = (metadata as { gpus?: unknown } | null)?.gpus;
+  if (!Array.isArray(gpus) || !gpus.length || !gpus.every((g) => typeof g?.model === 'string')) return undefined;
+  return (gpus as HostGpu[]).map((g) => {
+    const model = g.model.toLowerCase();
+    return { ...g, model, type: gpuTypeOf(model) };
+  });
 }
 
 /** gpuTypeGate for a host row in hand. False while its list is unknown. */
@@ -80,6 +78,6 @@ export function gpuTypeGate(gpus: number, type: string | null | undefined, md: S
   if (gpus > 0 && type === undefined) throw new Error('a placement with GPUs must name their type, or null for any');
   if (!(gpus > 0) || !type) return sql``;
   const ids = sql.join(gpuModelsOf(type).map((id) => sql`${id}`), sql`, `);
-  return sql` AND COALESCE((SELECT bool_and(COALESCE(g->>'model', '') IN (${ids}))
+  return sql` AND COALESCE((SELECT bool_and(lower(COALESCE(g->>'model', '')) IN (${ids}))
           FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${md}->'gpus') = 'array' THEN ${md}->'gpus' ELSE '[]'::jsonb END) g), false)`;
 }

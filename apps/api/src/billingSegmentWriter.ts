@@ -84,9 +84,8 @@ function rowsFor(op: OpenOp): string {
     `${lit(iso(op.settledThroughMs))}::timestamptz`,
     op.closeReason == null ? 'NULL::text' : lit(op.closeReason),
     numLit(op.segmentVersion, 'segment_version'),
-    // A sandbox's GPU count never changes, so it is stamped, not planned: its
-    // GPU-seconds are billed_secs * gpus, at no price (usageSource.ts).
-    op.kind === 'compute' ? `COALESCE((SELECT s.gpus FROM sandboxes s WHERE s.id = ${lit(op.sandboxId)}), 0)` : '0',
+    // Its GPU-seconds are billed_secs * gpus, at no price (usageSource.ts).
+    numLit(op.gpus ?? 0, 'gpus'),
   ].join(',') + ')';
 }
 

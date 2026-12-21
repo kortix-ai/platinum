@@ -376,14 +376,14 @@ export function meterStorageGibSecs(secs: number, shape: MeterShape): number {
 }
 
 /**
- * GPU-seconds: recorded, NOT PRICED. A row or segment of them always carries
- * price 0, so no reader can turn them into money; setting a price is a product
- * decision that adds a price here and a column beside the other three.
+ * The GPU-seconds of `secs` of compute, for the record of it: recorded, NOT PRICED, so no reader can turn them into
+ * money. They ride on the interval's cpu row (billing_events.gpu_secs), never on a row of their own: a sandbox writes
+ * its usage every minute and nothing deletes those rows. Nothing at all for a sandbox without GPUs.
  */
-export function meterGpuSecs(secs: number, shape: MeterShape): number {
-  return secs * num(shape.gpus);
+export function meterGpuSecs(secs: number, shape: MeterShape): { gpuSecs?: number } {
+  const gpuSecs = secs * num(shape.gpus);
+  return gpuSecs > 0 ? { gpuSecs } : {};
 }
-export const GPU_PRICE_MICROS = 0;
 
 // ── money ──────────────────────────────────────────────────────────────────
 

@@ -33,6 +33,7 @@ import { hashTab } from '@/lib/apps';
 import { BrowsersTab } from './BrowsersTab';   // EXPERIMENTAL browsers — gated on me.features.browsersEnabled
 import { RunnersTab, RunnersSubnav } from './RunnersTab';     // gated on me.features.runnersEnabled (runners.enabled + a runner GitHub App)
 import { WorkersTab, CellLogs, detailTabs, resolveDetailTab } from './WorkersTab';
+import { AgentsTab } from './AgentsTab';
 import { activePromoCredit } from '@/lib/promo-credit';
 import { fullName } from '@/lib/person-name';
 import { storedRefCode } from '@/lib/referral';
@@ -46,7 +47,7 @@ import { Field as UiField, Input as UiInput, InputGroup as UiInputGroup, Textare
 import { Frame as UiFrame } from '@/components/ui/data';
 import {
   ArrowClockwise, ArrowLeft, FilePy, FileTs, TerminalWindow, ArrowsClockwise, ArrowsLeftRight, BookBookmark, BookOpen, Buildings, Camera, ChartBar, Check, ClockCounterClockwise, CopySimple as Copy, Eraser, Cpu, CreditCard, Cube, Database, DownloadSimple, Eye, EyeSlash, Flag, Folder, Gauge, Gear, Gift, GitBranch, GitFork, Globe, HardDrives, Key, Lightning, List, Lock, MagnifyingGlass, Monitor, Moon, Network, Pause, PencilSimple, Play, Pulse, Receipt, Rocket, Ruler, Scroll, SignOut, SquaresFour, Stack, Sun, Terminal, Timer, Trash, UploadSimple, UserCircle, Users, Wallet, WebhooksLogo, X,
-  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown,
+  EyeSlash as EyeOff, PaperPlaneTilt, ShieldWarning, ArrowLineDown, Robot,
 } from '@phosphor-icons/react';
 import { GithubMark } from '@/components/github-mark';
 import '@/components/ui/ui.css';
@@ -1065,6 +1066,7 @@ const Ico = {
   user: _ph(UserCircle),   // Account
   scroll: _ph(Scroll),   // Audit log
   inference: _ph(Cpu),   // Inference
+  agents: _ph(Robot),   // Agents: agent profiles
   github: (size = 16) => h(GithubMark, { size }),   // the real GitHub mark, never the outline cat
   send: _ph(PaperPlaneTilt),   // send a test event
   drain: _ph(ArrowLineDown),   // drain a host
@@ -2003,7 +2005,8 @@ function navGroups(me) {
     ...(me?.features?.cellRuntimeEnabled ? [['Workers', [['workers', 'Workers', 'worker']]]] : []),
     // LLM inference. Its own section so it reads as a distinct capability.
     // On for every org; an org switched off (override false) sees why.
-    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference']]]] : []),
+    // Agents: the AI keys and settings sandboxes get from an agent profile (AgentsTab.tsx).
+    ...(me ? [['AI Gateway', [['inference', 'AI Gateway', 'inference'], ...(me?.features?.agentProfilesEnabled ? [['agents', 'Agents', 'agents']] : [])]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       // Org secrets. NOT flag-gated: the feature switch is the control plane's
@@ -2699,9 +2702,9 @@ function ResizeRow({ api, s, running }) {
     ),
     h('div', { className: 'grid grid-cols-3 gap-2', style: running ? { opacity: 0.5, pointerEvents: 'none' } : undefined },
       h('div', null, h('div', { className: 'label' }, 'vCPU'),
-        h(NumberField, { min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value) })),
+        h(NumberField, { min: 1, max: s.gpus > 0 ? 64 : 16, value: cpu, onChange: e => setCpu(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'RAM (MiB)'),
-        h(NumberField, { min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
+        h(NumberField, { min: 128, max: s.gpus > 0 ? 262144 : 32768, step: 128, value: ram, onChange: e => setRam(e.target.value) })),
       h('div', null, h('div', { className: 'label' }, 'Disk (GiB)'),
         h(NumberField, { min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value) })),
     ),
@@ -6846,7 +6849,6 @@ const USAGE_RESOURCES = [
   { match: k => k === 'sandbox.uptime/cpu',     label: 'CPU',               unit: 'core-hours', qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_gib', label: 'Memory',            unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k === 'sandbox.uptime/ram_mb',  label: 'Memory',            unit: 'GiB-hours',  qty: u => u * 10 / 1024 / 3600 },
-  { match: k => k === 'sandbox.uptime/gpu',     label: 'GPU (not charged)', unit: 'GPU-hours',  qty: u => u / 3600 },
   // Before the generic '/storage' line: snapshot rows are storage rows too.
   { match: k => k === 'sandbox.snapshot/storage', label: 'Snapshots',       unit: 'GiB-hours',  qty: u => u / 3600 },
   { match: k => k.endsWith('/storage'),         label: 'Disk',              unit: 'GiB-hours',  qty: u => u / 3600 },
@@ -9090,6 +9092,7 @@ const TAB_META = {
   inference:    ['AI Gateway',   'Open models over an OpenAI-compatible API, zero data retention.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   secrets:      ['Secrets',      'Credentials your sandboxes spend without ever holding them.'],
+  agents:       ['Agents',       'The AI keys your sandboxes use, grouped into profiles.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
@@ -9110,7 +9113,7 @@ const TAB_DOCS = {
 };
 const docsFor = (tab) => TAB_DOCS[tab] || '/docs';
 // Tabs that read as a document rather than a list: their body sits in one centred column.
-const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
+const CENTERED_TABS = new Set(['account', 'billing', 'invoices', 'limits', 'audit', 'inference', 'agents', 'secrets', 'apikeys', 'webhooks', 'organization', 'members', 'referrals']);
 // Tabs whose toolbar row shows the description inline.
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
@@ -9800,6 +9803,17 @@ function App() {
   // the deployment state it is. Reads are open to members; every mutation is
   // owner/admin, and the panel hides what would 403 rather than faking it.
   else if (tab === 'secrets')   body = h(Secrets,  { api, me, authedAt });
+  else if (tab === 'agents')    {
+    // Granted per org, with the same pre-probe `!me` guard as #workers. Off, the page does not exist.
+    if (!me) {
+      body = null;
+    } else if (!me.features?.agentProfilesEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = null;
+    } else {
+      body = h(AgentsTab, { api, me, authedAt, ui: { confirm, toast } });
+    }
+  }
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan
