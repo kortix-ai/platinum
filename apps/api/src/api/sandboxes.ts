@@ -14743,7 +14743,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           UPDATE ${sandboxes}
              -- DESTROY(user-delete-sandbox): the owner asked for this one.
              -- A row with no host goes straight to 'deleted': see below.
-             SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now(),
+             -- set_config notes, for the command below, that this row holds no capacity any more. It reads
+             -- the state in the SET, so it is the row this UPDATE locked and not an earlier snapshot of it.
+             SET state = CASE WHEN host_id IS NULL THEN 'deleted'
+                              WHEN set_config('pt.delete_capacity_freed', CASE WHEN state IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted') THEN id ELSE '' END, true) IS NOT NULL
+                              THEN 'stopping' END, deleted_at = now(),
                  secrets_epoch = secrets_epoch + CASE WHEN EXISTS (SELECT 1 FROM revoked) THEN 1 ELSE 0 END
            WHERE id = ${id} AND current_setting('pt.delete_admitted', true) = ${id}
           RETURNING (SELECT state      FROM prev) AS prev_state,

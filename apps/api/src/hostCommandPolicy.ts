@@ -1251,8 +1251,11 @@ export async function enqueueDeleteWithTombstone(
   // Optional late handler admission sets a transaction-local ID fence. Both
   // the caller's revoke/tombstone and this INSERT must check it. On refusal
   // nothing is written; the handler receives the original admission response.
+  // capacityFreed: the tombstone found a sandbox whose room was already given back (its SET, api/sandboxes.ts),
+  // so this command's completion does not give it back again (api/hosts.ts).
   const payload = args.admission
-    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)`
+    ? sql`jsonb_build_object('sandboxId', s.id, 'vsockCid', s.vsock_cid)
+        || CASE WHEN current_setting('pt.delete_capacity_freed', true) = s.id THEN jsonb_build_object('capacityFreed', true) ELSE '{}'::jsonb END`
     : sql`${JSON.stringify(command.payload)}::jsonb`;
   const fence = args.admission
     ? sql`AND current_setting('pt.delete_admitted', true) = ${args.sandboxId}` : sql``;

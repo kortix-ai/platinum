@@ -4542,9 +4542,7 @@ export async function restorePhantomReaped(): Promise<void> {
         const current = locked[0];
         if (!current || current.state !== 'failed-start'
           || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()) return;
-        if (current.host_id) {
-          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
+        // Nothing to release: what made it 'failed-start' gave its room back.
         await tx.update(sandboxes).set({
           state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
@@ -6908,9 +6906,7 @@ export async function restoreLostStopSnap(): Promise<void> {
         const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
           .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
         if (!locked || locked.state !== 'failed-start') return;
-        if (locked.hostId) {
-          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
+        // Nothing to release: what made it 'failed-start' gave its room back.
         await tx.update(sandboxes).set({
           state: 'restoring', errorMessage: null, prevHostId: locked.hostId, metadata: freshRestoreMetadata(),
           hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
