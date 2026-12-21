@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -151,6 +151,20 @@ export const appDeploymentLogs = pgTable('app_deployment_logs', {
   buildLog: text('build_log').notNull().default(''),
   appLog: text('app_log'),
 });
+
+// The files of a static release (apps/staticSites.ts): one row per file, its
+// bytes in object storage under its SHA-256, so a file the same in two releases
+// is stored once. At most MAX_STATIC_FILES rows per release; rows go when the
+// release falls out of the kept range (apps/worker.ts) or its row is deleted.
+export const appSiteFiles = pgTable('app_site_files', {
+  deploymentId: text('deployment_id').notNull().references(() => appDeployments.id, { onDelete: 'cascade' }),
+  path: text('path').notNull(),                   // no leading slash: index.html, assets/app.1a2b3c4d.js
+  sha256: text('sha256').notNull(),
+  sizeBytes: integer('size_bytes').notNull(),
+  contentType: text('content_type').notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.deploymentId, t.path] }),
+}));
 
 // The live VM of an app as last checked (apps/monitor.ts). One row per app,
 // deleted with it; `metrics` is a ring of bounded length, never a growing log.
