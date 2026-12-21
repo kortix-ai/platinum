@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-static-files",
+  "pr": 4775,
+  "commit": "35e8aa686f3898109509109abcefe7ff37418fdb",
+  "claim": "A removed static site leaves nothing: 1,202 stored files and their rows were deleted in 174 ms, and the sweep took only its own installation's strays.",
+  "metrics": [
+    {
+      "name": "files left in storage after a site of 1,202 files is removed",
+      "unit": "files",
+      "before": 1202,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "a script that unpacks an upload into a site and calls removeSite, on a real S3-compatible store and Postgres 17; it took 174 ms, at b9ef6def2, which has the same code for this"
+    },
+    {
+      "name": "objects of other installations and environments in the same bucket that the sweep deleted",
+      "unit": "objects",
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "the same script: 6 objects of others and 2 abandoned ones of its own, all a day old; the 2 were deleted"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/apps/siteStore.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/siteStore.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 90353d463: 0 pass, 1 fail: Cannot find module './siteStore'"
+    },
+    {
+      "id": "apps/api/src/orgErasure.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/orgErasure.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 90353d463: 0 pass, 1 fail: the module that erases a site's files is not there"
+    },
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploys",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "35e8aa686f3898109509109abcefe7ff37418fdb",
+      "result": "pass",
+      "detail": "The 12 test files around apps, volumes and organization erasure pass, each in a process and database of its own, and the type check is clean.",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/siteStore.int.test.ts, and so on for each file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of where static files are kept",
+      "why": "apps.deploys ran on 5a37941b9, the last commit of the stack, and passes without this change too. No route reaches it before the third PR of the stack, which ships the live check apps.static_site; that check runs this code from there on"
+    },
+    {
+      "what": "two control planes that share one database copy",
+      "why": "it is a stated limit: a copy needs its own storage prefix"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit, after the changes that build on it. The two tables and the nullable column of migration 0275 can stay."
+}
