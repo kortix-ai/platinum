@@ -5542,9 +5542,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       ? ttlRefusal((createJson as Record<string, unknown>).ttl_seconds) : null;
     if (ttlBad) return c.json({ error: ttlBad, code: 'invalid_ttl', min: TTL_MIN_S, max: TTL_MAX_S }, 400);
     const raw = CreateBody.parse(createJson);
-    // Before an inline image is built for it; again below, on the size its template gives.
-    const oversize = pastSchemaMax(raw, !!raw.root_volume);
-    if (oversize) return c.json(oversize, 400);
     // The caller's reserved keys are gone (stripReservedMetadata); a service's go back on.
     const serviceMeta = serviceMetadataOf(c);
     if (serviceMeta) raw.metadata = { ...raw.metadata, ...serviceMeta };
@@ -5563,6 +5560,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
     const ttlExpiresAt = raw.ttl_seconds === undefined ? null : expiresAtFor(raw.ttl_seconds, waitSince);
     if (lifetime) raw.metadata = { ...raw.metadata, [LIFETIME_KEY]: lifetime };
+    // Before an inline image is built for it; again below, on the size its template gives.
+    const oversize = pastSchemaMax(raw, !!raw.root_volume);
+    if (oversize) return c.json(oversize, 400);
     // The same bounds as POST /:id/ssh-keys: at most 64 keys of 1..16 KiB each.
     // Create took any number of any length and wrote them all to the guest.
     {
