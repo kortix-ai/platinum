@@ -170,7 +170,10 @@ async function sample(app: AppRow, rt: Runtime | undefined, now: Date): Promise<
 
 // ── the loop ──────────────────────────────────────────────────────────────
 
-/** Every app in this region with a live release: those that should run, and those stopped whose VM still does. */
+/**
+ * Every app in this region with a live release: those that should run, and those stopped whose VM still does.
+ * A static site has no VM (current_sandbox_id is null): there is nothing to probe, and its switch marked it healthy.
+ */
 async function due(): Promise<AppRow[]> {
   return db.select().from(apps).where(and(
     isNull(apps.deletedAt), sql`${apps.currentSandboxId} IS NOT NULL`,

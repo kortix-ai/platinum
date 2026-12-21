@@ -21,6 +21,7 @@ beforeAll(() => {
     calls.push({ method: req.method, path: u.pathname + u.search, body });
     const d = { id: 'dpl_1', seq: 4, status: 'queued' };
     if (u.pathname === '/v1/apps' && req.method === 'GET') return Response.json(mine);
+    if (u.pathname === '/v1/apps/static/presign') return Response.json({ key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload`, expires_in_s: 900 });
     if (u.pathname.endsWith('/presign')) return Response.json({ context_s3_key: 'build-contexts/k.tar.gz', upload_url: `http://127.0.0.1:${server.port}/upload` });
     if (u.pathname.endsWith('/logs')) {
       const n = Number(u.searchParams.get('cursor'));
@@ -148,6 +149,26 @@ describe('pt app deploy <folder>', () => {
     expect((await pt('deploy', folder('bare', { 'a.txt': 'a' }))).err).toContain('there is no Dockerfile');
     expect((await pt('deploy', folder('portless', { Dockerfile: 'FROM nginx:1.27\n' }))).err).toContain('which port');
     expect(uploaded).toBeNull();
+  });
+
+  test('--static sends every regular file of the folder, needs no Dockerfile or port, and creates a static app', async () => {
+    const dir = folder('site', { 'index.html': '<h1>hi</h1>', 'assets/app.js': 'x', '.env': 'KEY=secret', '.gitignore': 'assets\n' }, true);
+    require('node:fs').symlinkSync('/etc/passwd', join(dir, 'link.txt'));
+    const r = await pt('deploy', dir, '--static', '--spa');
+    expect(r.code).toBe(0);
+    // A build folder is usually ignored by git: --static does not ask git what to send.
+    expect(sent()).toEqual(['.gitignore', 'assets/app.js', 'index.html']);
+    expect(r.err).toContain('left out .env');
+    expect(r.err).toContain('left out link.txt');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps', body: {
+      slug: 'site', source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz', spa: true } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'static' } }];
+    await pt('deploy', dir, '--static');
+    expect(calls.at(-1)).toEqual({ method: 'POST', path: '/v1/apps/app_7/deploy', body: { source: { kind: 'static', bundle_s3_key: 'static-bundles/org_1/01JTESTKEY0000000000000000.tar.gz' } } });
+    mine = [{ id: 'app_7', slug: 'site', source: { kind: 'source' } }];
+    expect((await pt('deploy', dir, '--static')).err).toContain('deploys from a folder with a Dockerfile');
+    expect((await pt('deploy', dir, '--static', '--port', '80')).err).toContain('a static site runs no process');
+    expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 
   test('a folder is told from an app id; names and ports are read', () => {

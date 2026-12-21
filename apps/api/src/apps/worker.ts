@@ -16,6 +16,10 @@
 //
 // A finished release stays due until what it holds is gone: its VM (a replaced
 // one after the drain) and, when nothing can roll back to it, its template.
+//
+// A static release (apps/staticSites.ts) makes neither: its one step stores its
+// files and writes their rows, then it switches. What it holds is those rows,
+// kept while it can be rolled back to, as a template is.
 import { and, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
@@ -26,8 +30,9 @@ import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from 
 import { followBuildLog, saveAppLog } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
-import type { DeployErrorCode, DeployStepName } from './schema';
-import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
+import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, switchStaticApp, withSteps, type AppRow, type DeploymentRow } from './state';
+import { StaticBundleError, copySiteFiles, dropSiteFiles, unpackSite, writeSiteFiles } from './staticSites';
 import { markLive } from './monitor';
 
 export const TUNING = {
@@ -132,7 +137,7 @@ async function step(c: Claim): Promise<Next> {
   if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
   switch (c.d.status) {
     case 'queued': return begin(c, app);
-    case 'building': return build(c, app);
+    case 'building': return isStatic(c.d) ? buildSite(c, app) : build(c, app);
     case 'booting': return boot(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : check(c, app);
     default: return giveBack(c, app);
@@ -141,15 +146,17 @@ async function step(c: Claim): Promise<Next> {
 
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
-  const ready = await reusableTemplate(c.d);
+  const site = isStatic(c.d);
+  const ready = site ? null : await reusableTemplate(c.d);
   return db.transaction(async (tx) => {
     await lockApp(tx, app.id);
     const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
     if (busy) return TUNING.pollMs;
-    const warm = c.d.sandboxId !== null;
+    const warm = !site && c.d.sandboxId !== null;
     const status = warm ? 'checking' : ready ? 'booting' : 'building';
-    const steps = withSteps(c.d.steps, warm ? { build: 'skipped', boot: 'skipped', health: 'running' }
+    const steps = withSteps(c.d.steps, site ? { build: 'running', boot: 'skipped', health: 'skipped' }
+      : warm ? { build: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', boot: 'running' } : { build: 'running' });
     const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
@@ -206,6 +213,48 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(b.logs),
     hint: 'The build log shows the command that failed.',
   });
+}
+
+const isStatic = (d: Pick<DeploymentRow, 'source'>): boolean => d.source.kind === 'static';
+
+/**
+ * A static release's one step: its files, then the switch. They are copied by
+ * row from the release it restores, or from one made from the same bundle, and
+ * read from the bundle only when there is neither. Run again after a crash, it
+ * rewrites the same rows.
+ */
+async function buildSite(c: Claim, app: AppRow): Promise<Next> {
+  const donor = await siteDonor(c.d);
+  const copied = donor ? await copySiteFiles(c.d.id, donor) : 0;
+  if (!copied) {
+    const src = c.d.source as Extract<AppSource, { kind: 'static' }>;
+    let rows: Awaited<ReturnType<typeof unpackSite>>['rows'];
+    try { ({ rows } = await unpackSite(c.d.orgId, src.bundle_s3_key)); }
+    catch (e) {
+      if (e instanceof StaticBundleError) throw new Refused('build_failed', e.message, 'Fix the folder and deploy it again.');
+      throw e;
+    }
+    await pause('site:unpacked', c.d);
+    await writeSiteFiles(c.d.id, rows);
+  }
+  // From here a cancel is refused: the URL is about to move. There is no VM to retire.
+  await c.write({
+    status: 'checking', switchingAt: new Date(), vmRetiredAt: new Date(),
+    steps: withSteps(c.d.steps, { build: 'done', boot: 'skipped', health: 'skipped', switch: 'running' }),
+  });
+  return switchOver(c, app);
+}
+
+/** A release whose files this one can have without reading its bundle again. */
+async function siteDonor(d: DeploymentRow): Promise<string | null> {
+  if (d.rollbackOf) return d.rollbackOf;
+  if (!d.buildKey) return null;
+  const [r] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
+    eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id),
+    inArray(appDeployments.status, ['live', 'superseded']), isNull(appDeployments.templateDeletedAt),
+    sql`${appDeployments.source}->>'kind' = 'static'`, sql`${appDeployments.switchingAt} IS NOT NULL`,
+  )).orderBy(desc(appDeployments.seq)).limit(1);
+  return r?.id ?? null;
 }
 
 /** The line of a failed build's output that says why. */
@@ -269,7 +318,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
 
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
-  const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId! });
+  const r = isStatic(c.d) ? await switchStaticApp(app.id, c.d) : await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId! });
   if (!r.ok) {
     return r.reason === 'deleted'
       ? end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' })
@@ -311,6 +360,7 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: {
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
+  if (isStatic(d)) return giveBackSite(c, app);
   if (!d.vmRetiredAt) {
     const id = d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
@@ -347,17 +397,50 @@ async function keptTemplates(app: AppRow): Promise<Set<string>> {
   }
   return kept;
 }
+/** A static release holds no VM and no template: only its files' rows, dropped once nothing can roll back to it. */
+async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
+  const d = c.d;
+  if (d.templateDeletedAt) {
+    if (!d.vmRetiredAt) await c.write({ vmRetiredAt: new Date() });
+    return null;
+  }
+  if (!app.deletedAt && (await keptSites(app)).has(d.id)) {
+    if (!d.vmRetiredAt) await c.write({ vmRetiredAt: new Date() });
+    return null;
+  }
+  await dropSiteFiles(d.id);
+  await c.write({ vmRetiredAt: d.vmRetiredAt ?? new Date(), templateDeletedAt: new Date() });
+  return null;
+}
+
+/** Static releases whose files are kept: the same ones keptTemplates keeps the templates of. */
+async function keptSites(app: AppRow): Promise<Set<string>> {
+  const rows = await db.select({ id: appDeployments.id, status: appDeployments.status, steps: appDeployments.steps })
+    .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt), sql`${appDeployments.source}->>'kind' = 'static'`))
+    .orderBy(desc(appDeployments.seq));
+  const kept = new Set<string>();
+  let releases = 0;
+  for (const r of rows) {
+    const wentLive = r.status === 'live' || (r.status === 'superseded' && servedOnce(r));
+    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.add(r.id);
+    else if (wentLive && releases < TUNING.keepReleases) kept.add(r.id);
+    if (wentLive) releases++;
+  }
+  return kept;
+}
+
 /** Superseded after serving, not while it waited. A release from before steps were recorded had served. */
 const servedOnce = (r: Pick<DeploymentRow, 'steps'>) => !r.steps.length || r.steps.some((s) => s.name === 'switch' && s.status === 'done');
 
-/** Make releases that fell out of the kept range due, so their templates go; and drop very old logs. */
+/** Make releases that fell out of the kept range due, so their templates (or a static one's files) go; and drop very old logs. */
 async function expireOldReleases(appId: string): Promise<void> {
   await db.execute(sql`
     UPDATE app_deployments SET run_at = now(), attempts = 0
      WHERE id IN (
        SELECT id FROM (
          SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
-          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL) r
+          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_deleted_at IS NULL
+            AND (template_id IS NOT NULL OR source->>'kind' = 'static')) r
         WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
        AND status = 'superseded'`);
   await db.delete(appDeploymentLogs).where(sql`${appDeploymentLogs.deploymentId} IN (

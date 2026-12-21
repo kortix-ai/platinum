@@ -59,7 +59,7 @@ export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'newe
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
  */
-export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string }): Promise<SwitchResult> {
+export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string | null }): Promise<SwitchResult> {
   const moved = await dbGlobal.update(apps).set({
     currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
   }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`)).returning({ id: apps.id });
@@ -67,6 +67,10 @@ export async function switchApp(appId: string, d: { id: string; seq: number; san
   const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
   return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
 }
+
+/** The switch for a static release: the URL serves its files, and no VM. */
+export const switchStaticApp = (appId: string, d: { id: string; seq: number }): Promise<SwitchResult> =>
+  switchApp(appId, { id: d.id, seq: d.seq, sandboxId: null });
 
 export type AppState = 'created' | 'deploying' | 'running' | 'degraded' | 'stopped' | 'failed';
 
@@ -79,9 +83,12 @@ export function appStateOf(f: {
   /** The live VM's state; null = there is no live release, 'gone' = it had a VM that no longer exists. */
   vm: string | null;
   health: 'healthy' | 'unhealthy' | 'unknown';
+  /** The live release is a static site: it runs with no VM. */
+  isStatic?: boolean;
 }): AppState {
   if (f.pending) return 'deploying';
   if (f.stopped) return 'stopped';
+  if (f.isStatic) return 'running';
   if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
   return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
 }
@@ -93,6 +100,13 @@ export async function liveVmState(sandboxId: string | null): Promise<string | nu
   return !s || s.deletedAt ? 'gone' : s.state;
 }
 
+/** Whether the app's live release is a static site (it has no VM to ask about). */
+export async function liveIsStatic(a: Pick<AppRow, 'currentDeploymentId' | 'currentSandboxId'>): Promise<boolean> {
+  if (!a.currentDeploymentId || a.currentSandboxId) return false;
+  const [d] = await db.select({ source: appDeployments.source }).from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
+  return d?.source.kind === 'static';
+}
+
 /**
  * Write the app's state from the facts as they are now. Called after anything
  * that can change it; a refresh that raced another is put right by the next
@@ -101,15 +115,16 @@ export async function liveVmState(sandboxId: string | null): Promise<string | nu
 export async function refreshAppState(appId: string): Promise<AppState | null> {
   const [a] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
   if (!a) return null;
-  const [[pending], [latest], [rt], vm] = await Promise.all([
+  const [[pending], [latest], [rt], vm, isStatic] = await Promise.all([
     db.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
     db.select({ status: appDeployments.status }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
     db.select({ health: appRuntime.health }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
     liveVmState(a.currentSandboxId),
+    liveIsStatic(a),
   ]);
-  const state = appStateOf({ stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown' });
+  const state = appStateOf({ stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown', isStatic });
   if (state !== a.state) {
     await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
   }

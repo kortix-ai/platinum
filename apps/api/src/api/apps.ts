@@ -30,7 +30,7 @@ import {
 } from '../apps/deploys';
 import { logPage, logText, readLog } from '../apps/log';
 import { GitSourceError, resolveCommit } from '../apps/git';
-import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
+import { markLive, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
@@ -48,6 +48,9 @@ import { authenticateRequest, type AuthCtx } from '../auth';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import { FOREIGN_CONTEXT_KEY, buildContextKeyField, isForeignBuildContextKey } from '../buildContextKey';
 import { imageRefZ } from '../imageRef';
+import { isForeignStaticBundleKey, staticBundleKey, staticBundleKeyField } from '../apps/staticSites';
+import { clientS3Cfg, presignObjectUrl, s3Cfg } from '../s3';
+import { rateCheck } from '../rateLimit';
 import { floatingImageRefusal } from '../imageTag';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
@@ -74,6 +77,8 @@ const SourceZ = z.discriminatedUnion('kind', [
     // at build time. Preferred over an inline token.
     connection_id: z.string().min(1).max(64).optional(),
   }),
+  // static: files served as they are, no VM. A key from POST /v1/apps/static/presign, for this org.
+  z.object({ kind: z.literal('static'), bundle_s3_key: staticBundleKeyField(), spa: z.boolean().optional() }),
 ]);
 
 type SourceIn = z.infer<typeof SourceZ>;
@@ -425,12 +430,19 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
+/** A static site needs no port; the field keeps a value for the release config. */
+const STATIC_PORT = 80;
+/** Upload URLs for static bundles, per org: well above any deploy pipeline. */
+const STATIC_PRESIGN_PACE = Object.freeze({ ratePerS: 1 / 10, burst: 30 });
+const FOREIGN_BUNDLE_KEY = { error: 'static bundle key does not belong to this organization', code: 'bad_request' } as const;
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
-  port: z.number().int().min(1).max(65535),
+  // Required unless the source is static.
+  port: z.number().int().min(1).max(65535).optional(),
   health_path: z.string().min(1).max(512).default('/'),
   health_allow_auth: z.boolean().optional(),
   auto_deploy: z.boolean().optional(),
@@ -440,6 +452,8 @@ const CreateBody = z.object({
   ram_mb: z.number().int().min(128).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
   region: z.string().min(1).max(64).optional(),
+}).superRefine((b, ctx) => {
+  if (b.port === undefined && b.source?.kind !== 'static') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
 });
 
 const PatchBody = z.object({
@@ -460,6 +474,7 @@ const PatchBody = z.object({
 function sourceRefusal(auth: AuthCtx, source: SourceIn | undefined) {
   const unpinned = unpinnedImage(source);
   if (unpinned) return unpinned;
+  if (source?.kind === 'static' && isForeignStaticBundleKey(auth, source.bundle_s3_key)) return FOREIGN_BUNDLE_KEY;
   return source?.kind === 'source' && isForeignBuildContextKey(auth, source.context_s3_key) ? FOREIGN_CONTEXT_KEY : null;
 }
 
@@ -547,7 +562,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         source: source ?? { kind: 'image', image: '' },
         buildEnv: sealEnv(body.build_env),
         runtimeEnv: sealEnv(body.runtime_env),
-        port: body.port, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
+        port: body.port ?? STATIC_PORT, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
         region: body.region ?? null,
@@ -574,6 +589,26 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       .orderBy(desc(apps.createdAt)).limit(200);
     const health = await healthOf(rows.map((a) => a.id));
     return c.json(rows.map((a) => appView(a, { health: health.get(a.id) })));
+  })
+
+  // An upload URL for a static site's .tar.gz (apps/staticSites.ts). The key
+  // names this org: create, deploy and the worker refuse it from any other.
+  .post('/static/presign', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') {
+      const d = rateCheck(`static-presign:${auth.orgId}`, STATIC_PRESIGN_PACE.ratePerS, STATIC_PRESIGN_PACE.burst);
+      if (!d.ok) {
+        c.header('retry-after', String(d.retryAfterS));
+        return c.json({ error: 'too many uploads requested, try again shortly', code: 'rate_limited' }, 429);
+      }
+    }
+    const cfg = s3Cfg();
+    if (!cfg) return c.json({ error: 'static sites need object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
+    const key = staticBundleKey(String(auth.orgId ?? ''));
+    const expiresIn = 900;
+    const uploadUrl = await presignObjectUrl(clientS3Cfg(cfg), key, { method: 'PUT', expiresIn });
+    return c.json({ key, upload_url: uploadUrl, expires_in_s: expiresIn });
   })
 
   // ── Git connections (org-level, reusable across apps) ─────────────────────
@@ -804,7 +839,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const target = await rollbackTarget(app, body);
     if (!target) return c.json({ error: 'no earlier release to roll back to', code: 'no_rollback_target' }, 409);
     if (target.id === app.currentDeploymentId) return c.json({ error: `release ${target.seq} is the one running`, code: 'already_live' }, 409);
-    if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? 'its image is no longer kept' : 'it never went live'}`, code: 'no_rollback_target' }, 409);
+    if (!deploymentView(target).can_rollback) return c.json({ error: `release ${target.seq} cannot be restored: ${target.templateDeletedAt ? `its ${target.source.kind === 'static' ? 'files are' : 'image is'} no longer kept` : 'it never went live'}`, code: 'no_rollback_target' }, 409);
     // What is building now would be replaced the moment it went live.
     await cancelPending(app.id, `replaced by a rollback to release ${target.seq}`);
     const cfg = releaseConfig(target, app);
@@ -845,7 +880,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
-    if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
+    if (!app.currentSandboxId) {
+      const site = app.currentDeploymentId && (await liveRelease(app))?.source.kind === 'static';
+      return c.json({ error: site ? 'a static site has no process to log' : 'the app has no live release yet', code: 'not_running' }, 409);
+    }
     const state = await liveVmState(app.currentSandboxId);
     if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
     const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
@@ -905,7 +943,7 @@ async function opTarget(c: any, op: string): Promise<{ app: AppRow; d: Deploymen
   const { app, auth } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
   const d = await liveRelease(app);
-  if (!d || !app.currentSandboxId) return c.json({ error: 'the app has no live release yet; deploy it first', code: 'no_release' }, 409);
+  if (!d || (!app.currentSandboxId && d.source.kind !== 'static')) return c.json({ error: 'the app has no live release yet; deploy it first', code: 'no_release' }, 409);
   await audit(auth, `app.${op}`, app.id, c);
   return { app, d };
 }
@@ -917,6 +955,8 @@ async function stopApp(c: any): Promise<Response> {
   await dbGlobal.update(apps).set({ stoppedAt: new Date(), updatedAt: new Date() }).where(eq(apps.id, app.id));
   await cancelPending(app.id, 'the app was stopped');
   await markUnknown(app.id);
+  // A static site has no VM: its URL answers 503 app-stopped from now on.
+  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'stop', state: await refreshAppState(app.id), sandbox: null });
   await platform.neverWakeOnVisit(d, app.currentSandboxId!);
   const r = await platform.stopVm(d, app.currentSandboxId!);
   const state = await refreshAppState(app.id);
@@ -934,6 +974,10 @@ async function startApp(c: any): Promise<Response> {
   // Edited while it was stopped: what starts is the app as it is now.
   const stale = !sameAs([d.source, d.buildEnv ?? now!.buildEnv, d.envSnapshot ?? now!.runtimeEnv, releaseConfig(d, app)], recipe(now!));
   if (stale) return c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(await enqueueDeploy(app.id, { ...restart, trigger: 'env' })) }, 202);
+  if (!app.currentSandboxId) {
+    await markLive(app.id);
+    return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null });
+  }
   const vm = await platform.vmState(app.currentSandboxId!);
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
   if (vm.state === 'gone' || r?.status === 404 || r?.body?.code === 'sandbox_not_startable') {
@@ -958,6 +1002,7 @@ async function restartApp(c: any): Promise<Response> {
   if (t instanceof Response) return t;
   const { app, d } = t;
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
+  if (!app.currentSandboxId) return c.json({ error: 'a static site has no process to restart', code: 'not_applicable' }, 409);
   const id = app.currentSandboxId!;
   if ((await platform.vmState(id)).state === 'gone') return startApp(c);
   await markRestarting(app.id);

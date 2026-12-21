@@ -201,8 +201,9 @@ export function deploymentView(d: DeploymentRow) {
     steps: d.steps, error: errorOf(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template is kept.
-    can_rollback: d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt,
+    // A superseded release can be restored while its template is kept; a static one while its files are.
+    can_rollback: d.status === 'superseded' && !d.templateDeletedAt
+      && (d.source.kind === 'static' ? d.steps.some((s) => s.name === 'switch' && s.status === 'done') : !!d.templateId),
   };
 }
 

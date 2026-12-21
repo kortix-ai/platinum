@@ -98,12 +98,15 @@ export const platform = {
       r = await send('/from-image', { image: src.image });
     } else if (src.kind === 'source') {
       r = await send('/from-build', { context_s3_key: src.context_s3_key, dockerfile: src.dockerfile ?? 'Dockerfile' });
-    } else {
+    } else if (src.kind === 'git') {
       const token = await sourceToken(d.orgId, src);
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
       r = await send('/from-git', { repo: src.repo, ref, subdir: src.subdir, dockerfile: src.dockerfile, token });
+    } else {
+      // apps/worker.ts serves a static release without building it.
+      throw new Refused('internal', 'a static release has no build');
     }
     if (r.status >= 400) refuse(r, 'build_failed');
     return r.body.id as string;

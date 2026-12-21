@@ -122,6 +122,7 @@ const FIRST_ONLY = ['port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 
 /** Pack the folder, upload it and deploy it: to the app it names, which the first deploy creates. */
 async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
   if (args.image || args.repo || args.branch || args.subdir || args.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  if (args.static || args.spa) return deployStaticFolder(ctx, dir, args);
   const slug = args.app ?? slugOf(dir);
   const dockerfile = dockerfileOf(dir, args.dockerfile);
   const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));
@@ -148,19 +149,49 @@ async function deployFolder(ctx: Ctx, dir: string, args: Record<string, any>): P
   render(r, ctx.output);
 }
 
+/** Options that configure a process: a static site runs none. */
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'env', 'secret', 'build-env', 'cpu', 'ram'] as const;
+
+/** `--static`: the folder's files are the site, served as they are with no VM. No Dockerfile, no port. */
+async function deployStaticFolder(ctx: Ctx, dir: string, args: Record<string, any>): Promise<void> {
+  const given = NOT_STATIC.filter((k) => args[k] !== undefined);
+  if (given.length) throw new CliError(`${given.map((k) => `--${k}`).join(', ')}: a static site runs no process`, 'leave them out, or deploy a folder with a Dockerfile');
+  const slug = args.app ?? slugOf(dir);
+  const app = (await ctx.client.get('/v1/apps')).find((a: any) => a.slug === slug || (args.app && a.id === args.app));
+  if (app && !args.app && app.source?.kind !== 'static') {
+    throw new CliError(`the app ${slug} deploys from ${app.source?.kind === 'git' ? 'a repository' : app.source?.kind === 'source' ? 'a folder with a Dockerfile' : 'an image'}`, `to replace that with this folder: --app ${slug}; for another app: --app other-name`);
+  }
+  const packed = await pack(dir, { static: true });
+  if (packed.left.length) note(ctx, paint.yellow('•') + ` left out ${packed.left.join(', ')}; env files are never served`);
+  if (packed.links.length) note(ctx, paint.yellow('•') + ` left out ${packed.links.join(', ')}; links are not served, copy the file in instead`);
+  const up = await ctx.client.post('/v1/apps/static/presign', {});
+  const put = await fetch(up.upload_url, { method: 'PUT', body: new Uint8Array(packed.bytes) });
+  if (!put.ok) throw new CliError(`the upload failed (${put.status})`, 'try again');
+  note(ctx, paint.green('✓') + ` uploaded ${packed.files} files (${(packed.bytes.length / 1024 ** 2).toFixed(1)} MB)`);
+
+  const source = { kind: 'static', bundle_s3_key: up.key, ...(args.spa ? { spa: true } : {}) };
+  const r = app ? await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source }) : await ctx.client.post('/v1/apps', { slug, source });
+  const now = app ?? r;
+  await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
+  if (now.url) note(ctx, `  ${now.url}`);
+  render(r, ctx.output);
+}
+
 const deploy = defineCommand({
   meta: { name: 'deploy', description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one.' },
   args: {
-    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder with a Dockerfile, or an app id' }, ...SOURCE_ARGS,
+    ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'A folder (with a Dockerfile, or --static), or an app id' }, ...SOURCE_ARGS,
     app: { type: 'string', description: 'Folder only: the app to deploy to (default: the folder\'s name); created if there is none' },
     port: { type: 'string', description: 'Folder, first deploy: port the app listens on (default: the Dockerfile\'s EXPOSE)' },
+    static: { type: 'boolean', description: 'Folder only: serve its files as a static site, with no Dockerfile and no VM' },
+    spa: { type: 'boolean', description: 'With --static: a path with no file answers with index.html (single-page apps)' },
     ...RUNTIME_ARGS, ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
     if (isFolder(args.id)) return deployFolder(ctx, args.id, args);
     const id = resourceIdSegment(args.id);
     const source = sourceOf(args);
-    const only = ['app', ...FIRST_ONLY].filter((k) => args[k] !== undefined);
+    const only = ['app', 'static', 'spa', ...FIRST_ONLY].filter((k) => args[k] !== undefined);
     if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
     await queued(ctx, args, id, r.deployment, 'queued');
