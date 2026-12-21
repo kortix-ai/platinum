@@ -205,6 +205,28 @@ html.pt-boot-light .ap-save .ap-danger { color: #c01f1e; }
 .ap-env-paste { display: flex; flex-direction: column; gap: 8px; }
 .ap-env-paste textarea { font-family: var(--font-mono); font-size: 13px; }
 
+/* domains: the Platinum address, then your own, each with its DNS records */
+.ap-domains { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--dx-line); }
+.ap-domains > li { border-bottom: 1px solid var(--dx-line); }
+.ap-domain { display: flex; align-items: center; gap: 8px 12px; min-height: 52px; padding: 8px 0; font-size: 13px; }
+.ap-domain > :last-child { margin-left: auto; }
+.ap-domain-host { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; color: var(--dx-text); }
+.ap-domain-kind { flex: none; font-size: 12px; color: var(--dx-muted); }
+.ap-domain-act { display: flex; flex: none; align-items: center; gap: 4px; }
+.ap-domain-why { margin: -2px 0 12px; font-size: 13px; line-height: 20px; color: var(--dx-red); }
+html.pt-boot-light .ap-domain-why { color: #c01f1e; }
+.ap-caret { transition: transform 150ms ease; }
+.ap-caret[data-open] { transform: rotate(90deg); }
+.ap-dns { display: flex; flex-direction: column; gap: 10px; padding-bottom: 16px; }
+.ap-dns-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) minmax(0, 1.6fr); gap: 12px; align-items: center; min-height: 40px; padding: 4px 0; font-size: 13px; color: var(--dx-muted); }
+.ap-dns-row + .ap-dns-row { border-top: 1px solid var(--dx-line); }
+.ap-dns-head { min-height: 32px; font-size: 12px; }
+.ap-dns-v { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-width: 0; }
+.ap-dns-v code { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12px; color: var(--dx-text); }
+.ap-domain-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.ap-domain-max { margin-top: 12px; }
+.ap-domain-add > input { flex: 1; min-width: 200px; max-width: 360px; }
+
 .ap-hooks { display: flex; flex-direction: column; gap: 8px; }
 .ap-hook { display: grid; grid-template-columns: 90px minmax(0, 1fr) auto; align-items: center; gap: 12px; min-height: 36px; font-size: 13px; color: var(--dx-muted); }
 .ap-hook code { overflow-wrap: anywhere; font-size: 12px; color: var(--dx-text); }
@@ -249,6 +271,12 @@ html.pt-boot-light .ap-save .ap-danger { color: #c01f1e; }
   .ap-env-row { grid-template-columns: minmax(0, 1fr) auto; padding-bottom: 12px; border-bottom: 1px solid var(--dx-line); }
   .ap-env-row .ap-env-v { grid-column: 1 / -1; grid-row: 2; }
   .ap-hook { grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; }
+  .ap-domain { flex-wrap: wrap; }
+  .ap-dns-head { display: none; }
+  .ap-dns-row { grid-template-columns: 48px minmax(0, 1fr); }
+  .ap-dns-row > :last-child { grid-column: 2; }
+  .ap-dns-v::before { content: attr(data-label); flex: 0 0 40px; font-size: 12px; }
+  .ap-dns-v code { flex: 1; }
   .ap-hook > :first-child { grid-column: 1 / -1; }
 }
 @media (max-width: 560px) {
