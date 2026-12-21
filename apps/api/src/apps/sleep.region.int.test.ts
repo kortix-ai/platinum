@@ -5,12 +5,12 @@
 // which dbGlobal finds first, and the replication a trigger that can be held.
 // Run: bun test src/apps/sleep.region.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
-import { url } from '../db/client';
-import { DB_READY, dbTest, intPg } from '../test/integration';
-import { Rig } from './testRig';
 
-// Before anything loads db/global.ts.
+// Before anything loads db/global.ts, so nothing that does is imported statically.
+const { url } = await import('../db/client');
 process.env.PT_DATABASE_URL_GLOBAL = `${url}${url.includes('?') ? '&' : '?'}search_path=home,public`;
+const { DB_READY, dbTest, intPg } = await import('../test/integration');
+const { Rig } = await import('./testRig');
 
 setDefaultTimeout(60_000);
 const pg = intPg(4);

@@ -203,7 +203,9 @@ describe('who may wake it', () => {
     dbTest(`a Stop, or a lost grant, that lands while a visit is waking the app wins: ${when} the start is claimed`, async () => {
       const { patchOrgOverride } = await import('../config');
       const a = await asleep();
+      const claimed = () => rig.until('the visit to be this far', async () => (await policy(a.vm)).state === (when === 'after' ? 'starting' : 'stopped'));
       expect(await rig.whileWaitingFor(table, () => resume(a.vm), async () => {
+        await claimed();
         const stop = await rig.call('POST', `/${a.id}/stop`);
         // It is down when Stop says so, not once the visit has given up.
         expect([stop.status, stop.body.state, (await policy(a.vm)).state]).toEqual([200, 'stopped', 'stopped']);
@@ -213,7 +215,7 @@ describe('who may wake it', () => {
       await pg`UPDATE apps SET stopped_at = NULL WHERE id = ${a.id}`;
       let old: any;
       try {
-        expect(await rig.whileWaitingFor(table, () => resume(a.vm), async () => { ({ old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig')); })).toEqual(REFUSED);
+        expect(await rig.whileWaitingFor(table, () => resume(a.vm), async () => { await claimed(); ({ old } = await patchOrgOverride(rig.org, { unset: ['apps'] }, 'apps-rig')); })).toEqual(REFUSED);
       } finally { await patchOrgOverride(rig.org, { set: { apps: old.apps as number } }, 'apps-rig'); }
       expect([(await policy(a.vm)).state, await starts(a.vm)]).toEqual(['stopped', 0]);
       expect((await resume(a.vm)).status).toBe(200);
@@ -232,7 +234,7 @@ describe('who may wake it', () => {
 
     // The other order: the VM was already starting when the owner stopped it.
     await pg`UPDATE apps SET stopped_at = NULL WHERE id = ${a.id}`;
-    await pg`UPDATE sandboxes SET state = 'starting' WHERE id = ${a.vm}`;
+    await pg`UPDATE sandboxes SET state = 'starting', lifecycle_claimed_at = now() WHERE id = ${a.vm}`;
     expect((await rig.call('POST', `/${a.id}/stop`)).body.state).toBe('stopped');
     await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${a.vm}`;
     await rig.until('the VM to stop', async () => (await policy(a.vm)).state === 'stopped');

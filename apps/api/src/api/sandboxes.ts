@@ -2380,9 +2380,9 @@ const openStartClaims = new WeakMap<object, { id: string; claim: StartClaim; ref
 const holdStartClaim = (c: object, id: string, claim: StartClaim, refusal?: () => Response) => { openStartClaims.set(c, { id, claim, refusal }); };
 const handOffStartClaim = (c: object) => { openStartClaims.delete(c); };
 
-type StartRouteContext<P extends string> = Context<{ Variables: SandboxRouteVars }, P>;
-function startClaimGuard<P extends string>(handler: (c: StartRouteContext<P>) => Promise<Response>): (c: StartRouteContext<P>) => Promise<Response> {
-  return async (c: StartRouteContext<P>) => {
+type StartRouteContext = Context<{ Variables: SandboxRouteVars }, '/:id/start' | '/:id/resume'>;
+function startClaimGuard(handler: (c: StartRouteContext) => Promise<Response>): (c: StartRouteContext) => Promise<Response> {
+  return async (c: StartRouteContext) => {
     try {
       return await handler(c);
     } catch (e: any) {

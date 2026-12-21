@@ -306,11 +306,12 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
         try {
           await waitUntil('the move to end', async () => { const r = await sbxRow(id); return r.host_id === tgt && r.state === (stopped ? 'stopped' : 'starting'); });
           if (stopped) await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
+          else await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
           expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(!stopped);
         } finally { await agent(); }
-        await pg!`DELETE FROM apps WHERE id = ${a}`;
       }
     } finally {
+      await pg!`DELETE FROM apps WHERE org_id = ${ORG}`;
       await resetConfig(K.APPS_ENABLED, 'resume-migrate-test');
       await resetConfig(K.ORG_OVERRIDES, 'resume-migrate-test');
     }
