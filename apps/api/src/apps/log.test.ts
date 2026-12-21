@@ -1,8 +1,8 @@
 // A release's log only grows, so a cursor into it never jumps.
 // Run: bun test src/apps/log.test.ts
 import { describe, expect, test } from 'bun:test';
-import { buildLogsForCompletion } from '../buildRetry';
-import { endedLog, isCut, logPage, logText, newLogText, uncut } from './log';
+import { BUILD_LOG_CUT, BUILD_LOG_WINDOW, buildLogsForCompletion } from '../buildRetry';
+import { endedLog, isCut, logPage, logText, maskedLog, newLogText, uncut } from './log';
 import { redact } from './redact';
 
 /** A look at a window, as followBuildLog takes it. */
@@ -196,4 +196,35 @@ test('a page is the text after the cursor; a cursor past the end or not a number
   expect(logPage(text, 1e9)).toEqual({ text: '', cursor: text.length });
   expect(logPage(text, NaN).text).toBe(text);
   expect(text.startsWith(logText({ build: 'built', app: null }))).toBe(true);
+});
+
+test('a build\'s output that was masked where it is kept reads the same when its release is closed again', () => {
+  const s = ['alpha-diagnostics-777'];
+  const long = Array.from({ length: 3000 }, (_, i) => `line ${i} alpha-diagnostics-777`).join('\n');
+  for (const window of ['one alpha-diagnostics-777\n[cancel] x', long.slice(-BUILD_LOG_WINDOW), `${BUILD_LOG_CUT}${long.slice(-9000)}\n\n[build failed] exit 1`]) {
+    const log = endedLog(window, s), masked = maskedLog(window, s);
+    expect(masked).not.toContain('alpha');
+    expect(isCut(masked)).toBe(isCut(window));
+    expect(maskedLog(masked, s)).toBe(masked);
+    expect(newLogText(`before\n${log}`, endedLog(masked, s), true, true)).toBe('');
+  }
+});
+
+test('the line a host added is one also when the build printed nothing before it', () => {
+  const s = ['alpha-diagnostics-777'];
+  expect(endedLog('[build failed] podman build: exit status 1 — got alpha-diag…', s)).toBe('[build failed] podman build: exit status 1 — got [REDACTED]…');
+  expect(endedLog('\n\n[build failed] exit 1 — got alpha-diag…', s)).toBe('\n\n[build failed] exit 1 — got [REDACTED]…');
+});
+
+test('a build that prints lines like the host\'s own costs no more than another', () => {
+  const secrets = Array.from({ length: 100 }, (_, i) => `variable-${i}-${'x'.repeat(i)}`);
+  const line = `[build failed] ${'.'.repeat(36)}\n`;
+  const text = line.repeat(5000).padEnd(256 * 1024, '.\n');
+  const plain = text.replaceAll('[build failed]', '(build failed)');
+  const ms = (t: string) => { const at = performance.now(); endedLog(t, secrets); return performance.now() - at; };
+  ms(plain);
+  const [usual, noted] = [ms(plain), ms(text)];
+  console.log(`endedLog, 256 KiB, 100 variables: ${Math.round(usual)} ms; with 5,000 such lines: ${Math.round(noted)} ms`);
+  expect(noted).toBeLessThan(usual * 4 + 100);
+  expect(ms('\n'.repeat(256 * 1024))).toBeLessThan(usual * 4 + 100);
 });

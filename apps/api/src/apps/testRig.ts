@@ -115,7 +115,7 @@ export class Rig {
         if (at === undefined) {
           this.buildsStarted.set(c.id, Date.now());
           this.built.set(p.templateId, { op: c.op, ...p });
-          await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId}`;
+          await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId} AND state = 'building'`;
           continue;
         }
         if (Date.now() - at < (plan.ms ?? 50)) continue;

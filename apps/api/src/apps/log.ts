@@ -13,7 +13,7 @@ import { eq, sql } from 'drizzle-orm';
 import { BUILD_LOG_CUT, BUILD_LOG_NOTE, BUILD_LOG_WINDOW } from '../buildRetry';
 import { db } from '../db/client';
 import { releaseSecrets } from './env';
-import { overlap, redact } from './redact';
+import { overlap, redact, redactError } from './redact';
 import { appDeploymentLogs } from './schema';
 
 export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -54,12 +54,26 @@ export function uncut(window: string): string {
 }
 
 /**
- * An ended build's log without `secrets`. What the build printed and each line
+ * An ended build's log without `secrets`. What the build printed and the line
  * added after it are taken one by one: a build that was stopped can end inside a
- * secret, and only at the end of a text is a part of one looked for.
+ * secret, and only at the end of a text is a part of one looked for. Only the last
+ * such line was added; a build can print any number of the same kind.
  */
-export const endedLog = (window: string, secrets: string[]): string =>
-  uncut(window).split(BUILD_LOG_NOTE).map((part) => redact(part, secrets)).join('');
+export function endedLog(window: string, secrets: string[]): string {
+  const text = uncut(window);
+  let note = text.length;
+  for (const m of text.matchAll(BUILD_LOG_NOTE)) note = m.index;
+  while (note > 0 && note < text.length && text[note - 1] === '\n') note--;
+  return redact(text.slice(0, note), secrets) + redactError(text.slice(note), secrets);
+}
+
+/**
+ * The same, to put in place of `window`: one that was cut still says so, and
+ * after the mark comes the space that `uncut` looks for. So a release that is
+ * closed again finds what it found, and adds nothing to its log.
+ */
+export const maskedLog = (window: string, secrets: string[]): string =>
+  `${isCut(window) ? `${BUILD_LOG_CUT} ` : ''}${endedLog(window, secrets)}`;
 
 /**
  * The headings of the summary a host sends when a build ends, in the order it
