@@ -311,6 +311,8 @@ describe('a static site', () => {
     expect((await rig.ended(a.d)).status).toBe('live');
     const rows = () => pg`SELECT path, sha256 FROM app_site_files WHERE deployment_id = ${a.d} ORDER BY path`.then((r) => r.map((x) => ({ ...x })));
     const published = await rows();
+    // Anything the stalled worker still did from the bundle would show.
+    objects.set(source.bundle_s3_key, tarball(files({ 'late.txt': `late from ${point}` })));
     resume();
     await Bun.sleep(500);
     expect(published).toEqual([{ path: 'index.html', sha256: sha('from the worker that took over') }]);
