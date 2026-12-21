@@ -7790,10 +7790,10 @@ func teardownVM(sandboxID string, keepDisk bool) {
 			teardownTAPBehindStarts(v.tapName)
 		}()
 	}
-	// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): the kernel's teardown of the
-	// killed VM yields its CPU to the VMs still restoring in a burst.
-	if teardownIdleWeightOn() && v.cmd != nil && v.cmd.Process != nil {
-		lowerScopeForTeardown(sandboxID, v.cmd.Process.Pid)
+	// PT_TEARDOWN_IDLE_WEIGHT=1 (teardown_idle.go): an exec-priority boost ends
+	// before killCHAndWait lowers the scope, so its put-back cannot undo that.
+	if teardownIdleWeightOn() {
+		endExecPriority(sandboxID, "teardown")
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	if len(survivors) == 0 {

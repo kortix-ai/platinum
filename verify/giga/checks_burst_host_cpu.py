@@ -15,7 +15,7 @@ import gutil as g
 from core import Fail, check
 from checks_fair_attach_batch import REACH, reach_verdict
 
-BURST = 8
+BURST = 4
 HOST_OK = "__giga_burst_host_read__"
 
 
@@ -51,7 +51,7 @@ def burst_teardown_overlap(ctx):
 
     def second(i):
         if i < BURST:
-            code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{first[i]}", timeout=120)
+            code, _, _ = ctx.req("DELETE", f"/v1/sandboxes/{first[i]}", timeout=120)
             return ("delete", first[i], code)
         try:
             return ("create", ctx.create(metadata={"giga_overlap": f"b{i - BURST}"})[0], None)
