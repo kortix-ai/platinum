@@ -56,6 +56,7 @@ import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts } from './buildScheduler';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { gpuAccessRefusal } from './gpu';
 import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
@@ -4504,6 +4505,8 @@ export async function restorePhantomReaped(): Promise<void> {
         continue;
       }
     }
+    // An org whose GPU access ended starts nothing: the sandbox stays as it is, restorable once access is back.
+    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue;
     const { schedule } = await import('./scheduler');
     // The template first: its guest kernel bounds the hosts this can go to.
     const { templates: tpl } = await import('./db/schema');
@@ -6833,6 +6836,7 @@ export async function restoreLostStopSnap(): Promise<void> {
       continue;
     }
 
+    if (await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus })) continue; // as restorePhantomReaped
     // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {

@@ -6,10 +6,12 @@ import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { ZodError } from 'zod';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute, invalidateSbx } from './sandboxes';
 import { hostsRoute } from './hosts';
 import { migrateSandbox } from '../migration';
+import { K, loadConfig } from '../config';
+import { restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
 import { flushAudit } from '../audit';
 
 let pg: ReturnType<typeof postgres>;
@@ -155,4 +157,115 @@ dbTest('a GPU its host quarantined leaves the capacity within a heartbeat', asyn
   // A host without GPUs sends neither key, and its count stays.
   expect((await post(host, `/h/${HOST}/heartbeat`, {})).status).toBe(200);
   expect(Number((await pg`SELECT gpu_total FROM hosts WHERE id = ${HOST}`)[0].gpu_total)).toBe(0);
+});
+
+/** A sandbox with a GPU as an earlier one left it, on HOST. */
+async function seedGpu(state: string, set: Record<string, unknown> = {}) {
+  SBX = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state });
+  await pg`UPDATE sandboxes SET ${pg({ gpus: 1, region: 'fr-par', started_at: new Date(), ...set } as any)} WHERE id = ${SBX}`;
+}
+/** Nothing else on the host, its one GPU free. */
+async function emptyHost() {
+  await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
+  await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${ORG}`;
+  await pg`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0 WHERE id = ${HOST}`;
+}
+
+dbTest('stop A, start B, delete A: B keeps the host\'s only GPU booked', async () => {
+  await emptyHost();
+  const boot = async () => { SBX = (await (await create(1)).json() as any).id; await hostReports('running'); return SBX; };
+  const a = await boot();
+  await call('stop');
+  await hostReports('stopped');
+  const b = await boot();
+  SBX = a;
+  expect((await org.request(`/v1/sandboxes/${a}`, { method: 'DELETE' })).status).toBe(200);
+  await hostReports('deleted');
+  expect(await gpusHeld()).toBe(1);
+  expect((await create(1)).status).toBe(503);
+  SBX = b;
+});
+
+dbTest('restore-from-backup books its GPU once, however often it is asked', async () => {
+  await emptyHost();
+  await pg`UPDATE hosts SET gpu_total = 3 WHERE id = ${HOST}`;
+  await seedGpu('stopped', { backup_s3_key: 'b/x', backup_state: 'completed' });
+  const all = await Promise.all([0, 1, 2].map(() => call('restore-from-backup')));
+  expect(all.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+  expect((await call('restore-from-backup')).body.code).toBe('restore_in_progress');
+  expect(await gpusHeld()).toBe(1);
+});
+
+dbTest('the passes that restore a failed sandbox ask for GPU access, and book the GPU', async () => {
+  const failed = [
+    ['read stop-meta: open /x/stop-meta.json: no such file or directory', restoreLostStopSnap],
+    ['reaped: VM not in host ownedSandboxes for >60s (host=h1)', restorePhantomReaped],
+  ] as const;
+  for (const [error_message, pass] of failed) {
+    await emptyHost();
+    await seedGpu('failed-start', { error_message, backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60,
+      last_backup_at: new Date(Date.now() - 600_000), stopped_at: new Date(Date.now() - 300_000) });
+    await access(false);
+    await pass();
+    expect([await stateOf(), await gpusHeld()]).toEqual(['failed-start', 0]);
+    await access(true);
+    await pass();
+    expect([await stateOf(), await gpusHeld()]).toEqual(['restoring', 1]);
+  }
+});
+
+dbTest('a host with more GPUs booked than it has left still takes sandboxes without one', async () => {
+  await emptyHost();
+  await seedGpu('running');
+  await pg`UPDATE hosts SET gpu_total = 0, gpu_allocated = 1 WHERE id = ${HOST}`;
+  expect((await create(1)).status).toBe(503);
+  const cpu = await create(0);
+  expect(cpu.status, await cpu.clone().text()).toBe(201);
+  // And one that lives there starts again.
+  SBX = (await cpu.json() as any).id;
+  await hostReports('running');
+  await call('stop');
+  await hostReports('stopped');
+  expect((await call('start')).status).toBe(200);
+});
+
+dbTest('a device address or model that PCI would not write is dropped, not the heartbeat', async () => {
+  const good = { bdf: '0000:01:00.0', model: '10de:2330', state: 'free' };
+  await pg`UPDATE hosts SET last_heartbeat = now() - interval '1 hour' WHERE id = ${HOST}`;
+  for (const bad of [{ bdf: '0000:01\u0000:00.0' }, { model: '10de\u00002330' }, { bdf: 'x' }]) {
+    const beat = await post(host, `/h/${HOST}/heartbeat`, { gpuTotal: 1, gpus: [good, { ...good, ...bad }] });
+    expect(beat.status, await beat.clone().text()).toBe(200);
+  }
+  const [h] = await pg`SELECT last_heartbeat > now() - interval '1 minute' AS live, metadata::text LIKE '%\\u0000%' AS nul FROM hosts WHERE id = ${HOST}`;
+  expect([h.live, h.nul]).toEqual([true, false]);
+});
+
+dbTest('a copy is refused for its GPU before credit, spawn budget or pool, and before a volume is copied', async () => {
+  await emptyHost();
+  await seedGpu('stopped');
+  await pg`INSERT INTO app_config (key, value, updated_by, updated_at) VALUES (${K.ORG_OVERRIDES}, ${pg.json({ [ORG]: { maxTotalCpu: 1 } })}, 'gpu-test', now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' }); // the pool is full
+  await loadConfig();
+  try {
+    for (const [op, body] of [['clone'], ['fork'], ['fork', { memory: true }]] as Array<[string, unknown?]>) {
+      const r = await call(op, body);
+      expect([op, r.status, r.body.code]).toEqual([op, 409, 'gpu_unsupported']);
+    }
+    // One whose root disk is a volume can be copied, by an org with GPU access.
+    await pg`INSERT INTO volumes (id, org_id, name, region, size_gb, state) VALUES (${`vol_gpu_${SBX}`}, ${ORG}, ${`root-${SBX}`}, 'fr-par', 2, 'available')`;
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, state, exclusive) VALUES (${`mnt_${SBX}`}, ${`vol_gpu_${SBX}`}, ${ORG}, ${SBX}, '/', 'pending', true)`;
+    await access(false);
+    for (const op of ['clone', 'fork']) {
+      const r = await call(op);
+      expect([op, r.status, r.body.code]).toEqual([op, 403, 'gpu_not_enabled']);
+    }
+    expect(Number((await pg`SELECT count(*) AS n FROM volumes WHERE org_id = ${ORG}`)[0].n)).toBe(1);
+  } finally {
+    await access(true);
+    await pg`DELETE FROM app_config WHERE key = ${K.ORG_OVERRIDES}`;
+    await loadConfig();
+    await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${SBX}`;
+    await pg`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  }
 });

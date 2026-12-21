@@ -149,6 +149,12 @@ export const RESERVATION_GRACE_S = 15;
 const ALLOC_COLUMNS = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' } as const;
 
 /**
+ * A host's room for `gpus` more, asked only when some are: a host that quarantined a GPU in use has fewer than it
+ * has booked, and still takes sandboxes without one.
+ */
+export const gpuRoom = (gpus: number): SQL => gpus > 0 ? sql`(gpu_total - gpu_allocated) >= ${gpus}` : sql`TRUE`;
+
+/**
  * A sandbox row's guest RAM, what it holds on its host: its ram_mb, or a burst RAM sandbox's burst_ram_mb above it
  * (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor). ram_mb stays what the create asked
  * for and what billing reads; every host allocation and org pool sum counts this. Unqualified columns of
@@ -368,7 +374,7 @@ export async function placementExclusions(
              WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
              WHEN ram_total_mb * ${ramLine} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
-             WHEN gpu_total - gpu_allocated < ${req.gpus ?? 0} THEN 'gpu_allocation_limit'
+             WHEN NOT ${gpuRoom(req.gpus ?? 0)} THEN 'gpu_allocation_limit'
              WHEN ${!pinned} AND NOT (${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}) THEN 'disk_commitment_limit'
              ` : sql``}
              ELSE NULL
@@ -1267,7 +1273,7 @@ function allocationStatement(
        -- two concurrent allocations could both slip past the ratio ceiling.
        AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated)         >= ${gpus}
+       AND ${gpuRoom(gpus)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(vol)}
        AND ${guestKernelGate(guestKernel)}
@@ -1376,7 +1382,7 @@ function candidateHostsWhere(
         -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
         AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-        AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND ${gpuRoom(gpus)}
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${volGate(vol, md)}
         -- Guest-kernel gate: a template boots only on a host whose guest kernel
@@ -2096,7 +2102,7 @@ export async function scheduleOnHost(
        -- by a source guard in hostHealthGate.test.ts.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND ${gpuRoom(gpus)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(volRequirement(req))}
        AND ${guestKernelGate(req.guestKernel ?? null)}
@@ -2248,7 +2254,7 @@ export function capacityReservationSQL(hostId: string, req: CapacityReservation,
             OR ((ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb) >= ${req.ramMb}
                 AND COALESCE((metadata->>'mem_used_pct')::float, 100) < ${hostRamRefusePct()}))
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND ${gpuRoom(gpus)}
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(volRequirement(req))}
        -- Explicit recovery maintenance is a stronger, durable host-wide

@@ -3066,6 +3066,22 @@ async function restoreSnapshotAsNewSandbox(
 }
 
 /**
+ * A copy of a sandbox with GPUs, refused before anything else is asked (credit, spawn budget, pool) or done. A copy
+ * of its memory: never. A copy of its root volume is a create that cold-boots and takes GPUs of its own, so it needs
+ * the org's GPU access, and before the volumes are saved and forked for it. Null for every other sandbox, unread.
+ */
+async function gpuCopyRefusal(c: any, auth: AuthCtx, sbx: SandboxRow, what: 'A clone' | 'A fork'): Promise<Response | null> {
+  if (!((sbx.gpus ?? 0) > 0)) return null;
+  const memory = what === 'A fork' && ((await c.req.json().catch(() => null)) as { memory?: unknown } | null)?.memory === true;
+  if (memory || !await (await import('../vol/rootVolume')).isRootSandbox(sbx.id)) {
+    return c.json(gpuUnsupported(sbx, memory ? 'A fork of its memory' : what,
+      `Create a new sandbox with gpus instead${memory ? '' : '; one with a root_volume can be copied'}.`), 409);
+  }
+  const noAccess = await gpuAccessRefusal(sbx, auth.role === 'admin');
+  return noAccess && c.json(noAccess, 403);
+}
+
+/**
  * Clone or fork of a sandbox whose root disk is a volume: no memory image is
  * involved. A running source commits its root disk first, the head is forked
  * (metadata only, blocks shared) and a new sandbox boots the fork, which it
@@ -12958,6 +12974,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(rawBody);
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A clone');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads below go out together (copyReadsAhead).
     // Same gate as create: an admin acting on another org's sandbox follows the base path.
     const ahead = auth.role !== 'admin' && spawnFewerRoundTripsEnabled(auth.orgId)
@@ -12987,9 +13005,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'clone', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A clone', 'Create a new sandbox with gpus instead.');
-    if (noGpu) return c.json(noGpu, 409);
-
     // A memory clone cannot carry block volumes (vol/mounts.ts explains why).
     // Checked first, as fork does: the refusal holds whatever snapshot exists.
     const blocking = await (ahead ? ahead.blocking : mountsBlockingMemoryClone(id));
@@ -13129,6 +13144,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbxWithEnv(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const noGpu = await gpuCopyRefusal(c, auth, sbx, 'A fork');
+    if (noGpu) return noGpu;
     // spawnFewerRoundTrips: the reads before the snapshot go out together
     // (copyReadsAhead), unless the body asks for a memory fork, which reads
     // none of them; the template is read after the snapshot wait, as before.
@@ -13145,8 +13162,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // {"memory": true}: new sandboxes from the memory a stop saved (forkFromStoppedMemory).
     const forkBody = await c.req.json().catch(() => ({})) as Record<string, unknown>;
     if (forkBody && typeof forkBody === 'object' && forkBody.memory === true) {
-      const noMemory = gpuUnsupported(sbx, 'A fork of its memory', 'Create a new sandbox with gpus instead.');
-      if (noMemory) return c.json(noMemory, 409);
       return sbx.state === 'running' ? forkFromRunningMemory(c, auth, sbx, forkBody) : forkFromStoppedMemory(c, auth, sbx, forkBody);
     }
     if (await (ahead ? ahead.root : (await import('../vol/rootVolume')).isRootSandbox(id))) {
@@ -13158,8 +13173,6 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (opts instanceof Response) return opts;
       return forkRootVolumeSandbox(c, auth, sbx, 'fork', opts);
     }
-    const noGpu = gpuUnsupported(sbx, 'A fork', 'Create a new sandbox with gpus instead; one with a root_volume can be forked.');
-    if (noGpu) return c.json(noGpu, 409);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     // A deleted organization must not be told it is short of credits: that

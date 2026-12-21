@@ -795,9 +795,10 @@ const HeartbeatBody = z.object({
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
-  gpuTotal: z.number().int().min(0).max(64).optional(),
+  // Each device as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is dropped, never the beat.
+  gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
   gpus: z.array(z.object({
-    bdf: z.string().max(16), model: z.string().max(16),
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
     state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
     why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
   })).max(64).optional().catch(undefined),
