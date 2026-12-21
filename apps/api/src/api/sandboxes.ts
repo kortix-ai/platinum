@@ -2389,7 +2389,7 @@ function startClaimHeld(claim: StartClaim) {
 
 const hasAppId = (sbx: { metadata: unknown }) => typeof (sbx.metadata as { app_id?: unknown } | null)?.app_id === 'string';
 /** What its app says about a visit waking this sandbox; null when it is no app's VM. No query, and nothing loaded, without a metadata.app_id. */
-const appWakeOf = async (sbx: { id: string; orgId: string; metadata: unknown }) =>
+const appWakeOf = async (sbx: { id: string; orgId: string; templateId: string | null; metadata: unknown }) =>
   (hasAppId(sbx) ? (await import('../apps/sleep')).appWake(sbx) : null);
 
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
@@ -5159,7 +5159,7 @@ export async function revokeTokenVerdict(
   return 'invalid';
 }
 
-type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
+type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?: string[]; inheritedNetwork?: NetworkPolicy; sharedWrites?: boolean; runnerCreate?: RunnerCreateCtx; createsInFlight?: number; recordOwner?: RecordOwner };
 /**
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
@@ -6791,6 +6791,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           });
           preparedMounts = set.prepared;
           heldMounts = set.held;
+          // An app's VM (apps/platform.ts; no request can set it).
+          if (c.get('sharedWrites')) for (const p of preparedMounts) if (!p.readOnly) p.needsShared = true;
           // An optional mount on another object store than the required ones
           // cannot share their host: held failed, the create goes on. A volume
           // with no store (a shared volume is served by metad, not the host's
@@ -9493,7 +9495,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const nameChanges = renames && newName !== (sbx.name ?? null);
     const autoResumeChanges = autoResume !== undefined && autoResume !== sbx.autoResume;
     // Whether a visit wakes an app's VM is its app's to say (apps/sleep.ts); a no-op PATCH is not refused.
-    if (autoResumeChanges && autoResume && hasAppId(sbx) && await (await import('../apps/sleep')).appOfVm(sbx)) {
+    if (autoResumeChanges && autoResume && hasAppId(sbx) && await (await import('../apps/platform')).appOfVm(sbx)) {
       return c.json({ error: "this sandbox runs an app: set the app's sleep_after_minutes instead (PATCH /v1/apps/{id})", code: 'managed_by_app' }, 409);
     }
     const maxCostChanges = maxCostMicros !== undefined && maxCostMicros !== (sbx.maxCostMicros ?? null);
@@ -15388,6 +15390,11 @@ async function runExecUnderBudget(c: any, run: ExecRun, budget: ExecBudget, stre
   const done = await waitForCommand(cmdId, queuedWaitMs, 25);
   if (!done) return { status: 504, body: { error: 'exec timed out (host agent not responding)' } };
   await audit(auth, 'sandbox.exec', id, c);
+  // The command ran and printed more than one answer carries, as in the direct path above. The host's word for it
+  // (vsockclient.go guestExec), or the refusal of a host or guest from before it.
+  if ((done.result as any)?.output_too_large === true || /^response too large: \d+$/.test(done.errorMessage ?? '')) {
+    return { status: 413, body: { ...execOutputTooLarge(), ...clampEcho(queuedClamped, queuedTimeoutMs) } };
+  }
   return { status: 200, body: { result: done.result, error: done.errorMessage, ...clampEcho(queuedClamped, queuedTimeoutMs) } };
 }
 

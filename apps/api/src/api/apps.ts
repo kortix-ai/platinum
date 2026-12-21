@@ -38,6 +38,8 @@ import { GitSourceError, resolveCommit } from '../apps/git';
 import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
+import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
+import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
@@ -217,6 +219,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     // The secret is write-only: whether one is set, never it or its ciphertext.
     access_mode: accessMode,
     has_access_secret: !!accessSecretEnc,
+    volumes: a.volumes ?? {},
     auto_deploy: autoDeploys(a),
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
@@ -281,12 +284,16 @@ async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) 
 // push with it and we verify the HMAC over the raw body. Root: EDGE_HINT_SECRET,
 // else ADMIN_TOKEN; never a published literal.
 const WEBHOOK_ROOT = resolveAppsRootSecret();
-function gitWebhookSecret(appId: string): string {
-  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
+// A push deploys the app's mounts, so the secret is also bound to them: the
+// one shown to a caller allowed to mount them stops working when they change.
+// An app with none keeps the secret it always had.
+function gitWebhookSecret(a: Pick<AppRow, 'id' | 'volumes'>): string {
+  const mounts = a.volumes && Object.keys(a.volumes).length ? `:volumes:${canonicalJson(a.volumes)}` : '';
+  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + a.id + mounts).digest('hex').slice(0, 32);
 }
 function gitWebhookInfo(a: typeof apps.$inferSelect) {
   if ((a.source as AppSource)?.kind !== 'git') return undefined;
-  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a.id), content_type: 'application/json', events: ['push'] };
+  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a), content_type: 'application/json', events: ['push'] };
 }
 
 // The spend gates a push must pass, because nothing else on its path asks them
@@ -420,7 +427,7 @@ export async function handleGitPush(c: any): Promise<Response> {
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || !appsEnabled(app.orgId) || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
-  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app.id));
+  const read = await readGitPushBody(c.req.raw, gitWebhookSecret(app));
   if (!read.ok) return gitPushTooLarge(c);
   const sig = c.req.header('x-hub-signature-256') || '';
   const expected = 'sha256=' + read.hmacHex;
@@ -455,7 +462,9 @@ export async function handleGitPush(c: any): Promise<Response> {
     // The commit is of the repository that was pushed to.
     const now = pushTo(x.app, payload, app.source);
     if (now.ignored) return c.json({ ok: true, ignored: now.ignored });
-    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ trigger: 'push', createdBy: null, commit })) });
+    // Its signature covers the mounts the app had, and no others.
+    if (!sameAs(x.app.volumes ?? {}, app.volumes ?? {})) return c.json({ error: "the app's volumes changed, and its webhook secret with them", code: 'volumes_changed' }, 409);
+    return c.json({ ok: true, deploying: true, branch, deployment: deploymentRef(await x.queue({ by: null, trigger: 'push', createdBy: null, commit })) });
   }));
 }
 
@@ -516,6 +525,8 @@ const CreateBody = z.object({
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
+  // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
+  volumes: z.unknown().optional(),
 });
 
 const PatchBody = z.object({
@@ -536,6 +547,8 @@ const PatchBody = z.object({
   sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
+  // Replaces the app's mounts; {} or null removes them all.
+  volumes: z.unknown().optional(),
 });
 
 class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
@@ -613,6 +626,7 @@ async function refusals(c: any, work: () => Promise<Response>): Promise<Response
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
+    if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
     throw e;
   }
 }
@@ -638,6 +652,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.region && !servedHere(body.region)) {
       return c.json({ error: `apps cannot run in region '${body.region}' from here yet; leave region out`, code: 'region_unsupported' }, 400);
     }
+    const volumes = await appVolumes(auth, parseAppVolumes(body.volumes));
 
     // Per-org live-app quota.
     if (auth.role !== 'admin') {
@@ -688,10 +703,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         port: body.port, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
         ...access,
         state: 'created', createdBy: auth.userId ?? null,
-      }, source ? { createdBy: auth.userId ?? null } : null);
+      }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
     } catch (e) {
       // This org's own index or the global one: the answer does not say which org holds it.
       if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
@@ -816,7 +831,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scopes) and an apps:write key still see it.
     const hook = gitWebhookInfo(app);
     const auth = c.get('auth') as AuthCtx;
-    const canWrite = !Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write');
+    // A push deploys the app's mounts: the secret also needs the scope to mount them.
+    const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
     const [view] = await viewsOf([app], deployments);
     return c.json({ ...view!, git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
@@ -831,6 +847,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
     const merge = body.env_mode === 'merge';
+    const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     // Made to the app as it then is: two people each adding a variable both keep theirs.
     let slept = false;
     const done = await act(found.id, async (x) => {
@@ -853,6 +870,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.cpu !== undefined ? { cpu: body.cpu } : {}),
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
+        ...(volumes !== undefined ? { volumes } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
@@ -860,11 +878,18 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
         ...access,
       });
+      // Deploys on push back on: a push mounts the app's volumes.
+      const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
+      if (refused) throw refused;
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
       // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
       if (slept && sleepMinutesOf(x.app) === 0) await markRestarting(x.app.id, x.tx);
-      return { access, d: Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k)) ? await shipEdit(x, auth.userId ?? null, moved) : null };
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
+      const d = await shipEdit(x, auth, moved);
+      // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
+      if (!d) await admitAppVolumes(app.orgId, auth, x.app.volumes, x.tx);
+      return { d, access };
     });
     if (done instanceof Response) return done;
     const { d, access } = done;
@@ -921,7 +946,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const commit = await x.commitOf(source);
       // Deploying by hand starts a stopped app and ends a rollback's pause.
       await x.save({ source, stoppedAt: null, autoDeployHold: null });
-      return x.queue({ trigger: 'manual', createdBy: auth.userId ?? null, commit });
+      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit });
     });
     if (d instanceof Response) return d;
     if (!d) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
@@ -993,10 +1018,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cfg = releaseConfig(target, app);
       await x.save({
         source: target.source, runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
-        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb,
+        port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {},
         autoDeployHold: 'rollback', stoppedAt: null,
       });
-      return { target, d: await x.queue({ trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
+      return { target, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
     });
     if (back instanceof Response) return back;
     const { target, d } = back;
@@ -1191,6 +1216,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // What the owner asked for, not what the VM has got to: a stop is written before its VM is down.
     if (app.stoppedAt) return c.json({ error: 'the app is stopped', code: 'not_running', state: 'stopped' }, 409);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
+    // A command reaches the files of what the live release mounts.
+    const live = Array.isArray(auth.scopes) ? await liveRelease(app) : null;
+    const refused = live && volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+    if (refused) return c.json(refused.body, refused.status);
     // Its VM is found running and its idle time starts again in one write, so it cannot fall asleep before the
     // command starts. While the command runs, execInvm writes it again every 30 s; the shortest sleep is a minute.
     const [awake] = await db.update(sandboxes).set({ lastActivityAt: sqlExpr`now()` })
@@ -1306,13 +1335,13 @@ async function rollbackTarget({ app, tx }: Acting, want: { to_release?: number; 
 // leaves the app where its owner asked for it.
 
 /** Decide `op` on the app and its live release as they are, and write it; the VM is asked after that. */
-async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow) => Promise<T>): Promise<{ app: AppRow; d: DeploymentRow; out: T } | Response> {
+async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow, auth: AuthCtx) => Promise<T>): Promise<{ app: AppRow; d: DeploymentRow; auth: AuthCtx; out: T } | Response> {
   const g = gate(c); if (g) return g;
   const { app: found, auth } = await loadApp(c);
   if (!found) return c.json({ error: 'app not found' }, 404);
   const t = await act(found.id, async (x) => {
     const d = await liveRelease(x.app, x.tx);
-    return d && x.app.currentSandboxId ? { out: await decide(x, d), app: x.app, d } : null;
+    return d && x.app.currentSandboxId ? { out: await decide(x, d, auth), app: x.app, d, auth } : null;
   });
   if (!t) return c.json({ error: 'the app has no live release yet; deploy it first', code: 'no_release' }, 409);
   await audit(auth, `app.${op}`, found.id, c);
@@ -1335,15 +1364,17 @@ async function stopApp(c: any): Promise<Response> {
 }
 
 async function startApp(c: any): Promise<Response> {
-  const t = await appOp(c, 'start', async (x, d) => {
+  const t = await appOp(c, 'start', async (x, d, auth) => {
     const { stoppedAt } = x.app;
+    // Edited while it was stopped: what starts is the app as it is now.
+    const edited = editedSince(d, x.app);
+    if (!edited) await admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await markRestarting(x.app.id, x.tx);
-    // Edited while it was stopped: what starts is the app as it is now.
-    return { stoppedAt, next: editedSince(d, x.app) ? await queueEdited(x, d.createdBy) : null };
+    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
   });
   if (t instanceof Response) return t;
-  const { app, d, out: { stoppedAt, next } } = t;
+  const { app, d, auth, out: { stoppedAt, next } } = t;
   const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
   if (next) return deploying(next);
   const vm = await platform.vmState(app.currentSandboxId!);
@@ -1351,7 +1382,7 @@ async function startApp(c: any): Promise<Response> {
   const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
   if (vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable') {
     // Its VM is gone: boot the same release again from its template.
-    const again = await rebuild(app.id, d);
+    const again = await rebuild(app.id, d, auth);
     if (again) return deploying(again);
   } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
     // As it was, unless anything else was done to the app since this start.
@@ -1371,12 +1402,16 @@ async function startApp(c: any): Promise<Response> {
  * back exactly as it was. It runs the live release again, not edits saved since.
  */
 async function restartApp(c: any): Promise<Response> {
-  const t = await appOp(c, 'restart', async (x) => { if (!x.app.stoppedAt) await markRestarting(x.app.id, x.tx, true); });
+  const t = await appOp(c, 'restart', async (x, d, auth) => {
+    if (x.app.stoppedAt) return;
+    await admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx);
+    await markRestarting(x.app.id, x.tx, true);
+  });
   if (t instanceof Response) return t;
   const { app, d } = t;
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
   if ((await platform.vmState(app.currentSandboxId!)).state === 'gone') {
-    const next = await rebuild(app.id, d);
+    const next = await rebuild(app.id, d, t.auth);
     if (!next) throw movedOn();
     return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
   }

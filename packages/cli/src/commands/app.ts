@@ -1,21 +1,24 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note, resourceIdSegment } from '../util';
+import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 import { getToken } from '../auth';
 import { resolveSettings } from '../config';
 import { readCommand, type Typed } from '../flags';
+import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, pack, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { changesTo, checkSettings, entriesOf, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, settingsOf, settingsOfExisting } from './appSettings';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
-const st = (s: string) => s === 'running' || s === 'live' ? paint.green(s) : s === 'sleeping' ? paint.cyan(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
+/** A state's colour. Given to a column as `color`: a painted cell value would be made terminal-safe, escapes and all. */
+const tone = (s: string) => s === 'running' || s === 'live' || s === 'active' ? paint.green : s === 'sleeping' || s === 'verified' ? paint.cyan : /fail|suspended/.test(s) ? paint.red : paint.yellow;
+const stateCol = (key: string, header?: string): Column => ({ key, header, get: (r) => String(r[key] ?? '-'), color: (r) => tone(String(r[key] ?? '-')) });
 const COLS: Column[] = [
   { key: 'slug' },
-  { key: 'state', get: (r) => st(String(r.state ?? '-')) },
+  stateCol('state'),
   { key: 'url', get: (r) => (r.url ? String(r.url).replace(/^https?:\/\//, '') : '-') },
   { key: 'id' },
 ];
@@ -159,9 +162,17 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     for (const [k, what] of Object.entries({ access_mode: '--access', sleep_after_minutes: 'apps that sleep' })) {
       if (settings[k] !== undefined && app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
+    // Who can open it is as asked already: there is no secret to ask for, and the variable's is for a rule that a flag names.
+    if (isProtected(settings.access_mode) && app.access_mode === settings.access_mode && app.has_access_secret && args['access-secret'] === undefined && (flags.access === undefined || settings.access_secret === undefined)) {
+      delete settings.access_mode;
+      delete settings.access_secret;
+    }
   }
   const port = exposedPort(dockerfile);
   if (!app && !args.port && port === undefined) throw new CliError('which port does the app listen on?', 'give --port 3000, or add EXPOSE to the Dockerfile');
+  if (isProtected(settings.access_mode) && settings.access_secret === undefined && process.stdin.isTTY && !ctx.noInput) {
+    settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
+  }
   // All that will be sent but the upload's key; of an app that exists, what differs is.
   const from = { kind: 'source', ...(args.dockerfile ? { dockerfile: args.dockerfile } : {}) };
   const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', source: 'dockerfile' };
@@ -201,7 +212,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, and plain variables under [env]. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, health_path, cpu, ram (MB), region, dockerfile, sleep, access, and plain variables under [env]. No secret goes in it. `
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
   args: {
@@ -282,7 +293,7 @@ const deployments = defineCommand({
   meta: { name: 'deployments', description: 'List an app\'s deployments (release history).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/deployments`), ctx.output, [
-    { key: 'seq', header: 'release' }, { key: 'status', get: (d) => st(String(d.status ?? '-')) }, { key: 'trigger' },
+    { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
     { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
     { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
   ])),
@@ -305,6 +316,54 @@ const logs = defineCommand({
     process.stdout.write((typeof r === 'string' ? r : (r?.logs ?? JSON.stringify(r, null, 2))) + '\n');
   }),
 });
+
+const EXEC_TIMEOUT_S = 30;
+const EXEC_ARGS = {
+  command: { type: 'positional', required: true, rest: true, description: 'A shell command in quotes, or after -- a program and its arguments, run as they are' },
+  cwd: { type: 'string', description: 'Directory to run it in' },
+  env: { type: 'string', repeatable: true, description: 'Variables for this command only "K=V,K2=V2". Repeatable' },
+  timeout: { type: 'string', description: `Command deadline in seconds (default ${EXEC_TIMEOUT_S}; exits 124 when reached)` },
+  json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
+} as const;
+const exec = defineCommand({
+  meta: {
+    name: 'exec',
+    description: "Run a command in the app's live VM: `pt app exec ID 'cmd | pipe'` or `pt app exec ID -- cmd arg…`. "
+      + `Waits for it (default deadline ${EXEC_TIMEOUT_S}s, --timeout to raise it, about 85s at most). Each of stdout and stderr returns at most 1 MiB.`,
+  },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'App id' },
+    ...EXEC_ARGS,
+  },
+  run: (c) => handler(async (ctx, args) => {
+    const id = resourceIdSegment(args.id);
+    const words: string[] = args._.slice(1);
+    // One word is a shell's command line only when no -- says it is a program.
+    const body: Record<string, unknown> = { cmd: words.length === 1 && !c.rawArgs.includes('--') ? ['sh', '-c', words[0]] : words };
+    if (args.cwd !== undefined) body.cwd = args.cwd;
+    if (args.env !== undefined) body.env = Object.fromEntries(Object.entries(parseEnv(args.env, 'env')).map(([k, v]) => [k, v.value]));
+    if (args.timeout !== undefined) {
+      const s = Number(args.timeout);
+      if (!Number.isFinite(s) || s <= 0) throw new CliError('--timeout must be a positive number of seconds');
+      body.timeout_ms = Math.max(Math.round(s * 1000), 100);
+    }
+    const r = await ctx.client.post(`/v1/apps/${id}/exec`, body).catch((e) => {
+      throw e?.body?.state === 'sleeping' ? new CliError('the app is asleep, so nothing was run', `a request to its URL wakes it: pt app open ${id}`) : e;
+    });
+    // Not process.exit(): it drops what a pipe has not taken yet, and an answer can be megabytes.
+    // A command with no status of its own (-1) did not succeed.
+    process.exitCode = r.timed_out ? 124 : r.exit_code >= 0 && r.exit_code <= 255 ? r.exit_code : 1;
+    const format = args.json ? 'json' : ctx.output;
+    if (format !== 'table') return render(r, format);
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    if (r.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
+    if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Number(args.timeout ?? EXEC_TIMEOUT_S)}s\n`);
+    else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
+  }, { resourceIds: false })(c),
+});
+
 const open = defineCommand({
   meta: { name: 'open', description: 'Open the app\'s URL in the browser.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -321,6 +380,85 @@ const rm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/apps/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 
+/* ── custom domains ─────────────────────────────────────────────────────── */
+
+type Dns = { txt: { host: string; value: string }; cname: { host: string; target: string }; is_apex?: boolean; apex_note?: string | null };
+/** The two records a domain needs, as lines to copy into a DNS provider. */
+export function dnsLines(i: Dns | undefined): string[] {
+  if (!i) return [];
+  const w = Math.max(i.cname.host.length, i.txt.host.length);
+  return [`  CNAME  ${i.cname.host.padEnd(w)}  ${i.cname.target}`, `  TXT    ${i.txt.host.padEnd(w)}  ${i.txt.value}`];
+}
+function sayDns(ctx: Ctx, app: string, d: { id?: string; dns_instructions?: Dns }): void {
+  const i = d.dns_instructions;
+  if (!i) return;
+  note(ctx, 'Add these records at your DNS provider:');
+  for (const l of dnsLines(i)) note(ctx, l);
+  if (i.is_apex && i.apex_note) note(ctx, paint.yellow('•') + ` ${i.apex_note}`);
+  if (d.id) note(ctx, paint.dim(`then: pt app domain verify ${app} ${d.id}`));
+}
+const DOMAIN_COLS: Column[] = [
+  { key: 'hostname' }, stateCol('status'),
+  { key: 'reason', header: 'dns', get: (d) => d.reason?.code ?? '-' },
+  { key: 'verified_at', header: 'verified', get: (d) => (d.verified_at ? String(d.verified_at).slice(0, 19).replace('T', ' ') : '-') }, { key: 'id' },
+];
+const APP_ID = { id: { type: 'positional', required: true, description: 'App id' } } as const;
+const DOMAIN_ID = { domain: { type: 'positional', required: true, description: 'Domain id, from `pt app domain ls`' } } as const;
+
+const domainAdd = defineCommand({
+  meta: { name: 'add', description: 'Point a domain you own at the app. Prints the DNS records to add.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, hostname: { type: 'positional', required: true, description: 'e.g. www.example.com' } },
+  run: handler(async (ctx, args) => {
+    // A pasted URL's scheme and closing slash go; the rest is the API's to read, or to refuse, as typed.
+    const hostname = String(args.hostname).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    // An app's domain limit is a 429 that no retry lifts: it is answered at once.
+    const d = await ctx.client.request('POST', `/v1/apps/${args.id}/domains`, { body: { hostname }, retry429: false });
+    note(ctx, paint.green('✓') + ` added ${d.hostname ?? hostname} (${d.id}), pending`);
+    sayDns(ctx, args.id, d);
+    render(d, ctx.output);
+  }),
+});
+const domainList = defineCommand({
+  meta: { name: 'ls', description: 'List the app\'s custom domains.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/domains`), ctx.output, DOMAIN_COLS)),
+});
+const domainVerify = defineCommand({
+  meta: { name: 'verify', description: 'Check the domain\'s DNS records, and serve the app on it once they are right.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    try {
+      const d = await ctx.client.post(`/v1/apps/${args.id}/domains/${did}/verify`, {});
+      note(ctx, paint.green('✓') + ` ${d.hostname ?? did} is ${d.status ?? 'verified'}`);
+      render(d, ctx.output);
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      if (e.code === 'dns_timeout') throw new CliError(`not verified: ${e.message}`);   // nothing was decided about the records
+      if (e.status !== 400 && e.status !== 422) throw e;
+      const seen = e.body as { status?: string; dns_instructions?: Dns } | undefined;
+      sayDns(ctx, args.id, { dns_instructions: seen?.dns_instructions });
+      const serves = seen?.status === 'verified' || seen?.status === 'active';
+      throw new CliError(`${serves ? 'the domain still serves, but its DNS is wrong' : 'not verified'}: ${e.message}${e.code ? ` [${e.code}]` : ''}`,
+        serves ? 'it is suspended if this stays wrong; run verify again once the records are back' : 'DNS changes can take a few minutes to show; run verify again once the records are in place');
+    }
+  }),
+});
+const domainRm = defineCommand({
+  meta: { name: 'rm', description: 'Remove a custom domain from the app.' },
+  args: { ...GLOBAL_ARGS, ...APP_ID, ...DOMAIN_ID },
+  run: handler(async (ctx, args) => {
+    const did = resourceIdSegment(args.domain, 'domain id');
+    const r = await ctx.client.del(`/v1/apps/${args.id}/domains/${did}`);
+    note(ctx, paint.green('✓') + ` removed ${did}`);
+    if (ctx.output !== 'table') render(r, ctx.output);
+  }),
+});
+const domain = defineCommand({
+  meta: { name: 'domain', description: 'Serve the app on your own domains.' },
+  subCommands: { add: domainAdd, ls: domainList, list: domainList, verify: domainVerify, rm: domainRm, delete: domainRm },
+});
+
 function lifecycle(name: string, verb: string, done: string) {
   return defineCommand({
     meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} an app.` },
@@ -335,9 +473,9 @@ function lifecycle(name: string, verb: string, done: string) {
 export const appCommand = defineCommand({
   meta: { name: 'app', description: 'Manage on-demand apps.' },
   subCommands: {
-    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, open,
+    list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    rm, delete: rm,
+    domain, rm, delete: rm,
   },
 });
 

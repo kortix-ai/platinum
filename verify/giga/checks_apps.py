@@ -30,6 +30,7 @@ from checks_agents import _grant, _operator_key, _set
 from checks_cli_volume_labels import _cli
 from checks_deep_network import _expose
 from checks_deep_template import presign, upload_presigned
+from checks_deep_volumes import _VOL, Vols
 from core import Fail, Skip, check
 
 FLAG = "flags.apps_enabled"
@@ -78,9 +79,9 @@ class Apps:
             raise Fail(f"deployment #{d['seq']} ended {d['status']}: {d.get('error') or d.get('errorMessage')}")
         return d
 
-    def visit(self, app, path="/"):
+    def visit(self, app, path="/", headers=None):
         code, body, _ = self.ctx.req("GET", path, raw=True, retry_503=False, timeout=15, base_url=self.ctx.t.api.rstrip("/"),
-                                     headers={"Host": urlsplit(app["url"]).netloc})
+                                     headers={**(headers or {}), "Host": urlsplit(app["url"]).netloc})
         return code, body.decode("utf-8", "replace")
 
     def cleanup(self):
@@ -542,13 +543,13 @@ def deploy_log(ctx):
             raise Fail("GET /metrics is not the app's CPU and memory")
 
 
-def _pt(ctx, cli, *args):
+def _pt(ctx, cli, *args, **env):
     """`pt app ...` of this revision, signed in as this run; what it said on stderr and stdout."""
     bun = shutil.which("bun")
     if not bun:
         raise Skip("requires Bun")
     p = subprocess.run([bun, "src/main.ts", "app", *args], cwd=cli, capture_output=True, text=True, timeout=DEPLOY_S,
-                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1"))
+                       env=dict(os.environ, PLATINUM_API_KEY=ctx.t.key, PLATINUM_API_URL=ctx.t.api, NO_COLOR="1", **env))
     return p.returncode, p.stderr + p.stdout
 
 
@@ -576,6 +577,22 @@ def cli_deploys(ctx):
             raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
 
 
+@check("apps.cli_exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_exec(ctx):
+    """pt app exec runs a command in the live app, prints what it printed and exits with its status; at the deadline with 124."""
+    with _cli() as cli, apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        for args, want, says in (
+            (["--cwd", "/tmp", "--env", "V=two words", "--", "sh", "-c", 'echo "$(pwd) $V $0"; echo giga-err >&2; exit 7', "$(id)"], 7, ["/tmp two words $(id)", "giga-err"]),
+            (["ls /usr/share/nginx/html | grep -c index"], 0, ["1"]),
+            (["--timeout", "2", "--", "sleep", "30"], 124, ["timed out after 2s"]),
+        ):
+            code, said = _pt(ctx, cli, "exec", a["id"], *args)
+            if code != want or any(w not in said for w in says):
+                raise Fail(f"pt app exec {args} exited {code}, wanted {want}, and said {said[-300:]!r}")
+
+
 @check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_folder(ctx):
     """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
@@ -601,31 +618,39 @@ def cli_folder(ctx):
 
 @check("apps.cli_config", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_config(ctx):
-    """A folder's platinum.toml makes the app, and a later deploy ships new code and a changed setting in one release, keeping the app's own variables."""
-    slug = f"giga-toml-{int(time.time())}"
-    toml = 'name = "{0}"\nport = 80\nhealth_path = "/v"\n\n[env]\nMODE = "{1}"\n'.format
+    """A folder's platinum.toml makes the app, and a later deploy ships new code and a changed setting in one release, keeping the app's own variables, its sleep time and the token that opens it."""
+    slug, token = f"giga-toml-{int(time.time())}", {"x-pt-app-token": "giga-toml-token"}
+    toml = 'name = "{0}"\nport = 80\nhealth_path = "/v"\nsleep = 30\naccess = "token"\n\n[env]\nMODE = "{1}"\n'.format
     with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
         src = Path(tmp) / slug
         src.mkdir()
         (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY v /usr/share/nginx/html/v\nRUN chmod a+r /usr/share/nginx/html/v\n"
                                         "CMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n")
 
-        def ship(v, mode, more=""):
+        def ship(v, mode, more="", **env):
             (src / "v").write_text(v)
             (src / "platinum.toml").write_text(toml(slug, mode) + more)
-            return _pt(ctx, cli, "deploy", str(src), "--wait")
+            return _pt(ctx, cli, "deploy", str(src), "--wait", **env)
 
         def running(a):
-            env = dict(line.split("=", 1) for line in apps.visit(a, "/env")[1].splitlines() if "=" in line)
-            return apps.visit(a, "/v")[1], {k: env.get(k) for k in ("MODE", "OWN", "TOKEN")}
+            env = dict(line.split("=", 1) for line in apps.visit(a, "/env", token)[1].splitlines() if "=" in line)
+            return apps.visit(a, "/v", token)[1], {k: env.get(k) for k in ("MODE", "OWN", "TOKEN")}
 
-        code, said = ship("one", "a")
+        def kept(a, said):
+            now = apps.call("GET", f"/{a['id']}")
+            got = now["sleep_after_minutes"], now["access_mode"], apps.visit(a, "/v")[0], apps.visit(a, "/v", token)[0]
+            if got != (30, "token", 401, 200) or token["x-pt-app-token"] in said:
+                raise Fail(f"sleep = 30 and access = token in the file: sleep, access, a visit without and with the token are {got}: {said[-200:]}")
+
+        # The file names the rule; the token is only in the environment, and only of the deploy that sets it.
+        code, said = ship("one", "a", PT_APP_ACCESS_SECRET=token["x-pt-app-token"])
         a = _named(apps, slug)
         if code or not a:
             raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
         got = running(a)
         if got != ("one", {"MODE": "a", "OWN": None, "TOKEN": None}) or a.get("healthPath", a.get("health_path")) != "/v":
             raise Fail(f"the app made from the file runs {got}, health path {a.get('healthPath', a.get('health_path'))}")
+        kept(a, said)
         own = apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": {"OWN": {"value": "x"}, "TOKEN": {"value": "giga-token", "secret": True}}})
         apps.live(a["id"], own["deployment"]["id"])
         releases = lambda: len(apps.call("GET", f"/{a['id']}/deployments"))
@@ -635,6 +660,9 @@ def cli_config(ctx):
         got = running(a)
         if code or got != ("two", {"MODE": "b", "OWN": "x", "TOKEN": "giga-token"}) or releases() - before != 1:
             raise Fail(f"new code and MODE=b, deployed together (exit {code}), made {releases() - before} releases and run {got}: {said[-200:]}")
+        kept(a, said)
+        if "changes MODE\n" not in said:
+            raise Fail(f"only MODE changed, and the deploy said: {said[-300:]}")
         code, said = ship("three", "b", 'API_KEY = "giga-secret-value"\n')
         if code == 0 or "giga-secret-value" in said or releases() - before != 1:
             raise Fail(f"a secret in the file: exit {code}, {releases() - before} releases: {said[-200:]}")
@@ -674,3 +702,74 @@ def env_merge(ctx):
             raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
         if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
             raise Fail("setting a variable to the value it has queued a release")
+
+
+@check("apps.volumes", "lifecycle", kind="correctness", cost="light", serial=True)
+def volumes(ctx):
+    """An app serves a file from the shared volume it mounts, and still does after a redeploy; a writable block mount
+    is refused (blue-green needs both VMs to hold it), and so is a sandbox-only mount option.
+
+    SKIPS the mount itself where no host serves shared volumes; the refusals are still checked."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with apps_on(ctx) as apps:
+                block, _ = vols.make("app-block")
+
+                def refused(what, mount, want):
+                    code, b, _ = ctx.req("POST", "/v1/apps", {"slug": f"giga-vol-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE},
+                                                              "volumes": {"/data": mount}}, retry_503=False)
+                    if code in (200, 201) and isinstance(b, dict) and b.get("id"):
+                        apps.made.append(b["id"])  # accepted after all: deleted with the others
+                    if code != 400 or (b or {}).get("code") != want:
+                        raise Fail(f"{what} on an app -> {code}: {str(b)[:200]}, want 400 {want}")
+
+                refused("a writable block mount", {"volume": block}, "volume_not_shared")
+                refused("an exclusive mount", {"volume": block, "exclusive": True}, "invalid_volume_mount")
+
+                name = f"giga-app-sfs-{int(time.time())}"
+                code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "sharedfs"}, retry_503=False)
+                if code == 503 and "sharedfs_unavailable" in str(b):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes (the refusals passed)")
+                if code != 201:
+                    raise Fail(f"create shared volume {name} -> {code}: {str(b)[:160]}")
+                vols.names.append(b.get("id") or name)
+                page = f"giga-app-volume-{ctx.run_id[-6:]}"
+                code, w, _ = ctx.req("PUT", f"/v1/volumes/{name}/files/content?path=/index.html", data=page.encode(),
+                                     headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(page))})
+                if code != 201:
+                    raise Fail(f"PUT /index.html on {name} -> {code}: {str(w)[:160]}")
+
+                # /usr is no mount path (vol/paths.ts BLOCKED_GUEST_PREFIXES): nginx serves /data instead.
+                site = _folder(ctx, {"Dockerfile": f"FROM {IMAGE}\nCOPY default.conf /etc/nginx/conf.d/default.conf\n",
+                                     "default.conf": "server { listen 80; root /data; }\n"})
+                a = apps.create(site, volumes={"/data": {"volume": name}})
+                vid = b.get("id")
+                if vid and a.get("volumes") != {"/data": {"volume": vid}}:
+                    raise Fail(f"the app stores its mount as {a.get('volumes')}, want the volume's id {vid}")
+                apps.live(a["id"], a["deployment"]["id"])
+
+                def probe():
+                    """What a write to /data in the app's VM says."""
+                    vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+                    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/exec", {"cmd": "touch /data/giga-probe 2>&1 && echo written"})
+                    if code != 200:
+                        raise Fail(f"exec in {vm} -> HTTP {code}: {str(r)[:160]}")
+                    return str(((r or {}).get("result") or r or {}).get("stdout", "")).strip()
+
+                said = probe()
+                if said != "written":
+                    raise Fail(f"a write to the read/write mount said {said!r}")
+                got = [_until("the app to serve the volume's file", lambda: (lambda r: r[0] == 200 and r[1])(apps.visit(a)), 60, 2)]
+                d = apps.call("PATCH", f"/{a['id']}", {"volumes": {"/data": {"volume": name, "read_only": True}}})["deployment"]
+                apps.live(a["id"], d["id"])
+                got.append(apps.visit(a)[1])
+                ctx.metric("apps_volume_pages_served", sum(g == page for g in got))
+                if got != [page, page]:
+                    raise Fail(f"the volume holds {page!r}; the app served {got} (mounted, then remounted read-only)")
+                # The replacement VM holds it read-only: the same write fails, and for that reason.
+                said = probe()
+                if "read-only file system" not in said.lower():
+                    raise Fail(f"a write to the read-only mount said {said!r}")
+        finally:
+            vols.cleanup()

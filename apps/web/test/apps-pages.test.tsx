@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { act } from 'react';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { NewApp } from '../app/dashboard/_apps/new-app';
-import type { App, AppTab } from '../lib/apps';
+import type { App, AppCustomDomain, AppTab } from '../lib/apps';
 import { held, mount } from './apps-rig';
 
 const APP: App = { id: 'app_1', slug: 'shop', state: 'running', port: 80, healthPath: '/', url: 'https://shop.apps.test/', source: { kind: 'image', image: 'nginx:1.27' }, sleep_after_minutes: null, runtime_env: { MODE: { value: 'a' } }, deployments: [] };
@@ -97,5 +97,129 @@ test('a password is typed once, applies without a redeploy, and only its dots co
     assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
     assert.doesNotMatch(text(), /x-pt-app-token/);
     await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
+});
+
+const dom = (status: AppCustomDomain['status'], more: Partial<AppCustomDomain> = {}): AppCustomDomain => ({
+  id: 'dom_1', hostname: 'www.shop.dev', status, verified_at: null, created_at: '2026-12-01T00:00:00Z', failing_since: null, reason: null,
+  dns_instructions: { txt: { type: 'TXT', host: '_platinum-verify.www.shop.dev', value: 'pt-verify=abc' }, cname: { type: 'CNAME', host: 'www.shop.dev', target: 'shop.apps.test' }, is_apex: false, apex_note: null }, ...more,
+});
+const link = (node: any) => !!node.querySelector('a[href="https://www.shop.dev"]');
+const domains = (listed: () => any) => reads(() => APP, (p) => (p.endsWith('/domains') ? listed() : undefined));
+
+test('an added domain shows its records at once, and is asked about until it is verified', async () => {
+  let listed: AppCustomDomain[] = [];
+  await mount({ get: domains(() => listed), post: async () => (listed = [dom('pending')])[0] }, page('overview'), async ({ node, text, polls, type, press }) => {
+    assert.equal(polls.length, 0, 'nothing is waiting yet');
+    await type('Domain', 'www.shop.dev'); await press(/^Add domain$/);
+    assert.match(text(), /pt-verify=abc/); assert.equal(polls.length, 1);
+    listed = [dom('verified')];
+    await act(async () => polls.at(-1)!());
+    assert.match(text(), /Verified/); assert.ok(link(node)); assert.equal(polls.length, 1, 'nothing left to wait for');
+  });
+});
+
+test('the name being added is locked while it is sent, kept when it is refused, and there after a look at another tab', async () => {
+  const add = held();
+  await mount({ get: domains(() => []), post: () => add.promise }, page('overview'), async ({ field, type, press, show, text }) => {
+    await type('Domain', 'www.shop.dev'); await press(/^Add domain$/);
+    await show(page('settings')); await show(page('overview'));
+    assert.equal(field('Domain').readOnly, true);
+    await type('Domain', 'two.shop.dev');
+    assert.equal(field('Domain').value, 'www.shop.dev');
+    await add.fail({ body: { error: 'www.shop.dev is already verified for another app' } });
+    assert.match(text(), /already verified for another app/); assert.deepEqual([field('Domain').value, field('Domain').readOnly], ['www.shop.dev', false]);
+  });
+});
+
+test('a check that passes after its domain was removed does not bring it back', async () => {
+  let listed = [dom('pending')];
+  const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ node, text, button, press, polls, toasts, show }) => {
+    await press(/^Verify$/);
+    await show(page('deployments')); await show(page('overview'));
+    assert.equal(button(/^Remove www/).disabled, true, 'one thing at a time, on every visit');
+    listed = [];   // removed from another window
+    await act(async () => polls.at(-1)!());
+    assert.doesNotMatch(text(), /www\.shop\.dev/);
+    await check.answer(dom('verified'));
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(link(node), false); assert.deepEqual(toasts, []);
+  });
+});
+
+test('a domain that every read after its check leaves out is gone, and nothing keeps asking', async () => {
+  let listed = [dom('pending')]; const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ press, text, polls, settle }) => {
+    await press(/^Verify$/);
+    listed = []; const asked = polls.length;
+    await check.answer(dom('verified')); await settle();
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(polls.length, asked);
+  });
+});
+
+test('a check that fails after a refresh saw the domain verified leaves no error beside it', async () => {
+  let listed = [dom('pending')];
+  const check = held();
+  await mount({ get: domains(() => listed), post: () => check.promise }, page('overview'), async ({ text, press, polls }) => {
+    await press(/^Verify$/);
+    listed = [dom('verified')];
+    await act(async () => polls.at(-1)!());
+    await check.fail({ body: { error: 'no TXT record yet' } });
+    assert.match(text(), /Verified/); assert.doesNotMatch(text(), /no TXT record/);
+  });
+});
+
+test('a domain whose DNS went wrong says how, and can be checked again; it links while it still serves', async () => {
+  const reason = { code: 'dns_not_pointed', message: 'www.shop.dev is a CNAME to old.example.net' };
+  await mount({ get: domains(() => [dom('verified', { failing_since: '2026-12-20T00:00:00Z', reason })]) }, page('overview'), async ({ node, text }) => {
+    assert.match(text(), /DNS failing/); assert.match(text(), /a CNAME to old\.example\.net/); assert.ok(link(node));
+  });
+  let listed = [dom('suspended', { reason })];
+  await mount({ get: domains(() => listed), post: async () => (listed = [dom('verified')])[0] }, page('overview'), async ({ node, text, press }) => {
+    assert.match(text(), /Suspended/); assert.match(text(), /a CNAME to old\.example\.net/); assert.equal(link(node), false);
+    assert.match(text(), /pt-verify=abc/, 'the records that fix it are open'); assert.match(text(), /shop\.apps\.test/);
+    await press(/^Verify$/);
+    assert.match(text(), /Verified/); assert.doesNotMatch(text(), /old\.example\.net/); assert.ok(link(node));
+  });
+});
+
+test('of several domains, the records are open for the newest one waiting and for one that broke', async () => {
+  const listed = [dom('pending'), dom('suspended', { id: 'dom_2', hostname: 'two.shop.dev' }), dom('verified', { id: 'dom_3', hostname: 'three.shop.dev' }), dom('pending', { id: 'dom_4', hostname: 'four.shop.dev' })];
+  await mount({ get: domains(() => listed) }, page('overview'), async ({ node }) => {
+    assert.deepEqual([...node.querySelectorAll('.ap-domain-item')].map((r: any) => !!r.querySelector('.ap-dns')), [false, true, false, true]);
+  });
+});
+
+test('an app with ten domains is not offered an eleventh until one is removed', async () => {
+  let listed = Array.from({ length: 10 }, (_, i) => dom('verified', { id: `dom_${i}`, hostname: `w${i}.shop.dev` }));
+  await mount({ get: domains(() => listed), del: async (p: string) => { listed = listed.filter((d) => !p.endsWith(d.id)); return { deleted: true }; } }, page('overview'), async ({ node, text, press }) => {
+    assert.match(text(), /An app can have 10 domains/); assert.equal(node.querySelector('input[aria-label="Domain"]'), null);
+    await press(/^Remove w3\.shop\.dev$/);
+    assert.doesNotMatch(text(), /An app can have 10 domains/); assert.ok(node.querySelector('input[aria-label="Domain"]'));
+  });
+});
+
+test('a removed domain is not listed again by a read that started before its removal', async () => {
+  const slow = held<any>(); let n = 0;
+  await mount({ get: domains(() => (n++ === 1 ? slow.promise : n > 2 ? [] : [dom('verified')])), del: async () => ({ id: 'dom_1', deleted: true }) }, page('overview'), async ({ press, text }) => {
+    await act(async () => { document.dispatchEvent(new (globalThis as any).window.Event('visibilitychange')); });
+    await press(/^Remove www/);
+    assert.doesNotMatch(text(), /www\.shop\.dev/);
+    await slow.answer([dom('verified')]);
+    assert.doesNotMatch(text(), /www\.shop\.dev/); assert.equal(n, 3);
+  });
+});
+
+test('an app that was never deployed can have its domains set up', async () => {
+  await mount({ get: reads(() => ({ ...APP, state: 'created' })) }, page('overview'), async ({ text, button }) => {
+    assert.match(text(), /Nothing deployed yet/); assert.ok(button(/^Add domain$/));
+  });
+});
+
+test('copying where the page has no clipboard says so', async () => {
+  await mount({ get: reads(() => APP) }, page('overview'), async ({ press, toasts }) => {
+    Object.defineProperty(globalThis.navigator, 'clipboard', { value: undefined, configurable: true });
+    await press(/^Copy address$/);
+    assert.deepEqual(toasts, ['error: Could not copy the address. Select it and copy it yourself.']);
   });
 });

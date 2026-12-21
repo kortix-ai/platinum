@@ -18,7 +18,8 @@ export const paint = {
   bold: c.bold,
 };
 
-export interface Column { key: string; header?: string; get?: (row: any) => unknown }
+/** `color`: how to paint the cell, applied after it is made terminal-safe, so its own escape codes survive. */
+export interface Column { key: string; header?: string; get?: (row: any) => unknown; color?: (row: any) => ((s: string) => string) | undefined }
 
 // Public entrypoint every command uses.
 export function render(data: unknown, format: string, columns?: Column[]): void {
@@ -45,13 +46,13 @@ function cell(v: unknown): string {
   return termSafe(v);
 }
 
-function toTable(data: unknown, columns?: Column[]): string {
+export function toTable(data: unknown, columns?: Column[]): string {
   const rows = Array.isArray(data) ? data : null;
   // Array of objects → columnar table.
   if (rows && rows.length && typeof rows[0] === 'object' && rows[0] !== null) {
     const cols: Column[] = columns ?? Object.keys(rows[0] as object).slice(0, 8).map((k) => ({ key: k }));
     const headers = cols.map((col) => (col.header ?? col.key).toUpperCase());
-    const body = rows.map((r) => cols.map((col) => cell(col.get ? col.get(r) : (r as any)[col.key])));
+    const body = rows.map((r) => cols.map((col) => { const v = cell(col.get ? col.get(r) : (r as any)[col.key]); return col.color?.(r)?.(v) ?? v; }));
     const widths = headers.map((h, i) => Math.max(strip(h).length, ...body.map((row) => strip(row[i]).length)));
     const line = (vals: string[], head = false) =>
       vals.map((v, i) => pad(head ? c.head(vals[i]) : v, widths[i], strip(v).length)).join('  ');

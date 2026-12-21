@@ -293,6 +293,7 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
                   VALUES (${a}, ${ORG}, ${`m-${id.slice(-10).toLowerCase()}`}, ${pg!.json({ kind: 'image', image: 'web:1' })}, 80, 5, ${id}, ${`dpl_${a}`})`;
         await pg!`INSERT INTO app_deployments (id, app_id, org_id, seq, source, sandbox_id, status)
                   VALUES (${`dpl_${a}`}, ${a}, ${ORG}, 1, ${pg!.json({ kind: 'image', image: 'web:1' })}, ${id}, 'live')`;
+        await pg!`UPDATE templates SET app_id = ${a} WHERE id = (SELECT template_id FROM sandboxes WHERE id = ${id})`;
         const edge = new Hono<{ Variables: { auth: any } }>();
         edge.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId: src, orgId: 'org_admin', apiKeyId: 'k' }); await next(); });
         edge.route('/v1/sandboxes', sandboxesRoute);
