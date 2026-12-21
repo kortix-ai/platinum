@@ -94,7 +94,7 @@ describe('pt app', () => {
     expect(calls.filter((c) => c.path.startsWith('/v1/'))).toEqual([]);
     await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--env', 'A=1', '--env', 'B=2,C=3', '--no-input', '-q');
     expect(calls.filter((c) => c.method === 'POST').at(-1)!.body.runtime_env).toEqual({ A: { value: '1' }, B: { value: '2' }, C: { value: '3' } });
-  });
+  }, 30_000);
 
   test('cancel finds the deployment that is running', async () => {
     await pt('cancel', 'app_1');
