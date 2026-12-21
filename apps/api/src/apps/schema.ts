@@ -103,6 +103,8 @@ export const apps = pgTable('apps', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   // Slug is unique per org among live apps — mirrors sandboxes' org-name uniq.
+  // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
+  // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 

@@ -560,18 +560,16 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // an app-enabled org squat another org's hostname and receive its traffic
     // and cookies. Reject the collision here so no new one can form.
     //
-    // Racy by construction (two orgs claiming the same new slug in the same
-    // instant both pass this check), but lookupAppRoute fails closed on an
-    // ambiguous slug, so the race degrades to "neither routes" rather than
-    // "the wrong one routes". A global unique index is the durable fix and
-    // wants its own expand-only migration.
+    // Two orgs claiming the same new slug in the same instant both pass this
+    // check; apps_live_slug_uniq (migrations/2026-12-21) then fails the second
+    // insert, answered with the same 409 below.
     // A slug another org DELETED stays theirs for SLUG_HOLD_DAYS: its
     // <slug>.apps.<domain> sits in their links, OAuth redirect URIs and
     // webhook registrations elsewhere, and a new owner claiming it at once
     // would receive that traffic (review 2026-11-16).
     const [taken] = await db.execute(sqlExpr`
       SELECT org_id FROM apps
-       WHERE slug = lower(${body.slug}) AND org_id <> ${auth.orgId}
+       WHERE lower(slug) = lower(${body.slug}) AND org_id <> ${auth.orgId}
          AND (deleted_at IS NULL OR deleted_at > now() - make_interval(days => ${SLUG_HOLD_DAYS}))
        LIMIT 1`) as any[];
     if (taken) {
@@ -597,7 +595,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         state: 'created', createdBy: auth.userId ?? null,
       });
     } catch (e) {
-      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      // This org's own index or the global one: the answer does not say which org holds it.
+      if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
       throw e;
     }
     await audit(auth, 'app.create', id, c);

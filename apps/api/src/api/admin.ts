@@ -1677,7 +1677,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.pool, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-                h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb, h.gpu_total,
                 (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
                   AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
@@ -1742,7 +1742,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
     const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
-    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
+    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
     const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
