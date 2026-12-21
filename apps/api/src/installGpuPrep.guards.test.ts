@@ -2,7 +2,8 @@
 // installAddressAndBoot.guards.test.ts: server.ts boots the whole control plane
 // on import, so the handler cannot be mounted in isolation).
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
@@ -36,31 +37,56 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
 
-test('--gpu stops when the uid range is not ours alone: before the host changes, and again before the GPU prep', () => {
-  const block = (from: number) => {
-    const at = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then', from);
-    return { at, sh: INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$') };
+test('--gpu refused on a uid range that is not ours alone changes nothing; the check runs again before the GPU prep', () => {
+  const cut = (from: number, to: string) => INSTALL.slice(from, INSTALL.indexOf(to, from) + to.length).replaceAll('\\$', '$').replaceAll('\\\\', '\\');
+  const earlyAt = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then'), bootstrap = INSTALL.indexOf('bash infra/01-bootstrap.sh');
+  const lateAt = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then', bootstrap);
+  expect(earlyAt).toBeGreaterThan(INSTALL.indexOf('if [ "$BUNDLE_READY" != 1 ]'));
+  expect(lateAt).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
+  // The check, then the replacement of $INSTALL_DIR, as served.
+  const early = cut(earlyAt, 'rm -f "$BUNDLE_FILE"\necho "[install] extracted');
+  const script = early.slice(0, early.lastIndexOf('\n')) + '\necho bootstrap\n' + cut(lateAt, '\nfi\n');
+
+  const install = (gpu: string, passwd: string) => {
+    const w = mkdtempSync(join(tmpdir(), 'pt-gpu-install-'));
+    const put = (p: string, body: string) => { mkdirSync(join(w, p, '..'), { recursive: true }); writeFileSync(join(w, p), body); };
+    put('new/VERSION', 'new'); put('new/apps/edge/src/index.ts', 'new');
+    put('new/infra/scripts/ensure-ch-uid-range.sh', readFileSync(join(import.meta.dir, '../../../infra/scripts/ensure-ch-uid-range.sh'), 'utf8'));
+    put('host/opt/VERSION', 'old'); put('host/opt/apps/edge/src/index.ts', 'old'); put('host/opt/infra/scripts/old.sh', 'old');
+    put('host/etc/host.env', 'PT_CH_UID=platinum-vmm\n'); put('host/etc/subuid', 'ubuntu:100000:65536'); put('host/etc/subgid', 'ubuntu:100000:65536\n');
+    put('host/etc/passwd', `root:x:0:0::/root:/bin/sh\n${passwd}`); put('host/etc/group', 'root:x:0:\n');
+    put('proc/1/status', 'State:\tS (sleeping)\nPid:\t1\nUid:\t0\t0\t0\t0\n'); mkdirSync(join(w, 'tmp'));
+    Bun.spawnSync(['tar', 'czf', join(w, 'tmp/bundle'), '-C', join(w, 'new'), '.']);
+    const host = () => Bun.spawnSync(['sh', '-c', 'find . -type f | sort | while read -r f; do echo "== $f"; cat "$f"; done'], { cwd: join(w, 'host') }).stdout.toString();
+    const before = host();
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nstage() { :; }; bash() { echo "bash $*"; }\n${script}echo went on`], {
+      env: { PATH: process.env.PATH!, TMPDIR: join(w, 'tmp'), INSTALL_DIR: join(w, 'host/opt'), BUNDLE_FILE: join(w, 'tmp/bundle'), PT_GPU_PREP: gpu,
+        PT_SUBID_DIR: join(w, 'host/etc'), PT_PROC_DIR: join(w, 'proc') } });
+    const out = { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString(), before, after: host(), left: readdirSync(join(w, 'tmp')),
+      subuid: readFileSync(join(w, 'host/etc/subuid'), 'utf8') };
+    rmSync(w, { recursive: true });
+    return out;
   };
-  const bootstrap = INSTALL.indexOf('bash infra/01-bootstrap.sh');
-  const early = block(0), late = block(bootstrap);
-  expect(early.at).toBeGreaterThan(INSTALL.indexOf('tar xzf "$BUNDLE_FILE"')); // the script is in the bundle
-  expect(early.at).toBeLessThan(INSTALL.indexOf('install -m 0755 "$INSTALL_DIR/bin/host-agent"'));
-  expect(early.at).toBeLessThan(bootstrap);
-  expect(late.at).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
-  // The range is free for the first `free` checks.
-  const run = (gpu: string, free: number) => {
-    const stubs = `n=0; stage() { :; }; sh() { n=$((n + 1)); echo "sh $*"; [ $n -le ${free} ]; }; bash() { echo "bash $*"; }`;
-    const script = `set -euo pipefail\nINSTALL_DIR=/i\n${stubs}\n${early.sh}echo bootstrap\n${late.sh}echo went on`;
-    const r = Bun.spawnSync(['bash', '-c', script], { env: { PT_GPU_PREP: gpu } });
-    return { code: r.exitCode, out: r.stdout.toString().trim().split('\n'), err: r.stderr.toString() };
-  };
-  const check = 'sh /i/infra/scripts/ensure-ch-uid-range.sh --exclusive';
-  expect(run('1', 2)).toEqual({ code: 0, out: [check, 'bootstrap', check, 'bash infra/scripts/prep-gpu-vfio.sh', 'went on'], err: '' });
-  const first = run('1', 0), second = run('1', 1);
-  expect([first.code, first.out]).toEqual([1, [check]]);
-  expect(first.err).toContain('--gpu needs the uid range above to itself');
-  expect([second.code, second.out]).toEqual([1, [check, 'bootstrap', check]]);
-  expect(run('0', 0)).toEqual({ code: 0, out: ['bootstrap', 'went on'], err: '' });
+  const clash = 'other:x:1610612800:100::/:/bin/sh\n';
+
+  const refused = install('1', clash);
+  expect([refused.code, refused.out.includes('bootstrap'), refused.left]).toEqual([1, false, []]);
+  expect(refused.err).toContain('--gpu needs the uid range above to itself');
+  expect(refused.after).toBe(refused.before); // $INSTALL_DIR, host.env, subuid and subgid
+
+  const ok = install('1', '');
+  expect([ok.code, ok.left, ok.subuid]).toEqual([0, [], 'ubuntu:100000:65536\nroot:1610612736:65536\n']);
+  expect(ok.out.split('used by nobody else').length - 1).toBe(2);
+  expect(ok.out).toEndWith('bash infra/scripts/prep-gpu-vfio.sh\nwent on\n');
+  expect(ok.after).toContain('== ./opt/VERSION\nnew');
+
+  const plain = install('0', clash); // no --gpu: no check, no reservation
+  expect([plain.code, plain.out, plain.left, plain.subuid]).toEqual([0, 'bootstrap\nwent on\n', [], 'ubuntu:100000:65536']);
+
+  // Taken while bootstrap ran: stopped before the GPU prep.
+  const late = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nstage() { :; }; bash() { echo "bash $*"; }; gpu_uid_range() { echo "check $1"; return 1; }\n${cut(lateAt, '\nfi\n')}`],
+    { env: { PT_GPU_PREP: '1', INSTALL_DIR: '/i' } });
+  expect([late.exitCode, late.stdout.toString()]).toEqual([1, 'check /i\n']);
 });
 
 test('--gpu puts PT_CH_UID_PER_VM=1 in host.env; without it host.env is what it was', () => {

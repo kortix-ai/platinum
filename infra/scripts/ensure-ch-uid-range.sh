@@ -27,11 +27,72 @@ dir=${PT_SUBID_DIR:-/etc}
 first=1610612736
 count=65536
 line="root:$first:$count"
+# The first line of $1 that overlaps the range and is not ours.
+overlap() {
+  awk -F: -v f="$first" -v c="$count" -v l="$line" '
+    $0 == l || NF != 3 { next }
+    ($2 + 0) < f + c && f < ($2 + 0) + ($3 + 0) { print; exit }' "$1"
+}
+
+# All of --exclusive comes before the first write: a refusal changes nothing.
+exclusive_or_exit() {
+  refuse() { echo "ch uid range: $*; PT_CH_UID_PER_VM cannot run here" >&2; exit 1; }
+  for f in "$dir/subuid" "$dir/subgid"; do
+    [ -e "$f" ] || continue
+    cat "$f" >/dev/null || refuse "cannot read $f"
+    clash=$(overlap "$f") || refuse "cannot check $f"
+    [ -z "$clash" ] || refuse "'$clash' in $f overlaps $line"
+  done
+  for f in passwd group; do
+    body=$(cat "$dir/$f") && [ -n "$body" ] || refuse "cannot read $dir/$f"
+    # The gid is the 4th field of passwd; that of group, its 3rd, is where a uid is.
+    clash=$(printf '%s\n' "$body" | awk -F: -v f="$first" -v c="$count" -v gid="$([ "$f" = passwd ] && echo 4 || echo 3)" '
+      function in_range(n) { return n ~ /^[0-9]+$/ && n + 0 >= f && n + 0 < f + c }
+      in_range($3) || in_range($gid) { print $1; exit }') || refuse "cannot check $dir/$f"
+    [ -z "$clash" ] || refuse "'$clash' in $dir/$f has an id between $first and $((first + count - 1))"
+  done
+
+  # The pids that run as a uid of the range and are not a hypervisor of ours: the
+  # agent execs that one path as a per-VM uid (chPrivDropBinary), replaced by a rename
+  # on an upgrade.
+  proc=${PT_PROC_DIR:-/proc}
+  strangers() {
+    any=0
+    for d in "$proc"/[0-9]*; do
+      [ -d "$d" ] || continue
+      any=1; state=; uids=
+      while read -r key value; do
+        case "$key" in State:) state=$value ;; Uid:) uids=$value; break ;; esac
+      done 2>/dev/null < "$d/status" || :
+      # Without a Uid line it was not read: no answer, unless the process is gone.
+      case "$uids" in
+        [0-9]*) ;;
+        *) [ ! -e "$d" ] || echo "pid ${d##*/} (cannot read $d/status)"; continue ;;
+      esac
+      case "$state" in [ZX]*) continue ;; esac
+      for u in $uids; do
+        if [ "$u" -ge "$first" ] && [ "$u" -lt $((first + count)) ]; then
+          case "$(readlink "$d/exe" 2>/dev/null)" in
+            /var/lib/platinum/ch-privdrop/cloud-hypervisor | "/var/lib/platinum/ch-privdrop/cloud-hypervisor (deleted)") ;;
+            *) [ ! -e "$d" ] || echo "pid ${d##*/} ($(readlink "$d/exe" 2>/dev/null || echo unknown program))" ;;
+          esac
+          break
+        fi
+      done
+    done
+    [ "$any" = 1 ] || echo "unknown programs: cannot read $proc"
+  }
+  found=$(strangers) || refuse "cannot check $proc"
+  # A VM being launched passes through the range as setpriv or sh: look twice.
+  if [ -n "$found" ]; then sleep 3; found=$(strangers) || refuse "cannot check $proc"; fi
+  [ -z "$found" ] || refuse "in use by another program, or cannot tell: $(printf '%s' "$found" | tr '\n' ',')"
+  echo "ch uid range: used by nobody else"
+}
+if [ "$exclusive" = 1 ]; then exclusive_or_exit; fi
+
 for f in "$dir/subuid" "$dir/subgid"; do
   [ -e "$f" ] || { : > "$f"; chmod 0644 "$f"; }
-  clash=$(awk -F: -v f="$first" -v c="$count" -v l="$line" '
-    $0 == l || NF != 3 { next }
-    ($2 + 0) < f + c && f < ($2 + 0) + ($3 + 0) { print; exit }' "$f")
+  clash=$(overlap "$f")
   if [ -n "$clash" ]; then
     echo "ch uid range: '$clash' in $f overlaps $line; PT_CH_UID_PER_VM cannot run here" >&2
     exit 1
@@ -43,50 +104,3 @@ for f in "$dir/subuid" "$dir/subgid"; do
   fi
   echo "ch uid range: $line in $f"
 done
-[ "$exclusive" = 1 ] || exit 0
-
-refuse() { echo "ch uid range: $*; PT_CH_UID_PER_VM cannot run here" >&2; exit 1; }
-for f in passwd group; do
-  body=$(cat "$dir/$f") && [ -n "$body" ] || refuse "cannot read $dir/$f"
-  # The gid is the 4th field of passwd; that of group, its 3rd, is where a uid is.
-  clash=$(printf '%s\n' "$body" | awk -F: -v f="$first" -v c="$count" -v gid="$([ "$f" = passwd ] && echo 4 || echo 3)" '
-    function in_range(n) { return n ~ /^[0-9]+$/ && n + 0 >= f && n + 0 < f + c }
-    in_range($3) || in_range($gid) { print $1; exit }') || refuse "cannot check $dir/$f"
-  [ -z "$clash" ] || refuse "'$clash' in $dir/$f has an id between $first and $((first + count - 1))"
-done
-
-# The pids that run as a uid of the range and are not a hypervisor of ours: the
-# agent execs that one path as a per-VM uid (chPrivDropBinary), replaced by a rename
-# on an upgrade.
-proc=${PT_PROC_DIR:-/proc}
-strangers() {
-  any=0
-  for d in "$proc"/[0-9]*; do
-    [ -d "$d" ] || continue
-    any=1; state=; uids=
-    while read -r key value; do
-      case "$key" in State:) state=$value ;; Uid:) uids=$value; break ;; esac
-    done 2>/dev/null < "$d/status" || :
-    # Without a Uid line it was not read: no answer, unless the process is gone.
-    case "$uids" in
-      [0-9]*) ;;
-      *) [ ! -e "$d" ] || echo "pid ${d##*/} (cannot read $d/status)"; continue ;;
-    esac
-    case "$state" in [ZX]*) continue ;; esac
-    for u in $uids; do
-      if [ "$u" -ge "$first" ] && [ "$u" -lt $((first + count)) ]; then
-        case "$(readlink "$d/exe" 2>/dev/null)" in
-          /var/lib/platinum/ch-privdrop/cloud-hypervisor | "/var/lib/platinum/ch-privdrop/cloud-hypervisor (deleted)") ;;
-          *) [ ! -e "$d" ] || echo "pid ${d##*/} ($(readlink "$d/exe" 2>/dev/null || echo unknown program))" ;;
-        esac
-        break
-      fi
-    done
-  done
-  [ "$any" = 1 ] || echo "unknown programs: cannot read $proc"
-}
-found=$(strangers) || refuse "cannot check $proc"
-# A VM being launched passes through the range as setpriv or sh: look twice.
-if [ -n "$found" ]; then sleep 3; found=$(strangers) || refuse "cannot check $proc"; fi
-[ -z "$found" ] || refuse "in use by another program, or cannot tell: $(printf '%s' "$found" | tr '\n' ',')"
-echo "ch uid range: used by nobody else"

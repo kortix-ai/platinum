@@ -101,8 +101,9 @@ process() {  # $1=pid $2=uid $3=program $4=state
   printf 'Name:\tx\nState:\t%s\nPid:\t%s\nUid:\t%s\t%s\t%s\t%s\n' "${4:-S (sleeping)}" "$1" "$2" "$2" "$2" "$2" > "$P/$1/status"
 }
 excl() { PT_SUBID_DIR="$D" PT_PROC_DIR="$P" sh "$ENSURE" --exclusive > "$T/out" 2>&1; }
-refused() {  # $1=what $2=what it says
-  if excl; then bad "$1: accepted"; elif grep -q "$2" "$T/out"; then pass "$1: refused, by name"; else bad "$1: said $(cat "$T/out")"; fi
+refused() {  # $1=what $2=what it says; a refusal writes nothing
+  cp -R "$D" "$T/was"; excl; r=$?; diff -r -x proc "$D" "$T/was" >/dev/null 2>&1 || bad "$1: the files changed"; rm -rf "$T/was"
+  if [ "$r" = 0 ]; then bad "$1: accepted"; elif grep -q "$2" "$T/out"; then pass "$1: refused, by name"; else bad "$1: said $(cat "$T/out")"; fi
 }
 fresh; process 80 "$in" /usr/bin/x "Z (zombie)"
 if excl && grep -qxF "$line" "$D/subuid"; then pass "a range used by our VMs alone is accepted, and reserved"; else bad "refused: $(cat "$T/out")"; fi
