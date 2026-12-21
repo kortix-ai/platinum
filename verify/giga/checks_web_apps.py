@@ -12,6 +12,7 @@ MARKERS = (
     "It writes the Dockerfile and deploys for you.",
     "No GitHub account connected",
     "Sleep when idle",
+    "Who can open it",
 )
 
 

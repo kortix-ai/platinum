@@ -267,8 +267,9 @@ export async function serveAppSockets() {
       const slug = new URL(req.url).searchParams.get('slug');
       if (!slug) return new Response('not a test socket', { status: 400 });
       const headers = new Headers(req.headers);
-      headers.set('host', appHost(slug));
-      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
+      const host = slug.includes('.') ? slug : appHost(slug); // or a custom domain
+      headers.set('host', host);
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }));
       if (r.kind === 'response') return r.response;
       const up = await p.prepareSandboxProxyUpstream(r.data);
       if (!up.ok) { r.data.release?.(); return up.response; }

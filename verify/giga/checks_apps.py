@@ -31,6 +31,7 @@ from checks_agents import _grant, _operator_key, _set
 from checks_cli_volume_labels import _cli
 from checks_deep_network import _expose
 from checks_deep_template import presign, upload_presigned
+from checks_deep_volumes import _VOL, Vols
 from core import Fail, Skip, check
 
 FLAG = "flags.apps_enabled"
@@ -264,6 +265,45 @@ def own_address(ctx):
         ctx.metric("apps_told_their_name", int(body == want))
         if code != 200 or body != want:
             raise Fail(f"the app at {want} was told it is {body[:200]!r} (HTTP {code})")
+
+
+@check("apps.custom_domain", "lifecycle", kind="correctness", cost="light", serial=True)
+def custom_domain(ctx):
+    """A hostname its owner has not proved serves nothing and earns no certificate, whoever asks and however."""
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        name = f"giga-{ctx.run_id[-6:].lower()}-{int(time.time()) % 100000}.example.com"  # as in apps.domain_added: it can never verify
+        apps.call("POST", f"/{a['id']}/domains", {"hostname": name}, ok=(201,))
+        # Unproven: its Host reaches no app. By its Host alone it is the API's, like any name; by the front
+        # proxy's site for customers' names, which marks what it sends, it is nobody's. Where the target has a
+        # front proxy, that one decides what an unknown Host gets, so only the first half can be asked there.
+        ask_host = lambda hdrs: ctx.req("GET", "/", raw=True, retry_503=False, timeout=15, base_url=ctx.t.api.rstrip("/"), headers=hdrs)[:2]
+        theirs = apps.visit(a)[1].encode()
+        plain, marked = ask_host({"Host": name}), ask_host({"Host": name, "X-Pt-Custom-Site": "1"})
+        if theirs in (plain[1], marked[1]):
+            raise Fail(f"an unverified custom domain served the app (HTTP {plain[0]}, {marked[0]})")
+        if urlsplit(ctx.t.api).scheme == "http":
+            api = ask_host({})
+            if plain != api or api[0] != 200:
+                raise Fail(f"a Host nobody marked answered HTTP {plain[0]}, the API answers {api[0]}: {plain[1][:120]!r}")
+            if marked[0] != 404:
+                raise Fail(f"the customers' site got HTTP {marked[0]} for an unverified domain, want 404: {marked[1][:120]!r}")
+        # The certificate ask answers only the TLS edge itself, whatever a public caller claims. Asked about a
+        # name it says yes to on the machine: a preview of ours, which the previews' own public ask confirms.
+        vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/expose", {"port": 80, "public": True}, retry_503=False)
+        preview = urlsplit((b or {}).get("url") or "").hostname if isinstance(b, dict) else None
+        if code not in (200, 201) or not preview:
+            raise Fail(f"POST /v1/sandboxes/{vm}/expose -> HTTP {code}: {str(b)[:160]}")
+        if not preview.endswith(".nip.io"):  # a target with no preview domain has no certificate to ask for
+            ask = lambda kind, hdrs: ctx.req("GET", f"/internal/{kind}tls-ask?domain={preview}", raw=True, retry_503=False, headers=hdrs)[0]
+            if ask("", {}) != 200:
+                raise Fail(f"/internal/tls-ask refuses {preview}, a port just exposed: nothing here would show the edge's ask is closed")
+            for hdrs in ({}, {"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"}, {"X-Pt-Peer-Ip": "127.0.0.1"}):
+                code = ask("edge/", hdrs)
+                if code != 403:
+                    raise Fail(f"GET /internal/edge/tls-ask from the internet {hdrs or ''} -> HTTP {code}, want 403")
 
 
 @check("apps.domain_added", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -538,6 +578,22 @@ def cli_deploys(ctx):
             raise Fail(f"pt app env --set MODE=b exited {code} and left {env}: {said[-300:]}")
 
 
+@check("apps.cli_exec", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_exec(ctx):
+    """pt app exec runs a command in the live app, prints what it printed and exits with its status; at the deadline with 124."""
+    with _cli() as cli, apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE})
+        apps.live(a["id"], a["deployment"]["id"])
+        for args, want, says in (
+            (["--cwd", "/tmp", "--env", "V=two words", "--", "sh", "-c", 'echo "$(pwd) $V $0"; echo giga-err >&2; exit 7', "$(id)"], 7, ["/tmp two words $(id)", "giga-err"]),
+            (["ls /usr/share/nginx/html | grep -c index"], 0, ["1"]),
+            (["--timeout", "2", "--", "sleep", "30"], 124, ["timed out after 2s"]),
+        ):
+            code, said = _pt(ctx, cli, "exec", a["id"], *args)
+            if code != want or any(w not in said for w in says):
+                raise Fail(f"pt app exec {args} exited {code}, wanted {want}, and said {said[-300:]!r}")
+
+
 @check("apps.cli_folder", "lifecycle", kind="correctness", cost="light", serial=True)
 def cli_folder(ctx):
     """pt app deploy <folder> makes an app of it, deploys it again to the same URL, and never sends its .env."""
@@ -559,6 +615,47 @@ def cli_folder(ctx):
             raise Fail(f"the folder held v=one, then two; the app served {got}")
         if apps.visit(a, "/.env")[0] != 404:
             raise Fail("the folder's .env is in the app")
+
+
+@check("apps.cli_config", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_config(ctx):
+    """A folder's platinum.toml makes the app, and a later deploy ships new code and a changed setting in one release, keeping the app's own variables."""
+    slug = f"giga-toml-{int(time.time())}"
+    toml = 'name = "{0}"\nport = 80\nhealth_path = "/v"\n\n[env]\nMODE = "{1}"\n'.format
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        src = Path(tmp) / slug
+        src.mkdir()
+        (src / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\nCOPY v /usr/share/nginx/html/v\nRUN chmod a+r /usr/share/nginx/html/v\n"
+                                        "CMD env > /usr/share/nginx/html/env; exec nginx -g 'daemon off;'\n")
+
+        def ship(v, mode, more=""):
+            (src / "v").write_text(v)
+            (src / "platinum.toml").write_text(toml(slug, mode) + more)
+            return _pt(ctx, cli, "deploy", str(src), "--wait")
+
+        def running(a):
+            env = dict(line.split("=", 1) for line in apps.visit(a, "/env")[1].splitlines() if "=" in line)
+            return apps.visit(a, "/v")[1], {k: env.get(k) for k in ("MODE", "OWN", "TOKEN")}
+
+        code, said = ship("one", "a")
+        a = _named(apps, slug)
+        if code or not a:
+            raise Fail(f"pt app deploy <folder> exited {code}: {said[-300:]}")
+        got = running(a)
+        if got != ("one", {"MODE": "a", "OWN": None, "TOKEN": None}) or a.get("healthPath", a.get("health_path")) != "/v":
+            raise Fail(f"the app made from the file runs {got}, health path {a.get('healthPath', a.get('health_path'))}")
+        own = apps.call("PATCH", f"/{a['id']}", {"env_mode": "merge", "runtime_env": {"OWN": {"value": "x"}, "TOKEN": {"value": "giga-token", "secret": True}}})
+        apps.live(a["id"], own["deployment"]["id"])
+        releases = lambda: len(apps.call("GET", f"/{a['id']}/deployments"))
+        before = releases()
+        code, said = ship("two", "b")
+        ctx.metric("apps_releases_per_change", releases() - before)
+        got = running(a)
+        if code or got != ("two", {"MODE": "b", "OWN": "x", "TOKEN": "giga-token"}) or releases() - before != 1:
+            raise Fail(f"new code and MODE=b, deployed together (exit {code}), made {releases() - before} releases and run {got}: {said[-200:]}")
+        code, said = ship("three", "b", 'API_KEY = "giga-secret-value"\n')
+        if code == 0 or "giga-secret-value" in said or releases() - before != 1:
+            raise Fail(f"a secret in the file: exit {code}, {releases() - before} releases: {said[-200:]}")
 
 
 @check("apps.all_deployments", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -595,6 +692,77 @@ def env_merge(ctx):
             raise Fail(f"after two clients each set one variable, the running app (HTTP {code}) is without {lost}")
         if merge({"MODE": {"value": "a"}})["redeploy_queued"]:
             raise Fail("setting a variable to the value it has queued a release")
+
+
+@check("apps.volumes", "lifecycle", kind="correctness", cost="light", serial=True)
+def volumes(ctx):
+    """An app serves a file from the shared volume it mounts, and still does after a redeploy; a writable block mount
+    is refused (blue-green needs both VMs to hold it), and so is a sandbox-only mount option.
+
+    SKIPS the mount itself where no host serves shared volumes; the refusals are still checked."""
+    with _VOL:
+        vols = Vols(ctx)
+        try:
+            with apps_on(ctx) as apps:
+                block, _ = vols.make("app-block")
+
+                def refused(what, mount, want):
+                    code, b, _ = ctx.req("POST", "/v1/apps", {"slug": f"giga-vol-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE},
+                                                              "volumes": {"/data": mount}}, retry_503=False)
+                    if code in (200, 201) and isinstance(b, dict) and b.get("id"):
+                        apps.made.append(b["id"])  # accepted after all: deleted with the others
+                    if code != 400 or (b or {}).get("code") != want:
+                        raise Fail(f"{what} on an app -> {code}: {str(b)[:200]}, want 400 {want}")
+
+                refused("a writable block mount", {"volume": block}, "volume_not_shared")
+                refused("an exclusive mount", {"volume": block, "exclusive": True}, "invalid_volume_mount")
+
+                name = f"giga-app-sfs-{int(time.time())}"
+                code, b, _ = ctx.req("POST", "/v1/volumes", {"name": name, "type": "sharedfs"}, retry_503=False)
+                if code == 503 and "sharedfs_unavailable" in str(b):
+                    raise Skip(f"no host on {ctx.t.name} serves shared volumes (the refusals passed)")
+                if code != 201:
+                    raise Fail(f"create shared volume {name} -> {code}: {str(b)[:160]}")
+                vols.names.append(b.get("id") or name)
+                page = f"giga-app-volume-{ctx.run_id[-6:]}"
+                code, w, _ = ctx.req("PUT", f"/v1/volumes/{name}/files/content?path=/index.html", data=page.encode(),
+                                     headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(page))})
+                if code != 201:
+                    raise Fail(f"PUT /index.html on {name} -> {code}: {str(w)[:160]}")
+
+                # /usr is no mount path (vol/paths.ts BLOCKED_GUEST_PREFIXES): nginx serves /data instead.
+                site = _folder(ctx, {"Dockerfile": f"FROM {IMAGE}\nCOPY default.conf /etc/nginx/conf.d/default.conf\n",
+                                     "default.conf": "server { listen 80; root /data; }\n"})
+                a = apps.create(site, volumes={"/data": {"volume": name}})
+                vid = b.get("id")
+                if vid and a.get("volumes") != {"/data": {"volume": vid}}:
+                    raise Fail(f"the app stores its mount as {a.get('volumes')}, want the volume's id {vid}")
+                apps.live(a["id"], a["deployment"]["id"])
+
+                def probe():
+                    """What a write to /data in the app's VM says."""
+                    vm = apps.call("GET", f"/{a['id']}")["currentSandboxId"]
+                    code, r, _ = ctx.req("POST", f"/v1/sandboxes/{vm}/exec", {"cmd": "touch /data/giga-probe 2>&1 && echo written"})
+                    if code != 200:
+                        raise Fail(f"exec in {vm} -> HTTP {code}: {str(r)[:160]}")
+                    return str(((r or {}).get("result") or r or {}).get("stdout", "")).strip()
+
+                said = probe()
+                if said != "written":
+                    raise Fail(f"a write to the read/write mount said {said!r}")
+                got = [_until("the app to serve the volume's file", lambda: (lambda r: r[0] == 200 and r[1])(apps.visit(a)), 60, 2)]
+                d = apps.call("PATCH", f"/{a['id']}", {"volumes": {"/data": {"volume": name, "read_only": True}}})["deployment"]
+                apps.live(a["id"], d["id"])
+                got.append(apps.visit(a)[1])
+                ctx.metric("apps_volume_pages_served", sum(g == page for g in got))
+                if got != [page, page]:
+                    raise Fail(f"the volume holds {page!r}; the app served {got} (mounted, then remounted read-only)")
+                # The replacement VM holds it read-only: the same write fails, and for that reason.
+                said = probe()
+                if "read-only file system" not in said.lower():
+                    raise Fail(f"a write to the read-only mount said {said!r}")
+        finally:
+            vols.cleanup()
 
 
 # What an SDK user writes: one app, made, changed, run in, deployed again and deleted, and what each step saw.
