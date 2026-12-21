@@ -205,7 +205,7 @@ export function RuntimeFields({ form, onChange }: { form: RuntimeForm; onChange:
   );
 }
 const DiskField = ({ value, onChange }: { value: string; onChange: (v: string) => void }) => (
-  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={1} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
+  <div className="ui-field"><label className="ui-label" htmlFor="ap-disk">Disk (GiB)</label><NumberField id="ap-disk" min={2} max={100} value={value} onChange={(e: any) => onChange(String(e.target.value))} /></div>
 );
 
 export function SourceKind({ value, onChange }: { value: SourceForm['kind']; onChange: (k: SourceForm['kind']) => void }) {

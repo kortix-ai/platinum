@@ -124,7 +124,7 @@ def apps_on(ctx):
 def deploys(ctx):
     """An app made from an image goes live in the smallest VM an app may have, and its URL answers."""
     with apps_on(ctx) as apps:
-        a = apps.create({"kind": "image", "image": IMAGE}, cpu=1, ram_mb=256, disk_gb=1)
+        a = apps.create({"kind": "image", "image": IMAGE}, cpu=1, ram_mb=256, disk_gb=2)
         first = _until("the first deployment", lambda: apps.call("GET", f"/{a['id']}/deployments"), 30)[-1]
         apps.live(a["id"], first["id"])
         _until("the live app to answer", lambda: apps.visit(a)[0] == 200, 30)

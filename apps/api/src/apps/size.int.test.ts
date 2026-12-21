@@ -24,10 +24,10 @@ const releases = async (app: string) => (await pg`SELECT count(*)::int AS n FROM
 
 dbTest('an app of the smallest size goes live in a VM of that size; one that names none gets the usual', async () => {
   const [small, usual] = await Promise.all([
-    rig.create('web:1', 'small', { cpu: 1, ram_mb: 256, disk_gb: 1 }), rig.create('web:1', 'usual')]);
+    rig.create('web:1', 'small', { cpu: 1, ram_mb: 256, disk_gb: 2 }), rig.create('web:1', 'usual')]);
   const [s, u] = [await rig.ended(small.d), await rig.ended(usual.d)];
   expect([s.status, s.error]).toEqual(['live', null]);
-  expect(await sizeOf(s)).toEqual({ cpu: 1, ram_mb: 256, disk_gb: 1 });
+  expect(await sizeOf(s)).toEqual({ cpu: 1, ram_mb: 256, disk_gb: 2 });
   expect(u.status).toBe('live');
   expect(await sizeOf(u)).toEqual({ cpu: 1, ram_mb: 512, disk_gb: 2 });
   await Promise.all([done(small.id), done(usual.id)]);
@@ -40,7 +40,7 @@ dbTest('too small a size is refused on create and on edit, before anything is qu
   for (const [field, n, least, says] of [
     ['ram_mb', 128, 256, 'ram_mb is 128, but an app needs at least 256 MB of memory'],
     ['cpu', 0, 1, 'cpu is 0, but an app needs at least 1 vCPU'],
-    ['disk_gb', 0, 1, 'disk_gb is 0, but an app needs at least 1 GB of disk'],
+    ['disk_gb', 1, 2, 'disk_gb is 1, but an app needs at least 2 GB of disk'],
   ] as const) {
     const refusal = { error: says, code: 'spec_below_minimum', field, requested: n, minimum: least };
     const slug = rig.slug();
@@ -57,8 +57,8 @@ dbTest('too small a size is refused on create and on edit, before anything is qu
 dbTest('an app made smaller does not run on a template that takes only bigger VMs; one that fits it is used again', async () => {
   const a = await rig.create('web:1', 'one');
   const first = await rig.ended(a.d);
-  // As every template built before this was: 512 MB and 2 GB at least.
-  await pg`UPDATE templates SET default_ram_mb = 512, default_disk_gb = 2 WHERE id = ${first.template_id}`;
+  // As every template built before this was: 512 MB at least.
+  await pg`UPDATE templates SET default_ram_mb = 512 WHERE id = ${first.template_id}`;
   const edit = async (body: any) => {
     const r = await rig.call('PATCH', `/${a.id}`, body);
     expect(r.status).toBe(200);
@@ -70,7 +70,7 @@ dbTest('an app made smaller does not run on a template that takes only bigger VM
   expect([smaller.status, smaller.error]).toEqual(['live', null]);
   expect(smaller.template_id).not.toBe(first.template_id);
   expect((await sizeOf(smaller))!.ram_mb).toBe(256);
-  const again = await edit({ disk_gb: 1 });
+  const again = await edit({ disk_gb: 3 });
   expect([again.status, again.template_id]).toEqual(['live', smaller.template_id]);
   await done(a.id);
 });

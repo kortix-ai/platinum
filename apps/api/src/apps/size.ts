@@ -1,5 +1,6 @@
-// How big an app's VM is, and how small it may be. The floor is the platform's
-// own for every sandbox (limits.min_cpu, min_ram_mb, min_disk_gb).
+// How big an app's VM is, and how small it may be: the platform's own floor for
+// every sandbox (limits.min_cpu, min_ram_mb, min_disk_gb), and 2 GB of disk. A VM's
+// disk is never smaller than its image's, so less would only be counted, not given.
 import { sandboxSpecMin } from '../config';
 
 type Size = { cpu: number; ram_mb: number; disk_gb: number };
@@ -10,7 +11,7 @@ const FIELDS: Record<Field, { name: string; unit: string; of?: string }> = {
 /** An app that names no size gets this one. */
 const USUAL: Size = { cpu: 1, ram_mb: 512, disk_gb: 2 };
 
-export const smallest = (): Size => { const m = sandboxSpecMin(); return { cpu: m.cpu, ram_mb: m.ramMb, disk_gb: m.diskGb }; };
+export const smallest = (): Size => { const m = sandboxSpecMin(); return { cpu: m.cpu, ram_mb: m.ramMb, disk_gb: Math.max(USUAL.disk_gb, m.diskGb) }; };
 
 export function vmSize(s: { [f in Field]?: number | null }): Size {
   const min = smallest();
