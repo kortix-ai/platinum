@@ -899,6 +899,20 @@ export const webhooks = pgTable('webhooks', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// Webhook create receipts are GLOBAL beside the webhook. The secret stays only
+// on its webhook row; response stores the original public fields, never a secret.
+export const webhookCreateReceipts = pgTable('webhook_create_receipts', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  key: text('key').notNull(),
+  requestHash: text('request_hash').notNull(),
+  webhookId: text('webhook_id').notNull(),
+  response: jsonb('response').$type<{ id: string; url: string; events: string[] }>().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.key] }),
+  expiry: index('webhook_create_receipts_created_idx').on(t.createdAt),
+}));
+
 // One row per delivery attempt cycle. The emitter writes a 'pending' row
 // up front, posts to the URL, then updates with success/failed. A background
 // loop picks failed-but-eligible rows (attempt < max, next_retry_at <= now)

@@ -158,7 +158,7 @@ export function deploymentState(d: Deployment, serving = true): { label: string;
 }
 
 /** Rolling back needs a release that was live and whose build is still kept (the API says so when it knows). */
-export const canRollBack = (d: Deployment) => d.status === 'superseded' && !!d.templateId && d.can_rollback !== false && wasLive(d);
+export const canRollBack = (d: Deployment) => d.status === 'superseded' && (d.can_rollback ?? !!d.templateId) && wasLive(d);
 
 /** A deploy can be cancelled until it starts switching traffic. */
 export function canCancel(d: Deployment): boolean {
@@ -401,6 +401,12 @@ export function volumesProblem(rows: VolumeRow[], vols: OrgVolume[]): string | n
 /* ── sources and names ────────────────────────────────────────────────────── */
 
 export const repoName = (repo = '') => repo.trim().replace(/^https?:\/\/(www\.)?(github\.com\/)?/i, '').replace(/\/+$/, '').replace(/\.git$/, '');
+
+/** Sent up from a folder by the CLI, so there is no address here to change. */
+export const fromFolder = (s?: AppSource | null): boolean => s?.kind === 'source' || s?.kind === 'static';
+
+/** Whether a VM serves the app, by its live release, else by its source. A static site has none: nothing to restart, measure or read a log from. */
+export const runsInVm = (a: App): boolean => (a.deployments?.find((d) => d.id === a.currentDeploymentId)?.source ?? a.source)?.kind !== 'static';
 
 export function sourceLabel(s?: AppSource | null): string {
   if (!s) return '';

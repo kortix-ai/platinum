@@ -6,6 +6,11 @@ a 65 KB lazy WebP. This check reads the served home page: every <img> that is no
 before the reader scrolls, so none of them may be heavy, and the team photo, when the page shows it, must stay lazy.
 Since the 2026-11-30 redesign the About section (and its photo) is parked, so a page with no team photo passes.
 
+web.home_phone_header (KRTX-5867): with the phone navigation switch on (NEXT_PUBLIC_SITE_PHONE_NAV=1 in the web build,
+apps/web/lib/site-nav.ts phoneNav), below 1024 px the home page wears the site header's phone bar, the logo, Star on
+GitHub and the Menu sheet, with the same links as /pricing's. A build with the switch off serves no phone bar: skipped.
+The markup only; the layout on a phone is verify/web-e2e/home-phone-nav.mjs.
+
 Runs like the other web checks: against the target's public web origin, or (no public web on the target) a
 local next start of this checkout.
 """
@@ -94,3 +99,64 @@ def _assert_home_images(ctx, origin: str):
                    f"not loading=lazy): {heavy[:4]}")
     if team and not all(lazy for _, lazy in team):
         raise Fail(f"the team photo {team[0][0]} is not loading=lazy: it sits about six screens down")
+
+
+GITHUB_URL = "https://github.com/kortix-ai/platinum"   # apps/web/components/github-star.tsx
+_HOME_BAR = re.compile(r'<header class="pt-site-top pt-home-top">.*?</header>', re.S)
+_SITE_BAR = re.compile(r'<header class="pt-site-top">.*?</header>', re.S)
+
+
+def _actions(header: str) -> str:
+    """The header's right side (app/_site/site-actions.tsx), with React's useId values (they follow the tree) and the
+    current page's mark (/pricing marks its own link) left out."""
+    i = header.find('<div class="pt-site-actions">')
+    return re.sub(r' (id|aria-controls|aria-current)="[^"]*"', "", header[i:]) if i >= 0 else ""
+
+
+def phone_header_problems(home: str, pricing: str) -> list[str]:
+    """What the home page's phone header is missing, against /pricing's site header; [] = right."""
+    bar = _HOME_BAR.search(home)
+    if not bar:
+        return ["/ has no phone header (header.pt-site-top.pt-home-top)"]
+    b, probs = bar.group(0), []
+    if 'class="pt-brand-link' not in b:
+        probs.append("no logo in the phone header")
+    if not re.search(rf'<a href="{re.escape(GITHUB_URL)}"[^>]*aria-label="Star Platinum on GitHub"', b):
+        probs.append(f"no Star on GitHub to {GITHUB_URL}")
+    if '<button type="button" class="pt-site-menu-btn" aria-expanded="false"' not in b:
+        probs.append("no closed Menu button")
+    site = _SITE_BAR.search(pricing)
+    if not site:
+        probs.append("/pricing has no site header (header.pt-site-top)")
+    elif _actions(b) != _actions(site.group(0)):
+        probs.append("the phone header's star, buttons and Menu sheet differ from /pricing's")
+    return probs
+
+
+@check("web.home_phone_header", "web", kind="correctness", cost="light")
+def web_home_phone_header(ctx):
+    """With the phone navigation switch on, the home page serves the site header's phone bar (logo, Star on GitHub,
+    Menu sheet), the same as /pricing's."""
+    origin = web.web_origin(ctx.t.api)
+    if not origin:
+        with web._local_origin(ctx.note) as local:
+            ctx.note("home page served by this checkout: local next start (no public web on this target)")
+            return _assert_phone_header(ctx, local)
+    return _assert_phone_header(ctx, origin)
+
+
+def _assert_phone_header(ctx, origin: str):
+    pages = {}
+    for path in ("/", "/pricing"):
+        _, code, hdrs, body, _ = brand._follow(f"{origin}{path}")
+        if web._behind_sso(code, hdrs):
+            raise Skip(f"{origin} is behind Vercel SSO for anonymous visitors ({code})")
+        if code != 200:
+            raise Fail(f"GET {origin}{path} -> {code}, wanted 200")
+        pages[path] = body
+    if not _HOME_BAR.search(pages["/"]):
+        raise Skip("the phone navigation switch is off on this build (NEXT_PUBLIC_SITE_PHONE_NAV is not 1): no phone bar")
+    probs = phone_header_problems(pages["/"], pages["/pricing"])
+    ctx.metric("home_phone_header_problems", len(probs))
+    if probs:
+        raise Fail("; ".join(probs))

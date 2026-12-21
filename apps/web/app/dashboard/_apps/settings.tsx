@@ -11,7 +11,7 @@ import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, releaseCmd, releaseLine, releaseProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, releaseCmd, releaseLine, releaseProblem, RELEASE_MAY_HAVE_RUN, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type VolumeRow,
 } from '@/lib/apps';
 import { Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
@@ -29,7 +29,7 @@ export const draftOf = (a: App): SettingsDraft => ({
  *  The rest does not: the API applies the name, sleeping and who can open it to the running app as it is. */
 export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
   const was = draftOf(a), body: Record<string, unknown> = {};
-  if (a.source?.kind !== 'source' && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
+  if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
   const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
   num('port', 'port'); num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
   if (d.run.health.trim() !== was.run.health) body.health_path = healthPath(d.run.health);
@@ -57,8 +57,9 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
     form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
   };
   const { body, deploys } = settingsPatch(d.from, d);
-  const isGit = app.source?.kind === 'git';
-  const org = useOrgVolumes(app.volumes !== undefined, d.volumes.map((r) => r.volume));
+  // A static site's files are served with no VM: nothing listens, sleeps, mounts a volume or runs a command.
+  const isGit = app.source?.kind === 'git', hasVm = app.source?.kind !== 'static';
+  const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
     const problem = (body.source ? sourceProblem(d.source) : null) || portProblem(d.run.port) || releaseProblem(d.release) || sleepProblem(d.sleep) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
@@ -86,7 +87,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   return (
     <div className="ap-form">
       <Fields busy={saving}>
-      {app.source?.kind === 'source' ? <section><h2 className="ap-h">Source</h2>
+      {fromFolder(app.source) ? <section><h2 className="ap-h">Source</h2>
         <p className="ap-meta-item"><SourceMark source={app.source} /><span>Deployed from a folder with <code>pt app deploy</code></span></p>
       </section> : <section><h2 className="ap-h">Source</h2>
         <SourceKind value={d.source.kind} onChange={(kind) => change({ source: { ...d.source, kind } })} />
@@ -98,14 +99,14 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         {app.git_webhook && <Webhook hook={app.git_webhook} />}
       </section>}
       {isGit && app.auto_deploy === undefined && app.git_webhook && <section><h2 className="ap-h">Deploy on push</h2><Webhook hook={app.git_webhook} /></section>}
-      <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
-        {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>
-      {app.release_cmd !== undefined && app.source?.kind !== 'static' && <section><h2 className="ap-h">Release command</h2>
+      {hasVm && <section><h2 className="ap-h">Runtime</h2><RuntimeFields form={d.run} onChange={(p) => change({ run: { ...d.run, ...p } })} />
+        {app.health_allow_auth !== undefined && <Checkbox label="Healthy on 401 and 403 too" checked={d.allowAuth} onChange={(e) => change({ allowAuth: e.target.checked })} />}</section>}
+      {hasVm && app.release_cmd !== undefined && <section><h2 className="ap-h">Release command</h2>
         <Textarea aria-label="Release command" className="ap-cmd" rows={Math.min(8, d.release.split('\n').length)} value={d.release} placeholder="npm run migrate" spellCheck={false} autoComplete="off" autoCapitalize="off" onChange={(e) => change({ release: e.target.value })} /></section>}
-      {app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
+      {hasVm && app.volumes !== undefined && <section><h2 className="ap-h">Volumes</h2>
         <VolumesEditor rows={d.volumes} org={org} onChange={(volumes) => change({ volumes })} />
         {isGit && body.volumes !== undefined && <p className="ap-sub" role="status">The push webhook’s secret changes with the mounts. After saving, update the secret in the repository’s webhook settings.</p>}</section>}
-      {app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
+      {hasVm && app.sleep_after_minutes !== undefined && <section><h2 className="ap-h">Sleep when idle</h2>
         <SleepFields key={resets} value={d.sleep} onChange={(sleep) => change({ sleep })} /></section>}
       {app.access_mode !== undefined && <section><h2 className="ap-h">Who can open it</h2>
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
