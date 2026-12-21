@@ -52,16 +52,23 @@ export interface AppEnvView { secret: boolean; value?: string }
 export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const;
 export type AppAccessMode = typeof APP_ACCESS_MODES[number];
 
+/** A volume to mount in the app at the key's path: its name or id, or one with options. */
+export type AppVolumeMount = string | { volume: string; read_only?: boolean; subdir?: string };
+/** A volume mounted in the app, as the API shows it: `volume` is its id. */
+export interface AppVolumeView { volume: string; read_only?: true; subdir?: string }
+
 /** What a mutation that queued a release says about it. `error` is set when a waited release did not go live. */
 export interface AppDeploymentRef {
   id: string;
   seq: number;
   status: AppDeploymentStatus;
   error?: string | null;
+  /** The release ended without going live after its release command was sent: the command may have run. */
+  release_cmd_may_have_run?: true;
 }
 
 /** The stages a release goes through, in order. */
-export type AppDeploymentStepName = 'build' | 'boot' | 'health' | 'switch';
+export type AppDeploymentStepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 
 /** One stage of a release and how far it got. */
 export interface AppDeploymentStep {
@@ -73,7 +80,7 @@ export interface AppDeploymentStep {
 
 /** Why a release failed: the stage it failed in and, when there is one, what to do about it. */
 export interface AppDeploymentError {
-  code: 'build_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
+  code: 'build_failed' | 'release_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
   step: AppDeploymentStepName | null;
   message: string;
   hint: string | null;
@@ -108,6 +115,8 @@ export interface AppDeployment {
   duration_ms: number | null;
   /** True while this superseded release can be restored by `rollback`. */
   can_rollback: boolean;
+  /** The release ended without going live after its release command was sent: the command may have run. */
+  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -121,6 +130,10 @@ export interface AppInfo {
   port: number;
   healthPath: string;
   health_allow_auth: boolean;
+  /** The command run once for each release before it serves; null: none. */
+  release_cmd: string[] | null;
+  /** By their path in the app. */
+  volumes: Record<string, AppVolumeView>;
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
@@ -195,6 +208,11 @@ export interface AppCreateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
+  /** Path in the app → shared volume. null or {}: none. */
+  volumes?: Record<string, AppVolumeMount> | null;
+  /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
+   *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
+  release_cmd?: string[] | null;
 }
 
 export interface AppUpdateOptions {
@@ -216,6 +234,11 @@ export interface AppUpdateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
+  /** Path in the app → shared volume. null or {}: none, removing every mount. */
+  volumes?: Record<string, AppVolumeMount> | null;
+  /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
+   *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
+  release_cmd?: string[] | null;
   /**
    * How `runtime_env` and `build_env` apply. `'replace'` (the API's default): a
    * plain value the edit does not name is removed, a secret it does not name is
@@ -249,6 +272,8 @@ export interface AppQueued {
   deployment: AppDeploymentRef;
   rolling_back_to?: number;
   rolled_back_to?: number;
+  /** The release this ended had sent its release command, which may have run. */
+  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -258,6 +283,8 @@ export interface AppOpResult {
   op: 'stop' | 'start' | 'restart';
   state: AppState | null;
   deployment?: AppDeploymentRef;
+  /** The release this ended had sent its release command, which may have run. */
+  release_cmd_may_have_run?: true;
   [k: string]: unknown;
 }
 
@@ -295,6 +322,36 @@ export interface AppDeploymentLogPage { text: string; cursor: number; done: bool
 export interface AppMetrics {
   points: Array<{ t: number; cpu_pct: number | null; mem_mb: number | null }>;
   mem_limit_mb: number | null;
+}
+
+/** `pending`: add its DNS records, then verify it. `suspended`: its DNS was wrong for days, or another app proved the name. */
+export type AppCustomDomainStatus = 'pending' | 'verified' | 'active' | 'suspended';
+
+/** The DNS records that verify a custom domain and point it at the app. */
+export interface AppDomainDnsInstructions {
+  /** Proves the hostname is yours. */
+  txt: { type: 'TXT'; host: string; value: string };
+  /** Sends the hostname's traffic to the app. */
+  cname: { type: 'CNAME'; host: string; target: string };
+  /** An apex domain cannot hold a CNAME at most DNS providers: `apex_note` says what to use instead. */
+  is_apex: boolean;
+  apex_note: string | null;
+}
+
+/** A hostname of the user's that serves the app once verified. */
+export interface AppCustomDomain {
+  id: string;
+  app_id: string;
+  hostname: string;
+  status: AppCustomDomainStatus;
+  verified_at: string | null;
+  created_at: string;
+  checked_at: string | null;
+  /** Since when its DNS checks fail; null while they pass. */
+  failing_since: string | null;
+  /** Why its last check failed. */
+  reason: { code: 'txt_missing' | 'dns_not_pointed' | 'dns_timeout' | 'claimed'; message: string | null } | null;
+  dns_instructions: AppDomainDnsInstructions;
 }
 
 /** A repository a git connection can reach. */
@@ -372,12 +429,17 @@ export function appEnvBody(env: Record<string, AppEnvEdit>, field: string): Reco
   }));
 }
 
-/** The create or edit body: environment maps normalized, everything else as given. */
+/**
+ * The create or edit body: environment maps normalized, `volumes` checked to be
+ * a plain object or null (a Map would arrive as {} and remove every mount),
+ * everything else as given.
+ */
 export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string): Record<string, unknown> {
   if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(opts)) {
     if (v === undefined) continue;
+    if (k === 'volumes' && v !== null && !isPlainObject(v)) throw refuse(k, 'volumes must be a plain object of path: volume, or null');
     body[k] = k === 'runtime_env' || k === 'build_env' ? appEnvBody(v as Record<string, AppEnvEdit>, k) : v;
   }
   return body;
@@ -401,6 +463,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy',
   'cpu', 'ram_mb', 'disk_gb', 'sleep_after_minutes', 'access_mode', 'access_secret',
+  'volumes', 'release_cmd',
 ]);
 
 export class AppsClient {
@@ -462,7 +525,7 @@ export class AppsClient {
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
-  async delete(id: string): Promise<{ id: string; state: 'deleted' }> { return this.change('DELETE', this.base(id)); }
+  async delete(id: string): Promise<{ id: string; state: 'deleted'; release_cmd_may_have_run?: true }> { return this.change('DELETE', this.base(id)); }
 
   /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`. */
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
@@ -485,7 +548,7 @@ export class AppsClient {
   }
 
   /** POST /v1/apps/:id/deployments/:d/cancel — stop a release before it switches the URL (409 once it has). */
-  async cancelDeployment(id: string, deploymentId: string): Promise<{ deployment: AppDeploymentRef }> {
+  async cancelDeployment(id: string, deploymentId: string): Promise<{ deployment: AppDeploymentRef; release_cmd_may_have_run?: true }> {
     return this.change('POST', `${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/cancel`, {});
   }
 
@@ -539,6 +602,25 @@ export class AppsClient {
     const timeoutMs = Math.max((timeout_ms ?? EXEC_DEFAULT_MS) + EXEC_ANSWER_MS, this.client.timeoutMs);
     return this.client.requestOnce('POST', path, { cmd, cwd, env, timeout_ms }, { redirect: 'error', timeoutMs });
   }
+
+  /** Hostnames of the user's own that serve the app. */
+  readonly domains = {
+    /** GET /v1/apps/:id/domains */
+    list: async (id: string): Promise<AppCustomDomain[]> => this.read(`${this.base(id)}/domains`),
+    /** POST /v1/apps/:id/domains — add a hostname; add the records in `dns_instructions`, then `verify`. */
+    add: async (id: string, hostname: string): Promise<AppCustomDomain> => {
+      const path = `${this.base(id)}/domains`;
+      if (typeof hostname !== 'string' || !hostname.trim()) throw refuse('hostname', 'domains.add needs a hostname');
+      return this.change('POST', path, { hostname: hostname.trim() });
+    },
+    /** POST /v1/apps/:id/domains/:did/verify — check the hostname's DNS now. Records that are not there yet are a
+     *  422 `txt_missing` or `dns_not_pointed`, with what was found in the error's body. */
+    verify: async (id: string, domainId: string): Promise<AppCustomDomain> =>
+      this.change('POST', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}/verify`, {}),
+    /** DELETE /v1/apps/:id/domains/:did */
+    remove: async (id: string, domainId: string): Promise<{ id: string; deleted: true }> =>
+      this.change('DELETE', `${this.base(id)}/domains/${resourceIdSegment(domainId, 'domain id')}`),
+  };
 
   /** Saved git credentials a git source names by `connection_id`. */
   readonly connections = {
