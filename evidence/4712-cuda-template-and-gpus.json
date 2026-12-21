@@ -1,0 +1,122 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cuda-template-and-gpus",
+  "pr": 4712,
+  "commit": "c077c3282271a2927e9c5d970fc36c8d67369784",
+  "claim": "A buildable CUDA template and a gpus option for GPU sandboxes: 0 of its 5 NVIDIA packages are missing from the archive, against 2 of 3 in the script it replaces",
+  "metrics": [
+    {
+      "name": "NVIDIA packages the image asks for that Ubuntu noble does not have",
+      "unit": "packages",
+      "before": 2,
+      "after": 0,
+      "n_before": 3,
+      "n_after": 5,
+      "where": "local",
+      "source": "docker run --rm ubuntu:24.04, apt-get update, then apt-cache show per package. Before (template-cuda.sh): linux-modules-nvidia-535-server-6.8.0-117-generic found; nvidia-535-server and nvidia-535-server-server-open missing, and apt-get install of the three exits 100. After (infra/templates/cuda/Dockerfile): nvidia-kernel-source-595-server-open, nvidia-utils-595-server, libnvidia-compute-595-server, nvidia-kernel-common-595-server, nvidia-modprobe, all found"
+    },
+    {
+      "name": "kernel modules the template builds for the guest kernel 6.8.0-88-generic",
+      "unit": "modules",
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "docker build --no-cache infra/templates/cuda: nvidia, nvidia-uvm, nvidia-modeset, nvidia-drm, nvidia-peermem, and the build's own last step prints 'driver 595.112.07: module, user space and firmware match'"
+    },
+    {
+      "name": "faulty mock GPU clouds that the host proof script calls good (exit 0)",
+      "unit": "faults",
+      "before": 23,
+      "after": 0,
+      "n": 32,
+      "where": "local",
+      "source": "The 32 faults of verify/test_gpu_sandbox_e2e.py, one run each. After: run(fault) in that file, --strict. Before: p1-wave11-gpu-sandbox-e2e.sh of the base branch against the same mock, through a one-off adapter (not in the repo) that serves the calls only it makes and stubs ssh. Both exit 0 on the mock without a fault. The old script has no step for stop, kill -9, usage or memory, so faults there pass it"
+    },
+    {
+      "name": "right answers of the CUDA test kernel on two real cards, on the host itself",
+      "unit": "digests",
+      "after": 8,
+      "n": 8,
+      "where": "bench",
+      "source": "python3 cuda.py compute 4242, two runs, two RTX PRO 4500 Blackwell Server Edition, each card alone and both at once; sha256 compared with lcg_digest(4242, 1000003) and lcg_digest(4242, 20000003) of verify/gpu_sandbox_e2e.py. Ubuntu 24.04 bare metal, no VM, kernel 6.8.0-146, the distribution's DKMS build of driver 595.112.07 (not this PR's template)"
+    },
+    {
+      "name": "share of each real card's memory the check marks and reads back, on the host itself",
+      "unit": "%",
+      "after": 99.1,
+      "n": 2,
+      "where": "bench",
+      "source": "python3 cuda.py fill: 33376174080 of 33689829376 bytes on each of the two cards, 2086010880 of 2086010880 marks read back in place. Ubuntu 24.04 bare metal, no VM, kernel 6.8.0-146, the distribution's DKMS build of driver 595.112.07 (not this PR's template)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/test/guest-gpu-hook.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/guest-gpu-hook.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base branch's template-from-docker.sh: FAIL: no pt-gpu block, exit 1. With the change its 14 cases pass, on stubbed modprobe, insmod and mknod."
+    },
+    {
+      "id": "verify/test_gpu_sandbox_e2e.py",
+      "kind": "unit",
+      "command": "python3 -m unittest verify/test_gpu_sandbox_e2e.py",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without gpu_sandbox_e2e.py: ModuleNotFoundError. The base branch's script exits 0 for 23 of the same 32 faults. With the change 11 of 11 pass on Linux."
+    },
+    {
+      "id": "apps/api/src/guestContract.test.ts and apps/api/src/openapi",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/guestContract.test.ts src/openapi && cd ../.. && bun apps/api/scripts/emit-openapi.ts --check",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_gpu.py::gpu.create_or_refuse",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.example.json python3 giga.py run --target dev --check gpu.create_or_refuse (run 20261221T021826-87ed53: PASS on the refusal alone, 403 gpu_not_enabled; Dev ran main at 6e5315c8fb39, without this PR, and this organization has no GPU access there, so no sandbox was made)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "c077c3282271a2927e9c5d970fc36c8d67369784",
+      "result": "pass",
+      "detail": "Driver 595.112.07 loaded on two RTX PRO 4500 Blackwell Server Edition cards and the CUDA program gave the expected digest on both, alone and at once. This ran on the host itself, not in a sandbox: kernel 6.8.0-146 and the distribution's DKMS package, not the template of this PR. The program is byte for byte the CUDA string of verify/gpu_sandbox_e2e.py at this commit.",
+      "source": "modprobe nvidia nvidia-uvm; nvidia-smi; python3 cuda.py compute 4242 (2026-12-21, 01:50 to 01:51 UTC)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A GPU inside a sandbox on a real host",
+      "why": "No sandbox has run with a real GPU yet. The two cards were tested on the host itself, and that machine is gone. verify/p1-wave11-gpu-sandbox-e2e.sh --strict is the proof to run on the next GPU host."
+    },
+    {
+      "what": "The live giga check gpu.create_or_refuse with a GPU: create, nvidia device in the guest, 409 on snapshot, stop and start",
+      "why": "Dev reports 0 GPUs and the check was not run on the load lane. It passed on its refusal branch only (403 gpu_not_enabled), and that refusal is older than this PR."
+    },
+    {
+      "what": "This template's modules loading on the guest kernel 6.8.0-88, and /dev/pt-gpu in a booted guest",
+      "why": "The modules were built and version-checked, not loaded. The boot hook ran on stubbed tools, and once in a container with real mknod; loading needs a guest with a GPU."
+    },
+    {
+      "what": "Whether a card's memory is cleared between tenants",
+      "why": "On the host the marks were gone after a driver reload with no reset at all, so the CUDA check cannot credit the reset. A tenant with its own driver was not tried."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "The release gate runs on staging's head after the merge."
+    }
+  ],
+  "rollback": "Revert the PR. No migration and no flag: gpus is refused for an organization without GPU access, and a guest without an NVIDIA GPU skips the boot hook.",
+  "links": [
+    "infra/templates/cuda/Dockerfile",
+    "verify/gpu_sandbox_e2e.py",
+    "verify/giga/checks_gpu.py",
+    "DEPLOY.md"
+  ]
+}

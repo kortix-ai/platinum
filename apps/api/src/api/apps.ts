@@ -22,7 +22,7 @@ import { apps, appDeployments, appRuntime, gitConnections } from '../apps/schema
 import { sandboxes } from '../db/schema';
 import type { AppSource, DeployCommit } from '../apps/schema';
 import { appAuthority, appScheme, appsDomain } from '../appDomain';
-import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, sealEnv } from '../apps/env';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
 import { refusalText } from '../apps/loopback';
 import {
   AppGone, baseRelease, cancelDeploy, cancelPending, configOf, deploymentRef, deploymentView, enqueueDeploy,
@@ -497,6 +497,9 @@ const PatchBody = z.object({
   port: z.number().int().min(1).max(65535).optional(),
   runtime_env: EnvEditZ.optional(),
   build_env: EnvEditZ.optional(),
+  // replace (the default): a plain variable the edit does not name is removed.
+  // merge: only the variables it names change (apps/env.ts patchEnv).
+  env_mode: z.enum(['replace', 'merge']).optional(),
   health_path: z.string().min(1).max(512).optional(),
   health_allow_auth: z.boolean().optional(),
   auto_deploy: z.boolean().optional(),
@@ -784,6 +787,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const moved = source !== undefined && !sameAs(source, found.source);
     const commit = moved ? await resolveCommit(found.orgId, source) : null;
 
+    const merge = body.env_mode === 'merge';
     // Read and written under the row's lock: two people each adding a variable both keep theirs.
     const [was, now, access] = await dbGlobal.transaction(async (tx) => {
       const [a] = await tx.select().from(apps).where(and(eq(apps.id, found.id), isNull(apps.deletedAt))).for('update').limit(1);
@@ -802,8 +806,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
         ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
-        ...(body.build_env !== undefined ? { buildEnv: editEnv(a.buildEnv, body.build_env) } : {}),
-        ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(a.runtimeEnv, body.runtime_env) } : {}),
+        ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(a.buildEnv, body.build_env) : editEnv(a.buildEnv, body.build_env) } : {}),
+        ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(a.runtimeEnv, body.runtime_env) : editEnv(a.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
         ...access,

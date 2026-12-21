@@ -1,8 +1,9 @@
 """GPU sandboxes: a create gets a whole GPU, or a typed refusal that leaves nothing behind.
 
 Most targets have no GPU, or an organization without access; there the refusal by name is the contract, and the check says
-so in a note and in the metric gpu_seen. On a GPU host the guest must see exactly the one GPU it asked for, and again after
-a stop and a start (hosts/host-agent/cmd/host-agent/gpu.go).
+so in a note and in the metric gpu_seen. On a GPU host the guest must see exactly the one GPU it asked for, a memory snapshot
+is refused, and the GPU is there again after a stop and a start (hosts/host-agent/cmd/host-agent/gpu.go).
+verify/p1-wave11-gpu-sandbox-e2e.sh is the full proof for a GPU host.
 """
 import gutil as g
 from core import Fail, check
@@ -12,7 +13,7 @@ SEE = ("for d in /sys/bus/pci/devices/*; do grep -q ^0x03 $d/class && cat $d/ven
 
 @check("gpu.create_or_refuse", "lifecycle", cost="heavy")
 def gpu_create_or_refuse(ctx):
-    """Refused by name (403 gpu_not_enabled, or 503 for gpu), or one GPU in the guest, and one again after stop and start."""
+    """Refused by name (403 gpu_not_enabled, or 503 for gpu), or one GPU in the guest, no memory snapshot, and one again after stop and start."""
     ctx.reserve()
     code, b, _ = ctx.req("POST", "/v1/sandboxes", ctx.create_body(gpus=1), timeout=300, retry_503=False)
     b = b if isinstance(b, dict) else {}
@@ -33,6 +34,9 @@ def gpu_create_or_refuse(ctx):
     if len(seen.split()) != 2:
         raise Fail(f"one GPU asked for, the guest sees {seen!r}")
     ctx.metric("gpu_seen", 1)
+    code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/snapshot", {})
+    if code != 409 or not isinstance(b, dict) or b.get("code") != "gpu_unsupported":
+        raise Fail(f"snapshot with a GPU -> HTTP {code}: {str(b)[:200]}, want 409 gpu_unsupported")
     g.stop(ctx, sid)
     g.start(ctx, sid)
     again = ctx.exec(sid, SEE)[0].strip()
