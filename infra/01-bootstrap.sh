@@ -152,7 +152,7 @@ mkdir -p /etc/default/grub.d
 cat > /etc/default/grub.d/platinum.cfg << 'EOF'
 GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT \
   nosmt \
-  amd_iommu=on iommu=pt \
+  intel_iommu=on amd_iommu=on iommu=pt \
   lockdown=integrity \
   systemd.unified_cgroup_hierarchy=1 \
   spec_store_bypass_disable=on \

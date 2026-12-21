@@ -28,6 +28,7 @@ import { adminHostRegion } from '../adminHostRegion';
 import { publicRegionForDatacenter } from '../regions';
 import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
 import { hostGpus } from '../gpuModels';
+import { REGION_SHAPE } from '../installRegion';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -45,6 +46,11 @@ function b32(n: number): string {
   const buf = new Uint8Array(n);
   crypto.getRandomValues(buf);
   return Array.from(buf, b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[b & 31]).join('');
+}
+
+/** One shell word: as is when it is plainly safe, else single-quoted. */
+function shellArg(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll(`'`, `'\\''`)}'`;
 }
 
 function requireAdmin(c: any) {
@@ -935,17 +941,24 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({
       label:        z.string().min(1).max(120).optional(),
-      region:       z.string().min(1).max(64).optional(),
+      // Both land as positional args of the install command: the installer's
+      // shape (lowercase, digits, dashes), so neither can be an option like
+      // --gpu or carry shell syntax.
+      region:       z.string().regex(REGION_SHAPE, 'region: lowercase letters, digits and dashes').optional(),
       // Zone is a separate axis from region on this fleet (eu-west / nl-ams-2).
       // Without it the command lands the host in "<region> <region>", which
       // registers a real machine under a zone that exists nowhere else.
-      zone:         z.string().min(1).max(64).optional(),
+      zone:         z.string().regex(REGION_SHAPE, 'zone: lowercase letters, digits and dashes').optional(),
       // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
       // the shared fleet; anything else is a DEDICATED pool that only creates
       // naming it are placed into (e.g. 'fast' for the CI-runner hosts).
       pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
+      // GPU host: the install command carries --gpu, which binds the host's
+      // GPUs to vfio-pci before its reboot (infra/scripts/prep-gpu-vfio.sh).
+      gpu:          z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const gpu = body.gpu === true;
     const pool = body.pool && body.pool !== GENERAL_POOL ? body.pool : null;
     const id = `htok_${ulid()}`;
     // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
@@ -974,15 +987,16 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and access logs.
     const apiUrl = publicApiUrlForHost(c.req.header('host'));
     const rgnSuffix = body.region
-      ? ` ${body.region} ${body.zone ?? body.region}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
+      ? ` ${shellArg(body.region)} ${shellArg(body.zone ?? body.region)}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
       : '';
-    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
+    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${shellArg(`${apiUrl}/install.sh`)} | sudo bash -s -- ${shellArg(secret)} ${shellArg(apiUrl)}${rgnSuffix}${gpu ? ' --gpu' : ''}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, gpu, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
       pool: pool ?? GENERAL_POOL,
+      gpu,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,
