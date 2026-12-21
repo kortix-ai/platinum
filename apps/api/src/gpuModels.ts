@@ -5,6 +5,7 @@
 // sandbox that asked by id. A sandbox keeps the type it asked for
 // (sandboxes.gpu_type), so never rename or remove a name.
 import { sql, type SQL } from 'drizzle-orm';
+import { z } from 'zod';
 
 // Ids from the public PCI ID database (pci-ids.ucw.cz, 2026-12-20). One name
 // covers boards with the same chip and memory; a different memory size is
@@ -39,10 +40,22 @@ export const gpuTypeOf = (model: string): string => NAME_OF.get(model) ?? model;
 /** The PCI ids a type stands for. */
 export const gpuModelsOf = (type: string): readonly string[] => GPU_TYPES.get(type) ?? [type];
 
-/** A host's GPUs for an operator (hosts.metadata.gpus, each with its type), or undefined on a host without. */
-export function hostGpus(metadata: unknown): Array<{ bdf: string; model: string; type: string; state: string; why?: string }> | undefined {
-  const gpus = (metadata as { gpus?: unknown } | null)?.gpus;
-  return Array.isArray(gpus) && gpus.length ? gpus.map((g) => ({ ...g, type: gpuTypeOf(g.model) })) : undefined;
+/** The device list a host agent sends (host-agent gpu.go gpuReport), at registration and on every heartbeat. */
+export const HostGpusZ = z.array(z.object({
+  bdf: z.string().max(16), model: z.string().max(16),
+  state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
+  why: z.string().transform((v) => v.replace(/[^\x20-\x7e]+/g, ' ').slice(0, 500)).optional(),
+})).min(1).max(64);
+
+/** A host's GPUs (hosts.metadata.gpus, each with its type), or undefined when it has none or its list is not one. */
+export function hostGpus(metadata: unknown): Array<z.infer<typeof HostGpusZ>[number] & { type: string }> | undefined {
+  const gpus = HostGpusZ.safeParse((metadata as { gpus?: unknown } | null)?.gpus);
+  return gpus.success ? gpus.data.map((g) => ({ ...g, type: gpuTypeOf(g.model) })) : undefined;
+}
+
+/** gpuTypeGate for a host row in hand. False while its list is unknown. */
+export function hostServesGpuType(metadata: unknown, type: string): boolean {
+  return hostGpus(metadata)?.every((g) => gpuModelsOf(type).includes(g.model)) ?? false;
 }
 
 /**

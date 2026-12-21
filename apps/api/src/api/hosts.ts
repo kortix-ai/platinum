@@ -61,7 +61,8 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
-import { claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
+import { HostGpusZ, hostServesGpuType } from '../gpuModels';
+import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
 import { TcpBindingsBody, bindingsFromRows, directTcpRows } from '../directTcp';
 import { touchActivity } from '../sandboxProxy';
@@ -796,11 +797,7 @@ const HeartbeatBody = z.object({
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
   gpuTotal: z.number().int().min(0).max(64).optional(),
-  gpus: z.array(z.object({
-    bdf: z.string().max(16), model: z.string().max(16),
-    state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
-    why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
-  })).max(64).optional().catch(undefined),
+  gpus: HostGpusZ.optional().catch(undefined),
   // Cloud Hypervisors the agent killed (or found dying) that have not finished
   // exiting after 60 s: a task in uninterruptible I/O holds them (prod .126,
   // 2026-10-30: io_uring workers in submit_bio_wait on a ublk device whose
@@ -1868,6 +1865,46 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   return owned.filter(sid => stale.has(sid));
 }
 
+// What boots a sandbox with GPUs (gpu.ts refuses the other boots).
+const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
+
+/**
+ * The claimed commands this host may still run. Its cards can have changed since
+ * a boot was queued here, and the agent hands out whichever it has, so a boot
+ * with a gpu_type is checked against the host's list again at every delivery.
+ * One that no longer fits is completed as failed, as if the host had refused it:
+ * a first boot and a restore are then placed on another host by the reconciler.
+ */
+async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
+  const typed = new Map<string, string>();
+  for (const r of claimed) {
+    if (r.sandbox_gpu_type && GPU_BOOT_OPS.has(r.op)) typed.set(r.id, r.sandbox_gpu_type);
+    delete r.sandbox_gpu_type;   // the claim's, not the host's
+  }
+  if (!typed.size) return claimed;
+  const [h] = await db.select({ gpus: sql`${hosts.metadata}->'gpus'` }).from(hosts).where(eq(hosts.id, hostId)).limit(1);
+  const wrong = claimed.filter((r) => typed.has(r.id) && !hostServesGpuType(h, typed.get(r.id)!));
+  if (!wrong.length) return claimed;
+  const asHost = new Hono<{ Variables: { auth: AuthCtx } }>();
+  asHost.use('*', async (c, next) => { c.set('auth', { role: 'host', hostId } as AuthCtx); await next(); });
+  asHost.route('/', hostsRoute);
+  for (const r of wrong) {
+    const errorMessage = `gpu_type_mismatch: this host's GPUs are no longer known to be ${typed.get(r.id)}`;
+    const res = await asHost.request(`/${hostId}/commands/complete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        commandId: r.id, status: 'failed', errorMessage,
+        // A restore stays 'restoring', which is what re-places it (reconcileRestoringFailures).
+        ...(r.op === 'sandbox.restore_from_backup' ? {} : { sandboxStateUpdate: { sandboxId: r.sandbox_id, state: 'failed-start', errorMessage } }),
+      }),
+    });
+    // Not delivered either way: an unfinished one is claimed, and checked, again in 3 s.
+    if (!res.ok) console.warn(`[hosts] ${hostId}: refusing ${r.id} (${errorMessage}) answered ${res.status}`);
+  }
+  return claimed.filter((r) => !wrong.includes(r));
+}
+const claimRunnable = async (hostId: string, max: number) => withholdWrongGpuBoots(hostId, await claimHostCommands(hostId, max));
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -1882,6 +1919,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const registrationMetadata: Record<string, unknown> = { ...(body.metadata ?? {}) };
     delete registrationMetadata.agentInstanceId;
     delete registrationMetadata.agentInstanceRegisteredAt;
+    // The cards may have changed since the last boot: only a list this agent sends now counts (gpuModels.ts).
+    const gpus = HostGpusZ.safeParse(registrationMetadata.gpus);
+    if (gpus.success) registrationMetadata.gpus = gpus.data;
+    else delete registrationMetadata.gpus;
     if (body.agentInstanceId) {
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
@@ -1889,10 +1930,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cpuBurstV (host-agent cpu_burst.go) and diskCloneRamV (host-agent restoreVM) are capabilities that have to
     // be able to fall: an agent rolled back below one registers without it, and a merged key never falls. Dropped
     // here, so only the registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts
-    // hostBootsDiskCopyAtRam).
+    // hostBootsDiskCopyAtRam). gpus too: an agent that lists none has unknown ones.
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -2474,7 +2515,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined || body.gpuTotal !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -2618,7 +2659,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // wedged, i.e. unstartable here, forever.
       if (body.wedgedSandboxes?.length) md.wedgedSandboxes = [...new Set(body.wedgedSandboxes)].sort();
       else delete md.wedgedSandboxes;
+      // The same delete: without a readable list the cards are unknown, and no gpu_type may be placed on them.
       if (body.gpus !== undefined) md.gpus = body.gpus;
+      else delete md.gpus;
       // Same delete: a CH that finally exited leaves the list.
       {
         const prev = new Set(((md.chStuckExits as any[]) ?? []).map((e: any) => e?.pid));
@@ -3439,7 +3482,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let firstLate = false;
     const claim = async (deadlineMs = 0) => {
       const t0 = performance.now();
-      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, undefined,
+      const { rows: claimed, late } = await claimHostCommandsWithin(id, max, deadlineMs, claimRunnable,
         (rows) => {
           // Landed with rows: due again now, and the host told. Failed: what it may have taken is due 3 s after it
           // was picked, so the host is told then.

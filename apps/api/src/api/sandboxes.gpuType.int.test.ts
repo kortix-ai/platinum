@@ -135,6 +135,79 @@ dbTest('a stopped sandbox does not start on its host once that host has another 
   expect((await org('POST', `/v1/sandboxes/${id}/start`)).status).toBe(200);
 });
 
+dbTest('a host whose card list is missing or unreadable is unknown: no typed sandbox, and nothing breaks', async () => {
+  const listed = async () => (await pg`SELECT metadata->'gpus' AS gpus FROM hosts WHERE id = ${host.h100}`)[0].gpus;
+  const beat = (gpus?: unknown) => agent('POST', `/h/${host.h100}/heartbeat`, { cpuUsedPct: 5, gpuTotal: 1, gpus });
+  const good = [{ bdf: '0000:00:00.0', model: H100, state: 'free' }];
+  const register = (metadata: object) => agent('POST', '/h/register', {
+    id: host.h100, region: 'fr-par', zone: 'z', publicIp: '203.0.113.97', cpuTotal: 40, ramTotalMb: 65536, diskTotalGb: 500, gpuTotal: 1, agentVersion: 'v', metadata });
+  await pg`UPDATE hosts SET pool = 'elsewhere' WHERE id = ${host.lost}`;
+  for (const [how, forget] of [
+    ['an agent from before the list', () => register({ gpuPCIs: ['0000:00:00.0'] })], ['a bad list at registration', () => register({ gpus: [null] })],
+    ['a bad list in a heartbeat', () => beat([null])], ['no list in a heartbeat', () => beat()],
+  ] as const) {
+    expect((await beat(good)).status).toBe(200);
+    expect(await listed()).toEqual(good);
+    const r = await forget();
+    expect([how, r.status, await listed()]).toEqual([how, 200, null]);
+    expect([how, (await create({ gpus: 1, gpu_type: 'h100' })).status]).toEqual([how, 400]);
+  }
+  expect((await register({ gpus: good })).status).toBe(200);
+  expect(await listed()).toEqual(good);
+
+  // A bad list already on a row.
+  await pg`UPDATE hosts SET metadata = jsonb_set(metadata, '{gpus}', '[null]') WHERE id = ${host.odd}`;
+  expect((await admin('GET', '/v1/admin/hosts')).body.find((h: any) => h.id === host.odd).gpus).toBeUndefined();
+  expect((await create({ gpus: 1, gpu_type: UNKNOWN })).body.code).toBe('gpu_type_unavailable');
+  expect((await create({ gpus: 1, gpu_type: 'h100' })).status).toBe(201);
+});
+
+dbTest('a boot queued before the cards changed is not delivered', async () => {
+  const poll = async () => (await agent('POST', `/h/${host.h100}/commands/poll`)).body as any[];
+  const rowOf = async (id: string) => (await pg`SELECT state, host_id, error_message FROM sandboxes WHERE id = ${id}`)[0];
+  const held = async () => Number((await pg`SELECT gpu_allocated FROM hosts WHERE id = ${host.h100}`)[0].gpu_allocated);
+  const swap = (model: string) => pg`UPDATE hosts SET metadata = jsonb_set(metadata, '{gpus,0,model}', to_jsonb(${model}::text)) WHERE id = ${host.h100}`;
+  const id = (await create({ gpus: 1, gpu_type: 'h100' })).body.id as string;
+  // Delivered once and never acked: the redelivery is checked as well.
+  const [first] = await poll();
+  expect([first.op, 'sandbox_gpu_type' in first]).toEqual(['sandbox.create', false]);
+  await pg`UPDATE host_commands SET picked_at = now() - interval '1 minute' WHERE id = ${first.id}`;
+  await swap(RTX4090);
+  expect(await poll()).toEqual([]);
+  expect(await rowOf(id)).toMatchObject({ state: 'failed-start', error_message: expect.stringContaining('gpu_type_mismatch') });
+  expect(await held()).toBe(0);
+  // It never ran, so the reconciler boots it where its model is.
+  await pg`UPDATE hosts SET state = 'ready', last_heartbeat = now() WHERE id = ${host.lost}`;
+  await reconcileFailedColdBoots();
+  expect(await rowOf(id)).toMatchObject({ state: 'provisioning', host_id: host.lost });
+
+  // A start and a restore too; the restore stays one the reconciler re-places.
+  await swap(H100);
+  for (const [state, op, after] of [['starting', 'sandbox.start', 'failed-start'], ['restoring', 'sandbox.restore_from_backup', 'restoring']] as const) {
+    const s = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: host.h100 }, { state });
+    await pg`UPDATE sandboxes SET gpus = 1, gpu_type = 'h100' WHERE id = ${s}`;
+    const cmd = await makeHostCommand(pg, { hostId: host.h100, sandboxId: s }, { op, status: 'pending' });
+    await swap(RTX4090);
+    expect(await poll()).toEqual([]);
+    expect([op, (await rowOf(s)).state, (await pg`SELECT status FROM host_commands WHERE id = ${cmd}`)[0].status]).toEqual([op, after, 'failed']);
+    await swap(H100);
+  }
+});
+
+dbTest('a template pinned to a host offers only the model of that host', async () => {
+  const template = await makeTemplate(pg, { state: 'ready', hostId: host.rtx });
+  await pg`UPDATE templates SET org_id = ${ORG} WHERE id = ${template}`;
+  try {
+    const other = await create({ template, gpus: 1, gpu_type: 'h100' });
+    expect([other.status, other.body.code, other.body.valid_gpu_types]).toEqual([400, 'gpu_type_unavailable', ['rtx-4090']]);
+    const own = await create({ template, gpus: 1, gpu_type: 'rtx-4090' });
+    expect([own.status, await hostOf(own.body.id)]).toEqual([201, host.rtx]);
+  } finally {
+    await clear();
+    await pg`DELETE FROM templates WHERE id = ${template}`;
+  }
+});
+
 describe('a sandbox moved off a dead host', () => {
   const backup = (id: string) => pg`UPDATE sandboxes SET backup_state = 'completed', backup_s3_key = ${`backups/${id}.tar.zst`}, last_backup_at = now() - interval '1 minute', backup_interval_min = 60 WHERE id = ${id}`;
   const failedWith = (id: string, error: string) => pg`UPDATE sandboxes SET error_message = ${error}, stopped_at = now() WHERE id = ${id}`;
@@ -162,10 +235,18 @@ describe('a sandbox moved off a dead host', () => {
     });
   }
 
-  dbTest('unarchive: comes back on its own model', async () => {
-    const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: host.lost }, { state: 'archived' });
+  for (const home of ['lost', 'rtx'] as const) dbTest(`unarchive: leaves a home that is ${home === 'lost' ? 'down' : 'another model now'} for its own model`, async () => {
+    const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: host[home] }, { state: 'archived' });
     await pg`UPDATE sandboxes SET gpus = 1, gpu_type = 'h100', region = 'fr-par', pool = ${POOL}, pool_fallback = 'none',
                vsock_cid = 990001, archive_s3_key = ${`archives/${id}.tar.zst`}, archived_at = now() WHERE id = ${id}`;
+    if (home === 'rtx') {
+      // With every H100 taken it stays archived, and never goes back to the wrong card.
+      await fill(host.h100, 1);
+      const none = await org('POST', `/v1/sandboxes/${id}/start`);
+      expect([none.status, none.body.code, none.body.state]).toEqual([503, 'capacity', 'archived']);
+      expect((await pg`SELECT state FROM sandboxes WHERE id = ${id}`)[0].state).toBe('archived');
+      await fill(host.h100, 0);
+    }
     // Any other host here has more room, so only the model can choose this one.
     await pg`UPDATE hosts SET ram_allocated_mb = 50000 WHERE id = ${host.h100}`;
     const start = org('POST', `/v1/sandboxes/${id}/start`);

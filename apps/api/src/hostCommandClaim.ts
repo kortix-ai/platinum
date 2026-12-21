@@ -228,6 +228,8 @@ export function claimHostCommandsSql(hostId: string, max: number) {
      -- The sandbox's env version rides the claim (one primary-key read per returned row) so the poll
      -- can attach a by-reference env from the control plane's cache without another round trip
      -- (hostCommandEnv.ts). attachEnvByRef takes the column off before the host sees the row.
-     RETURNING *, (SELECT s.env_version FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_env_version
+     -- Its gpu_type too, for the poll to check against the host's cards (api/hosts.ts withholdWrongGpuBoots).
+     RETURNING *, (SELECT s.env_version FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_env_version,
+               (SELECT s.gpu_type FROM sandboxes s WHERE s.id = ${hostCommands}.sandbox_id) AS sandbox_gpu_type
   `;
 }

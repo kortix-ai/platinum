@@ -5928,7 +5928,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_type_mismatch/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;

@@ -8,7 +8,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hosts } from './db/schema';
-import { gpuModelsOf, gpuTypeGate, hostGpus } from './gpuModels';
+import { gpuModelsOf, hostGpus, hostServesGpuType } from './gpuModels';
 import { resolveRegionToDatacenters } from './regions';
 import { pgTextArray } from './scheduler';
 
@@ -46,18 +46,18 @@ export function gpuUnsupported(sbx: Pick<Sbx, 'gpus'>, what: string, instead: st
 /**
  * The 400 body of a create naming a type no host it may use hands out, or null.
  * Such a create would never find room, however long it waited; one whose hosts
- * are all busy, or down, gets the scheduler's retryable 503 instead.
+ * are all busy, or down, gets the scheduler's retryable 503 instead. `pinned`:
+ * the one host a pinned template's sandbox can go to.
  */
-export async function gpuTypeRefusal(type: string, region: string | null, pools: string[]) {
-  const dcs = resolveRegionToDatacenters(region);
+export async function gpuTypeRefusal(type: string, at: { region: string | null; pools: string[]; pinned: string | null }) {
+  const dcs = resolveRegionToDatacenters(at.region);
   const rows = (await db.execute(sql`
-    SELECT metadata, (true${gpuTypeGate(1, type, sql`metadata`)}) AS serves
-      FROM (SELECT jsonb_build_object('gpus', metadata->'gpus') AS metadata FROM ${hosts}
-             WHERE state NOT IN ('installing', 'verifying', 'gone') AND jsonb_typeof(metadata->'gpus') = 'array'
-               AND pool = ANY(${pgTextArray(pools)}::text[])
-               AND ${dcs ? sql`region = ANY(${pgTextArray(dcs)}::text[])` : sql`true`}) h`)) as unknown as Array<{ metadata: unknown; serves: boolean }>;
-  if (rows.some((r) => r.serves)) return null;
-  const fleet = rows.map((r) => hostGpus(r.metadata) ?? []);
+    SELECT metadata->'gpus' AS gpus FROM ${hosts}
+     WHERE state NOT IN ('installing', 'verifying', 'gone')
+       AND ${at.pinned ? sql`id = ${at.pinned}` : sql`pool = ANY(${pgTextArray(at.pools)}::text[])
+       AND ${dcs ? sql`region = ANY(${pgTextArray(dcs)}::text[])` : sql`true`}`}`)) as unknown as Array<{ gpus: unknown }>;
+  if (rows.some((r) => hostServesGpuType(r, type))) return null;
+  const fleet = rows.map((r) => hostGpus(r) ?? []);
   const mixed = fleet.some((gpus) => gpus.some((g) => gpuModelsOf(type).includes(g.model)));
   const types = fleet.map((gpus) => [...new Set(gpus.map((g) => g.type))]).filter((t) => t.length === 1).flat();
   return {

@@ -224,7 +224,7 @@ import type { AuthCtx } from '../auth';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { stopMemoryOption } from '../stopMemoryOption';
 import { gpuAccessRefusal, gpuTypeRefusal, gpuUnsupported } from '../gpu';
-import { GPU_TYPE_RE } from '../gpuModels';
+import { GPU_TYPE_RE, hostServesGpuType } from '../gpuModels';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
 import { claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
@@ -6463,7 +6463,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (origin) return forwardCreateToRegion(c, origin, landingRegion);
     }
     if (body.gpu_type) {
-      const refused = await gpuTypeRefusal(body.gpu_type, effectiveRegion, poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }));
+      const refused = await gpuTypeRefusal(body.gpu_type, {
+        region: effectiveRegion, pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }), pinned: tpl.hostId ?? null,
+      });
       if (refused) return c.json(refused, 400);
     }
 
@@ -11626,6 +11628,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
           && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV
           && hostMeetsVol(origHost, volNeeds);
+        const wrongGpu = !!sbx.gpuType && !hostServesGpuType(origHost?.metadata, sbx.gpuType);
         const ipConflict = isGuestIpConflict(sbx.errorMessage) || (!!sbx.hostId && !!sbx.internalIp && (await db.select({ id: sandboxes.id })
           .from(sandboxes).where(and(
             eq(sandboxes.hostId, sbx.hostId), eq(sandboxes.internalIp, sbx.internalIp),
@@ -11644,7 +11647,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         // query is skipped by short-circuit when we are already spilling.
         const homeSpill = origAlive && !ipConflict
           && (await hostInflightUnarchiveCount(db, sbx.hostId!)) >= unarchiveHomeSpillMax();
-        if (!origAlive || ipConflict || homeSpill) {
+        if (!origAlive || ipConflict || wrongGpu || homeSpill) {
           try {
             // MUST pin to the source CPU family: the archive carries a CH
             // memory snapshot (stop-snap), so unarchive→start does --restore
@@ -11672,6 +11675,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             }, sbx, 'unarchive');
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
+          if (targetHostId === sbx.hostId && wrongGpu) {
+            await dropStartClaim(id, claim, sbx.state as SandboxState);
+            return c.json({ error: `no host has a free ${sbx.gpuType} GPU for this sandbox right now`, code: 'capacity', resource: 'gpu', state: sbx.state, retry_after: 10 },
+              503, { 'Retry-After': '10' });
+          }
           if (targetHostId === sbx.hostId && ipConflict) {
             // The source is known to refuse. Keep the durable archive retryable
             // instead of downloading it there and spending a failed start.
