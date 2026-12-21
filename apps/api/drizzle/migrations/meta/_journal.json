@@ -1769,8 +1769,36 @@
     {
       "idx": 264,
       "version": "7",
-      "when": 1797726000000,
-      "tag": "0264_apps_sleep_after",
+      "when": 1797811737176,
+      "tag": "0264_agent_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1797811745924,
+      "tag": "0265_agent_profile_provider_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "7",
+      "when": 1797811755898,
+      "tag": "0266_key_failover",
+      "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "7",
+      "when": 1797811765357,
+      "tag": "0267_chatgpt_logins",
+      "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "7",
+      "when": 1797811825357,
+      "tag": "0268_apps_sleep_after",
       "breakpoints": true
     }
   ]
