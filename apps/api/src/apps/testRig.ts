@@ -34,7 +34,7 @@ export class Rig {
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   /** Requests the edge served to a guest, newest last. */
-  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null }[] = [];
+  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
   private agent: ReturnType<typeof setInterval> | null = null;
@@ -144,7 +144,8 @@ export class Rig {
     if (plan.down) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
-    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host') });
+    // received: the headers as the control plane sent them, before this edge's own stripping.
+    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers) });
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }
 
@@ -172,6 +173,14 @@ export class Rig {
     const { appHost } = await import('../appDomain');
     const r = await proxySandboxRequest(new Request(`http://${appHost(slug)}/`, { headers: { host: appHost(slug) } }));
     return { status: r.status, body: await r.text() };
+  }
+  /** Any request to the app's URL, through the control plane's proxy. */
+  async request(slug: string, path = '/', init: RequestInit = {}): Promise<Response> {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const { appHost } = await import('../appDomain');
+    const headers = new Headers(init.headers);
+    headers.set('host', appHost(slug));
+    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }));
   }
   async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 15_000): Promise<T> {
     const by = Date.now() + ms;

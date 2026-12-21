@@ -30,7 +30,7 @@ export const routeCache = new Map<string, RouteCacheEntry<any>>();
 const appKeysBySandbox = new Map<string, Set<string>>();
 /** Each forget's place in order. A counter, not a clock: two in one millisecond still order. */
 let forgets = 0;
-/** The last forget of each sandbox, by short id. */
+/** The last forget of each sandbox, by short id, and of each app route, by its `app:<slug>` key. */
 const forgottenAt = new Map<string, { seq: number; at: number }>();
 /** A route read never takes this long; older forget marks are pruned. */
 const FORGET_FENCE_MS = 60_000;
@@ -57,6 +57,10 @@ export function cacheRoute(key: string, value: RouteCacheEntry<any>, readSeq?: n
   const shortId = value.row ? routeShortId(value.row.sbxId) : isApp ? null : key;
   if (readSeq !== undefined && shortId !== null) {
     const forgot = forgottenAt.get(shortId);
+    if (forgot !== undefined && forgot.seq > readSeq) return;
+  }
+  if (readSeq !== undefined && isApp) {
+    const forgot = forgottenAt.get(key);
     if (forgot !== undefined && forgot.seq > readSeq) return;
   }
   routeCache.delete(key);
@@ -89,10 +93,26 @@ export function forgetPreviewRoute(sbxId: string, now = Date.now()): void {
     }
     appKeysBySandbox.delete(shortId);
   }
+  markForgotten(shortId, now);
+}
+
+function markForgotten(id: string, now: number): void {
   if (forgottenAt.size >= FORGET_MARKS_MAX) {
-    for (const [id, mark] of forgottenAt) if (now - mark.at > FORGET_FENCE_MS) forgottenAt.delete(id);
+    for (const [k, mark] of forgottenAt) if (now - mark.at > FORGET_FENCE_MS) forgottenAt.delete(k);
     if (forgottenAt.size >= FORGET_MARKS_MAX) forgottenAt.clear();
   }
-  forgottenAt.delete(shortId);
-  forgottenAt.set(shortId, { seq: ++forgets, at: now });
+  forgottenAt.delete(id);
+  forgottenAt.set(id, { seq: ++forgets, at: now });
+}
+
+/**
+ * Drop the cached route of the app at `<slug>`. Call it after a write that
+ * changes how the app is served without moving it to another VM (its access
+ * mode or secret) has committed. As with a sandbox, a read that began before
+ * the write is not cached over it.
+ */
+export function forgetAppRoute(slug: string, now = Date.now()): void {
+  const key = 'app:' + slug.toLowerCase();
+  routeCache.delete(key);
+  markForgotten(key, now);
 }

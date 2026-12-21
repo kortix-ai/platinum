@@ -57,6 +57,12 @@ describe('pt app', () => {
     expect(r.err).toContain('release 4 (dpl_1)');
   });
 
+  test('create behind a password', async () => {
+    const r = await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--access', 'password', '--access-secret', 'open-sesame');
+    expect(r.code).toBe(0);
+    expect(calls[0]!.body).toMatchObject({ access_mode: 'password', access_secret: 'open-sesame' });
+  });
+
   test('deploy --wait prints the log once and says it is live; a release that fails is a failure with its hint', async () => {
     const ok = await pt('deploy', 'app_1', '--image', 'nginx:1.28', '--wait');
     expect(calls[0]).toMatchObject({ method: 'POST', path: '/v1/apps/app_1/deploy', body: { source: { kind: 'image', image: 'nginx:1.28' } } });

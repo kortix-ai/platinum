@@ -57,7 +57,8 @@ import { hosts as hostsT } from './db/schema';
 import { isPlatformSetCookie, stripPlatformCookies } from '../../edge/src/platformCookies';
 import { previewTokenSecret } from './hmac';
 import { edgeListenPort } from './edgePort';
-import { cacheRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
+import { APP_TOKEN_HEADER, appAccessOf, checkAppAccess, stripAccessCookies, type AppAccess } from './apps/access';
+import { cacheRoute, forgetAppRoute, forgetPreviewRoute, forgottenSince, routeCache, routeReadSeq, routeShortId, ROUTE_CACHE_MAX_ENTRIES, ROUTE_CACHE_TTL_MS, type RouteCacheEntry as CacheEntry } from './previewRouteCache';
 import { clientIp, rateAllow, rateIpKey, rateRefund } from './rateLimit';
 import { edgeLeg, noteEdgeTlsFailure, parseEdgeTlsPin, type EdgeTlsPin } from './edgeTls';
 import { EDGE_TLS_HANDSHAKE_TIMEOUT_MS, EdgeTlsUnverified, handshakeFailure, pinnedTlsOptions, type EdgeLegTls } from '../../edge/src/guestWebSocket';
@@ -214,6 +215,7 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
              -- The live release's own port: an edited app.port is the next release's.
              COALESCE((d.config->>'port')::int, a.port) AS app_port,
              (a.stopped_at IS NOT NULL) AS app_stopped,
+             a.id AS app_id, a.access_mode AS access_mode, a.access_secret_enc AS access_secret_enc,
              a.org_id AS app_org_id, h.metadata->'edgeTls' AS edge_tls
         FROM apps a
         JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
@@ -242,7 +244,10 @@ async function queryAppRoute(slug: string, key: string, c: RouteCacheEntry | und
     return { row: null, miss: false };
   }
   const r = rows[0] as any;
-  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug) } : null;
+  // Any other query that resolves a hostname to an app (a custom domain) sets
+  // appAccess the same way, or the app's gate does not run on that hostname.
+  // appRouteOf leaves it out: probeAppVm's health check is not a visitor.
+  const row: RouteRow | null = r ? { ...appRouteOf(r, Number(r.app_port)), stopped: r.app_stopped === true, publicHost: appAuthority(slug), appAccess: appAccessOf(r) } : null;
   cacheRoute(key, { row, until: now + ROUTE_CACHE_TTL_MS }, readSeq);
   return { row, miss: !r };
 }
@@ -361,11 +366,15 @@ type RouteRow = {
   stopped?: boolean;
   /** App routes: the hostname its visitors use, which the app is told is its own. */
   publicHost?: string;
+  /** App routes: who may open it (apps/access.ts), judged before anything is forwarded. */
+  appAccess?: AppAccess;
   // The host edge's published certificate for this CP's TLS leg (edgeTls.ts), if any.
   edgeTls?: EdgeTlsPin | null;
 };
 // The cache, and how a lifecycle write drops a sandbox from it: previewRouteCache.ts.
 type RouteCacheEntry = CacheEntry<RouteRow>;
+/** Drop the app at `<slug>` from this process's route cache, after a change to its access has committed. */
+export const evictAppRoute = (slug: string): void => forgetAppRoute(slug);
 export { ROUTE_CACHE_TTL_MS, ROUTE_CACHE_MAX_ENTRIES };
 
 // What users get from each host edge (edgeFailureWatch.ts, kortix-ai/platinum#3249).
@@ -966,6 +975,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     return { kind: 'response', response: routeUnavailable(e) };
   }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
+  // An app's own gate, before anything counts this as activity or reaches its host.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return { kind: 'response', response: access.response };
   if (route.stopped)   return { kind: 'response', response: notFound('app-stopped', 503, 'This app is stopped.') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
@@ -1015,10 +1027,12 @@ export async function resolveSandboxWebSocketUpgrade(req: Request, early?: Early
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk) || WS_HANDSHAKE.has(lk)) continue;
     if (lk.startsWith('x-pt-') && !WS_PREVIEW_CREDENTIALS.has(lk)) continue;
+    if (lk === 'authorization' && access.dropAuthorization) continue;
     if (lk === 'cookie') {
       // The platform's own session cookies never leave this hop (platformCookies.ts,
       // C1 2026-10-22): the browser sends them to every *.platinum.dev preview.
-      const kept = stripPlatformCookies(v);
+      // Nor does an app's access cookie (apps/access.ts).
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwd[lk] = kept;
       continue;
     }
@@ -1617,6 +1631,10 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
   }
   marks.route = performance.now();
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
+  // An app's own gate (apps/access.ts), before the route is signed or the host
+  // dialled: a visitor turned away here never reaches, wakes or bills the app.
+  const access = await checkAppAccess(req, route.appAccess, url);
+  if (access.kind === 'respond') return access.response;
   if (route.stopped)      return notFound('app-stopped', 503, 'This app is stopped.');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   const denial = await previewRevocationDenial(req, !!appHost || route.exposures[String(parsed!.port)]?.public === true, route.sbxId);
@@ -1665,13 +1683,16 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal, su
     // is allowed. (Today buildRouteHint always overwrites these, but stripping
     // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
+    // An app's gate credentials are for this hop, not for the app.
+    if (lk === APP_TOKEN_HEADER || (lk === 'authorization' && access.dropAuthorization)) continue;
     // The dashboard session is Domain=.platinum.dev, so a signed-in browser sends
     // it to every preview, and the guest is whoever owns the sandbox: forwarding
     // it handed any tenant the session of anyone who opened their link (C1,
     // measured on Dev 2026-10-22). Ours are dropped here AND at the host edge
-    // (platformCookies.ts); the app's own cookies pass byte-for-byte.
+    // (platformCookies.ts); the app's own cookies pass byte-for-byte. An app's
+    // access cookie stops here too (apps/access.ts).
     if (lk === 'cookie') {
-      const kept = stripPlatformCookies(v);
+      const kept = route.appAccess ? stripAccessCookies(stripPlatformCookies(v)) : stripPlatformCookies(v);
       if (kept !== null) fwdHeaders.set(k, kept);
       continue;
     }

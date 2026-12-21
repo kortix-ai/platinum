@@ -104,6 +104,8 @@ const create = defineCommand({
     ...SOURCE_ARGS,
     port: { type: 'string', required: true, description: 'Port the app listens on (0.0.0.0)' },
     ...RUNTIME_ARGS, region: { type: 'string' },
+    access: { type: 'string', description: 'Who may open the URL: public (default), password or token' },
+    'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
@@ -111,6 +113,9 @@ const create = defineCommand({
     if (!source) throw new CliError('give the app a source: --image nginx:1.27 or --repo https://github.com/me/app');
     const body: Record<string, unknown> = { ...firstBody(args), slug: args.slug, source, port: Number(args.port) };
     if (args.region) body.region = args.region;
+    if (args.access) body.access_mode = args.access;
+    const accessSecret = args['access-secret'] ?? process.env.PT_APP_ACCESS_SECRET;
+    if (args.access && args.access !== 'public' && accessSecret) body.access_secret = accessSecret;
     const r = await ctx.client.post('/v1/apps', body);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
