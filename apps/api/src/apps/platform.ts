@@ -29,10 +29,18 @@ import { NOT_SHOWN, maskedLog, type Tx } from './log';
 import { redactError } from './redact';
 import type { AppRow, DeploymentRow } from './state';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
+import { sandboxVolumes, volumeScopeNeeded } from './volumes';
 
-/** The principal a release acts as: its org, never an operator, whoever queued it. */
-export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy'>): AuthCtx =>
-  ({ orgId: d.orgId, role: 'org', apiKeyId: null, userId: d.createdBy ?? undefined, orgRole: 'owner', scopes: ['*'] });
+/**
+ * The principal a release acts as: its org, never an operator, whoever queued
+ * it. It holds only what the routes below are graded on: templates:write and
+ * sandboxes:write, and the volumes scope its own mounts need (the caller who
+ * queued it was asked for that one, apps/volumes.ts).
+ */
+export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, cfg: Pick<ReleaseConfig, 'volumes'> | null = d.config): AuthCtx => {
+  const vol = volumeScopeNeeded(cfg?.volumes);
+  return { orgId: d.orgId, role: 'org', apiKeyId: null, userId: d.createdBy ?? undefined, orgRole: 'owner', scopes: ['templates:write', 'sandboxes:write', ...(vol ? [vol] : [])] };
+};
 
 /** Refused for good: the deploy fails with this. */
 export class Refused extends Error {
@@ -83,6 +91,39 @@ export async function sourceToken(orgId: string, source: AppRow['source']): Prom
     .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, orgId), isNull(gitConnections.deletedAt))).limit(1);
   if (!conn) throw new Refused('build_failed', 'the GitHub connection this app uses was removed', 'Choose a connection under Settings, then deploy again.');
   return connectionToken(conn);
+}
+
+/** What a release's VM is created with: the POST /v1/sandboxes body. */
+export function vmCreateBody(app: Pick<AppRow, 'id'>, d: Pick<DeploymentRow, 'templateId' | 'envSnapshot'>, cfg: ReleaseConfig): Record<string, unknown> {
+  return {
+    template: d.templateId,
+    // Born always on, whatever the app's sleep policy: its health check is
+    // not activity, and a VM that slept before passing it would fail the
+    // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
+    type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
+    metadata: { persistent: true, app_id: app.id },
+    // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
+    // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
+    // and an exposed one would open the VM's preview URL past the app's access rule.
+    envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
+    skipWarmPool: true,
+    ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
+    ...(cfg.region ? { region: cfg.region } : {}),
+    ...(cfg.volumes && Object.keys(cfg.volumes).length ? { volumes: sandboxVolumes(cfg.volumes) } : {}),
+  };
+}
+
+/**
+ * The app whose release made this sandbox, or null. Asked of its deployments,
+ * which only a deploy writes, and which name a VM from the moment it exists
+ * (createVm). A sandbox of no app's template costs the one lookup.
+ */
+export async function appOfVm(s: { id: string; orgId: string; templateId: string | null }): Promise<string | null> {
+  if (!s.templateId) return null;
+  const [d] = await db.select({ appId: appDeployments.appId }).from(templates)
+    .innerJoin(appDeployments, and(eq(appDeployments.appId, templates.appId), eq(appDeployments.orgId, s.orgId)))
+    .where(and(eq(templates.id, s.templateId), eq(appDeployments.sandboxId, s.id))).limit(1);
+  return d?.appId ?? null;
 }
 
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
@@ -220,26 +261,16 @@ export const platform = {
    */
   async createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
     const { sandboxesRoute } = await import('../api/sandboxes');
-    const r = await loopback(sandboxesRoute, releaseAuth(d), 'POST', '/', {
+    const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
       headers: { 'idempotency-key': createKey(d) },
-      body: {
-        template: d.templateId,
-        // Born always on, whatever the app's sleep policy: its health check is
-        // not activity, and a VM that slept before passing it would fail the
-        // deploy. apps/monitor.ts gives the live VM its policy (syncSleepPolicy).
-        type: 'persistent', auto_stop_minutes: 0, auto_archive_days: 0, auto_delete_days: 0, auto_resume: false,
-        metadata: { persistent: true, app_id: app.id },
-        // A framework that binds $PORT listens where it is checked and served. The user's own PORT wins.
-        // The port is not exposed: the app's route names it (sandboxProxy.ts appRouteOf),
-        // and an exposed one would open the VM's preview URL past the app's access rule.
-        envVars: { PORT: String(cfg.port), ...decryptEnv(d.envSnapshot) },
-        skipWarmPool: true,
-        ...(cfg.cpu ? { cpu: cfg.cpu } : {}), ...(cfg.ram_mb ? { ram_mb: cfg.ram_mb } : {}), ...(cfg.disk_gb ? { disk_gb: cfg.disk_gb } : {}),
-        ...(cfg.region ? { region: cfg.region } : {}),
+      body: vmCreateBody(app, d, cfg),
+      vars: {
+        // Its writable mounts are only of shared volumes, for as long as the VM exists.
+        sharedWrites: true,
+        recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ sandboxId })
+          .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments.sandboxId))).returning({ id: appDeployments.id })
+          .then((held) => held.length > 0)) satisfies RecordOwner,
       },
-      vars: { recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ sandboxId })
-        .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments.sandboxId))).returning({ id: appDeployments.id })
-        .then((held) => held.length > 0)) satisfies RecordOwner },
     });
     if (r.body?.code === 'owner_gone') throw new VmNotWanted();
     if (r.status >= 400) refuse(r, 'boot_failed');

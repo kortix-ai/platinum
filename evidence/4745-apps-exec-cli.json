@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-exec-cli",
+  "pr": 4745,
+  "commit": "aa1effff629c6f8dc99cf09b5bc66ba62b901165",
+  "claim": "pt app exec runs a command in a live app and exits as the command did: 4 of 4 commands, where main's CLI has no such command.",
+  "metrics": [
+    {
+      "name": "commands whose output and exit status pt app exec gave back as the app's VM had them",
+      "unit": "commands",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "three commands of apps.cli_exec (exit 7 with both streams, a quoted pipeline with exit 0, a 2 s deadline with exit 124) and one of a script (exit 3); with main's CLI at 313c9cfb4 the first one stopped at an unknown command"
+    },
+    {
+      "name": "starts queued for a sleeping app by pt app exec on it",
+      "unit": "starts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "host_commands of the app's VM after pt app exec exited 1 and said the app is asleep"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.cli_exec",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.cli_exec",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI at 313c9cfb4 and the same check: pt app has no exec command, so the first pt app exec failed as an unknown command"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "aa1effff629c6f8dc99cf09b5bc66ba62b901165",
+      "result": "pass",
+      "detail": "apps.cli_exec passed with this commit's CLI against real apps on a local stack at main 313c9cfb4, which this commit contains and changes only in the CLI and one live check. On an app that slept, pt app exec exited 1, said that it is asleep and that nothing was run, and its VM stayed stopped.",
+      "source": "the command in tests[], and two scripted pt app exec calls on one app before and after it fell asleep"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "apps.cli_exec on the merged head",
+      "why": "it ran on aa1effff6. With main 7f1d7cd0d merged in (ae12952c4), pt app exec, the check and the code that reads its variables are the same line for line. The CLI's main.ts changed under it (#4723: a flag before the command is refused); the CLI suite covers that there, 54 files, 419 pass"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit; the CLI is not released until a version is published."
+}

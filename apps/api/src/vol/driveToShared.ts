@@ -626,11 +626,11 @@ export async function copyPass(volumeId: string, drive: VolumeSide, at: string, 
 
 // ── the mounts ─────────────────────────────────────────────────────────────
 
-type LiveRow = { id: string; pinned_commit_id: string | null; sandbox_id: string; host_id: string | null; mount_path: string; sub_path: string; read_only: boolean; required: boolean | null; state: string; exclusive: boolean; retry_at: Date | null; share_effective: string | null; sandbox_state: string | null; sandbox_host: string | null };
+type LiveRow = { id: string; pinned_commit_id: string | null; sandbox_id: string; host_id: string | null; mount_path: string; sub_path: string; read_only: boolean; required: boolean | null; state: string; exclusive: boolean; needs_shared: boolean; retry_at: Date | null; share_effective: string | null; sandbox_state: string | null; sandbox_host: string | null };
 
 async function liveRows(volumeId: string, ex: any = db): Promise<LiveRow[]> {
   return await ex.execute(sql`
-    SELECT m.id, m.pinned_commit_id, m.sandbox_id, m.host_id, m.mount_path, m.sub_path, m.read_only, m.required, m.state, m.exclusive, m.retry_at, m.share_effective,
+    SELECT m.id, m.pinned_commit_id, m.sandbox_id, m.host_id, m.mount_path, m.sub_path, m.read_only, m.required, m.state, m.exclusive, m.needs_shared, m.retry_at, m.share_effective,
            s.state AS sandbox_state, s.host_id AS sandbox_host
       FROM volume_mounts m LEFT JOIN sandboxes s ON s.id = m.sandbox_id
      WHERE m.volume_id = ${volumeId} AND m.unmounted_at IS NULL
@@ -643,6 +643,7 @@ function incompatibleSlot(rows: LiveRow[]): DriveCheck | null {
   if (rows.some(r => r.mount_path === '/')) return { code: 'root_disk', detail: 'mounted as a root disk' };
   if (rows.some(r => r.pinned_commit_id != null)) return { code: 'pinned_mount', detail: 'detach mounts pinned to a version first' };
   if (rows.some(r => r.exclusive)) return { code: 'exclusive_mount', detail: 'an exclusive mount holds it' };
+  if (rows.some(r => r.needs_shared)) return { code: 'shared_only_mount', detail: 'an app mounts it read/write, which needs a shared volume' };
   return null;
 }
 

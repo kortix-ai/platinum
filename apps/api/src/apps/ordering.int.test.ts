@@ -303,7 +303,7 @@ dbTest('more releases queued at once than the pool has connections: all are, eac
   const { sql } = await import('drizzle-orm');
   const a = await live();
   let over = false, answered = 0;
-  const all = Promise.all(Array.from({ length: 40 }, () => act(a.id, (x) => x.queue({ trigger: 'manual', createdBy: null })))).finally(() => { over = true; });
+  const all = Promise.all(Array.from({ length: 40 }, () => act(a.id, (x) => x.queue({ by: null, trigger: 'manual', createdBy: null })))).finally(() => { over = true; });
   while (!over) { await db.execute(sql`SELECT 1`); answered++; await Bun.sleep(5); }
   const seqs = (await all).map((d) => d.seq).sort((x, y) => x - y);
   expect(seqs).toEqual(Array.from({ length: 40 }, (_, i) => i + 2));
