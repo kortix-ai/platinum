@@ -173,6 +173,7 @@ async function seedGpu(state: string, set: Record<string, unknown> = {}) {
 }
 /** Nothing else on the host, its one GPU free. */
 async function emptyHost() {
+  await pg`DELETE FROM host_recent_reservations WHERE host_id = ${HOST}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   await pg`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE org_id = ${ORG}`;
   await pg`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0 WHERE id = ${HOST}`;
