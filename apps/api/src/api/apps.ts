@@ -34,7 +34,7 @@ import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
 import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
-import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED } from '../apps/access';
+import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
 import { servedHere } from '../crossRegionProxy';
 import { encrypt, encryptJson } from '../secrets';
@@ -467,27 +467,35 @@ const PatchBody = z.object({
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
-  constructor(readonly code: 'access_secret_required' | 'access_secret_unused', message: string) { super(message); }
+  constructor(readonly code: 'access_secret_required' | 'access_secret_unused' | 'access_secret_invalid', message: string) { super(message); }
 }
 
+type StoredAccess = Pick<AppRow, 'accessMode' | 'accessSecretEnc'>;
+const PUBLIC: StoredAccess = { accessMode: 'public', accessSecretEnc: null };
+const ruleOf = (a: StoredAccess) => accessRule({ mode: a.accessMode, secretEnc: a.accessSecretEnc ?? null });
+
 /**
- * The app's access after an edit. `public` keeps no secret. `password` and
- * `token` need one, sent now or already stored; a secret sent without one of
- * them is refused rather than silently dropped.
+ * What an edit makes of the app's access, or null when the rule stays what it
+ * was: the same secret sent again would only be sealed anew. `public` keeps no
+ * secret. `password` and `token` need one, sent now or already stored; a secret
+ * sent without one of them is refused rather than silently dropped.
  */
-export function accessAfter(
-  stored: { accessMode: AppRow['accessMode']; accessSecretEnc: AppRow['accessSecretEnc'] },
-  edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null },
-): { accessMode: AppRow['accessMode']; accessSecretEnc: AppRow['accessSecretEnc'] } {
+function accessEdit(stored: StoredAccess, edit: { access_mode?: AppRow['accessMode']; access_secret?: string | null }): StoredAccess | null {
+  if (edit.access_mode === undefined && edit.access_secret === undefined) return null;
   const mode = edit.access_mode ?? stored.accessMode;
+  let next = PUBLIC;
   if (mode === 'public') {
     if (typeof edit.access_secret === 'string') throw new AccessRefused('access_secret_unused', "an access secret needs access_mode 'password' or 'token'");
-    return { accessMode: 'public', accessSecretEnc: null };
+  } else {
+    const secret = edit.access_secret === undefined ? openSecret(stored.accessSecretEnc ?? null) : edit.access_secret;
+    if (secret === null) throw new AccessRefused('access_secret_required', `access_mode '${mode}' needs an access_secret`);
+    if (mode === 'token' && !fitsHeader(secret)) {
+      throw new AccessRefused('access_secret_invalid', 'a token is sent in a request header: use printable ASCII, with no space at either end'
+        + (edit.access_secret === undefined ? '; the stored password is not that, so send an access_secret' : ''));
+    }
+    next = { accessMode: mode, accessSecretEnc: edit.access_secret === undefined ? stored.accessSecretEnc : encrypt(secret) };
   }
-  const secretEnc = typeof edit.access_secret === 'string' ? encrypt(edit.access_secret)
-    : edit.access_secret === null ? null : stored.accessSecretEnc;
-  if (!secretEnc) throw new AccessRefused('access_secret_required', `access_mode '${mode}' needs an access_secret`);
-  return { accessMode: mode, accessSecretEnc: secretEnc };
+  return ruleOf(next) === ruleOf(stored) ? null : next;
 }
 
 /** The refusal for a source a deploy could never build, or null. */
@@ -528,7 +536,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = CreateBody.parse(await c.req.json());
     const bad = sourceRefusal(auth, body.source);
     if (bad) return c.json(bad, 400);
-    const access = accessAfter({ accessMode: 'public', accessSecretEnc: null }, body);
+    const access = accessEdit(PUBLIC, body) ?? PUBLIC;
     // Its template and its VM are made by this control plane, where the app's
     // releases live; another region's would be asked without this caller's credentials.
     if (body.region && !servedHere(body.region)) {
@@ -736,9 +744,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const commit = moved ? await resolveCommit(found.orgId, source) : null;
 
     // Read and written under the row's lock: two people each adding a variable both keep theirs.
-    const [was, now] = await dbGlobal.transaction(async (tx) => {
+    const [was, now, access] = await dbGlobal.transaction(async (tx) => {
       const [a] = await tx.select().from(apps).where(and(eq(apps.id, found.id), isNull(apps.deletedAt))).for('update').limit(1);
       if (!a) throw new AppGone();
+      const access = accessEdit(a, body);
+      // Only the access was sent, and it is what the app has.
+      if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return [a, a, null] as const;
       const [b] = await tx.update(apps).set({
         updatedAt: new Date(),
         ...(body.name !== undefined ? { name: body.name } : {}),
@@ -753,13 +764,13 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.runtime_env !== undefined ? { runtimeEnv: editEnv(a.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
         ...(body.auto_deploy !== undefined ? { autoDeploy: body.auto_deploy, autoDeployHold: null } : moved ? { autoDeployHold: null } : {}),
-        ...(body.access_mode !== undefined || body.access_secret !== undefined ? accessAfter(a, body) : {}),
+        ...access,
       }).where(eq(apps.id, a.id)).returning();
-      return [a, b!] as const;
+      return [a, b!, access] as const;
     });
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
-    if (was.accessMode !== now.accessMode || !sameAs(was.accessSecretEnc, now.accessSecretEnc)) accessChanged(now, APP_ACCESS_CHANGED);
+    if (access) accessChanged(now, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', now.id, c);
 
     const changed = !sameAs(recipe(was), recipe(now));

@@ -53,7 +53,7 @@ export function appAccessOf(r: { app_id: string; access_mode: string | null; acc
 }
 
 /** The rule itself: the mode and what the secret is. The same for the same secret sealed again. */
-export function accessRule(access: AppAccess): string {
+export function accessRule(access: Pick<AppAccess, 'mode' | 'secretEnc'>): string {
   if (access.mode === 'public') return 'public';
   const secret = openSecret(access.secretEnc);
   return `${access.mode}:${secret === null ? '' : secretFp(secret)}`;
@@ -67,7 +67,8 @@ export function sameSecret(a: string, b: string): boolean {
   return timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
 }
 
-function openSecret(enc: EncryptedSecret | null): string | null {
+/** The secret, or null when there is none or it cannot be read. */
+export function openSecret(enc: EncryptedSecret | null): string | null {
   if (!enc) return null;
   try { return decrypt(enc); } catch { return null; }
 }
@@ -246,6 +247,13 @@ async function login(req: Request, url: URL, access: AppAccess, secret: string |
   const cookie = `${https ? ACCESS_COOKIE_HTTPS : ACCESS_COOKIE}=${mintAccessCookie(access.appId, secret)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ACCESS_COOKIE_TTL_S}${https ? '; Secure' : ''}`;
   return new Response(null, { status: 303, headers: { location: next, 'set-cookie': cookie, 'cache-control': 'no-store' } });
 }
+
+/**
+ * Whether a token arrives as it was sent: visible ASCII, spaces only inside. A
+ * header's value is trimmed on the way, control characters are refused, and
+ * beyond ASCII clients and proxies do not agree on the bytes.
+ */
+export const fitsHeader = (token: string): boolean => /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(token);
 
 const bearerOf = (h: string | null): string | null => {
   const m = h ? /^Bearer[ \t]+(\S.*)$/i.exec(h) : null;
