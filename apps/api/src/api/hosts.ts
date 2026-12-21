@@ -15,7 +15,7 @@ import { hosts, hosts as hostsTable, hostCommands, sandboxes, snapshots, auditEv
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseSandboxCapacity } from '../scheduler';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { newestLifecycleCommand } from '../lifecycleLookup';
@@ -795,9 +795,10 @@ const HeartbeatBody = z.object({
   wedgedSandboxes: z.array(z.string().max(64)).max(500).optional().catch(undefined),
   // A GPU host's schedulable GPUs now, and every device with its state
   // (host-agent gpu.go). Absent on a host without GPUs: the registered count stays.
-  gpuTotal: z.number().int().min(0).max(64).optional(),
+  // Each device as PCI writes it (0000:01:00.0, 10de:2330); a list with anything else is dropped, never the beat.
+  gpuTotal: z.number().int().min(0).max(64).optional().catch(undefined),
   gpus: z.array(z.object({
-    bdf: z.string().max(16), model: z.string().max(16),
+    bdf: z.string().regex(/^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i), model: z.string().regex(/^[0-9a-f]{4}:[0-9a-f]{4}$/i),
     state: z.enum(['free', 'assigned', 'resetting', 'quarantined']),
     why: z.string().transform((v) => sanitizeGuestText(v, 500)).optional(),
   })).max(64).optional().catch(undefined),
@@ -4799,7 +4800,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // immutable generation pointer created by the current one.
           upd.snapCaptureToken = u.snapCaptureToken;
         }
-        // Any terminal state must release capacity. Missing 'failed-start' here was the
+        // Any terminal state must release the capacity the row still holds. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
@@ -4934,7 +4935,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
             }
           }
-          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // Once: a sandbox that was already stopped when it was deleted gave its room back at the stop.
+          if (sbx) await releaseSandboxCapacity(sbx, tx, (origCmd?.payload as any)?.capacityFreed === true);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
         // state='deleted' becomes a tombstone here, with no RESTORABLE check. It
