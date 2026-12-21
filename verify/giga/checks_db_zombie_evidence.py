@@ -11,8 +11,7 @@ from urllib.parse import urlparse
 
 import gutil as g
 from core import Fail, Skip, check
-
-API = Path(__file__).resolve().parents[2] / "apps/api"
+from checks_ci_gitlab import lane_trees
 
 
 @check("db.zombie_evidence_candidate", "db", kind="correctness", cost="heavy")
@@ -26,12 +25,20 @@ def candidate_evidence(ctx):
     version = subprocess.run([bun, "--version"], capture_output=True, text=True, timeout=10)
     if version.returncode or version.stdout.strip() != "1.4.2":
         raise Fail("candidate bundling needs the API CI pin Bun 1.4.2")
+    source = g.find_in_repo("apps/api/src/db/zombieBackends.test.ts", extra=lane_trees(ctx))
+    if not source:
+        raise Fail("candidate source missing: set GIGA_REPO/PT_REPO to the candidate checkout")
+    api = source.parents[2]
+    installed = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=api,
+                               capture_output=True, text=True, timeout=180)
+    if installed.returncode:
+        raise Fail("candidate dependencies did not install: " + installed.stderr[-300:])
     with tempfile.TemporaryDirectory(prefix="pdev-zombie-evidence-") as directory:
         bundle = Path(directory) / "zombie-evidence.test.js"
         built = subprocess.run(
             [bun, "build", "--target=bun", "--external", "bun:test",
              "src/db/zombieBackends.test.ts", "--outfile", str(bundle)],
-            cwd=API, capture_output=True, text=True, timeout=60)
+            cwd=api, capture_output=True, text=True, timeout=60)
         if built.returncode:
             raise Fail("candidate diagnostic did not bundle: " + built.stderr[-300:])
         sid, _ = ctx.create(name=f"pdev-krtx-5496-{ctx.run_id[-12:]}", shape=(1, 512, 4))
