@@ -1772,6 +1772,13 @@
       "when": 1797811737176,
       "tag": "0264_agent_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "7",
+      "when": 1797811745924,
+      "tag": "0265_agent_profile_provider_settings",
+      "breakpoints": true
     }
   ]
 }
