@@ -4,9 +4,12 @@ Only synthetic rows on a guest-local PostgreSQL are touched. No shared CP databa
 operator setting, alert budget or deployment changes. Reuses the existing behavioral
 test and migration runner rather than duplicating their query or assertions.
 """
+from contextlib import contextmanager
 import io
 import json
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -16,6 +19,34 @@ import gutil as g
 from core import Fail, check
 
 REPO = Path(__file__).resolve().parents[2]
+MIRROR = os.environ.get("GIGA_REPO_MIRROR", "/var/lib/release-gate/repo.git")
+
+
+@contextmanager
+def candidate_api(bun):
+    """Use this revision's patched API dependencies, including a staged release-gate tree."""
+    api = REPO / "apps/api"
+    if (api / "node_modules/postgres").exists():
+        yield api
+        return
+    revision = REPO.name
+    if not re.fullmatch(r"[0-9a-f]{12,40}", revision) or not Path(MIRROR).exists():
+        raise Fail("candidate API sources/dependencies unavailable; no staged revision and repository mirror")
+    with tempfile.TemporaryDirectory(prefix="giga-egress-api-") as directory:
+        archive = Path(directory) / "candidate.tar"
+        exported = subprocess.run(["git", "-C", MIRROR, "archive", "--format=tar", "--output", str(archive),
+                                   revision, "apps/api", "packages/sdk-ts", "packages/mcp", "packages/captcha-turnstile"],
+                                  capture_output=True, text=True, timeout=120)
+        if exported.returncode:
+            raise Fail("candidate source archive failed: " + exported.stderr[-400:])
+        subprocess.run(["tar", "-xf", str(archive), "-C", directory], check=True, timeout=120)
+        api = Path(directory) / "apps/api"
+        installed = subprocess.run([bun, "install", "--frozen-lockfile"], cwd=api,
+                                   env={**os.environ, "PATH": str(Path(bun).parent) + os.pathsep + os.environ.get("PATH", "")},
+                                   capture_output=True, text=True, timeout=180)
+        if installed.returncode:
+            raise Fail("candidate patched dependencies failed to install: " + installed.stderr[-400:])
+        yield api
 
 
 @check("db.stateful_refresh_egress_candidate", "lifecycle", kind="correctness", cost="heavy")
@@ -24,24 +55,24 @@ def candidate_egress(ctx):
     bun = g.find_tool("bun")
     if not bun:
         raise Fail("Bun is required to bundle the candidate regression")
-    with tempfile.TemporaryDirectory(prefix="pdev-stateful-egress-") as directory:
+    with candidate_api(bun) as api, tempfile.TemporaryDirectory(prefix="pdev-stateful-egress-") as directory:
         root = Path(directory)
         for source, output in [("src/seedBaker.retention.int.test.ts", "retention.test.js"),
                                ("src/db/migrate.ts", "src/db/migrate.js")]:
             target = root / output
             target.parent.mkdir(parents=True, exist_ok=True)
             built = subprocess.run([bun, "build", source, "--target", "bun", "--external", "bun:test",
-                                    "--outfile", str(target)], cwd=REPO / "apps/api",
+                                    "--outfile", str(target)], cwd=api,
                                    capture_output=True, text=True, timeout=120)
             if built.returncode:
                 raise Fail("candidate bundle failed: " + built.stderr[-500:])
-        shutil.copytree(REPO / "apps/api/src/browsers/guest", root / "guest")
+        shutil.copytree(api / "src/browsers/guest", root / "guest")
         migrations = root / "drizzle/migrations"
         (migrations / "meta").mkdir(parents=True)
-        for source in (REPO / "apps/api/drizzle/migrations").glob("*.sql"):
+        for source in (api / "drizzle/migrations").glob("*.sql"):
             shutil.copyfile(source, migrations / source.name)
-        shutil.copyfile(REPO / "apps/api/drizzle/migrations/meta/_journal.json", migrations / "meta/_journal.json")
-        shutil.copytree(REPO / "apps/api/migrations", root / "migrations")
+        shutil.copyfile(api / "drizzle/migrations/meta/_journal.json", migrations / "meta/_journal.json")
+        shutil.copytree(api / "migrations", root / "migrations")
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:gz") as tar:
             tar.add(root, arcname=".")
