@@ -5,6 +5,7 @@ import { Platinum } from '@platinum-dev/sdk';
 import { callTool, connectServer, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS } from '../src/server.js';
 import { MAX_TEXT_BYTES } from '../src/output.js';
+import { ERROR_META } from '../src/appTools.js';
 import { normalizeHostname } from '../src/appDomainTools.js';
 
 const AID = 'app_1';
@@ -132,7 +133,7 @@ describe('app tools: volumes and the release command', () => {
       ]);
       for (const [tool, args] of [['app_lifecycle', { action: 'stop' }], ['app_rollback', {}], ['app_delete', {}], ['app_deploy', { wait: true }]] as const) {
         const r = await callTool(client, tool, { app_id: AID, ...args });
-        const data = (r.structuredContent as any).error ?? r.structuredContent;
+        const data = (r as any)._meta?.[ERROR_META] ?? r.structuredContent;
         expect(r.text.includes(MAY)).toBe('release_cmd_may_have_run' in ran);
         expect(data.release_cmd_may_have_run).toBe('release_cmd_may_have_run' in ran ? true : undefined);
       }
