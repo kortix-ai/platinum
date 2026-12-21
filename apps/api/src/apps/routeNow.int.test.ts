@@ -53,6 +53,22 @@ dbTest('a rollback is what the next visit gets, the moment it is live', async ()
   });
 });
 
+dbTest('visitors who ask while the switch is being written do not keep the release before it', async () => {
+  const { __setAppsPauseForTests: pauseAt } = await import('./worker');
+  const a = await rig.create('web:1', 'v1');
+  const v1 = await rig.ended(a.d);
+  await visited(a.slug, async () => {
+    // The URL has moved, and nobody else can see it yet.
+    let seen = 0;
+    pauseAt(async (at) => { if (at === 'switch:moved') { await Bun.sleep(200); if ((await rig.visit(a.slug)).body === `sandbox ${v1.sandbox_id}`) seen++; } });
+    try {
+      const v2 = await live((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+      expect((await rig.visit(a.slug)).body).toBe(`sandbox ${v2.sandbox_id}`);
+      expect(seen).toBe(1);
+    } finally { pauseAt(null); }
+  });
+});
+
 dbTest('a custom domain shows its app\'s first release, the next one and a rollback, each the moment it is live', async () => {
   const { proxySandboxRequest } = await import('../sandboxProxy');
   const host = `www-${rig.slug()}.example.com`;

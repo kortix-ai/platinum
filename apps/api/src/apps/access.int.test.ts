@@ -312,7 +312,7 @@ describe('an open WebSocket', () => {
     const cp = await serveAppSockets();
     const connect = (slug: string, headers?: Record<string, string>) => openAppSocket(cp.port!, slug, headers);
     const told: string[] = [];
-    (await import('./accessChange')).installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: (_channel, m) => { told.push((m as { id: string }).id); } });
+    (await import('./accessChange')).installAccessChangeWake({ onDbWake: () => () => {}, publishDbWake: (channel, m) => { if (channel === 'pt_app_access') told.push((m as { id: string }).id); } });
     const a = await liveApp({});
     const other = await liveApp({});
     try {

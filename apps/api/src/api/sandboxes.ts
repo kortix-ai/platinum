@@ -5164,7 +5164,7 @@ type SandboxRouteVars = { auth: AuthCtx; rootVolumeGrant?: string; volumeGrants?
  * Writes the sandbox's id to the row that owns it, in the transaction that makes the sandbox (apps/platform.ts;
  * no request can set it): both exist, or neither. False = that row wants it no more, and nothing is made.
  */
-export type RecordOwner = (tx: Pick<typeof db, 'update'>, sandboxId: string) => Promise<boolean>;
+export type RecordOwner = (tx: Pick<typeof db, 'select' | 'update'>, sandboxId: string) => Promise<boolean>;
 // How long POST /v1/sandboxes reuses the credit-gate answer it asked for at the
 // start of the request (prod 2026-10-30: the gate is one ~17 ms database round
 // trip, asked twice on every inline-image create).

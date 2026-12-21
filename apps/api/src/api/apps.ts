@@ -27,7 +27,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, mountsOf,
+  AppGone, RestoreRefused, SourceMoving, act, cancelDeploy, cancelPending, commandMayHaveRun, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
   maskSource, mustNotRestore, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, releaseDeletedApp, sameAs, shipEdit, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
@@ -35,14 +35,15 @@ import { MAX_CUSTOM_DOMAINS_PER_APP, dnsInstructionsFor, evictDomainRoute, newVe
 import { SERVING, announceSuspended, checkDns, holderOf, isServing, proven, recordCheck, suspended, type DomainRow } from '../apps/domainChecks';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
-import { carryOut, markLive, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
+import { carryOut, markLive, markRestarting, markUnknown, metricPoints, replace, serving, type Vm } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
 import { Refused, platform } from '../apps/platform';
 import { tooSmall } from '../apps/size';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
 import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
-import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
+import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
+import { vmsOf } from '../apps/vms';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -215,7 +216,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, ...rest } = a;
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, replicas: _replicas, releaseCmd, ...rest } = a;
   return {
     ...rest,
     ...(x.state ? { state: x.state } : {}),
@@ -242,11 +243,6 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
   };
 }
 
-type Health = { health: string; detail: string | null };
-const healthOf = async (ids: string[]): Promise<Map<string, Health>> => new Map(ids.length
-  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, { health: r.health, detail: r.detail }])
-  : []);
-
 /**
  * The state and health of each app that sleeps when idle, from its VM as it is
  * now: the stored state is the last health pass's, and a VM falls asleep or is
@@ -254,7 +250,7 @@ const healthOf = async (ids: string[]): Promise<Map<string, Health>> => new Map(
  */
 async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise<Map<string, { state: AppState; health: string }>> {
   const may = rows.filter((a) => sleepMinutesOf(a) > 0 && !a.stoppedAt && a.currentSandboxId && a.state !== 'deploying'
-    && health.get(a.id)?.health !== 'unhealthy' && !isRestarting(health.get(a.id)?.detail));
+    && health.get(a.id)?.health !== 'unhealthy' && !health.get(a.id)?.restarting);
   if (!may.length) return new Map();
   const vms = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
     .where(and(inArray(sandboxes.id, may.map((a) => a.currentSandboxId!)), isNull(sandboxes.deletedAt))).limit(may.length);
@@ -956,7 +952,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
       // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
-      if (slept && sleepMinutesOf(x.app) === 0) await markRestarting(x.app.id, x.tx);
+      // Who decides about its VMs is made sure of first: that is where it is written.
+      if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
       if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
@@ -1412,13 +1409,15 @@ async function rollbackTarget({ app, tx }: Acting, want: { to_release?: number; 
 // leaves the app where its owner asked for it.
 
 /** Decide `op` on the app and its live release as they are, and write it; the VM is asked after that. */
-async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow, auth: AuthCtx) => Promise<T>): Promise<{ app: AppRow; d: DeploymentRow; auth: AuthCtx; out: T } | Response> {
+async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow, auth: AuthCtx) => Promise<T>): Promise<{ app: AppRow; d: DeploymentRow; vms: Vm[]; auth: AuthCtx; out: T } | Response> {
   const g = gate(c); if (g) return g;
   const { app: found, auth } = await loadApp(c);
   if (!found) return c.json({ error: 'app not found' }, 404);
   const t = await act(found.id, async (x) => {
     const d = await liveRelease(x.app, x.tx);
-    return d && (x.app.currentSandboxId ?? d.siteId) ? { out: await decide(x, d, auth), app: x.app, d, auth } : null;
+    if (!d) return null;
+    const vms = serving(await vmsOf(x.tx, x.app));
+    return { vms, out: await decide(x, d, auth), app: x.app, d, auth };
   });
   if (!t) return c.json({ error: 'the app has no live release yet; deploy it first', code: 'no_release' }, 409);
   await audit(auth, `app.${op}`, found.id, c);
@@ -1435,21 +1434,24 @@ async function stopApp(c: any): Promise<Response> {
   });
   if (t instanceof Response) return t;
   const { app, d, out } = t;
-  // A static site has no VM: its URL answers 503 app-stopped from now on.
-  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'stop', state: await refreshAppState(app.id), sandbox: null, ...await mayHaveRun(out) });
-  await platform.neverWakeOnVisit(d, app.currentSandboxId!);
-  // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
-  const down = await wanted(app.id, d) === 'down';
-  if (down) await takeBackVisit(app.currentSandboxId!);
-  const r = down ? await platform.stopVm(d, app.currentSandboxId!) : null;
+  // A static site has none: its URL answers 503 app-stopped from now on.
+  const stops = await Promise.all(t.vms.map(async ({ sandboxId: vm }) => {
+    await platform.neverWakeOnVisit(d, vm);
+    // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
+    const down = await wanted(app.id, d) === 'down';
+    if (down) await takeBackVisit(vm);
+    return down ? platform.stopVm(d, vm) : null;
+  }));
   const state = await refreshAppState(app.id);
   // Already down; or on its way up, woken just before: stopped as soon as it is.
-  if (r && r.status >= 400) await carryOut(app.id);
-  return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null, ...await mayHaveRun(out) });
+  if (stops.some((r) => r && r.status >= 400)) await carryOut(app.id);
+  // One it was being given beside those is deleted.
+  await makeDue(d.id);
+  return c.json({ id: app.id, op: 'stop', state, sandbox: stops.find((r) => r && r.status < 400)?.body ?? null, ...await mayHaveRun(out) });
 }
 
 /** What the monitor is told of an app its owner wants up. A static site is up already: there is no VM to wait for. */
-const comingUp = ({ app, tx }: Acting, cold = false) => (app.currentSandboxId ? markRestarting(app.id, tx, cold) : markLive(tx, app.id));
+const comingUp = ({ app, tx }: Acting, cold = false) => (app.currentSandboxId ? markRestarting(app.id, tx, cold) : markLive(tx, { id: app.currentDeploymentId!, appId: app.id }, 0));
 
 async function startApp(c: any): Promise<Response> {
   const t = await appOp(c, 'start', async (x, d, auth) => {
@@ -1462,34 +1464,46 @@ async function startApp(c: any): Promise<Response> {
     return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
   });
   if (t instanceof Response) return t;
-  const { app, d, auth, out: { stoppedAt, next } } = t;
+  const { app, d, vms, auth, out: { stoppedAt, next } } = t;
   const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
   if (next) return deploying(next);
-  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null });
+  // A static site has no VM to start: it serves from here on.
+  if (d.siteId) return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null });
   /** Not started after all: stopped as it was, unless anything else was done to the app since this start. */
   const undo = () => act(app.id, async (x) => {
     if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
     await x.save({ stoppedAt });
     await markUnknown(app.id, x.tx);
   });
-  const vm = await platform.vmState(app.currentSandboxId!);
-  if (await wanted(app.id, d) !== 'up') throw movedOn();
-  const r = vm.state === 'running' ? null : await platform.startVm(d, app.currentSandboxId!);
-  if (vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable') {
-    // Its VM is gone: boot the same release again from its template.
+  const starts = await Promise.all(vms.map(async (v) => {
+    const vm = await platform.vmState(v.sandboxId);
+    if (await wanted(app.id, d) !== 'up') throw movedOn();
+    const r = vm.state === 'running' ? null : await platform.startVm(d, v.sandboxId);
+    const gone = vm.state === 'gone' || r?.body?.code === 'sandbox_not_found' || r?.body?.code === 'sandbox_not_startable';
+    return { v, r, gone, failed: !gone && !!r && r.status >= 400 && r.body?.code !== 'in_progress' };
+  }));
+  // Its VM is gone: boot the same release again from its template.
+  if (!vms[0]?.perVm && (!vms.length || starts[0]!.gone)) {
     const again = await rebuild(app.id, d, auth).catch(async (e) => { await undo(); throw e; });
     if (again) return deploying(again);
-  } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
+  } else {
+    for (const { v, gone } of starts) if (gone) await replace(app, d, v);
+    await makeDue(d.id);
+  }
+  const failed = starts.find((s) => s.failed);
+  if (failed && starts.every((s) => s.failed)) {
+    const r = failed.r!;
     await undo();
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
-  return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
+  return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: starts.find((s) => s.r && !s.failed)?.r!.body ?? { id: app.currentSandboxId, state: 'running' } });
 }
 
 /**
  * A cold restart: the VM is stopped without its memory and booted from its
  * disk. A start from the memory a stop keeps brings a crashed or wedged process
  * back exactly as it was. It runs the live release again, not edits saved since.
+ * Of several VMs, one goes down at a time (apps/monitor.ts step).
  */
 async function restartApp(c: any): Promise<Response> {
   const t = await appOp(c, 'restart', async (x, d, auth) => {
@@ -1501,8 +1515,8 @@ async function restartApp(c: any): Promise<Response> {
   const { app, d } = t;
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
   // A static site has no process: it is serving, which is what a restart is asked for.
-  if (!app.currentSandboxId) return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id), sandbox: null });
-  if ((await platform.vmState(app.currentSandboxId!)).state === 'gone') {
+  if (d.siteId) return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id), sandbox: null });
+  if (!t.vms[0]?.perVm && (!t.vms.length || (await platform.vmState(t.vms[0]!.sandboxId)).state === 'gone')) {
     const next = await rebuild(app.id, d, t.auth);
     if (!next) throw movedOn();
     return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);

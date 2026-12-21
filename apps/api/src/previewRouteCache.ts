@@ -164,3 +164,12 @@ export function forgetAppRoute(app: { id: string; slug: string }, now = Date.now
   markForgotten(app.id, now);
   markForgotten(CUSTOM, now);
 }
+
+/** Tells the other control-plane processes; set by apps/accessChange.ts. Unset, or lost, their own second is what bounds it. */
+let tellOthers: (app: { id: string; slug: string }) => void = () => {};
+export const onAppRouteChanged = (f: typeof tellOthers): void => { tellOthers = f; };
+/** What the app's addresses answer changed, and is committed: a release went live, it was stopped, or another of its VMs serves, or can no longer. Forgotten here and everywhere. */
+export function appRouteChanged(app: { id: string; slug: string }): void {
+  forgetAppRoute(app);
+  tellOthers({ id: app.id, slug: app.slug });
+}

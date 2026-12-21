@@ -37,10 +37,10 @@ beforeAll(async () => {
   const { __setAppsPlatformForTests } = await import('./worker');
   const { platform, releaseAuth, releaseVmCreateBody, vmCreateBody } = await import('./platform');
   __setAppsPlatformForTests({
-    createVm: async (app, d, cfg) => {
+    createVm: async (app, d, cfg, v) => {
       sent.set(d.id, { body: vmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
       await beforeCreate();
-      return platform.createVm(app, d, cfg);
+      return platform.createVm(app, d, cfg, v);
     },
     createReleaseVm: async (app, d, cfg) => {
       sentFirst.set(d.id, { body: releaseVmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
@@ -68,13 +68,15 @@ const tag = () => Math.random().toString(36).slice(2, 8);
 async function volume(org: string, fsType: 'sharedfs' | 'block'): Promise<{ id: string; name: string }> {
   const id = `vol_${ulid()}`, name = `${fsType}-${tag()}`;
   await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${id}, ${org}, ${name}, 1, 'available', 'vol', 'vold', ${fsType})`;
-  if (fsType === 'block') {
-    const head = `vc_${ulid()}`;
-    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-             VALUES (${head}, ${id}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
-    await pg`UPDATE volumes SET head_commit_id = ${head}, commit_seq = 1, max_bytes = 1073741824 WHERE id = ${id}`;
-  }
+  if (fsType === 'block') await asBlock(org, id);
   return { id, name };
+}
+/** What a block volume has that a shared one does not: a first version. */
+async function asBlock(org: string, id: string): Promise<void> {
+  const head = `vc_${ulid()}`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${id}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
+  await pg`UPDATE volumes SET fs_type = 'block', head_commit_id = ${head}, commit_seq = 1, max_bytes = 1073741824 WHERE id = ${id}`;
 }
 
 /** /v1/apps as an API key holding these scopes. */
@@ -370,6 +372,8 @@ dbTest('a custom domain changes neither the mounts nor the webhook secret, and d
 
     expect((await rig.call('DELETE', `/${a.id}`)).status).toBe(200);
     await rig.settled(a.id);
+    // The sweep leaves a VM alone whose delete its host has still to carry out.
+    await rig.until('its host to have deleted it', async () => !(await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' AND status IN ('pending', 'in_progress')`).length);
     // A real host says the VM is gone and its mounts end with that. The rig's does not: this is the sweep for one that never did.
     await pg`UPDATE sandboxes SET deleted_at = deleted_at - interval '11 minutes' WHERE id = ${vm}`;
     await (await import('../vol/gc')).reapDeletedSandboxMounts();
@@ -459,18 +463,63 @@ describe('an edit refused late', () => {
   }
 });
 
+/** /v1/sandboxes/:id/volumes, as the org. */
+const onSandbox = async (method: string, vm: string, mount: string, body?: unknown) => {
+  const { sandboxVolumesRoute } = await import('../api/volumes');
+  const { apiOnError } = await import('../apiOnError');
+  const api = new Hono<any>();
+  api.use('*', async (c, next) => { c.set('auth', { orgId: rig.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+  api.route('/', sandboxVolumesRoute as any);
+  api.onError(apiOnError);
+  const r = await api.request(`/${vm}/volumes/${encodeURIComponent(mount)}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  return { status: r.status, body: await r.json().catch(() => null) as any };
+};
+
+dbTest('on several VMs every one mounts all of it at once: shared and written by all, any volume read by all; none by hand', async () => {
+  const { monitorPass } = await import('./monitor');
+  const [data, site, disk] = [await volume(rig.org, 'sharedfs'), await volume(rig.org, 'sharedfs'), await volume(rig.org, 'block')];
+  const volumes = { '/data': { volume: data.id }, '/disk': { volume: disk.id, read_only: true }, '/site': { volume: site.id, read_only: true, subdir: '/public' } };
+  const want = [
+    { volume_id: data.id, mount_path: '/data', sub_path: '', read_only: false, needs_shared: true },
+    { volume_id: disk.id, mount_path: '/disk', sub_path: '', read_only: true, needs_shared: false },
+    { volume_id: site.id, mount_path: '/site', sub_path: 'public', read_only: true, needs_shared: false },
+  ];
+  const a = await rig.create('web:vol-many', 'many', { volumes });
+  expect((await rig.ended(a.d)).status).toBe('live');
+  await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+  await monitorPass();
+  const serving = async () => (await pg`SELECT v.sandbox_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id AND s.state = 'running' AND s.deleted_at IS NULL WHERE v.app_id = ${a.id} AND v.state = 'serving' ORDER BY v.id`).map((v) => v.sandbox_id as string);
+  const three = () => rig.until('three VMs', async () => { const v = await serving(); return v.length === 3 && v; });
+  const vms = await three();
+  for (const vm of vms) expect(await mountsOf(vm)).toEqual(want);
+
+  // Each of them is the app's, not only the first: its mounts are not a caller's to change.
+  for (const vm of vms) for (const r of [await onSandbox('POST', vm, '/more', { volume: disk.id }), await onSandbox('DELETE', vm, '/data')]) expect([r.status, r.body.code]).toEqual([409, 'managed_by_app']);
+
+  // One is lost: the one in its place has them too. A release: all six at once.
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vms[1]!}`;
+  await monitorPass();
+  for (const vm of await rig.until('another in its place', async () => { const v = await serving(); return v.length === 3 && !v.includes(vms[1]!) && v; })) expect(await mountsOf(vm)).toEqual(want);
+  rig.holdBoots = true;
+  const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'many-2' } } })).body.deployment.id;
+  const all = await rig.until('six VMs', async () => { const v = await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${a.id} AND sandbox_id IS NOT NULL AND state <> 'draining'`; return v.length === 6 && v; });
+  rig.holdBoots = false;
+  for (const v of all) expect(await mountsOf(v.sandbox_id)).toEqual(want);
+  expect((await rig.ended(d)).status).toBe('live');
+
+  // Moved to block since: no VM that would write to it is made again, and it is not tried without end.
+  await asBlock(rig.org, data.id);
+  const [lost, ...left] = await three();
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${lost!}`;
+  await monitorPass();
+  const row = await rig.until('the refusal', async () => (await pg`SELECT * FROM app_vms WHERE app_id = ${a.id} AND state = 'starting' AND error IS NOT NULL`)[0]);
+  expect([row.sandbox_id, row.restarts, row.error]).toEqual([null, expect.any(Number), expect.stringContaining('shared')]);
+  expect(row.next_restart_at.getTime()).toBeGreaterThan(Date.now());
+  expect((await serving()).sort()).toEqual(left.sort());
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
+
 describe("an app's VM mounts what its release says", () => {
-  /** /v1/sandboxes/:id/volumes, as the org. */
-  const onSandbox = async (method: string, vm: string, mount: string, body?: unknown) => {
-    const { sandboxVolumesRoute } = await import('../api/volumes');
-    const { apiOnError } = await import('../apiOnError');
-    const api = new Hono<any>();
-    api.use('*', async (c, next) => { c.set('auth', { orgId: rig.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
-    api.route('/', sandboxVolumesRoute as any);
-    api.onError(apiOnError);
-    const r = await api.request(`/${vm}/volumes/${encodeURIComponent(mount)}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    return { status: r.status, body: await r.json().catch(() => null) as any };
-  };
 
   dbTest('nothing is attached to it or taken off it by hand, whatever its metadata says', async () => {
     const sfs = await volume(rig.org, 'sharedfs'), blk = await volume(rig.org, 'block');

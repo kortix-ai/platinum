@@ -13,13 +13,13 @@
 // own VM is made; its step says which part of booting it is in. So it is one of
 // the active statuses, and app_deployments_one_active holds through it.
 //
-// apps is GLOBAL and app_deployments and app_runtime REGIONAL (db/ownership.ts):
+// apps is GLOBAL and app_deployments, app_vms and app_runtime REGIONAL (db/ownership.ts):
 // app writes go through dbGlobal, the others through db.
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { apps, appDeployments, appRuntime } from './schema';
+import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms } from './schema';
 import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
@@ -67,7 +67,9 @@ export type SwitchResult = { ok: true; app: { id: string; slug: string } } | { o
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
  * A static release has no VM: the URL then serves its site (sandboxProxy.ts).
- * It knows nothing of who holds the release: that is the caller's (worker.ts switchOver).
+ * It knows nothing of who holds the release: that is the caller's (worker.ts switchOver). So is forgetting the app's
+ * route (previewRouteCache.ts), once `on` has committed: before that, the next visitor would read, and keep, what
+ * served until now.
  */
 export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string | null; config?: ReleaseConfig | null }, on: Pick<typeof db, 'update' | 'select'> = dbGlobal): Promise<SwitchResult> {
   const c = d.config;
@@ -96,6 +98,8 @@ export function appStateOf(f: {
   /** The live VM's state; null = there is no live release, 'gone' = it had a VM that no longer exists. */
   vm: string | null;
   health: AppHealth;
+  /** Fewer VMs serve than its owner wants. */
+  short?: boolean;
   /** It sleeps when idle (apps.sleep_after_minutes): a stopped VM is then asleep, not down. */
   sleepEnabled?: boolean;
   /** The live release is a static site: it runs with no VM, and never sleeps. */
@@ -106,25 +110,79 @@ export function appStateOf(f: {
   if (f.isStatic) return 'running';
   if (f.vm === null) return f.latest?.status === 'failed' ? 'failed' : 'created';
   if (f.sleepEnabled && f.vm === 'stopped' && f.health !== 'unhealthy') return 'sleeping';
-  return f.vm === 'running' && f.health !== 'unhealthy' ? 'running' : 'degraded';
+  return f.vm === 'running' && f.health !== 'unhealthy' && !f.short ? 'running' : 'degraded';
 }
 
 /**
- * app_runtime.detail while the owner's restart, start or switch to always on is
- * carried out (apps/monitor.ts carryOut): written before the VM is touched, so
- * whatever process looks next goes on with it.
- *   RESTARTING    start it, from its memory if a stop kept one
- *   COLD_RESTART  its memory is to go first: a stop without it, then a start
+ * What is left of a restart its owner asked for, of one VM: a start, or a
+ * switch to always on, is one too. Written before the VM is touched, so
+ * whatever process looks next goes on with it (apps/monitor.ts carryOut).
+ *   cold   its memory is to go first: a stop without it, then a start
+ *   start  start it, from its memory if a stop kept one
+ *   check  it runs again; its next good check ends this. Until then no other
+ *          VM of the app goes down for the same restart
  */
+export type VmRestart = 'cold' | 'start' | 'check';
+/** The first two as app_runtime.detail has them, for an app with one VM (apps/vms.ts). */
 export const RESTARTING = 'restarting';
 export const COLD_RESTART = 'restarting without its memory';
-export const isRestarting = (detail: string | null | undefined): boolean => detail === RESTARTING || detail === COLD_RESTART;
+/** The VM is still to be stopped or started for it. */
+export const isRestarting = (r: VmRestart | null | undefined): boolean => r === 'cold' || r === 'start';
+
+/** How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. */
+export const replicasOf = (a: Pick<AppRow, 'replicas'>, d: Pick<DeploymentRow, 'source'>): number =>
+  (d.source.kind === 'static' ? 0 : Math.min(MAX_REPLICAS, Math.max(1, a.replicas)));
 
 /** The live VM's state as appStateOf reads it. */
 export async function liveVmState(sandboxId: string | null): Promise<string | null> {
   if (!sandboxId) return null;
   const [s] = await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   return !s || s.deletedAt ? 'gone' : s.state;
+}
+
+/** `several`: its VMs each have their own (apps/vms.ts). */
+export type Health = { health: AppHealth; restarting: boolean; several?: boolean };
+const WORST: readonly AppHealth[] = ['unhealthy', 'unknown', 'healthy', 'sleeping'];
+/** What an app's health is, from its VMs' that serve: what its owner asked of one is not carried out yet, else the worst; it sleeps when all of them do. */
+export function healthOfVms(vms: { health: AppHealth; restart: VmRestart | null }[]): Health {
+  const at = vms.find((v) => isRestarting(v.restart)) ?? [...vms].sort((a, b) => WORST.indexOf(a.health) - WORST.indexOf(b.health))[0];
+  return at ? { health: at.health, restarting: isRestarting(at.restart) } : { health: 'unknown', restarting: false };
+}
+/**
+ * Whether app_vms says what serves an app (apps/vms.ts, WHO DECIDES), in a query with apps and app_runtime in it: only
+ * if it knows the live release. One it has no row of was put live by a control plane from before that table.
+ */
+export const byRows = (live: SQL | typeof apps.currentDeploymentId = apps.currentDeploymentId): SQL<boolean> =>
+  sql<boolean>`(COALESCE(${appRuntime.perVm}, false) AND EXISTS (SELECT 1 FROM app_vms w WHERE w.app_id = ${appRuntime.appId} AND w.deployment_id = ${live}))`;
+
+/**
+ * The health of each of these apps: of its VMs, where they each have their own (apps/vms.ts). A static site has none,
+ * though those of the release before it can still be on their way out: its own is with the app.
+ */
+export async function healthOf(appIds: string[]): Promise<Map<string, Health>> {
+  if (!appIds.length) return new Map();
+  const known = await db.select({ appId: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail, perVm: byRows() }).from(appRuntime)
+    .innerJoin(apps, eq(apps.id, appRuntime.appId)).where(inArray(appRuntime.appId, appIds)).limit(appIds.length);
+  const several = known.filter((k) => k.perVm).map((k) => k.appId);
+  const rows = several.length ? await db.select({ appId: appVms.appId, health: appVms.health, restart: appVms.restart }).from(appVms)
+    .where(and(inArray(appVms.appId, several), eq(appVms.state, 'serving'))).orderBy(asc(appVms.createdAt), asc(appVms.id)).limit(several.length * MAX_REPLICAS * 2) : [];
+  return new Map(known.map((k) => [k.appId, k.perVm ? { ...healthOfVms(rows.filter((r) => r.appId === k.appId)), several: true }
+    : { health: k.health, restarting: k.detail === RESTARTING || k.detail === COLD_RESTART }]));
+}
+
+/** The VMs that serve an app, as appStateOf reads them: the state of the one worst off, asleep only when all are. */
+async function servingState(a: AppRow): Promise<{ vm: string | null; short: boolean } & Health> {
+  const { health = 'unknown', restarting = false, several = false } = (await healthOf([a.id])).get(a.id) ?? {};
+  const rows = several ? await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(appVms)
+    .leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).where(and(eq(appVms.appId, a.id), eq(appVms.state, 'serving'), eq(appVms.deploymentId, a.currentDeploymentId ?? ''))) : [];
+  // Of several with none that serves, the one the app's row names is not asked: it does not serve either.
+  const states = !several ? [await liveVmState(a.currentSandboxId)]
+    : rows.length ? rows.map((r) => (!r.state || r.deletedAt ? 'gone' : r.state)) : [a.currentSandboxId ? 'gone' : null];
+  const sleeps = (a.sleepAfterMinutes ?? 0) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
+  return {
+    vm: sleeps.find((x) => x === 'gone') ?? sleeps.find((x) => x !== 'running') ?? sleeps[0]!, health, restarting,
+    short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.replicas),
+  };
 }
 
 /**
@@ -135,18 +193,17 @@ export async function liveVmState(sandboxId: string | null): Promise<string | nu
 export async function refreshAppState(appId: string): Promise<AppState | null> {
   const [a] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
   if (!a) return null;
-  const [[pending], [latest], [rt], vm, [live]] = await Promise.all([
+  const [[pending], [latest], now, [live]] = await Promise.all([
     db.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
     db.select({ status: appDeployments.status }).from(appDeployments)
       .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
-    db.select({ health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(eq(appRuntime.appId, appId)).limit(1),
-    liveVmState(a.currentSandboxId),
+    servingState(a),
     db.select({ siteId: appDeployments.siteId }).from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId ?? '')).limit(1),
   ]);
   const state = appStateOf({
-    stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm, health: rt?.health ?? 'unknown',
-    sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !isRestarting(rt?.detail),
+    stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm: now.vm, health: now.health, short: now.short,
+    sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !now.restarting,
     isStatic: !!live?.siteId,
   });
   if (state !== a.state) {

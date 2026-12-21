@@ -141,6 +141,53 @@ describe('a release command', () => {
     await remove(a.id);
   });
 
+  dbTest('runs once a release, however many VMs the app has or is given, and before any of them is made', async () => {
+    const { monitorPass } = await import('./monitor');
+    const rows = async (id: string) => [...await pg`SELECT v.sandbox_id, v.state, v.deployment_id, s.created_at FROM app_vms v LEFT JOIN sandboxes s ON s.id = v.sandbox_id AND s.deleted_at IS NULL WHERE v.app_id = ${id} ORDER BY v.id`];
+    const three = (id: string, but?: string) => rig.until('three VMs', async () => { const v = await rows(id); return v.length === 3 && v.every((r) => r.state === 'serving' && r.created_at && r.sandbox_id !== but) && v; });
+    const a = await rig.createWithCmd('web:rc-many', 'rc-many', MIGRATE);
+    await rig.ended(a.d);
+    await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+    await monitorPass();
+    const first = await three(a.id);
+    expect(rig.ran).toHaveLength(1); // two more VMs, no other run
+
+    // One lost and made again, all restarted, stopped and started: the same release, already released.
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${first[0]!.sandbox_id}`;
+    await monitorPass();
+    await three(a.id, first[0]!.sandbox_id);
+    for (const op of ['stop', 'start', 'restart']) expect((await rig.call('POST', `/${a.id}/${op}`)).status).toBeLessThan(300);
+    await rig.until('all well', async () => { await monitorPass(); return (await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id} AND health = 'healthy' AND restart IS NULL`).length === 3; });
+    expect([rig.ran.length, (await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).length]).toEqual([1, 1]);
+
+    // A release of three: one run, in a VM that is none of the three, with none of them laid out until it is over.
+    let during: any[] = [];
+    let go: () => void = () => {};
+    rig.releaseCmds.set('*', { until: new Promise<void>((r) => { go = r; }) });
+    const id = await rig.deploy(a.id, 'web:rc-many');
+    await rig.until('the command to run', async () => rig.ran.length === 2);
+    await Bun.sleep(300);
+    during = (await rows(a.id)).filter((r) => r.deployment_id === id);
+    go();
+    const d = await rig.ended(id);
+    expect([d.status, during]).toEqual(['live', []]);
+    const now = await three(a.id);
+    const cmd = rig.ran[1]!.sandboxId;
+    expect(now.map((r) => r.sandbox_id)).not.toContain(cmd);
+    const made = (await vm(cmd)).created_at.getTime();
+    for (const r of now) expect(r.created_at.getTime()).toBeGreaterThan(made);
+    expect(rig.ran).toHaveLength(2);
+
+    // It fails: the three that serve stay, and none of the new release is ever made.
+    rig.releaseCmds.set('*', { exit: 1 });
+    const bad = await rig.ended(await rig.deploy(a.id, 'web:rc-many'));
+    expect([bad.status, bad.error.code, bad.sandbox_id]).toEqual(['failed', 'release_failed', null]);
+    await rig.settled(a.id);
+    expect((await three(a.id)).map((r) => r.sandbox_id)).toEqual(now.map((r) => r.sandbox_id));
+    expect(await pg`SELECT 1 FROM app_vms WHERE deployment_id = ${bad.id}`).toHaveLength(0);
+    await remove(a.id);
+  });
+
   // The app's VM next to the command's: both write the same volume.
   dbTest('the release boots only once the command\'s VM has ended on its host, however often its delete fails; the command runs once', async () => {
     const { platform } = await import('./platform');
@@ -152,9 +199,9 @@ describe('a release command', () => {
         if (rig.ran.some((r) => r.sandboxId === id) && refused++ < 3) throw new Error('the host is away');
         return platform.deleteVm(d, id);
       },
-      createVm: async (app, d, cfg) => {
+      createVm: async (app, d, cfg, v) => {
         beside.push((await pg`SELECT state FROM sandboxes WHERE id = ${rig.ran[0]!.sandboxId}`)[0]!.state);
-        return platform.createVm(app, d, cfg);
+        return platform.createVm(app, d, cfg, v);
       },
     });
     const a = await rig.createWithCmd('web:rc-left', 'rc-left', MIGRATE);

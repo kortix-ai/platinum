@@ -8,12 +8,12 @@ import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { sandboxes, templates } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
-import { forgetAppRoute } from '../previewRouteCache';
+import { appRouteChanged, forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
 import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
-import { apps, appCustomDomains, appDeployments, appRuntime } from './schema';
+import { apps, appCustomDomains, appDeployments, appRuntime, appVms } from './schema';
 import type { AuthCtx } from '../auth';
 import { admitAppVolumes } from './volumes';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
@@ -25,6 +25,17 @@ export const DRAIN_MS = 60_000;
 export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 /** One writer at a time on an app's releases, across control planes. */
 export const lockApp = (tx: Tx, appId: string) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`app-deploy:${appId}`}))`);
+
+/**
+ * Release `d` as the worker that read it still holds it: its lease not over, in
+ * the same status, its VMs not given back since. Read FOR UPDATE it stays so until
+ * the transaction ends: a cancel waits, and no other worker takes it.
+ */
+export const heldAs = (d: DeploymentRow): SQL => and(
+  eq(appDeployments.id, d.id), eq(appDeployments.leaseOwner, d.leaseOwner ?? ''), eq(appDeployments.status, d.status),
+  sql`${appDeployments.leaseExpiresAt} > clock_timestamp()`,
+  // A static release never had one to give back, and says so from the start.
+  d.vmRetiredAt === null ? isNull(appDeployments.vmRetiredAt) : undefined)!;
 
 /** Wakes the worker in this process; set by apps/worker.ts (which imports this file). */
 let wake: () => void = () => {};
@@ -212,7 +223,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, mak
       });
       if (wrote[0]) {
         // Its address may answer something else now: the next request here asks.
-        forgetAppRoute(wrote[0]);
+        appRouteChanged(wrote[0]);
         await afterwards(appId);
       }
       return out;
@@ -256,6 +267,12 @@ export const wanted = async (appId: string, d: DeploymentRow): Promise<'up' | 'd
   const app = await asItIs(appId);
   return app?.currentDeploymentId !== d.id ? null : app.stoppedAt ? 'down' : 'up';
 };
+
+/** Have the deploy worker look at a live release's VMs (apps/worker.ts tend). */
+export async function makeDue(deploymentId: string): Promise<void> {
+  await db.update(appDeployments).set({ runAt: sql`now()`, attempts: 0 }).where(and(eq(appDeployments.id, deploymentId), eq(appDeployments.status, 'live')));
+  wake();
+}
 
 /** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
 export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
@@ -302,6 +319,7 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
     templateId: o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
   }).returning();
+  if (adopted) await tx.update(appVms).set({ deploymentId: d!.id, state: 'checking', stateAt: sql`now()`, drainUntil: null }).where(eq(appVms.sandboxId, adopted));
   return d!;
 }
 
@@ -345,6 +363,11 @@ async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
     sql`${appDeployments.runAt} > now() + interval '2 seconds'`, isNull(appDeployments.leaseOwner),
   )).for('update').limit(1);
   if (!d?.sandboxId) return null;
+  // Of several VMs none is taken back: the rest would have to be made anyway. Nor is one whose
+  // drain is over: its delete was sent, whether or not that worked.
+  const rows = await tx.select({ sandboxId: appVms.sandboxId, drains: sql<boolean>`${appVms.drainUntil} > now() + interval '2 seconds'` })
+    .from(appVms).where(eq(appVms.deploymentId, deploymentId)).for('update');
+  if (rows.length > 1 || (rows[0] && (rows[0].sandboxId !== d.sandboxId || !rows[0].drains))) return null;
   // Always on until it is live again, as a VM a deploy boots is (platform.ts
   // createVm): asleep before its health check, it would fail the rollback.
   const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
@@ -423,11 +446,11 @@ export async function liveRelease(a: AppRow, ex: Tx | typeof db = db): Promise<D
   const [d] = await ex.select().from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
   return d ?? null;
 }
-async function newestRelease(appId: string, ex: Tx, only?: SQL): Promise<DeploymentRow | null> {
+async function newestRelease(appId: string, ex: Tx | typeof db, only?: SQL): Promise<DeploymentRow | null> {
   const [d] = await ex.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), only)).orderBy(desc(appDeployments.seq)).limit(1);
   return d ?? null;
 }
-export const pendingRelease = (appId: string, ex: Tx) => newestRelease(appId, ex, inArray(appDeployments.status, PENDING as string[]));
+export const pendingRelease = (appId: string, ex: Tx | typeof db) => newestRelease(appId, ex, inArray(appDeployments.status, PENDING as string[]));
 
 /** The app's newest release that is queued or running, else the live one, else its newest. */
 const baseRelease = async (a: AppRow, ex: Tx): Promise<DeploymentRow | null> =>

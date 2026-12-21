@@ -32,26 +32,27 @@
 // (apps/siteUpload.ts), unless the app has one from that upload, and switches.
 // It gives the site back as another gives back its template: when no release
 // that can still be rolled back to needs it.
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
-import { forgetAppRoute } from '../previewRouteCache';
 import { recheckDomains } from './domainChecks';
-import { DRAIN_MS, RestoreRefused, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
+import { DRAIN_MS, RestoreRefused, heldAs, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp } from './deploys';
+import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
-import { appDeploymentLogs, appDeployments, apps } from './schema';
-import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
+import { appDeploymentLogs, appDeployments, appVms, apps } from './schema';
+import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
-import { markLive } from './monitor';
+import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
+import { drain, drainsOf, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
 
 export const TUNING = {
   leaseMs: 60_000,
@@ -78,6 +79,8 @@ export const TUNING = {
   keepReleases: 10,
   /** Releases whose log is kept, per app. */
   keepLogs: 50,
+  /** A row of app_vms no release answers for is left alone this long: whoever ended the release may still see to it. */
+  orphanMs: 5 * 60_000,
   /** Releases whose row is kept, per app. Older ones that hold nothing are deleted. */
   keepDeployments: 200,
   /** A release that holds nothing is deleted this long after it was made, however few the app has. */
@@ -128,16 +131,16 @@ class Claim {
     return !!row;
   }
   /**
-   * Write down something this release made, whatever happened to it meanwhile.
+   * Write down the template this release made, whatever happened to it meanwhile.
    * A create can finish long after its worker lost the claim, when the release
    * has been cancelled, given back and even deleted. Deleted, it is put back as
    * a cancelled one that is due: what was made is then found and deleted like
    * any other release's, for as many tries as that takes.
    */
-  async made(what: { templateId?: string; sandboxId?: string }): Promise<void> {
+  async made(what: { templateId: string }): Promise<void> {
     // Due again, and held again, even if it was already given back as empty.
     const held = {
-      ...what, runAt: sql`now()`, ...(what.sandboxId ? { vmRetiredAt: null } : {}), ...(what.templateId ? { templateDeletedAt: null } : {}),
+      ...what, runAt: sql`now()`, templateDeletedAt: null,
     };
     const record = () => db.update(appDeployments).set(held).where(eq(appDeployments.id, this.d.id)).returning({ at: sql<string>`now()::text` });
     const [row] = await record();
@@ -153,6 +156,16 @@ class Claim {
     }
     this.at = row.at;
     Object.assign(this.d, what);
+  }
+  /**
+   * The release as it is, kept so until `tx` ends. Whatever adds a VM to it,
+   * gives one up or deletes one asks this first: a worker can stall past its
+   * lease anywhere, and another has ended the release, or its VM serves, since.
+   */
+  async hold(tx: Tx): Promise<DeploymentRow> {
+    const [row] = await tx.select().from(appDeployments).where(heldAs(this.d)).for('update');
+    if (!row) throw new NotOurs();
+    return row;
   }
   /**
    * The release is still this claim's to run: not cancelled, nor another's by
@@ -203,21 +216,15 @@ class Claim {
     this.d = row;
   }
   /**
-   * Do this only if the release is still this claim's, in the status last read,
-   * and hold it as such: until this is done nobody can claim it, end it or give
-   * back its VM, and nothing else is decided about the app. Its lock comes
-   * first, as in every action on an app (deploys.ts act).
+   * Do this only if the release is still this claim's, and hold it as such:
+   * until this is done nobody can claim it, end it or give back its VMs, and
+   * nothing else is decided about the app. Its lock comes first, as in every
+   * action on an app (deploys.ts act).
    */
-  async whileOurs<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  async whileOurs<T>(work: (tx: Tx, d: DeploymentRow) => Promise<T>): Promise<T> {
     return db.transaction(async (tx) => {
       await lockApp(tx, this.d.appId);
-      // Not now(): that is when the transaction began, before it waited for the lock.
-      const [ours] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(and(
-        eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
-        sql`${appDeployments.leaseExpiresAt} > clock_timestamp()`,
-      )).for('update').limit(1);
-      if (!ours) throw new NotOurs();
-      return work(tx);
+      return work(tx, await this.hold(tx));
     });
   }
   async renew(): Promise<void> {
@@ -304,8 +311,9 @@ async function step(c: Claim): Promise<Next> {
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
-    case 'booting': return boot(c, app);
-    case 'checking': return c.d.switchingAt ? switchOver(c, app) : check(c, app);
+    case 'booting': return bringUp(c, app);
+    case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUp(c, app);
+    case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
     default: return giveBack(c, app);
   }
 }
@@ -461,44 +469,25 @@ export function buildFailure(logs: string): string {
   return why ? why.slice(0, 500) : 'the build failed without any output';
 }
 
-async function boot(c: Claim, app: AppRow): Promise<Next> {
-  if (stepOf(c.d, 'release')?.status === 'running') return release(c, app);
-  if (c.d.releaseSandboxId) {
-    let ended = false, why = 'its host has not said that it ended';
-    try { ended = await endReleaseVm(c); }
-    catch (e: any) { why = e?.message ?? String(e); }
-    if (!ended && since(c.d, 'boot') <= TUNING.releaseVmEndMaxMs) return TUNING.pollMs;
-    if (!ended) {
-      return end(c, 'failed', {
-        code: 'boot_failed', message: `the release command finished, but its VM could not be ended: ${why}`,
-        hint: 'The app is not started beside it. Deploy again in a few minutes; that runs the command again.',
-      });
-    }
-    await c.write({ releaseSandboxId: null });
+/**
+ * What comes before the first of a release's VMs, once a release however many it
+ * has: its command, and the end of the VM that ran it. Null = that is over.
+ */
+async function releaseFirst(c: Claim, app: AppRow): Promise<{ next: Next } | null> {
+  if (stepOf(c.d, 'release')?.status === 'running') return { next: await release(c, app) };
+  if (!c.d.releaseSandboxId) return null;
+  let ended = false, why = 'its host has not said that it ended';
+  try { ended = await endReleaseVm(c); }
+  catch (e: any) { why = e?.message ?? String(e); }
+  if (!ended && since(c.d, 'boot') <= TUNING.releaseVmEndMaxMs) return { next: TUNING.pollMs };
+  if (!ended) {
+    return { next: await end(c, 'failed', {
+      code: 'boot_failed', message: `the release command finished, but its VM could not be ended: ${why}`,
+      hint: 'The app is not started beside it. Deploy again in a few minutes; that runs the command again.',
+    }) };
   }
-  const late = since(c.d, 'boot') > TUNING.bootMaxMs;
-  if (!c.d.sandboxId) {
-    let sandboxId: string;
-    try { sandboxId = await on.createVm(app, c.d, releaseConfig(c.d, app)); }
-    catch (e) {
-      if (e instanceof VmNotWanted) throw new NotOurs();
-      // No capacity for this long: say so, rather than wait without end.
-      if (e instanceof NotYet && late) return end(c, 'failed', { code: 'boot_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' });
-      throw e;
-    }
-    await pause('boot:created', c.d);
-    await c.made({ sandboxId });
-    await pause('boot:saved', c.d);
-  }
-  const vm = await on.vmState(c.d.sandboxId!);
-  if (vm.state === 'running') {
-    await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
-    return 0;
-  }
-  if (late || !['provisioning', 'starting'].includes(vm.state)) {
-    return end(c, 'failed', { code: 'boot_failed', message: vm.error || (late ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) });
-  }
-  return TUNING.pollMs / 2;
+  await c.write({ releaseSandboxId: null });
+  return null;
 }
 
 /**
@@ -601,51 +590,265 @@ export function healthHint(seen: { kind: string; status?: number }, cfg: { port:
   return 'The app is up but answers with an error. Its own log is below the build log.';
 }
 
-async function check(c: Claim, app: AppRow): Promise<Next> {
-  const cfg = releaseConfig(c.d, app);
-  const seen = await on.probe(c.d.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
-  await pause('health:probed', c.d);
-  if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) {
-    // From here a cancel is refused: the URL is about to move.
-    await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
-    return switchOver(c, app);
+/** `printed`: what the app itself said, for the release's log. */
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string };
+/** One VM after a look at it: what it came to, or why it will not serve. */
+type Look = { v: VmRow } | { v: VmRow; failed: Failure };
+
+/**
+ * One step of one VM: make it, see that it runs, ask it for its health path.
+ * Throws what makes it impossible now (NotYet), or for good (Refused).
+ */
+async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Promise<Look> {
+  // Since this began: for a try that had to wait for its turn, since that came.
+  const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
+  const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
+  if (v.state === 'starting') {
+    const late = () => spent() > TUNING.bootMaxMs;
+    if (!v.sandboxId) {
+      let sandboxId: string;
+      await pause('vm:asked', c.d);
+      try { sandboxId = await on.createVm(app, c.d, cfg, v); }
+      catch (e) {
+        // No capacity for this long: say so, rather than wait without end.
+        if (e instanceof NotYet && late()) return { v, failed: { code: 'boot_failed', message: e.message, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' } };
+        throw e;
+      }
+      await pause('boot:created', c.d);
+      // Written with the VM, but for one a control plane from before app_vms made.
+      v = await to({ sandboxId, stateAt: sql`now()` });
+      await pause('boot:saved', c.d);
+    }
+    const vm = await on.vmState(v.sandboxId!);
+    if (vm.state === 'running') return { v: await to({ state: 'checking' }) };
+    if (late() || !['provisioning', 'starting'].includes(vm.state)) {
+      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) } };
+    }
+    return { v };
   }
-  const vm = await on.vmState(c.d.sandboxId!);
-  if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
-  if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
-  const printed = await on.appLog(c.d.sandboxId!);
+  if (v.state !== 'checking') {
+    // It passed, and waits for the release's others: only one that is still up will do.
+    const vm = v.state === 'ready' ? await on.vmState(v.sandboxId!) : null;
+    return vm && vm.state !== 'running' ? { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped before the release was switched to (${vm.state})` } } : { v };
+  }
+  const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: cfg.health_path, host: appAuthority(app.slug) });
+  await pause('health:probed', c.d);
+  if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
+  const vm = await on.vmState(v.sandboxId!);
+  if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
+  if (spent() < TUNING.healthMaxMs) return { v };
+  const printed = await on.appLog(v.sandboxId!);
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
-  return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) },
-    (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+  return { v, failed: { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg), printed } };
 }
 
+/** Bring up every VM of a release on its way, beside those that serve. It switches once all of them passed; one that cannot ends it. */
+async function bringUp(c: Claim, app: AppRow): Promise<Next> {
+  if (c.d.status === 'booting') { const first = await releaseFirst(c, app); if (first) return first.next; }
+  const cfg = releaseConfig(c.d, app);
+  await pause('boot:begun', c.d);
+  const rows = await withVms(app.id, async (tx, a) => layOut(tx, a, await c.hold(tx), TUNING.drainMs));
+  if (!rows) throw new NotOurs();
+  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v)));
+  const thrown = looks.flatMap((l) => (l.status === 'rejected' ? [l.reason] : []));
+  const done = looks.flatMap((l) => (l.status === 'fulfilled' ? [l.value] : []));
+  if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
+  const failed = done.find((l) => 'failed' in l);
+  if (failed && 'failed' in failed) {
+    const { printed, ...why } = failed.failed;
+    return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+  }
+  if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
+  if (c.d.status === 'booting') {
+    if (done.some((l) => l.v.state === 'starting')) return TUNING.pollMs / 2;
+    await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
+    return 0;
+  }
+  if (done.some((l) => l.v.state !== 'ready')) return TUNING.pollMs;
+  // From here a cancel is refused: the URL is about to move.
+  await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
+  return switchOver(c, app);
+}
+
+/**
+ * The switch. What serves is app_vms: the new release's VMs do and the others
+ * drain, in one statement with everything that says so. The app's row moves
+ * with them, first, because it is where a deleted or stopped app and a newer
+ * release refuse it. Where that row is in another database it is committed
+ * just before the rest: until the rest is, what served still does, and the next
+ * try finishes it.
+ */
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
-  // Where apps is another database's, the move commits there while the release is still held here.
-  const r = await c.whileOurs((tx) => switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx));
-  if (!r.ok) {
-    return r.reason === 'newer_live' ? end(c, 'superseded', null)
-      : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
-  }
-  forgetAppRoute(r.app);
-  await pause('switch:moved', c.d);
-  // The URL has moved. Nothing below may call this release failed: an error is
-  // retried, and every part can run twice.
-  await db.transaction(async (tx) => {
-    await lockApp(tx, app.id);
+  const r = await c.whileOurs(async (tx) => {
+    // Another control plane may have booted its VM, or checked it, and known nothing of the row.
+    const now = await appOf(c.d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
+    if (now && !now.deletedAt) await vmsOf(tx, now, TUNING.drainMs);
+    const mine = await tx.select().from(appVms).where(and(eq(appVms.deploymentId, c.d.id), inArray(appVms.state, ['ready', 'serving']))).orderBy(asc(appVms.createdAt), asc(appVms.id));
+    const [first] = mine;
+    if (!first && c.d.source.kind !== 'static') return { ok: false as const, reason: 'gone' as const };
+    const r = await switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: first?.sandboxId ?? null, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
+    if (!r.ok) return r;
+    await pause('switch:moved', c.d);
     // Whatever else was live was replaced by this, however many switches ago.
-    // Its VM keeps serving the requests it has until the drain ends.
     await tx.update(appDeployments).set({ status: 'superseded', runAt: later(TUNING.drainMs), attempts: 0 })
       .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'live'), ne(appDeployments.id, c.d.id)));
     const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
     if (!row) throw new NotOurs();
-    await markLive(tx, app.id);
+    // Their VMs keep serving the requests they have until the drain ends. One that a release still waiting has taken
+    // over, to go back to what the app ran before, was not replaced by this: it is that one's to switch to.
+    await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
+      AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, TUNING.drainMs);
+    await markLive(tx, c.d, mine.length);
     c.d = row;
+    return r;
   });
+  if (!r.ok) {
+    return r.reason === 'newer_live' ? end(c, 'superseded', null)
+      : end(c, 'cancelled', { code: 'cancelled', message: r.reason === 'gone' ? 'its VMs were deleted' : `the app was ${r.reason}` });
+  }
+  appRouteChanged(r.app);
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
-  return null;
+  // The count may have changed while it was on its way.
+  return tend(c, app);
+}
+
+/**
+ * The live release's VMs, brought to what the app wants: missing ones are made
+ * and checked, those too many or replaced are deleted once they have drained.
+ * A VM that cannot be made is tried again as often as a recovery is
+ * (apps/monitor.ts) and no more; the others serve on. While another release is
+ * on its way nothing is added: that one brings its own.
+ */
+async function tend(c: Claim, app: AppRow): Promise<Next> {
+  const cfg = releaseConfig(c.d, app);
+  let told: string | null = null;
+  const rows = await withVms(app.id, async (tx, a) => {
+    const d = await c.hold(tx);
+    // First what serves, as the app's row has it: nothing below may take the VM the URL points at for one still on its way.
+    await vmsOf(tx, a, TUNING.drainMs);
+    const live = a.currentDeploymentId === d.id;
+    if (live) await drain(tx, sql`${appVms.appId} = ${a.id} AND ${orphansOf(d.id)}`, 0);
+    // Stopped while it was given more: what does not serve yet is made again by the next start.
+    if (live && a.stoppedAt) await drain(tx, sql`${appVms.deploymentId} = ${d.id} AND ${appVms.state} <> 'serving'`, 0);
+    if (live && !a.stoppedAt && !await pendingRelease(a.id, tx)) {
+      try { await layOut(tx, a, d, TUNING.drainMs); } catch (e) { if (!(e instanceof Refused)) throw e; told = e.message; }
+      await repoint(tx, a);
+      return rowsOf(tx, a.id, sql`(${appVms.state} <> 'draining' OR (${drainsOf(c.d.id)}))`);
+    }
+    return rowsOf(tx, a.id, drainsOf(c.d.id));
+  });
+  if (!rows) return 0; // deleted meanwhile
+  if (told) console.warn(`[apps] ${app.id}: ${told}`);
+  const now = Date.now();
+  const wait: number[] = told ? [5 * 60_000] : [];
+  const going = rows.filter((v) => v.state === 'draining');
+  await Promise.all(going.map(async (v) => {
+    const left = (v.drainUntil?.getTime() ?? 0) - now;
+    if (left > 0) return void wait.push(left);
+    if (!await discard(c, v)) wait.push(backoffMs(v.deleteFailures) / 4);
+    // It may have been the last the rows had to decide about (vms.ts layOut).
+    else if (v.perVm) wait.push(0);
+  }));
+  let came = false;
+  const looks = await Promise.allSettled(rows.filter((v) => v.deploymentId === c.d.id && (v.state === 'starting' || v.state === 'checking' || v.state === 'ready')).map(async (v) => {
+    if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
+    if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
+    let look: Look;
+    try { look = await advance(c, app, cfg, v); }
+    catch (e) {
+      if (e instanceof VmNotWanted) return void wait.push(TUNING.pollMs);
+      if (e instanceof NotYet) { await setVm(v, { error: storable(e.message, c.d) }); return void wait.push(e.retryMs); }
+      if (!(e instanceof Refused)) throw e;
+      look = { v, failed: { code: e.code, message: e.message } };
+    }
+    if ('failed' in look) { wait.push(await again(c, look.v, look.failed.message)); return; }
+    if (look.v.state === 'ready') came = await serve(c, look.v) || came;
+    wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
+  }));
+  const broke = looks.find((l) => l.status === 'rejected');
+  if (broke) throw broke.reason;
+  if (came || going.length) await refreshAppState(app.id);
+  return wait.length ? Math.max(0, Math.min(...wait)) : null;
+}
+
+/** A VM of the live release passed its check: it serves, if it is still wanted. */
+async function serve(c: Claim, v: VmRow): Promise<boolean> {
+  return !!await withVms(v.appId, async (tx, a) => {
+    await c.hold(tx);
+    if (a.currentDeploymentId !== v.deploymentId || a.stoppedAt) return false;
+    if (!await setVm(v, { state: 'serving', health: 'healthy', healthySince: new Date(), checkedAt: new Date(), unhealthySince: null, detail: null, error: null }, tx)) return false;
+    await repoint(tx, a);
+    return true;
+  });
+}
+
+/** A VM of the live release did not come up: another is tried in its place, after a wait that grows. How long that is. */
+async function again(c: Claim, v: VmRow, said: string): Promise<number> {
+  const why = storable(said, c.d), ms = backoffMs(v.restarts);
+  const next = { restarts: v.restarts + 1, nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
+  const done = await withVms(v.appId, async (tx) => {
+    await c.hold(tx);
+    return v.sandboxId ? replaceVm(tx, v, next) : !!await setVm(v, next, tx);
+  });
+  if (!done) return TUNING.pollMs;
+  console.warn(`[apps] ${v.appId}: a VM did not come up (${v.restarts + 1}/${HEALTH.maxRecoveries}): ${why}`);
+  return v.sandboxId ? 0 : ms; // the VM given up is there to be deleted
+}
+
+/** Delete a draining row's VM, then the row. False = not yet: the row stays, and says why and how often. */
+async function discard(c: Claim, v: VmRow): Promise<boolean> {
+  await db.transaction((tx) => c.hold(tx));
+  try { if (v.sandboxId) await on.deleteVm(c.d, v.sandboxId); }
+  catch (e: any) {
+    await setVm(v, { deleteFailures: v.deleteFailures + 1, error: storable(String(e?.message ?? e).slice(0, 500), c.d) });
+    console.warn(`[apps] ${v.appId}: ${e?.message ?? e}`);
+    return false;
+  }
+  await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining')));
+  return true;
+}
+
+/**
+ * Rows whose release gave its VM back, or is gone, with nobody left to look at them: a control plane from before app_vms
+ * ended a release this one had booted, or deleted an app. Their VMs are deleted, if they are still there, and the rows
+ * then. A live app's own worker does this for what drains there (tend). One that cannot be deleted now is as if it were
+ * new, and comes after all the others: it never keeps them waiting. Returns the rows deleted.
+ */
+export async function sweepVms(limit = 50): Promise<number> {
+  const left = await db.select({ v: appVms, d: appDeployments, orgId: apps.orgId }).from(appVms).innerJoin(apps, eq(apps.id, appVms.appId)).leftJoin(appDeployments, eq(appDeployments.id, appVms.deploymentId))
+    .where(and(or(isNull(appDeployments.id), isNotNull(appDeployments.vmRetiredAt)), sql`${appVms.stateAt} < ${later(-TUNING.orphanMs)}`)).orderBy(asc(appVms.stateAt)).limit(limit);
+  let gone = 0;
+  const putOff = (v: VmRow['id'], failed?: string) => db.update(appVms)
+    .set({ stateAt: sql`now()`, ...(failed === undefined ? {} : { deleteFailures: sql`${appVms.deleteFailures} + 1`, error: failed }) }).where(eq(appVms.id, v));
+  for (const { v, d, orgId } of left) {
+    try {
+      const go = await db.transaction(async (tx) => {
+        await lockApp(tx, v.appId);
+        const [app] = await (GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx).select().from(apps).where(eq(apps.id, v.appId)).limit(1);
+        // First whoever took its VM over since: that is a release of its own (vms.ts).
+        if (app && !app.deletedAt) await vmsOf(tx, app, TUNING.drainMs);
+        const [still] = await tx.select({ retired: sql<boolean>`${appDeployments.id} IS NULL OR ${appDeployments.vmRetiredAt} IS NOT NULL`, vm: appVms.sandboxId, state: appVms.state }).from(appVms)
+          .leftJoin(appDeployments, eq(appDeployments.id, appVms.deploymentId)).where(eq(appVms.id, v.id)).limit(1);
+        // Never the VM the URL points at, whatever its row says.
+        if (!still?.retired) return null;
+        if (app && !app.deletedAt && still.vm && still.vm === app.currentSandboxId) return false;
+        if (still.state !== 'draining') await drain(tx, sql`${appVms.id} = ${v.id}`, 0);
+        return true;
+      });
+      if (go === false) await putOff(v.id);
+      if (!go) continue;
+      if (v.sandboxId) await on.deleteVm(d ?? { orgId, createdBy: null, config: null }, v.sandboxId);
+      gone += (await db.delete(appVms).where(and(eq(appVms.id, v.id), eq(appVms.state, 'draining'))).returning({ id: appVms.id })).length;
+    } catch (e: any) {
+      const why = String(e?.message ?? e).slice(0, 500);
+      console.warn(`[apps] ${v.appId}: a VM no release has could not be deleted: ${why}`);
+      await putOff(v.id, d ? storable(why, d) : why).catch(() => {});
+    }
+  }
+  return gone;
 }
 
 /** Most of an error's message kept, in bytes. */
@@ -679,7 +882,17 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   // wrote is then not what was looked at: nothing is written off, the release is
   // still due, and the next try reads it again.
   if (!d.vmRetiredAt) {
-    const id = d.sandboxId ?? await on.findVm(d);
+    // From here none of its VMs can still be made: a create writes to a row that is starting.
+    await db.transaction(async (tx) => { await c.hold(tx); await drain(tx, sql`${appVms.deploymentId} = ${d.id}`, 0); });
+    const mine = await rowsOf(db, app.id, eq(appVms.deploymentId, d.id));
+    const gone = await Promise.all(mine.map(async (v) => {
+      // Never the VM the URL points at, whatever its row says.
+      if (v.sandboxId && v.sandboxId === app.currentSandboxId && !app.deletedAt) return (await db.delete(appVms).where(eq(appVms.id, v.id))) && true;
+      return discard(c, v);
+    }));
+    if (gone.includes(false)) throw new Error('a VM could not be deleted');
+    // One from before app_vms.
+    const id = d.sandboxId && mine.some((v) => v.sandboxId === d.sandboxId) ? null : d.sandboxId ?? await on.findVm(d);
     // Never the VM the URL points at, whatever this row says.
     if (id && (id !== app.currentSandboxId || app.deletedAt)) await on.deleteVm(d, id);
     await c.write({ vmRetiredAt: new Date(), ...(id && !d.sandboxId ? { sandboxId: id } : {}) },
@@ -1047,7 +1260,7 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
     if (!cfgBool(K.APPS_ENABLED)) return;
     kickApps();
     if (minute) {
-      void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
+      void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => sweepVms()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
     }
     if (hour) {
       const failed = (what: string) => (e: any) => { if (!(e instanceof NoSiteStorage)) console.warn(`[apps] sweep of static ${what}: ${e?.message ?? e}`); };

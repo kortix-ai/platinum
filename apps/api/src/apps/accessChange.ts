@@ -1,5 +1,5 @@
-// A change to who may open an app, or to a custom domain it is reached by, on
-// every control-plane process.
+// A change to who may open an app, to what serves it, or to a custom domain it
+// is reached by, on every control-plane process.
 //
 // The process that took the change drops the cached route and closes the sockets
 // it holds (sandboxProxy.ts evictAppRoute, evictCustomDomainRoute). Any other one (the other
@@ -10,9 +10,12 @@
 // (APP_ACCESS_SWEEP), and that is what bounds how long an old one can live.
 import type * as DbWake from '../dbWake';
 import { evictAppRoute, evictCustomDomainRoute, refreshAppAccess, refreshCustomDomain } from '../sandboxProxy';
+import { forgetAppRoute, onAppRouteChanged } from '../previewRouteCache';
 import { registerDomainRouteEvictor } from './domains';
 
 const CHANNEL = 'pt_app_access';
+/** What serves an app changed, and nothing about who may open it: its sockets stay as they are. */
+const ROUTE_CHANNEL = 'pt_app_route';
 /** Tells the other processes; unset until installAccessChangeWake (server.ts), and then only the sweep covers them. */
 let tell: typeof DbWake.publishDbWake | null = null;
 
@@ -31,6 +34,11 @@ registerDomainRouteEvictor((hostname, appId) => {
 /** Tell other processes of changes made here, and hear theirs. Handed dbWake.ts, so that the routes do not load a listener. */
 export function installAccessChangeWake(wake: Pick<typeof DbWake, 'onDbWake' | 'publishDbWake'>): void {
   tell = wake.publishDbWake;
+  onAppRouteChanged((app) => tell?.(ROUTE_CHANNEL, app));
+  wake.onDbWake(ROUTE_CHANNEL, (m) => {
+    const { id, slug } = (m ?? {}) as { id?: unknown; slug?: unknown };
+    if (typeof id === 'string' && typeof slug === 'string') forgetAppRoute({ id, slug });
+  });
   wake.onDbWake(CHANNEL, (m) => {
     const { id, slug, hostname } = (m ?? {}) as { id?: unknown; slug?: unknown; hostname?: unknown };
     if (typeof hostname === 'string') {

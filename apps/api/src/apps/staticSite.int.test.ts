@@ -394,6 +394,63 @@ describe('a static site', () => {
     await remove(a.id);
   });
 
+  dbTest('has no VM however many its app wants, and whoever looks after it makes none', async () => {
+    const { monitorPass } = await import('./monitor');
+    const { makeDue } = await import('./deploys');
+    const a = await create(files({ 'index.html': 'home' }));
+    expect((await rig.ended(a.d)).status).toBe('live');
+    await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+    const none = async () => {
+      for (let i = 0; i < 3; i++) { await monitorPass(); await makeDue(a.d); await Bun.sleep(150); }
+      expect([await rig.vms(), (await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id}`).length, (await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).length]).toEqual([[], 0, 1]);
+    };
+    await none();
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
+    expect((await rig.call('POST', `/${a.id}/restart`)).body).toMatchObject({ state: 'running', sandbox: null });
+    expect((await rig.call('POST', `/${a.id}/stop`)).body).toMatchObject({ state: 'stopped', sandbox: null });
+    expect((await rig.visit(a.slug)).status).toBe(503);
+    expect((await rig.call('POST', `/${a.id}/start`)).body).toMatchObject({ state: 'running', sandbox: null });
+    await none();
+    expect(await rig.visit(a.slug)).toEqual({ status: 200, body: 'home' });
+    await remove(a.id);
+  });
+
+  for (const by of ['this control plane', 'one from before app_vms'] as const) dbTest(`an app on three VMs made static by ${by}: they go, no visitor is lost, and it can go back`, async () => {
+    const { monitorPass } = await import('./monitor');
+    const a = await rig.create('web:1', 'v1');
+    await rig.ended(a.d);
+    await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+    const serve = () => pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${a.id} AND state = 'serving' ORDER BY id`;
+    await monitorPass();
+    await rig.until('three VMs', async () => (await serve()).length === 3);
+    const old = await serve();
+    const got: { status: number; body: string }[] = [];
+    let asking = true;
+    const visitor = (async () => { while (asking) { got.push(await rig.visit(a.slug)); await Bun.sleep(5); } })();
+    const d = await deploy(a.id, files({ 'index.html': 'home' }));
+    expect(d.status).toBe('live');
+    expect(await rig.visit(a.slug)).toEqual({ status: 200, body: 'home' });
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
+    // The other one knows nothing of the rows: they still say its three VMs serve.
+    if (by !== 'this control plane') await pg`UPDATE app_vms SET state = 'serving', drain_until = NULL WHERE app_id = ${a.id}`;
+    await Bun.sleep(1050);
+    expect(await rig.visit(a.slug)).toEqual({ status: 200, body: 'home' });
+    await monitorPass();
+    await pg`UPDATE app_vms SET drain_until = now() WHERE app_id = ${a.id} AND state = 'draining'`;
+    await rig.until('its VMs to go', async () => { worker.kickApps(); await monitorPass(); return !(await rig.vms()).length && !(await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id}`).length; });
+    asking = false; await visitor;
+    expect(got.filter((r) => r.status !== 200)).toEqual([]);
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
+
+    const back = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
+    expect(back.status).toBe('live');
+    const now = await serve();
+    expect([now.length, now.filter((v) => old.some((o) => o.sandbox_id === v.sandbox_id)).length]).toEqual([3, 0]);
+    expect((await rig.visit(a.slug)).body).toContain('sandbox ');
+    await remove(a.id);
+    expect(await rig.vms()).toEqual([]);
+  });
+
   dbTest('stopped as its URL is about to move, it stays with what it had', async () => {
     const a = await create(files({ 'index.html': 'before' }));
     const first = await rig.ended(a.d);

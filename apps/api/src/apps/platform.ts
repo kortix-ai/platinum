@@ -7,7 +7,7 @@
 // and writing down its id, so each is made under a name the release already has
 // (the template's name, the create's Idempotency-Key) and found again by it.
 import { createHmac } from 'node:crypto';
-import { and, desc, eq, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
 import { canonicalJson } from '../idempotency';
@@ -16,12 +16,13 @@ import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { inGlobalHalf } from '../db/global';
-import { appDeployments, gitConnections } from './schema';
+import { appDeployments, appVms, gitConnections } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { RpcReplyTooLarge, execInvm } from '../invmAgent';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import { decrypt } from '../secrets';
+import { heldAs } from './deploys';
 import { decryptEnv } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
@@ -30,6 +31,7 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import type { AppRow, DeploymentRow } from './state';
+import { firstVmId, type VmRow } from './vms';
 import type { DeployErrorCode, ReleaseConfig } from './schema';
 import { sandboxVolumes, volumeScopeNeeded } from './volumes';
 
@@ -48,8 +50,8 @@ export const releaseAuth = (d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'conf
 export class Refused extends Error {
   constructor(public code: DeployErrorCode, message: string, public hint: string | null = null) { super(message); }
 }
-/** The release ended while its VM was being made, or another worker made it: this one made none. */
-export class VmNotWanted extends Error { constructor() { super('the release wants no VM any more'); } }
+/** The VM was given up while it was being made, or another worker made it: this one made none. */
+export class VmNotWanted extends Error { constructor() { super('the VM is not wanted any more'); } }
 /** Not now: ask again after this long. */
 export class NotYet extends Error {
   constructor(message: string, public retryMs: number) { super(message); }
@@ -72,6 +74,8 @@ export const buildEnvKey = (env: Record<string, string>): string =>
   createHmac('sha256', resolveAppsRootSecret()).update('app-build-env:' + canonicalJson(env)).digest('hex').slice(0, 32);
 
 const createKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-${d.id}`;
+/** A release's first VM is made under the name a control plane from before app_vms gives it, so the two make one. */
+const vmKey = (d: Pick<DeploymentRow, 'id'>, v: Pick<VmRow, 'id'>) => (v.id === firstVmId(d) ? createKey(d) : `app-vm-${v.id}`);
 const releaseVmKey = (d: Pick<DeploymentRow, 'id'>) => `app-release-cmd-${d.id}`;
 /**
  * The release VM's hard lifetime: past a boot (TUNING.bootMaxMs, 10 minutes)
@@ -138,27 +142,32 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   };
 }
 
+/** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
+const vmOfRelease = (sandboxId: string): SQL =>
+  sql`(${appDeployments.sandboxId} = ${sandboxId} OR ${appDeployments.releaseSandboxId} = ${sandboxId} OR ${appDeployments.id} = (SELECT v.deployment_id FROM app_vms v WHERE v.sandbox_id = ${sandboxId}))`;
+
 /**
- * The app whose release made this sandbox, or null. Asked of its deployments,
- * which only a deploy writes, and which name a VM, a release command's too, from
- * the moment it exists (makeVm). A sandbox of no app's template costs the one lookup.
+ * The app whose release made this sandbox, or null. Asked of its deployments
+ * and their rows in app_vms, which only a deploy writes, and which name a VM, a
+ * release command's too, from the moment it exists (makeVm). A sandbox of no app's template costs the one lookup.
  */
 export async function appOfVm(s: { id: string; orgId: string; templateId: string | null }): Promise<string | null> {
   if (!s.templateId) return null;
   const [d] = await db.select({ appId: appDeployments.appId }).from(templates)
     .innerJoin(appDeployments, and(eq(appDeployments.appId, templates.appId), eq(appDeployments.orgId, s.orgId)))
-    .where(and(eq(templates.id, s.templateId), or(eq(appDeployments.sandboxId, s.id), eq(appDeployments.releaseSandboxId, s.id)))).limit(1);
+    .where(and(eq(templates.id, s.templateId), vmOfRelease(s.id))).limit(1);
   return d?.appId ?? null;
 }
 
 /**
  * Make a VM of this release, or find the one made under `key`. Returns its sandbox.
- * The release names it (in `as`) from the moment the VM exists: a control plane
- * that dies right after leaves nothing only it knew of, and one that comes late,
- * to a release that has ended or has that VM, makes nothing.
+ * `record` writes down whose it is as the VM is made, under the release's row
+ * lock: a control plane that dies right after leaves nothing only it knew of,
+ * and one that comes late makes nothing: to a release it no longer holds, or
+ * that has ended or been given back, or where `record` says the VM is not wanted.
  */
 async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; as: 'sandboxId' | 'releaseSandboxId'; refusedAs: 'boot_failed' | 'release_failed'; still?: SQL;
+  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner;
 }): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
@@ -166,11 +175,12 @@ async function makeVm(d: DeploymentRow, cfg: ReleaseConfig, vm: {
     body: vm.body,
     vars: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
-      // the live release's VM can hold them too.
+      // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
-      recordOwner: ((tx, sandboxId) => tx.update(appDeployments).set({ [vm.as]: sandboxId })
-        .where(and(eq(appDeployments.id, d.id), eq(appDeployments.status, 'booting'), isNull(appDeployments[vm.as]), vm.still)).returning({ id: appDeployments.id })
-        .then((held) => held.length > 0)) satisfies RecordOwner,
+      recordOwner: (async (tx, sandboxId) => {
+        const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
+        return !!held && vm.record(tx, sandboxId);
+      }) satisfies RecordOwner,
     },
   });
   if (r.body?.code === 'owner_gone') throw new VmNotWanted();
@@ -314,19 +324,31 @@ export const platform = {
     if (r.status >= 400 && r.status !== 404) throw new Error(`template ${templateId}: ${refusalText(r)}`);
   },
 
-  /** Boot this release's VM, or find the one already booted. Returns its sandbox. */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
-    return makeVm(d, cfg, { key: createKey(d), body: vmCreateBody(app, d, cfg), as: 'sandboxId', refusedAs: 'boot_failed' });
+  /**
+   * Boot the VM of row `v` for its release, or find the one already booted.
+   * Returns its sandbox. The row names its VM from the moment the VM exists.
+   */
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
+    return makeVm(d, cfg, { key: vmKey(d, v), body: vmCreateBody(app, d, cfg), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+      const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
+        .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
+      if (!mine) return false;
+      // What the release shows, and what a control plane from before app_vms goes by.
+      await tx.update(appDeployments).set({ sandboxId }).where(and(eq(appDeployments.id, d.id), isNull(appDeployments.sandboxId)));
+      return true;
+    } });
   },
 
   /**
    * Boot the VM this release's command runs in, or find the one already booted.
-   * No URL leads to it: nothing reaches it but the command. Once the command was
-   * sent it is never made again: its id is cleared when it is deleted.
+   * One a release, however many VMs the app has, and no row of app_vms: it never
+   * serves, and no URL leads to it. Once the command was sent it is never made
+   * again: its id is cleared when it is deleted.
    */
   createReleaseVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig): Promise<string> {
-    return makeVm(d, cfg, {
-      key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), as: 'releaseSandboxId', refusedAs: 'release_failed', still: isNull(appDeployments.releaseSentAt),
+    return makeVm(d, cfg, { key: releaseVmKey(d), body: releaseVmCreateBody(app, d, cfg), refusedAs: 'release_failed', record: async (tx, sandboxId) =>
+      (await tx.update(appDeployments).set({ releaseSandboxId: sandboxId })
+        .where(and(eq(appDeployments.id, d.id), isNull(appDeployments.releaseSandboxId), isNull(appDeployments.releaseSentAt))).returning({ id: appDeployments.id })).length > 0,
     });
   },
 
@@ -373,7 +395,7 @@ export const platform = {
   },
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. */
-  async deleteVm(d: DeploymentRow, sandboxId: string): Promise<void> {
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string): Promise<void> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
     const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);

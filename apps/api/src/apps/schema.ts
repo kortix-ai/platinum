@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { boolean, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
+import { boolean, check, pgTable, primaryKey, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -75,6 +75,9 @@ export type AppAccessMode = 'public' | 'password' | 'token';
 /** One sample of the live VM: epoch seconds, CPU % of its allocation, resident MB. */
 export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null };
 
+/** The most VMs one app runs on. */
+export const MAX_REPLICAS = 10;
+
 // An App = stable identity (app_<ulid>, org-unique slug) + source + env +
 // pointers to the CURRENT live deployment/VM + a stable name-based URL.
 export const apps = pgTable('apps', {
@@ -102,7 +105,10 @@ export const apps = pgTable('apps', {
   // A command each release runs before it serves, in a VM of its own that is
   // deleted after (database migrations). Null = none. Changing it never rebuilds.
   releaseCmd: jsonb('release_cmd').$type<string[] | null>(),
-  // The live release + its VM. current_sandbox_id is denormalized so the CP
+  // How many VMs the owner wants, 1 to MAX_REPLICAS (apps/vms.ts). No part of a release: changing it builds nothing.
+  replicas: integer('replicas').notNull().default(1),
+  // The live release + its VM. app_vms says what serves; this names one of them
+  // for control planes from before that table. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
   // reaches healthy.
   currentDeploymentId: text('current_deployment_id'),
@@ -135,6 +141,7 @@ export const apps = pgTable('apps', {
   // Slug is unique per org among live apps — mirrors sandboxes' org-name uniq.
   // It is also unique across orgs, on lower(slug): apps_live_slug_uniq, built
   // CONCURRENTLY in migrations/2026-12-21-apps-global-slug-uniq.sql.
+  replicasCk: check('apps_replicas_ck', sql`${t.replicas} between 1 and 10`),
   slugUniq: uniqueIndex('apps_org_slug_uniq').on(t.orgId, t.slug).where(sql`${t.deletedAt} is null`),
 }));
 
@@ -225,8 +232,9 @@ export const appSiteFiles = pgTable('app_site_files', {
   pk: primaryKey({ columns: [t.siteId, t.path] }),
 }));
 
-// The live VM of an app as last checked (apps/monitor.ts). One row per app,
-// deleted with it; `metrics` is a ring of bounded length, never a growing log.
+// What an app used, over all its VMs (apps/monitor.ts). One row per app, deleted
+// with it; `metrics` is a ring of bounded length, never a growing log. The
+// rest is the health of its VM while it has one (apps/vms.ts, WHO DECIDES).
 export const appRuntime = pgTable('app_runtime', {
   appId: text('app_id').primaryKey().references(() => apps.id, { onDelete: 'cascade' }),
   health: text('health').$type<AppHealth>().notNull().default('unknown'),
@@ -238,7 +246,41 @@ export const appRuntime = pgTable('app_runtime', {
   restarts: integer('restarts').notNull().default(0),
   nextRestartAt: timestamp('next_restart_at', { withTimezone: true }),
   metrics: jsonb('metrics').$type<AppMetricPoint[]>().notNull().default([]),
+  // More than one VM: app_vms says what serves, and how each is (apps/vms.ts).
+  perVm: boolean('per_vm').notNull().default(false),
 });
+
+// One VM of an app (apps/vms.ts), from before it is made until it is deleted.
+// Bounded: at most `replicas` for each of the live release and the one on its
+// way, and those that drain, each of which is a VM that still exists.
+export const appVms = pgTable('app_vms', {
+  id: text('id').primaryKey(),                    // avm_<ulid>
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  deploymentId: text('deployment_id').notNull(),  // the release it runs
+  sandboxId: text('sandbox_id'),                  // written in the transaction that makes the VM
+  state: text('state').$type<'starting' | 'checking' | 'ready' | 'serving' | 'draining'>().notNull().default('starting'),
+  stateAt: timestamp('state_at', { withTimezone: true }).defaultNow().notNull(),
+  // Draining: when its VM is deleted. Until then it finishes the requests it has.
+  drainUntil: timestamp('drain_until', { withTimezone: true }),
+  // Why its VM could not be made, or deleted, the last time that was tried.
+  error: text('error'),
+  deleteFailures: integer('delete_failures').notNull().default(0),
+  health: text('health').$type<AppHealth>().notNull().default('unknown'),
+  detail: text('detail'),
+  // What is left of a restart the owner asked for, null = nothing (apps/state.ts VmRestart).
+  restart: text('restart').$type<'cold' | 'start' | 'check'>(),
+  checkedAt: timestamp('checked_at', { withTimezone: true }),
+  healthySince: timestamp('healthy_since', { withTimezone: true }),
+  unhealthySince: timestamp('unhealthy_since', { withTimezone: true }),
+  // Automatic recoveries since it was last healthy for long, and when the next may run.
+  restarts: integer('restarts').notNull().default(0),
+  nextRestartAt: timestamp('next_restart_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  appIdx: index('app_vms_app_idx').on(t.appId),
+  deploymentIdx: index('app_vms_deployment_idx').on(t.deploymentId),
+  sandboxUniq: uniqueIndex('app_vms_sandbox_uniq').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
+}));
 
 // A reusable git provider connection, per org. Two kinds:
 //   'pat'                      — token_enc = encrypted {pat}
