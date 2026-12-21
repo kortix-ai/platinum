@@ -35,3 +35,45 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   // The bundle ships all of infra/, so infra/scripts/prep-gpu-vfio.sh rides along.
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
+
+test('--gpu stops when the uid range is not ours alone: before the host changes, and again before the GPU prep', () => {
+  const block = (from: number) => {
+    const at = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then', from);
+    return { at, sh: INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$') };
+  };
+  const bootstrap = INSTALL.indexOf('bash infra/01-bootstrap.sh');
+  const early = block(0), late = block(bootstrap);
+  expect(early.at).toBeGreaterThan(INSTALL.indexOf('tar xzf "$BUNDLE_FILE"')); // the script is in the bundle
+  expect(early.at).toBeLessThan(INSTALL.indexOf('install -m 0755 "$INSTALL_DIR/bin/host-agent"'));
+  expect(early.at).toBeLessThan(bootstrap);
+  expect(late.at).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
+  // The range is free for the first `free` checks.
+  const run = (gpu: string, free: number) => {
+    const stubs = `n=0; stage() { :; }; sh() { n=$((n + 1)); echo "sh $*"; [ $n -le ${free} ]; }; bash() { echo "bash $*"; }`;
+    const script = `set -euo pipefail\nINSTALL_DIR=/i\n${stubs}\n${early.sh}echo bootstrap\n${late.sh}echo went on`;
+    const r = Bun.spawnSync(['bash', '-c', script], { env: { PT_GPU_PREP: gpu } });
+    return { code: r.exitCode, out: r.stdout.toString().trim().split('\n'), err: r.stderr.toString() };
+  };
+  const check = 'sh /i/infra/scripts/ensure-ch-uid-range.sh --exclusive';
+  expect(run('1', 2)).toEqual({ code: 0, out: [check, 'bootstrap', check, 'bash infra/scripts/prep-gpu-vfio.sh', 'went on'], err: '' });
+  const first = run('1', 0), second = run('1', 1);
+  expect([first.code, first.out]).toEqual([1, [check]]);
+  expect(first.err).toContain('--gpu needs the uid range above to itself');
+  expect([second.code, second.out]).toEqual([1, [check, 'bootstrap', check]]);
+  expect(run('0', 0)).toEqual({ code: 0, out: ['bootstrap', 'went on'], err: '' });
+});
+
+test('--gpu puts PT_CH_UID_PER_VM=1 in host.env; without it host.env is what it was', () => {
+  const at = INSTALL.indexOf('[ -z "\\$FLEET_ENV" ]');
+  const block = INSTALL.slice(at, INSTALL.indexOf('chmod 0600 /etc/platinum/host.env', at))
+    .replaceAll('\\$', '$').replaceAll('\\\\n', '\\n').replaceAll('/etc/platinum/host.env', '"$OUT"');
+  const written = (gpu: string) => {
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nOUT=$(mktemp)\n${block}cat "$OUT"; rm "$OUT"`], { env: { FLEET_ENV: 'PT_CH_UID=platinum-vmm', PT_GPU_PREP: gpu } });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    return r.stdout.toString();
+  };
+  expect(written('1')).toBe('PT_CH_UID=platinum-vmm\nPT_CH_UID_PER_VM=1\n');
+  expect(written('0')).toBe('PT_CH_UID=platinum-vmm\n');
+  // Once, for a host that reaches it: nothing else in the installer writes the key.
+  expect(INSTALL.split('PT_CH_UID_PER_VM=1').length - 1).toBe(1);
+});
