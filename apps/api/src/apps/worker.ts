@@ -310,9 +310,9 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     const [row] = await tx.update(appDeployments).set({ status: 'live', steps: withSteps(c.d.steps, { switch: 'done' }), finishedAt: new Date(), errorMessage: null })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'checking'))).returning();
     if (!row) throw new NotOurs();
+    await markLive(tx, app.id);
     c.d = row;
   });
-  await markLive(app.id);
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   return null;
