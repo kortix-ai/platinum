@@ -114,5 +114,5 @@
       "why": "flags.apps_enabled is off there and no organization is granted Apps"
     }
   ],
-  "rollback": "Set every app back to one VM, then revert after the three PRs that build on it. Keep migration 0277's file: the table and the two columns can stay, and the version before does not read them."
+  "rollback": "Set every app back to one VM, then revert after the three PRs that build on it. Keep migration 0278's file: the table and the two columns can stay, and the version before does not read them."
 }
