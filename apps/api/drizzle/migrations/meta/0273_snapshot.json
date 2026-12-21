@@ -1,6 +1,6 @@
 {
-  "id": "dbfe4ce0-58db-4cda-942a-48bf7c4128d0",
-  "prevId": "a4690a88-a86f-42ed-8ab0-0516bf47dd11",
+  "id": "343785f1-d582-4068-8b59-a23842fdf8f6",
+  "prevId": "5c8021b0-1865-4c9e-9a9b-8dcd10dce656",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -1930,6 +1930,12 @@
         "deleted_at": {
           "name": "deleted_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sleep_after_minutes": {
+          "name": "sleep_after_minutes",
+          "type": "integer",
           "primaryKey": false,
           "notNull": false
         }

@@ -6,6 +6,7 @@ import { and, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
+import { sandboxes } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { plainRepoUrl } from '../repoUrl';
 import { maskEnv } from './env';
@@ -19,7 +20,7 @@ import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, ty
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
 export const DRAIN_MS = 60_000;
 
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 /** One writer at a time on an app's releases, across control planes. */
 export const lockApp = (tx: Tx, appId: string) => tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`app-deploy:${appId}`}))`);
 
@@ -47,24 +48,46 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
 export const configOf = (a: AppRow): ReleaseConfig => ({
   port: a.port, health_path: a.healthPath, health_allow_auth: a.healthAllowAuth,
   cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb, region: a.region,
+  sleep_after_minutes: a.sleepAfterMinutes ?? null,
   ...(a.volumes && Object.keys(a.volumes).length ? { volumes: a.volumes } : {}),
 });
+
+/**
+ * A release's shape without its sleep policy: what a VM must be rebuilt or
+ * booted again for. The policy is set on the live VM in place (apps/monitor.ts).
+ */
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, ...shape } = c;
+  return shape;
+};
 
 /** Equal values as one string: jsonb gives an object back with its keys in another order. */
 export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === canonicalJson(b);
 
-/** A release's own shape; one from before it was recorded ran as the app is now, without volumes: there were none. */
-export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? configOf({ ...a, volumes: {} });
+/**
+ * A release's own shape; one from before it was recorded ran as the app is now,
+ * except that it never slept and had no volumes: it is older than both.
+ */
+export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {} }));
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */
 const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
-const madeOfRelease = (d: DeploymentRow, a: AppRow): Made =>
-  ({ source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config: releaseConfig(d, a) });
+const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
+  // Not that it was itself a rollback: that took effect when it went live.
+  const { sleep_replaces: _done, ...config } = releaseConfig(d, a);
+  return { source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config };
+};
 
-/** Whether the app says something else than this release was made from. A kept secret is the same ciphertext. */
-export const editedSince = (d: DeploymentRow, a: AppRow): boolean => !sameAs(madeOfRelease(d, a), madeOfApp(a));
+/**
+ * Whether the app says something else than this release was made from. A kept
+ * secret is the same ciphertext. Not the sleep policy: the live VM is given it in place.
+ */
+export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
+  const shape = (m: Made) => ({ ...m, config: runShape(m.config) });
+  return !sameAs(shape(madeOfRelease(d, a)), shape(madeOfApp(a)));
+};
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
@@ -178,14 +201,19 @@ export async function createApp(row: typeof apps.$inferInsert, first: Pick<Queue
   }
 }
 
+/** The app as its owner last wrote it, with no action on it half done; null = deleted. */
+export const asItIs = (appId: string): Promise<AppRow | null> =>
+  act(appId, async ({ app }) => app).catch((e) => { if (e instanceof AppGone) return null; throw e; });
+
 /**
  * Whether the VM of release `d` should be up or down now; null when it is not
  * what the app runs any more. Asked just before the VM is, by whatever has
  * waited since it last knew. The moment between is the monitor's to correct.
  */
-export const wanted = (appId: string, d: DeploymentRow): Promise<'up' | 'down' | null> =>
-  act(appId, async ({ app }) => (app.currentDeploymentId !== d.id ? null : app.stoppedAt ? 'down' as const : 'up' as const))
-    .catch((e) => { if (e instanceof AppGone) return null; throw e; });
+export const wanted = async (appId: string, d: DeploymentRow): Promise<'up' | 'down' | null> => {
+  const app = await asItIs(appId);
+  return app?.currentDeploymentId !== d.id ? null : app.stoppedAt ? 'down' : 'up';
+};
 
 /** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
 export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
@@ -221,7 +249,11 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
-    source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv, config: made.config,
+    source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
+    // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
+    // and wakes by its own. One from before the policy was always on. Booting the live release again
+    // changes nothing about the app: its policy stays what the owner last set, in place.
+    config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
@@ -242,15 +274,23 @@ async function supersedeQueued(tx: Tx, appId: string): Promise<void> {
 
 /**
  * Take over a replaced release's VM while it still drains, so going back to it
- * boots nothing. The VM changes hands in one statement, guarded on the retire
- * not having started; null = too late, boot one from its template.
+ * boots nothing. The VM changes hands under the release's row lock, guarded on
+ * the retire not having started; null = too late, or the VM is not running (it
+ * fell asleep): boot one from its template.
  */
 async function adoptVm(tx: Tx, deploymentId: string): Promise<string | null> {
-  const [d] = await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(and(
+  const [d] = await tx.select({ sandboxId: appDeployments.sandboxId }).from(appDeployments).where(and(
     eq(appDeployments.id, deploymentId), eq(appDeployments.status, 'superseded'), isNull(appDeployments.vmRetiredAt),
     sql`${appDeployments.runAt} > now() + interval '2 seconds'`, isNull(appDeployments.leaseOwner),
-  )).returning({ sandboxId: appDeployments.sandboxId });
-  return d?.sandboxId ?? null;
+  )).for('update').limit(1);
+  if (!d?.sandboxId) return null;
+  // Always on until it is live again, as a VM a deploy boots is (platform.ts
+  // createVm): asleep before its health check, it would fail the rollback.
+  const [vm] = await tx.update(sandboxes).set({ autoStopMinutes: 0 })
+    .where(and(eq(sandboxes.id, d.sandboxId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).returning({ id: sandboxes.id });
+  if (!vm) return null;
+  await tx.update(appDeployments).set({ vmRetiredAt: new Date() }).where(eq(appDeployments.id, deploymentId));
+  return vm.id;
 }
 
 const cancelledBy = (d: DeploymentRow, message: string): DeployError =>

@@ -274,6 +274,8 @@ describe('what a release mounts is what its caller was allowed', () => {
     const a = await rig.create('web:vol-start', 's', { volumes: { '/data': { volume: sfs.id } } });
     await rig.ended(a.d);
     expect((await appsOnly('POST', `/${a.id}/restart`)).body.required).toBe('volumes:write');
+    // Refused, it leaves the monitor nothing to carry out.
+    expect((await pg`SELECT detail FROM app_runtime WHERE app_id = ${a.id}`)[0]?.detail ?? null).toBeNull();
     expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200);
     // Stopped, its writable mount removed: starting it boots the app as it is now, which mounts nothing.
     expect((await appsOnly('PATCH', `/${a.id}`, { volumes: null })).body.redeploy_queued).toBe(false);
@@ -286,6 +288,30 @@ describe('what a release mounts is what its caller was allowed', () => {
 });
 
 const vmState = async (vm: string) => (await pg`SELECT state FROM sandboxes WHERE id = ${vm}`)[0]!.state;
+
+dbTest('an app that sleeps keeps its mounts: held while it is asleep, and there when a visit wakes it', async () => {
+  process.env.PT_SHAREDFS_FILES_URL ||= 'http://127.0.0.1:9';
+  process.env.PT_SHAREDFS_FILES_TOKEN ||= 'test-token-test-token-test-token-0';
+  const { monitorPass } = await import('./monitor');
+  const { enforceIdleStop } = await import('../reconciler');
+  const { resolveVolume } = await import('../vol/service');
+  const { rollbackCheck } = await import('../vol/driveToShared');
+  const sfs = await volume(rig.org, 'sharedfs');
+  const a = await rig.create('web:vol-sleep', 'sleepy', { volumes: { '/data': { volume: sfs.id } }, sleep_after_minutes: 5 });
+  const vm = (await rig.ended(a.d)).sandbox_id;
+  await rig.settled(a.id);
+  const mounted = [{ volume_id: sfs.id, mount_path: '/data', sub_path: '', read_only: false, needs_shared: true }];
+  await monitorPass(); // gives the VM its sleep policy
+  await pg`UPDATE sandboxes SET created_at = now() - interval '1 hour', started_at = now() - interval '1 hour', last_activity_at = now() - interval '1 hour' WHERE id = ${vm}`;
+  await enforceIdleStop();
+  await rig.until('the VM to sleep', async () => await vmState(vm) === 'stopped');
+  expect((await rig.call('GET', `/${a.id}`)).body.state).toBe('sleeping');
+  expect(await mountsOf(vm)).toEqual(mounted);
+  expect((await rollbackCheck((await resolveVolume(rig.org, sfs.id))!))?.code).toBe('shared_only_mount');
+  const visit = await rig.visit(a.slug);
+  expect([visit.status, await vmState(vm), await mountsOf(vm)]).toEqual([200, 'running', mounted]);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
 
 dbTest('a removed mount goes away when a release without it goes live, and not before: the live release keeps it', async () => {
   const { monitorPass } = await import('./monitor');

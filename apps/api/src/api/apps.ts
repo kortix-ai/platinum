@@ -31,12 +31,13 @@ import {
 import { NOT_SHOWN, logPage, logText, readLog } from '../apps/log';
 import { redact } from '../apps/redact';
 import { GitSourceError, resolveCommit } from '../apps/git';
+import { carryOut, markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { plainRepoUrl } from '../repoUrl';
-import { markRestarting, markUnknown, metricPoints } from '../apps/monitor';
 import { Refused, platform } from '../apps/platform';
-import { PENDING, liveVmState, refreshAppState, type AppRow, type DeploymentRow } from '../apps/state';
 import { AppVolumeRefusal, admitAppVolumes, appVolumes, parseAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { canonicalJson } from '../idempotency';
+import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
+import { PENDING, isRestarting, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow } from '../apps/state';
 import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { APP_ACCESS_CHANGED, APP_ACCESS_MODES, APP_DELETED, accessRule, fitsHeader, openSecret } from '../apps/access';
 import { accessChanged } from '../apps/accessChange';
@@ -198,10 +199,11 @@ const appUrl = (slug: string): string =>
 /** Deploys on push: on, and not paused by a rollback. */
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
-function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, accessMode, accessSecretEnc, ...rest } = a;
+function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, ...rest } = a;
   return {
     ...rest,
+    ...(x.state ? { state: x.state } : {}),
     // Plain values only, as this field always was; build_env says which are secret.
     buildEnv: Object.fromEntries(Object.entries(maskEnv(buildEnv)).flatMap(([k, v]) => v.secret ? [] : [[k, v.value]])),
     build_env: maskEnv(buildEnv),
@@ -217,19 +219,54 @@ function appView(a: AppRow, x: { health?: string; deployments?: DeploymentRow[] 
     // 'rollback': paused by a rollback, until the next manual deploy or turned back on.
     auto_deploy_paused_by: autoDeployHold,
     stopped_at: stoppedAt,
+    // Idle minutes before the VM sleeps until the next request; null = always on.
+    sleep_after_minutes: sleepAfterMinutes ?? null,
     health: x.health ?? 'unknown',
     ...(x.deployments ? { deployments: x.deployments.map(deploymentView) } : {}),
   };
 }
 
-const healthOf = async (ids: string[]): Promise<Map<string, string>> => new Map(ids.length
-  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, r.health])
+type Health = { health: string; detail: string | null };
+const healthOf = async (ids: string[]): Promise<Map<string, Health>> => new Map(ids.length
+  ? (await db.select({ id: appRuntime.appId, health: appRuntime.health, detail: appRuntime.detail }).from(appRuntime).where(inArray(appRuntime.appId, ids)).limit(ids.length)).map((r) => [r.id, { health: r.health, detail: r.detail }])
   : []);
+
+/**
+ * The state and health of each app that sleeps when idle, from its VM as it is
+ * now: the stored state is the last health pass's, and a VM falls asleep or is
+ * woken between two. One read for all of them. Asleep while it wakes.
+ */
+async function sleepStates(rows: AppRow[], health: Map<string, Health>): Promise<Map<string, { state: AppState; health: string }>> {
+  const may = rows.filter((a) => sleepMinutesOf(a) > 0 && !a.stoppedAt && a.currentSandboxId && a.state !== 'deploying'
+    && health.get(a.id)?.health !== 'unhealthy' && !isRestarting(health.get(a.id)?.detail));
+  if (!may.length) return new Map();
+  const vms = await db.select({ id: sandboxes.id, state: sandboxes.state }).from(sandboxes)
+    .where(and(inArray(sandboxes.id, may.map((a) => a.currentSandboxId!)), isNull(sandboxes.deletedAt))).limit(may.length);
+  const vm = new Map(vms.map((v) => [v.id, v.state]));
+  const out = new Map<string, { state: AppState; health: string }>();
+  for (const a of may) {
+    const s = vm.get(a.currentSandboxId!);
+    if (s === 'stopped') out.set(a.id, { state: 'sleeping', health: 'sleeping' });
+    else if (s === 'running' && (a.state === 'sleeping' || health.get(a.id)?.health === 'sleeping')) {
+      // Just woken: nothing has asked it for its health yet.
+      const h = health.get(a.id)?.health ?? 'unknown';
+      out.set(a.id, { state: 'running', health: h === 'sleeping' ? 'unknown' : h });
+    }
+  }
+  return out;
+}
+
+/** Apps as the API shows them: stored state, health, and whether each sleeps now. */
+async function viewsOf(rows: AppRow[], deployments?: DeploymentRow[]) {
+  const health = await healthOf(rows.map((a) => a.id));
+  const asleep = await sleepStates(rows, health);
+  return rows.map((a) => appView(a, { health: health.get(a.id)?.health, ...asleep.get(a.id), ...(deployments ? { deployments } : {}) }));
+}
 
 /** The app as it is now, for a mutation's response. */
 async function currentView(id: string) {
   const [a] = await dbGlobal.select().from(apps).where(eq(apps.id, id)).limit(1);
-  return appView(a!, { health: (await healthOf([id])).get(id) });
+  return (await viewsOf([a!]))[0]!;
 }
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
@@ -451,6 +488,10 @@ async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefi
   return { app, auth, id };
 }
 
+/** Scale to zero: idle minutes before the VM sleeps (at most a day); 0 or null = always on. */
+const SleepZ = z.number().int().min(0).max(1440).nullable().optional();
+const sleepIn = (v: number | null | undefined): number | null => (v ? v : null);
+
 const CreateBody = z.object({
   slug: z.string().min(1).max(63, 'at most 63 characters (it is one DNS label)')
     .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, 'lowercase letters, digits and hyphens, starting and ending with a letter or digit'),
@@ -466,6 +507,7 @@ const CreateBody = z.object({
   ram_mb: z.number().int().min(128).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
   region: z.string().min(1).max(64).optional(),
+  sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
@@ -487,6 +529,7 @@ const PatchBody = z.object({
   cpu: z.number().int().min(1).max(16).nullable().optional(),
   ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
   disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+  sleep_after_minutes: SleepZ,
   access_mode: z.enum(APP_ACCESS_MODES).optional(),
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // Replaces the app's mounts; {} or null removes them all.
@@ -501,7 +544,7 @@ function notStoppedSince(asked: AppRow, now: AppRow): void {
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'env_mode', 'sleep_after_minutes', 'access_mode', 'access_secret']);
 
 /** Why an access edit cannot be saved. */
 class AccessRefused extends Error {
@@ -645,7 +688,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         port: body.port, healthPath: body.health_path, healthAllowAuth: body.health_allow_auth ?? false,
         autoDeploy: body.auto_deploy ?? true,
         cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
-        region: body.region ?? null, volumes,
+        region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes),
         ...access,
         state: 'created', createdBy: auth.userId ?? null,
       }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
@@ -667,8 +710,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const rows = await db.select().from(apps).where(and(orgScope(auth, apps), isNull(apps.deletedAt)))
       .orderBy(desc(apps.createdAt)).limit(200);
-    const health = await healthOf(rows.map((a) => a.id));
-    return c.json(rows.map((a) => appView(a, { health: health.get(a.id) })));
+    return c.json(await viewsOf(rows));
   })
 
   // ── Git connections (org-level, reusable across apps) ─────────────────────
@@ -776,8 +818,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
-    const health = (await healthOf([app.id])).get(app.id);
-    return c.json({ ...appView(app, { health, deployments }), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
+    const [view] = await viewsOf([app], deployments);
+    return c.json({ ...view!, git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -792,6 +834,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const merge = body.env_mode === 'merge';
     const volumes = body.volumes !== undefined ? await appVolumes(auth, parseAppVolumes(body.volumes)) : undefined;
     // Made to the app as it then is: two people each adding a variable both keep theirs.
+    let slept = false;
     const done = await act(found.id, async (x) => {
       const { app } = x;
       const source = body.source && sealSource(body.source, app.source);
@@ -813,6 +856,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.ram_mb !== undefined ? { ramMb: body.ram_mb } : {}),
         ...(body.disk_gb !== undefined ? { diskGb: body.disk_gb } : {}),
         ...(volumes !== undefined ? { volumes } : {}),
+        ...(body.sleep_after_minutes !== undefined ? { sleepAfterMinutes: sleepIn(body.sleep_after_minutes) } : {}),
         ...(body.build_env !== undefined ? { buildEnv: merge ? patchEnv(app.buildEnv, body.build_env) : editEnv(app.buildEnv, body.build_env) } : {}),
         ...(body.runtime_env !== undefined ? { runtimeEnv: merge ? patchEnv(app.runtimeEnv, body.runtime_env) : editEnv(app.runtimeEnv, body.runtime_env) } : {}),
         // Choosing it yourself ends a rollback's pause, either way.
@@ -822,6 +866,10 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Deploys on push back on: a push mounts the app's volumes.
       const refused = autoDeploys(x.app) && !autoDeploys(app) && volumeScopeRefusal(auth, x.app.volumes);
       if (refused) throw refused;
+      // The live VM is given the policy after this, in place. Always on from now, it must also be up: no
+      // visit will wake it. The owner asked for that, so it is not one of the monitor's recoveries, which run out.
+      slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
+      if (slept && sleepMinutesOf(x.app) === 0) await markRestarting(x.app.id, x.tx);
       if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k))) return { d: null, access };
       const d = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
@@ -834,6 +882,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // to sockets already open. Before anything else that could fail after the commit.
     if (access) accessChanged(found, APP_ACCESS_CHANGED);
     await audit(auth, 'app.update', found.id, c);
+    if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
@@ -987,6 +1036,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     if (!app.currentSandboxId) return c.json({ error: 'the app has no live release yet', code: 'not_running' }, 409);
     const state = await liveVmState(app.currentSandboxId);
+    if (state === 'stopped' && !app.stoppedAt && sleepMinutesOf(app) > 0) return c.json({ error: 'the app is sleeping', code: 'not_running', state: 'sleeping' }, 409);
     if (state !== 'running') return c.json({ error: app.stoppedAt ? 'the app is stopped' : `the app's VM is ${state}`, code: 'not_running', state }, 409);
     const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200') || 200, 1), 2000);
     const { execInvm } = await import('../invmAgent');
@@ -1057,30 +1107,33 @@ async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow
 }
 
 async function stopApp(c: any): Promise<Response> {
-  const t = await appOp(c, 'stop', async (x) => { await x.save({ stoppedAt: new Date() }); await cancelPending(x, 'the app was stopped'); });
+  const t = await appOp(c, 'stop', async (x) => { await x.save({ stoppedAt: new Date() }); await cancelPending(x, 'the app was stopped'); await markUnknown(x.app.id, x.tx); });
   if (t instanceof Response) return t;
   const { app, d } = t;
-  await markUnknown(app.id);
   await platform.neverWakeOnVisit(d, app.currentSandboxId!);
-  const r = await wanted(app.id, d) === 'down' ? await platform.stopVm(d, app.currentSandboxId!) : null;
+  // From here a visit that was waking it cannot: its claim is taken back, or finds the app stopped.
+  const down = await wanted(app.id, d) === 'down';
+  if (down) await takeBackVisit(app.currentSandboxId!);
+  const r = down ? await platform.stopVm(d, app.currentSandboxId!) : null;
   const state = await refreshAppState(app.id);
-  // Already down, or the monitor stops it: either way it is stopped.
+  // Already down; or on its way up, woken just before: stopped as soon as it is.
+  if (r && r.status >= 400) await carryOut(app.id);
   return c.json({ id: app.id, op: 'stop', state, sandbox: r && r.status < 400 ? r.body : null });
 }
 
 async function startApp(c: any): Promise<Response> {
   const t = await appOp(c, 'start', async (x, d, auth) => {
     const { stoppedAt } = x.app;
-    await x.save({ stoppedAt: null });
     // Edited while it was stopped: what starts is the app as it is now.
-    if (editedSince(d, x.app)) return { stoppedAt, next: await queueEdited(x, auth, d.createdBy) };
-    await admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx);
-    return { stoppedAt, next: null };
+    const edited = editedSince(d, x.app);
+    if (!edited) await admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx); // a new release is asked as it is queued
+    await x.save({ stoppedAt: null });
+    await markRestarting(x.app.id, x.tx);
+    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : null };
   });
   if (t instanceof Response) return t;
   const { app, d, auth, out: { stoppedAt, next } } = t;
   const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
-  await markRestarting(app.id);
   if (next) return deploying(next);
   const vm = await platform.vmState(app.currentSandboxId!);
   if (await wanted(app.id, d) !== 'up') throw movedOn();
@@ -1091,8 +1144,11 @@ async function startApp(c: any): Promise<Response> {
     if (again) return deploying(again);
   } else if (r && r.status >= 400 && r.body?.code !== 'in_progress') {
     // As it was, unless anything else was done to the app since this start.
-    const undone = await act(app.id, async (x) => x.app.updatedAt.getTime() === app.updatedAt.getTime() && !await pendingRelease(app.id, x.tx) && !!await x.save({ stoppedAt }));
-    if (undone) await markUnknown(app.id);
+    await act(app.id, async (x) => {
+      if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
+      await x.save({ stoppedAt });
+      await markUnknown(app.id, x.tx);
+    });
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
   return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: r?.body ?? { id: app.currentSandboxId, state: 'running' } });
@@ -1104,31 +1160,24 @@ async function startApp(c: any): Promise<Response> {
  * back exactly as it was. It runs the live release again, not edits saved since.
  */
 async function restartApp(c: any): Promise<Response> {
-  const t = await appOp(c, 'restart', (x, d, auth) => admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx));
+  const t = await appOp(c, 'restart', async (x, d, auth) => {
+    if (x.app.stoppedAt) return;
+    await admitAppVolumes(x.app.orgId, auth, releaseConfig(d, x.app).volumes, x.tx);
+    await markRestarting(x.app.id, x.tx, true);
+  });
   if (t instanceof Response) return t;
   const { app, d } = t;
   if (app.stoppedAt) return c.json({ error: 'the app is stopped; start it', code: 'app_stopped' }, 409);
-  const id = app.currentSandboxId!;
-  if ((await platform.vmState(id)).state === 'gone') {
+  if ((await platform.vmState(app.currentSandboxId!)).state === 'gone') {
     const next = await rebuild(app.id, d, t.auth);
     if (!next) throw movedOn();
     return c.json({ id: app.id, op: 'restart', state: 'deploying', deployment: deploymentRef(next) }, 202);
   }
   if (await wanted(app.id, d) !== 'up') throw movedOn();
-  await markRestarting(app.id);
-  const r = await platform.stopVm(d, id);
-  if (r.status >= 400 && r.body?.code !== 'sandbox_not_running' && r.body?.code !== 'in_progress') {
+  const r = await carryOut(app.id);
+  if (r) {
+    await markUnknown(app.id);
     return c.json({ ...r.body, error: `the app could not be restarted: ${refusalText(r)}` }, r.status);
   }
-  // Start it as soon as it is down, if it is still to run by then. If this
-  // process goes away first, the monitor's next look does the same.
-  void (async () => {
-    for (let i = 0; i < 120; i++) {
-      const s = (await platform.vmState(id)).state;
-      if (s === 'stopped') { if (await wanted(app.id, d) === 'up') await platform.startVm(d, id); return; }
-      if (s !== 'stopping' && s !== 'running') return;
-      await Bun.sleep(500);
-    }
-  })().catch((e) => console.warn(`[apps] restart ${app.id}: ${e?.message ?? e}`));
   return c.json({ id: app.id, op: 'restart', state: await refreshAppState(app.id) }, 202);
 }
