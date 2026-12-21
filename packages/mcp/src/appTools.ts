@@ -74,7 +74,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   org_app_quota_exceeded: "the organization's app quota is reached: delete an app first",
   region_unsupported: 'apps cannot run in that region yet: leave region out',
   env_key_not_stored: 'a variable named to keep has no stored value',
-  insufficient_scope: 'the key or sign-in lacks the apps scope this needs',
+  insufficient_scope: 'the key or sign-in lacks a scope this needs',
   forbidden: 'the key or sign-in may not do this',
   unauthorized: 'the API key is missing, invalid or revoked',
   invalid_volume_mount: 'a volume mount is not valid: an app mount takes volume, read_only and subdir',
@@ -195,9 +195,12 @@ export function appError(e: unknown, appId?: string): { text: string; meta: Reco
     const code = e.code && CODE_RE.test(e.code) ? e.code : undefined;
     const vm = code === 'not_running' ? (e.body as { state?: unknown } | null)?.state : undefined;
     const state = typeof vm === 'string' && CODE_RE.test(vm) ? vm : undefined;
-    const said = (state && NOT_RUNNING[state]) || (code && APP_ERROR_TEXT[code]) || STATUS_TEXT[e.status]
+    // The API names the scope that is missing, which need not be an apps one.
+    const scope = code === 'insufficient_scope' ? (e.body as { required?: unknown } | null)?.required : undefined;
+    const required = typeof scope === 'string' && /^[a-z]{1,32}:[a-z]{1,16}$/.test(scope) ? scope : undefined;
+    const said = (required && `the key or sign-in lacks the ${required} scope`) || (state && NOT_RUNNING[state]) || (code && APP_ERROR_TEXT[code]) || STATUS_TEXT[e.status]
       || (e.status >= 500 ? 'the platform failed: the change may or may not have happened, check app_status before repeating it' : 'the call was refused');
-    return { text: `Error (${e.status}${code ? ` ${code}` : ''}): ${said}.`, meta: { ...meta, status: e.status, ...(code ? { code } : {}), ...(state ? { state } : {}) } };
+    return { text: `Error (${e.status}${code ? ` ${code}` : ''}): ${said}.`, meta: { ...meta, status: e.status, ...(code ? { code } : {}), ...(state ? { state } : {}), ...(required ? { required } : {}) } };
   }
   return { text: 'The call failed unexpectedly.', meta: { ...meta, code: 'internal' } };
 }
