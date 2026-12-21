@@ -1,9 +1,12 @@
 // What a profile's settings mean: the hosts a provider's key must reach, and the
 // secrets and env a sandbox gets. Pure functions of the catalog and the row.
 
-import { SecretInputError } from '../api/secrets';
-import { AGENTS, PROVIDERS, providerById, type Provider } from './catalog';
+import { MAX_BINDINGS_PER_SANDBOX, SecretInputError } from '../api/secrets';
+import { AGENTS, PROVIDERS, providerById, type Agent, type Provider } from './catalog';
 import type { ProfileAgents, ProfileKeys, ProfileProviderSettings } from './schema';
+
+/** A model id. A leading ~ and a trailing [1m] are how some providers name "latest" and the 1M-context variant. */
+export const MODEL_RE = /^[A-Za-z0-9~][A-Za-z0-9._:/@-]{0,127}(\[1m\])?$/;
 
 /** A provider's secret ids in order, whichever way they are stored. */
 export const keyIds = (v: string | string[]): string[] => (Array.isArray(v) ? v : [v]);
@@ -20,9 +23,15 @@ const attach = (alias: string, keys: string | string[]): AttachEntry[] =>
 export const regionOf = (p: Provider, settings: ProfileProviderSettings): string | undefined =>
   p.region && (settings[p.id]?.region ?? p.region.default);
 
-/** The provider's API host, with the profile's region filled in. */
-export const hostOf = (p: Provider, settings: ProfileProviderSettings): string =>
-  p.host.replace('{region}', regionOf(p, settings) ?? '');
+/** Every host the provider's key is sent to, the API host first, with the profile's region filled in. */
+export const providerHosts = (p: Provider, settings: ProfileProviderSettings = {}): string[] =>
+  [p.host, ...(p.moreHosts ?? [])].map((h) => h.replace('{region}', regionOf(p, settings) ?? ''));
+
+/** The provider an agent uses, as the dashboard shows it: the chosen one, else the first in its list with a key. */
+export function usingProvider(agent: Agent, { keys, agents }: { keys: ProfileKeys; agents: ProfileAgents }): string | undefined {
+  const chosen = agents[agent.id]?.provider;
+  return chosen && keys[chosen] ? chosen : agent.providers.find((id) => keys[id]);
+}
 
 /** `provider_settings`: {provider: {region}}. Only a provider that has regions takes one, and only one it lists. */
 export function parseProviderSettings(raw: unknown): ProfileProviderSettings {
@@ -51,8 +60,7 @@ export function parseProviderSettings(raw: unknown): ProfileProviderSettings {
  * Every key goes in under its provider's env name (and aliases), a provider's
  * further keys as the first one's fallbacks under each name, so an agent that
  * can use several providers finds them all. An agent whose provider is picked by
- * env (`via`) gets the one it is set to, else the first in its list with a key,
- * which is what the dashboard shows.
+ * env (`via`) is pointed at the one it uses.
  */
 export function expandProfile(profile: { keys: ProfileKeys; agents: ProfileAgents; providerSettings: ProfileProviderSettings }): {
   secrets: AttachEntry[]; env: Record<string, string>;
@@ -63,10 +71,9 @@ export function expandProfile(profile: { keys: ProfileKeys; agents: ProfileAgent
   const excluded = new Set<string>();
 
   for (const agent of AGENTS) {
-    const { provider, model: chosenModel } = agents[agent.id] ?? {};
-    const using = provider && keys[provider] ? provider : agent.providers.find((id) => keys[id]);
+    const using = usingProvider(agent, profile);
     const via = using ? agent.via?.[using] : undefined;
-    const model = chosenModel ?? via?.defaultModel;
+    const model = agents[agent.id]?.model ?? via?.defaultModel;
     if (agent.modelEnv && model) {
       for (const name of [agent.modelEnv, ...(via?.moreModelEnv ?? [])]) env[name] = model;
     }
@@ -85,4 +92,12 @@ export function expandProfile(profile: { keys: ProfileKeys; agents: ProfileAgent
     if (p.region) env[p.region.env] = regionOf(p, providerSettings)!;
   }
   return { secrets: [...secrets, ...agentSecrets], env };
+}
+
+/** Every key takes a slot of the sandbox per env name it goes under, so the count is of what a create would attach. */
+export function assertFitsSandbox(p: Parameters<typeof expandProfile>[0]): void {
+  const n = expandProfile(p).secrets.length;
+  if (n > MAX_BINDINGS_PER_SANDBOX) {
+    throw new SecretInputError(`this profile would attach ${n} secrets to a sandbox, which can carry ${MAX_BINDINGS_PER_SANDBOX}: remove a key`, 'key_limit');
+  }
 }

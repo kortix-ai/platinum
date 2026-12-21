@@ -44,6 +44,9 @@ export const GLOBAL_TABLES: ReadonlySet<string> = new Set([
   'apps', 'org_secrets', 'org_secret_versions',
   // agent profiles: named sets of an org's secrets, used by creates in every region (agentProfiles/).
   'agent_profiles',
+  // ChatGPT sign-ins behind a profile's Codex login: refreshed by the global leader only, through
+  // dbGlobal (agentProfiles/chatgpt/).
+  'chatgpt_logins',
   // saved browser profiles: an org's credential, loadable by a browser in any
   // region. Read and written through dbGlobal (browsers/profiles.ts).
   'browser_profiles',

@@ -117,7 +117,7 @@ import { brakeShed, shedRetryAfterSeconds, spreadRetryAfterSeconds } from '../sh
 import { acquireSandboxHold, sandboxHoldRefusalBody, SANDBOX_HOLD_STREAM_GRACE_MS, SANDBOX_HOLDS_RETRY_AFTER_S, type SandboxHoldKind } from '../sandboxHolds';
 import type { SSEStreamingApi } from 'hono/streaming';
 import { noteBoot } from '../bootOrgHint';
-import { agentProfilesEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
+import { agentProfilesEnabled, agentRunsEnabled, completePipelinedEnabled, filesFastPathEnabled, filesPutStreamNewEnabled, completePipelinedCloneEnabled, deleteSettleAfterAnswerEnabled, execRoutePrimeEnabled, apiRunnerCaps, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, orgLimits, orgSpawnBurstQueue, orgSpawnLimits, orgSpecLimits, rootDiskCapGb, orgPoolLimits, shouldSkipSpawnLock, sandboxSpecMin, K, billingSinks, orgMayUseRegion, grantedPoolsFrom, orgDefaultPool, orgMayUsePool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, rootVolumeEnabled, exclusiveMountsEnabled, scratchDiskEnabled, execWaitComingUpEnabled, restoreFastNetEnabled, restoreCpuHeadroomPayload, restoreExecPriorityPayload, restoreHolesNativePayload, restoreDeferGuestChoresPayload, templateHotRefinePayload, sandboxBurstStormed, execLongStreamEnabled, schedBurstSpreadEnabled, orgExecOutputMaxBytes, spawnFewerRoundTripsEnabled, createGateBatchEnabled, durableSnapshotsEnabled, orgRamOvercommit, orgDefaultTemplate } from '../config';
 import { execOutputBusy, ExecOutputBusy } from '../execReplyBudget';
 import { ExecReplyCut, ExecReplyInvalid, largeReplyBody, ReplyPipe } from './execLargeReply';
 import { hostKeepsDurableSnapshots, snapshotPlacementFields } from '../snapshotsDurable';
@@ -213,6 +213,9 @@ import {
 import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError } from './secrets';
 import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
+import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
+import type { ChatgptDelivery } from '../agentProfiles/chatgpt/files';
+import { AGENTS_TEMPLATE, agentsImageSpec } from '../agentRuns/image';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostCarriesSecretsAt, requiredSecretsWireV } from '../orgSecrets/lease';
 import { livePlaceholderBindings, placeholderEnvConflictMessage, withoutPlaceholderEnv } from '../orgSecrets/placeholderEnv';
@@ -5533,6 +5536,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // An agent profile becomes ordinary `secrets:` entries and env here, before anything reads either, so the
     // secrets path below decides everything about them (who may attach, which hosts carry them). The caller's own
     // env wins over the profile's; a secret listed both ways is refused there as a duplicate alias.
+    let chatgptLogins: ChatgptDelivery[] = [];
     const { profile } = agentProfilesEnabled(auth.orgId) ? ProfileRef.parse({ profile: raw.profile }) : {};
     // What an Idempotency-Key is checked against: the create as it was sent, so editing the profile between
     // a create and its retry changes nothing.
@@ -5550,6 +5554,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.secrets = [...(Array.isArray(own) ? own : []), ...expanded.secrets];
       }
       raw.envVars = { ...expanded.env, ...raw.envVars };
+      chatgptLogins = expanded.chatgpt;
       raw.metadata = { ...raw.metadata, agent_profile: expanded.profile.name };
     }
 
@@ -6024,6 +6029,16 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         raw.image = { ...defaultImageSpec(), steps: [] };
         defaultedImage = true;
       } else raw.template = named;
+    }
+    // `pt-agents`, the template with the coding agents installed, resolves like
+    // the default: a registered one if there is one, else its pinned image (agentRuns/image.ts).
+    if (!raw.image && raw.template?.trim() === AGENTS_TEMPLATE && RUNTIMES[runtime]?.capabilities.customImage
+      && agentRunsEnabled(auth.orgId, auth.role === 'admin')) {
+      const registered = await lookupTpl(AGENTS_TEMPLATE);
+      if (!registered || (registered.state !== 'ready' && registered.state !== 'building')) {
+        raw.template = null;
+        raw.image = agentsImageSpec();
+      }
     }
 
     // Inline-image flow: build (or cache-hit) the template first, then fall
@@ -8650,6 +8665,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
     }
+    // The agents' ChatGPT login files; a create that waits answers once they are there.
+    const chatgptDelivered = deliverChatgptLogins(sbxId, chatgptLogins, body.envVars as Record<string, string>);
     // A non-waiting create answers from the committed rows now: its mount
     // projection (including the stale check) needs no audit result, so start
     // that read beside the audit instead of one round trip after it. Only the
@@ -8692,6 +8709,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // Drain the bounded advisory stale lookup before any exposure early return.
       await waitedMountsRead.catch(() => {});
     }
+    if (finalState === 'running') await chatgptDelivered;
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init

@@ -193,3 +193,26 @@ def profiles_key_order(ctx):
             raise Fail("the first key was reported out of credit but the request was not sent with the second")
         if n == 0:
             ctx.note("no key was reported out of credit: this host's agent predates key switching")
+
+
+@check("profiles.chatgpt_login_file", "secrets", kind="correctness", cost="heavy", serial=True)
+def profiles_chatgpt_login_file(ctx):
+    """ChatGPT sign-in has a switch of its own. With both on, a sandbox on a pasted ChatGPT token finds Codex's login file, which holds a placeholder."""
+    mutating(ctx)
+    with granted(ctx, agentProfiles=True, chatgptSignIn=False), Undo(ctx) as undo:
+        token, value = store_key(ctx, undo, "chatgpt", ["chatgpt.com", "us.chatgpt.com", "auth.openai.com"])
+        body = {"name": f"giga-gpt-{ctx.run_id}".lower().replace(".", "-")[:60], "keys": {"chatgpt-token": token}}
+        if "chatgpt" in json.dumps(ctx.req("GET", f"{P}/catalog")[1]):
+            raise Fail("the catalog lists ChatGPT while its switch is off")
+        code, b, _ = ctx.req("POST", P, body, retry_503=False)
+        if code != 403 or b.get("code") != "chatgpt_sign_in_off":
+            raise Fail(f"a ChatGPT token was taken while its switch is off: {code} {str(b)[:160]}")
+        with granted(ctx, chatgptSignIn=True):
+            g.until(lambda: "chatgpt" in json.dumps(ctx.req("GET", f"{P}/catalog")[1]), FLAG_S, 2, "ChatGPT in the catalog")
+            prof = store_profile(ctx, undo, "gpt", keys=body["keys"])
+            sid, _ = ctx.create(profile=prof["id"])
+            env = guest_env(ctx, sid, ["CHATGPT_ACCESS_TOKEN"], {}, [value])
+            out, _, _ = ctx.exec(sid, "stat -c %a /root/.codex/auth.json && cat /root/.codex/auth.json", check_rc=False)
+            mode, _, text = out.partition("\n")
+            if value in out or mode != "600" or json.loads(text).get("personal_access_token") != env["CHATGPT_ACCESS_TOKEN"]:
+                raise Fail(f"Codex's login file: mode {mode[:80]!r}, want 600 and the placeholder from the env")
