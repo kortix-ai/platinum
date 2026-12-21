@@ -51,21 +51,22 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 
-export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'newer_live' };
+export type SwitchResult = { ok: true } | { ok: false; reason: 'deleted' | 'stopped' | 'newer_live' };
 
 /**
  * THE SWITCH: one statement points the app's URL at this release. Refused when
- * the app was deleted, and when a release with a higher number is already live:
+ * the app was deleted or stopped, and when a release with a higher number is already live:
  * whatever order deploys finish in, older code never replaces newer code.
  * Idempotent, so a control plane that died right after it can run it again.
  */
 export async function switchApp(appId: string, d: { id: string; seq: number; sandboxId: string }): Promise<SwitchResult> {
   const moved = await dbGlobal.update(apps).set({
     currentDeploymentId: d.id, currentSandboxId: d.sandboxId, currentSeq: d.seq, state: 'running', updatedAt: new Date(),
-  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`)).returning({ id: apps.id });
+  }).where(and(eq(apps.id, appId), isNull(apps.deletedAt), sql`COALESCE(${apps.currentSeq}, 0) <= ${d.seq}`,
+    sql`(${apps.stoppedAt} IS NULL OR ${apps.currentDeploymentId} = ${d.id})`)).returning({ id: apps.id });
   if (moved.length) return { ok: true };
-  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
-  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : 'newer_live' };
+  const [a] = await dbGlobal.select({ deletedAt: apps.deletedAt, stoppedAt: apps.stoppedAt }).from(apps).where(eq(apps.id, appId)).limit(1);
+  return { ok: false, reason: !a || a.deletedAt ? 'deleted' : a.stoppedAt ? 'stopped' : 'newer_live' };
 }
 
 export type AppState = 'created' | 'deploying' | 'running' | 'degraded' | 'stopped' | 'failed';

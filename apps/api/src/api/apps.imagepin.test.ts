@@ -35,9 +35,13 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({ ...actualAudit, audit: async () => {} }));
 
 const actualDeploys = await import('../apps/deploys');
+const actingQueue = async (appId: string) => { deploys.push({ appId }); return { id: 'dpl_test', seq: 1, status: 'queued' }; };
 mock.module('../apps/deploys', () => ({
   ...actualDeploys,
-  enqueueDeploy: async (appId: string) => { deploys.push({ appId }); return { id: 'dpl_test', seq: 1, status: 'queued' }; },
+  enqueueDeploy: actingQueue,
+  act: async (appId: string, work: any) => work({
+    app: appRow, commitOf: async () => null, save: async (v: any) => { updated.push(v); }, queue: () => actingQueue(appId),
+  }),
 }));
 
 const { appsRoute } = await import('./apps');

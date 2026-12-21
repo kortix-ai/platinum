@@ -12,18 +12,18 @@
 // the last, and after MAX_RECOVERIES the app stays degraded until its owner
 // acts. Being healthy for SETTLED_MS gives the allowance back. A host this
 // control plane cannot reach says nothing about the app, so it changes nothing.
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { appAuthority } from '../appDomain';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { enqueueDeploy, liveRelease, releaseConfig } from './deploys';
+import { liveRelease, rebuild, releaseConfig, wanted } from './deploys';
 import { refusalText } from './loopback';
 import { platform, type Platform } from './platform';
 import { appDeployments, appRuntime, apps } from './schema';
 import type { AppMetricPoint } from './schema';
-import { PENDING, passes, refreshAppState, type AppRow } from './state';
+import { passes, refreshAppState, type AppRow } from './state';
 
 export const HEALTH = {
   everyMs: 10_000,
@@ -53,6 +53,8 @@ export const markUnknown = (appId: string) => write(appId, { ...FRESH, health: '
 /** Its VM was asked to stop so that it can boot fresh; the next look starts it. */
 export const markRestarting = (appId: string) => write(appId, { ...FRESH, health: 'unknown', healthySince: null, detail: RESTARTING });
 const RESTARTING = 'restarting';
+/** Its owner acted since this look began: the next one sees what they asked for. */
+const CHANGED = 'the app was changed meanwhile';
 
 /** How long until the next recovery may run, after `done` of them. */
 export const backoffMs = (done: number): number => Math.min(HEALTH.maxBackoffMs, HEALTH.firstBackoffMs * 2 ** done);
@@ -66,7 +68,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
 
   if (app.stoppedAt) {
     // Asked to stop, and the stop never reached the VM.
-    if (vm.state === 'running') await on.stopVm(d, app.currentSandboxId);
+    if (vm.state === 'running' && await wanted(app.id, d) === 'down') await on.stopVm(d, app.currentSandboxId);
     return;
   }
   if (vm.state === 'running') {
@@ -85,6 +87,7 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
     // One bad answer is not an outage: it reads unhealthy once it has lasted.
     await write(app.id, { health: sick ? 'unhealthy' : rt?.health ?? 'unknown', detail, checkedAt: now, unhealthySince: since, healthySince: null });
     if (sick) await recover(app, rt, now, async () => {
+      if (await wanted(app.id, d) !== 'up') return CHANGED;
       const r = await on.stopVm(d, app.currentSandboxId!);
       // The next look finds it stopped and starts it: nothing to lose if this process goes away in between.
       return r.status < 400 || r.body?.code === 'sandbox_not_running' ? null : refusalText(r);
@@ -98,23 +101,18 @@ export async function checkApp(app: AppRow, now = new Date()): Promise<void> {
   // after it is the same recovery, not another one.
   const gone = vm.state === 'gone' || (vm.state !== 'stopped' && vm.state !== 'archived' && vm.state !== 'failed-start');
   await write(app.id, { health: 'unhealthy', detail: gone ? 'the VM no longer exists' : `the VM is ${vm.state}`, checkedAt: now, unhealthySince: rt?.unhealthySince ?? now, healthySince: null });
-  const rebuild = async () => {
-    const [pending] = await db.select({ id: appDeployments.id }).from(appDeployments)
-      .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, PENDING as string[]))).limit(1);
-    // A deploy under way brings its own VM.
-    if (!pending) await enqueueDeploy(app.id, { trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
-    return null;
-  };
+  const bootAgain = async () => (await rebuild(app.id, d) ? null : CHANGED);
   const start = async () => {
+    if (await wanted(app.id, d) !== 'up') return CHANGED;
     const r = await on.startVm(d, app.currentSandboxId!);
     // It never ran, so there is no disk to start again from.
-    if (r.body?.code === 'sandbox_not_startable') return rebuild();
+    if (r.body?.code === 'sandbox_not_startable') return bootAgain();
     if (r.status >= 400) return refusalText(r);
     await write(app.id, { health: 'unknown', unhealthySince: null });
     return null;
   };
   if (!gone && rt?.detail === RESTARTING && await start() === null) return;
-  await recover(app, rt, now, gone ? rebuild : start, gone ? 'booted again' : 'started');
+  await recover(app, rt, now, gone ? bootAgain : start, gone ? 'booted again' : 'started');
 }
 
 /** Run one bounded recovery, if one is allowed now. */

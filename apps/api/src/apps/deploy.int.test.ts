@@ -336,7 +336,8 @@ describe('failures', () => {
     const d = await rig.ended(a.d);
     expect(d.error).toMatchObject({ code: 'build_failed', step: 'build', message: 'podman build: exit status 1' });
     expect(d.steps.map((s: any) => s.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped']);
-    expect((await rig.app(a.id)).state).toBe('failed');
+    // Written a moment after the release ends.
+    await rig.until('the app to say so', async () => (await rig.app(a.id)).state === 'failed');
     const log = (cursor: number) => rig.call('GET', `/${a.id}/deployments/${a.d}/logs?cursor=${cursor}`).then((r) => r.body);
     const all = await log(0);
     expect(all.done).toBe(true);

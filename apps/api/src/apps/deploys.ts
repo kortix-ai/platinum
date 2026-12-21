@@ -2,12 +2,13 @@
 //
 // Postgres is the queue. Everything here only writes rows; apps/worker.ts does
 // the work, on any control plane, and picks up where a dead one stopped.
-import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { dbGlobal } from '../db/global';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { maskEnv } from './env';
+import { resolveCommit } from './git';
 import { apps, appDeployments, appRuntime } from './schema';
 import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, runningStep, type AppRow, type DeploymentRow } from './state';
@@ -53,17 +54,12 @@ const madeOfApp = (a: AppRow): Made => ({ source: a.source, envSnapshot: a.runti
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made =>
   ({ source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config: releaseConfig(d, a) });
 
+/** Whether the app says something else than this release was made from. A kept secret is the same ciphertext. */
+export const editedSince = (d: DeploymentRow, a: AppRow): boolean => !sameAs(madeOfRelease(d, a), madeOfApp(a));
+
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 
-/**
- * Queue a release of the app as it is now, or with `restore`, of that release
- * again as it was made. It replaces any release still
- * waiting, which is marked superseded: when the one running ends, the newest
- * goes next. The number is taken under the app's lock, so two deploys in the
- * same instant get two numbers (they used to read the same one, and the loser
- * disappeared after its caller was told 202).
- */
-export async function enqueueDeploy(appId: string, o: {
+type QueueOpts = {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
@@ -71,30 +67,125 @@ export async function enqueueDeploy(appId: string, o: {
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
   rollbackOf?: string | null;
-}): Promise<DeploymentRow> {
-  const row = await db.transaction(async (tx) => {
-    await lockApp(tx, appId);
-    // Read under the lock: an edit saved before this call is in this release.
-    const [app] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
-    if (!app) throw new AppGone();
-    const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
-    const commit = o.commit ?? null;
-    const [last] = await tx.select({ seq: appDeployments.seq }).from(appDeployments)
-      .where(eq(appDeployments.appId, appId)).orderBy(desc(appDeployments.seq)).limit(1);
-    await supersedeQueued(tx, appId);
-    const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
-    const [d] = await tx.insert(appDeployments).values({
-      id: `dpl_${ulid()}`, appId, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
-      source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv, config: made.config,
-      buildKey: buildKeyOf(made.source, commit, made.buildEnv),
-      templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
-      status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
-    }).returning();
-    return d!;
-  });
-  await refreshAppState(appId);
-  wake();
-  return row;
+};
+
+/** One action's hold on an app. */
+export type Acting = {
+  /** The app as it is, and stays until the action ends. */
+  app: AppRow;
+  tx: Tx;
+  save(patch: Partial<typeof apps.$inferInsert>): Promise<AppRow>;
+  /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
+  commitOf(source: AppSource): Promise<DeployCommit | null>;
+  /**
+   * Queue a release of the app as it is now, or with `restore`, of that release
+   * again as it was made. It replaces any release still waiting, which is
+   * marked superseded: when the one running ends, the newest goes next.
+   */
+  queue(o: QueueOpts): Promise<DeploymentRow>;
+};
+class AskRepository extends Error { constructor(readonly orgId: string, readonly source: AppSource) { super('ask the repository first'); } }
+const refOf = (s: AppSource): unknown => (s.kind === 'git' ? [s.repo, s.ref ?? null] : null);
+
+/**
+ * One action on an app at a time, each decided on the app and its releases as
+ * they are then: whichever takes the lock later wins. All of it is written, or
+ * none. Nothing in it may call a VM or a repository, or use a connection but
+ * `tx`: it writes what is wanted, and what follows is done after it.
+ *
+ * With the global database elsewhere the app's row commits there just before
+ * its releases do here. What is lost between the two, the next edit or a retry
+ * puts right: it compares the app with its newest release (shipEdit).
+ */
+export async function act<T>(appId: string, work: (x: Acting) => Promise<T>): Promise<T> {
+  let asked: { ref: unknown; commit: DeployCommit | null } | null = null;
+  for (;;) {
+    let wrote = false;
+    try {
+      const out = await db.transaction(async (tx) => {
+        await lockApp(tx, appId);
+        const onApp = async (g: Tx): Promise<T> => {
+          // Not FOR UPDATE: a release row that names the app is written meanwhile.
+          const [app] = await g.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).for('no key update').limit(1);
+          if (!app) throw new AppGone();
+          const x: Acting = {
+            app, tx,
+            save: async (patch) => {
+              wrote = true;
+              const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date() }).where(eq(apps.id, appId)).returning();
+              return x.app = row!;
+            },
+            commitOf: async (source) => {
+              if (source.kind !== 'git') return null;
+              if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
+              return asked.commit;
+            },
+            queue: (o) => { wrote = true; return queue(tx, x.app, o); },
+          };
+          return work(x);
+        };
+        return GLOBAL_DB_IS_SEPARATE ? dbGlobal.transaction(onApp) : onApp(tx);
+      });
+      if (wrote) { await refreshAppState(appId); wake(); }
+      return out;
+    } catch (e) {
+      if (!(e instanceof AskRepository)) throw e;
+      asked = { ref: refOf(e.source), commit: await resolveCommit(e.orgId, e.source) };
+    }
+  }
+}
+
+/** Queue a release and nothing else. */
+export const enqueueDeploy = (appId: string, o: QueueOpts): Promise<DeploymentRow> => act(appId, (x) => x.queue(o));
+
+/**
+ * Whether the VM of release `d` should be up or down now; null when it is not
+ * what the app runs any more. Asked just before the VM is, by whatever has
+ * waited since it last knew. The moment between is the monitor's to correct.
+ */
+export const wanted = (appId: string, d: DeploymentRow): Promise<'up' | 'down' | null> =>
+  act(appId, async ({ app }) => (app.currentDeploymentId !== d.id ? null : app.stoppedAt ? 'down' as const : 'up' as const))
+    .catch((e) => { if (e instanceof AppGone) return null; throw e; });
+
+/** Boot release `d` again, its VM lost, if the app should still run it. A deploy under way brings its own VM. */
+export const rebuild = (appId: string, d: DeploymentRow): Promise<DeploymentRow | null> => act(appId, async ({ app, tx, queue }) => {
+  if (app.stoppedAt || app.currentDeploymentId !== d.id) return null;
+  return await pendingRelease(appId, tx) ?? await queue({ trigger: 'manual', createdBy: d.createdBy, commit: d.commit, restore: d });
+});
+
+/**
+ * A release of the app as it was edited. The same code as before: an edited
+ * variable must not also ship whatever the branch holds now. Another source is
+ * at its own branch's commit.
+ */
+export async function queueEdited(x: Acting, createdBy: string | null, moved = false): Promise<DeploymentRow> {
+  const base = moved ? null : await baseRelease(x.app, x.tx);
+  return base && sameAs(base.source, x.app.source) ? x.queue({ trigger: 'env', createdBy, commit: base.commit })
+    : x.queue({ trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
+}
+
+/** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
+export async function shipEdit(x: Acting, createdBy: string | null, moved: boolean): Promise<DeploymentRow | null> {
+  const last = await newestRelease(x.app.id, x.tx);
+  // An app that never deployed waits for its first deploy; a stopped one for its start.
+  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, createdBy, moved) : null;
+}
+
+/** The number is taken under the app's lock, so two deploys in the same instant get two. */
+async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
+  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
+  const commit = o.commit ?? null;
+  const last = await newestRelease(app.id, tx);
+  await supersedeQueued(tx, app.id);
+  const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
+  const [d] = await tx.insert(appDeployments).values({
+    id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
+    source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv, config: made.config,
+    buildKey: buildKeyOf(made.source, commit, made.buildEnv),
+    templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null,
+    status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
+  }).returning();
+  return d!;
 }
 
 const finish = (d: Pick<DeploymentRow, 'steps'>, as: 'failed' | 'skipped') => ({ steps: endedSteps(d.steps, as), finishedAt: new Date(), attempts: 0 });
@@ -129,23 +220,26 @@ const cancelledBy = (d: DeploymentRow, message: string): DeployError =>
  * then stops its build and deletes what it made. False = too late, or over.
  */
 export async function cancelDeploy(d: DeploymentRow, message = 'cancelled'): Promise<boolean> {
-  const error = cancelledBy(d, message);
-  const done = await db.update(appDeployments).set({
-    status: 'cancelled', ...finish(d, 'skipped'), error, errorMessage: message, runAt: sql`now()`,
-  }).where(and(
-    eq(appDeployments.id, d.id), inArray(appDeployments.status, PENDING as string[]), isNull(appDeployments.switchingAt),
-  )).returning({ id: appDeployments.id });
-  if (!done.length) return false;
+  if (!await cancelRow(db, d, message)) return false;
   await refreshAppState(d.appId);
   wake();
   return true;
 }
+async function cancelRow(ex: Tx | typeof db, d: DeploymentRow, message: string): Promise<boolean> {
+  const error = cancelledBy(d, message);
+  const done = await ex.update(appDeployments).set({
+    status: 'cancelled', ...finish(d, 'skipped'), error, errorMessage: message, runAt: sql`now()`,
+  }).where(and(
+    eq(appDeployments.id, d.id), inArray(appDeployments.status, PENDING as string[]), isNull(appDeployments.switchingAt),
+  )).returning({ id: appDeployments.id });
+  return done.length > 0;
+}
 
 /** Cancel whatever of the app's is queued or running (Stop, a rollback). */
-export async function cancelPending(appId: string, message: string): Promise<void> {
-  const rows = await db.select().from(appDeployments)
-    .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[])));
-  for (const d of rows) await cancelDeploy(d, message);
+export async function cancelPending({ app, tx }: Acting, message: string): Promise<void> {
+  const rows = await tx.select().from(appDeployments)
+    .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, PENDING as string[])));
+  for (const d of rows) await cancelRow(tx, d, message);
 }
 
 /**
@@ -169,22 +263,20 @@ export async function releaseDeletedApp(appId: string): Promise<void> {
 }
 
 /** The release an app runs, with everything it was made from; null before the first. */
-export async function liveRelease(a: AppRow): Promise<DeploymentRow | null> {
+export async function liveRelease(a: AppRow, ex: Tx | typeof db = db): Promise<DeploymentRow | null> {
   if (!a.currentDeploymentId) return null;
-  const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
+  const [d] = await ex.select().from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId)).limit(1);
   return d ?? null;
 }
+async function newestRelease(appId: string, ex: Tx, only?: SQL): Promise<DeploymentRow | null> {
+  const [d] = await ex.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), only)).orderBy(desc(appDeployments.seq)).limit(1);
+  return d ?? null;
+}
+const pendingRelease = (appId: string, ex: Tx) => newestRelease(appId, ex, inArray(appDeployments.status, PENDING as string[]));
 
 /** The app's newest release that is queued or running, else the live one, else its newest. */
-export async function baseRelease(a: AppRow): Promise<DeploymentRow | null> {
-  const [pending] = await db.select().from(appDeployments)
-    .where(and(eq(appDeployments.appId, a.id), inArray(appDeployments.status, PENDING as string[]))).orderBy(desc(appDeployments.seq)).limit(1);
-  if (pending) return pending;
-  const live = await liveRelease(a);
-  if (live) return live;
-  const [any] = await db.select().from(appDeployments).where(eq(appDeployments.appId, a.id)).orderBy(desc(appDeployments.seq)).limit(1);
-  return any ?? null;
-}
+const baseRelease = async (a: AppRow, ex: Tx): Promise<DeploymentRow | null> =>
+  await pendingRelease(a.id, ex) ?? await liveRelease(a, ex) ?? newestRelease(a.id, ex);
 
 // ── the public shape ──────────────────────────────────────────────────────
 

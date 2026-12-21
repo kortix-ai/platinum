@@ -2,9 +2,11 @@
 // routes, with a real git repository behind a real ref advertisement
 // (apps/testRig.ts for the rest). Run: bun test src/apps/git.int.test.ts
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Hono } from 'hono';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -21,17 +23,20 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 let server: ReturnType<typeof Bun.serve>;
 let repo = '';
 const TOKEN = 'tok3n';
+/** What /slow waits for before it answers. */
+let slow = Promise.resolve();
 
 beforeAll(async () => {
   git('init', '-q', '-b', 'trunk');
   commit('first');
-  server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(req) {
+  server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
     if (u.pathname === '/page/info/refs') return new Response('<!doctype html><p>not git</p>');
-    if (!['/repo/info/refs', '/private/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
+    if (u.pathname === '/slow/info/refs') await slow;
+    if (!['/repo/info/refs', '/private/info/refs', '/slow/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
     const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
   } });
@@ -111,5 +116,52 @@ describe('what is built', () => {
     const now = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
     expect(now.commit.sha).toBe(moved);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+  });
+});
+
+describe('the commit is of the source that is deployed', () => {
+  dbTest('a deploy that waited for a repository the app no longer uses deploys what it uses now', async () => {
+    const a = await rig.create('unused', 'slow', { source: { kind: 'git', repo: `${repo}/slow` } });
+    await rig.ended(a.d);
+    let answer!: () => void;
+    slow = new Promise((r) => { answer = r; });
+    const waiting = rig.call('POST', `/${a.id}/deploy`);
+    await Bun.sleep(200);
+    await rig.ended((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'image', image: 'web:9' } })).body.deployment.id);
+    answer();
+    const d = await rig.ended((await waiting).body.deployment.id);
+    expect([d.status, d.source, d.commit]).toEqual(['live', { kind: 'image', image: 'web:9' }, null]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('an app moved to another branch while it was stopped starts at that branch, not at the commit it ran', async () => {
+    const a = await rig.create('unused', 'moved', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    const first = await rig.ended(a.d);
+    await rig.call('POST', `/${a.id}/stop`);
+    expect((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/repo`, ref: 'feature/x' } })).body.redeploy_queued).toBe(false);
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/start`)).body.deployment.id);
+    expect([d.status, d.commit.sha, d.template_id === first.template_id]).toEqual(['live', git('rev-parse', 'feature/x'), false]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a push still on its way when the app was given another source deploys nothing', async () => {
+    const { handleGitPush } = await import('../api/apps');
+    const a = await rig.create('unused', 'push', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    await rig.ended(a.d);
+    const secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
+    const raw = JSON.stringify({ ref: 'refs/heads/trunk', after: git('rev-parse', 'trunk') });
+    let reached!: () => void, go!: () => void;
+    const there = new Promise<void>((r) => { reached = r; }), sent = new Promise<void>((r) => { go = r; });
+    // Read only once the app was looked up (no high-water mark: nothing is pulled ahead).
+    const body = new ReadableStream({ async pull(c) { reached(); await sent; c.enqueue(new TextEncoder().encode(raw)); c.close(); } }, { highWaterMark: 0 });
+    const pushed = new Hono().post('/:id', handleGitPush).request(`/${a.id}`, {
+      method: 'POST', body, duplex: 'half', headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` },
+    } as RequestInit);
+    await there;
+    await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:9' } })).body.deployment.id);
+    go();
+    expect(await (await pushed).json()).toEqual({ ok: true, ignored: 'the app is built from something else now' });
+    expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(2);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 });
