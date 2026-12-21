@@ -34,7 +34,7 @@ export class Rig {
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   /** Requests the edge served to a guest, newest last. */
-  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null }[] = [];
+  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
   private agent: ReturnType<typeof setInterval> | null = null;
@@ -44,7 +44,7 @@ export class Rig {
   constructor(readonly pg: Pg) {}
 
   async up(): Promise<void> {
-    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req) => this.serve(req), idleTimeout: 60 });
+    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
     const { appsRoute } = await import('../api/apps');
     const { apiOnError } = await import('../apiOnError');
@@ -127,7 +127,7 @@ export class Rig {
   }
 
   // ── the host edge, and the app behind it ────────────────────────────────
-  private async serve(req: Request): Promise<Response> {
+  private async serve(req: Request, srv: ReturnType<typeof Bun.serve>): Promise<Response> {
     const { decodeRouteHint } = await import('../../../edge/src/routeHint');
     const { buildForwardHeaders } = await import('../../../edge/src/forwardHeaders');
     const { parseSandboxHost } = await import('../../../edge/src/sandboxHost');
@@ -144,7 +144,10 @@ export class Rig {
     if (plan.down) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
-    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host') });
+    // received: the headers as the control plane sent them, before this edge's own stripping.
+    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers) });
+    // The app echoes what a WebSocket sends it.
+    if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
     return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
   }
 
@@ -173,6 +176,14 @@ export class Rig {
     const r = await proxySandboxRequest(new Request(`http://${appHost(slug)}/`, { headers: { host: appHost(slug) } }));
     return { status: r.status, body: await r.text() };
   }
+  /** Any request to the app's URL, through the control plane's proxy. */
+  async request(slug: string, path = '/', init: RequestInit = {}): Promise<Response> {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const { appHost } = await import('../appDomain');
+    const headers = new Headers(init.headers);
+    headers.set('host', appHost(slug));
+    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }));
+  }
   async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 15_000): Promise<T> {
     const by = Date.now() + ms;
     for (;;) {
@@ -189,4 +200,46 @@ export class Rig {
   /** Every release of the app has given back all it must. */
   settled = (appId: string, ms?: number) => this.until('cleanup', async () =>
     (await this.pg`SELECT 1 FROM app_deployments WHERE app_id = ${appId} AND run_at IS NOT NULL`).length === 0, ms);
+}
+
+/** A control plane's WebSocket listener for app hosts, as server.ts upgrades them. The client cannot set Host, so the app's slug rides in the query. */
+export async function serveAppSockets() {
+  const p = await import('../sandboxProxy');
+  const { appHost } = await import('../appDomain');
+  return Bun.serve<import('../sandboxProxy').SandboxProxyWSData>({
+    port: 0, hostname: '127.0.0.1',
+    async fetch(req, srv) {
+      const slug = new URL(req.url).searchParams.get('slug');
+      if (!slug) return new Response('not a test socket', { status: 400 });
+      const headers = new Headers(req.headers);
+      headers.set('host', appHost(slug));
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${appHost(slug)}/ws`, { headers }));
+      if (r.kind === 'response') return r.response;
+      const up = await p.prepareSandboxProxyUpstream(r.data);
+      if (!up.ok) { r.data.release?.(); return up.response; }
+      return srv.upgrade(req, { data: r.data }) ? undefined : new Response('upgrade failed', { status: 500 });
+    },
+    websocket: {
+      open(ws) { p.openSandboxProxyUpstream(ws); }, message(ws, m) { p.forwardSandboxProxyMessage(ws, m); },
+      drain(ws) { p.drainSandboxProxy(ws); }, close(ws, code, reason) { p.closeSandboxProxyUpstream(ws, code, reason); },
+    },
+  });
+}
+
+export type AppSocket = { closed: null | { code: number; reason: string }; echo(m: string): Promise<void> };
+/** Open a WebSocket to the app through that listener. `echo` proves it still reaches the app. */
+export async function openAppSocket(port: number, slug: string, headers: Record<string, string> = {}): Promise<AppSocket> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/?slug=${slug}`, { headers } as any);
+  let last = '';
+  const until = async (what: string, ok: () => boolean) => {
+    for (const by = Date.now() + 5000; !ok();) {
+      if (Date.now() > by || s.closed) throw new Error(`no ${what}; closed: ${JSON.stringify(s.closed)}`);
+      await Bun.sleep(10);
+    }
+  };
+  const s: AppSocket = { closed: null, echo: async (m) => { ws.send(m); await until(`echo of ${m}`, () => last === m); } };
+  ws.onmessage = (e) => { last = String(e.data); };
+  ws.onclose = (e) => { s.closed = { code: e.code, reason: e.reason }; };
+  await until('open socket', () => ws.readyState === WebSocket.OPEN);
+  return s;
 }

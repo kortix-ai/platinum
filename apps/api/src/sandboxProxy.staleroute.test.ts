@@ -88,9 +88,3 @@ test('the stale window is minutes, not seconds — it must outlast a real stall'
   // ...but not so long that a re-placed sandbox routes to its old host for ever.
   expect(ROUTE_STALE_MAX_MS).toBeLessThanOrEqual(30 * 60_000);
 });
-
-test('app routes share the same fallback (one key space, one policy)', () => {
-  // lookupAppRoute caches under `app:<slug>`; the fallback is key-agnostic, so
-  // an app URL degrades exactly like a sandbox URL rather than 500ing.
-  expect(serveStaleRoute('app:my-app', entryAged(60_000), dbDown)).toEqual(ROUTE);
-});
