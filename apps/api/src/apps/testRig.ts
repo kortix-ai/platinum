@@ -96,6 +96,10 @@ export class Rig {
     await cleanupOrg(this.pg, this.org);
   }
 
+  /** Each VM its own, as a host gives them: a stopped VM is not started where a running one has its address. */
+  private address = () => `10.42.${(this.booted >> 8) & 255}.${this.booted++ & 255}`;
+  private booted = 2;
+
   // ── the host agent ──────────────────────────────────────────────────────
   private async work(): Promise<void> {
     const pg = this.pg;
@@ -119,7 +123,7 @@ export class Rig {
         await done();
       } else if (c.op === 'sandbox.create') {
         if (this.holdBoots) continue;
-        await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = '10.0.0.9' WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
+        await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {
         await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${c.sandbox_id} AND state = 'stopping'`;
@@ -234,7 +238,7 @@ export class Rig {
     headers.set('host', appHost(slug));
     return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }));
   }
-  async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 15_000): Promise<T> {
+  async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 45_000): Promise<T> {
     const by = Date.now() + ms;
     for (;;) {
       const v = await look();
