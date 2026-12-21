@@ -25,7 +25,7 @@ import { moveInvitation } from '../inviteState';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
-import { eq, and, desc, isNull, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -245,12 +245,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         personal: isPersonalOrg(r, r.my_email ?? null),
       }));
     }
-    const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
+    // gpuEnabled as create reads it: drizzle decodes an owner's jsonb string too, whose keys say nothing.
+    const [org] = await db.select({ ...getTableColumns(bauthOrganization), gpuEnabled: sql<string | null>`${bauthOrganization.metadata}->>'gpuEnabled'` })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
     if (org) activeOrg = { id: org.id, name: org.name, slug: org.slug };
     // gpu_enabled feature — was an int flag on legacy `orgs`. Now lives in
     // bauth_organization.metadata.gpuEnabled (set via /internal/admin/orgs/:id/gpu-enabled).
     const features = {
-      gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
+      gpuEnabled: org?.gpuEnabled === 'true',
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId),

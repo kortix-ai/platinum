@@ -5496,6 +5496,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // A sandbox warm-pool fill (sandboxPool.ts): platform inventory (metadata.pool, as a pooled browser's
     // sandbox) until a create claims it, keyed by its bucket.
     const poolMark = sandboxPoolMarkOf(c);
+    // Either kind of warm-pool fill is speculative: it never takes a GPU host
+    // (scheduler.ts excludeGpuHosts), where idle inventory would hold a GPU
+    // create's RAM and vCPUs. poolPlacementOf keeps it so for a re-placement.
+    const warmFill = serviceMeta?.pool === true || !!poolMark;
     if (poolMark) raw.metadata = { ...raw.metadata, pool: true, pool_key: poolMark };
     // The hard lifetime (sandboxTtl.ts): counted from the start of this create,
     // and written by the INSERT itself, so no committed sandbox ever lacks it.
@@ -7018,6 +7022,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       deferCapacityReconcile: defer,
       burstSpread,
       ramOvercommit,
+      ...(warmFill ? { excludeGpuHosts: true } : {}),
       // A Worker's first cell (a later one is pinned above) sets the host
       // every later one joins: it goes to the roomiest one, not where the
       // template already is nor where the queue is shortest (dev
@@ -7521,6 +7526,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
               // The pin names the host, not the pool: an unpooled create never
               // lands on a dedicated host, a strict pooled one never leaves its pool.
               pools: poolTiers({ pool: reqPool, poolFallback: reqPoolFallback }),
+              excludeGpuHosts: warmFill,
               deferCapacityReconcile: deferral,
             }, tx)
           : await schedule(unpinnedPlacement(deferral, roomiest), tx);

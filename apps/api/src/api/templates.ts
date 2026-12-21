@@ -144,7 +144,13 @@ export const BUILD_HOST_TOLERANCE_S = 300;
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
-  opts: { avoidHostIds?: readonly string[] } = {},
+  // `forMove`: a queued build looking for a host that can run it now
+  // (buildMoveTarget). GPU hosts then rank last among the hosts that can, below
+  // the free-slot key too: above it, a full host without a GPU hid a GPU host
+  // with a free slot. The cordon stays first and nothing is filtered, so a move
+  // never leaves a live host's queue for a cordoned or stale host because the
+  // healthy ones are full.
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -190,12 +196,17 @@ export async function pickHealthyBuildHost(
   // minutes of joining. Each one was ratified with guest_kernel 6.8.0-100 and
   // then failed to boot on every general host ("cold-boot exhausted 3
   // host(s)"), and the builds ate capacity the pool exists to keep free.
-  // Then, in order (PROD 2026-10-24, one eu-west host took 8 builds in a row
+  // In order, below the cordon (PROD 2026-10-24, one eu-west host took 8 builds in a row
   // while others sat idle; one waited 73 min for a slot):
   //   1. not a host this build's lineage keeps failing on (buildScheduler.ts);
-  //   2. a free build slot (slots minus pending + in_progress builds);
-  //   3. the fewest open builds;
-  //   4. the freshest heartbeat.
+  //   2. not a GPU host (gpu_total > 0): a build needs no GPU, and the vCPUs and
+  //      RAM it holds for minutes there are a GPU create's (scheduler.ts
+  //      noGpuRank). A preference, so a fleet of GPU hosts only still builds,
+  //      and below 1, so a build does not go back to a host it fails on while a
+  //      GPU host is healthy. For a move, below 3 (`forMove` above);
+  //   3. a free build slot (slots minus pending + in_progress builds);
+  //   4. the fewest open builds;
+  //   5. the freshest heartbeat.
   // A host with no free slot is still a valid answer: the build waits there as
   // `pending` and reconcileQueuedBuilds moves it the moment another host frees.
   // Concurrent picks read the same loads, so a parallel burst can land on one
@@ -219,7 +230,9 @@ export async function pickHealthyBuildHost(
          AND ${dcs ? sqlExpr`hosts.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
+                ${opts.forMove ? sqlExpr`` : sqlExpr`(hosts.gpu_total > 0) ASC,`}
                 (${HOST_BUILD_SLOTS_SQL} - load.open > 0) DESC,
+                ${opts.forMove ? sqlExpr`(hosts.gpu_total > 0) ASC,` : sqlExpr``}
                 load.open ASC,
                 hosts.last_heartbeat DESC
        LIMIT 1`);
