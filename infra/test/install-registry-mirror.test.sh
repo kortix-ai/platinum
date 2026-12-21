@@ -40,6 +40,10 @@ before="$(cat "$PT_FAKE_CHAIN")"
 PT_REGISTRY_MIRROR_PORT=5001 "$SCRIPT" --firewall >/dev/null
 grep -Fq 'tcp dport 5001 ct state new accept comment "pt-registry-mirror"' "$PT_FAKE_CHAIN" || fail "new port not live"
 [ "$(grep -c pt-registry-mirror "$PT_FAKE_CHAIN")" = 1 ] || fail "duplicate rules"
+# A host installed with a port of its own keeps it when nothing names one.
+echo 'REGISTRY_HTTP_ADDR=10.42.0.1:5002' > "$TMP/listen.env"
+PT_REGISTRY_MIRROR_LISTEN_ENV="$TMP/listen.env" "$SCRIPT" --firewall >/dev/null
+grep -Fq 'tcp dport 5002 ct state new accept comment "pt-registry-mirror"' "$PT_FAKE_CHAIN" || fail "the host's own port was not kept"
 rm -f "$PT_FAKE_CHAIN"
 "$SCRIPT" --firewall | grep -q 'nothing to open' || fail "missing chain not tolerated"
 if PT_REGISTRY_MIRROR_PORT='5000; reboot' "$SCRIPT" --firewall 2>/dev/null; then fail "accepted a bad port"; fi
@@ -53,6 +57,8 @@ grep -q '^ExecStart=/usr/local/bin/registry serve /opt/platinum/infra/registry-m
 grep -q '^ExecStopPost=/bin/systemctl start platinum-registry-mirror$' "$UNITS/platinum-registry-gc.service" || fail "GC does not bring the mirror back"
 grep -q 'MIRROR_GC=/bin/systemctl start platinum-registry-gc.service' "$UNITS/platinum-registry-cap.service" || fail "cap does not start the GC unit"
 grep -q 'is-active --quiet platinum-registry-gc.service' "$UNITS/platinum-registry-sweep.service" || fail "sweep does not skip a running GC"
+grep -q '^ExecStart=/usr/bin/env MIRROR_TAG_MAX_AGE_HOURS=0 /bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh$' "$UNITS/platinum-registry-sweep.service" || fail "the sweep does not hold the cap"
+[ "$(grep -o 'MIRROR_CAP_PCT=[0-9]*' "$UNITS/platinum-registry-sweep.service")" = "$(grep -o 'MIRROR_CAP_PCT=[0-9]*' "$UNITS/platinum-registry-cap.service")" ] || fail "the sweep and the daily job hold different caps"
 for f in "$UNITS"/platinum-registry-*.service "$MIRROR"/box/platinum-registry-gc.service; do
   while read -r p; do
     [ -e "$ROOT/${p#/opt/platinum/}" ] || fail "$(basename "$f") names $p, not in the repo"

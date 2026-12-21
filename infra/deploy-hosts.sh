@@ -588,6 +588,16 @@ for H in "${HOSTS[@]}"; do
       { sudo bash /opt/platinum/infra/scripts/install-runner-cache.sh --refresh 2>&1 || echo 'WARN: runner cache refresh failed (see above)'; } | sed 's/^/    /'
     fi
 
+    # -- BEGIN docker-mirror (install) --
+    # The Docker Hub mirror (install-registry-mirror.sh), on every host: runner
+    # VMs land on any of them, and Docker Hub limits pulls per address, so the
+    # jobs of a host without it run out together. Before the restart below,
+    # which is what makes the agent offer its port to guests (host.env). A host
+    # that has it is brought up to date and keeps its Docker Hub account. Never
+    # fails the roll: without the mirror a job pulls from Docker Hub.
+    { sudo timeout 300 bash /opt/platinum/infra/scripts/install-registry-mirror.sh 2>&1 || echo 'WARN: Docker mirror not installed or not refreshed (see above); rolling on without it'; } | sed 's/^/    /'
+    # -- END docker-mirror (install) --
+
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.
@@ -937,6 +947,23 @@ for H in "${HOSTS[@]}"; do
     if [ \"\$lost\" -gt 1 ]; then
       echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs:\$lost_ids (check KillMode=process / pt-vms.slice and the recovery journal)\"; exit 12
     fi
+    # -- BEGIN docker-mirror (check) --
+    # Reported, not gated. Both halves: it answers, and the agent that has just
+    # started lets guests reach its port.
+    mirror_code=000
+    for mirror_i in 1 2 3 4 5 6 7 8 9 10; do
+      mirror_code=\$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://10.42.0.1:5000/v2/ || true)
+      [ \"\$mirror_code\" = 200 ] && break
+      sleep 1
+    done
+    mirror_guests=no
+    if sudo nft list chain inet platinum_filter pt_guest_in 2>/dev/null | grep 'tcp dport' | grep -qw 5000; then mirror_guests=yes; fi
+    if [ \"\$mirror_code\" = 200 ] && [ \"\$mirror_guests\" = yes ]; then
+      echo \"    docker mirror: answers on 10.42.0.1:5000, open to guests\"
+    else
+      echo \"    WARN: docker mirror: HTTP \$mirror_code on 10.42.0.1:5000, open to guests: \$mirror_guests; jobs here pull from Docker Hub\"
+    fi
+    # -- END docker-mirror (check) --
     if [ \"${PT_PROMOTE_SECRET_CARRIER:-0}\" = \"1\" ]; then
       # Source IP identifies the tenant at the egress proxy. The helper refuses
       # any missing or non-zero spoof counter before it enables enforcement.
