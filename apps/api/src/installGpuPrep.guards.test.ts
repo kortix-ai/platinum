@@ -35,3 +35,18 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   // The bundle ships all of infra/, so infra/scripts/prep-gpu-vfio.sh rides along.
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
+
+test('--gpu puts PT_CH_UID_PER_VM=1 in host.env; without it host.env is what it was', () => {
+  const at = INSTALL.indexOf('[ -z "\\$FLEET_ENV" ]');
+  const block = INSTALL.slice(at, INSTALL.indexOf('chmod 0600 /etc/platinum/host.env', at))
+    .replaceAll('\\$', '$').replaceAll('\\\\n', '\\n').replaceAll('/etc/platinum/host.env', '"$OUT"');
+  const written = (gpu: string) => {
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\nOUT=$(mktemp)\n${block}cat "$OUT"; rm "$OUT"`], { env: { FLEET_ENV: 'PT_CH_UID=platinum-vmm', PT_GPU_PREP: gpu } });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    return r.stdout.toString();
+  };
+  expect(written('1')).toBe('PT_CH_UID=platinum-vmm\nPT_CH_UID_PER_VM=1\n');
+  expect(written('0')).toBe('PT_CH_UID=platinum-vmm\n');
+  // Once, for a host that reaches it: nothing else in the installer writes the key.
+  expect(INSTALL.split('PT_CH_UID_PER_VM=1').length - 1).toBe(1);
+});

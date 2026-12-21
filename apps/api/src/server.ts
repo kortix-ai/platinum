@@ -1452,6 +1452,9 @@ if grep -q '^PT_CH_UID=' <<<"\$FLEET_ENV" && ! id platinum-vmm >/dev/null 2>&1; 
   FLEET_ENV=\$(printf '%s\\n' "\$FLEET_ENV" | grep -v '^PT_CH_UID=')
 fi
 [ -z "\$FLEET_ENV" ] || printf '%s\\n' "\$FLEET_ENV" >> /etc/platinum/host.env
+# A GPU host runs each Cloud Hypervisor as a uid of its own (ch_pervm_uid.go): the
+# agent offers no GPU without it.
+[ "\$PT_GPU_PREP" != 1 ] || echo PT_CH_UID_PER_VM=1 >> /etc/platinum/host.env
 chmod 0600 /etc/platinum/host.env
 umask 022
 
