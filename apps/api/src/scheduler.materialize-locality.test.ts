@@ -17,7 +17,7 @@ test('recent successful exact materialization bridges locality until heartbeat c
   );
 
   expect(scheduler).toContain('preferTemplateId?: string | null');
-  expect(order).toContain('templateLocalityRank(!!preferTemplateDir, preferTemplateId, preferSnapshotName)');
+  expect(order).toContain('templateLocalityRank(!!preferTemplateDir, preferTemplateId, req.preferSnapshotRestores ? preferSnapshotName : null)');
   expect(locality).toContain('recentTemplateMaterialization(tplId');
   expect(scheduler).toContain("${metadata}->'recentMaterializations'->${templateId}");
   expect(scheduler).toContain("${metadata}->'recentMaterializations'->>${templateId}");
@@ -47,4 +47,7 @@ test('the template-locality key counts a host holding the warm snapshot as local
 
 test('sandbox creation passes the exact template generation to the scheduler', () => {
   expect(sandboxes).toContain('preferTemplateId: tpl.id');
+  // ...and whether it restores the capture, with the spawn's own cold-boot conditions.
+  expect(sandboxes).toContain('preferSnapshotName, preferSnapshotRestores, minSecretPolicyV');
+  expect(sandboxes).toMatch(/const preferSnapshotRestores = statefulMatch && !body\.skipWarmPool && preparedMounts\.length === 0\s+&& heldMounts\.length === 0 && !body\.gpus;/);
 });

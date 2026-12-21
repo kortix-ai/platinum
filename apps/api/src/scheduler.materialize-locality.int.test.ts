@@ -83,7 +83,7 @@ async function resetCapacity(): Promise<void> {
              WHERE id = ANY(${hostIds})`;
 }
 
-async function place(extra: { preferSnapshotName?: readonly string[] } = {}): Promise<string | undefined> {
+async function place(extra: { preferSnapshotName?: readonly string[]; preferSnapshotRestores?: boolean } = {}): Promise<string | undefined> {
   const result = await schedule({
     ...extra,
     // A unique large shape prevents unrelated ready fixtures from entering the
@@ -174,9 +174,12 @@ dbTest('a host holding the warm snapshot is template-local without the template 
   // `kept` is deeper, so once locality ties the queue-depth key picks `evicted`.
   await command(kept, null, 'pending', null, 'sandbox.backup');
 
-  expect(await place({ preferSnapshotName: [SNAPSHOT] })).toBe(evicted);
+  expect(await place({ preferSnapshotName: [SNAPSHOT], preferSnapshotRestores: true })).toBe(evicted);
   await resetCapacity();
 
-  // A create that restores no capture still follows the rootfs, as before.
+  // A stateful create that cold-boots the template rootfs (mounts, skipWarmPool, GPUs: api/sandboxes.ts
+  // preferSnapshotRestores false) still follows the rootfs, as does a create with no snapshot at all.
+  expect(await place({ preferSnapshotName: [SNAPSHOT], preferSnapshotRestores: false })).toBe(kept);
+  await resetCapacity();
   expect(await place()).toBe(kept);
 });
