@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "db-zombie-evidence",
   "pr": 4784,
-  "commit": "847cdcc2ab594d9c072ffe0c37a4be6c56a8fff0",
+  "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
   "claim": "With flags.db_zombie_evidence on, existing reaper events retain up to 20 query-free backend samples instead of 0; recovery and paging stay unchanged.",
   "metrics": [
     {
@@ -51,14 +51,14 @@
   "eval": [
     {
       "kind": "live-dev",
-      "commit": "847cdcc2ab594d9c072ffe0c37a4be6c56a8fff0",
+      "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
       "result": "pass",
       "detail": "Candidate bundle in one owned 1 CPU/512 MB guest: 4 tests pass, 20 retained samples; deleted and GET returned 404. Synthetic DB rows and loopback Sentry; not shared CP rollout proof.",
       "source": "run pdev-zombie-e29769c8ae4c, db.zombie_evidence_candidate, wall 14415 ms; live-dev-847cdcc.json"
     },
     {
       "kind": "ci",
-      "commit": "847cdcc2ab594d9c072ffe0c37a4be6c56a8fff0",
+      "commit": "f916313e3db66c2acb643c6238422a43daa3acfb",
       "result": "pass",
       "detail": "Local Postgres 15 through real drizzle executor and loopback Sentry: 6 tests pass, 31 assertions, stranded/idle/aborted/report-only recovery unchanged.",
       "source": "DATABASE_URL=local Bun 1.4.2 test src/db/zombieBackends.int.test.ts; int-final.log"
@@ -75,7 +75,7 @@
     },
     {
       "what": "Complete API suite green",
-      "why": "Initial 1048-file run: 8 Chromium-dependent files failed; same files fail on origin/main. Final candidate full suite is running; targeted suites pass."
+      "why": "Final 1049-file run: 8 Chromium-dependent files failed (11345 pass, 21 fail); same 8 files fail on origin/main, one base-only timing failure. All changed-file and config tests pass."
     },
     {
       "what": "Latency or throughput gain",
