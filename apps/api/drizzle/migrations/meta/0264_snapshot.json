@@ -1,5 +1,5 @@
 {
-  "id": "ebb0d136-925e-42ae-9d2f-79cde2fed5b1",
+  "id": "6380f48a-70bf-4753-8b8f-e56faa857d50",
   "prevId": "2bbc6d35-9445-4ace-937f-f95715420ea1",
   "version": "7",
   "dialect": "postgresql",
@@ -2175,6 +2175,12 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true
+        },
+        "gpu_secs": {
+          "name": "gpu_secs",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
