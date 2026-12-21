@@ -195,11 +195,6 @@ export interface AppCreateOptions {
   access_mode?: AppAccessMode;
   /** The password or token, 8-512 characters. Write-only. */
   access_secret?: string | null;
-  /** Path in the app → shared volume. null or {}: none. */
-  volumes?: Record<string, AppVolumeMount> | null;
-  /** A command run once for each release, in its new VM, before it serves (a database migration, say): the program
-   *  and its arguments, not a shell line. If it fails the release does not go live. null: none. */
-  release_cmd?: string[] | null;
 }
 
 export interface AppUpdateOptions {
