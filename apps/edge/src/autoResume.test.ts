@@ -1,7 +1,7 @@
 // The edge's auto-resume, driven against a fake control plane with a fake
 // clock. Both claims below were only comments (and later source pins) while
 // they failed live on dev, 2026-09-05.
-import { test, expect } from 'bun:test';
+import { test, expect, spyOn } from 'bun:test';
 import { makeAutoResume, parseResumeMs, DEFAULT_RESUME_MS, REFUSED_COOLDOWN_MS, RESUME_HOLDS_MAX, type ResumeRoute } from './autoResume';
 
 const stopped: ResumeRoute = { fullId: 'sbx_A', internalIp: null, ports: [8080], orgId: 'org', state: 'stopped', deleted: false, exposures: {} };
@@ -215,23 +215,26 @@ test('409 sandbox_deleting (the browsers expiry sweep is deleting the box) ends 
  * the real one does (api/sandboxes.ts waitedLifecycleResponse): 200 once it
  * runs, 202 when its time is up. Time is virtual, and several wakes share it.
  */
-function controlPlane(wakeMs: number, resumeMs = 30_000) {
-  let t = 0; let open = 0; let openMost = 0;
+function controlPlane(wakeMs: number, resumeMs = 30_000, silent = (_what: 'resume' | 'read') => false) {
+  let t = 0; let open = 0;
   const due: Array<{ at: number; go: () => void }> = [];
   const sleep = (ms: number) => new Promise<void>((go) => { due.push({ at: t + ms, go }); });
   const calls = { resume: 0, held: 0, get: 0 };
   const runsAt = new Map<string, number>();
-  const fetchImpl = (async (url: string) => {
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
     const u = new URL(String(url)); const id = u.pathname.split('/')[3]!;
+    const never = () => new Promise<Response>((_, cut) => init!.signal!.addEventListener('abort', () => cut(new Error('cut'))));
     if (!u.pathname.endsWith('/resume')) {
       calls.get++;
+      if (silent('read')) return never();
       await sleep(20);
       const up = t >= (runsAt.get(id) ?? Infinity);
       return Response.json({ id, state: up ? 'running' : 'starting', internal_ip: up ? '10.42.1.9' : null, exposed_ports: [8080], org_id: 'org', metadata: {} });
     }
     calls.resume++;
-    openMost = Math.max(openMost, ++open);
+    open++;
     runsAt.set(id, t + wakeMs);
+    if (silent('resume')) return never().finally(() => { open--; });
     await sleep(100);
     const hold = u.searchParams.get('wait_for_state') === 'running' ? Number(u.searchParams.get('wait_timeout_ms')) : 0;
     if (hold) { calls.held++; await sleep(Math.min(hold, Math.max(0, runsAt.get(id)! - t))); }
@@ -253,7 +256,9 @@ function controlPlane(wakeMs: number, resumeMs = 30_000) {
     }
   };
   const box = (id: string): ResumeRoute => ({ ...stopped, fullId: id });
-  return { ar, calls, run, box, clock: () => t, openMost: () => openMost };
+  // The limits a request is given, in virtual time.
+  const limit = (ms: number) => { const c = new AbortController(); void sleep(ms).then(() => c.abort()); return c.signal; };
+  return { ar, calls, run, box, limit, clock: () => t, open: () => open };
 }
 
 test('a wake is noticed as the VM comes up, for fewer requests; one that takes long is polled as before', async () => {
@@ -298,8 +303,36 @@ test('when many sandboxes wake at once, only a few requests are held and the oth
   expect(cp.calls.held).toBe(2 * RESUME_HOLDS_MAX);
 });
 
+test('a control plane that never answers a /resume keeps neither the visitor nor a place', async () => {
+  let silent = true;
+  const cp = controlPlane(2_000, 30_000, (what) => silent && what === 'resume');
+  const timeout = spyOn(AbortSignal, 'timeout').mockImplementation(cp.limit);
+  try {
+    // One more than there are places: it is not held, and is cut sooner.
+    const all = Array.from({ length: RESUME_HOLDS_MAX + 1 }, async (_, i) => ({ r: await cp.ar.wakeIfNeeded(`a${i}`, cp.box(`sbx_a${i}`)), at: cp.clock() }));
+    const woke = await cp.run(Promise.all(all));
+    expect(woke.every((w) => w.r?.state === 'running')).toBe(true);
+    expect(woke.map((w) => w.at)).toEqual([...Array(RESUME_HOLDS_MAX).fill(13_020), 10_020]);
+    expect(cp.open()).toBe(0);
+    // Every place is there again.
+    silent = false;
+    await cp.run(Promise.all(Array.from({ length: RESUME_HOLDS_MAX }, (_, i) => cp.ar.wakeIfNeeded(`b${i}`, cp.box(`sbx_b${i}`)))));
+    expect(cp.calls.held).toBe(RESUME_HOLDS_MAX);
+    // A restore from the archive takes no place, and its time is its own.
+    timeout.mockClear();
+    await cp.run(cp.ar.wakeIfNeeded('c', { ...cp.box('sbx_c'), state: 'archived' }));
+    expect(cp.calls.held).toBe(RESUME_HOLDS_MAX);
+    expect(timeout.mock.calls[0]).toEqual([60_000]);
+    // Silent to every question: given up on, a little after the time a wake may take.
+    const gone = controlPlane(2_000, 30_000, () => true);
+    timeout.mockImplementation(gone.limit);
+    expect(await gone.run(gone.ar.wakeIfNeeded('d', gone.box('sbx_d')))).toBeNull();
+    expect(gone.clock()).toBeLessThanOrEqual(39_000);
+  } finally { timeout.mockRestore(); }
+});
+
 test('the time a wake may take holds whatever the /resume does: held, cut off, or a restore from the archive that goes on', async () => {
-  const wait = async (answer: () => Response, takes: number, resumeMs = 30_000) => {
+  const wait = async (answer: () => Response, takes: number, resumeMs = 30_000, state = 'stopped') => {
     let t = 0; let gets = 0;
     const ar = makeAutoResume({ cpBase: 'http://cp', cpToken: 't', resumeMs, now: () => t, sleep: async (ms) => { t += ms; }, log: () => {},
       fetchImpl: (async (url: string) => {
@@ -307,13 +340,13 @@ test('the time a wake may take holds whatever the /resume does: held, cut off, o
         gets++;
         return Response.json({ id: 'sbx_A', state: 'starting' });
       }) as unknown as typeof fetch });
-    expect(await ar.wakeIfNeeded('a', stopped)).toBeNull();
+    expect(await ar.wakeIfNeeded('a', { ...stopped, state })).toBeNull();
     return { t, gets };
   };
   expect((await wait(() => Response.json({ state: 'starting', wait_timed_out: true }, { status: 202 }), 10_000)).t).toBe(30_000);
   expect((await wait(() => { throw new Error('socket closed'); }, 4_000)).t).toBe(30_000);
   // Its 45 s were spent on the restore: the VM has its whole time still.
-  expect((await wait(() => Response.json({ state: 'unarchiving', command_id: 'cmd_1' }, { status: 202 }), 45_000)).t).toBe(75_000);
+  expect((await wait(() => Response.json({ state: 'unarchiving', command_id: 'cmd_1' }, { status: 202 }), 45_000, 30_000, 'archived')).t).toBe(75_000);
   // A limit shorter than a hold: held that long, then one look.
   expect(await wait(() => Response.json({ state: 'starting', wait_timed_out: true }, { status: 202 }), 2_000, 2_000)).toEqual({ t: 2_500, gets: 1 });
 });
