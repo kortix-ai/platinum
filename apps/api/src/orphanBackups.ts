@@ -428,6 +428,11 @@ export async function adoptOrphanBackup(args: {
     return { ok: false, status: 409, code: 'gpus_unprovable',
       error: `${sandboxId} (${spec.cpu} vCPU, ${spec.ramMb} MB) had a GPU, and no billing record proves how many — rebuild the row by hand` };
   }
+  // Its gpu_type went with its row, and no record tells a sandbox that had none: untyped, it could boot on another model.
+  if (gpus > 0) {
+    return { ok: false, status: 409, code: 'gpu_type_unprovable',
+      error: `${sandboxId} had ${gpus} GPU(s), and no record proves which gpu_type it asked for, if any — rebuild the row by hand` };
+  }
 
   // The template gate is the cross-org guard on the one operator-supplied
   // field. A global template (org_id IS NULL) is shared by construction.

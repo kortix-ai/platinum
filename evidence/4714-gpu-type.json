@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-type",
+  "pr": 4714,
+  "commit": "0ac4cb3734f4e5d990b6f7041753b2de4f076786",
+  "claim": "A create with gpu_type h100 lands on a host of H100s: 40 of 40 creates, where 20 of 40 did before, and the sandbox keeps the model for every later start.",
+  "metrics": [
+    {
+      "name": "creates with gpu_type h100 placed on the H100 host, out of 40",
+      "unit": "creates",
+      "before": 20,
+      "after": 40,
+      "n": 40,
+      "where": "local",
+      "source": "40 times POST /v1/sandboxes {cpu: 1, ram_mb: 512, disk_gb: 2, gpus: 1, gpu_type: h100}, counted by host_id in the answers. The real API server on local Postgres, two host rows with 64 free GPUs each (10de:2330 and 10de:2684) and no agent behind them; base 1cd8f9704 against this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu.py::gpu.type_or_refuse",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.type_or_refuse (a local API server, no host agent; run 20261221T030807-654b76)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Same check against the server at 1cd8f9704: create with gpu_type h100 and no gpus answers HTTP 201 with a sandbox, want 400 bad_request (run 20261221T030807-4e6805)."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.gpuType.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 16) bun test src/api/sandboxes.gpuType.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the placement condition (gpuTypeGate) returning nothing, 13 of 15 fail: creates, starts, restores and failovers take a host of another model."
+    },
+    {
+      "id": "apps/api/src/placementMetadataScope.full.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(a migrated Postgres 16) bun test src/placementMetadataScope.full.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the condition taken out of GET /v1/gpu/capacity, 1 of 5 fails: a host with 2 GPUs and no device list is counted, want 0."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0ac4cb3734f4e5d990b6f7041753b2de4f076786",
+      "result": "pass",
+      "detail": "gpu.type_or_refuse passed on a local API server of this commit and failed on its base's. The organization had GPU access, so the unknown model answered 400 gpu_type_unavailable.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check gpu.type_or_refuse"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a sandbox with gpu_type on a real GPU host",
+      "why": "no GPU host is available; the creates above are the API's placement, no VM was started"
+    },
+    {
+      "what": "gpu.type_or_refuse on Development or the load lane",
+      "why": "this commit is deployed on neither; the release gate runs the check on staging's head after the merge"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit. Migration 0270 only adds the nullable column sandboxes.gpu_type, which can stay; typed sandboxes then start on any GPU model.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4714"
+  ]
+}

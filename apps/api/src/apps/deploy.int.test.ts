@@ -38,6 +38,19 @@ describe('a deploy', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('whoever sees the release live sees the app healthy', async () => {
+    // Health is slow to be written: long enough for anybody to look in between.
+    await pg.unsafe(`CREATE FUNCTION test_slow_health() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF EXISTS (SELECT 1 FROM apps WHERE id = NEW.app_id AND org_id = '${rig.org}') THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$;
+      CREATE TRIGGER test_slow_health BEFORE INSERT OR UPDATE ON app_runtime FOR EACH ROW EXECUTE FUNCTION test_slow_health()`);
+    try {
+      const a = await rig.create('nginx:1.27', 'one');
+      expect((await rig.ended(a.d)).status).toBe('live');
+      expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    } finally { await pg.unsafe('DROP FUNCTION test_slow_health() CASCADE'); }
+  });
+
   dbTest('app URLs can live on a domain of their own, which is then the only one they answer on', async () => {
     const a = await rig.create('nginx:1.27', 'one');
     const d = await rig.ended(a.d);
@@ -336,7 +349,8 @@ describe('failures', () => {
     const d = await rig.ended(a.d);
     expect(d.error).toMatchObject({ code: 'build_failed', step: 'build', message: 'podman build: exit status 1' });
     expect(d.steps.map((s: any) => s.status)).toEqual(['failed', 'skipped', 'skipped', 'skipped']);
-    expect((await rig.app(a.id)).state).toBe('failed');
+    // Written a moment after the release ends.
+    await rig.until('the app to say so', async () => (await rig.app(a.id)).state === 'failed');
     const log = (cursor: number) => rig.call('GET', `/${a.id}/deployments/${a.d}/logs?cursor=${cursor}`).then((r) => r.body);
     const all = await log(0);
     expect(all.done).toBe(true);
