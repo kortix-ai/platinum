@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 import { decrypt, encrypt } from '../secrets';
-import type { AppEnvValue } from './schema';
+import type { AppEnvValue, AppSource } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
 /** build_env rows written before values could be secret hold plain strings. */
@@ -74,3 +74,13 @@ export function decryptEnv(env: StoredEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(normalized(env)).map(([k, v]) =>
     [k, 'secret' in v ? decrypt(v.secret) : v.value]));
 }
+
+const opened = (secret: { n: string; c: string }): string[] => { try { return [decrypt(secret)]; } catch { return []; } };
+
+/** The secret values of `envs`, for redact.ts. One that no longer decrypts (a rotated-away key) is left out: a log must stay readable. */
+export const secretsOf = (...envs: StoredEnv[]): Set<string> =>
+  new Set(envs.flatMap((env) => Object.values(normalized(env))).flatMap((v) => 'secret' in v ? opened(v.secret) : []));
+
+/** The tokens of a git source, for redact.ts: its own, and those a release recorded that its image was built with (schema.ts given_enc). */
+export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
+  source?.kind === 'git' ? [...(source.token_enc ? [source.token_enc] : []), ...(source.given_enc ?? [])].flatMap(opened) : [];

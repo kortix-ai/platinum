@@ -1,0 +1,106 @@
+// What is taken out of text a build or an app printed, and what it costs.
+// Run: bun test src/apps/redact.test.ts
+import { describe, expect, test } from 'bun:test';
+import { redact } from './redact';
+
+describe('the credentials of a URL', () => {
+  test('any userinfo of an http URL, a password of any other, and nothing else', () => {
+    for (const [text, out] of [
+      ['clone https://bob:pw@h/x', 'clone https://[REDACTED]@h/x'],
+      ['clone https://ghp_abc@h/x', 'clone https://[REDACTED]@h/x'],
+      ['clone https://ghp_abc:@h/x', 'clone https://[REDACTED]@h/x'],
+      ['clone HTTPS://:pw@h/x', 'clone HTTPS://[REDACTED]@h/x'],
+      ['git+https://ghp_abc@h/x', 'git+https://[REDACTED]@h/x'],
+      ['redis://:pw@h:6379/0', 'redis://[REDACTED]@h:6379/0'],
+      ['postgres://app:p@w@db:5432/x', 'postgres://[REDACTED]@db:5432/x'],
+      ['{"url":"https://bob:pw@h/x"}', '{"url":"https://[REDACTED]@h/x"}'],
+      ['clone https:///bob:pw@h/x', 'clone https:///[REDACTED]@h/x'],
+      ['https://a:b@h1 https://c:d@h2', 'https://[REDACTED]@h1 https://[REDACTED]@h2'],
+    ]) expect(redact(text!, [])).toBe(out!);
+    for (const text of ['ssh://git@github.com/a/b', 'https://h/a@2x.png', 'https://h:80/a?b=c#d', 'mail bob@h.test', '://', 'https://@h/']) expect(redact(text, [])).toBe(text);
+  });
+  test('credential parameters of a query or a fragment, by name; the others stay', () => {
+    for (const name of ['token', 'access_token', 'private_token', 'Password', 'auth', 'authorization', 'key', 'api_key', 'apikey', 'client_secret', 'X-Amz-Signature', 'sig', 'pass', '%74oken']) {
+      expect(redact(`GET https://h/x?a=1&${name}=v4lue&b=2`, [])).toBe(`GET https://h/x?a=1&${name}=[REDACTED]&b=2`);
+      expect(redact(`to https://h/cb#${name}=v4lue`, [])).toBe(`to https://h/cb#${name}=[REDACTED]`);
+    }
+    for (const text of ['https://h/x?author=bob&page=2', 'https://h/x#section', 'token=left']) expect(redact(text, [])).toBe(text);
+  });
+  test('doing it twice changes nothing', () => {
+    const once = redact('https://bob:pw@h/x?token=t tok-123456', ['tok-123456']);
+    expect(redact(once, ['tok-123456'])).toBe(once);
+  });
+});
+
+describe('the secrets it is given', () => {
+  test('overlapping ones go as one', () => {
+    expect(redact('x abcdefgh y', ['abcdef', 'cdefgh'])).toBe('x [REDACTED] y');
+  });
+  test('a short one goes too, wherever it is printed', () => {
+    expect(redact('pin=4711 or x4711y', ['4711'])).toBe('pin=[REDACTED] or x[REDACTED]y');
+    for (const line of ['pin abc', 'PIN=abc', '{"pin":"abc"}', "pin='abc', ok", 'pin is abc.', 'abc', 'a/abc/b', 'b:abc@h', 'pin abc\n']) {
+      expect(redact(line, ['abc'])).toBe(line.replace('abc', '[REDACTED]'));
+      expect(redact(line, ['abc\n'])).toBe(line.replace('abc', '[REDACTED]'));
+    }
+    expect(redact('PIN=!@! x', ['!@!'])).toBe('PIN=[REDACTED] x');
+    expect(redact('a_7_b n=7', ['7'])).toBe('a_[REDACTED]_b n=[REDACTED]');
+    // The limit: a letter or a digit right next to it.
+    expect(redact('ID=prefixabc abc1 4abc', ['abc'])).toBe('ID=prefixabc abc1 4abc');
+  });
+  test('a very short one leaves an ordinary line readable', () => {
+    const line = '#12 3.415 added 1204 packages from node:20.11-alpine in 11s, on port 8080 (production)';
+    expect(redact(line, ['1', 'a', 'on', 'pro', 'dd', '', ' ', '\n'])).toBe(line.replace(', on port', ', [REDACTED] port'));
+    expect(redact('a }\nb {\n', ['{\n  "key": "v4lue-here"\n}'])).toBe('a }\nb {\n');
+  });
+  test('each line of a longer one, and the part of one a cut left at either end', () => {
+    const pem = 'BEGIN-KEY\nline-one-of-it\nline-two-of-it\nEND-KEY';
+    expect(redact(pem, [pem])).toBe('[REDACTED]');
+    expect(redact('got line-two-of-it here', [pem])).toBe('got [REDACTED] here');
+    expect(redact('of-the-secret and then the-beg', ['the-beginning-of-the-secret'])).toBe('[REDACTED] and then [REDACTED]');
+    const long = Array.from({ length: 400 }, (_, i) => i.toString(36)).join('-');
+    expect(redact(`a ${long} b ${long.slice(0, 700)}`, [long])).toBe('a [REDACTED] b [REDACTED]');
+  });
+  test('for a text that grows, each answer is how the next begins, and the last is the whole one', () => {
+    const s = ['tok-123456', 'two words here', 'abc', '!@!', 'x y', 'first line\nsecond line\nQ==\n}'];
+    const text = `pin abc, PIN=!@! x y\nkey=tok-123456 is two words here\n${s[5]}\nclone https://bob:pw@h/x?token=t&a=b abcd tok-12 end\n`;
+    let had = '';
+    for (let n = 0; n <= text.length; n++) {
+      const now = redact(text.slice(0, n), s, true);
+      expect(now).toStartWith(had);
+      had = now;
+    }
+    expect(redact(text, s)).toBe(had);
+    expect(had).toBe('pin [REDACTED], PIN=[REDACTED] [REDACTED]\nkey=[REDACTED] is [REDACTED]\n[REDACTED]\nclone https://[REDACTED]@h/x?token=[REDACTED]&a=b abcd tok-12 end\n');
+  });
+  test('text that is still growing stops before what may become one', () => {
+    const s = ['tok-123456', 'two words here'];
+    expect(redact('a tok-12', s, true)).toBe('a ');
+    expect(redact('a two words ', s, true)).toBe('a ');
+    expect(redact('a tok-123456 b ', s, true)).toBe('a [REDACTED] b ');
+    expect(redact('a tok-123456 b', s)).toBe('a [REDACTED] b');
+    // Not known yet to be a token of its own.
+    expect(redact('pin abc', ['abc'], true)).toBe('pin ');
+    expect(redact('pin x y', ['x y'], true)).toBe('pin ');
+  });
+});
+
+test('hostile text and secrets cost time in proportion to their size', () => {
+  const n = 256 * 1024;
+  const lengths = Array.from({ length: 256 }, (_, i) => 'a'.repeat(i + 1));
+  const ab = Array.from({ length: 200 }, (_, i) => `${'a'.repeat(40_000 - i)}b${'a'.repeat(i)}`);
+  for (const [what, text, secrets] of [
+    ['a scheme that never ends', 'a'.repeat(n), []],
+    ['a URL that never ends', `https://${'a:'.repeat(n / 2)}`, []],
+    ['only separators', '://'.repeat(n / 3), []],
+    ['only parameters', '?a&token='.repeat(n / 9), []],
+    ['secrets of every length', 'a'.repeat(n), lengths],
+    ['secrets that match almost everywhere', `${'a'.repeat(39_999)}c`.repeat(6), ab],
+  ] as const) {
+    const at = performance.now();
+    redact(text, secrets);
+    const ms = performance.now() - at;
+    console.log(`${what}: ${Math.round(ms)} ms`);
+    // The expression this replaced took 386 ms for 32,000 characters, and four times that for twice as many.
+    expect(ms).toBeLessThan(3000);
+  }
+});

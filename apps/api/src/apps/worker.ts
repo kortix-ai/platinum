@@ -22,11 +22,13 @@ import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
-import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp } from './deploys';
-import { followBuildLog, saveAppLog } from './log';
+import { DRAIN_MS, lockApp, onEnqueued, releaseConfig, releaseDeletedApp, withTokensOf } from './deploys';
+import { secretsOf, sourceSecrets } from './env';
+import { followBuildLog, saveAppLog, wholeWords } from './log';
 import { NotYet, Refused, platform, type Platform } from './platform';
+import { redact } from './redact';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
-import type { DeployErrorCode, DeployStepName } from './schema';
+import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { markLive } from './monitor';
 
@@ -151,7 +153,7 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const status = warm ? 'checking' : ready ? 'booting' : 'building';
     const steps = withSteps(c.d.steps, warm ? { build: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', boot: 'running' } : { build: 'running' });
-    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
+    const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready?.id ?? null, ...(ready ? { source: withTokensOf(c.d.source, ready.source) } : {}) })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
     if (!row) throw new NotOurs();
     c.d = row;
@@ -160,20 +162,20 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
 }
 
 /**
- * A template this release can run without building: the one it restores, or,
- * when only the environment changed, the one an earlier release built from the
+ * A template this release can run without building, and the source it was
+ * built from: the one it restores, or, when only the environment changed, the one an earlier release built from the
  * same things. A manual deploy always builds: a pinned tag or a base image can
  * have moved.
  */
-async function reusableTemplate(d: DeploymentRow): Promise<string | null> {
+async function reusableTemplate(d: DeploymentRow): Promise<{ id: string; source: AppSource } | null> {
   const usable = async (id: string | null) => (id && (await on.buildState(id)).state === 'ready' ? id : null);
-  if (d.templateId) return usable(d.templateId);
+  if (d.templateId) return await usable(d.templateId) ? { id: d.templateId, source: d.source } : null;
   if (d.trigger !== 'env' || !d.buildKey) return null;
-  const rows = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).where(and(
+  const rows = await db.select({ templateId: appDeployments.templateId, source: appDeployments.source }).from(appDeployments).where(and(
     eq(appDeployments.appId, d.appId), eq(appDeployments.buildKey, d.buildKey), ne(appDeployments.id, d.id),
     isNotNull(appDeployments.templateId), isNull(appDeployments.templateDeletedAt),
   )).orderBy(desc(appDeployments.seq)).limit(5);
-  for (const r of rows) { const id = await usable(r.templateId); if (id) return id; }
+  for (const r of rows) { const id = await usable(r.templateId); if (id) return { id, source: r.source }; }
   return null;
 }
 
@@ -191,7 +193,8 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     return TUNING.pollMs;
   }
   const b = await on.buildState(c.d.templateId);
-  await followBuildLog(c.d.id, b.logs, b.state !== 'building');
+  const secrets = secretsIn(c.d);
+  await followBuildLog(c.d.id, b.logs, b.state !== 'building', secrets);
   if (b.state !== 'building') await on.forgetBuildSecrets(c.d.templateId);
   if (b.state === 'ready') {
     await c.write({ status: 'booting', steps: withSteps(c.d.steps, { build: 'done', boot: 'running' }) });
@@ -203,10 +206,18 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   }
   return end(c, 'failed', {
     code: 'build_failed',
-    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(b.logs),
+    message: b.state === 'gone' ? 'the build was deleted before it finished' : buildFailure(redact(wholeWords(b.logs), secrets)),
     hint: 'The build log shows the command that failed.',
   });
 }
+
+/**
+ * What no kept output of a release may carry (redact.ts): every secret it was
+ * given. Not the app's as they are now, which it never had: they can change
+ * between two looks at a build's log, which is lined up by what was taken out.
+ * A response leaves those out too (deploys.ts withoutSecrets).
+ */
+const secretsIn = (d: DeploymentRow): string[] => [...secretsOf(d.buildEnv, d.envSnapshot), ...sourceSecrets(d.source)];
 
 /** The line of a failed build's output that says why. */
 export function buildFailure(logs: string): string {
@@ -262,7 +273,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
   const vm = await on.vmState(c.d.sandboxId!);
   if (vm.state !== 'running') return end(c, 'failed', { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` });
   if (since(c.d, 'health') < TUNING.healthMaxMs) return TUNING.pollMs;
-  await saveAppLog(c.d.id, await on.appLog(c.d.sandboxId!));
+  await saveAppLog(c.d.id, redact(await on.appLog(c.d.sandboxId!), secretsIn(c.d)));
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be reached (${seen.detail})`;
   return end(c, 'failed', { code: 'health_failed', message: `the app's ${cfg.health_path} on port ${cfg.port} ${what}`, hint: healthHint(seen, cfg) });
 }
@@ -298,9 +309,12 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
 /** End the release without it going live. It stays due until it holds nothing. */
 async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: { code: DeployErrorCode; message: string; hint?: string | null } | null): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
+  // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
+  const secrets = secretsIn(c.d);
+  const said = e && { message: redact(e.message, secrets), hint: e.hint ? redact(e.hint, secrets) : null };
   await c.write({
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
-    error: e && { code: e.code, step: running, message: e.message, hint: e.hint ?? null }, errorMessage: e?.message ?? null,
+    error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
   });
   await refreshAppState(c.d.appId);
   return 0;

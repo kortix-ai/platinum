@@ -13,13 +13,13 @@ import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
-import { gitConnections } from './schema';
+import { appDeployments, gitConnections } from './schema';
 import { sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { execInvm } from '../invmAgent';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
-import { decrypt } from '../secrets';
-import { decryptEnv } from './env';
+import { decrypt, encrypt } from '../secrets';
+import { decryptEnv, sourceSecrets } from './env';
 import { connectionToken } from './github';
 import { loopback, refusalText, type LoopbackResult } from './loopback';
 import type { AppRow, DeploymentRow } from './state';
@@ -78,6 +78,19 @@ export async function sourceToken(orgId: string, source: AppRow['source']): Prom
   return connectionToken(conn);
 }
 
+/**
+ * Write down on a release, encrypted, a token its build is about to be given,
+ * unless it says it already. A connection's can be replaced or expire while the
+ * build's log is still read, and nothing else would know what to take out of it.
+ */
+async function recordToken(d: DeploymentRow, token: string): Promise<void> {
+  if (sourceSecrets(d.source).includes(token)) return;
+  const [row] = await db.update(appDeployments).set({
+    source: sql`jsonb_set(${appDeployments.source}, '{given_enc}', COALESCE(${appDeployments.source}->'given_enc', '[]'::jsonb) || ${JSON.stringify([encrypt(token)])}::jsonb)`,
+  }).where(eq(appDeployments.id, d.id)).returning({ source: appDeployments.source });
+  if (row) d.source = row.source;
+}
+
 export type BuildState = { state: 'building' | 'ready' | 'failed' | 'gone'; logs: string };
 export type VmState = { state: string; error: string | null };
 
@@ -100,6 +113,7 @@ export const platform = {
       r = await send('/from-build', { context_s3_key: src.context_s3_key, dockerfile: src.dockerfile ?? 'Dockerfile' });
     } else {
       const token = await sourceToken(d.orgId, src);
+      if (token) await recordToken(d, token);
       // The branch is for a host agent that does not read `commit` yet. A commit named
       // as the ref is not one: such a host would look for a branch of that name.
       const ref = d.commit && src.ref === d.commit.sha ? undefined : src.ref;
