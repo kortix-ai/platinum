@@ -12,9 +12,14 @@ import { hostsRoute } from './hosts';
 import { migrateSandbox } from '../migration';
 import { K, loadConfig } from '../config';
 import { restoreLostStopSnap, restorePhantomReaped } from '../reconciler';
+import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
+import { enqueueHostCommand } from '../hostCommandPolicy';
+import { db } from '../db/client';
 import { flushAudit } from '../audit';
 
 let pg: ReturnType<typeof postgres>;
+/** What an agent that can hand out GPUs lists in its heartbeat. */
+const DEVICES = [{ bdf: '0000:01:00.0', model: '10de:2330', state: 'free' }];
 let ORG = '', HOST = '', TPL = '', SBX = '';
 
 const org = new Hono<{ Variables: { auth: any } }>();
@@ -60,7 +65,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   if (!DB_READY) return;
   await pg`UPDATE hosts SET cpu_total = 40, ram_total_mb = 65536, disk_total_gb = 500, gpu_total = 1, last_heartbeat = now(),
-             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true' })} WHERE id = ${HOST}`;
+             metadata = ${pg.json({ cpu_used_pct: 5, mem_used_pct: 20, s3Configured: 'true', gpus: DEVICES })} WHERE id = ${HOST}`;
 });
 afterAll(async () => {
   if (!pg) return;
@@ -267,5 +272,38 @@ dbTest('a copy is refused for its GPU before credit, spawn budget or pool, and b
     await loadConfig();
     await pg`DELETE FROM volume_mounts WHERE sandbox_id = ${SBX}`;
     await pg`DELETE FROM volumes WHERE org_id = ${ORG}`;
+  }
+});
+
+dbTest('GPU work goes only to an agent that lists its devices; the rest of its work is as before', async () => {
+  await emptyHost();
+  await seedGpu('stopped');
+  // An agent from before GPUs registered a count and lists nothing; its heartbeat also ends an earlier list.
+  expect((await post(host, `/h/${HOST}/heartbeat`, { cpuUsedPct: 5, memUsedPct: 20 })).status).toBe(200);
+  expect((await pg`SELECT metadata ? 'gpus' AS listed FROM hosts WHERE id = ${HOST}`)[0].listed).toBe(false);
+  expect((await create(1)).status).toBe(503);
+  expect((await call('start')).status).toBe(503);
+  expect([await stateOf(), await gpusHeld()]).toEqual(['stopped', 0]);
+  expect((await create(0)).status).toBe(201);
+  // The agent is upgraded.
+  expect((await post(host, `/h/${HOST}/heartbeat`, { cpuUsedPct: 5, memUsedPct: 20, gpuTotal: 1, gpus: DEVICES })).status).toBe(200);
+  expect((await call('start')).status).toBe(200);
+});
+
+dbTest('whoever stops a sandbox with a GPU, the stop takes no memory', async () => {
+  await emptyHost();
+  for (const [gpus, discard] of [[1, true], [0, undefined]] as const) {
+    await seedGpu('running', { gpus });
+    // The idle, budget, restart and drain stops: no word on memory. A browser's asks to keep it.
+    for (const hints of [undefined, { guestHung: true }, { keepForkMemory: true }]) {
+      await pg`UPDATE sandboxes SET state = 'running', metadata = ${pg.json({ browser_id: 'brw_gpu' })} WHERE id = ${SBX}`;
+      await claimAndEnqueueSandboxStop(db, { sandboxId: SBX, hostId: HOST, hints });
+      const { payload } = await lastCommand();
+      expect([gpus, payload.discardMemory]).toEqual([gpus, discard]);
+      if (gpus) expect(payload.keepForkMemory).toBeUndefined();
+    }
+    // The reconciler sends a stop again with nothing but the id.
+    await enqueueHostCommand({ hostId: HOST, sandboxId: SBX, op: 'sandbox.stop', payload: { sandboxId: SBX } });
+    expect((await lastCommand()).payload.discardMemory).toBe(discard);
   }
 });

@@ -1620,6 +1620,8 @@ async function commandRow(args: EnqueueArgs, tx?: any, readOnlyStart = false, mo
     visibilityTimeoutS = sized.s;
     volRw = sized.row ? sized.row.volRw === true : undefined;
     if (args.op === 'sandbox.start') payload = withStartShape(payload, sized.row);
+    // The stops that do not go through sandboxStopAdmission.ts (a stop sent again, a duplicate address): the same rule.
+    if (args.op === 'sandbox.stop' && Number(sized.row?.gpus) > 0) payload = { ...(payload as object), discardMemory: true };
   }
   // Volume mounts. Boot ops carry the sandbox's VolMounts (re-pointed at the
   // head) and ops that run a final commit get time for it — here, for the same
