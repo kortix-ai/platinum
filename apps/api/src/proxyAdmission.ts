@@ -92,6 +92,22 @@ export const acquireProxyResponse = (sandboxKey: string, clientKey?: string) => 
 export const proxyAdmissionStats = () => processAdmission.stats();
 export const _resetProxyAdmissionForTests = () => processAdmission.resetForTests();
 
+// ── Large files of static sites ───────────────────────────────────────────────
+//
+// A static site has no VM and no host edge in front of it: this process reads
+// its files from object storage and sends them itself (apps/siteServe.ts), a
+// large one in pieces. These have a pool of their own beside the one above, so
+// that neither can use up the other's places. No organization's visitors, on
+// however many apps, can take every place, and no app's those of its
+// organization. The caps cover downloads that are streamed; small files are not
+// counted.
+export const STATIC_STREAM_LIMITS = { total: 80, perOrg: 40, perApp: 20 } as const;
+// The counter's two keys are here the app, and the organization.
+const staticStreams = createProxyAdmission({ maxActive: STATIC_STREAM_LIMITS.total, maxPerSandbox: STATIC_STREAM_LIMITS.perApp, maxPerIp: STATIC_STREAM_LIMITS.perOrg });
+/** A place for one, until the function it returns is called; ProxyAdmissionRefused when there is none. */
+export const acquireStaticStream = (appId: string, orgId: string) => staticStreams.acquire(appId, orgId);
+export const staticStreamStats = () => staticStreams.stats();
+
 // ── Preview WebSockets ────────────────────────────────────────────────────────
 //
 // An open preview WebSocket holds an edge connection for as long as either end

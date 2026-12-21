@@ -54,9 +54,12 @@ async function orgHolding(hostname: string): Promise<string | null> {
   const rows = await readDomains((tx) => tx`
     SELECT a.org_id FROM app_custom_domains cd
       JOIN apps a ON a.id = cd.app_id AND a.org_id = cd.org_id AND a.deleted_at IS NULL
-      -- As the route needs it (sandboxProxy.ts readCustomDomainRoute): a stopped VM still counts, a deleted one does not.
-      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+      -- As the route needs it (sandboxProxy.ts readCustomDomainRoute): a stopped VM still counts, a deleted one does not, a static site has none.
+      LEFT JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+      LEFT JOIN app_deployments d ON d.id = a.current_deployment_id
      WHERE cd.hostname = ${hostname} AND cd.status IN ('verified', 'active')
+       AND (s.id IS NOT NULL OR (a.current_sandbox_id IS NULL AND d.site_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM org_tombstones ot WHERE ot.org_id = a.org_id)))
      LIMIT 1`);
   return rows[0]?.org_id ?? null;
 }

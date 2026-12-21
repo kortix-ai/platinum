@@ -27,7 +27,12 @@
 // release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
-import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
+//
+// A static release makes neither. Its one step unpacks its upload into a site
+// (apps/siteUpload.ts), unless the app has one from that upload, and switches.
+// It gives the site back as another gives back its template: when no release
+// that can still be rolled back to needs it.
+import { and, desc, eq, getTableColumns, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
 import { cfgBool, K } from '../config';
@@ -40,15 +45,20 @@ import { releaseSecrets } from './env';
 import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
 import { appDeploymentLogs, appDeployments, apps } from './schema';
-import type { DeployErrorCode, DeployStepName } from './schema';
+import type { AppSource, DeployErrorCode, DeployStepName } from './schema';
 import { ACTIVE, endedSteps, passes, refreshAppState, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { markLive } from './monitor';
-import { NoSiteStorage, sweepSites } from './siteStore';
+import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
+import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
 
 export const TUNING = {
   leaseMs: 60_000,
   /** Steps in flight in one process. */
   perProcess: 4,
+  /** And of those that unpack or remove a static site, which have slots of their own (`sites`): one an organization. */
+  sitesPerProcess: 2,
+  /** What a release has to give back waits behind releases that want to go live, but not longer than this. */
+  overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. */
@@ -93,10 +103,10 @@ class Claim {
    * Write to the release, as it still is ours and still in the status last read,
    * and, when given, only if `still`. With it goes whatever `also` adds (its
    * log): all of it, or nothing. The row is held meanwhile, so what `also` reads
-   * is what it adds to.
+   * is what it adds to. `within` the caller's transaction, when it has one.
    */
-  async write(patch: Patch, o: { still?: SQL; also?: (tx: Tx) => Promise<void> } = {}): Promise<void> {
-    this.d = await db.transaction(async (tx) => {
+  async write(patch: Patch, o: { still?: SQL; also?: (tx: Tx) => Promise<void>; within?: Tx } = {}): Promise<void> {
+    const write = async (tx: Tx) => {
       const [row] = await tx.update(appDeployments).set(patch).where(and(
         eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
         sql`${appDeployments.leaseExpiresAt} > now()`, o.still,
@@ -104,7 +114,16 @@ class Claim {
       if (!row) throw new NotOurs();
       await o.also?.(tx);
       return row;
-    });
+    };
+    this.d = await (o.within ? write(o.within) : db.transaction(write));
+  }
+  /** Whether the release still is this claim's to work on. */
+  async held(): Promise<boolean> {
+    const [row] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(
+      eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token), eq(appDeployments.status, this.d.status),
+      sql`${appDeployments.leaseExpiresAt} > now()`,
+    )).limit(1);
+    return !!row;
   }
   /**
    * Write down something this release made, whatever happened to it meanwhile.
@@ -225,8 +244,31 @@ const since = (d: DeploymentRow, step: DeployStepName): number => {
 const startable = sql`d.run_at IS NOT NULL AND (d.status <> 'queued' OR NOT EXISTS (
   SELECT 1 FROM app_deployments o WHERE o.app_id = d.app_id AND o.status IN ('building', 'booting', 'checking')))`;
 
+/**
+ * Unpacking an upload, or removing a site, is up to 10,000 calls to storage.
+ * That work has a lane of its own: it holds up no other deploy, and one
+ * organization's holds up nobody else's. A deploy that serves a site there is
+ * already is not of that kind.
+ */
+type Lane = 'deploys' | 'sites';
+const siteWork = sql`(COALESCE(d.source->>'kind', '') = 'static'
+  AND ((d.status = 'building' AND d.site_id IS NULL) OR d.status IN ('superseded', 'failed', 'cancelled')))`;
+/** Organizations whose site this process is working on. */
+const busy = new Set<string>();
+/** Test seam: work goes on as another control plane's would, which knows nothing of what this one holds. */
+export function __asAnotherProcessForTests(): void { busy.clear(); kickApps(); }
+const inLane = (lane: Lane): SQL => (lane === 'deploys' ? sql`${startable} AND NOT ${siteWork}`
+  : sql`${startable} AND ${siteWork} ${busy.size ? sql`AND d.org_id NOT IN (${sql.join([...busy].map((o) => sql`${o}`), sql`, `)})` : sql``}`);
+/** One claim of site work at a time, so that two never take one organization's. */
+let claiming: Promise<unknown> = Promise.resolve();
+function claimSite(): Promise<Claim | null> {
+  const mine = claiming.then(async () => { const c = await claim('sites'); if (c) busy.add(c.d.orgId); return c; });
+  claiming = mine.catch(() => {});
+  return mine;
+}
+
 /** The release that has been due longest; none while Apps is off (a step already claimed finishes). */
-async function claim(): Promise<Claim | null> {
+async function claim(lane: Lane): Promise<Claim | null> {
   if (!cfgBool(K.APPS_ENABLED)) return null;
   const token = `${process.pid}-${ulid()}`;
   // The row as this wrote it. Read again after, it could be another worker's by then, and pass for this one's.
@@ -234,8 +276,8 @@ async function claim(): Promise<Claim | null> {
     .set({ leaseOwner: token, leaseExpiresAt: later(TUNING.leaseMs), attempts: sql`${appDeployments.attempts} + 1` })
     .where(sql`${appDeployments.id} = (
        SELECT d.id FROM app_deployments d
-        WHERE ${startable} AND d.run_at <= now() AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
-        ORDER BY d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
+        WHERE ${inLane(lane)} AND d.run_at <= now() AND (d.lease_expires_at IS NULL OR d.lease_expires_at < now())
+        ORDER BY ${lane === 'sites' ? sql`(d.status = 'building' OR d.run_at < ${later(-TUNING.overdueMs)}) DESC,` : sql``} d.run_at LIMIT 1 FOR UPDATE SKIP LOCKED)`)
     .returning({ ...getTableColumns(appDeployments), at: sql<string>`now()::text` });
   if (!row) return null;
   const { at, ...d } = row;
@@ -259,7 +301,7 @@ async function step(c: Claim): Promise<Next> {
   if (app.deletedAt && pending) return end(c, 'cancelled', { code: 'cancelled', message: 'the app was deleted' });
   switch (c.d.status) {
     case 'queued': return begin(c, app);
-    case 'building': return build(c, app);
+    case 'building': return c.d.source.kind === 'static' ? unpack(c, app, c.d.source) : build(c, app);
     case 'booting': return boot(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : check(c, app);
     default: return giveBack(c, app);
@@ -268,9 +310,10 @@ async function step(c: Claim): Promise<Next> {
 
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
-  const ready = await reusableTemplate(c.d);
+  const site = c.d.source.kind === 'static';
+  const ready = site ? null : await reusableTemplate(c.d);
   // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
-  if (c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
+  if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
     return end(c, 'failed', { code: 'release_failed', message: new RestoreRefused().message });
   }
   return db.transaction(async (tx) => {
@@ -286,7 +329,8 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     }
     const warm = c.d.sandboxId !== null;
     const status = warm ? 'checking' : ready ? 'booting' : 'building';
-    const steps = withSteps(c.d.steps, warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
+    const steps = withSteps(c.d.steps, site ? { build: c.d.siteId ? 'skipped' : 'running', release: 'skipped', boot: 'skipped', health: 'skipped' }
+      : warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', ...afterBuild(c.d, app) } : { build: 'running' });
     const [row] = await tx.update(appDeployments).set({ status, steps, startedAt: new Date(), templateId: ready })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
@@ -378,6 +422,34 @@ const closeBuild = (d: DeploymentRow, templateId: string, logs: string, secrets:
   await followBuildLog(tx, d.id, logs, true, secrets);
   await on.forgetBuildSecrets(templateId, secrets, tx);
 };
+
+/** A static release's one step: a site from its upload, unless it was queued with one, then the switch. */
+async function unpack(c: Claim, app: AppRow, src: Extract<AppSource, { kind: 'static' }>): Promise<Next> {
+  let made: string | null = null;
+  if (!c.d.siteId) {
+    try { made = await unpackSite({ orgId: c.d.orgId, appId: app.id, key: src.bundle_s3_key }, () => c.held()); }
+    catch (e) {
+      if (e instanceof ReleaseLost) throw new NotOurs();
+      if (e instanceof SiteUploadError) throw new Refused('build_failed', e.message, 'Fix the folder and deploy it again.');
+      if (e instanceof SiteUploadMissing) throw new Refused('build_failed', e.message);
+      if (e instanceof UnpackTooLong) throw new Refused('build_failed', e.message, 'Nothing is wrong with the app. Deploy again in a few minutes.');
+      throw e;
+    }
+    await pause('site:unpacked', c.d);
+  }
+  try {
+    // From here a cancel is refused: the URL is about to move. There is no VM to retire.
+    await c.write({
+      status: 'checking', switchingAt: new Date(), vmRetiredAt: new Date(), siteId: made ?? c.d.siteId,
+      steps: withSteps(c.d.steps, { ...(made ? { build: 'done' } : {}), switch: 'running' }),
+    });
+  } catch (e) {
+    // Not ours any more, so the site is no release's. What fails here is swept.
+    if (made && e instanceof NotOurs) await removeSite({ id: made, orgId: c.d.orgId }).catch(() => {});
+    throw e;
+  }
+  return switchOver(c, app);
+}
 
 /** The line of a failed build's output that says why. */
 export function buildFailure(logs: string): string {
@@ -547,7 +619,7 @@ async function check(c: Claim, app: AppRow): Promise<Next> {
 async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await pause('switch:begun', c.d);
   // Where apps is another database's, the move commits there while the release is still held here.
-  const r = await c.whileOurs((tx) => switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId!, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx));
+  const r = await c.whileOurs((tx) => switchApp(app.id, { id: c.d.id, seq: c.d.seq, sandboxId: c.d.sandboxId, config: c.d.config }, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx));
   if (!r.ok) {
     return r.reason === 'newer_live' ? end(c, 'superseded', null)
       : end(c, 'cancelled', { code: 'cancelled', message: `the app was ${r.reason}` });
@@ -598,6 +670,7 @@ async function giveBack(c: Claim, app: AppRow): Promise<Next> {
   if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
+  if (d.source.kind === 'static') return giveBackSite(c, app);
   if (!d.templateDeletedAt) await closeAbandonedBuild(c, app);
   // A create that was cut off can finish while this looks (Claim.made). What it
   // wrote is then not what was looked at: nothing is written off, the release is
@@ -644,7 +717,7 @@ async function closeAbandonedBuild(c: Claim, app: AppRow): Promise<void> {
  */
 async function giveTemplateUp(c: Claim, id: string | null): Promise<void> {
   c.d = await c.whileOurs(async (tx) => {
-    if (id && (await keptTemplates(c.d, tx)).has(id)) return c.d;
+    if (id && (await keptReleases(c.d, tx)).some((r) => r.templateId === id)) return c.d;
     const gone = { templateDeletedAt: new Date() };
     // Every release that ran on it loses it, not only this one.
     if (id) {
@@ -660,22 +733,49 @@ async function giveTemplateUp(c: Claim, id: string | null): Promise<void> {
 }
 
 /**
- * Templates the app still needs: the live release's, the last keepReleases'
- * that went live, and any a queued or running deploy is going to boot. None
- * once it is deleted.
+ * Give back a static release's site once nothing can roll back to it, and remove the site when that was the last
+ * release that needed it. The release says it needs it no more under the app's lock, where a new one would take it
+ * up (deploys.ts siteOf), and stays due until the site is gone: with no storage to delete from, that is later.
  */
-async function keptTemplates(d: DeploymentRow, tx: Tx): Promise<Set<string>> {
+async function giveBackSite(c: Claim, app: AppRow): Promise<Next> {
+  await pause('site:giving-back', c.d);
+  const unneeded = await db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    if (!c.d.templateDeletedAt) {
+      const kept = (await keptReleases(c.d, tx)).some((r) => r.id === c.d.id);
+      await c.write({ vmRetiredAt: c.d.vmRetiredAt ?? new Date(), ...(kept ? {} : { templateDeletedAt: new Date() }) }, { within: tx });
+      if (kept) return null;
+    }
+    const { siteId } = c.d;
+    if (!siteId) return null;
+    const [other] = await tx.select({ id: appDeployments.id }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), eq(appDeployments.siteId, siteId), isNull(appDeployments.templateDeletedAt))).limit(1);
+    await pause('site:decided', c.d);
+    return other ? null : siteId;
+  });
+  await pause('site:given-back', c.d);
+  if (unneeded) await removeSite({ id: unneeded, orgId: c.d.orgId });
+  return null;
+}
+
+/**
+ * Releases whose template or static site the app still needs: the live one, the
+ * last keepReleases that went live, and any that is queued or running. None
+ * once the app is deleted.
+ */
+async function keptReleases(d: DeploymentRow, tx: Tx): Promise<{ id: string; templateId: string | null }[]> {
   const app = await appOf(d, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx);
-  if (!app || app.deletedAt) return new Set();
+  if (!app || app.deletedAt) return [];
   const rows = await tx.select({ id: appDeployments.id, templateId: appDeployments.templateId, status: appDeployments.status, finishedAt: appDeployments.finishedAt, switchingAt: appDeployments.switchingAt, steps: appDeployments.steps })
-    .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt), isNotNull(appDeployments.templateId)))
+    .from(appDeployments).where(and(eq(appDeployments.appId, app.id), isNull(appDeployments.templateDeletedAt),
+      or(isNotNull(appDeployments.templateId), isNotNull(appDeployments.siteId))))
     .orderBy(desc(appDeployments.seq));
-  const kept = new Set<string>();
+  const kept: typeof rows = [];
   let releases = 0;
   for (const r of rows) {
     const wentLive = r.status === 'live' || (r.status === 'superseded' && servedOnce(r));
-    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.add(r.templateId!);
-    else if (wentLive && releases < TUNING.keepReleases) kept.add(r.templateId!);
+    if (r.id === app.currentDeploymentId || r.status === 'queued' || (ACTIVE as string[]).includes(r.status)) kept.push(r);
+    else if (wentLive && releases < TUNING.keepReleases) kept.push(r);
     if (wentLive) releases++;
   }
   return kept;
@@ -700,16 +800,20 @@ const sharesTemplate = sql`EXISTS (
    WHERE o.app_id = d.app_id AND o.template_id = d.template_id AND o.template_deleted_at IS NULL
      AND o.status IN ('live', 'superseded') AND (o.seq > d.seq OR d.status IN ('failed', 'cancelled')))`;
 
-/** Make releases that fell out of the kept range due, so their templates go; drop very old logs and rows. */
-async function expireOldReleases(appId: string): Promise<void> {
+/** Make releases that fell out of the kept range due, so their templates and static sites go. */
+async function giveBackOldReleases(appId: string, only = sql``): Promise<void> {
   await db.execute(sql`
     UPDATE app_deployments d SET run_at = now(), attempts = 0
      WHERE d.id IN (
        SELECT id FROM (
          SELECT id, run_at, row_number() OVER (ORDER BY seq DESC) AS n FROM app_deployments
-          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND template_id IS NOT NULL AND template_deleted_at IS NULL) r
+          WHERE app_id = ${appId} AND status IN ('live', 'superseded') AND (template_id IS NOT NULL OR site_id IS NOT NULL) AND template_deleted_at IS NULL) r
         WHERE r.n > ${TUNING.keepReleases} AND r.run_at IS NULL)
-       AND d.status = 'superseded' AND NOT ${sharesTemplate}`);
+       AND d.status = 'superseded' AND NOT ${sharesTemplate} ${only}`);
+}
+/** What a switch does for the releases before it. A process that dies between the two leaves it to pruneOldDeployments. */
+async function expireOldReleases(appId: string): Promise<void> {
+  await giveBackOldReleases(appId);
   await pruneLogs(appId);
   await pruneDeployments(appId);
 }
@@ -726,11 +830,11 @@ const settled = () => sql`
 
 /**
  * Delete the rows of an app's releases that can never matter again: settled,
- * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template gone
- * or answered for by another. Kept whatever their age:
+ * past keepDeployments or maxDeploymentAgeDays, the VM gone, the template or
+ * static site given back or answered for by another. Kept whatever their age:
  *   - the newest, whose number the next one is counted from;
  *   - the one the URL points at, and the keepReleases a rollback can go to
- *     (counted as keptTemplates counts them).
+ *     (counted as keptReleases counts them).
  * A log goes with its release (ON DELETE CASCADE).
  */
 async function pruneDeployments(appId: string): Promise<number> {
@@ -740,8 +844,8 @@ async function pruneDeployments(appId: string): Promise<number> {
     DELETE FROM app_deployments d WHERE ${settled()} AND d.id IN (
       SELECT d.id FROM (
         SELECT r.*, row_number() OVER newest AS n, count(*) FILTER (WHERE r.restorable) OVER newest AS nth_restorable
-          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, template_deleted_at,
-                       template_id IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
+          FROM (SELECT id, app_id, seq, status, created_at, sandbox_id, vm_retired_at, template_id, site_id, template_deleted_at,
+                       COALESCE(template_id, site_id) IS NOT NULL AND template_deleted_at IS NULL AND (status = 'live' OR status = 'superseded'
                        AND (steps = '[]'::jsonb OR steps @> '[{"name": "switch", "status": "done"}]'::jsonb)) AS restorable
                   FROM app_deployments WHERE app_id = ${appId}) r
         WINDOW newest AS (ORDER BY r.seq DESC)) d
@@ -749,7 +853,7 @@ async function pruneDeployments(appId: string): Promise<number> {
        WHERE d.n > 1 AND d.id IS DISTINCT FROM a.current_deployment_id
          AND (d.n > ${TUNING.keepDeployments} OR d.created_at < now() - make_interval(days => ${TUNING.maxDeploymentAgeDays}))
          AND NOT (d.restorable AND d.nth_restorable <= ${TUNING.keepReleases})
-         AND (d.template_id IS NULL OR d.template_deleted_at IS NOT NULL OR ${sharesTemplate}))
+         AND (d.template_deleted_at IS NOT NULL OR (d.site_id IS NULL AND (d.template_id IS NULL OR ${sharesTemplate}))))
     RETURNING d.id`) as any[];
   return rows.length;
 }
@@ -778,7 +882,10 @@ let pruneAfter: string | null = null;
  * for them. The next `limitApps` apps that have releases, in turn, so a pass
  * costs the same however many there are. The first starts anywhere, so that
  * processes that live shorter than a whole round still reach every app.
- * Returns the releases deleted.
+ * Returns the releases deleted. It also finds what a switch did not come to: its
+ * process died after the app had moved and before the releases that fell out of
+ * the kept range were made due. Of static releases only: without that their
+ * sites, up to 10,000 rows each, would stay for good.
  */
 export async function pruneOldDeployments(limitApps = 50): Promise<number> {
   if (pruneAfter === null) {
@@ -792,7 +899,10 @@ export async function pruneOldDeployments(limitApps = 50): Promise<number> {
   pruneAfter = next.length < limitApps ? '' : next.at(-1)!.app_id as string;
   let deleted = 0;
   for (const a of next) {
-    try { deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id); } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
+    try {
+      if (!a.deleted) await giveBackOldReleases(a.app_id, sql`AND d.site_id IS NOT NULL`);
+      deleted += await (a.deleted ? pruneDeletedApp : pruneDeployments)(a.app_id);
+    } catch (e: any) { console.warn(`[apps] prune ${a.app_id}: ${e?.message ?? e}`); }
   }
   return deleted;
 }
@@ -842,32 +952,36 @@ async function drive(c: Claim): Promise<void> {
   }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token)));
 }
 
-let running = 0;
+const running: Record<Lane, number> = { deploys: 0, sites: 0 };
 let timer: ReturnType<typeof setTimeout> | null = null;
 let timerAt = Infinity;
 
 /** Work on what is due, then sleep until the next thing this process knows of. */
 export function kickApps(): void {
-  while (running < TUNING.perProcess) {
-    running++;
-    void (async () => {
-      try {
-        for (;;) {
-          const c = await claim();
-          if (!c) break;
-          await drive(c);
-        }
-        await sleepUntilDue();
-      } catch (e: any) {
-        console.warn(`[apps] deploy worker: ${e?.message ?? e}`);
-        wakeIn(5000);
-      } finally {
-        running--;
+  // Each takes everything due in turn, so a kick adds one or two, not all.
+  while (running.deploys < TUNING.perProcess) { run('deploys'); if (running.deploys >= 2) break; }
+  while (running.sites < TUNING.sitesPerProcess) run('sites');
+}
+
+function run(lane: Lane): void {
+  running[lane]++;
+  void (async () => {
+    try {
+      for (;;) {
+        const c = await (lane === 'sites' ? claimSite() : claim('deploys'));
+        if (!c) break;
+        try { await drive(c); } finally { if (lane === 'sites') busy.delete(c.d.orgId); }
+        // Its next step may be the other lane's, which could be asleep.
+        if (c.d.source.kind === 'static') setTimeout(kickApps, 0);
       }
-    })();
-    // Each takes everything due in turn, so a kick adds one or two, not all.
-    if (running >= 2) break;
-  }
+      await sleepUntilDue(lane);
+    } catch (e: any) {
+      console.warn(`[apps] deploy worker: ${e?.message ?? e}`);
+      wakeIn(5000);
+    } finally {
+      running[lane]--;
+    }
+  })();
 }
 
 function wakeIn(ms: number): void {
@@ -879,11 +993,11 @@ function wakeIn(ms: number): void {
   timer.unref?.();
 }
 
-async function sleepUntilDue(): Promise<void> {
+async function sleepUntilDue(lane: Lane): Promise<void> {
   if (!cfgBool(K.APPS_ENABLED)) return; // turned on again, the leader's loop starts it
   const [r] = await db.execute(sql`
     SELECT extract(epoch FROM min(GREATEST(run_at, COALESCE(lease_expires_at, run_at))) - now()) * 1000 AS ms
-      FROM app_deployments d WHERE ${startable}`) as any[];
+      FROM app_deployments d WHERE ${inLane(lane)}`) as any[];
   if (r?.ms !== null && r?.ms !== undefined) wakeIn(Math.max(250, Math.min(Number(r.ms), 60_000)));
 }
 
@@ -932,7 +1046,11 @@ export function startAppsWorker(isLeader: () => boolean, everyMs = 5000): void {
     if (minute) {
       void sweepDeletedApps().then(() => closeAbandonedDeploys()).then(() => pruneOldDeployments()).catch((e) => console.warn(`[apps] sweep: ${e?.message ?? e}`));
     }
-    if (hour) void sweepSites().catch((e) => { if (!(e instanceof NoSiteStorage)) console.warn(`[apps] static site sweep: ${e?.message ?? e}`); });
+    if (hour) {
+      const failed = (what: string) => (e: any) => { if (!(e instanceof NoSiteStorage)) console.warn(`[apps] sweep of static ${what}: ${e?.message ?? e}`); };
+      void sweepSites().catch(failed('sites'));
+      void sweepUploads().catch(failed('uploads'));
+    }
   }, everyMs).unref?.();
 }
 onEnqueued(kickApps);

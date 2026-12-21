@@ -57,8 +57,9 @@
 //       expire on the cache nodes' 7-day default retention once the org's
 //       policy row is gone (apps/runner-cache replicate.ts sweep).
 //     app_deployments (their env snapshots), then the files of static sites:
-//       every object under <prefix>/static-sites/<installation>/apps/sites/<org>/
-//       and the app_sites rows
+//       every object under <prefix>/static-sites/<installation>/ of the org's
+//       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files), and the
+//       app_sites rows
 //       (app_site_files cascade); orphan_backups of the org (the objects, then
 //       the rows)
 //   in the home region only, the global rows:
@@ -159,6 +160,7 @@ import { isHomeRegion, PT_REGION } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient, type S3Cfg } from './s3';
 import { auditRaw } from './audit';
 import { orgSitesPrefix, siteHome } from './apps/siteStore';
+import { orgUploadsPrefix } from './apps/siteUpload';
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -301,9 +303,11 @@ export function orgVolumePrefix(orgId: string, ownPrefix: string): string | null
   return safeIdForPrefix(orgId) ? joinPrefix(ownPrefix, `vol/${orgId}/`) : null;
 }
 
-/** Every file of the org's static sites, in this installation's folder of the bucket (apps/siteStore.ts). */
-export async function orgStaticSitesPrefix(orgId: string, ownPrefix: string): Promise<string | null> {
-  return safeIdForPrefix(orgId) ? joinPrefix(ownPrefix, await siteHome() + orgSitesPrefix(orgId)) : null;
+/** What the org uploaded for static sites, and their files, in this installation's folder of the bucket (apps/siteStore.ts). */
+export async function orgStaticSitePrefixes(orgId: string, ownPrefix: string): Promise<string[]> {
+  if (!safeIdForPrefix(orgId)) return [];
+  const home = await siteHome();
+  return [orgUploadsPrefix(orgId), orgSitesPrefix(orgId)].map((p) => joinPrefix(ownPrefix, home + p));
 }
 
 /** <prefix>/templates/<id>/: a template's files in a region's bucket. */
@@ -943,9 +947,13 @@ async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   }
   // Static sites once no release serves one: the objects, then the rows that say there are some.
   const [serving] = await db.execute(sql`SELECT count(*)::int AS n FROM app_deployments WHERE org_id = ${ctx.orgId}`);
-  const own = ctx.store?.own, sites = own && await orgStaticSitesPrefix(ctx.orgId, own.prefix);
+  const own = ctx.store?.own;
   if (Number(serving?.n)) bump(ctx.blocked, 'static_sites_wait_for_deployments', 1);
-  else if (!own || !sites || await deletePrefix(ctx, 'static_site_objects', own.bucket, sites)) await deleteRows(db, ctx, 'app_sites');
+  else {
+    let gone = true;
+    if (own) for (const p of await orgStaticSitePrefixes(ctx.orgId, own.prefix)) gone = await deletePrefix(ctx, 'static_site_objects', own.bucket, p) && gone;
+    if (gone) await deleteRows(db, ctx, 'app_sites');
+  }
   // Bindings name a secret (RESTRICT): they go before the home region deletes the secrets.
   await deleteRows(db, ctx, 'sandbox_secret_bindings');
   // Orphan backups the org left: the objects, then the record.
@@ -1121,8 +1129,9 @@ async function eraseOrgOnce(orgId: string, archivedAt: Date, mode: 'dry_run' | '
       const own = store?.own;
       const vp = own ? orgVolumePrefix(orgId, own.prefix) : null;
       if (store && own && vp) remaining.volume_objects = (await store.list(own.bucket, vp, 1000)).keys.length;
-      const sp = own ? await orgStaticSitesPrefix(orgId, own.prefix) : null;
-      if (store && own && sp) remaining.static_site_objects = (await store.list(own.bucket, sp, 1000)).keys.length;
+      if (store && own) for (const p of await orgStaticSitePrefixes(orgId, own.prefix)) {
+        remaining.static_site_objects = (remaining.static_site_objects ?? 0) + (await store.list(own.bucket, p, 1000)).keys.length;
+      }
       await release(orgId, self, sql`mode = 'dry_run', remaining = ${JSON.stringify(nonZero(remaining))}::jsonb, last_error = NULL`);
       const out: OrgPassResult = { ...base, outcome: claimed.state === 'erasing' ? 'erasing' : 'planned', remaining };
       console.log(`[org-erasure] DRY-RUN (deleted nothing) org=${orgId} archived=${base.archivedAt} `

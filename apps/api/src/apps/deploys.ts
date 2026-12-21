@@ -10,6 +10,7 @@ import { sandboxes, templates } from '../db/schema';
 import { canonicalJson, sha256hex } from '../idempotency';
 import { forgetAppRoute } from '../previewRouteCache';
 import { plainRepoUrl } from '../repoUrl';
+import { uploadExpired } from './siteUpload';
 import { maskEnv } from './env';
 import { resolveCommit } from './git';
 import { apps, appCustomDomains, appDeployments, appRuntime } from './schema';
@@ -73,6 +74,11 @@ export const sameAs = (a: unknown, b: unknown): boolean => canonicalJson(a) === 
  * than all three.
  */
 export const releaseConfig = (d: DeploymentRow, a: AppRow): ReleaseConfig => d.config ?? runShape(configOf({ ...a, volumes: {}, releaseCmd: null }));
+/**
+ * What a release of this source mounts. A static site has no VM, so nothing: the app's volumes stay in its config,
+ * for a rollback to leave the app with them, but no one has to be allowed them, and they need not exist.
+ */
+export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes'>): ReleaseConfig['volumes'] => (source.kind === 'static' ? undefined : config.volumes);
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
 /** The app as it is now. */
@@ -106,11 +112,12 @@ export class RestoreRefused extends Error {
  * Whether going back to `d` would have to build it again though it has a release
  * command. A restore does not run the command, and what a tag, a branch or a
  * base image names can have moved since: only what was built then is known to
- * be what the command ran for. Without a command there is nothing to have missed.
+ * be what the command ran for. Without a command there is nothing to have missed,
+ * and a static site's files are never built again: they are there, or it says so.
  * Inside an action, `ex` is its transaction.
  */
 export async function mustNotRestore(d: DeploymentRow, a: AppRow, ex: Tx | typeof db = db): Promise<boolean> {
-  if (!releaseConfig(d, a).release_cmd?.length) return false;
+  if (d.source.kind === 'static' || !releaseConfig(d, a).release_cmd?.length) return false;
   if (d.templateId && !d.templateDeletedAt) {
     const [t] = await ex.select({ state: templates.state }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
     if (t?.state === 'ready') return false;
@@ -126,7 +133,7 @@ type QueueOpts = {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
-  /** Restore this release: its template, its VM when that still runs, and everything it was made from. */
+  /** Restore this release: its template or its site, its VM when that still runs, and everything it was made from. */
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
   rollbackOf?: string | null;
@@ -278,11 +285,12 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
 async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
-  await admitAppVolumes(app.orgId, o.by, made.config.volumes, tx);
+  await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
+  const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id) : null;
   const [d] = await tx.insert(appDeployments).values({
     id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
     source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
@@ -291,10 +299,27 @@ async function queue(tx: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> 
     // changes nothing about the app: its policy stays what the owner last set, in place.
     config: o.restore && o.rollbackOf ? { ...made.config, sleep_after_minutes: made.config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : made.config,
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
-    templateId: o.restore?.templateId ?? null, sandboxId: adopted, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
+    templateId: o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
   }).returning();
   return d!;
+}
+
+/**
+ * The site an upload was already unpacked into for this app, `prefer`red from one release: a rollback, a changed
+ * setting or a second deploy of the same upload serves it, and reads nothing. Under the app's lock, as is the last
+ * release that needs a site giving it back (apps/worker.ts), so a site found here is not being removed.
+ */
+async function siteOf(tx: Pick<Tx, 'execute'>, appId: string, key: string, prefer?: string): Promise<string | null> {
+  const [r] = await tx.execute(sql`SELECT site_id FROM app_deployments
+    WHERE app_id = ${appId} AND source->>'bundle_s3_key' = ${key} AND site_id IS NOT NULL AND template_deleted_at IS NULL
+    ORDER BY (id = ${prefer ?? ''}) DESC, seq DESC LIMIT 1`) as any[];
+  return r?.site_id ?? null;
+}
+/** Whether a deploy of this source would find nothing to serve: its upload is too old, and the app has no site from it. */
+export async function uploadGone(appId: string | null, source: AppSource | undefined, on: Pick<Tx, 'execute'> = db): Promise<boolean> {
+  if (source?.kind !== 'static' || !uploadExpired(source.bundle_s3_key)) return false;
+  return !appId || await siteOf(on, appId, source.bundle_s3_key) === null;
 }
 
 const finish = (d: Pick<DeploymentRow, 'steps'>, as: 'failed' | 'skipped') => ({ steps: endedSteps(d.steps, as), finishedAt: new Date(), attempts: 0 });
@@ -439,8 +464,8 @@ export function deploymentView(d: DeploymentRow) {
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
-    // A superseded release can be restored while its template is kept.
-    can_rollback: d.status === 'superseded' && !!d.templateId && !d.templateDeletedAt,
+    // A superseded release can be restored while its template, or its static site, is kept.
+    can_rollback: d.status === 'superseded' && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt,
   };
 }
 
