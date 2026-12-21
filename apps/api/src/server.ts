@@ -1238,6 +1238,10 @@ PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 # GPU hosts: bind the GPUs to vfio-pci at the reboot this install ends with.
 # Fails the install on a host with no GPU rather than enroll it without one.
 if [ "\$PT_GPU_PREP" = 1 ]; then
+  # Such a host runs each VM's hypervisor in a uid range of its own (stage 6). The
+  # agent kills what else runs in it, so nobody else may.
+  stage "2a/10 hypervisor uid range"
+  sh infra/scripts/ensure-ch-uid-range.sh --exclusive || { echo "[install] FATAL: --gpu needs the uid range above to itself. Free it (or install without --gpu) and run this again; host.env and the GPU drivers were not touched." >&2; exit 1; }
   stage "2b/10 GPU passthrough prep (vfio-pci)"
   bash infra/scripts/prep-gpu-vfio.sh
 fi

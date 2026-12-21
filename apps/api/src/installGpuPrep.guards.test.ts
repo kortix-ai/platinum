@@ -36,6 +36,24 @@ test('GPU prep runs after 01-bootstrap.sh, before the reboot, from the shipped i
   expect(SRC).toContain(`'-C', repoRoot, './infra',`);
 });
 
+test('--gpu stops before the GPU prep and host.env when the uid range is not ours alone', () => {
+  const at = INSTALL.indexOf('if [ "\\$PT_GPU_PREP" = 1 ]; then');
+  const block = INSTALL.slice(at, INSTALL.indexOf('\nfi\n', at) + 4).replaceAll('\\$', '$');
+  expect(at).toBeGreaterThan(INSTALL.indexOf('bash infra/01-bootstrap.sh'));
+  expect(at).toBeLessThan(INSTALL.indexOf('cat > /etc/platinum/host.env <<EOF'));
+  const run = (gpu: string, range: number) => {
+    const stubs = `stage() { :; }; sh() { echo "sh $*"; return ${range}; }; bash() { echo "bash $*"; }`;
+    const r = Bun.spawnSync(['bash', '-c', `set -euo pipefail\n${stubs}\n${block}echo went on`], { env: { PT_GPU_PREP: gpu } });
+    return { code: r.exitCode, out: r.stdout.toString().trim().split('\n'), err: r.stderr.toString() };
+  };
+  const check = 'sh infra/scripts/ensure-ch-uid-range.sh --exclusive';
+  expect(run('1', 0)).toEqual({ code: 0, out: [check, 'bash infra/scripts/prep-gpu-vfio.sh', 'went on'], err: '' });
+  const refused = run('1', 1);
+  expect([refused.code, refused.out]).toEqual([1, [check]]);
+  expect(refused.err).toContain('--gpu needs the uid range above to itself');
+  expect(run('0', 1)).toEqual({ code: 0, out: ['went on'], err: '' });
+});
+
 test('--gpu puts PT_CH_UID_PER_VM=1 in host.env; without it host.env is what it was', () => {
   const at = INSTALL.indexOf('[ -z "\\$FLEET_ENV" ]');
   const block = INSTALL.slice(at, INSTALL.indexOf('chmod 0600 /etc/platinum/host.env', at))
