@@ -83,14 +83,16 @@ export function fail(e: unknown): never {
 // Wrap a command body: resolve the run context (auth optional) + funnel every
 // throw through fail() so errors are consistent + exit non-zero.
 export function handler(
-  fn: (ctx: Ctx, args: any, rawArgs: string[]) => unknown | Promise<unknown>,
-  opts: { auth?: boolean; resourceIds?: boolean } = {},
+  fn: (ctx: Ctx, args: any) => unknown | Promise<unknown>,
+  // checkRaw sees the words as typed, before any flag's value is used.
+  opts: { auth?: boolean; resourceIds?: boolean; checkRaw?: (rawArgs: string[]) => void } = {},
 ) {
   return async (c: { args: any; rawArgs?: string[] }) => {
     try {
+      opts.checkRaw?.(c.rawArgs ?? []);
       if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
       const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
-      await fn(ctx, c.args, c.rawArgs ?? []);
+      await fn(ctx, c.args);
     } catch (e) { fail(e); }
   };
 }

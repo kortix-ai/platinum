@@ -286,8 +286,7 @@ const exec = forwardsArgs(defineCommand({
     timeout: { type: 'string', description: 'Command deadline in seconds (default 30; exits 124 when reached)' },
     json: { type: 'boolean', description: 'Print the answer as JSON (same as -o json)' },
   },
-  run: handler(async (ctx, args, rawArgs) => {
-    refuseEmptyAssignments(rawArgs);
+  run: handler(async (ctx, args) => {
     const id = resourceIdSegment(args.id);
     if (args.command === undefined) throw new CliError('which command?', "e.g. `pt app exec ID 'ls /app'` or `pt app exec ID -- ls -la /app`");
     const body: Record<string, unknown> = { cmd: appExecCmd(args) };
@@ -306,7 +305,7 @@ const exec = forwardsArgs(defineCommand({
     if (raw?.truncated) process.stderr.write(paint.yellow('•') + ' output cut at 1 MiB per stream; write it to a file to read it all\n');
     if (r.timed_out) process.stderr.write(paint.red('✗ ') + `command timed out after ${Math.round((timeoutMs ?? 30_000) / 1000)}s\n`);
     else if (r.error && !r.stderr) process.stderr.write(paint.red('✗ ') + r.error + '\n');
-  }, { resourceIds: false }),
+  }, { resourceIds: false, checkRaw: refuseEmptyAssignments }),
 }));
 
 const open = defineCommand({

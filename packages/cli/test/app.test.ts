@@ -21,6 +21,8 @@ let execReply: Record<string, unknown> = {};
 
 beforeAll(() => {
   server = Bun.serve({ port: 0, async fetch(req) {
+    // Not the CLI: a dev machine that looks at every port that opens asks HEAD /.
+    if (req.method === 'HEAD') return new Response('');
     const u = new URL(req.url);
     if (u.pathname === '/upload') { uploaded = Buffer.from(await req.arrayBuffer()); calls.push({ method: 'PUT', path: '/upload', body: req.headers.get('authorization') }); return new Response(''); }
     const body = req.method === 'GET' ? null : await req.json().catch(() => null);
@@ -46,6 +48,11 @@ beforeEach(() => { calls = []; end = { status: 'live' }; mine = []; uploaded = n
 
 async function pt(...args: string[]): Promise<{ code: number; out: string; err: string }> {
   return ptAs('json', ...args);
+}
+/** `see` for each case, four CLI processes at a time. */
+async function atOnce<T>(cases: T[], see: (c: T) => Promise<void>): Promise<void> {
+  const left = [...cases];
+  await Promise.all(Array.from({ length: 4 }, async () => { while (left.length) await see(left.shift()!); }));
 }
 /** The CLI's flags go before a `--`: what follows it is the command. */
 async function ptAs(output: string | null, ...args: string[]): Promise<{ code: number; out: string; err: string }> {
@@ -149,16 +156,16 @@ describe('pt app', () => {
   });
 
   test('exec refuses a flag with no value or a bad one, and runs nothing', async () => {
-    for (const flags of [['--cwd'], ['--env'], ['--timeout'], ['--cwd='], ['--no-cwd'], ['--env', ','], ['--env', 'A'], ['--cwd', '/a', '--cwd', '/b'],
-      ['--timeout', '-1'], ['--timeout=-1'], ['--timeout', '0'], ['--timeout', 'abc']]) {
+    await atOnce([['--cwd'], ['--env'], ['--timeout'], ['--cwd='], ['--no-cwd'], ['--env', ','], ['--env', 'A'], ['--cwd', '/a', '--cwd', '/b'],
+      ['--timeout', '-1'], ['--timeout=-1'], ['--timeout', '0'], ['--timeout', 'abc']], async (flags) => {
       const r = await ptAs('table', 'exec', 'app_1', ...flags, '--', 'true');
       expect([flags, r.code, r.err.includes(flags[0]!.replace('no-', '').split('=')[0]!)]).toEqual([flags, 1, true]);
-    }
+    });
     expect(calls).toEqual([]);
     execReply = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: false };
     await ptAs('table', 'exec', 'app_1', '--env', 'A=1', '--env', 'B=2,C=3', '--', 'true');
     expect(calls.at(-1)!.body.env).toEqual({ A: '1', B: '2', C: '3' });
-  });
+  }, 30_000);
 
   test('exec prints JSON for --json and for -o json, and text for neither', async () => {
     execReply = { exit_code: 2, stdout: 'out\n', stderr: '', duration_ms: 5, truncated: false };
@@ -179,12 +186,12 @@ describe('pt app', () => {
       const ours = await ptAs('table', 'exec', h, '--', 'ls');
       expect([h, ours.code, ours.out.includes('USAGE'), calls]).toEqual([h, 0, true, []]);
       // Only of a command that runs another. Anywhere else it is a request for help, never a go-ahead.
-      for (const args of [['rm', 'app_1'], ['delete', 'app_1'], ['stop', 'app_1'], ['deploy', 'app_1'], ['env', 'app_1', '--unset', 'MODE']]) {
+      await atOnce([['rm', 'app_1'], ['delete', 'app_1'], ['stop', 'app_1'], ['deploy', 'app_1'], ['env', 'app_1', '--unset', 'MODE']], async (args) => {
         const u = await ptAs('table', ...args, '--', h);
         expect([args, h, u.code, u.out.includes('USAGE'), calls]).toEqual([args, h, 0, true, []]);
-      }
+      });
     }
-  });
+  }, 30_000);
 
   test('every command that runs another is marked so, and no other', () => {
     const marked: string[] = [];
@@ -197,19 +204,20 @@ describe('pt app', () => {
   });
 
   test('exec refuses an empty --flag= rather than give it the next word', async () => {
-    for (const flag of ['--cwd', '--env', '--timeout', '--api-url', '-o']) {
-      for (const words of [['app_1', `${flag}=`, 'echo', 'whoami'], ['app_1', `${flag}=`, 'whoami'], [`${flag}=`, 'app_1', 'echo', 'whoami'], ['app_1', `${flag}=`, '--', 'whoami']]) {
-        const r = await ptAs('table', 'exec', ...words);
-        expect([words, r.code, r.err.includes(`${flag} needs a value`), calls]).toEqual([words, 1, true, []]);
-      }
-    }
+    const typed = ['--cwd', '--env', '--timeout', '--api-url', '-o'].flatMap((flag) => [
+      ['app_1', `${flag}=`, 'echo', 'whoami'], ['app_1', `${flag}=`, 'whoami'], [`${flag}=`, 'app_1', 'echo', 'whoami'], ['app_1', `${flag}=`, '--', 'whoami'],
+    ].map((words) => ({ flag, words })));
+    await atOnce(typed, async ({ flag, words }) => {
+      const r = await ptAs('table', 'exec', ...words);
+      expect([words, r.code, r.err.includes(`${flag} needs a value`), calls]).toEqual([words, 1, true, []]);
+    });
     expect((await ptAs('table', 'exec', 'app_1')).err).toContain('which command?');
     expect(calls).toEqual([]);
     // After the -- it is the command's own word.
     execReply = { exit_code: 0, stdout: '', stderr: '', duration_ms: 5, truncated: false };
     await ptAs('table', 'exec', 'app_1', '--', 'x', '--cwd=', 'y');
     expect(calls.at(-1)!.body).toEqual({ cmd: ['x', '--cwd=', 'y'] });
-  });
+  }, 30_000);
 });
 
 test('flags that contradict or say nothing are refused', () => {
