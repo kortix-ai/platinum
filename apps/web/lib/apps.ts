@@ -36,6 +36,8 @@ export type App = {
   git_webhook?: { path: string; secret: string | null } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
+  /** Who can open its URL. The secret itself is never sent back, only whether there is one. */
+  access_mode?: AccessMode; has_access_secret?: boolean;
 };
 
 /** A release in the list of every app's: the API says which app it is of. */
@@ -242,6 +244,23 @@ export function sleepProblem(v: string | null): string | null {
 /** What the API is sent: null turns sleeping off. */
 export const sleepValue = (v: string | null): number | null => (v === null ? null : Number(v));
 export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : min % 60 === 0 ? `After ${min / 60} h idle` : `After ${min} min idle`);
+
+/* ── who can open it ───────────────────────────────────────────────────────── */
+
+export type AccessMode = 'public' | 'password' | 'token';
+/** The form. `secret` is the new one as typed, or null while the stored one is kept. */
+export type AccessForm = { mode: AccessMode; secret: string | null };
+export const accessForm = (a: Pick<App, 'access_mode' | 'has_access_secret'>): AccessForm => ({ mode: a.access_mode ?? 'public', secret: a.has_access_secret ? null : '' });
+/** `stored`: the app has a secret, so a blank one keeps it. */
+export function accessProblem({ mode, secret }: AccessForm, stored: boolean): string | null {
+  if (mode === 'public') return null;
+  if (!secret) return stored ? null : `Enter a ${mode}.`;
+  if (secret.length < 8 || secret.length > 512) return `Use 8 to 512 characters for the ${mode}.`;
+  return mode === 'token' && !/^[!-~]([ -~]*[!-~])?$/.test(secret) ? 'Use plain letters, digits and symbols for the token, with no space at either end.' : null;
+}
+/** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
+export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
+  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
 
 /* ── sources and names ────────────────────────────────────────────────────── */
 

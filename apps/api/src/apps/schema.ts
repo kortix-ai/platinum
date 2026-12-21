@@ -42,6 +42,12 @@ export type DeployStep = {
 export type DeployErrorCode = 'build_failed' | 'boot_failed' | 'health_failed' | 'quota' | 'cancelled' | 'internal';
 export type DeployError = { code: DeployErrorCode; step: DeployStepName | null; message: string; hint: string | null };
 export type DeployCommit = { sha: string; branch: string | null; message: string | null; author: string | null };
+/**
+ * A volume an app mounts, keyed by its guest path. `volume` is the volume's id,
+ * never its name: a rename must not move what a release or a rollback mounts.
+ */
+export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: string };
+export type AppVolumesMap = Record<string, AppVolumeMount>;
 /** The app's shape as a release runs it: editing the app changes the next release, never the live one. */
 export type ReleaseConfig = {
   port: number; health_path: string; health_allow_auth: boolean;
@@ -50,6 +56,13 @@ export type ReleaseConfig = {
   sleep_after_minutes?: number | null;
   /** A rollback's: the app's policy its own takes the place of when it goes live (apps/state.ts switchApp). */
   sleep_replaces?: number | null;
+  /**
+   * Mounts belong to a release, as its port and variables do: one that is
+   * removed goes away when a release without it goes live. Until then the live
+   * release keeps it, through a restart, a recovery and a rebuild of a lost VM.
+   * Absent: none.
+   */
+  volumes?: AppVolumesMap;
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
@@ -79,6 +92,8 @@ export const apps = pgTable('apps', {
   ramMb: integer('ram_mb'),
   diskGb: integer('disk_gb'),
   region: text('region'),
+  // What the next release mounts (apps/volumes.ts).
+  volumes: jsonb('volumes').$type<AppVolumesMap>().notNull().default({}),
   // The live release + its VM. current_sandbox_id is denormalized so the CP
   // proxy resolves the slug → VM in one JOIN. Both null until the first deploy
   // reaches healthy.

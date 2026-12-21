@@ -2165,6 +2165,12 @@ async function loadSandbox(c: any) {
   return sbx;
 }
 
+/** What a sandbox that runs an app mounts is its release's to say, not a caller's. */
+async function notAnAppVm(sbx: typeof sandboxes.$inferSelect): Promise<void> {
+  const app = await (await import('../apps/platform')).appOfVm(sbx);
+  if (app) throw new VolConflict(409, 'managed_by_app', `this sandbox runs an app: change the app's volumes instead (PATCH /v1/apps/${app})`, { app_id: app });
+}
+
 /**
  * `{mount}`: a mount id, or an absolute mount path URL-encoded as one segment
  * (%2Fdata). The router has already decoded it once; decoding again would turn
@@ -2431,10 +2437,12 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // order the checks below make.
     const liveP = findSandboxMount(sbx.id, mountPath);
     const hostP = hostVolFacts(sbx.hostId);
-    liveP.catch(() => {}); hostP.catch(() => {});
+    const ownP = notAnAppVm(sbx);
+    liveP.catch(() => {}); hostP.catch(() => {}); ownP.catch(() => {});
     if ((await templateVolumeSupport(sbx.templateId)) === false) {
       return err(c, 409, 'template_lacks_volume_support', "this sandbox's template was built before volumes were available; build a new template from any image (for example `pt template build my-template --image ubuntu:24.04 --wait`) and create the sandbox from it; see the Templates docs", { template_id: sbx.templateId });
     }
+    await ownP;
     const ref = mountRef(body.ref, readOnly, 'ref');
     const subdir = normalizeSubdir(body.subdir);
     const share = parseShare(body.share);
@@ -2708,7 +2716,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
 
   .delete('/:id/volumes/:mount', wrap(async (c) => {
     const sbx = await loadSandbox(c);
-    const m = await findSandboxMount(sbx.id, mountParam(c));
+    const [m] = await Promise.all([findSandboxMount(sbx.id, mountParam(c)), notAnAppVm(sbx)]);
     if (!m) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (m.mountPath === '/') throw new VolConflict(409, 'root_volume', 'a sandbox\'s root disk cannot be detached or pulled; stop and start the sandbox instead');
     if (m.exclusive) throw new VolConflict(409, 'exclusive_volume', 'an exclusive mount cannot be detached or pulled: it is the volume\'s one writer and is always at the head; it goes with its sandbox');

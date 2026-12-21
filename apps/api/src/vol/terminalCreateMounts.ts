@@ -13,7 +13,8 @@ import { VOL_V_INLINE_META, VOL_V_CHUNK_BEHIND } from './meta';
 /** A required plain private mount has no host-dependent share decision and no
  * optional child recovery. Keep every other share form on its existing path. */
 export function requiredPrivateMount(p: PreparedMount): boolean {
-  return !p.optional && p.share === undefined && p.shareFallback === undefined;
+  // needsShared is asked as insertMountRows writes the row.
+  return !p.optional && !p.needsShared && p.share === undefined && p.shareFallback === undefined;
 }
 
 export function terminalCreateMountPlan(sandboxId: string, orgId: string, hostId: string, prepared: PreparedMount[]) {

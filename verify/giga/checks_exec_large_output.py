@@ -1,4 +1,4 @@
-"""/exec past 16 MiB for an org with its own execOutputMaxMiB (apps/api/src/config.ts
+"""/exec at its output cap (exec.output_over_cap), and past 16 MiB for an org with its own execOutputMaxMiB (apps/api/src/config.ts
 orgExecOutputMaxBytes, docs/exec.md "More output for one organization").
 
 A benchmark client reads a file with one exec, `base64 < file`: a 64 MB file is ~85 MiB of stdout, and
@@ -91,3 +91,30 @@ def large_output_per_org(ctx):
         if sid:
             ctx.delete(sid)
         _patch(ctx, admin, org, {"set": {FIELD: old}} if isinstance(old, int) else {"unset": [FIELD]})
+
+
+@check("exec.output_over_cap", "exec", kind="correctness", cost="light")
+def output_over_cap(ctx):
+    """In a 512 MB sandbox, commands that print 64 MiB run to their end and answer 413 output_too_large, one after
+    the other: the sandbox's agent lives through all of them. The most output one call returns still comes back whole."""
+    # A command's parent is the agent: its pid and start time say whether it is the same process.
+    agent = ["sh", "-c", "echo $PPID $(cut -d' ' -f22 /proc/$PPID/stat)"]
+    sid, _ = ctx.create(shape=(1, 512, ctx.t.shape[2]))
+    try:
+        before = ctx.exec(sid, agent)[0]
+        for i in range(3):
+            code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/exec", {"cmd": ["sh", "-c", f"head -c {64 * MiB} /dev/zero | tr '\\0' a; echo {i} >> /tmp/ended"],
+                                                                       "timeout_ms": 60000}, timeout=90, retry_503=False)
+            if (code, (b or {}).get("code"), (b or {}).get("max_bytes")) != (413, "output_too_large", 16 * MiB):
+                raise Fail(f"64 MiB of output, call {i + 1} -> HTTP {code}: {str(b)[:300]}")
+        ended = ctx.exec(sid, "cat /tmp/ended")[0].split()
+        if ended != ["0", "1", "2"]:
+            raise Fail(f"the commands that printed too much ran to their end as {ended}, wanted each once")
+        after = ctx.exec(sid, agent)[0]
+        if after != before:
+            raise Fail(f"the sandbox's agent was restarted: pid and start {before.strip()!r}, then {after.strip()!r}")
+        out, _, _ = ctx.exec(sid, f"head -c {15 * MiB} /dev/zero | tr '\\0' a")
+        if len(out) != 15 * MiB:
+            raise Fail(f"15 MiB of output came back as {len(out)} bytes")
+    finally:
+        ctx.delete(sid)

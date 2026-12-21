@@ -45,21 +45,36 @@ const hostOf = (raw: string | undefined): string | null => {
   catch { return null; }
 };
 
+const OWN_DOMAIN_ENV = ['PT_APPS_DOMAIN', 'PT_SBX_DOMAIN', 'PT_E2B_DOMAIN', 'PT_DIRECT_SUFFIX', 'PT_COOKIE_DOMAIN', 'PT_API_HOST',
+  'PT_PUBLIC_API_URL', 'PT_API_URL', 'PT_AUTH_BASE_URL', 'PT_PUBLIC_APP_ORIGIN', 'PT_CP_PEER_ORIGINS',
+  'PT_AUTH_TRUSTED_ORIGINS', 'PT_DASHBOARD_ORIGINS'] as const;
+// The proxy asks for every request to a custom domain, so the list is built once
+// per distinct set of values, live region map included, not parsed per request.
+let ownMemo: { key: string; list: string[] } | null = null;
 /**
  * Domains this installation serves itself. A customer hostname at or under one
  * of them is refused: it would take over a name of ours, and under the session
  * cookie's domain it would receive every signed-in user's platform cookie.
  */
 export function ownDomains(env: Env = process.env): string[] {
+  const key = [...OWN_DOMAIN_ENV.map((k) => env[k] ?? ''), ...regionalApiOrigins()].join('\n');
+  if (ownMemo?.key === key) return ownMemo.list;
+  const list = buildOwnDomains(env);
+  ownMemo = { key, list };
+  return list;
+}
+function buildOwnDomains(env: Env): string[] {
   const peers = (env.PT_CP_PEER_ORIGINS ?? '').split(',').map((p) => p.split('=').slice(1).join('='));
   return [...new Set([
     'platinum.dev', appsDomain(env), env.PT_SBX_DOMAIN, env.PT_E2B_DOMAIN, env.PT_DIRECT_SUFFIX, env.PT_COOKIE_DOMAIN,
     env.PT_API_HOST, env.PT_PUBLIC_API_URL, env.PT_API_URL, env.PT_AUTH_BASE_URL, env.PT_PUBLIC_APP_ORIGIN, ...peers, ...regionalApiOrigins(),
+    // The dashboards' origins. One written as a pattern names no host.
+    ...[env.PT_AUTH_TRUSTED_ORIGINS, env.PT_DASHBOARD_ORIGINS].flatMap((v) => (v ?? '').split(',')).filter((o) => !o.includes('*')),
   ].map(hostOf).filter((d): d is string => !!d && !isIP(d)))];
 }
 
-/** Names no one can hold in public DNS. */
-const SPECIAL = ['localhost', 'local', 'internal', 'invalid', 'test', 'example', 'onion', 'home.arpa'];
+/** Names no customer can hold in public DNS. */
+const SPECIAL = ['localhost', 'local', 'internal', 'invalid', 'test', 'example', 'onion', 'home.arpa', 'ts.net'];
 
 const atOrUnder = (host: string, domain: string) => host === domain || host.endsWith(`.${domain}`);
 

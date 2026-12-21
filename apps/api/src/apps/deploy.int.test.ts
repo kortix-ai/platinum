@@ -68,18 +68,20 @@ describe('a deploy', () => {
   dbTest('waits while flags.apps_enabled is off, and goes on when it is back', async () => {
     const { K, setConfig } = await import('../config');
     const { kickApps } = await import('./worker');
-    rig.builds.set('nginx:1.27-switch', { ms: 600 });
+    // The build ends when it is told to: once Apps is off, however slow the machine.
+    rig.builds.set('docker.io/library/nginx:1.27-switch', { ms: Infinity });
     const a = await rig.create('nginx:1.27-switch', 'off');
     await rig.until('the build to start', async () => (await rig.release(a.d)).template_id);
     await setConfig(K.APPS_ENABLED, false, 'apps-rig');
     try {
       await Bun.sleep(300); // a step already claimed finishes
       const held = await rig.release(a.d);
-      await Bun.sleep(1200);
+      expect(held.status).toBe('building');
+      rig.builds.set('docker.io/library/nginx:1.27-switch', { ms: 0 });
+      await rig.until('the build to end', async () => (await pg`SELECT state FROM templates WHERE id = ${held.template_id}`)[0]?.state === 'ready');
       kickApps();
       await Bun.sleep(300);
       expect(await rig.release(a.d)).toEqual(held);
-      expect(held.status).toBe('building');
     } finally { await setConfig(K.APPS_ENABLED, true, 'apps-rig'); }
     kickApps();
     expect((await rig.ended(a.d)).status).toBe('live');

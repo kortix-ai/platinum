@@ -37,7 +37,7 @@ test('a save on its way locks its form after leaving the tab and coming back', a
     now = { ...APP, sleep_after_minutes: 5 };
     await save.answer({ ...now, redeploy_queued: false });
     await press(/^Always on$/);
-    assert.deepEqual(picked(node), ['Always on']); assert.match(node.textContent, /without a rebuild/);
+    assert.deepEqual(picked(node), ['Always on']); assert.match(node.textContent, /without a redeploy/);
   });
 });
 
@@ -79,4 +79,23 @@ test('a failed deployment and paused auto-deploy are said before sleep; the badg
   await show({ deployments: [{ id: 'dpl_2', seq: 2, status: 'failed', errorMessage: 'boom' }, live] }, /The previous release is still live/, /This app is asleep/);
   await show({ deployments: [live], source: { kind: 'git', repo: 'https://github.com/a/b' }, auto_deploy: false }, /Auto-deploy is off/, /This app is asleep/);
   await show({ deployments: [live] }, /This app is asleep/, /failed|Auto-deploy is off/);
+});
+test('a password is typed once, applies without a redeploy, and only its dots come back', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'public', has_access_secret: false };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, access_mode: body.access_mode ?? now.access_mode, has_access_secret: true }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ node, press, type, text, field, settle, button }) => {
+    assert.doesNotMatch(text(), /Needs a/);
+    await press(/^Password$/); await press(/^Save$/);
+    assert.match(text(), /Enter a password/); assert.deepEqual(sent, []);
+    await type('Password', 'open sesame'); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { access_mode: 'password', access_secret: 'open sesame' });
+    assert.match(text(), /Needs a password: shop\.apps\.test/, 'the lock on its address');
+    assert.ok(node.querySelector('[aria-label="Stored password"]')); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    await press(/^Replace the password$/); await settle();
+    assert.equal(field('Password').value, ''); assert.doesNotMatch(text(), /Discard/, 'nothing to save yet');
+    await type('Password', 'open says me'); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { access_secret: 'open says me' });
+    assert.doesNotMatch(text(), /x-pt-app-token/);
+    await press(/^Token$/); assert.match(text(), /x-pt-app-token: YOUR_TOKEN/); button(/^Copy header$/);
+  });
 });
