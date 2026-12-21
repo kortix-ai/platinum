@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-choose-vm",
+  "pr": 4800,
+  "commit": "81a500fcd81f9a2c594562678e716f4ada417f4f",
+  "claim": "A command or a log of an app with several VMs is of one, and the answer says which: 2 of 2 commands ran in the VM that was named, where the API had no such address.",
+  "metrics": [
+    {
+      "name": "commands that ran in the VM the caller named, one in each of two VMs",
+      "unit": "commands",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "apps.choose_vm on a local stack with real VMs, 2026-12-21; before is the server of apps/vm-retry at 7396d8c32, whose answer lists no VMs and which has no address for one"
+    },
+    {
+      "name": "added to a stored metrics point",
+      "unit": "bytes",
+      "after": 48,
+      "n": 1,
+      "where": "local",
+      "source": "pg_column_size of one point as jsonb in Postgres 17, with and without vms and mem_limit_mb; an app keeps at most 156 points"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_vms.py::apps.choose_vm",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.choose_vm",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the server of the branch below (7396d8c32): ends with KeyError: 'vms', as GET /v1/apps/:id lists no VMs"
+    },
+    {
+      "id": "apps/api/src/apps/vmChoice.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/vmChoice.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the commit before this one: 0 pass, 2 fail; the app's answer has no vms"
+    },
+    {
+      "id": "packages/cli/test/app-exec.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-exec.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "81a500fcd81f9a2c594562678e716f4ada417f4f",
+      "result": "pass",
+      "detail": "apps.choose_vm passed in 75.6 s on a local stack of 81a500fcd, the last commit of this stack, with real VMs, 2026-12-21, 15:28:21 to 15:29:37 UTC: a command and a log in each of two VMs, four commands with no VM named in the same one, and a VM that is not the app's refused with those that are.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.choose_vm"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the CLI against real VMs",
+      "why": "its tests answer for the server; the live check asks the API"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next CLI release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. --vm in a CLI that has it then says that the server cannot choose a VM, and nothing is run."
+}
