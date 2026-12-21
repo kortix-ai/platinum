@@ -9,7 +9,7 @@ import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test
 import { invalidateSbx, sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { flushAudit } from './audit';
-import { reconcileHostCapacity, reserveHost } from './scheduler';
+import { reconcileHostCapacity, reserveCapacity, reserveHost } from './scheduler';
 import { db } from './db/client';
 import { restoreLostStopSnap, restorePhantomReaped } from './reconciler';
 
@@ -218,4 +218,25 @@ dbTest('what a release holds back within the grace, the next recompute after it 
   await settled();
   await reconcileHostCapacity();
   expect(await booked()).toEqual(NONE);
+});
+
+dbTest('a restore leaves its old host to the recompute: a clone that has booked and has no row yet keeps its room', async () => {
+  // 4 GB, all of it promised: A 2 GB, resumed in place and so not booked, and the clone's 2 GB.
+  const { id: a } = await send(org, 'POST', '/v1/sandboxes', { template: TPL, cpu: 1, ram_mb: 2048, disk_gb: 2 });
+  await hostReports(a, 'sandbox.create', 'running');
+  await stop(a);
+  await settled();
+  await reconcileHostCapacity();
+  await pg`UPDATE sandboxes SET region = 'fr-par', backup_state = 'completed', backup_s3_key = 'b/x', last_backup_at = now() WHERE id = ${a}`;
+  await pg`UPDATE hosts SET ram_total_mb = 5120 WHERE id = ${HOST}`; // 4096 for new placements, at 0.8
+  invalidateSbx(a);
+  await send(org, 'POST', `/v1/sandboxes/${a}/resume`);
+  await hostReports(a, 'sandbox.start', 'running');
+  // POST /:id/clone books a named host and writes its row in a later transaction.
+  expect(await reserveCapacity(HOST, { cpu: 1, ramMb: 2048, diskGb: 2, newPlacement: true })).toBe(true);
+  await send(org, 'POST', `/v1/sandboxes/${a}/restore-from-backup`);
+  expect(await booked()).toEqual([2, 4096, 4, 0]);
+  const third = await org.request('/v1/sandboxes', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ template: TPL, cpu: 1, ram_mb: 2048, disk_gb: 2 }) });
+  expect(third.status).toBe(503);
 });
